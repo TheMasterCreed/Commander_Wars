@@ -747,6 +747,34 @@ namespace Coordinator
                 eInp.enemies.push_back(targetEu);
                 eTargetUnits.push_back(pFriendly);
             }
+            // In FFA matches, include other hostile factions' live units so pEnemy accounts for fighting other opponents.
+            for (std::size_t ei = 0; ei < liveEnemyCount; ++ei)
+            {
+                Unit * pOther = liveEnemyUnits[ei];
+                if (pOther == nullptr || pOther->getOwner() == nullptr || !pEnemy->isEnemy(pOther->getOwner()))
+                    continue;
+                ProductionEnemyUnit otherEu = input.enemies[ei];
+                if (otherEu.hp <= 0.0)
+                    continue;
+                Player & oOwner = *pOther->getOwner();
+                if (otherEu.movementPoints > 0)
+                    otherEu.gridId = ensureTargetGridIndex(oOwner, pOther->getUnitID(), eInp, eEnemyGridCache);
+                if (!otherEu.bypassesGroundScreen)
+                    eInp.totalFrontDirectSlots += otherEu.directAttackSlots;
+                if (pOther->hasWeapons())
+                {
+                    const MilliFunds liveCap = static_cast<MilliFunds>(std::llround(
+                        static_cast<double>(otherEu.replacementCost) * (otherEu.hp / UNIFIED_PROD_FULL_HP)));
+                    eInp.totalEnemyCombatCapital += liveCap;
+                    if (otherEu.canMoveAndFire && !otherEu.canCapture)
+                    {
+                        eInp.enemyDirectCapital += liveCap;
+                        ++eInp.enemyDirectCount;
+                    }
+                }
+                eInp.enemies.push_back(otherEu);
+                eTargetUnits.push_back(pOther);
+            }
 
             // From pEnemy's view, pEnemy's live units provide friendly counts and initial coverage.
             std::vector<ActiveLiveCapper> eLiveCappers;
@@ -1177,6 +1205,87 @@ namespace Coordinator
                     input.enemies[c.ei].initialFriendlyCoverage =
                         std::min(1.0, input.enemies[c.ei].initialFriendlyCoverage + alloc);
                     budgetLeft -= alloc;
+                }
+            }
+        }
+        // In multi-faction FFA matches, model mutual engagement between mutually hostile opponents on their own front.
+        if (enemySitesByOwner.size() > 1 && liveEnemyCount > 1)
+        {
+            std::vector<TilePoint> ourSiteTiles;
+            for (const auto & s : input.sites)
+            {
+                if (s.owner == OwnerSign::Ours)
+                    ourSiteTiles.push_back(s.tile);
+            }
+            const auto minDistToOurs = [&](TilePoint t) -> int {
+                int best = std::numeric_limits<int>::max();
+                for (const TilePoint os : ourSiteTiles)
+                    best = std::min(best, manhattanDistance(t, os));
+                return best;
+            };
+            for (std::size_t ea = 0; ea < liveEnemyCount; ++ea)
+            {
+                Unit * pA = liveEnemyUnits[ea];
+                const auto & euA = input.enemies[ea];
+                if (pA == nullptr || pA->getOwner() == nullptr || !pA->hasWeapons() || euA.hp <= 0.0)
+                    continue;
+                ProductionUnitTemplate aTmpl;
+                aTmpl.cost = euA.replacementCost;
+                aTmpl.canMoveAndFire = euA.canMoveAndFire;
+                aTmpl.minRange = euA.minRange;
+                aTmpl.maxRange = euA.maxRange;
+                struct RivalCovCand
+                {
+                    std::size_t eb{0};
+                    double share{0.0};
+                    int dist{0};
+                    MilliFunds cost{0};
+                };
+                std::vector<RivalCovCand> rivalCands;
+                for (std::size_t eb = 0; eb < liveEnemyCount; ++eb)
+                {
+                    if (eb == ea) continue;
+                    Unit * pB = liveEnemyUnits[eb];
+                    const auto & euB = input.enemies[eb];
+                    if (pB == nullptr || pB->getOwner() == nullptr || !pA->getOwner()->isEnemy(pB->getOwner()))
+                        continue;
+                    const double rem = std::max(0.0, 1.0 - std::max(0.0, euB.initialFriendlyCoverage));
+                    if (rem <= 0.0 || euB.hp <= 0.0 || euB.replacementCost <= 0)
+                        continue;
+                    const int abDist = manhattanDistance(euA.tile, euB.tile);
+                    if (abDist >= minDistToOurs(euB.tile))
+                        continue;
+                    const double rawDmg = oracle.baseDamageWithAmmo(*pA, *pB, aTmpl.minRange, aTmpl.minRange, aTmpl.maxRange);
+                    if (rawDmg <= 0.0)
+                        continue;
+                    const double scaledDmg = rawDmg * (euA.hp / UNIFIED_PROD_FULL_HP);
+                    const double retDmg = (aTmpl.canMoveAndFire && euB.canMoveAndFire)
+                        ? std::max(0.0, oracle.baseDamageWithAmmo(*pB, *pA, 1, 1, 1))
+                        : 0.0;
+                    const double trade = UnifiedProductionModel::firstStrikeNetTrade(aTmpl, euB, scaledDmg, retDmg);
+                    const double liveCap = (static_cast<double>(euB.replacementCost) * euB.hp) / UNIFIED_PROD_FULL_HP;
+                    if (trade > 0.0 && liveCap > 0.0)
+                    {
+                        const double share = std::min(rem, trade / liveCap);
+                        if (share > 0.0)
+                            rivalCands.push_back({eb, share, abDist, euB.replacementCost});
+                    }
+                }
+                if (!rivalCands.empty())
+                {
+                    std::stable_sort(rivalCands.begin(), rivalCands.end(), [](const RivalCovCand & x, const RivalCovCand & y) {
+                        if (x.dist != y.dist) return x.dist < y.dist;
+                        return std::tuple{x.cost, x.share} > std::tuple{y.cost, y.share};
+                    });
+                    double budgetLeft = 1.0;
+                    for (const auto & c : rivalCands)
+                    {
+                        if (budgetLeft <= 0.0) break;
+                        const double alloc = std::min(budgetLeft, c.share);
+                        input.enemies[c.eb].initialFriendlyCoverage =
+                            std::min(1.0, input.enemies[c.eb].initialFriendlyCoverage + alloc);
+                        budgetLeft -= alloc;
+                    }
                 }
             }
         }

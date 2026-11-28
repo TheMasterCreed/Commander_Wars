@@ -2086,7 +2086,14 @@ namespace Coordinator
         if (groundEnemyStrikers <= 0)
             return 0;
         const std::int32_t horizon = std::max<std::int32_t>(1, m_input.horizonTurns);
-        const std::int32_t neededScreens = std::min(groundEnemyStrikers, friendlyDirectVehicles + friendlyIndirectCount);
+        // Cap Wave-1 screen demand to Wave-0 baseline so delaying a screen to Wave 1 never invents extra screenGain.
+        const std::int32_t effScreenDirect = spawnTurn > 0
+            ? std::min(friendlyDirectVehicles, effectiveDirectVehicles())
+            : friendlyDirectVehicles;
+        const std::int32_t effScreenIndirect = spawnTurn > 0
+            ? std::min(friendlyIndirectCount, m_input.friendlyIndirectCount)
+            : friendlyIndirectCount;
+        const std::int32_t neededScreens = std::min(groundEnemyStrikers, effScreenDirect + effScreenIndirect);
         // Front-line screens attrit across flanks: extra replacement bodies share marginal shield value, but still pay full screenBodyCost.
         if (friendlyScreenBodies >= neededScreens && tmpl.cost * 2 > perCombatUnitCap)
             return 0;
@@ -2482,19 +2489,26 @@ namespace Coordinator
                         if (ej == ei || engaged[static_cast<std::size_t>(ej)] != 0)
                             continue;
                         const auto & rep = m_input.enemies[static_cast<std::size_t>(ej)];
-                        if (!rep.canMoveAndFire || rep.hp <= 0.0 || rep.replacementCost <= 0 ||
-                            rep.tile == INVALID_TILE)
+                        if (rep.hp <= 0.0 || rep.replacementCost <= 0 || rep.tile == INVALID_TILE)
+                            continue;
+                        const int repDist = manhattanDistance(rep.tile, bestSq);
+                        const bool parkedInRange = !rep.canMoveAndFire &&
+                            repDist >= rep.minRange && repDist <= rep.maxRange;
+                        if (!rep.canMoveAndFire && !parkedInRange)
                             continue;
                         if (indirectProtectedByScreen && !rep.bypassesGroundScreen && rep.maxRange <= 1)
                             continue;
-                        if (enemyAttackTurnsToTile(static_cast<std::size_t>(ej), bestSq) > 1)
+                        if (!parkedInRange && enemyAttackTurnsToTile(static_cast<std::size_t>(ej), bestSq) > 1)
                             continue;
-                        const double myD = static_cast<std::size_t>(ej) < tmpl.baseDamageVsEnemy.size()
-                            ? tmpl.baseDamageVsEnemy[static_cast<std::size_t>(ej)] : -1.0;
-                        const double retD = static_cast<std::size_t>(ej) < tmpl.returnDamageFromEnemy.size()
-                            ? tmpl.returnDamageFromEnemy[static_cast<std::size_t>(ej)] : 0.0;
-                        if (firstStrikeNetTrade(tmpl, rep, myD, retD, tmpl.minRange) > 0.0)
-                            continue;
+                        if (!parkedInRange)
+                        {
+                            const double myD = static_cast<std::size_t>(ej) < tmpl.baseDamageVsEnemy.size()
+                                ? tmpl.baseDamageVsEnemy[static_cast<std::size_t>(ej)] : -1.0;
+                            const double retD = static_cast<std::size_t>(ej) < tmpl.returnDamageFromEnemy.size()
+                                ? tmpl.returnDamageFromEnemy[static_cast<std::size_t>(ej)] : 0.0;
+                            if (firstStrikeNetTrade(tmpl, rep, myD, retD, tmpl.minRange) > 0.0)
+                                continue;
+                        }
                         const double repStrike = static_cast<std::size_t>(ej) < tmpl.enemyFirstStrikeVsMe.size()
                             ? tmpl.enemyFirstStrikeVsMe[static_cast<std::size_t>(ej)] : 0.0;
                         if (repStrike <= 0.0)
@@ -2696,7 +2710,8 @@ namespace Coordinator
                        ? m_fast->siteToEnemyMoveTurns[siteTmplEnemyBase + ei]
                        : moveTurnsSiteToEnemy(siteIdx, tmpl, ei))
                 : 1;
-            if (hasEnemyPos && (eReachTurns >= UNIFIED_PROD_UNREACHABLE_TURNS || spawnTurn + 1 + eReachTurns >= horizon))
+            // Keep counter reachability independent of spawnTurn so delaying to Wave 1 never erases a real counter.
+            if (hasEnemyPos && (eReachTurns >= UNIFIED_PROD_UNREACHABLE_TURNS || 1 + eReachTurns >= horizon))
                 continue;
             const double baseDmg = ei < tmpl.baseDamageVsEnemy.size() ? tmpl.baseDamageVsEnemy[ei] : -1.0;
             const double retDmg = ei < tmpl.returnDamageFromEnemy.size() ? tmpl.returnDamageFromEnemy[ei] : 0.0;
@@ -2739,7 +2754,7 @@ namespace Coordinator
         {
             for (const auto & fc : m_fast->factoryCounters[fcKey])
             {
-                if (spawnTurn + 1 + fc.sReachTurns >= horizon)
+                if (1 + fc.sReachTurns >= horizon)
                     continue;
                 if (indirectProtectedByScreen && fc.skippedWhenScreened)
                     continue;
