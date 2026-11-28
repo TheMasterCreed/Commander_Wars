@@ -403,14 +403,18 @@ namespace Coordinator
                         (std::max(0.0, static_cast<double>(pUnit->getHp())) / UNIFIED_PROD_FULL_HP)));
                     input.totalFriendlyCombatCapital += liveCap;
                     ++input.friendlyCombatUnitCount;
-                    if (known.canMoveAndFire && !known.canCapture)
+                    // Keep local screen anchors own-army and non-naval so ocean ships or distant allies never inflate land screenGain.
+                    if (rel == Relation::Own && (pUnit->getUnitType() & GameEnums::UnitType_Naval) == 0)
                     {
-                        input.friendlyDirectCapital += liveCap;
-                        ++input.friendlyDirectVehicleCount;
-                    }
-                    else if (!known.canMoveAndFire && known.maxRange > 1)
-                    {
-                        ++input.friendlyIndirectCount;
+                        if (known.canMoveAndFire && !known.canCapture)
+                        {
+                            input.friendlyDirectCapital += liveCap;
+                            ++input.friendlyDirectVehicleCount;
+                        }
+                        else if (!known.canMoveAndFire && known.maxRange > 1)
+                        {
+                            ++input.friendlyIndirectCount;
+                        }
                     }
                 }
                 continue;
@@ -797,14 +801,17 @@ namespace Coordinator
                         static_cast<double>(eu.replacementCost) * (eu.hp / UNIFIED_PROD_FULL_HP)));
                     eInp.totalFriendlyCombatCapital += liveCap;
                     ++eInp.friendlyCombatUnitCount;
-                    if (eu.canMoveAndFire && !eu.canCapture)
+                    if ((eu.unitType & GameEnums::UnitType_Naval) == 0)
                     {
-                        eInp.friendlyDirectCapital += liveCap;
-                        ++eInp.friendlyDirectVehicleCount;
-                    }
-                    else if (!eu.canMoveAndFire && eu.maxRange > 1)
-                    {
-                        ++eInp.friendlyIndirectCount;
+                        if (eu.canMoveAndFire && !eu.canCapture)
+                        {
+                            eInp.friendlyDirectCapital += liveCap;
+                            ++eInp.friendlyDirectVehicleCount;
+                        }
+                        else if (!eu.canMoveAndFire && eu.maxRange > 1)
+                        {
+                            ++eInp.friendlyIndirectCount;
+                        }
                     }
                 }
                 if (pEUnit->hasWeapons() && !eInp.enemies.empty())

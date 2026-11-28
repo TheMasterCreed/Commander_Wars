@@ -3044,12 +3044,12 @@ namespace Coordinator
             ++state.combatCount;
             if (templateAntiAirCapable(sc.templateIndex))
                 state.antiAirCapital += sc.survivingCapital;
-            if (tmpl.canMoveAndFire && !tmpl.canCapture)
+            if (tmpl.canMoveAndFire && !tmpl.canCapture && (tmpl.unitType & GameEnums::UnitType_Naval) == 0)
             {
                 state.directCapital += sc.survivingCapital;
                 ++state.directVehicles;
             }
-            else if (!tmpl.canMoveAndFire && tmpl.maxRange > 1)
+            else if (!tmpl.canMoveAndFire && tmpl.maxRange > 1 && (tmpl.unitType & GameEnums::UnitType_Naval) == 0)
                 ++state.indirectCount;
         }
     }
