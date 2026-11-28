@@ -52,6 +52,7 @@ namespace Coordinator
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
             bool indirectScreened{false};
+            std::int32_t effSacrificialBodies{0};
             std::int32_t effDirectVehicles{0};
             std::int32_t effIndirectCap{0};
             std::int32_t effIndirectCount{0};
@@ -67,6 +68,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.tmplIdx));
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectScreened));
+                prodHashCombine(h, static_cast<std::size_t>(k.effSacrificialBodies));
                 prodHashCombine(h, static_cast<std::size_t>(k.effDirectVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCap));
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCount));
@@ -168,6 +170,7 @@ namespace Coordinator
         std::size_t enemyCount{0};
         std::int32_t ownSiteCount{0};
         MilliFunds liveDirectEnemyCap{0};
+        MilliFunds minGroundScreenCost{0};
         std::vector<std::vector<std::vector<std::int32_t>>> siteForwardByGrid;
         std::vector<std::vector<std::vector<std::int32_t>>> siteToPropByGrid;
         std::vector<std::vector<std::vector<std::int32_t>>> propToPropByGrid;
@@ -177,7 +180,7 @@ namespace Coordinator
         std::vector<std::uint8_t> enemyDefendsProp;
         std::vector<MilliFunds> siteMinDirectVehicleCost;
         std::vector<std::uint8_t> tmplAntiAirCapable;
-        std::vector<std::int32_t> heavyGroundEnemyCountByTmpl;
+        std::vector<MilliFunds> sortedDirectEnemyCaps;
         std::vector<std::int32_t> groundEnemyStrikersByTmpl;
         std::vector<std::vector<ScreenThreatStep>> screenThreatBySiteEnemy;
         std::vector<std::vector<FactoryCounterEntry>> factoryCounters;
@@ -454,8 +457,11 @@ namespace Coordinator
         if (it == m_captureSitePerTurnSurplus.end() || it->second <= 0)
             return 0;
         const std::int32_t activeProductionTurns = std::max<std::int32_t>(0, horizon - captureTurn - 1);
-        // Scale by remaining horizon share so capturing earlier earns proportionally more surplus.
-        return (it->second * activeProductionTurns) / std::max<std::int32_t>(1, horizon);
+        // Sum each future turn's remaining-horizon build share: sum_{k=1..A} k / H = A*(A+1) / (2*H).
+        const std::int64_t weightedTurns =
+            static_cast<std::int64_t>(activeProductionTurns) * (activeProductionTurns + 1);
+        return static_cast<MilliFunds>(
+            (static_cast<__int128>(it->second) * weightedTurns) / (2 * std::max<std::int32_t>(1, horizon)));
     }
 
     MilliFunds UnifiedProductionModel::combatBonusCaptureValue(TilePoint tile, std::int32_t ownTurn, std::int32_t horizon) const
@@ -908,12 +914,15 @@ namespace Coordinator
                 MilliFunds threatSum = 0;
                 std::int32_t threatCount = 0;
                 std::vector<double> stepThreatAvg(static_cast<std::size_t>(H), 0.0);
+                const bool hasDirectBuildable = std::ranges::any_of(ownBuildable, [&](int ti) {
+                    return m_input.templates[static_cast<std::size_t>(ti)].canMoveAndFire;
+                });
                 for (const int ti : ownBuildable)
                 {
                     const auto & tmpl = m_input.templates[static_cast<std::size_t>(ti)];
                     if (tmpl.cost <= 0 || tmpl.cost > maxTargetCost)
                         continue;
-                    if (!tmpl.canMoveAndFire && m_input.friendlyIndirectCount <= 0)
+                    if (!tmpl.canMoveAndFire && hasDirectBuildable && m_input.friendlyIndirectCount <= 0)
                         continue;
                     const double eStrike = ei < tmpl.enemyFirstStrikeVsMe.size()
                         ? tmpl.enemyFirstStrikeVsMe[ei] : 0.0;
@@ -1200,37 +1209,45 @@ namespace Coordinator
             fast->tmplAntiAirCapable[ti] = aa ? 1 : 0;
         }
 
+        for (const auto & enemy : m_input.enemies)
+        {
+            if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
+                (enemy.unitType & GameEnums::UnitType_Naval) == 0 &&
+                !enemy.canCapture && !enemy.isProjected)
+            {
+                fast->sortedDirectEnemyCaps.push_back(static_cast<MilliFunds>(std::llround(
+                    static_cast<double>(enemy.replacementCost) * (enemy.hp / UNIFIED_PROD_FULL_HP))));
+            }
+        }
+        std::ranges::sort(fast->sortedDirectEnemyCaps, std::greater<>{});
+        fast->minGroundScreenCost = 0;
+        for (const auto & tmpl : m_input.templates)
+        {
+            if (tmpl.cost > 0 && !tmpl.bypassesGroundDefense && (tmpl.unitType & GameEnums::UnitType_Naval) == 0 &&
+                (fast->minGroundScreenCost == 0 || tmpl.cost < fast->minGroundScreenCost))
+            {
+                fast->minGroundScreenCost = tmpl.cost;
+            }
+        }
         fast->liveDirectEnemyCap = m_input.enemyDirectCapital;
         if (fast->liveDirectEnemyCap <= 0)
         {
-            for (const auto & enemy : m_input.enemies)
-            {
-                if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
-                    !enemy.canCapture && !enemy.isProjected)
-                {
-                    fast->liveDirectEnemyCap += static_cast<MilliFunds>(std::llround(
-                        static_cast<double>(enemy.replacementCost) * (enemy.hp / UNIFIED_PROD_FULL_HP)));
-                }
-            }
+            for (const MilliFunds cap : fast->sortedDirectEnemyCaps)
+                fast->liveDirectEnemyCap += cap;
         }
-        fast->heavyGroundEnemyCountByTmpl.assign(tmplCount, 0);
         fast->groundEnemyStrikersByTmpl.assign(tmplCount, 0);
         for (std::size_t ti = 0; ti < tmplCount; ++ti)
         {
             const auto & tmpl = m_input.templates[ti];
-            std::int32_t heavy = 0;
             std::int32_t strikers = 0;
             for (const auto & enemy : m_input.enemies)
             {
-                if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen)
+                if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
+                    !(enemy.canCapture && enemy.replacementCost <= tmpl.cost) && enemy.spawnDelayTurns <= 0)
                 {
-                    if (!enemy.canCapture && enemy.replacementCost >= tmpl.cost * 2)
-                        ++heavy;
-                    if (!(enemy.canCapture && enemy.replacementCost <= tmpl.cost) && enemy.spawnDelayTurns <= 0)
-                        ++strikers;
+                    ++strikers;
                 }
             }
-            fast->heavyGroundEnemyCountByTmpl[ti] = heavy;
             fast->groundEnemyStrikersByTmpl[ti] = strikers;
         }
 
@@ -1313,8 +1330,13 @@ namespace Coordinator
                     }
                     if (sReachTurns >= UNIFIED_PROD_UNREACHABLE_TURNS || 1 + sReachTurns >= H)
                         continue;
-                    const MilliFunds siteBudget =
+                    const MilliFunds baseSiteBudget =
                         eSite.ownerAvailableFunds > 0 ? eSite.ownerAvailableFunds : m_input.nextTurnIncome;
+                    const MilliFunds netPerTurn = eSite.ownerNetPerTurnIncome > 0 ? eSite.ownerNetPerTurnIncome : 0;
+                    const MilliFunds siteBudget = baseSiteBudget +
+                        static_cast<MilliFunds>(std::max<std::int32_t>(0, sReachTurns - 1)) * netPerTurn;
+                    const MilliFunds counterOwnerIncome =
+                        eSite.ownerIncome > 0 ? eSite.ownerIncome : m_input.nextTurnIncome;
                     const std::int32_t ourCorridorTurns = siteToSiteAttackTurns(static_cast<int>(si), eSiteIdx, tmpl);
                     for (const int cti : eSite.buildableTemplateIndices)
                     {
@@ -1323,7 +1345,7 @@ namespace Coordinator
                         const bool withinEqualCost = ct.cost <= tmpl.cost;
                         const bool affordableHardCounter = ct.bypassesGroundDefense == tmpl.bypassesGroundDefense &&
                             ct.cost <= tmpl.cost * 2 &&
-                            m_input.nextTurnIncome > 0 && ct.cost <= m_input.nextTurnIncome;
+                            counterOwnerIncome > 0 && ct.cost <= counterOwnerIncome;
                         if (!ct.hasWeapons || !ct.canMoveAndFire || ct.canCapture || ct.cost <= 0 ||
                             (!withinEqualCost && !affordableHardCounter))
                             continue;
@@ -2113,8 +2135,16 @@ namespace Coordinator
             const std::int32_t mt = (m_fast && siteTmplBase + ei < m_fast->siteToEnemyMoveTurns.size())
                 ? m_fast->siteToEnemyMoveTurns[siteTmplBase + ei]
                 : moveTurnsSiteToEnemy(siteIdx, tmpl, ei);
-            const std::int32_t arriveTurn = spawnTurn + 1 + mt;
-            if (mt >= UNIFIED_PROD_UNREACHABLE_TURNS || arriveTurn >= horizon)
+            if (mt >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                continue;
+            // Mobile enemy strikers advance toward us while our screen advances toward them: meet at exact harmonic collision turn.
+            const std::int32_t eTurns = enemyAttackTurnsToTile(ei, m_input.sites[static_cast<std::size_t>(siteIdx)].tile);
+            const std::int32_t interceptTurns =
+                (eTurns > 0 && eTurns < UNIFIED_PROD_UNREACHABLE_TURNS && mt > 0)
+                ? std::max<std::int32_t>(1, (mt * eTurns + mt + eTurns - 1) / (mt + eTurns))
+                : mt;
+            const std::int32_t arriveTurn = spawnTurn + 1 + interceptTurns;
+            if (arriveTurn >= horizon)
                 continue;
 
             MilliFunds protectedThreat = ei < m_enemyPerTurnThreat.size() ? m_enemyPerTurnThreat[ei] : 0;
@@ -2241,42 +2271,90 @@ namespace Coordinator
             }
         }
         const std::int32_t totalScreenBodies = friendlyDirectVehicles + friendlyScreenBodies;
-        std::int32_t heavyGroundEnemyCount =
-            (m_fast && static_cast<std::size_t>(tmplIdx) < m_fast->heavyGroundEnemyCountByTmpl.size())
-            ? m_fast->heavyGroundEnemyCountByTmpl[static_cast<std::size_t>(tmplIdx)] : 0;
-        if (!m_fast)
+        std::int32_t directEnemyCount = 0;
+        MilliFunds simulEnemyDirectCap = 0;
+        if (m_fast && !m_fast->sortedDirectEnemyCaps.empty())
         {
+            directEnemyCount = static_cast<std::int32_t>(m_fast->sortedDirectEnemyCaps.size());
+            const std::int32_t capCount = m_totalFrontDirectSlots > 0
+                ? std::min(m_totalFrontDirectSlots, directEnemyCount)
+                : directEnemyCount;
+            for (std::int32_t k = 0; k < capCount; ++k)
+                simulEnemyDirectCap += m_fast->sortedDirectEnemyCaps[static_cast<std::size_t>(k)];
+        }
+        else if (!m_fast)
+        {
+            std::vector<MilliFunds> caps;
             for (const auto & enemy : m_input.enemies)
             {
                 if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
-                    !enemy.canCapture && enemy.replacementCost >= tmpl.cost * 2)
+                    (enemy.unitType & GameEnums::UnitType_Naval) == 0 &&
+                    !enemy.canCapture && !enemy.isProjected)
                 {
-                    ++heavyGroundEnemyCount;
+                    caps.push_back(static_cast<MilliFunds>(std::llround(
+                        static_cast<double>(enemy.replacementCost) * (enemy.hp / UNIFIED_PROD_FULL_HP))));
                 }
             }
+            if (!caps.empty())
+            {
+                std::ranges::sort(caps, std::greater<>{});
+                directEnemyCount = static_cast<std::int32_t>(caps.size());
+                const std::int32_t capCount = m_totalFrontDirectSlots > 0
+                    ? std::min(m_totalFrontDirectSlots, directEnemyCount)
+                    : directEnemyCount;
+                for (std::int32_t k = 0; k < capCount; ++k)
+                    simulEnemyDirectCap += caps[static_cast<std::size_t>(k)];
+            }
+            else if (liveDirectEnemyCap > 0)
+            {
+                directEnemyCount = std::max<std::int32_t>(1, m_input.enemyDirectCount);
+                simulEnemyDirectCap = liveDirectEnemyCap;
+            }
         }
+        else if (liveDirectEnemyCap > 0)
+        {
+            directEnemyCount = std::max<std::int32_t>(1, m_input.enemyDirectCount);
+            simulEnemyDirectCap = liveDirectEnemyCap;
+        }
+        const std::int32_t simulAttackers = m_totalFrontDirectSlots > 0
+            ? std::min(m_totalFrontDirectSlots, directEnemyCount)
+            : directEnemyCount;
+        const std::int32_t nextInd = friendlyIndirectCount + 1;
+        const std::int32_t reqDirectVehicles = m_totalFrontDirectSlots > 0
+            ? std::min(m_totalFrontDirectSlots, nextInd)
+            : nextInd;
+        const std::int32_t reqScreenBodies = m_totalFrontDirectSlots > 0
+            ? std::min(m_totalFrontDirectSlots, 2 * nextInd)
+            : (2 * nextInd);
         const std::size_t siteTmplEnemyBase =
             (static_cast<std::size_t>(siteIdx) * m_input.templates.size() + static_cast<std::size_t>(tmplIdx)) *
             m_input.enemies.size();
-        const MilliFunds directScreenAnchor = std::max(tmpl.cost * 2, liveDirectEnemyCap);
-        const MilliFunds fullScreenReq = static_cast<MilliFunds>(friendlyIndirectCount + 1) * directScreenAnchor;
-        // On narrow chokepoints (<= 2 front slots), sealing the choke with >= 2x indirect cost unlocks the 1st indirect.
-        const bool chokepointSealed = friendlyIndirectCount == 0 &&
-            m_totalFrontDirectSlots > 0 && m_totalFrontDirectSlots <= 2 &&
-            totalScreenBodies >= m_totalFrontDirectSlots &&
-            friendlyDirectVehicles >= 1 &&
-            friendlyDirectCapital >= tmpl.cost * 2;
-        // Against enemy armor costing >= 2x our indirect, up to 1 screened indirect per heavy enemy unlocks without dollar-for-dollar direct parity.
-        const bool heavyArmorScreened = friendlyIndirectCount < heavyGroundEnemyCount &&
-            friendlyDirectVehicles >= 1 &&
-            totalScreenBodies >= 2 * (friendlyIndirectCount + 1) &&
-            friendlyDirectCapital >= tmpl.cost * static_cast<MilliFunds>(friendlyIndirectCount + 1);
-        const bool openFieldScreened = friendlyDirectCapital > 0 &&
-            friendlyDirectVehicles >= friendlyIndirectCount + 1 &&
-            totalScreenBodies >= 2 * (friendlyIndirectCount + 1) &&
-            friendlyDirectCapital >= fullScreenReq;
+        // Screen holds E0 when frontage slots are plugged and either direct capital matches simultaneous E0 attackers or sacrificial screen bodies absorb E0.
+        const bool screenGeometryIntact =
+            friendlyDirectVehicles >= reqDirectVehicles &&
+            totalScreenBodies >= reqScreenBodies &&
+            friendlyDirectCapital >= tmpl.cost * static_cast<MilliFunds>(nextInd);
+        const std::int32_t reqWallBodies = m_totalFrontDirectSlots > 0
+            ? m_totalFrontDirectSlots : reqScreenBodies;
+        const bool hasDirectParity =
+            friendlyDirectCapital >= static_cast<MilliFunds>(nextInd) * simulEnemyDirectCap;
+        const bool hasBodyDepth = (totalScreenBodies - simulAttackers >= reqWallBodies);
         const bool indirectProtectedByScreen = !tmpl.canMoveAndFire && tmpl.maxRange > 1 &&
-            (chokepointSealed || heavyArmorScreened || openFieldScreened);
+            screenGeometryIntact && (hasDirectParity || hasBodyDepth);
+        MilliFunds minScreenUnitCost = (m_fast && m_fast->minGroundScreenCost > 0) ? m_fast->minGroundScreenCost : 0;
+        if (minScreenUnitCost <= 0)
+        {
+            for (const auto & t : m_input.templates)
+            {
+                if (t.cost > 0 && !t.bypassesGroundDefense && (t.unitType & GameEnums::UnitType_Naval) == 0 &&
+                    (minScreenUnitCost == 0 || t.cost < minScreenUnitCost))
+                {
+                    minScreenUnitCost = t.cost;
+                }
+            }
+            if (minScreenUnitCost <= 0)
+                minScreenUnitCost = tmpl.cost;
+        }
         CombatCacheKey combatKey;
         if (m_fast)
         {
@@ -2286,6 +2364,7 @@ namespace Coordinator
             combatKey.tmplIdx = tmplIdx;
             combatKey.spawnTurn = spawnTurn;
             combatKey.indirectScreened = indirectProtectedByScreen;
+            combatKey.effSacrificialBodies = (indirectProtectedByScreen && !hasDirectParity) ? totalScreenBodies : 0;
             combatKey.effDirectVehicles =
                 (isGroundDirect && friendlyDirectVehicles > m_totalFrontDirectSlots) ? friendlyDirectVehicles : 0;
             combatKey.effIndirectCap = (isIndirect && !tmpl.bypassesGroundDefense)
@@ -2307,6 +2386,7 @@ namespace Coordinator
         TilePoint curTile = m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
         double curHp = UNIFIED_PROD_FULL_HP;
         std::int32_t remAmmo = tmpl.maxAmmo > 0 ? tmpl.maxAmmo : horizon;
+        std::int32_t remScreenBodies = totalScreenBodies;
         bool firstTarget = true;
         std::int32_t targetsEngaged = 0;
         std::int32_t firstFireTurn = UNIFIED_PROD_UNREACHABLE_TURNS;
@@ -2320,6 +2400,7 @@ namespace Coordinator
             double bestRate = 0.0;
             double bestGain = 0.0;
             double bestAfterHp = curHp;
+            std::int32_t bestAfterScreenBodies = remScreenBodies;
             double bestClaimedFrac = 0.0;
             std::int32_t bestEndTurn = horizon;
             std::int32_t bestFireTurn = UNIFIED_PROD_UNREACHABLE_TURNS;
@@ -2405,19 +2486,33 @@ namespace Coordinator
                 double simEnemyHp = enemy.hp * remaining;
                 std::int32_t simTurn = fireTurn;
                 std::int32_t simAmmo = remAmmo;
+                std::int32_t simScreenBodies = remScreenBodies;
                 double targetGain = 0.0;
                 const bool openFieldMobile = !tmpl.canMoveAndFire && enemy.movementPoints > 0 &&
                     enemy.directAttackSlots > 1;
                 const auto & threatFromTurn = m_enemyThreatFromTurn[static_cast<std::size_t>(ei)];
-                // Unscreened indirects spending a setup turn absorb first strike before firing; ground screens block ground threats.
+                // Unscreened indirects spending a setup turn absorb first strike before firing; sacrificial screens absorb E0 attackers at body cost.
                 if (setupTurn > 0 && bestSq != INVALID_TILE)
                 {
+                    bool setupScreened = indirectProtectedByScreen;
+                    if (indirectProtectedByScreen && !hasDirectParity && simulAttackers > 0)
+                    {
+                        if (simScreenBodies - simulAttackers >= reqScreenBodies)
+                        {
+                            targetGain -= static_cast<double>(simulAttackers) * static_cast<double>(minScreenUnitCost);
+                            simScreenBodies -= simulAttackers;
+                        }
+                        else
+                        {
+                            setupScreened = false;
+                        }
+                    }
                     double bestAmbushLoss = 0.0;
                     double bestAmbushHpLoss = 0.0;
                     for (int ej = 0; ej < enemyCount; ++ej)
                     {
                         const auto & amb = m_input.enemies[static_cast<std::size_t>(ej)];
-                        if (indirectProtectedByScreen && !amb.bypassesGroundScreen && amb.maxRange <= 1)
+                        if (setupScreened && !amb.bypassesGroundScreen && amb.maxRange <= 1)
                             continue;
                         const double ambCov = static_cast<std::size_t>(ej) < coverage.size()
                             ? coverage[static_cast<std::size_t>(ej)] : 0.0;
@@ -2548,6 +2643,16 @@ namespace Coordinator
                     const double denialSaved = remThreatStream * (netProgressHp / UNIFIED_PROD_FULL_HP);
                     double ourCounterLoss = 0.0;
                     double retHp = 0.0;
+                    const bool needsFollowupEnemyTurn = afterEnemyHp > 0.0 && (!openFieldMobile || simTurn == fireTurn);
+                    const bool screenIntactNow = indirectProtectedByScreen &&
+                        (hasDirectParity || simScreenBodies - simulAttackers >= reqScreenBodies);
+                    if (indirectProtectedByScreen && !hasDirectParity && needsFollowupEnemyTurn &&
+                        !openFieldMobile && screenIntactNow &&
+                        !enemy.bypassesGroundScreen && enemy.maxRange <= 1 && simulAttackers > 0)
+                    {
+                        ourCounterLoss += static_cast<double>(simulAttackers) * static_cast<double>(minScreenUnitCost);
+                        simScreenBodies -= simulAttackers;
+                    }
                     if (tmpl.canMoveAndFire && afterEnemyHp > 0.0 && retDmg > 0.0)
                     {
                         const double scaledRet = retDmg * (afterEnemyHp / UNIFIED_PROD_FULL_HP);
@@ -2555,7 +2660,7 @@ namespace Coordinator
                         ourCounterLoss = (static_cast<double>(tmpl.cost) * retHp) / UNIFIED_PROD_FULL_HP;
                     }
                     else if (!tmpl.canMoveAndFire && afterEnemyHp > 0.0 && enemy.canMoveAndFire &&
-                             !(indirectProtectedByScreen && !enemy.bypassesGroundScreen && enemy.maxRange <= 1) &&
+                             !(screenIntactNow && !enemy.bypassesGroundScreen && enemy.maxRange <= 1) &&
                              bestSq != INVALID_TILE &&
                              (enemyAttackTurnsToTile(static_cast<std::size_t>(ei), bestSq) - enemy.spawnDelayTurns) <= 1)
                     {
@@ -2565,7 +2670,7 @@ namespace Coordinator
                         {
                             const double scaledStrike = eStrike * (afterEnemyHp / UNIFIED_PROD_FULL_HP);
                             retHp = std::min(simHp, scaledStrike / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                            ourCounterLoss = (static_cast<double>(tmpl.cost) * retHp) / UNIFIED_PROD_FULL_HP;
+                            ourCounterLoss += (static_cast<double>(tmpl.cost) * retHp) / UNIFIED_PROD_FULL_HP;
                         }
                     }
                     const double stepNet = enemyCapLoss + denialSaved - ourCounterLoss;
@@ -2603,6 +2708,7 @@ namespace Coordinator
                     bestRate = rate;
                     bestGain = targetGain;
                     bestAfterHp = simHp;
+                    bestAfterScreenBodies = simScreenBodies;
                     const double startEnemyHp = enemy.hp * remaining;
                     bestClaimedFrac = enemy.hp > 0.0
                         ? std::max(0.0, std::min(remaining, (startEnemyHp - minEnemyHpReached) / enemy.hp))
@@ -2631,6 +2737,7 @@ namespace Coordinator
             totalOffense += bestGain;
             curTurn = bestEndTurn;
             curHp = bestAfterHp;
+            remScreenBodies = bestAfterScreenBodies;
             remAmmo -= bestAmmoSpent;
             curTile = bestEngageSq != INVALID_TILE ? bestEngageSq
                                                    : m_input.enemies[static_cast<std::size_t>(bestEi)].tile;

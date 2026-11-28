@@ -537,6 +537,7 @@ namespace Coordinator
         std::vector<TilePoint> m_unownedFactories;
         std::vector<TilePoint> m_deliverableNeutralProperties;
         std::vector<TilePoint> m_enemyFactories;
+        std::vector<TilePoint> m_enemyCapperFactories;
         std::vector<TilePoint> m_friendlyFactories;
         std::vector<TilePoint> m_friendlyRepairSites;
         std::vector<OwnCapturableProperty> m_ownCapturableProperties;

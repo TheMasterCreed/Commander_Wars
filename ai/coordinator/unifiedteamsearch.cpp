@@ -816,6 +816,84 @@ namespace Coordinator
                         out.bestScore = score;
                         chosenOpt = opt;
                         bestEconEval = std::move(econEval);
+                        continue;
+                    }
+                    // If a Fire candidate targets an already-targeted enemy, also test placing it as finisher (and vice versa).
+                    const auto & triedCand = member.candidates[static_cast<std::size_t>(opt)];
+                    if (score.valid && triedCand.targetUnitId != NO_UNIT && work >= replayTariff)
+                    {
+                        std::vector<CombatFireOrder> revOrders = evaluator.buildDefaultFireOrders(trial);
+                        bool hasPartnerEdge = false;
+                        for (auto & fo : revOrders)
+                        {
+                            if (fo.first == member.engineUnitId || fo.second == member.engineUnitId)
+                            {
+                                std::swap(fo.first, fo.second);
+                                hasPartnerEdge = true;
+                            }
+                        }
+                        if (hasPartnerEdge)
+                        {
+                            ReplyPassEvaluation revEval;
+                            const auto revScore = evaluator.evaluate(trial, &out.bestScore, &revEval, revOrders, false);
+                            if (revScore.strictlyBetterThan(out.bestScore))
+                            {
+                                out.bestScore = revScore;
+                                chosenOpt = opt;
+                                bestEconEval = std::move(revEval);
+                                out.bestFireOrders = std::move(revOrders);
+                                continue;
+                            }
+                        }
+                    }
+                    // If a new Fire candidate fails (e.g. TargetAlreadyGone overkill), test dropping an earlier shooter on the same target.
+                    if (!score.valid && triedCand.targetUnitId != NO_UNIT && work >= replayTariff)
+                    {
+                        for (const auto & other : problem.actors())
+                        {
+                            const int oSlot = other.canonicalSlot;
+                            if (oSlot == slot || !unifiedCanChangeSlot(problem, other)) continue;
+                            const int oCur = out.bestTeam[static_cast<std::size_t>(oSlot)];
+                            if (oCur < 0 || oCur >= static_cast<int>(other.candidates.size())) continue;
+                            const auto & oCand = other.candidates[static_cast<std::size_t>(oCur)];
+                            if (oCand.targetUnitId != triedCand.targetUnitId) continue;
+                            int oNonFireOpt = NO_CANDIDATE;
+                            for (int k = 0; k < static_cast<int>(other.candidates.size()); ++k)
+                            {
+                                const auto & kc = other.candidates[static_cast<std::size_t>(k)];
+                                if (kc.plannable && kc.targetUnitId == NO_UNIT && kc.destination == oCand.destination &&
+                                    kc.destination != triedCand.destination)
+                                {
+                                    oNonFireOpt = k;
+                                    break;
+                                }
+                            }
+                            if (oNonFireOpt == NO_CANDIDATE)
+                            {
+                                const int wOpt = findInPlaceHoldOrCaptureCandidate(other);
+                                if (wOpt != NO_CANDIDATE &&
+                                    other.candidates[static_cast<std::size_t>(wOpt)].destination != triedCand.destination &&
+                                    !openRefinementDestinationTaken(problem, trial, oSlot,
+                                                                    other.candidates[static_cast<std::size_t>(wOpt)].destination))
+                                    oNonFireOpt = wOpt;
+                            }
+                            if (oNonFireOpt == NO_CANDIDATE) continue;
+                            std::vector<int> dropTrial = trial;
+                            dropTrial[static_cast<std::size_t>(oSlot)] = oNonFireOpt;
+                            if (!allowedByPrior(dropTrial)) continue;
+                            ReplyPassEvaluation dropEval;
+                            const auto dropScore = evaluator.evaluate(dropTrial, &out.bestScore, &dropEval);
+                            if (dropScore.strictlyBetterThan(out.bestScore))
+                            {
+                                out.bestTeam = std::move(dropTrial);
+                                out.bestScore = dropScore;
+                                bestEconEval = std::move(dropEval);
+                                trial = out.bestTeam;
+                                chosenOpt = opt;
+                                sweepChanged = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 if (chosenOpt != currentOpt)
@@ -922,17 +1000,50 @@ namespace Coordinator
                         blockedAdvanceOpts.push_back(rankedBlocked[bi].second);
                 }
             }
+            // Test Capture and Fire before blocked WAIT advances so winning a vacated tile does not skip firing from it.
+            std::vector<int> pairOptsA;
+            pairOptsA.reserve(actorA.candidates.size());
             for (int optA = 0; optA < static_cast<int>(actorA.candidates.size()); ++optA)
+            {
+                const auto & c = actorA.candidates[static_cast<std::size_t>(optA)];
+                if (c.plannable && (c.capture.has_value() || c.targetUnitId != NO_UNIT))
+                    pairOptsA.push_back(optA);
+            }
+            for (const int optA : blockedAdvanceOpts)
+            {
+                if (std::ranges::find(pairOptsA, optA) == pairOptsA.end())
+                    pairOptsA.push_back(optA);
+            }
+            for (const int optA : pairOptsA)
             {
                 if (optA == out.bestTeam[static_cast<std::size_t>(slotA)]) continue;
                 if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
                 const auto & candA = actorA.candidates[static_cast<std::size_t>(optA)];
                 if (!candA.plannable) continue;
-                if (!candA.capture && candA.targetUnitId == NO_UNIT &&
-                    std::ranges::find(blockedAdvanceOpts, optA) == blockedAdvanceOpts.end())
-                    continue;
                 const int slotB = occupantSlotAt(candA.destination, slotA);
-                if (slotB < 0 || !unifiedCanChangeSlot(problem, problem.actors()[static_cast<std::size_t>(slotB)]))
+                if (slotB < 0)
+                {
+                    if ((candA.capture.has_value() || candA.targetUnitId != NO_UNIT) &&
+                        !openRefinementDestinationTaken(problem, out.bestTeam, slotA, candA.destination))
+                    {
+                        std::vector<int> soloTrial = out.bestTeam;
+                        soloTrial[static_cast<std::size_t>(slotA)] = optA;
+                        if (allowedByPrior(soloTrial))
+                        {
+                            ReplyPassEvaluation econEval;
+                            const auto score = evaluator.evaluate(soloTrial, &out.bestScore, &econEval);
+                            if (score.strictlyBetterThan(out.bestScore))
+                            {
+                                out.bestTeam = std::move(soloTrial);
+                                out.bestScore = score;
+                                bestEconEval = std::move(econEval);
+                                ++out.pairImprovements;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (!unifiedCanChangeSlot(problem, problem.actors()[static_cast<std::size_t>(slotB)]))
                     continue;
                 const auto & actorB = problem.actors()[static_cast<std::size_t>(slotB)];
                 std::vector<int> partnerOpts;
@@ -2172,10 +2283,118 @@ namespace Coordinator
             }
         }
 
-        // Value-kept multi-attacker fire-order pass: test every focus-fire sequence under the Section 13 ranking key.
-        out.bestFireOrders = evaluator.buildDefaultFireOrders(out.bestTeam);
+        // Post-pair polish sweep: let units that moved onto vacated or cleared tiles upgrade WAIT to Fire/Capture.
+        if (out.pairImprovements > 0 && evaluator.evalCount() < maxEvals && work >= replayTariff)
+        {
+            for (const int slot : order)
+            {
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
+                const auto & member = problem.actors()[static_cast<std::size_t>(slot)];
+                const int currentOpt = out.bestTeam[static_cast<std::size_t>(slot)];
+                const std::vector<int> candidates = shortlistForActor(member, slot, currentOpt, fullFireCap, fullPosCap);
+                std::vector<int> trial = out.bestTeam;
+                int chosenOpt = currentOpt;
+                for (const int opt : candidates)
+                {
+                    if (opt == currentOpt || evaluator.evalCount() >= maxEvals || work < replayTariff) continue;
+                    trial[static_cast<std::size_t>(slot)] = opt;
+                    if (!allowedByPrior(trial)) continue;
+                    ReplyPassEvaluation econEval;
+                    const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval);
+                    if (score.strictlyBetterThan(out.bestScore))
+                    {
+                        out.bestScore = score;
+                        chosenOpt = opt;
+                        bestEconEval = std::move(econEval);
+                    }
+                }
+                if (chosenOpt != currentOpt)
+                    out.bestTeam[static_cast<std::size_t>(slot)] = chosenOpt;
+            }
+        }
+
+        // Value-kept multi-attacker fire-order pass: test every focus-fire sequence and redundant-shooter drop under Section 13.
+        const std::vector<CombatFireOrder> defaultFinalOrders = evaluator.buildDefaultFireOrders(out.bestTeam);
+        if (out.bestFireOrders.empty())
+        {
+            out.bestFireOrders = defaultFinalOrders;
+        }
+        else if (out.bestFireOrders != defaultFinalOrders && work >= replayTariff)
+        {
+            ReplyPassEvaluation customEval;
+            const auto customScore = evaluator.evaluate(out.bestTeam, nullptr, &customEval, out.bestFireOrders, false);
+            ReplyPassEvaluation defEval;
+            const auto defScore = evaluator.evaluate(out.bestTeam, nullptr, &defEval, defaultFinalOrders, false);
+            if (!customScore.valid || (defScore.valid && !customScore.strictlyBetterThan(defScore)))
+            {
+                out.bestFireOrders = defaultFinalOrders;
+                if (defScore.valid)
+                {
+                    out.bestScore = defScore;
+                    bestEconEval = std::move(defEval);
+                }
+            }
+            else
+            {
+                out.bestScore = customScore;
+                bestEconEval = std::move(customEval);
+            }
+        }
         if (!out.bestFireOrders.empty() && work >= replayTariff)
         {
+            const auto findActorSlotById = [&](int engineId) -> int {
+                for (const auto & m : problem.actors())
+                    if (m.engineUnitId == engineId) return m.canonicalSlot;
+                return -1;
+            };
+            bool droppedRedundant = true;
+            while (droppedRedundant && !out.bestFireOrders.empty() && work >= replayTariff)
+            {
+                droppedRedundant = false;
+                for (const auto & fo : out.bestFireOrders)
+                {
+                    for (const int dropId : {fo.first, fo.second})
+                    {
+                        if (work < replayTariff) break;
+                        const int dropSlot = findActorSlotById(dropId);
+                        if (dropSlot < 0 || !unifiedCanChangeSlot(problem, problem.actors()[static_cast<std::size_t>(dropSlot)]))
+                            continue;
+                        const auto & member = problem.actors()[static_cast<std::size_t>(dropSlot)];
+                        const int curOpt = out.bestTeam[static_cast<std::size_t>(dropSlot)];
+                        const auto & curCand = member.candidates[static_cast<std::size_t>(curOpt)];
+                        int nonFireOpt = NO_CANDIDATE;
+                        for (int k = 0; k < static_cast<int>(member.candidates.size()); ++k)
+                        {
+                            const auto & kc = member.candidates[static_cast<std::size_t>(k)];
+                            if (kc.plannable && kc.targetUnitId == NO_UNIT && kc.destination == curCand.destination)
+                            {
+                                nonFireOpt = k;
+                                break;
+                            }
+                        }
+                        if (nonFireOpt == NO_CANDIDATE)
+                            nonFireOpt = findInPlaceHoldOrCaptureCandidate(member);
+                        if (nonFireOpt == NO_CANDIDATE || nonFireOpt == curOpt)
+                            continue;
+                        std::vector<int> trial = out.bestTeam;
+                        trial[static_cast<std::size_t>(dropSlot)] = nonFireOpt;
+                        if (!allowedByPrior(trial)) continue;
+                        const auto trialOrders = evaluator.buildDefaultFireOrders(trial);
+                        ReplyPassEvaluation econEval;
+                        const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval, trialOrders);
+                        if (score.strictlyBetterThan(out.bestScore))
+                        {
+                            out.bestTeam = std::move(trial);
+                            out.bestFireOrders = trialOrders;
+                            out.bestScore = score;
+                            bestEconEval = std::move(econEval);
+                            droppedRedundant = true;
+                            break;
+                        }
+                    }
+                    if (droppedRedundant) break;
+                }
+            }
             for (std::size_t i = 0; i < out.bestFireOrders.size(); ++i)
             {
                 if (work < replayTariff) break;

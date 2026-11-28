@@ -96,6 +96,8 @@ namespace Coordinator
         QString buildingId;
         std::vector<int> buildableTemplateIndices;
         MilliFunds ownerAvailableFunds{0};
+        MilliFunds ownerIncome{0};
+        MilliFunds ownerNetPerTurnIncome{0};
         std::int32_t defenseStars{UNIFIED_PROD_DEFAULT_SITE_DEFENSE_STARS};
         // Indexed by friendly knowledgeUnitIndex when populated for enemy sites.
         std::vector<int> enemyCounterTemplateIndices;
