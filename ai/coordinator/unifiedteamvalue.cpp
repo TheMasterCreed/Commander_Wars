@@ -3215,10 +3215,9 @@ namespace Coordinator
                 capperArriveTurns = minArrive;
                 if (nearUnblockedEnemyFactory)
                 {
+                    // Only on-station combat cover (within 1 turn of movement) can escort a capture inside an enemy factory ring.
                     const bool escortedAtArrival = std::ranges::any_of(coverUnits, [&](const CaptureCoverActor & fc) {
-                        const int mb = fc.strikeRange > 1
-                            ? (capperArriveTurns > 1 ? (capperArriveTurns - 1) * fc.rawMove : 0)
-                            : std::max(1, capperArriveTurns) * fc.rawMove;
+                        const int mb = fc.strikeRange > 1 ? 0 : fc.rawMove;
                         if (fc.strikeRange > 1)
                         {
                             const int capGrid = (m_sampleCapperKi >= 0 && m_sampleCapperKi < static_cast<int>(m_local.units.size()))
@@ -3296,15 +3295,13 @@ namespace Coordinator
                         continue;
                     if (!activeCapper[n])
                     {
-                        effFc.moveBudget = effFc.strikeRange > 1
-                            ? (capperArriveTurns > 1 ? (capperArriveTurns - 1) * effFc.rawMove : 0)
-                            : std::max(1, capperArriveTurns) * effFc.rawMove;
+                        effFc.moveBudget = effFc.strikeRange > 1 ? 0 : effFc.rawMove;
                     }
                     const auto afterD = defenderHpAfterCover(effFc, d, tile, occEnemyGen, occFriendlyGen);
                     if (!afterD.has_value())
                         continue;
                     usedCover[ci] = 1;
-                    if (!activeCapper[n] || *afterD <= 0.0)
+                    if (*afterD <= 0.0)
                     {
                         eliminatedByCover = true;
                     }
