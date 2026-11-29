@@ -35,6 +35,7 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_UNREACHABLE_COST = std::numeric_limits<std::int32_t>::max() / 4;
     inline constexpr std::size_t UNIFIED_OPEN_SITE_MASK_BITS = 64;
     inline constexpr double UNIFIED_HP_STEPS_DOUBLE = 10.0;
+    inline constexpr std::size_t UNIFIED_MAX_FRONT_ANCHORS = 3;
 
     struct UnifiedTeamScore
     {
@@ -43,6 +44,8 @@ namespace Coordinator
             TerminalClass::ForcedLoss, std::numeric_limits<int>::min(),
             std::numeric_limits<int>::min(), std::numeric_limits<MilliFunds>::min()};
         MilliFunds worstEconomicValue{std::numeric_limits<MilliFunds>::min()};
+        // Prefer preserving in-progress captures over canceling them on exact-MilliFund ties.
+        std::int32_t abandonedCapturePoints{0};
         // Negative path cost sum breaks exact-MilliFund ties beyond ETA >= H.
         std::int64_t geodesicProgress{std::numeric_limits<std::int64_t>::min()};
         MilliFunds realizedMaterial{0};
@@ -57,7 +60,7 @@ namespace Coordinator
 
         auto rankingKey() const
         {
-            return std::tuple{std::get<0>(worstHqRank), worstEconomicValue, geodesicProgress};
+            return std::tuple{std::get<0>(worstHqRank), worstEconomicValue, -abandonedCapturePoints, geodesicProgress};
         }
 
         bool strictlyBetterThan(const UnifiedTeamScore & other) const
@@ -92,10 +95,25 @@ namespace Coordinator
         const CombatTerrain & local, std::span<const int> choices);
 
 
+    struct VacateRetaliationStrike
+    {
+        int attackerKi{NO_UNIT};
+        TilePoint firingTile{INVALID_TILE};
+        MilliFunds netGain{0};
+    };
+
+    struct VacateRetaliationResult
+    {
+        MilliFunds totalLoss{0};
+        std::vector<int> kills;
+        std::vector<VacateRetaliationStrike> strikes;
+    };
+
     struct F1RetaliationResult
     {
         MilliFunds total{0};
         MilliFunds minimaxTotal{0};
+        MilliFunds shotsMinimaxTotal{0};
         std::map<int, double> enemyAfterF1;
         std::vector<int> usedFriendlies;
         std::map<int, TilePoint> friendlyNextPos;
@@ -120,6 +138,10 @@ namespace Coordinator
         static int pawnTravelGrid(const CombatPawn & pawn);
 
         std::span<const TilePoint> enemyPositionsFor(int ki) const;
+
+        std::span<const TilePoint> alternateFrontAnchorsFor(int ki) const;
+
+        std::vector<TilePoint> liveEnemyPositionsFor(int ki, std::span<const int> choices) const;
 
         int enemyPathDistance(int ki, TilePoint dest) const;
 
@@ -146,96 +168,14 @@ namespace Coordinator
 
         int attackRingPathCostPublic(int ki, TilePoint from, TilePoint target, int minR, int maxR) const;
 
-        int indirectScreenContactCount(int ownKi, TilePoint ownPos, std::span<const int> choices = {}) const
-        {
-            const auto [minR, maxR] = unitAttackRange(ownKi);
-            if (minR <= 1 || maxR < minR || m_enemyPositions.empty() ||
-                !m_local.grids.empty() &&
-                    (ownPos.x < 0 || ownPos.x >= m_local.width || ownPos.y < 0 || ownPos.y >= m_local.height))
-                return 0;
-            const auto minEnemyManh = [&](TilePoint t) {
-                int best = std::numeric_limits<int>::max();
-                for (const TilePoint ep : m_enemyPositions)
-                    best = std::min(best, manhattanDistance(t, ep));
-                return best;
-            };
-            const int ownEnemyManh = minEnemyManh(ownPos);
-            int bestCovered = 0;
-            const auto scoreScreener = [&](int sKi, TilePoint sPos) {
-                if (sKi == ownKi || sPos == INVALID_TILE || sPos == ownPos)
-                    return;
-                const auto [sMinR, sMaxR] = unitAttackRange(sKi);
-                (void)sMaxR;
-                if (sMinR > 1)
-                    return;
-                const int sEnemyManh = minEnemyManh(sPos);
-                if (sEnemyManh >= ownEnemyManh)
-                    return;
-                for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                {
-                    const StepVector step = entryStep(dir);
-                    const TilePoint adj{sPos.x + step.dx, sPos.y + step.dy};
-                    if (adj.x < 0 || adj.x >= m_local.width || adj.y < 0 || adj.y >= m_local.height)
-                        continue;
-                    if (minEnemyManh(adj) <= sEnemyManh && manhattanDistance(ownPos, adj) < minR)
-                        return;
-                }
-                const int reachAhead = maxR - minR + 1;
-                int covered = 0;
-                for (int dy = -reachAhead; dy <= reachAhead; ++dy)
-                {
-                    for (int dx = -reachAhead; dx <= reachAhead; ++dx)
-                    {
-                        if (std::abs(dx) + std::abs(dy) == 0 || std::abs(dx) + std::abs(dy) > reachAhead)
-                            continue;
-                        const TilePoint q{sPos.x + dx, sPos.y + dy};
-                        if (q.x < 0 || q.x >= m_local.width || q.y < 0 || q.y >= m_local.height)
-                            continue;
-                        if (minEnemyManh(q) > sEnemyManh)
-                            continue;
-                        const int d = manhattanDistance(ownPos, q);
-                        if (d >= minR && d <= maxR)
-                            ++covered;
-                    }
-                }
-                bestCovered = std::max(bestCovered, covered);
-            };
-            if (!choices.empty())
-            {
-                std::vector<std::uint8_t> seenActor(m_local.units.size(), 0);
-                for (const auto & m : m_problem.actors())
-                {
-                    if (m.knowledgeUnitIndex >= 0 && m.knowledgeUnitIndex < static_cast<int>(seenActor.size()))
-                        seenActor[static_cast<std::size_t>(m.knowledgeUnitIndex)] = 1;
-                    if (m.canonicalSlot < 0 || m.canonicalSlot >= static_cast<int>(choices.size()))
-                        continue;
-                    const int opt = choices[static_cast<std::size_t>(m.canonicalSlot)];
-                    if (opt < 0 || opt >= static_cast<int>(m.candidates.size()))
-                        continue;
-                    scoreScreener(m.knowledgeUnitIndex, m.candidates[static_cast<std::size_t>(opt)].destination);
-                }
-                for (int uKi = 0; uKi < static_cast<int>(m_local.units.size()); ++uKi)
-                {
-                    if (seenActor[static_cast<std::size_t>(uKi)] != 0)
-                        continue;
-                    const auto & fp = m_local.units[static_cast<std::size_t>(uKi)];
-                    if (fp.present && !fp.enemy)
-                        scoreScreener(uKi, fp.tile);
-                }
-            }
-            else
-            {
-                for (int uKi = 0; uKi < static_cast<int>(m_local.units.size()); ++uKi)
-                {
-                    const auto & fp = m_local.units[static_cast<std::size_t>(uKi)];
-                    if (fp.present && !fp.enemy)
-                        scoreScreener(uKi, fp.tile);
-                }
-            }
-            return bestCovered;
-        }
+        int indirectScreenContactCount(int ownKi, TilePoint ownPos, std::span<const int> choices = {}) const;
 
-        bool isJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR) const;
+        bool isJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR,
+                                          std::span<const int> choices = {}) const;
+
+        bool indirectCoversMeleeSquares(int fcKi, TilePoint indirectPos, int moveBudget, int minR, int maxR,
+                                        TilePoint defendedTile, std::uint8_t adjMask,
+                                        std::uint32_t occEnemyGen = 0) const;
 
         bool canExertZocOn(int blockerKi, int moverKi) const;
 
@@ -384,7 +324,10 @@ namespace Coordinator
         void precomputeWeaponTables();
 
         // Prices E0 direct retaliation unlocked when an enemy blocker vacates or dies adjacent to our unit.
-        std::pair<MilliFunds, std::vector<int>> computeVacateRetaliationLoss(const ReplyPassEvaluation & eval) const;
+        VacateRetaliationResult computeVacateRetaliationLoss(
+            const ReplyPassEvaluation & eval, std::span<const int> deterredShooters = {}) const;
+
+        std::vector<std::uint8_t> killedEnemiesInChoices(std::span<const int> choices) const;
 
         // Prices E1 follow-up loss for trapped units with conserved 1-action-per-enemy capacity.
         MilliFunds computeFollowupTrapLoss(const ReplyPassEvaluation & eval,
@@ -426,12 +369,18 @@ namespace Coordinator
 
         // Credits surviving second-line units ready to retaliate on F1 against E0 firing tiles.
         F1RetaliationResult computeF1RetaliationValue(
-            const ReplyPassEvaluation & eval, std::span<const int> vacateKills = {}) const;
+            const ReplyPassEvaluation & eval, std::span<const int> vacateKills = {},
+            std::span<const VacateRetaliationStrike> vacateStrikes = {}) const;
 
         // Prices embodied forward-deployment capital and smooth 1..9 HP repair tempo directly in MilliFunds.
         MilliFunds computeRepairValue(const ReplyPassEvaluation & eval,
                                       std::span<const int> vacateKills = {},
                                       std::span<const int> deterredShooters = {}) const;
+
+        // Prices conserved repair-pad and repair-fund capital on zero-production predeployed maps.
+        MilliFunds computeZeroFactoryRepairPropertyValue(const ReplyPassEvaluation & eval,
+                                                         std::span<const int> vacateKills = {},
+                                                         std::span<const int> deterredShooters = {}) const;
 
         struct OwnCapturableProperty
         {
@@ -540,6 +489,7 @@ namespace Coordinator
         std::vector<TilePoint> m_enemyCapperFactories;
         std::vector<TilePoint> m_friendlyFactories;
         std::vector<TilePoint> m_friendlyRepairSites;
+        bool m_zeroFactoryRepairMode{false};
         std::vector<OwnCapturableProperty> m_ownCapturableProperties;
         std::vector<ForwardEnemySummary> m_forwardEnemies;
         struct BreakableProfile
@@ -552,6 +502,7 @@ namespace Coordinator
         };
 
         std::map<int, std::vector<TilePoint>> m_targetableEnemiesByKi;
+        std::map<int, std::vector<TilePoint>> m_alternateFrontAnchorsByKi;
         std::map<std::tuple<int, int, int, std::vector<int>>, std::vector<std::int32_t>> m_enemyPathDistByTargetSet;
         std::map<int, const std::vector<std::int32_t> *> m_enemyPathDistByKi;
         std::map<int, std::vector<std::int32_t>> m_factoryPathDistByGrid;

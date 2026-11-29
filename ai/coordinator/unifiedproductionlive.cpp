@@ -1094,19 +1094,19 @@ namespace Coordinator
             for (const auto & ord : ePlan0.orders)
                 appendProjectedEnemy(ord.unitId, ord.tile, ord.cost, ord.survivingCapital, 0);
 
-            ProductionModelInput eInp1 = std::move(eInp);
-            const MilliFunds eWave1Budget = std::max<MilliFunds>(0, ePlan0.remainingFunds + eIncome - eInp1.nextTurnRepairBill);
-            eInp1.currentFunds = eWave1Budget;
-            eInp1.nextTurnRepairBill = 0;
-            eModel0.carryPurchasesForward(eInp1, ePlan0);
             std::optional<UnifiedProductionModel> eModel1;
             ProductionPlan ePlan1;
-            if (eWave1Budget > 0 && eInp1.horizonTurns > 1)
+            const MilliFunds eWave1Budget = std::max<MilliFunds>(0, ePlan0.remainingFunds + eIncome - eInp.nextTurnRepairBill);
+            // Only plan Wave-1 enemy builds when block-denial needs occupied enemy sites; never inject speculative Wave-1 spawns as kill targets.
+            if (computeEnemyBlockDenial && eWave1Budget > 0 && eInp.horizonTurns > 1 &&
+                openWave0Tiles.size() < allEnemyTiles.size())
             {
+                ProductionModelInput eInp1 = std::move(eInp);
+                eInp1.currentFunds = eWave1Budget;
+                eInp1.nextTurnRepairBill = 0;
+                eModel0.carryPurchasesForward(eInp1, ePlan0);
                 eModel1.emplace(eInp1);
                 ePlan1 = eModel1->planBuilds(allEnemyTiles, eWave1Budget);
-                for (const auto & ord : ePlan1.orders)
-                    appendProjectedEnemy(ord.unitId, ord.tile, ord.cost, ord.survivingCapital, 1);
             }
             const std::int32_t blockHorizon = std::max<std::int32_t>(1, input.horizonTurns);
             if (computeEnemyBlockDenial)

@@ -35,6 +35,8 @@ namespace Coordinator
         // Player::calcIncome pays a multi tile building once per covered tile.
         qint32 coveredTileCount{1};
         qint32 incomePerTurn{0};
+        // Pre-zeroed building income retained for zero-factory repair-fund valuation.
+        qint32 rawIncomePerTurn{0};
         bool capturable{false};
         ObjectiveKind objective{ObjectiveKind::None};
         bool canProduce{false};

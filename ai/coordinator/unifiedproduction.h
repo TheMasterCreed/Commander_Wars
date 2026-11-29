@@ -260,6 +260,13 @@ namespace Coordinator
 
         enum class ProductionRole { None, Capture, Combat, Screen };
 
+        struct ClaimedEnemyCoverage
+        {
+            std::size_t enemyIdx{0};
+            double frac{0.0};
+            std::int32_t stopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+        };
+
         struct CandidateScore
         {
             int templateIndex{-1};
@@ -271,14 +278,14 @@ namespace Coordinator
             MilliFunds combatGain{0};
             MilliFunds screenGain{0};
             std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
-            std::vector<std::pair<std::size_t, double>> claimedCoverage;
+            std::vector<ClaimedEnemyCoverage> claimedCoverage;
         };
 
         struct CombatEvalResult
         {
             MilliFunds gain{0};
             std::int32_t firstFireTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
-            std::vector<std::pair<std::size_t, double>> claimedCoverage;
+            std::vector<ClaimedEnemyCoverage> claimedCoverage;
         };
 
         static bool tileEnterable(const MobilityCostGrid & grid, TilePoint t);
@@ -295,6 +302,8 @@ namespace Coordinator
         bool siteBuildsOnlyAir(int siteIdx) const;
 
         std::int32_t siteMinArrival(int siteIdx) const;
+
+        std::int32_t siteMinCaptureArrival(int siteIdx) const;
 
         std::vector<std::int32_t> buildClaimedTurns(std::span<const std::int32_t> overrideTurns) const;
 
@@ -331,7 +340,8 @@ namespace Coordinator
         // Traces one newly built capper sequentially over remaining horizon and optionally updates claimedTurns.
         MilliFunds evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,
                                       std::int32_t friendlyCapperCount,
-                                      std::vector<std::int32_t> & claims) const;
+                                      std::vector<std::int32_t> & claims,
+                                      bool hasDirectArmor = true) const;
 
         // Exact first-strike body absorption when screening uncovered friendly direct combat units.
         MilliFunds evaluateScreenGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -339,8 +349,9 @@ namespace Coordinator
                                       std::int32_t friendlyIndirectCount,
                                       std::int32_t friendlyScreenBodies) const;
 
-        bool allLiveEnemiesCovered(std::span<const double> coverage) const;
+        static double enemyRemainingShare(const ProductionEnemyUnit & enemy, double cov);
 
+        MilliFunds scheduledIncomeForWave(std::int32_t wave, std::span<const std::int32_t> claims) const;
 
         bool templateAntiAirCapable(int tmplIdx) const;
 
@@ -349,10 +360,12 @@ namespace Coordinator
             int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
             MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
             std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
-            std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital) const;
+            std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
+            std::span<const std::int32_t> threatStopTurns = {}) const;
 
-        void applyClaimedCoverage(int tmplIdx, std::span<const std::pair<std::size_t, double>> claimed,
-                                  std::vector<double> & coverage) const;
+        void applyClaimedCoverage(int tmplIdx, std::span<const ClaimedEnemyCoverage> claimed,
+                                  std::vector<double> & coverage,
+                                  std::vector<std::int32_t> & threatStopTurns) const;
 
         CandidateScore scoreSiteTemplate(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                          std::span<const double> coverage,
@@ -363,7 +376,8 @@ namespace Coordinator
                                          ScreenInventory screens,
                                          std::int32_t friendlyIndirectCount,
                                          std::int32_t friendlyCapperCount, bool commitClaims,
-                                         MilliFunds friendlyAntiAirCapital = -1) const;
+                                         MilliFunds friendlyAntiAirCapital = -1,
+                                         std::span<const std::int32_t> threatStopTurns = {}) const;
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                 std::span<const double> coverage,
@@ -374,7 +388,8 @@ namespace Coordinator
                                                 ScreenInventory screens,
                                                 std::int32_t friendlyIndirectCount,
                                                 std::int32_t friendlyCapperCount,
-                                                MilliFunds friendlyAntiAirCapital) const;
+                                                MilliFunds friendlyAntiAirCapital,
+                                                std::span<const std::int32_t> threatStopTurns = {}) const;
 
         struct GreedyTurnOutcome
         {
@@ -389,6 +404,7 @@ namespace Coordinator
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
             MilliFunds antiAirCapital{0};
+            std::vector<std::int32_t> threatStopTurns;
         };
 
         void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc) const;
@@ -404,7 +420,13 @@ namespace Coordinator
                                                    ScreenInventory screens,
                                                    std::int32_t friendlyIndirectCount,
                                                    std::int32_t friendlyCapperCount,
-                                                   MilliFunds friendlyAntiAirCapital = -1) const;
+                                                   MilliFunds friendlyAntiAirCapital = -1,
+                                                   bool trySeeds = true,
+                                                   std::vector<std::int32_t> threatStopTurns = {}) const;
+
+        MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
+                                           const GreedyTurnOutcome & postWave,
+                                           std::int32_t nextWave) const;
 
         MilliFunds evaluateTomorrowBest(std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
                                         const std::vector<double> & coverage,
@@ -415,7 +437,9 @@ namespace Coordinator
                                         ScreenInventory screens,
                                         std::int32_t friendlyIndirectCount,
                                         std::int32_t friendlyCapperCount,
-                                        MilliFunds friendlyAntiAirCapital = -1) const;
+                                        MilliFunds friendlyAntiAirCapital = -1,
+                                        std::int32_t startWave = 1,
+                                        const std::vector<std::int32_t> & threatStopTurns = {}) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;
@@ -437,6 +461,7 @@ namespace Coordinator
 
         struct TomorrowCacheKey
         {
+            std::int32_t startWave{1};
             std::int32_t siteCount{0};
             int firstSite{-1};
             MilliFunds tomorrowFunds{0};
@@ -450,6 +475,7 @@ namespace Coordinator
             MilliFunds antiAirCapital{0};
             std::vector<std::int32_t> quantizedCoverage;
             std::vector<std::int32_t> claims;
+            std::vector<std::int32_t> threatStopTurns;
             auto operator<=>(const TomorrowCacheKey &) const = default;
         };
 

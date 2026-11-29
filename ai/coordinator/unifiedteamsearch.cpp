@@ -562,30 +562,44 @@ namespace Coordinator
             const auto [uMinR, uMaxR] = evaluator.unitRangePublic(ki);
             const bool indirectActor = member.stockRow == NO_STOCK_ROW && uMinR > 1;
             const auto actorEnemies = evaluator.enemyPositionsFor(ki);
+            const std::vector<TilePoint> liveActorEnemies = evaluator.liveEnemyPositionsFor(ki, out.bestTeam);
+            const bool hasDeadF0Enemies = !liveActorEnemies.empty() && liveActorEnemies.size() < actorEnemies.size();
             const auto posRank = [&](int opt) {
                 const auto & c = member.candidates[static_cast<std::size_t>(opt)];
                 const int offFactory =
                     std::ranges::find(friendlyFactories, c.destination) == friendlyFactories.end() ? 1 : 0;
                 int inRing = 0;
                 int screenContacts = 0;
-                if (indirectActor && !actorEnemies.empty())
+                if (indirectActor && !liveActorEnemies.empty())
                 {
-                    const bool ring = std::ranges::any_of(actorEnemies, [&](TilePoint e) {
+                    const bool ring = std::ranges::any_of(liveActorEnemies, [&](TilePoint e) {
                         const int d = manhattanDistance(c.destination, e);
                         return d >= uMinR && d <= uMaxR;
                     });
-                    const bool jammed = evaluator.isJammedInReachableBlindSpot(ki, c.destination, uMinR);
+                    const bool jammed = evaluator.isJammedInReachableBlindSpot(ki, c.destination, uMinR, out.bestTeam);
                     inRing = jammed ? -1 : (ring ? 1 : 0);
                     if (!jammed)
-                        screenContacts = evaluator.indirectScreenContactCount(ki, c.destination);
+                        screenContacts = evaluator.indirectScreenContactCount(ki, c.destination, out.bestTeam);
                 }
                 int minDist = 0;
                 if (member.stockRow == NO_STOCK_ROW)
                 {
                     if (!actorEnemies.empty())
+                    {
                         minDist = evaluator.enemyPathDistance(ki, c.destination);
+                        if (indirectActor && hasDeadF0Enemies && minDist == 0)
+                        {
+                            int liveMin = UNIFIED_UNREACHABLE_COST;
+                            for (const TilePoint e : liveActorEnemies)
+                                liveMin = std::min(liveMin, evaluator.attackRingPathCostPublic(ki, c.destination, e, uMinR, uMaxR));
+                            if (liveMin < UNIFIED_UNREACHABLE_COST)
+                                minDist = liveMin;
+                        }
+                    }
                     else if (!unownedProps.empty())
+                    {
                         minDist = evaluator.combatObjectivePathDistance(ki, c.destination);
+                    }
                 }
                 else if (!unownedProps.empty())
                 {
@@ -684,64 +698,190 @@ namespace Coordinator
                 if (bestRepairOpt != NO_CANDIDATE)
                     addOpt(bestRepairOpt);
             }
-            if (member.stockRow == NO_STOCK_ROW && uMinR <= 1 && !safePositionals.empty() &&
-                !bestEconEval.shots.empty() && ki >= 0 && ki < static_cast<int>(local.units.size()))
+            if (member.stockRow == NO_STOCK_ROW && !bestEconEval.shots.empty() &&
+                ki >= 0 && ki < static_cast<int>(local.units.size()))
             {
-                const int uMove = std::max(0, local.units[static_cast<std::size_t>(ki)].movement);
-                if (uMove > 0)
+                if (uMinR <= 1 && !safePositionals.empty())
                 {
-                    std::vector<std::pair<MilliFunds, TilePoint>> threatTiles;
+                    const int uMove = std::max(0, local.units[static_cast<std::size_t>(ki)].movement);
+                    if (uMove > 0)
+                    {
+                        std::vector<std::pair<MilliFunds, TilePoint>> threatTiles;
+                        for (const auto & s : bestEconEval.shots)
+                        {
+                            const MilliFunds stake = std::max<MilliFunds>(0, s.targetCapital - s.counterCapital);
+                            if (s.firingTile != INVALID_TILE)
+                                threatTiles.emplace_back(stake, s.firingTile);
+                            if (s.target < bestEconEval.actors.size())
+                            {
+                                const auto & hitAct = bestEconEval.actors[s.target];
+                                if (hitAct.actorSlot != slot && hitAct.actorSlot >= 0 &&
+                                    hitAct.actorSlot < static_cast<int>(problem.actors().size()))
+                                {
+                                    const auto & hitMem = problem.actors()[static_cast<std::size_t>(hitAct.actorSlot)];
+                                    if (hitAct.candidateIndex >= 0 &&
+                                        hitAct.candidateIndex < static_cast<int>(hitMem.candidates.size()))
+                                        threatTiles.emplace_back(
+                                            stake, hitMem.candidates[static_cast<std::size_t>(hitAct.candidateIndex)].destination);
+                                }
+                            }
+                        }
+                        std::stable_sort(threatTiles.begin(), threatTiles.end(), [](const auto & a, const auto & b) {
+                            return a.first > b.first;
+                        });
+                        std::vector<TilePoint> uniqueThreats;
+                        for (const auto & [stake, t] : threatTiles)
+                        {
+                            (void)stake;
+                            if (std::ranges::find(uniqueThreats, t) == uniqueThreats.end())
+                                uniqueThreats.push_back(t);
+                            if (uniqueThreats.size() >= UNIFIED_F1_BACKUP_THREAT_LIMIT)
+                                break;
+                        }
+                        for (const TilePoint t : uniqueThreats)
+                        {
+                            int bestCloseOpt = NO_CANDIDATE;
+                            auto bestCloseKey = std::tuple{std::numeric_limits<int>::min(),
+                                                           std::numeric_limits<int>::min(),
+                                                           std::numeric_limits<int>::min()};
+                            int bestDefOpt = NO_CANDIDATE;
+                            auto bestDefKey = std::tuple{std::numeric_limits<int>::min(),
+                                                         std::numeric_limits<int>::min(),
+                                                         std::numeric_limits<int>::min()};
+                            for (const int opt : safePositionals)
+                            {
+                                const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                                const int tDist = evaluator.attackRingPathCostPublic(ki, c.destination, t, uMinR, uMaxR);
+                                if (tDist > uMove)
+                                    continue;
+                                const int stars = local.defense ? local.defense(ki, c.destination).stars : 0;
+                                const int eDist = !actorEnemies.empty() ? evaluator.enemyPathDistance(ki, c.destination) : 0;
+                                const auto closeKey = std::tuple{-tDist, stars, -eDist};
+                                if (closeKey > bestCloseKey)
+                                {
+                                    bestCloseKey = closeKey;
+                                    bestCloseOpt = opt;
+                                }
+                                const auto defKey = std::tuple{stars, -tDist, -eDist};
+                                if (defKey > bestDefKey)
+                                {
+                                    bestDefKey = defKey;
+                                    bestDefOpt = opt;
+                                }
+                            }
+                            if (bestCloseOpt != NO_CANDIDATE)
+                                addOpt(bestCloseOpt);
+                            if (bestDefOpt != NO_CANDIDATE)
+                                addOpt(bestDefOpt);
+                        }
+                    }
+                }
+                else if (uMinR > 1 && !positionals.empty())
+                {
+                    // Static unblocked isSafeFast marks screened front-line indirect posts exposed, so scan all positionals.
+                    std::vector<std::pair<MilliFunds, TilePoint>> firingTiles;
                     for (const auto & s : bestEconEval.shots)
                     {
+                        if (s.firingTile == INVALID_TILE)
+                            continue;
                         const MilliFunds stake = std::max<MilliFunds>(0, s.targetCapital - s.counterCapital);
-                        if (s.firingTile != INVALID_TILE)
-                            threatTiles.emplace_back(stake, s.firingTile);
-                        if (s.target < bestEconEval.actors.size())
-                        {
-                            const auto & hitAct = bestEconEval.actors[s.target];
-                            if (hitAct.actorSlot != slot && hitAct.actorSlot >= 0 &&
-                                hitAct.actorSlot < static_cast<int>(problem.actors().size()))
-                            {
-                                const auto & hitMem = problem.actors()[static_cast<std::size_t>(hitAct.actorSlot)];
-                                if (hitAct.candidateIndex >= 0 &&
-                                    hitAct.candidateIndex < static_cast<int>(hitMem.candidates.size()))
-                                    threatTiles.emplace_back(
-                                        stake, hitMem.candidates[static_cast<std::size_t>(hitAct.candidateIndex)].destination);
-                            }
-                        }
+                        firingTiles.emplace_back(stake, s.firingTile);
                     }
-                    std::stable_sort(threatTiles.begin(), threatTiles.end(), [](const auto & a, const auto & b) {
+                    std::stable_sort(firingTiles.begin(), firingTiles.end(), [](const auto & a, const auto & b) {
                         return a.first > b.first;
                     });
-                    std::vector<TilePoint> uniqueThreats;
-                    for (const auto & [stake, t] : threatTiles)
+                    std::vector<TilePoint> uniqueFiringTiles;
+                    for (const auto & [stake, ft] : firingTiles)
                     {
-                        if (std::ranges::find(uniqueThreats, t) == uniqueThreats.end())
-                            uniqueThreats.push_back(t);
-                        if (uniqueThreats.size() >= 2)
+                        (void)stake;
+                        if (std::ranges::find(uniqueFiringTiles, ft) == uniqueFiringTiles.end())
+                            uniqueFiringTiles.push_back(ft);
+                        if (uniqueFiringTiles.size() >= UNIFIED_F1_BACKUP_THREAT_LIMIT)
                             break;
                     }
-                    for (const TilePoint t : uniqueThreats)
+                    for (const TilePoint ft : uniqueFiringTiles)
                     {
-                        int bestBackupOpt = NO_CANDIDATE;
-                        auto bestBackupKey = std::tuple{std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
-                        for (const int opt : safePositionals)
+                        int bestCoverOpt = NO_CANDIDATE;
+                        auto bestCoverKey = std::tuple{std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
+                                                       std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
+                                                       std::numeric_limits<int>::min()};
+                        int bestSafeCoverOpt = NO_CANDIDATE;
+                        auto bestSafeCoverKey = std::tuple{std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
+                                                           std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
+                        for (const int opt : positionals)
                         {
                             const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                            if (evaluator.attackRingPathCostPublic(ki, c.destination, t, uMinR, uMaxR) > uMove)
+                            const int dist = manhattanDistance(c.destination, ft);
+                            if (dist < uMinR || dist > uMaxR)
                                 continue;
-                            const int stars = local.defense ? local.defense(ki, c.destination).stars : 0;
-                            const int eDist = !actorEnemies.empty() ? evaluator.enemyPathDistance(ki, c.destination) : 0;
-                            const auto key = std::tuple{stars, -eDist};
-                            if (key > bestBackupKey)
+                            if (evaluator.isJammedInReachableBlindSpot(ki, c.destination, uMinR, out.bestTeam))
+                                continue;
+                            const int offFactory =
+                                std::ranges::find(friendlyFactories, c.destination) == friendlyFactories.end() ? 1 : 0;
+                            int coveredCount = 0;
+                            for (const TilePoint uft : uniqueFiringTiles)
                             {
-                                bestBackupKey = key;
-                                bestBackupOpt = opt;
+                                const int d = manhattanDistance(c.destination, uft);
+                                if (d >= uMinR && d <= uMaxR)
+                                    ++coveredCount;
+                            }
+                            const int safe = isSafeFast(c) ? 1 : 0;
+                            const int stars = local.defense ? local.defense(ki, c.destination).stars : 0;
+                            const int contacts = evaluator.indirectScreenContactCount(ki, c.destination, out.bestTeam);
+                            const auto key = std::tuple{offFactory, coveredCount, safe, stars, contacts};
+                            if (key > bestCoverKey)
+                            {
+                                bestCoverKey = key;
+                                bestCoverOpt = opt;
+                            }
+                            if (safe != 0)
+                            {
+                                const auto safeKey = std::tuple{offFactory, coveredCount, stars, contacts};
+                                if (safeKey > bestSafeCoverKey)
+                                {
+                                    bestSafeCoverKey = safeKey;
+                                    bestSafeCoverOpt = opt;
+                                }
                             }
                         }
-                        if (bestBackupOpt != NO_CANDIDATE)
-                            addOpt(bestBackupOpt);
+                        if (bestCoverOpt != NO_CANDIDATE)
+                            addOpt(bestCoverOpt);
+                        if (bestSafeCoverOpt != NO_CANDIDATE)
+                            addOpt(bestSafeCoverOpt);
                     }
+                }
+            }
+            // Keep top approach tiles toward distinct secondary enemy fronts so multi-front units are never truncated to one front.
+            if (member.stockRow == NO_STOCK_ROW)
+            {
+                for (const TilePoint anchor : evaluator.alternateFrontAnchorsFor(ki))
+                {
+                    using FrontKey = std::tuple<int, int, int>;
+                    const auto addTopForAnchor = [&](const std::vector<int> & pool, std::size_t keepCount) {
+                        std::vector<std::pair<FrontKey, int>> ranked;
+                        ranked.reserve(pool.size());
+                        for (const int opt : pool)
+                        {
+                            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                            const int d = evaluator.attackRingPathCostPublic(ki, c.destination, anchor, uMinR, uMaxR);
+                            if (d >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            const int offFactory =
+                                std::ranges::find(friendlyFactories, c.destination) == friendlyFactories.end() ? 1 : 0;
+                            const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
+                                ? local.defense(ki, c.destination).stars : 0;
+                            ranked.emplace_back(std::tuple{offFactory, -d, stars}, opt);
+                        }
+                        std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) {
+                            return a.first > b.first;
+                        });
+                        for (std::size_t ri = 0; ri < ranked.size() && ri < keepCount; ++ri)
+                            addOpt(ranked[ri].second);
+                    };
+                    if (!safePositionals.empty())
+                        addTopForAnchor(safePositionals, UNIFIED_ALT_FRONT_CANDIDATES);
+                    if (!exposedPositionals.empty())
+                        addTopForAnchor(exposedPositionals, UNIFIED_ALT_FRONT_CANDIDATES);
                 }
             }
             if (member.stockRow != NO_STOCK_ROW && !unownedFactories.empty())
@@ -761,15 +901,66 @@ namespace Coordinator
                 if (bestFactoryOpt != NO_CANDIDATE)
                     addOpt(bestFactoryOpt);
             }
-            // Balance safe retreat/staging tiles with forward/firing-ring tiles so indirects and tanks explore both.
+            // Balance safe retreat/staging tiles with low-exposure and forward/firing-ring exposed tiles.
             const std::size_t safeKeep = (member.stockRow == NO_STOCK_ROW && maxPositional > 1 && !exposedPositionals.empty())
                 ? (maxPositional + 1) / 2
                 : maxPositional;
             const std::size_t exposedKeep = maxPositional / 2;
             for (std::size_t i = 0; i < safePositionals.size() && i < safeKeep; ++i)
                 addOpt(safePositionals[i]);
-            for (std::size_t i = 0; i < exposedPositionals.size() && i < exposedKeep; ++i)
-                addOpt(exposedPositionals[i]);
+            if (!exposedPositionals.empty() && exposedKeep > 0)
+            {
+                const std::size_t stagingKeep = std::min(exposedKeep, UNIFIED_EXPOSED_STAGING_SLOTS);
+                const std::size_t deepKeep = exposedKeep - stagingKeep;
+                using StagingKey = std::tuple<int, MilliFunds, int, int, int, int, int>;
+                std::vector<std::pair<StagingKey, int>> stagingRanked;
+                stagingRanked.reserve(exposedPositionals.size());
+                for (const int opt : exposedPositionals)
+                {
+                    const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                    const auto [offF, inRingR, screenR, negMinDistR, starsR] = posRank(opt);
+                    int liveShooters = 0;
+                    if (c.source.replyFacts && c.source.replyFacts->tile)
+                    {
+                        for (const auto & sh : c.source.replyFacts->tile->shooters)
+                        {
+                            if (sh.shooterIndex < 0 || sh.shooterIndex >= static_cast<int>(local.units.size()))
+                            {
+                                ++liveShooters;
+                                continue;
+                            }
+                            const std::int32_t reqEngineId = local.units[static_cast<std::size_t>(sh.shooterIndex)].engineUnitId;
+                            const auto it = reqEngineId != NO_UNIT ? teamDmgByTarget.find(reqEngineId) : teamDmgByTarget.end();
+                            if (it == teamDmgByTarget.end() || it->second < targetHpStepsFor(reqEngineId))
+                                ++liveShooters;
+                        }
+                    }
+                    const MilliFunds expVal = c.source.valuation.valid ? c.source.valuation.continuation.exposure : 0;
+                    stagingRanked.emplace_back(
+                        StagingKey{offF, expVal, -liveShooters, inRingR, screenR, negMinDistR, starsR},
+                        opt);
+                }
+                std::stable_sort(stagingRanked.begin(), stagingRanked.end(), [](const auto & a, const auto & b) {
+                    return a.first > b.first;
+                });
+                std::size_t exposedAdded = 0;
+                for (std::size_t i = 0; i < stagingRanked.size() && i < stagingKeep; ++i)
+                {
+                    const std::size_t before = picked.size();
+                    addOpt(stagingRanked[i].second);
+                    if (picked.size() > before)
+                        ++exposedAdded;
+                }
+                for (std::size_t i = 0; i < exposedPositionals.size() && exposedAdded < exposedKeep; ++i)
+                {
+                    if (i >= deepKeep && exposedAdded >= stagingKeep + deepKeep)
+                        break;
+                    const std::size_t before = picked.size();
+                    addOpt(exposedPositionals[i]);
+                    if (picked.size() > before)
+                        ++exposedAdded;
+                }
+            }
             for (const int opt : safePositionals)
             {
                 if (picked.size() >= maxFires + maxPositional) break;
@@ -931,11 +1122,13 @@ namespace Coordinator
                 {
                     const auto [uMinRA, uMaxRA] = evaluator.unitRangePublic(actorA.knowledgeUnitIndex);
                     const bool indirectA = uMinRA > 1;
+                    const std::vector<TilePoint> liveEnemiesA =
+                        evaluator.liveEnemyPositionsFor(actorA.knowledgeUnitIndex, out.bestTeam);
                     auto advanceRank = [&](TilePoint dest) {
                         int inRing = 0;
                         if (indirectA)
                         {
-                            const bool ring = std::ranges::any_of(enemyPositions, [&](TilePoint e) {
+                            const bool ring = std::ranges::any_of(liveEnemiesA, [&](TilePoint e) {
                                 const int d = manhattanDistance(dest, e);
                                 return d >= uMinRA && d <= uMaxRA;
                             });
@@ -1060,7 +1253,7 @@ namespace Coordinator
                 }
                 const int kiB = actorB.knowledgeUnitIndex;
                 const auto [minRB, maxRB] = evaluator.unitRangePublic(kiB);
-                const auto enemiesB = evaluator.enemyPositionsFor(kiB);
+                const std::vector<TilePoint> enemiesB = evaluator.liveEnemyPositionsFor(kiB, out.bestTeam);
                 const auto partnerRankB = [&](int optB) {
                     const auto & cb = actorB.candidates[static_cast<std::size_t>(optB)];
                     const int isCaptureB = cb.capture.has_value() ? 1 : 0;
@@ -1076,7 +1269,7 @@ namespace Coordinator
                             return d >= minRB && d <= maxRB;
                         });
                         const bool jammed = evaluator.isJammedInReachableBlindSpot(
-                            kiB, cb.destination, minRB);
+                            kiB, cb.destination, minRB, out.bestTeam);
                         inRingB = (ring && !jammed) ? 1 : 0;
                     }
                     int distB = 0;
@@ -2407,6 +2600,49 @@ namespace Coordinator
                     out.bestFireOrders = std::move(trialOrders);
                     out.bestScore = score;
                     bestEconEval = std::move(econEval);
+                }
+            }
+        }
+
+        // Upgrade any post-pair WAIT destination that has a strictly better Fire or Capture on that exact tile.
+        if (work >= replayTariff)
+        {
+            for (const int slot : order)
+            {
+                if (work < replayTariff)
+                    break;
+                const auto & member = problem.actors()[static_cast<std::size_t>(slot)];
+                const int curOpt = out.bestTeam[static_cast<std::size_t>(slot)];
+                if (curOpt < 0 || curOpt >= static_cast<int>(member.candidates.size()))
+                    continue;
+                const auto & curCand = member.candidates[static_cast<std::size_t>(curOpt)];
+                if (curCand.targetUnitId != NO_UNIT || curCand.capture.has_value())
+                    continue;
+                for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
+                {
+                    if (opt == curOpt || work < replayTariff)
+                        continue;
+                    const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                    if (!c.plannable || c.destination != curCand.destination)
+                        continue;
+                    if (c.targetUnitId == NO_UNIT && !c.capture.has_value())
+                        continue;
+                    if (!breakthroughDepsMet(out.bestTeam, slot, c))
+                        continue;
+                    std::vector<int> trial = out.bestTeam;
+                    trial[static_cast<std::size_t>(slot)] = opt;
+                    if (!allowedByPrior(trial))
+                        continue;
+                    const auto trialOrders = evaluator.buildDefaultFireOrders(trial);
+                    ReplyPassEvaluation econEval;
+                    const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval, trialOrders);
+                    if (score.strictlyBetterThan(out.bestScore))
+                    {
+                        out.bestTeam = std::move(trial);
+                        out.bestFireOrders = trialOrders;
+                        out.bestScore = score;
+                        bestEconEval = std::move(econEval);
+                    }
                 }
             }
         }

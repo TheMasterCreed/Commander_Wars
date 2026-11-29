@@ -44,6 +44,9 @@ namespace Coordinator
     inline constexpr std::size_t UNIFIED_MAX_WALLBREAK_OPTS_PER_KILLER = 4;
     inline constexpr std::size_t UNIFIED_MAX_WALLBREAK_KILLER_POOL = 6;
     inline constexpr std::size_t UNIFIED_MAX_WALLBREAK_COMBOS_PER_MOVER = 3;
+    inline constexpr std::size_t UNIFIED_F1_BACKUP_THREAT_LIMIT = 4;
+    inline constexpr std::size_t UNIFIED_ALT_FRONT_CANDIDATES = 2;
+    inline constexpr std::size_t UNIFIED_EXPOSED_STAGING_SLOTS = 2;
 
     // Generous eval budget up to 50 own actors; sharp cliff past 50 so massive maps stay fast.
     inline constexpr int unifiedDynamicEvalBudget(int actorCount)

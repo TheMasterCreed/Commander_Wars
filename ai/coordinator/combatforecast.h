@@ -159,6 +159,8 @@ namespace Coordinator
         std::shared_ptr<const ScreenFireProfile> screenFire;
         std::shared_ptr<ScreenRuleDemand> screenDemand;
         std::function<bool(int,TilePoint)> canRepairOnTerrain;
+        MilliFunds observerFunds{-1};
+        MilliFunds enemyFunds{-1};
         std::vector<ObservedReplyDefender> observedDefenders;
         std::int64_t quoteWorkOffer(std::int64_t remaining,int divisor,std::int64_t cap) const
         {

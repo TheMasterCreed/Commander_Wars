@@ -24,6 +24,7 @@ namespace Coordinator
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
             bool hasCombatPresence{false};
+            bool hasDirectArmor{true};
             std::vector<std::int32_t> claims;
             friend bool operator==(const CapperCacheKey &, const CapperCacheKey &) = default;
         };
@@ -35,6 +36,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.tmplIdx));
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasCombatPresence));
+                prodHashCombine(h, static_cast<std::size_t>(k.hasDirectArmor));
                 for (const std::int32_t c : k.claims)
                     prodHashCombine(h, static_cast<std::size_t>(c));
                 return h;
@@ -58,6 +60,7 @@ namespace Coordinator
             std::int32_t effIndirectCount{0};
             MilliFunds effAntiAirCap{0};
             std::vector<std::uint64_t> coverageBits;
+            std::vector<std::int32_t> threatStopTurns;
             friend bool operator==(const CombatCacheKey &, const CombatCacheKey &) = default;
         };
         struct CombatCacheKeyHash
@@ -75,6 +78,8 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.effAntiAirCap));
                 for (const std::uint64_t b : k.coverageBits)
                     prodHashCombine(h, static_cast<std::size_t>(b));
+                for (const std::int32_t t : k.threatStopTurns)
+                    prodHashCombine(h, static_cast<std::size_t>(t));
                 return h;
             }
         };
@@ -124,7 +129,8 @@ namespace Coordinator
         {
             std::size_t operator()(const TomorrowCacheKey & k) const noexcept
             {
-                std::size_t h = static_cast<std::size_t>(k.siteCount) * PROD_HASH_MIX;
+                std::size_t h = static_cast<std::size_t>(k.startWave) * PROD_HASH_MIX;
+                prodHashCombine(h, static_cast<std::size_t>(k.siteCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.firstSite));
                 prodHashCombine(h, static_cast<std::size_t>(k.tomorrowFunds));
                 prodHashCombine(h, static_cast<std::size_t>(k.directCapital));
@@ -139,6 +145,8 @@ namespace Coordinator
                     prodHashCombine(h, static_cast<std::size_t>(v));
                 for (const std::int32_t c : k.claims)
                     prodHashCombine(h, static_cast<std::size_t>(c));
+                for (const std::int32_t t : k.threatStopTurns)
+                    prodHashCombine(h, static_cast<std::size_t>(t));
                 return h;
             }
         };
@@ -169,6 +177,8 @@ namespace Coordinator
         std::size_t tmplCount{0};
         std::size_t enemyCount{0};
         std::int32_t ownSiteCount{0};
+        bool hasLiveAirEnemy{false};
+        MilliFunds maxOwnBuildableCost{0};
         MilliFunds liveDirectEnemyCap{0};
         MilliFunds minGroundScreenCost{0};
         std::vector<std::vector<std::vector<std::int32_t>>> siteForwardByGrid;
@@ -178,6 +188,7 @@ namespace Coordinator
         std::vector<std::int32_t> siteToEnemyMoveTurns;
         std::vector<TilePoint> siteToEnemyBestSq;
         std::vector<std::uint8_t> enemyDefendsProp;
+        std::vector<std::uint8_t> enemyContestsNeutralProp;
         std::vector<MilliFunds> siteMinDirectVehicleCost;
         std::vector<std::uint8_t> tmplAntiAirCapable;
         std::vector<MilliFunds> sortedDirectEnemyCaps;
@@ -234,26 +245,54 @@ namespace Coordinator
                 std::vector<CandidateScore> capped;
                 capped.reserve(UNIFIED_PROD_PARETO_PER_SITE);
                 std::vector<std::uint8_t> used(combined.size(), 0);
-                if (!capPareto.empty())
-                {
-                    auto bestCap = std::ranges::max_element(capPareto, [](const auto & a, const auto & b) {
-                        return a.utility < b.utility;
-                    });
+                const auto keepTemplate = [&](int tmplIdx) {
+                    if (capped.size() >= UNIFIED_PROD_PARETO_PER_SITE)
+                        return;
                     for (std::size_t i = 0; i < combined.size(); ++i)
                     {
-                        if (combined[i].templateIndex == bestCap->templateIndex)
+                        if (!used[i] && combined[i].templateIndex == tmplIdx)
                         {
                             capped.push_back(combined[i]);
                             used[i] = 1;
-                            break;
+                            return;
                         }
                     }
+                };
+                const auto bestEfficiencyOf = [](const std::vector<CandidateScore> & list) -> int {
+                    int bestTi = -1;
+                    MilliFunds bestU = 0;
+                    MilliFunds bestC = 1;
+                    for (const auto & sc : list)
+                    {
+                        const MilliFunds c = std::max<MilliFunds>(1, sc.cost);
+                        const __int128 lhs = static_cast<__int128>(sc.utility) * bestC;
+                        const __int128 rhs = static_cast<__int128>(bestU) * c;
+                        if (bestTi < 0 || lhs > rhs || (lhs == rhs && c < bestC))
+                        {
+                            bestTi = sc.templateIndex;
+                            bestU = sc.utility;
+                            bestC = c;
+                        }
+                    }
+                    return bestTi;
+                };
+                // Retain cheapest and top cappers plus best-efficiency direct/indirect anchors so expensive units never evict cheap builds.
+                if (!capPareto.empty())
+                {
+                    keepTemplate(capPareto.front().templateIndex);
+                    keepTemplate(capPareto.back().templateIndex);
                 }
+                if (!dirPareto.empty())
+                    keepTemplate(bestEfficiencyOf(dirPareto));
+                if (!indPareto.empty())
+                    keepTemplate(bestEfficiencyOf(indPareto));
                 std::vector<std::size_t> rest;
                 for (std::size_t i = 0; i < combined.size(); ++i)
                     if (!used[i]) rest.push_back(i);
                 std::ranges::sort(rest, [&](std::size_t a, std::size_t b) {
-                    return combined[a].utility > combined[b].utility;
+                    if (combined[a].utility != combined[b].utility)
+                        return combined[a].utility > combined[b].utility;
+                    return combined[a].cost < combined[b].cost;
                 });
                 for (const std::size_t idx : rest)
                 {
@@ -348,7 +387,7 @@ namespace Coordinator
 
         MilliFunds saveOnlyTomorrow = evaluateTomorrowBest(
             allOwnSiteIndices,
-            std::max<MilliFunds>(0, spendableFunds + m_input.nextTurnIncome - m_input.nextTurnRepairBill),
+            std::max<MilliFunds>(0, spendableFunds + scheduledIncomeForWave(1, baseClaimed) - m_input.nextTurnRepairBill),
             baseCoverage, baseClaimed, m_input.friendlyDirectCapital, effectiveDirectVehicles(),
             m_input.friendlyCombatUnitCount, initialScreens(), m_input.friendlyIndirectCount,
             m_input.friendlyCapperCount);
@@ -993,7 +1032,14 @@ namespace Coordinator
         for (const auto & s : m_input.sites)
         {
             if (s.owner == OwnerSign::Ours)
+            {
                 ++fast->ownSiteCount;
+                for (const int ti : s.buildableTemplateIndices)
+                {
+                    if (ti >= 0 && ti < static_cast<int>(tmplCount))
+                        fast->maxOwnBuildableCost = std::max(fast->maxOwnBuildableCost, m_input.templates[static_cast<std::size_t>(ti)].cost);
+                }
+            }
         }
         const std::size_t gridCount = m_input.grids.size();
         fast->siteForwardByGrid.resize(gridCount);
@@ -1163,21 +1209,37 @@ namespace Coordinator
         }
 
         fast->enemyDefendsProp.assign(propCount, 0);
+        fast->enemyContestsNeutralProp.assign(propCount, 0);
         for (std::size_t p = 0; p < propCount; ++p)
         {
             const auto & prop = m_input.properties[p];
-            if (prop.owner != OwnerSign::Enemy)
-                continue;
-            for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+            if (prop.owner == OwnerSign::Enemy)
             {
-                const auto & e = m_input.enemies[ei];
-                if (e.hp <= 0.0 || e.isProjected || e.tile == INVALID_TILE)
-                    continue;
-                if (e.tile == prop.tile ||
-                    (!e.canCapture && e.replacementCost > 0 && enemyAttackTurnsToTile(ei, prop.tile) <= 1))
+                for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
                 {
-                    fast->enemyDefendsProp[p] = 1;
-                    break;
+                    const auto & e = m_input.enemies[ei];
+                    if (e.hp <= 0.0 || e.isProjected || e.tile == INVALID_TILE)
+                        continue;
+                    if (e.tile == prop.tile ||
+                        (!e.canCapture && e.replacementCost > 0 && enemyAttackTurnsToTile(ei, prop.tile) <= 1))
+                    {
+                        fast->enemyDefendsProp[p] = 1;
+                        break;
+                    }
+                }
+            }
+            else if (prop.owner == OwnerSign::Neutral)
+            {
+                for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+                {
+                    const auto & e = m_input.enemies[ei];
+                    if (e.hp <= 0.0 || e.isProjected || e.tile == INVALID_TILE)
+                        continue;
+                    if (e.tile == prop.tile || enemyAttackTurnsToTile(ei, prop.tile) <= 1)
+                    {
+                        fast->enemyContestsNeutralProp[p] = 1;
+                        break;
+                    }
                 }
             }
         }
@@ -1211,6 +1273,8 @@ namespace Coordinator
 
         for (const auto & enemy : m_input.enemies)
         {
+            if (enemy.hp > 0.0 && !enemy.isProjected && enemy.bypassesGroundScreen && enemy.replacementCost > 0)
+                fast->hasLiveAirEnemy = true;
             if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
                 (enemy.unitType & GameEnums::UnitType_Naval) == 0 &&
                 !enemy.canCapture && !enemy.isProjected)
@@ -1526,6 +1590,7 @@ namespace Coordinator
                 ownSites, steadyBudget, 0, baseCoverage, baseClaimed, m_input.friendlyDirectCapital,
                 baseDirectVehicles, m_input.friendlyCombatUnitCount, baseBodies, m_input.friendlyIndirectCount,
                 m_input.friendlyCapperCount).utility;
+            std::map<int, MilliFunds> computedSurplus;
             for (int si = 0; si < static_cast<int>(siteCount); ++si)
             {
                 pumpUiEventsIfDue();
@@ -1538,8 +1603,9 @@ namespace Coordinator
                     baseDirectVehicles, m_input.friendlyCombatUnitCount, baseBodies, m_input.friendlyIndirectCount,
                     m_input.friendlyCapperCount).utility;
                 if (withSite > baseline)
-                    m_captureSitePerTurnSurplus.emplace(si, withSite - baseline);
+                    computedSurplus.emplace(si, withSite - baseline);
             }
+            m_captureSitePerTurnSurplus = std::move(computedSurplus);
         }
         // Clear caches populated during precompute before m_captureSitePerTurnSurplus was finalized.
         if (m_fast)
@@ -1583,6 +1649,35 @@ namespace Coordinator
         {
             if (ti >= 0 && ti < static_cast<int>(m_input.templates.size()))
                 best = std::min(best, m_combatMoveTurns[static_cast<std::size_t>(siteIdx)][static_cast<std::size_t>(ti)]);
+        }
+        return best;
+    }
+
+    std::int32_t UnifiedProductionModel::siteMinCaptureArrival(int siteIdx) const
+    {
+        std::int32_t best = UNIFIED_PROD_UNREACHABLE_TURNS;
+        const auto & site = m_input.sites[static_cast<std::size_t>(siteIdx)];
+        for (const int ti : site.buildableTemplateIndices)
+        {
+            if (ti < 0 || ti >= static_cast<int>(m_input.templates.size()))
+                continue;
+            const auto & tmpl = m_input.templates[static_cast<std::size_t>(ti)];
+            if (!tmpl.canCapture || tmpl.captureRate <= 0 || tmpl.movementPoints <= 0)
+                continue;
+            const std::int32_t capTurns =
+                (m_input.capturePointsToCapture + tmpl.captureRate - 1) / tmpl.captureRate;
+            for (int p = 0; p < static_cast<int>(m_input.properties.size()); ++p)
+            {
+                const auto & prop = m_input.properties[static_cast<std::size_t>(p)];
+                if (prop.blocked || prop.owner != OwnerSign::Neutral)
+                    continue;
+                const std::int32_t mv = travelTurnsSiteToProp(siteIdx, p, tmpl);
+                if (mv >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                    continue;
+                const std::int32_t ownTurn = std::max<std::int32_t>(1, mv) + capTurns;
+                if (ownTurn < prop.claimedTurn && ownTurn < m_input.horizonTurns && ownTurn < best)
+                    best = ownTurn;
+            }
         }
         return best;
     }
@@ -1977,7 +2072,8 @@ namespace Coordinator
 
     MilliFunds UnifiedProductionModel::evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,
                               std::int32_t friendlyCapperCount,
-                              std::vector<std::int32_t> & claims) const
+                              std::vector<std::int32_t> & claims,
+                              bool hasDirectArmor) const
     {
         (void)friendlyCapperCount;
         const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
@@ -2021,7 +2117,22 @@ namespace Coordinator
                           }
                           return false;
                       }());
-                const std::int32_t clearTurns = enemyDefendsProp ? 1 : 0;
+                // An unescorted capper struck on a contested neutral city loses HP and needs an extra turn to reach 20 CP.
+                const bool enemyContestsNeutral = !hasDirectArmor &&
+                    ((m_fast && static_cast<std::size_t>(p) < m_fast->enemyContestsNeutralProp.size())
+                         ? (m_fast->enemyContestsNeutralProp[static_cast<std::size_t>(p)] != 0)
+                         : (prop.owner == OwnerSign::Neutral && [&]() {
+                               for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+                               {
+                                   const auto & e = m_input.enemies[ei];
+                                   if (e.hp <= 0.0 || e.isProjected || e.tile == INVALID_TILE)
+                                       continue;
+                                   if (e.tile == prop.tile || enemyAttackTurnsToTile(ei, prop.tile) <= 1)
+                                       return true;
+                               }
+                               return false;
+                           }()));
+                const std::int32_t clearTurns = (enemyDefendsProp || enemyContestsNeutral) ? 1 : 0;
                 const std::int32_t arrivalTurn = curTurn + std::max<std::int32_t>(1, moveTurns) - 1 + clearTurns;
                 const std::int32_t finishTurn = arrivalTurn + capTurns - 1;
                 const std::int32_t ownTurn = finishTurn + 1;
@@ -2201,20 +2312,25 @@ namespace Coordinator
         return bestShieldSurplus;
     }
 
-    bool UnifiedProductionModel::allLiveEnemiesCovered(std::span<const double> coverage) const
+    double UnifiedProductionModel::enemyRemainingShare(const ProductionEnemyUnit & enemy, double cov)
     {
-        bool hasLive = false;
-        for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+        (void)enemy;
+        // Integral of 1/(1+c)^2 over [0, inf) equals 1, conserving combat capital continuously across all domains.
+        const double denom = 1.0 + std::max(0.0, cov);
+        return 1.0 / (denom * denom);
+    }
+
+    MilliFunds UnifiedProductionModel::scheduledIncomeForWave(
+        std::int32_t wave, std::span<const std::int32_t> claims) const
+    {
+        MilliFunds inc = m_input.nextTurnIncome;
+        for (std::size_t p = 0; p < m_input.properties.size() && p < claims.size(); ++p)
         {
-            const auto & e = m_input.enemies[ei];
-            if (e.hp <= 0.0 || e.replacementCost <= 0 || e.tile == INVALID_TILE)
-                continue;
-            hasLive = true;
-            const double cov = ei < coverage.size() ? coverage[ei] : 0.0;
-            if (cov < 1.0)
-                return false;
+            const auto & prop = m_input.properties[p];
+            if (prop.income > 0 && claims[p] > 0 && claims[p] <= wave)
+                inc += prop.income;
         }
-        return hasLive;
+        return inc;
     }
 
     bool UnifiedProductionModel::templateAntiAirCapable(int tmplIdx) const
@@ -2243,7 +2359,8 @@ namespace Coordinator
     int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
     MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
     std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
-    std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital) const
+    std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
+    std::span<const std::int32_t> threatStopTurns) const
     {
         (void)friendlyScreenBodies;
         (void)friendlyCombatCount;
@@ -2376,11 +2493,12 @@ namespace Coordinator
             combatKey.coverageBits.resize(coverage.size());
             for (std::size_t i = 0; i < coverage.size(); ++i)
                 combatKey.coverageBits[i] = std::bit_cast<std::uint64_t>(coverage[i]);
+            combatKey.threatStopTurns.assign(threatStopTurns.begin(), threatStopTurns.end());
             if (const auto it = m_fast->combatCache.find(combatKey); it != m_fast->combatCache.end())
                 return it->second;
         }
         std::vector<std::uint8_t> engaged(static_cast<std::size_t>(enemyCount), 0);
-        std::vector<std::pair<std::size_t, double>> claimedCoverage;
+        std::vector<ClaimedEnemyCoverage> claimedCoverage;
 
         std::int32_t curTurn = spawnTurn + 1;
         TilePoint curTile = m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
@@ -2393,7 +2511,11 @@ namespace Coordinator
         TilePoint firstEngageSq = INVALID_TILE;
         double totalOffense = 0.0;
 
-        const bool reinforceMode = allLiveEnemiesCovered(coverage);
+        const bool hasLiveAirEnemy = m_fast
+            ? m_fast->hasLiveAirEnemy
+            : std::ranges::any_of(m_input.enemies, [](const ProductionEnemyUnit & e) {
+                  return e.hp > 0.0 && !e.isProjected && e.bypassesGroundScreen && e.replacementCost > 0;
+              });
         while (curTurn < horizon && curHp > 0.0 && remAmmo > 0)
         {
             int bestEi = -1;
@@ -2417,9 +2539,10 @@ namespace Coordinator
                     continue;
                 const double cov = static_cast<std::size_t>(ei) < coverage.size()
                     ? coverage[static_cast<std::size_t>(ei)] : 0.0;
-                const double remaining = cov < 1.0
-                    ? (1.0 - std::max(0.0, cov))
-                    : ((reinforceMode && !enemy.bypassesGroundScreen) ? (1.0 / (1.0 + cov)) : 0.0);
+                const double remaining = enemyRemainingShare(enemy, cov);
+                const double uncovered = std::max(0.0, 1.0 - std::max(0.0, cov));
+                const bool speculativeUnbuiltAir =
+                    enemy.isProjected && enemy.bypassesGroundScreen && !hasLiveAirEnemy;
                 if (remaining <= 0.0)
                     continue;
                 const double baseDmg = static_cast<std::size_t>(ei) < tmpl.baseDamageVsEnemy.size()
@@ -2491,6 +2614,21 @@ namespace Coordinator
                 const bool openFieldMobile = !tmpl.canMoveAndFire && enemy.movementPoints > 0 &&
                     enemy.directAttackSlots > 1;
                 const auto & threatFromTurn = m_enemyThreatFromTurn[static_cast<std::size_t>(ei)];
+                const std::int32_t prevStopTurn =
+                    static_cast<std::size_t>(ei) < threatStopTurns.size()
+                    ? threatStopTurns[static_cast<std::size_t>(ei)] : horizon;
+                // Mirror claimedTurns for enemy threats: earlier stoppers earn the marginal delta without double-counting.
+                const auto marginalThreatStream = [&](std::int32_t turn) -> double {
+                    const double baseStream =
+                        (turn > 0 && static_cast<std::size_t>(turn) < threatFromTurn.size())
+                        ? static_cast<double>(threatFromTurn[static_cast<std::size_t>(turn)]) : 0.0;
+                    const double prevStream =
+                        (prevStopTurn > 0 && static_cast<std::size_t>(prevStopTurn) < threatFromTurn.size())
+                        ? static_cast<double>(threatFromTurn[static_cast<std::size_t>(prevStopTurn)]) : 0.0;
+                    return baseStream * uncovered + std::max(0.0, baseStream - prevStream) * (1.0 - uncovered);
+                };
+                static constexpr double MIN_THREAT_HP_NORM = 1e-9;
+                const double threatHpNorm = std::max(MIN_THREAT_HP_NORM, remaining * UNIFIED_PROD_FULL_HP);
                 // Unscreened indirects spending a setup turn absorb first strike before firing; sacrificial screens absorb E0 attackers at body cost.
                 if (setupTurn > 0 && bestSq != INVALID_TILE)
                 {
@@ -2563,12 +2701,10 @@ namespace Coordinator
                                             defenderTerrainFactor(enemy, simEnemyHp)) /
                                                UNIFIED_PROD_HP_PERCENT_PER_STEP)
                                 : 0.0;
-                            cCapGain = (static_cast<double>(enemy.replacementCost) * cHp) / UNIFIED_PROD_FULL_HP;
-                            const double cRemStream =
-                                (cov < 1.0 && simTurn > 0 && static_cast<std::size_t>(simTurn) < threatFromTurn.size())
-                                ? static_cast<double>(threatFromTurn[static_cast<std::size_t>(simTurn)]) * remaining
-                                : 0.0;
-                            cDenial = cRemStream * (cHp / UNIFIED_PROD_FULL_HP);
+                            cCapGain = speculativeUnbuiltAir
+                                ? 0.0
+                                : (static_cast<double>(enemy.replacementCost) * cHp) / UNIFIED_PROD_FULL_HP;
+                            cDenial = marginalThreatStream(simTurn) * (cHp / threatHpNorm);
                         }
                         simHp = afterUs;
                         simEnemyHp = std::max(0.0, simEnemyHp - cHp);
@@ -2634,13 +2770,11 @@ namespace Coordinator
                     minEnemyHpReached = std::min(minEnemyHpReached, afterEnemyHp);
                     const double creditedCapHp = std::min(remainingCapHp, dealtHp);
                     remainingCapHp = std::max(0.0, remainingCapHp - creditedCapHp);
-                    const double enemyCapLoss =
-                        (static_cast<double>(enemy.replacementCost) * creditedCapHp) / UNIFIED_PROD_FULL_HP;
-                    const double remThreatStream =
-                        (cov < 1.0 && simTurn > 0 && static_cast<std::size_t>(simTurn) < threatFromTurn.size())
-                        ? static_cast<double>(threatFromTurn[static_cast<std::size_t>(simTurn)]) * remaining
-                        : 0.0;
-                    const double denialSaved = remThreatStream * (netProgressHp / UNIFIED_PROD_FULL_HP);
+                    // Unbuilt speculative air when zero live air is committed yields deterrence only, never phantom dE book kills.
+                    const double enemyCapLoss = speculativeUnbuiltAir
+                        ? 0.0
+                        : (static_cast<double>(enemy.replacementCost) * creditedCapHp) / UNIFIED_PROD_FULL_HP;
+                    const double denialSaved = marginalThreatStream(simTurn) * (netProgressHp / threatHpNorm);
                     double ourCounterLoss = 0.0;
                     double retHp = 0.0;
                     const bool needsFollowupEnemyTurn = afterEnemyHp > 0.0 && (!openFieldMobile || simTurn == fireTurn);
@@ -2733,7 +2867,7 @@ namespace Coordinator
             ++targetsEngaged;
             engaged[static_cast<std::size_t>(bestEi)] = 1;
             if (bestClaimedFrac > 0.0)
-                claimedCoverage.emplace_back(static_cast<std::size_t>(bestEi), bestClaimedFrac);
+                claimedCoverage.push_back({static_cast<std::size_t>(bestEi), bestClaimedFrac, bestFireTurn});
             totalOffense += bestGain;
             curTurn = bestEndTurn;
             curHp = bestAfterHp;
@@ -2746,6 +2880,8 @@ namespace Coordinator
         }
 
         // Screened or terrain-protected indirects deny contested unowned/enemy properties and protect threatened own sites (no double-count).
+        const double combatOffense = totalOffense;
+        double zoneDenialOffense = 0.0;
         if (!tmpl.canMoveAndFire && tmpl.maxRange > 1 &&
             (!m_input.properties.empty() || !m_input.ownStrategicLoss.empty()))
         {
@@ -2786,6 +2922,7 @@ namespace Coordinator
                 }
                 if (bestZoneDenial > 0.0)
                 {
+                    zoneDenialOffense = bestZoneDenial;
                     totalOffense += bestZoneDenial;
                     firstFireTurn = std::min(firstFireTurn, bestZoneTurn);
                 }
@@ -2838,9 +2975,7 @@ namespace Coordinator
                 enemyTurnsToUs > eReachTurns && !coversEngagement)
                 continue;
             const double cov = ei < coverage.size() ? coverage[ei] : 0.0;
-            const double remaining = cov < 1.0
-                ? (1.0 - std::max(0.0, cov))
-                : ((reinforceMode && !enemy.bypassesGroundScreen) ? (1.0 / (1.0 + cov)) : 0.0);
+            const double remaining = enemyRemainingShare(enemy, cov);
             double counterThreat = 0.0;
             if (remaining > 0.0)
             {
@@ -2872,24 +3007,30 @@ namespace Coordinator
             }
         }
 
-        const double net = std::max(0.0, totalOffense - maxCounterRisk);
+        // Scale net combat surplus by active deployment waves (H - spawnTurn)/H so building today strictly beats delaying.
+        const double combatTimeFrac = (spawnTurn > 0 && spawnTurn < horizon && horizon > 0)
+            ? static_cast<double>(horizon - spawnTurn) / static_cast<double>(horizon)
+            : 1.0;
+        const double netCombat = std::max(0.0, combatOffense - maxCounterRisk) * combatTimeFrac;
+        const double netZone = std::max(0.0, zoneDenialOffense - std::max(0.0, maxCounterRisk - combatOffense));
+        const double net = netCombat + netZone;
         CombatEvalResult finalRes{static_cast<MilliFunds>(std::llround(net)), firstFireTurn, std::move(claimedCoverage)};
         if (m_fast)
             m_fast->combatCache.emplace(std::move(combatKey), finalRes);
         return finalRes;
     }
 
-    void UnifiedProductionModel::applyClaimedCoverage(int tmplIdx, std::span<const std::pair<std::size_t, double>> claimed,
-                          std::vector<double> & coverage) const
+    void UnifiedProductionModel::applyClaimedCoverage(int tmplIdx, std::span<const ClaimedEnemyCoverage> claimed,
+                          std::vector<double> & coverage,
+                          std::vector<std::int32_t> & threatStopTurns) const
     {
         const MilliFunds capBudget = tmplIdx >= 0 && tmplIdx < static_cast<int>(m_input.templates.size())
             ? std::max<MilliFunds>(0, m_input.templates[static_cast<std::size_t>(tmplIdx)].cost)
             : 0;
-        const bool reinforceMode = allLiveEnemiesCovered(coverage);
         MilliFunds claimedCap = 0;
         for (std::size_t idx = 0; idx < claimed.size(); ++idx)
         {
-            const auto [ei, frac] = claimed[idx];
+            const auto [ei, frac, stopTurn] = claimed[idx];
             if (ei >= coverage.size() || ei >= m_input.enemies.size() || frac <= 0.0)
                 continue;
             const auto & enemy = m_input.enemies[ei];
@@ -2906,7 +3047,9 @@ namespace Coordinator
             }
             if (effFrac <= 0.0)
                 continue;
-            coverage[ei] = reinforceMode ? (coverage[ei] + effFrac) : std::min(1.0, coverage[ei] + effFrac);
+            coverage[ei] += effFrac;
+            if (ei < threatStopTurns.size() && stopTurn > 0 && stopTurn < threatStopTurns[ei])
+                threatStopTurns[ei] = stopTurn;
             claimedCap += static_cast<MilliFunds>(std::llround(effFrac * liveCap));
         }
     }
@@ -2920,7 +3063,8 @@ namespace Coordinator
                                  ScreenInventory screens,
                                  std::int32_t friendlyIndirectCount,
                                  std::int32_t friendlyCapperCount, bool commitClaims,
-                                 MilliFunds friendlyAntiAirCapital) const
+                                 MilliFunds friendlyAntiAirCapital,
+                                 std::span<const std::int32_t> threatStopTurns) const
     {
         const MilliFunds effAntiAirCap =
             friendlyAntiAirCapital >= 0 ? friendlyAntiAirCapital : m_input.friendlyAntiAirCapital;
@@ -2932,13 +3076,15 @@ namespace Coordinator
             return out;
         const bool hasCombatPresence =
             friendlyDirectCapital > 0 || friendlyCombatCount > 0 || m_input.totalFriendlyCombatCapital > 0;
+        const bool hasDirectArmor =
+            friendlyDirectCapital > 0 || m_input.totalFriendlyCombatCapital > 0;
         out.survivingCapital = tmpl.cost;
         std::vector<std::int32_t> captureClaims;
         if (tmpl.canCapture)
         {
             if (m_fast)
             {
-                CapperCacheKey cKey{siteIdx, tmplIdx, spawnTurn, hasCombatPresence, claimedTurns};
+                CapperCacheKey cKey{siteIdx, tmplIdx, spawnTurn, hasCombatPresence, hasDirectArmor, claimedTurns};
                 if (const auto it = m_fast->capperCache.find(cKey); it != m_fast->capperCache.end())
                 {
                     out.capperGain = it->second.gain;
@@ -2949,7 +3095,8 @@ namespace Coordinator
                 {
                     captureClaims = claimedTurns;
                     out.capperGain = evaluateCapperGain(
-                        siteIdx, tmplIdx, spawnTurn, hasCombatPresence, friendlyCapperCount, captureClaims);
+                        siteIdx, tmplIdx, spawnTurn, hasCombatPresence, friendlyCapperCount, captureClaims,
+                        hasDirectArmor);
                     m_fast->capperCache.emplace(std::move(cKey), CapperCacheVal{out.capperGain, captureClaims});
                 }
             }
@@ -2957,12 +3104,14 @@ namespace Coordinator
             {
                 captureClaims = claimedTurns;
                 out.capperGain = evaluateCapperGain(
-                    siteIdx, tmplIdx, spawnTurn, hasCombatPresence, friendlyCapperCount, captureClaims);
+                    siteIdx, tmplIdx, spawnTurn, hasCombatPresence, friendlyCapperCount, captureClaims,
+                    hasDirectArmor);
             }
         }
         CombatEvalResult combatRes = evaluateCombatGain(
             siteIdx, tmplIdx, spawnTurn, coverage, friendlyDirectCapital, friendlyDirectVehicles,
-            friendlyCombatCount, screens.additionalBodies, friendlyIndirectCount, effAntiAirCap);
+            friendlyCombatCount, screens.additionalBodies, friendlyIndirectCount, effAntiAirCap,
+            threatStopTurns);
         out.combatGain = combatRes.gain;
         out.arrivalTurns = combatRes.firstFireTurn;
         out.claimedCoverage = std::move(combatRes.claimedCoverage);
@@ -2973,106 +3122,142 @@ namespace Coordinator
         out.utility = std::max({out.capperGain, out.combatGain, out.screenGain});
 
         const auto & site = m_input.sites[static_cast<std::size_t>(siteIdx)];
-        if (spawnTurn == 0 && site.owner == OwnerSign::Ours &&
-            (!site.enemyCanStrikeInE0.empty() || !site.enemyCapperCanStepInE0.empty()))
+        if (site.owner == OwnerSign::Ours &&
+            (!site.enemyCanStrikeInE0.empty() || (spawnTurn == 0 && !site.enemyCapperCanStepInE0.empty())))
         {
-            std::int32_t ownSiteCount = m_fast ? m_fast->ownSiteCount : 0;
-            if (!m_fast)
-            {
-                for (const auto & s : m_input.sites)
-                    if (s.owner == OwnerSign::Ours) ++ownSiteCount;
-            }
-            const MilliFunds incomeHold = ownSiteCount > 0 ? m_input.nextTurnIncome / ownSiteCount : 0;
-            const MilliFunds strategicHold = m_input.horizonTurns > 1
-                ? ownStrategicCaptureLoss(site.tile, m_input.horizonTurns) /
-                      std::max<std::int32_t>(1, m_input.horizonTurns - 1)
-                : 0;
-            const MilliFunds oneTurnSiteHoldValue = std::max(incomeHold, strategicHold);
-            const double defFactor = tmpl.bypassesGroundDefense
-                ? 1.0
-                : std::max(UNIFIED_PROD_MIN_DEFENSE_FACTOR,
-                           (UNIFIED_PROD_PERCENT_SCALE -
-                            static_cast<double>(site.defenseStars) * UNIFIED_PROD_DEFENSE_PER_STAR_PCT) /
-                               UNIFIED_PROD_PERCENT_SCALE);
-
-            std::vector<std::size_t> strikers;
+            // Keep uncovered spawn-pad strikers priced on Wave 1+ so deferring never erases a live pad threat.
+            auto strikerEffHp = [&](std::size_t ei) -> double {
+                if (ei >= m_input.enemies.size() || m_input.enemies[ei].hp <= 0.0)
+                    return 0.0;
+                if (spawnTurn == 0)
+                    return m_input.enemies[ei].hp;
+                const double cov = ei < coverage.size() ? coverage[ei] : 0.0;
+                return m_input.enemies[ei].hp * std::max(0.0, 1.0 - std::max(0.0, cov));
+            };
+            bool anyPadEvent = false;
             for (std::size_t ei = 0; ei < site.enemyCanStrikeInE0.size() && ei < m_input.enemies.size(); ++ei)
             {
-                if (site.enemyCanStrikeInE0[ei] != 0 && m_input.enemies[ei].hp > 0.0)
-                    strikers.push_back(ei);
-            }
-            std::stable_sort(strikers.begin(), strikers.end(), [&](std::size_t a, std::size_t b) {
-                const double dA = a < tmpl.enemyFirstStrikeVsMe.size()
-                    ? tmpl.enemyFirstStrikeVsMe[a] * m_input.enemies[a].hp : 0.0;
-                const double dB = b < tmpl.enemyFirstStrikeVsMe.size()
-                    ? tmpl.enemyFirstStrikeVsMe[b] * m_input.enemies[b].hp : 0.0;
-                return dA > dB;
-            });
-
-            double remHp = UNIFIED_PROD_FULL_HP;
-            MilliFunds ourSpawnLoss = 0;
-            MilliFunds enemyCounterLoss = 0;
-            std::vector<std::uint8_t> usedKillers(m_input.enemies.size(), 0);
-            for (const std::size_t ei : strikers)
-            {
-                if (remHp <= 0.0)
-                    break;
-                const auto & enemy = m_input.enemies[ei];
-                const double rawStrike = ei < tmpl.enemyFirstStrikeVsMe.size() ? tmpl.enemyFirstStrikeVsMe[ei] : 0.0;
-                const double scaledStrike = rawStrike * (enemy.hp / UNIFIED_PROD_FULL_HP) * defFactor;
-                const double hitHp = std::min(remHp, scaledStrike / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                if (hitHp <= 0.0)
-                    continue;
-                const double afterUs = std::max(0.0, remHp - hitHp);
-                const double rawC = (afterUs > 0.0 && enemy.canMoveAndFire && tmpl.canMoveAndFire && tmpl.hasWeapons &&
-                                     ei < tmpl.counterDamageWhenStruck.size())
-                    ? tmpl.counterDamageWhenStruck[ei] : 0.0;
-                const double counterHp = std::min(
-                    enemy.hp, (rawC * (afterUs / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                const MilliFunds usLoss = static_cast<MilliFunds>(std::llround(
-                    (static_cast<double>(tmpl.cost) * hitHp) / UNIFIED_PROD_FULL_HP));
-                const MilliFunds eLoss = static_cast<MilliFunds>(std::llround(
-                    (static_cast<double>(enemy.replacementCost) * counterHp) / UNIFIED_PROD_FULL_HP));
-                if (usLoss > eLoss || afterUs <= 0.0)
+                if (site.enemyCanStrikeInE0[ei] != 0 && strikerEffHp(ei) > 0.0)
                 {
-                    remHp = afterUs;
-                    ourSpawnLoss += usLoss;
-                    enemyCounterLoss += eLoss;
-                    usedKillers[ei] = 1;
+                    anyPadEvent = true;
+                    break;
                 }
             }
-            bool anyCapperReaches = false;
-            bool unspentCapperFree = false;
-            for (std::size_t ei = 0; ei < site.enemyCapperCanStepInE0.size() && ei < m_input.enemies.size(); ++ei)
+            if (!anyPadEvent && spawnTurn == 0)
             {
-                if (site.enemyCapperCanStepInE0[ei] == 0)
-                    continue;
-                anyCapperReaches = true;
-                if (usedKillers[ei] == 0)
-                    unspentCapperFree = true;
+                for (std::size_t ei = 0; ei < site.enemyCapperCanStepInE0.size() && ei < m_input.enemies.size(); ++ei)
+                {
+                    if (site.enemyCapperCanStepInE0[ei] != 0)
+                    {
+                        anyPadEvent = true;
+                        break;
+                    }
+                }
             }
-            out.survivingCapital = tmpl.cost - ourSpawnLoss;
-            if (remHp <= 0.0)
+            if (anyPadEvent)
             {
-                out.survivingCapital = 0;
-                out.screenGain = 0;
-                const MilliFunds holdCredit = (anyCapperReaches && !unspentCapperFree) ? oneTurnSiteHoldValue : 0;
-                out.capperGain = 0;
-                out.combatGain = 0;
-                out.utility = std::max<MilliFunds>(0, holdCredit + enemyCounterLoss - tmpl.cost);
-            }
-            else
-            {
-                const double frac = remHp / UNIFIED_PROD_FULL_HP;
-                out.capperGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.capperGain) * frac));
-                out.combatGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.combatGain) * frac));
-                out.screenGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.screenGain) * frac));
-                const MilliFunds bestRole = std::max({out.capperGain, out.combatGain, out.screenGain});
-                const MilliFunds holdCredit = anyCapperReaches ? oneTurnSiteHoldValue : 0;
-                const MilliFunds idleCost = (!tmpl.hasWeapons && !tmpl.canCapture && bestRole <= 0)
-                    ? tmpl.cost
-                    : ourSpawnLoss;
-                out.utility = std::max<MilliFunds>(0, bestRole + holdCredit + enemyCounterLoss - idleCost);
+                std::int32_t ownSiteCount = m_fast ? m_fast->ownSiteCount : 0;
+                if (!m_fast)
+                {
+                    for (const auto & s : m_input.sites)
+                        if (s.owner == OwnerSign::Ours) ++ownSiteCount;
+                }
+                const MilliFunds incomeHold = ownSiteCount > 0 ? m_input.nextTurnIncome / ownSiteCount : 0;
+                const MilliFunds strategicHold = m_input.horizonTurns > 1
+                    ? ownStrategicCaptureLoss(site.tile, m_input.horizonTurns) /
+                          std::max<std::int32_t>(1, m_input.horizonTurns - 1)
+                    : 0;
+                const MilliFunds oneTurnSiteHoldValue = std::max(incomeHold, strategicHold);
+                const double defFactor = tmpl.bypassesGroundDefense
+                    ? 1.0
+                    : std::max(UNIFIED_PROD_MIN_DEFENSE_FACTOR,
+                               (UNIFIED_PROD_PERCENT_SCALE -
+                                static_cast<double>(site.defenseStars) * UNIFIED_PROD_DEFENSE_PER_STAR_PCT) /
+                                   UNIFIED_PROD_PERCENT_SCALE);
+
+                std::vector<std::size_t> strikers;
+                for (std::size_t ei = 0; ei < site.enemyCanStrikeInE0.size() && ei < m_input.enemies.size(); ++ei)
+                {
+                    if (site.enemyCanStrikeInE0[ei] != 0 && strikerEffHp(ei) > 0.0)
+                        strikers.push_back(ei);
+                }
+                std::stable_sort(strikers.begin(), strikers.end(), [&](std::size_t a, std::size_t b) {
+                    const double dA = a < tmpl.enemyFirstStrikeVsMe.size()
+                        ? tmpl.enemyFirstStrikeVsMe[a] * strikerEffHp(a) : 0.0;
+                    const double dB = b < tmpl.enemyFirstStrikeVsMe.size()
+                        ? tmpl.enemyFirstStrikeVsMe[b] * strikerEffHp(b) : 0.0;
+                    return dA > dB;
+                });
+
+                double remHp = UNIFIED_PROD_FULL_HP;
+                MilliFunds ourSpawnLoss = 0;
+                MilliFunds enemyCounterLoss = 0;
+                std::vector<std::uint8_t> usedKillers(m_input.enemies.size(), 0);
+                for (const std::size_t ei : strikers)
+                {
+                    if (remHp <= 0.0)
+                        break;
+                    const auto & enemy = m_input.enemies[ei];
+                    const double effHp = strikerEffHp(ei);
+                    const double rawStrike = ei < tmpl.enemyFirstStrikeVsMe.size() ? tmpl.enemyFirstStrikeVsMe[ei] : 0.0;
+                    const double scaledStrike = rawStrike * (effHp / UNIFIED_PROD_FULL_HP) * defFactor;
+                    const double hitHp = std::min(remHp, scaledStrike / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                    if (hitHp <= 0.0)
+                        continue;
+                    const double afterUs = std::max(0.0, remHp - hitHp);
+                    const double rawC = (afterUs > 0.0 && enemy.canMoveAndFire && tmpl.canMoveAndFire && tmpl.hasWeapons &&
+                                         ei < tmpl.counterDamageWhenStruck.size())
+                        ? tmpl.counterDamageWhenStruck[ei] : 0.0;
+                    const double counterHp = std::min(
+                        effHp, (rawC * (afterUs / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                    const MilliFunds usLoss = static_cast<MilliFunds>(std::llround(
+                        (static_cast<double>(tmpl.cost) * hitHp) / UNIFIED_PROD_FULL_HP));
+                    const MilliFunds eLoss = static_cast<MilliFunds>(std::llround(
+                        (static_cast<double>(enemy.replacementCost) * counterHp) / UNIFIED_PROD_FULL_HP));
+                    if (usLoss > eLoss || afterUs <= 0.0)
+                    {
+                        remHp = afterUs;
+                        ourSpawnLoss += usLoss;
+                        enemyCounterLoss += eLoss;
+                        usedKillers[ei] = 1;
+                    }
+                }
+                bool anyCapperReaches = false;
+                bool unspentCapperFree = false;
+                if (spawnTurn == 0)
+                {
+                    for (std::size_t ei = 0; ei < site.enemyCapperCanStepInE0.size() && ei < m_input.enemies.size(); ++ei)
+                    {
+                        if (site.enemyCapperCanStepInE0[ei] == 0)
+                            continue;
+                        anyCapperReaches = true;
+                        if (usedKillers[ei] == 0)
+                            unspentCapperFree = true;
+                    }
+                }
+                out.survivingCapital = tmpl.cost - ourSpawnLoss;
+                if (remHp <= 0.0)
+                {
+                    out.survivingCapital = 0;
+                    out.screenGain = 0;
+                    const MilliFunds holdCredit = (anyCapperReaches && !unspentCapperFree) ? oneTurnSiteHoldValue : 0;
+                    out.capperGain = 0;
+                    out.combatGain = 0;
+                    out.utility = std::max<MilliFunds>(0, holdCredit + enemyCounterLoss - tmpl.cost);
+                }
+                else
+                {
+                    const double frac = remHp / UNIFIED_PROD_FULL_HP;
+                    out.capperGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.capperGain) * frac));
+                    out.combatGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.combatGain) * frac));
+                    out.screenGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.screenGain) * frac));
+                    const MilliFunds bestRole = std::max({out.capperGain, out.combatGain, out.screenGain});
+                    const MilliFunds holdCredit = anyCapperReaches ? oneTurnSiteHoldValue : 0;
+                    const MilliFunds idleCost = (!tmpl.hasWeapons && !tmpl.canCapture && bestRole <= 0)
+                        ? tmpl.cost
+                        : ourSpawnLoss;
+                    out.utility = std::max<MilliFunds>(0, bestRole + holdCredit + enemyCounterLoss - idleCost);
+                }
             }
         }
         // Only the selected surviving role reserves the opportunities it was paid for.
@@ -3102,7 +3287,8 @@ namespace Coordinator
                                         ScreenInventory screens,
                                         std::int32_t friendlyIndirectCount,
                                         std::int32_t friendlyCapperCount,
-                                        MilliFunds friendlyAntiAirCapital) const
+                                        MilliFunds friendlyAntiAirCapital,
+                                        std::span<const std::int32_t> threatStopTurns) const
     {
         const auto & site = m_input.sites[static_cast<std::size_t>(siteIdx)];
         std::vector<CandidateScore> scored;
@@ -3116,7 +3302,8 @@ namespace Coordinator
             const auto sc = scoreSiteTemplate(
                 siteIdx, ti, spawnTurn, coverage, claimedTurns, friendlyDirectCapital,
                 friendlyDirectVehicles, friendlyCombatCount, screens,
-                friendlyIndirectCount, friendlyCapperCount, false, friendlyAntiAirCapital);
+                friendlyIndirectCount, friendlyCapperCount, false, friendlyAntiAirCapital,
+                threatStopTurns);
             if (sc.utility > 0)
                 scored.push_back(sc);
         }
@@ -3136,13 +3323,24 @@ namespace Coordinator
             return;
         const auto & tmpl = m_input.templates[sc.templateIndex];
         if (sc.role == ProductionRole::Combat)
-            applyClaimedCoverage(sc.templateIndex, sc.claimedCoverage, state.coverage);
+            applyClaimedCoverage(sc.templateIndex, sc.claimedCoverage, state.coverage, state.threatStopTurns);
+        const bool isDirectVehicle =
+            tmpl.hasWeapons && tmpl.canMoveAndFire && !tmpl.canCapture &&
+            (tmpl.unitType & GameEnums::UnitType_Naval) == 0;
+        const bool isGroundMobileBody =
+            !tmpl.bypassesGroundDefense && (tmpl.unitType & GameEnums::UnitType_Naval) == 0 &&
+            tmpl.canMoveAndFire && tmpl.movementPoints > 0;
+        // Count surviving non-capturing ground bodies toward screen depth regardless of whether Combat or Screen won max().
         if (sc.role == ProductionRole::Screen)
         {
-            if (tmpl.hasWeapons && tmpl.canMoveAndFire && !tmpl.canCapture)
+            if (isDirectVehicle)
                 ++state.screens.assignedVehicles;
-            else
+            else if (isGroundMobileBody)
                 ++state.screens.additionalBodies;
+        }
+        else if (sc.role == ProductionRole::Combat && isGroundMobileBody && !isDirectVehicle)
+        {
+            ++state.screens.additionalBodies;
         }
         if (tmpl.canCapture)
             ++state.capperCount;
@@ -3151,7 +3349,7 @@ namespace Coordinator
             ++state.combatCount;
             if (templateAntiAirCapable(sc.templateIndex))
                 state.antiAirCapital += sc.survivingCapital;
-            if (tmpl.canMoveAndFire && !tmpl.canCapture && (tmpl.unitType & GameEnums::UnitType_Naval) == 0)
+            if (isDirectVehicle)
             {
                 state.directCapital += sc.survivingCapital;
                 ++state.directVehicles;
@@ -3165,7 +3363,8 @@ namespace Coordinator
     {
         return scoreSiteTemplate(site, ti, wave, state.coverage, state.claims, state.directCapital,
                                  state.directVehicles, state.combatCount, state.screens,
-                                 state.indirectCount, state.capperCount, commit, state.antiAirCapital);
+                                 state.indirectCount, state.capperCount, commit, state.antiAirCapital,
+                                 state.threatStopTurns);
     }
 
     [[gnu::noinline]] UnifiedProductionModel::GreedyTurnOutcome UnifiedProductionModel::evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
@@ -3177,13 +3376,18 @@ namespace Coordinator
                                            ScreenInventory screens,
                                            std::int32_t friendlyIndirectCount,
                                            std::int32_t friendlyCapperCount,
-                                           MilliFunds friendlyAntiAirCapital) const
+                                           MilliFunds friendlyAntiAirCapital,
+                                           bool trySeeds,
+                                           std::vector<std::int32_t> threatStopTurns) const
     {
+        if (threatStopTurns.size() != m_input.enemies.size())
+            threatStopTurns.assign(m_input.enemies.size(), m_input.horizonTurns);
         const MilliFunds initAntiAir =
             friendlyAntiAirCapital >= 0 ? friendlyAntiAirCapital : m_input.friendlyAntiAirCapital;
         GreedyTurnOutcome emptyOut{0, std::max<MilliFunds>(0, budget), coverage, claimedTurns,
                                    friendlyDirectCapital, friendlyDirectVehicles, friendlyCombatCount,
-                                   screens, friendlyIndirectCount, friendlyCapperCount, initAntiAir};
+                                   screens, friendlyIndirectCount, friendlyCapperCount, initAntiAir,
+                                   threatStopTurns};
         if (siteIndices.empty() || budget <= 0)
             return emptyOut;
         // Pre-score initial state once across all sites/templates so both greedy packs and Pareto seeds reuse it.
@@ -3205,7 +3409,8 @@ namespace Coordinator
                 const auto sc = scoreSiteTemplate(
                     siteIdx, ti, spawnTurn, coverage, scratchClaims, friendlyDirectCapital,
                     friendlyDirectVehicles, friendlyCombatCount, screens,
-                    friendlyIndirectCount, friendlyCapperCount, false, initAntiAir);
+                    friendlyIndirectCount, friendlyCapperCount, false, initAntiAir,
+                    threatStopTurns);
                 if (sc.utility > 0)
                     initScores[s].push_back(sc);
             }
@@ -3234,6 +3439,7 @@ namespace Coordinator
             out.indirectCount = friendlyIndirectCount;
             out.capperCount = friendlyCapperCount;
             out.antiAirCapital = initAntiAir;
+            out.threatStopTurns = threatStopTurns;
             std::vector<std::uint8_t> used(siteIndices.size(), 0);
             if (forcedSite >= 0 && forcedTmpl >= 0)
             {
@@ -3253,7 +3459,7 @@ namespace Coordinator
                     const auto sc = scoreSiteTemplate(
                         siteIndices[static_cast<std::size_t>(forcedSite)], forcedTmpl, spawnTurn, out.coverage,
                         out.claims, out.directCapital, out.directVehicles, out.combatCount, out.screens,
-                        out.indirectCount, out.capperCount, true, out.antiAirCapital);
+                        out.indirectCount, out.capperCount, true, out.antiAirCapital, out.threatStopTurns);
                     if (sc.cost > out.remainingFunds || sc.utility <= 0)
                         return emptyOut;
                     advancePurchase(out, sc);
@@ -3305,7 +3511,7 @@ namespace Coordinator
                         const auto sc = scoreSiteTemplate(
                             siteIdx, ti, spawnTurn, out.coverage, out.claims, out.directCapital,
                             out.directVehicles, out.combatCount, out.screens, out.indirectCount,
-                            out.capperCount, false, out.antiAirCapital);
+                            out.capperCount, false, out.antiAirCapital, out.threatStopTurns);
                         if (sc.utility <= 0)
                             continue;
                         const double eff = packByRawUtility
@@ -3334,7 +3540,7 @@ namespace Coordinator
                     const auto committed = scoreSiteTemplate(
                         siteIndices[static_cast<std::size_t>(bestS)], bestCand.templateIndex, spawnTurn, out.coverage,
                         out.claims, out.directCapital, out.directVehicles, out.combatCount, out.screens,
-                        out.indirectCount, out.capperCount, true, out.antiAirCapital);
+                        out.indirectCount, out.capperCount, true, out.antiAirCapital, out.threatStopTurns);
                     advancePurchase(out, committed);
                 }
                 else
@@ -3346,10 +3552,23 @@ namespace Coordinator
             return out;
         };
 
+        const bool useCarryTail = trySeeds && spawnTurn == UNIFIED_PROD_FUTURE_WAVES;
+        const auto outcomeScore = [&](const GreedyTurnOutcome & cand) -> MilliFunds {
+            if (!useCarryTail || cand.remainingFunds <= 0)
+                return cand.utility;
+            return cand.utility + evaluateWaveCarryoverLp(siteIndices, cand, spawnTurn + 1);
+        };
         GreedyTurnOutcome best = runGreedy(-1, -1, false);
+        MilliFunds bestScore = outcomeScore(best);
         GreedyTurnOutcome rawPack = runGreedy(-1, -1, true, true);
-        if (rawPack.utility > best.utility)
+        const MilliFunds rawScore = outcomeScore(rawPack);
+        if (rawScore > bestScore || (rawScore == bestScore && rawPack.utility > best.utility))
+        {
             best = std::move(rawPack);
+            bestScore = rawScore;
+        }
+        if (!trySeeds)
+            return best;
         // Seed greedy fill from each Pareto cost tier on the lead site per site type so expensive units never lock out higher-total mixes.
         std::vector<int> seedSites;
         if (topSite >= 0)
@@ -3377,11 +3596,103 @@ namespace Coordinator
             for (const int ti : seedTemplates)
             {
                 GreedyTurnOutcome alt = runGreedy(seedS, ti, false);
-                if (alt.utility > best.utility)
+                const MilliFunds altScore = outcomeScore(alt);
+                if (altScore > bestScore || (altScore == bestScore && alt.utility > best.utility))
+                {
                     best = std::move(alt);
+                    bestScore = altScore;
+                }
             }
         }
         return best;
+    }
+
+    MilliFunds UnifiedProductionModel::evaluateWaveCarryoverLp(
+        std::span<const int> allOwnSites, const GreedyTurnOutcome & postWave, std::int32_t nextWave) const
+    {
+        if (allOwnSites.empty() || postWave.remainingFunds <= 0 || nextWave >= m_input.horizonTurns - 1)
+            return 0;
+        const MilliFunds nextIncome = std::max<MilliFunds>(0, scheduledIncomeForWave(nextWave, postWave.claims));
+        const MilliFunds nextFunds = nextIncome + postWave.remainingFunds;
+        if (nextFunds <= nextIncome)
+            return 0;
+        const std::size_t siteCount = allOwnSites.size();
+        std::vector<int> curTmpl(siteCount, -1);
+        std::vector<MilliFunds> curCost(siteCount, 0);
+        std::vector<MilliFunds> curUtil(siteCount, 0);
+        auto replayWithout = [&](std::size_t excludedIdx) -> GreedyTurnOutcome {
+            GreedyTurnOutcome st = postWave;
+            st.utility = 0;
+            st.remainingFunds = nextFunds;
+            for (std::size_t j = 0; j < siteCount; ++j)
+            {
+                if (j == excludedIdx || curTmpl[j] < 0)
+                    continue;
+                const CandidateScore sc = quotePurchase(allOwnSites[j], curTmpl[j], nextWave, st, true);
+                advancePurchase(st, sc);
+            }
+            return st;
+        };
+        GreedyTurnOutcome curState = postWave;
+        curState.utility = 0;
+        curState.remainingFunds = nextFunds;
+        MilliFunds spent = 0;
+        MilliFunds tailGain = 0;
+        while (spent < nextFunds)
+        {
+            int bestK = -1;
+            int bestTi = -1;
+            MilliFunds bestDC = 0;
+            MilliFunds bestDU = 0;
+            MilliFunds bestNewU = 0;
+            for (std::size_t k = 0; k < siteCount; ++k)
+            {
+                const int site = allOwnSites[k];
+                GreedyTurnOutcome baseForK = (curTmpl[k] < 0) ? curState : replayWithout(k);
+                for (const int ti : m_input.sites[static_cast<std::size_t>(site)].buildableTemplateIndices)
+                {
+                    if (ti < 0 || ti >= static_cast<int>(m_input.templates.size()))
+                        continue;
+                    const MilliFunds c = m_input.templates[static_cast<std::size_t>(ti)].cost;
+                    if (c <= curCost[k])
+                        continue;
+                    const CandidateScore sc = quotePurchase(site, ti, nextWave, baseForK, false);
+                    const MilliFunds dU = sc.utility - curUtil[k];
+                    const MilliFunds dC = c - curCost[k];
+                    if (dU <= 0 || dC <= 0)
+                        continue;
+                    if (bestK < 0 ||
+                        static_cast<__int128>(dU) * bestDC > static_cast<__int128>(bestDU) * dC ||
+                        (static_cast<__int128>(dU) * bestDC == static_cast<__int128>(bestDU) * dC && dU > bestDU))
+                    {
+                        bestK = static_cast<int>(k);
+                        bestTi = ti;
+                        bestDC = dC;
+                        bestDU = dU;
+                        bestNewU = sc.utility;
+                    }
+                }
+            }
+            if (bestK < 0)
+                break;
+            const MilliFunds nextSpent = spent + bestDC;
+            const MilliFunds lo = std::max(spent, nextIncome);
+            const MilliFunds hi = std::min(nextSpent, nextFunds);
+            if (hi > lo)
+            {
+                tailGain += static_cast<MilliFunds>(
+                    (static_cast<__int128>(hi - lo) * bestDU) / bestDC);
+            }
+            if (nextSpent >= nextFunds)
+                break;
+            const std::size_t bk = static_cast<std::size_t>(bestK);
+            curTmpl[bk] = bestTi;
+            curCost[bk] = m_input.templates[static_cast<std::size_t>(bestTi)].cost;
+            curUtil[bk] = bestNewU;
+            curState = replayWithout(siteCount);
+            spent = nextSpent;
+        }
+        return tailGain;
     }
 
     MilliFunds UnifiedProductionModel::evaluateTomorrowBest(std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
@@ -3393,16 +3704,24 @@ namespace Coordinator
                                 ScreenInventory screens,
                                 std::int32_t friendlyIndirectCount,
                                 std::int32_t friendlyCapperCount,
-                                MilliFunds friendlyAntiAirCapital) const
+                                MilliFunds friendlyAntiAirCapital,
+                                std::int32_t startWave,
+                                const std::vector<std::int32_t> & threatStopTurns) const
     {
-        if (allOwnSites.empty() || tomorrowFunds <= 0 || m_input.horizonTurns <= 1)
+        if (allOwnSites.empty() || startWave <= 0 ||
+            startWave > UNIFIED_PROD_FUTURE_WAVES || startWave >= m_input.horizonTurns - 1)
             return 0;
+        const std::vector<std::int32_t> initStopTurns = threatStopTurns.size() == m_input.enemies.size()
+            ? threatStopTurns
+            : std::vector<std::int32_t>(m_input.enemies.size(), m_input.horizonTurns);
+        const MilliFunds waveFunds = std::max<MilliFunds>(0, tomorrowFunds);
         const MilliFunds initAntiAir =
             friendlyAntiAirCapital >= 0 ? friendlyAntiAirCapital : m_input.friendlyAntiAirCapital;
         TomorrowCacheKey cacheKey;
+        cacheKey.startWave = startWave;
         cacheKey.siteCount = static_cast<std::int32_t>(allOwnSites.size());
         cacheKey.firstSite = allOwnSites.front();
-        cacheKey.tomorrowFunds = tomorrowFunds;
+        cacheKey.tomorrowFunds = waveFunds;
         cacheKey.directCapital = friendlyDirectCapital;
         cacheKey.directVehicles = friendlyDirectVehicles;
         cacheKey.combatCount =
@@ -3416,6 +3735,7 @@ namespace Coordinator
         for (const double c : coverage)
             cacheKey.quantizedCoverage.push_back(static_cast<std::int32_t>(std::llround(c * UNIFIED_PROD_COVERAGE_CACHE_SCALE)));
         cacheKey.claims = claimedTurns;
+        cacheKey.threatStopTurns = initStopTurns;
         if (m_fast)
         {
             if (const auto it = m_fast->tomorrowCache.find(cacheKey); it != m_fast->tomorrowCache.end())
@@ -3426,34 +3746,41 @@ namespace Coordinator
             return it->second;
         }
 
-        // Roll multi-turn continuation across waves 1..UNIFIED_PROD_FUTURE_WAVES so carried cash retains true future value.
-        MilliFunds totalFuture = 0;
-        MilliFunds curRem = tomorrowFunds;
-        std::vector<double> curCov = coverage;
-        std::vector<std::int32_t> curClaims = claimedTurns;
-        MilliFunds curDirect = friendlyDirectCapital;
-        std::int32_t curDirectVehicles = friendlyDirectVehicles;
-        std::int32_t curCombat = friendlyCombatCount;
-        auto curScreen = screens;
-        std::int32_t curIndirect = friendlyIndirectCount;
-        std::int32_t curCapper = friendlyCapperCount;
-        MilliFunds curAntiAir = initAntiAir;
-        for (std::int32_t wave = 1; wave <= UNIFIED_PROD_FUTURE_WAVES && wave < m_input.horizonTurns; ++wave)
+        // Roll continuation across waves startWave..UNIFIED_PROD_FUTURE_WAVES with scheduled capture income.
+        const GreedyTurnOutcome out = (waveFunds > 0)
+            ? evaluateSingleTurnGreedy(
+                  allOwnSites, waveFunds, startWave, coverage, claimedTurns,
+                  friendlyDirectCapital, friendlyDirectVehicles, friendlyCombatCount,
+                  screens, friendlyIndirectCount, friendlyCapperCount, initAntiAir,
+                  startWave == 1, initStopTurns)
+            : GreedyTurnOutcome{0, 0, coverage, claimedTurns, friendlyDirectCapital,
+                                friendlyDirectVehicles, friendlyCombatCount, screens,
+                                friendlyIndirectCount, friendlyCapperCount, initAntiAir,
+                                initStopTurns};
+        MilliFunds totalFuture = out.utility;
+        const std::int32_t nextWave = startWave + 1;
+        if (nextWave < m_input.horizonTurns - 1)
         {
-            const GreedyTurnOutcome out = evaluateSingleTurnGreedy(
-                allOwnSites, curRem, wave, curCov, curClaims,
-                curDirect, curDirectVehicles, curCombat, curScreen, curIndirect, curCapper, curAntiAir);
-            totalFuture += out.utility;
-            curRem = out.remainingFunds + m_input.nextTurnIncome;
-            curCov = std::move(out.coverage);
-            curClaims = std::move(out.claims);
-            curDirect = out.directCapital;
-            curDirectVehicles = out.directVehicles;
-            curCombat = out.combatCount;
-            curScreen = out.screens;
-            curIndirect = out.indirectCount;
-            curCapper = out.capperCount;
-            curAntiAir = out.antiAirCapital;
+            const MilliFunds maxCost = m_fast ? m_fast->maxOwnBuildableCost : 0;
+            const MilliFunds nextIncome = scheduledIncomeForWave(nextWave, out.claims);
+            const bool horizonSaturated =
+                out.utility == 0 && ((maxCost > 0 && waveFunds >= maxCost) || nextIncome <= 0);
+            if (!horizonSaturated)
+            {
+                const MilliFunds nextFunds = std::max<MilliFunds>(0, out.remainingFunds + nextIncome);
+                if (nextWave <= UNIFIED_PROD_FUTURE_WAVES)
+                {
+                    totalFuture += evaluateTomorrowBest(
+                        allOwnSites, nextFunds, out.coverage, out.claims,
+                        out.directCapital, out.directVehicles, out.combatCount,
+                        out.screens, out.indirectCount, out.capperCount, out.antiAirCapital,
+                        nextWave, out.threatStopTurns);
+                }
+                else if (out.remainingFunds > 0 && nextFunds > 0)
+                {
+                    totalFuture += evaluateWaveCarryoverLp(allOwnSites, out, nextWave);
+                }
+            }
         }
         if (m_fast)
             m_fast->tomorrowCache.emplace(std::move(cacheKey), totalFuture);
@@ -3467,15 +3794,17 @@ namespace Coordinator
     {
         return {0, funds, coverage, claims, m_input.friendlyDirectCapital, effectiveDirectVehicles(),
                 m_input.friendlyCombatUnitCount, initialScreens(), m_input.friendlyIndirectCount,
-                m_input.friendlyCapperCount, m_input.friendlyAntiAirCapital};
+                m_input.friendlyCapperCount, m_input.friendlyAntiAirCapital,
+                std::vector<std::int32_t>(m_input.enemies.size(), m_input.horizonTurns)};
     }
 
     MilliFunds UnifiedProductionModel::tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state) const
     {
         return evaluateTomorrowBest(sites,
-            std::max<MilliFunds>(0, state.remainingFunds + m_input.nextTurnIncome - m_input.nextTurnRepairBill),
+            std::max<MilliFunds>(0, state.remainingFunds + scheduledIncomeForWave(1, state.claims) - m_input.nextTurnRepairBill),
             state.coverage, state.claims, state.directCapital, state.directVehicles, state.combatCount,
-            state.screens, state.indirectCount, state.capperCount, state.antiAirCapital);
+            state.screens, state.indirectCount, state.capperCount, state.antiAirCapital,
+            1, state.threatStopTurns);
     }
 
     ProductionBuildOrder UnifiedProductionModel::purchaseOrder(int site, const CandidateScore & sc) const
@@ -3519,21 +3848,65 @@ namespace Coordinator
                       const std::vector<std::int32_t> & claims, ProductionPlan & best, bool exhaustive) const
     {
         std::vector<ProductionBuildOrder> orders;
+        std::vector<std::pair<int, int>> orderSiteTmpl;
+        const GreedyTurnOutcome rootState = initialProductionState(funds, coverage, claims);
+        const auto considerLeaf = [&](const GreedyTurnOutcome & leafState,
+                                      const std::vector<ProductionBuildOrder> & leafOrders) {
+            const MilliFunds tomorrow = tomorrowAfter(futureSites, leafState);
+            const MilliFunds total = leafState.utility + tomorrow;
+            if (std::tie(total, leafState.utility) > std::tie(best.totalValue, best.todayUtility))
+            {
+                best.orders = leafOrders;
+                best.totalValue = total;
+                best.todayUtility = leafState.utility;
+                best.tomorrowUtility = tomorrow;
+                best.remainingFunds = leafState.remainingFunds;
+                best.spentFunds = funds - leafState.remainingFunds;
+            }
+        };
         const auto visit = [&](auto & self, std::size_t pos, const GreedyTurnOutcome & state) -> void {
             pumpUiEventsIfDue();
             if (pos == sites.size())
             {
                 if (orders.empty()) return; // The common SAVE baseline already priced this leaf.
-                const MilliFunds tomorrow = tomorrowAfter(futureSites, state);
-                const MilliFunds total = state.utility + tomorrow;
-                if (std::tie(total, state.utility) > std::tie(best.totalValue, best.todayUtility))
+                considerLeaf(state, orders);
+                // Simultaneous-spawn canonicalization: prevent a farther capper from losing its combat/screen fallback when a closer capper overrides its claim.
+                int capperOrders = 0;
+                for (const auto & [sIdx, tIdx] : orderSiteTmpl)
+                    if (m_input.templates[static_cast<std::size_t>(tIdx)].canCapture)
+                        ++capperOrders;
+                if (capperOrders >= 2)
                 {
-                    best.orders = orders;
-                    best.totalValue = total;
-                    best.todayUtility = state.utility;
-                    best.tomorrowUtility = tomorrow;
-                    best.remainingFunds = state.remainingFunds;
-                    best.spentFunds = funds - state.remainingFunds;
+                    std::vector<std::size_t> perm(orderSiteTmpl.size());
+                    for (std::size_t i = 0; i < perm.size(); ++i)
+                        perm[i] = i;
+                    std::ranges::sort(perm, [&](std::size_t a, std::size_t b) {
+                        const bool capA = m_input.templates[static_cast<std::size_t>(orderSiteTmpl[a].second)].canCapture;
+                        const bool capB = m_input.templates[static_cast<std::size_t>(orderSiteTmpl[b].second)].canCapture;
+                        const std::int32_t arrA = capA ? siteMinCaptureArrival(orderSiteTmpl[a].first) : 0;
+                        const std::int32_t arrB = capB ? siteMinCaptureArrival(orderSiteTmpl[b].first) : 0;
+                        return std::tuple{capA ? 1 : 0, arrA, a} < std::tuple{capB ? 1 : 0, arrB, b};
+                    });
+                    bool differs = false;
+                    for (std::size_t i = 0; i < perm.size(); ++i)
+                        if (perm[i] != i) { differs = true; break; }
+                    if (differs)
+                    {
+                        GreedyTurnOutcome canonState = rootState;
+                        std::vector<ProductionBuildOrder> canonOrders;
+                        canonOrders.reserve(perm.size());
+                        bool allValid = true;
+                        for (const std::size_t idx : perm)
+                        {
+                            const auto [sIdx, tIdx] = orderSiteTmpl[idx];
+                            const auto sc = quotePurchase(sIdx, tIdx, 0, canonState, true);
+                            if (sc.utility <= 0) { allValid = false; break; }
+                            advancePurchase(canonState, sc);
+                            canonOrders.push_back(purchaseOrder(sIdx, sc));
+                        }
+                        if (allValid)
+                            considerLeaf(canonState, canonOrders);
+                    }
                 }
                 return;
             }
@@ -3552,7 +3925,9 @@ namespace Coordinator
                         continue;
                     advancePurchase(next, sc);
                     orders.push_back(purchaseOrder(site, sc));
+                    orderSiteTmpl.emplace_back(site, ti);
                     self(self, pos + 1, next);
+                    orderSiteTmpl.pop_back();
                     orders.pop_back();
                 }
             }
@@ -3572,7 +3947,8 @@ namespace Coordinator
                     const auto sc = scoreSiteTemplate(
                         site, ti, 0, state.coverage, scratchClaims, state.directCapital,
                         state.directVehicles, state.combatCount, state.screens,
-                        state.indirectCount, state.capperCount, false, state.antiAirCapital);
+                        state.indirectCount, state.capperCount, false, state.antiAirCapital,
+                        state.threatStopTurns);
                     if (sc.utility > 0)
                         scored.push_back(sc);
                 }
@@ -3596,12 +3972,14 @@ namespace Coordinator
                         advancePurchase(next, preSc);
                         orders.push_back(purchaseOrder(site, preSc));
                     }
+                    orderSiteTmpl.emplace_back(site, ti);
                     self(self, pos + 1, next);
+                    orderSiteTmpl.pop_back();
                     orders.pop_back();
                 }
             }
         };
-        visit(visit, 0, initialProductionState(funds, coverage, claims));
+        visit(visit, 0, rootState);
     }
 
     [[gnu::noinline]] void UnifiedProductionModel::searchGreedyWithBigAlternatives(std::span<const int> sites, std::span<const int> futureSites,
@@ -3655,7 +4033,7 @@ namespace Coordinator
             return paretoTemplatesForSite(
                 sites[pos], budget, 0, state.coverage, state.claims, state.directCapital,
                 state.directVehicles, state.combatCount, state.screens, state.indirectCount,
-                state.capperCount, state.antiAirCapital);
+                state.capperCount, state.antiAirCapital, state.threatStopTurns);
         };
         struct Addition { std::size_t pos; int ti; double key; MilliFunds utility; };
         const auto pack = [&](Assignment choices, bool byRaw) {

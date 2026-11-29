@@ -127,6 +127,25 @@ namespace
         };
         terrain->width = knowledge.width();
         terrain->height = knowledge.height();
+        if (auto * obsPlayer = knowledge.observerId() >= 0 && knowledge.observerId() < map.getPlayerCount()
+                ? map.getPlayer(knowledge.observerId()) : nullptr)
+        {
+            terrain->observerFunds = toMilliFunds(std::max<qint32>(0, obsPlayer->getFunds()));
+            MilliFunds totalEnemyFunds = 0;
+            bool anyEnemy = false;
+            for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
+            {
+                if (knowledge.relation(pid) != Relation::Enemy)
+                    continue;
+                if (auto * ep = map.getPlayer(pid); ep != nullptr && !ep->getIsDefeated())
+                {
+                    RelativeStockDetail::checkedAdd(totalEnemyFunds, toMilliFunds(std::max<qint32>(0, ep->getFunds())));
+                    anyEnemy = true;
+                }
+            }
+            if (anyEnemy)
+                terrain->enemyFunds = totalEnemyFunds;
+        }
         std::map<std::pair<int, QString>, int> profiles;
         std::set<QString> types,ordinaryFiringOrder;
         for(const auto &unit:knowledge.units())types.insert(unit.unitId);

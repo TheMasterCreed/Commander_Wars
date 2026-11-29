@@ -149,6 +149,8 @@ namespace Coordinator
                 continue;
             }
             const BuildingIdFacts idFacts = buildingIdFacts(knownFacts, known.buildingId, *pBuilding);
+            const qint32 effectiveIncome = incomePerTurn(*pBuilding);
+            const qint32 rawIncome = std::max(effectiveIncome, idFacts.baseIncome * coveredTileCount(*pBuilding));
             PropertyFacts facts{
                 .buildingIndex = static_cast<qint32>(i),
                 .x = known.x,
@@ -158,7 +160,8 @@ namespace Coordinator
                 .visible = knowledge.isVisible(known.x, known.y),
                 .baseIncome = idFacts.baseIncome,
                 .coveredTileCount = coveredTileCount(*pBuilding),
-                .incomePerTurn = incomePerTurn(*pBuilding),
+                .incomePerTurn = effectiveIncome,
+                .rawIncomePerTurn = rawIncome,
                 .capturable = idFacts.capturable,
                 .objective = idFacts.objective,
                 .canProduce = pBuilding->isProductionBuilding(),
