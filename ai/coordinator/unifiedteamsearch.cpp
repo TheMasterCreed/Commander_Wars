@@ -2758,6 +2758,47 @@ namespace Coordinator
             }
         }
 
+        // Exact same-tile dominance polish: never leave a unit on ACTION_WAIT when ACTION_FIRE/CAPTURE from the exact same tile scores higher.
+        if (work >= replayTariff)
+        {
+            for (const int slot : order)
+            {
+                if (work < replayTariff) break;
+                const auto & member = problem.actors()[static_cast<std::size_t>(slot)];
+                const int currentOpt = out.bestTeam[static_cast<std::size_t>(slot)];
+                if (currentOpt < 0 || currentOpt >= static_cast<int>(member.candidates.size()))
+                    continue;
+                const auto & curCand = member.candidates[static_cast<std::size_t>(currentOpt)];
+                const auto * curComp = singleComponentOf(curCand.source.bundle);
+                if (curCand.capture.has_value() ||
+                    (curComp != nullptr && (curComp->kind == ComponentKind::Fire || curComp->kind == ComponentKind::Service)))
+                    continue;
+                std::vector<int> trial = out.bestTeam;
+                int chosenOpt = currentOpt;
+                for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
+                {
+                    if (opt == currentOpt || work < replayTariff) continue;
+                    const auto & cand = member.candidates[static_cast<std::size_t>(opt)];
+                    if (cand.destination != curCand.destination) continue;
+                    const auto * comp = singleComponentOf(cand.source.bundle);
+                    const bool isFire = comp != nullptr && comp->kind == ComponentKind::Fire;
+                    if (!isFire && !cand.capture.has_value()) continue;
+                    trial[static_cast<std::size_t>(slot)] = opt;
+                    if (!allowedByPrior(trial)) continue;
+                    ReplyPassEvaluation econEval;
+                    const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval);
+                    if (score.strictlyBetterThan(out.bestScore))
+                    {
+                        out.bestScore = score;
+                        chosenOpt = opt;
+                        bestEconEval = std::move(econEval);
+                    }
+                }
+                if (chosenOpt != currentOpt)
+                    out.bestTeam[static_cast<std::size_t>(slot)] = chosenOpt;
+            }
+        }
+
         // Value-kept multi-attacker fire-order pass: test every focus-fire sequence and redundant-shooter drop under Section 13.
         const std::vector<CombatFireOrder> defaultFinalOrders = evaluator.buildDefaultFireOrders(out.bestTeam);
         if (out.bestFireOrders.empty())

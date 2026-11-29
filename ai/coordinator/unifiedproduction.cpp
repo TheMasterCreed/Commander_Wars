@@ -243,6 +243,7 @@ namespace Coordinator
         std::vector<std::vector<IndirectZoneEntry>> indirectZoneTargets;
         std::vector<TransportSiteData> transportBySiteTmpl;
         std::vector<std::int32_t> liveTransportClaimTurns;
+        std::vector<std::int32_t> liveCapperWalkFloor;
         std::vector<std::vector<WaitingTransportBoardingLeg>> waitingTransportBySiteCapTmpl;
         std::int32_t totalWaitingLiveTransportSlots{0};
         std::unordered_map<TomorrowCacheKey, MilliFunds, TomorrowCacheKeyHash> tomorrowCache;
@@ -1786,12 +1787,33 @@ namespace Coordinator
                         capperFactoryTiles[ti].push_back(s.tile);
                 }
             }
+            fast->liveCapperWalkFloor.assign(propCount, UNIFIED_PROD_UNREACHABLE_TURNS);
             std::vector<std::vector<std::int32_t>> livePassengerFwd(m_input.friendlyPassengers.size());
             for (std::size_t li = 0; li < m_input.friendlyPassengers.size(); ++li)
             {
                 const auto & lp = m_input.friendlyPassengers[li];
                 if (lp.gridId >= 0 && lp.gridId < static_cast<int>(m_input.grids.size()) && lp.tile != INVALID_TILE)
+                {
                     livePassengerFwd[li] = buildForwardDistances(lp.gridId, lp.tile);
+                    if (lp.canCapture && lp.movementPoints > 0)
+                    {
+                        const std::int32_t rate = std::max<std::int32_t>(
+                            1, lp.captureRate > 0 ? lp.captureRate : static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP));
+                        const std::int32_t capTurns = std::max<std::int32_t>(
+                            1, (m_input.capturePointsToCapture + rate - 1) / rate);
+                        for (std::size_t pi = 0; pi < propCount; ++pi)
+                        {
+                            const std::size_t pIdx = cellIdxOf(m_input.properties[pi].tile);
+                            if (pIdx < livePassengerFwd[li].size() &&
+                                livePassengerFwd[li][pIdx] < std::numeric_limits<std::int32_t>::max())
+                            {
+                                const std::int32_t wt = livePassengerFwd[li][pIdx] == 0
+                                    ? 0 : (livePassengerFwd[li][pIdx] + lp.movementPoints - 1) / lp.movementPoints;
+                                fast->liveCapperWalkFloor[pi] = std::min(fast->liveCapperWalkFloor[pi], wt + capTurns);
+                            }
+                        }
+                    }
+                }
             }
 
             std::int32_t minIslandFerryEta = UNIFIED_PROD_UNREACHABLE_TURNS;
@@ -2045,7 +2067,8 @@ namespace Coordinator
                                         continue;
                                     const std::int32_t sailTurns = std::max<std::int32_t>(
                                         1, (ef[dIdx] + trTmpl.movementPoints - 1) / trTmpl.movementPoints);
-                                    const std::int32_t arrive = 1 + embarks[ei].meetTurns + sailTurns + walkTurns;
+                                    // Unloaded passenger acts on the next turn (+1 post-unload delay).
+                                    const std::int32_t arrive = 1 + embarks[ei].meetTurns + sailTurns + 1 + walkTurns;
                                     if (arrive < bestArrive)
                                     {
                                         bestArrive = arrive;
@@ -3162,10 +3185,14 @@ namespace Coordinator
             return total;
         };
 
-        // Same-landmass counterfactual: transports only earn speedup over foot cappers spawned at own capper sites.
+        // Same-landmass counterfactual: transports only earn speedup over live or newly spawned walking cappers.
         std::vector<std::int32_t> walkFloor(claims.size(), H);
         for (std::size_t pi = 0; pi < claims.size() && pi < m_input.properties.size(); ++pi)
+        {
             walkFloor[pi] = claims[pi];
+            if (pi < m_fast->liveCapperWalkFloor.size())
+                walkFloor[pi] = std::min(walkFloor[pi], m_fast->liveCapperWalkFloor[pi]);
+        }
         for (std::size_t si = 0; si < m_input.sites.size(); ++si)
         {
             const auto & ownS = m_input.sites[si];

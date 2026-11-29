@@ -8824,6 +8824,7 @@ namespace Coordinator
             const std::array<TilePoint, 1> trOriginArr{trPawn.tile};
             const auto trOriginFwd = buildReversePathDistances(trGridId, trOriginArr);
             const bool isEnemyTr = trPawn.enemy;
+            const bool isNavalTr = (trPawn.unitType & GameEnums::UnitType_Naval) != 0;
             const std::size_t propBegin = isEnemyTr ? friendlyPropEnd : 0;
             const std::size_t propEnd = isEnemyTr ? m_ferryProperties.size() : friendlyPropEnd;
 
@@ -8831,6 +8832,21 @@ namespace Coordinator
             {
                 ensurePassengerGridDists(pGridId, isCapper, isEnemyTr);
                 const auto & pGrid = m_local.grids[static_cast<std::size_t>(pGridId)];
+                int maxCapMoveForGrid = MAP_HORIZON_CAPPER_SPEED;
+                if (isCapper)
+                {
+                    for (const int cKi : trPawn.loadedCargoKis)
+                        if (cKi >= 0 && cKi < static_cast<int>(m_local.units.size()) &&
+                            pawnTravelGrid(m_local.units[static_cast<std::size_t>(cKi)]) == pGridId)
+                            maxCapMoveForGrid = std::max(maxCapMoveForGrid, m_local.units[static_cast<std::size_t>(cKi)].movement);
+                    for (const int pKi : trPawn.compatiblePassengerKis)
+                        if (pKi >= 0 && pKi < static_cast<int>(m_local.units.size()) &&
+                            pawnTravelGrid(m_local.units[static_cast<std::size_t>(pKi)]) == pGridId)
+                            maxCapMoveForGrid = std::max(maxCapMoveForGrid, m_local.units[static_cast<std::size_t>(pKi)].movement);
+                }
+                const int minDropActTurn = (trPawn.loadedUnitCount > 0)
+                    ? (m_local.transporterRefresh ? 0 : 1)
+                    : (m_local.transporterRefresh ? 1 : 2);
 
                 struct CandidateDrop
                 {
@@ -8879,9 +8895,10 @@ namespace Coordinator
                                         continue;
                                     const int cost = pDists[pi][uIdx];
                                     const auto & fp = m_ferryProperties[pi];
-                                    // Prefer drops unlocking unreachable islands or accelerating walk claims.
-                                    if (fp.walkClaimTurn >= UNIFIED_UNREACHABLE_COST ||
-                                        cost < fp.walkClaimTurn * MAP_HORIZON_CAPPER_SPEED)
+                                    // Exact dominance prune: skip properties that cannot beat walkClaimTurn even at minimum actTurn.
+                                    const int minWalkT = cost == 0 ? 0 : (cost + maxCapMoveForGrid - 1) / maxCapMoveForGrid;
+                                    const int minOwnT = minDropActTurn + minWalkT + FERRY_DEFAULT_CAP_TURNS;
+                                    if (fp.walkClaimTurn >= UNIFIED_UNREACHABLE_COST || minOwnT < fp.walkClaimTurn)
                                     {
                                         cd.propWalkCosts.emplace_back(static_cast<int>(pi), cost);
                                         const MilliFunds propScore =
@@ -9001,6 +9018,10 @@ namespace Coordinator
                         {
                             const TilePoint e{x, y};
                             if (!canLoadAt(e) || !tileEnterable(pGrid, e))
+                                continue;
+                            // Non-naval transports (APC/T-Copter) stage adjacent to factories instead of blocking own pads.
+                            if (!isEnemyTr && !isNavalTr &&
+                                std::ranges::find(m_friendlyFactories, e) != m_friendlyFactories.end())
                                 continue;
                             const std::size_t eIdx = cellIdxOf(e);
                             const int trOriginDist = eIdx < trOriginFwd.size() &&
@@ -9814,10 +9835,15 @@ namespace Coordinator
                 const std::size_t pDestIdx = cellIdxOf(pDest);
                 const MilliFunds innerStandalone = (pp.transportCapacity && pp.loadingPlace > 0)
                     ? standaloneTransportValue(pKi) : 0;
+                // Deduplicate embark choices by bestDropIdx keeping only minimum actTurn before scoring dropValueFor.
+                std::vector<int> minActByDrop(info.drops.size(), UNIFIED_UNREACHABLE_COST);
                 for (const auto & emb : info.embarks)
                 {
                     if (emb.passengerGridId != pGrid || emb.bestDropIdx < 0 ||
                         static_cast<std::size_t>(emb.bestDropIdx) >= info.drops.size())
+                        continue;
+                    const std::size_t dIdx = static_cast<std::size_t>(emb.bestDropIdx);
+                    if (info.drops[dIdx].forCapper != stageAsCapper)
                         continue;
                     if (trDestIdx >= emb.trDistToEmbark.size() || pDestIdx >= emb.pDistToEmbark.size() ||
                         emb.trDistToEmbark[trDestIdx] >= std::numeric_limits<std::int32_t>::max() ||
@@ -9831,11 +9857,15 @@ namespace Coordinator
                     const int tLoad = std::max(trMeetT, pMeetT) + 1;
                     const int sailTurns = std::max(1, (emb.sailCostToBestDrop + info.trMove - 1) / info.trMove);
                     const int actTurn = tLoad + sailTurns + (m_local.transporterRefresh ? 0 : 1);
-                    const auto & drop = info.drops[static_cast<std::size_t>(emb.bestDropIdx)];
-                    if (drop.forCapper != stageAsCapper)
+                    if (actTurn < H && actTurn < minActByDrop[dIdx])
+                        minActByDrop[dIdx] = actTurn;
+                }
+                for (std::size_t dIdx = 0; dIdx < info.drops.size(); ++dIdx)
+                {
+                    if (minActByDrop[dIdx] >= H)
                         continue;
                     std::vector<int> candProps;
-                    const MilliFunds val = dropValueFor(pKi, drop, actTurn, claimedProps, &candProps);
+                    const MilliFunds val = dropValueFor(pKi, info.drops[dIdx], minActByDrop[dIdx], claimedProps, &candProps);
                     if (val > innerStandalone && val > bestStageVal)
                     {
                         bestStageVal = val;
