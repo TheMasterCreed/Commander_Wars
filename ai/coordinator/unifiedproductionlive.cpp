@@ -71,6 +71,17 @@ namespace Coordinator
         constexpr std::int32_t LIVE_E0_DIAL_MAX_MP = 32;
         constexpr qint32 LIVE_OFF_MAP_PROBE_COORD = -10;
 
+        // Matches Unit::canCounterAttack: melee distance 1 counters whenever defMinR<=1; ranged counters only if defCanCounterRanged.
+        inline bool canCounterAtDist(std::int32_t fireDist, std::int32_t defMinR,
+                                     std::int32_t defMaxR, bool defCanCounterRanged) noexcept
+        {
+            const std::int32_t effMin = std::max<std::int32_t>(1, defMinR);
+            const std::int32_t effMax = std::max(effMin, defMaxR);
+            if (fireDist < effMin || fireDist > effMax)
+                return false;
+            return fireDist == 1 || defCanCounterRanged;
+        }
+
         bool actionListHasResupply(const QStringList & actions)
         {
             for (const QString & act : actions)
@@ -382,6 +393,27 @@ namespace Coordinator
                 legacyEnemyGridCache.emplace(key, nextLegacyGridId++);
         };
 
+        std::map<QString, bool> counterOnRangeCache;
+        const auto queryCanCounterOnRangeAttacks = [&](Unit & probe) -> bool {
+            const QString uId = probe.getUnitID();
+            if (const auto it = counterOnRangeCache.find(uId); it != counterOnRangeCache.end())
+                return it->second;
+            bool res = false;
+            if (Interpreter * pInterp = Interpreter::getInstance(); pInterp != nullptr)
+            {
+                QJSValueList args({JsThis::getJsThis(&probe), 0, 0,
+                                   JsThis::getJsThis(&probe), 0, 2,
+                                   JsThis::getJsThis(nullptr),
+                                   GameEnums::LuckDamageMode_Average,
+                                   GameMap::getMapJsThis(&map)});
+                const QJSValue erg = pInterp->doFunction(uId, QStringLiteral("canCounterOnRangeAttacks"), args);
+                if (erg.isBool())
+                    res = erg.toBool();
+            }
+            counterOnRangeCache.emplace(uId, res);
+            return res;
+        };
+
         const auto ensureTemplateIndex = [&](const QString & unitId, TilePoint sampleTile) -> int {
             if (const auto it = templateById.find(unitId); it != templateById.end())
                 return it->second;
@@ -400,6 +432,7 @@ namespace Coordinator
             tmpl.maxRange = std::max<qint32>(1, probe->getMaxRange(pos));
             tmpl.maxAmmo = std::max<qint32>(0, probe->getMaxAmmo1());
             tmpl.canMoveAndFire = probe->canMoveAndFire(pos);
+            tmpl.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*probe);
             tmpl.canCapture = probe->canCapture();
             tmpl.captureRate = tmpl.canCapture ? std::max<qint32>(0, probe->getCaptureRate(pos)) : 0;
             tmpl.hasWeapons = probe->hasWeapons();
@@ -971,6 +1004,25 @@ namespace Coordinator
                         (std::max(0.0, static_cast<double>(pUnit->getHp())) / UNIFIED_PROD_FULL_HP)));
                     input.totalFriendlyCombatCapital += liveCap;
                     ++input.friendlyCombatUnitCount;
+                    if (liveCap > 0)
+                    {
+                        int fcGridId = -1;
+                        if (known.movementPoints > 0)
+                        {
+                            Player & fOwner = pUnit->getOwner() != nullptr ? *pUnit->getOwner() : player;
+                            fcGridId = ensureInputGrid(fOwner, known.unitId);
+                        }
+                        input.friendlyCombatUnits.push_back(ProductionFriendlyCombatUnit{
+                            .tile = {known.x, known.y},
+                            .gridId = fcGridId,
+                            .movementPoints = known.movementPoints,
+                            .minRange = std::max<std::int32_t>(1, known.minRange),
+                            .maxRange = std::max<std::int32_t>(1, known.maxRange),
+                            .canMoveAndFire = known.canMoveAndFire,
+                            .canCapture = known.canCapture,
+                            .liveCapital = liveCap,
+                        });
+                    }
                     // Track ground and naval screen anchors separately so ocean ships never inflate land screenGain and vice versa.
                     if (rel == Relation::Own)
                     {
@@ -1010,6 +1062,7 @@ namespace Coordinator
             eu.minRange = std::max<qint32>(1, known.minRange);
             eu.maxRange = std::max<qint32>(1, known.maxRange);
             eu.canMoveAndFire = known.canMoveAndFire;
+            eu.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*pUnit);
             eu.canCapture = known.canCapture;
             eu.captureRate = known.canCapture ? std::max<std::int32_t>(0, known.captureRate) : 0;
             eu.unitType = pUnit->getUnitType();
@@ -1181,6 +1234,7 @@ namespace Coordinator
                 ceu.minRange = std::max<qint32>(1, pCargo->getMinRange(uPt));
                 ceu.maxRange = std::max<qint32>(1, pCargo->getMaxRange(uPt));
                 ceu.canMoveAndFire = pCargo->canMoveAndFire(uPt);
+                ceu.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*pCargo);
                 ceu.canCapture = pCargo->canCapture();
                 ceu.captureRate = ceu.canCapture ? std::max<std::int32_t>(0, pCargo->getCaptureRate(uPt)) : 0;
                 ceu.unitType = pCargo->getUnitType();
@@ -1446,6 +1500,7 @@ namespace Coordinator
                 tmpl.maxRange = std::max<qint32>(1, probe.getMaxRange(pos));
                 tmpl.maxAmmo = std::max<qint32>(0, probe.getMaxAmmo1());
                 tmpl.canMoveAndFire = probe.canMoveAndFire(pos);
+                tmpl.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(probe);
                 tmpl.canCapture = probe.canCapture();
                 tmpl.captureRate = tmpl.canCapture ? std::max<qint32>(0, probe.getCaptureRate(pos)) : 0;
                 tmpl.hasWeapons = probe.hasWeapons();
@@ -1545,6 +1600,7 @@ namespace Coordinator
                 targetEu.minRange = std::max<qint32>(1, fKnown.minRange);
                 targetEu.maxRange = std::max<qint32>(1, fKnown.maxRange);
                 targetEu.canMoveAndFire = fKnown.canMoveAndFire;
+                targetEu.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*pFriendly);
                 targetEu.canCapture = fKnown.canCapture;
                 targetEu.captureRate = fKnown.canCapture ? std::max<std::int32_t>(0, fKnown.captureRate) : 0;
                 targetEu.unitType = pFriendly->getUnitType();
@@ -1712,6 +1768,22 @@ namespace Coordinator
                         static_cast<double>(eu.replacementCost) * (eu.hp / UNIFIED_PROD_FULL_HP)));
                     eInp.totalFriendlyCombatCapital += liveCap;
                     ++eInp.friendlyCombatUnitCount;
+                    if (eu.knowledgeUnitIndex != NO_UNIT && liveCap > 0)
+                    {
+                        int efcGridId = -1;
+                        if (eu.movementPoints > 0)
+                            efcGridId = ensureEnemyInputGrid(*pEnemy, eUnitId);
+                        eInp.friendlyCombatUnits.push_back(ProductionFriendlyCombatUnit{
+                            .tile = eu.tile,
+                            .gridId = efcGridId,
+                            .movementPoints = eu.movementPoints,
+                            .minRange = eu.minRange,
+                            .maxRange = eu.maxRange,
+                            .canMoveAndFire = eu.canMoveAndFire,
+                            .canCapture = eu.canCapture,
+                            .liveCapital = liveCap,
+                        });
+                    }
                     if ((eu.unitType & GameEnums::UnitType_Naval) == 0)
                     {
                         if (eu.canMoveAndFire && !eu.canCapture)
@@ -1730,6 +1802,7 @@ namespace Coordinator
                     ProductionUnitTemplate eOwnTmpl;
                     eOwnTmpl.cost = eu.replacementCost;
                     eOwnTmpl.canMoveAndFire = eu.canMoveAndFire;
+                    eOwnTmpl.canCounterOnRangeAttacks = eu.canCounterOnRangeAttacks;
                     eOwnTmpl.minRange = eu.minRange;
                     eOwnTmpl.maxRange = eu.maxRange;
                     eOwnTmpl.hasWeapons = true;
@@ -1742,10 +1815,11 @@ namespace Coordinator
                         if (rawDmg <= 0.0)
                             continue;
                         eOwnTmpl.baseDamageVsEnemy[ti] = rawDmg * (eu.hp / UNIFIED_PROD_FULL_HP);
-                        if (eu.canMoveAndFire && eInp.enemies[ti].canMoveAndFire)
+                        const auto & et = eInp.enemies[ti];
+                        if (canCounterAtDist(eu.minRange, et.minRange, et.maxRange, et.canCounterOnRangeAttacks))
                         {
-                            eOwnTmpl.returnDamageFromEnemy[ti] =
-                                std::max(0.0, oracle.baseDamageWithAmmo(*eTargetUnits[ti], *pEUnit, 1, 1, 1));
+                            eOwnTmpl.returnDamageFromEnemy[ti] = std::max(
+                                0.0, oracle.baseDamageWithAmmo(*eTargetUnits[ti], *pEUnit, eu.minRange, et.minRange, et.maxRange));
                         }
                     }
                     applyTemplateCov(eOwnTmpl, eInp.enemies);
@@ -1797,6 +1871,8 @@ namespace Coordinator
                     tmpl.canAttackStealthedTemplate.assign(eTmplCount, 0);
                 if (eAnyStealthTarget)
                     tmpl.canAttackStealthedEnemy.assign(eTargetCount, 0);
+                if (tmpl.isStealthCapable)
+                    tmpl.enemyCanAttackStealthedMe.assign(eTargetCount, 0);
                 Unit & probe = *eTemplateProbes[ti];
                 if (tmpl.hasWeapons)
                 {
@@ -1804,10 +1880,13 @@ namespace Coordinator
                     {
                         tmpl.baseDamageVsTemplate[tj] = oracle.baseDamageWithAmmo(
                             probe, *eTemplateProbes[tj], tmpl.minRange, tmpl.minRange, tmpl.maxRange);
-                        if (eAnyStealthTmpl && eInp.templates[tj].isStealthCapable &&
-                            probe.canAttackStealthedUnit(eTemplateProbes[tj]))
+                        if (eAnyStealthTmpl && eInp.templates[tj].isStealthCapable)
                         {
-                            tmpl.canAttackStealthedTemplate[tj] = 1;
+                            const bool prevH = eTemplateProbes[tj]->getHidden();
+                            eTemplateProbes[tj]->setHidden(true);
+                            if (probe.canAttackStealthedUnit(eTemplateProbes[tj]))
+                                tmpl.canAttackStealthedTemplate[tj] = 1;
+                            eTemplateProbes[tj]->setHidden(prevH);
                         }
                     }
                 }
@@ -1815,6 +1894,14 @@ namespace Coordinator
                 {
                     Unit * pTarget = eTargetUnits[ei];
                     const auto & target = eInp.enemies[ei];
+                    if (tmpl.isStealthCapable)
+                    {
+                        const bool prevH = probe.getHidden();
+                        probe.setHidden(true);
+                        if (pTarget->canAttackStealthedUnit(&probe))
+                            tmpl.enemyCanAttackStealthedMe[ei] = 1;
+                        probe.setHidden(prevH);
+                    }
                     if (tmpl.hasWeapons)
                     {
                         tmpl.baseDamageVsEnemy[ei] = oracle.baseDamageWithAmmo(
@@ -1824,10 +1911,10 @@ namespace Coordinator
                         {
                             tmpl.canAttackStealthedEnemy[ei] = 1;
                         }
-                        if (tmpl.canMoveAndFire && target.canMoveAndFire)
+                        if (canCounterAtDist(tmpl.minRange, target.minRange, target.maxRange, target.canCounterOnRangeAttacks))
                         {
-                            tmpl.returnDamageFromEnemy[ei] =
-                                std::max(0.0, oracle.baseDamageWithAmmo(*pTarget, probe, 1, 1, 1));
+                            tmpl.returnDamageFromEnemy[ei] = std::max(
+                                0.0, oracle.baseDamageWithAmmo(*pTarget, probe, tmpl.minRange, target.minRange, target.maxRange));
                         }
                     }
                     const double eStrike = oracle.baseDamageWithAmmo(
@@ -1835,10 +1922,11 @@ namespace Coordinator
                     if (eStrike > 0.0)
                     {
                         tmpl.enemyFirstStrikeVsMe[ei] = eStrike;
-                        if (target.canMoveAndFire && tmpl.canMoveAndFire && tmpl.hasWeapons)
+                        if (tmpl.hasWeapons &&
+                            canCounterAtDist(target.minRange, tmpl.minRange, tmpl.maxRange, tmpl.canCounterOnRangeAttacks))
                         {
-                            tmpl.counterDamageWhenStruck[ei] =
-                                std::max(0.0, oracle.baseDamageWithAmmo(probe, *pTarget, 1, 1, 1));
+                            tmpl.counterDamageWhenStruck[ei] = std::max(
+                                0.0, oracle.baseDamageWithAmmo(probe, *pTarget, target.minRange, tmpl.minRange, tmpl.maxRange));
                         }
                     }
                 }
@@ -2017,11 +2105,13 @@ namespace Coordinator
                 eu.minRange = std::max<qint32>(1, probe.getMinRange(pos));
                 eu.maxRange = std::max<qint32>(1, probe.getMaxRange(pos));
                 eu.canMoveAndFire = probe.canMoveAndFire(pos);
+                eu.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(probe);
                 eu.canCapture = probe.canCapture();
                 eu.captureRate = eu.canCapture ? std::max<std::int32_t>(0, probe.getCaptureRate(pos)) : 0;
                 eu.unitType = probe.getUnitType();
                 eu.spawnDelayTurns = delayWave;
                 eu.bypassesGroundScreen = !probe.useTerrainDefense();
+                eu.isStealthCapable = probe.getActionList().contains(QStringLiteral("ACTION_STEALTH"));
                 eu.isProjected = true;
                 eu.repairsOnTile = false;
                 if (eu.movementPoints > 0)
@@ -2246,6 +2336,7 @@ namespace Coordinator
                 eu.minRange = std::max<qint32>(1, probe.getMinRange(pos));
                 eu.maxRange = std::max<qint32>(1, probe.getMaxRange(pos));
                 eu.canMoveAndFire = probe.canMoveAndFire(pos);
+                eu.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(probe);
                 eu.canCapture = probe.canCapture();
                 eu.captureRate = eu.canCapture ? std::max<std::int32_t>(0, probe.getCaptureRate(pos)) : 0;
                 eu.unitType = rs.unitType != 0 ? rs.unitType : probe.getUnitType();
@@ -2338,6 +2429,7 @@ namespace Coordinator
                 ProductionUnitTemplate fTmpl;
                 fTmpl.cost = fCost;
                 fTmpl.canMoveAndFire = known.canMoveAndFire;
+                fTmpl.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*pFriendly);
                 fTmpl.minRange = minR;
                 fTmpl.maxRange = maxR;
                 auto & trades = friendlyPositiveTrades[fi];
@@ -2351,11 +2443,13 @@ namespace Coordinator
                         *pFriendly, *pEnemy, fTmpl.minRange, fTmpl.minRange, fTmpl.maxRange);
                     if (rawDmg <= 0.0)
                         continue;
-                    const double retDmg = (fTmpl.canMoveAndFire && enemy.canMoveAndFire)
-                        ? std::max(0.0, oracle.baseDamageWithAmmo(*pEnemy, *pFriendly, 1, 1, 1))
+                    const double retDmg = canCounterAtDist(
+                        fTmpl.minRange, enemy.minRange, enemy.maxRange, enemy.canCounterOnRangeAttacks)
+                        ? std::max(0.0, oracle.baseDamageWithAmmo(
+                              *pEnemy, *pFriendly, fTmpl.minRange, enemy.minRange, enemy.maxRange))
                         : 0.0;
                     const double trade = UnifiedProductionModel::firstStrikeNetTrade(
-                        fTmpl, enemy, rawDmg * (fHp / UNIFIED_PROD_FULL_HP), retDmg);
+                        fTmpl, enemy, rawDmg * (fHp / UNIFIED_PROD_FULL_HP), retDmg, fTmpl.minRange);
                     if (trade > 0.0)
                     {
                         const double liveCap =
@@ -2449,6 +2543,7 @@ namespace Coordinator
                 ProductionUnitTemplate aTmpl;
                 aTmpl.cost = euA.replacementCost;
                 aTmpl.canMoveAndFire = euA.canMoveAndFire;
+                aTmpl.canCounterOnRangeAttacks = euA.canCounterOnRangeAttacks;
                 aTmpl.minRange = euA.minRange;
                 aTmpl.maxRange = euA.maxRange;
                 struct RivalCovCand
@@ -2476,10 +2571,12 @@ namespace Coordinator
                     if (rawDmg <= 0.0)
                         continue;
                     const double scaledDmg = rawDmg * (euA.hp / UNIFIED_PROD_FULL_HP);
-                    const double retDmg = (aTmpl.canMoveAndFire && euB.canMoveAndFire)
-                        ? std::max(0.0, oracle.baseDamageWithAmmo(*pB, *pA, 1, 1, 1))
+                    const double retDmg = canCounterAtDist(
+                        aTmpl.minRange, euB.minRange, euB.maxRange, euB.canCounterOnRangeAttacks)
+                        ? std::max(0.0, oracle.baseDamageWithAmmo(*pB, *pA, aTmpl.minRange, euB.minRange, euB.maxRange))
                         : 0.0;
-                    const double trade = UnifiedProductionModel::firstStrikeNetTrade(aTmpl, euB, scaledDmg, retDmg);
+                    const double trade = UnifiedProductionModel::firstStrikeNetTrade(
+                        aTmpl, euB, scaledDmg, retDmg, aTmpl.minRange);
                     const double liveCap = (static_cast<double>(euB.replacementCost) * euB.hp) / UNIFIED_PROD_FULL_HP;
                     if (trade > 0.0 && liveCap > 0.0)
                     {
@@ -2529,6 +2626,8 @@ namespace Coordinator
                 tmpl.canAttackStealthedTemplate.assign(tmplCount, 0);
             if (anyStealthEnemy)
                 tmpl.canAttackStealthedEnemy.assign(enemyCount, 0);
+            if (tmpl.isStealthCapable)
+                tmpl.enemyCanAttackStealthedMe.assign(enemyCount, 0);
             Unit & probe = *templateProbes[ti];
             if (tmpl.hasWeapons)
             {
@@ -2536,10 +2635,13 @@ namespace Coordinator
                 {
                     tmpl.baseDamageVsTemplate[tj] = oracle.baseDamageWithAmmo(
                         probe, *templateProbes[tj], tmpl.minRange, tmpl.minRange, tmpl.maxRange);
-                    if (anyStealthTmpl && input.templates[tj].isStealthCapable &&
-                        probe.canAttackStealthedUnit(templateProbes[tj].get()))
+                    if (anyStealthTmpl && input.templates[tj].isStealthCapable)
                     {
-                        tmpl.canAttackStealthedTemplate[tj] = 1;
+                        const bool prevH = templateProbes[tj]->getHidden();
+                        templateProbes[tj]->setHidden(true);
+                        if (probe.canAttackStealthedUnit(templateProbes[tj].get()))
+                            tmpl.canAttackStealthedTemplate[tj] = 1;
+                        templateProbes[tj]->setHidden(prevH);
                     }
                 }
             }
@@ -2551,6 +2653,14 @@ namespace Coordinator
                 const auto & enemy = input.enemies[ei];
                 if (pEnemy == nullptr)
                     continue;
+                if (tmpl.isStealthCapable)
+                {
+                    const bool prevH = probe.getHidden();
+                    probe.setHidden(true);
+                    if (pEnemy->canAttackStealthedUnit(&probe))
+                        tmpl.enemyCanAttackStealthedMe[ei] = 1;
+                    probe.setHidden(prevH);
+                }
                 if (tmpl.hasWeapons)
                 {
                     const double dmg = oracle.baseDamageWithAmmo(
@@ -2561,10 +2671,10 @@ namespace Coordinator
                     {
                         tmpl.canAttackStealthedEnemy[ei] = 1;
                     }
-                    if (tmpl.canMoveAndFire && enemy.canMoveAndFire)
+                    if (canCounterAtDist(tmpl.minRange, enemy.minRange, enemy.maxRange, enemy.canCounterOnRangeAttacks))
                     {
-                        tmpl.returnDamageFromEnemy[ei] =
-                            std::max(0.0, oracle.baseDamageWithAmmo(*pEnemy, probe, 1, 1, 1));
+                        tmpl.returnDamageFromEnemy[ei] = std::max(
+                            0.0, oracle.baseDamageWithAmmo(*pEnemy, probe, tmpl.minRange, enemy.minRange, enemy.maxRange));
                     }
                 }
                 const double eStrike = oracle.baseDamageWithAmmo(
@@ -2572,10 +2682,11 @@ namespace Coordinator
                 if (eStrike > 0.0)
                 {
                     tmpl.enemyFirstStrikeVsMe[ei] = eStrike;
-                    if (enemy.canMoveAndFire && tmpl.canMoveAndFire && tmpl.hasWeapons)
+                    if (tmpl.hasWeapons &&
+                        canCounterAtDist(enemy.minRange, tmpl.minRange, tmpl.maxRange, tmpl.canCounterOnRangeAttacks))
                     {
-                        tmpl.counterDamageWhenStruck[ei] =
-                            std::max(0.0, oracle.baseDamageWithAmmo(probe, *pEnemy, 1, 1, 1));
+                        tmpl.counterDamageWhenStruck[ei] = std::max(
+                            0.0, oracle.baseDamageWithAmmo(probe, *pEnemy, enemy.minRange, tmpl.minRange, tmpl.maxRange));
                     }
                 }
             }
@@ -2682,8 +2793,12 @@ namespace Coordinator
                             const double dmg = oracle.baseDamageWithAmmo(*sp.unit, *pFriendly, sp.minR, sp.minR, sp.maxR);
                             if (dmg <= 0.0)
                                 continue;
-                            const double ret = (known.canMoveAndFire && known.hasWeapons)
-                                ? std::max(0.0, oracle.baseDamageWithAmmo(*pFriendly, *sp.unit, 1, 1, 1))
+                            const std::int32_t fMinR = std::max<std::int32_t>(1, known.minRange);
+                            const std::int32_t fMaxR = std::max(fMinR, known.maxRange);
+                            const bool fCanCounter = known.hasWeapons &&
+                                canCounterAtDist(sp.minR, fMinR, fMaxR, queryCanCounterOnRangeAttacks(*pFriendly));
+                            const double ret = fCanCounter
+                                ? std::max(0.0, oracle.baseDamageWithAmmo(*pFriendly, *sp.unit, sp.minR, fMinR, fMaxR))
                                 : 0.0;
                             const double dealtHp = std::min(fHp, dmg / UNIFIED_PROD_HP_PERCENT_PER_STEP);
                             const double fAfterHp = std::max(0.0, fHp - dealtHp);
@@ -3010,15 +3125,20 @@ namespace Coordinator
                 if (fTmpl.cost <= 0)
                     continue;
                 fTmpl.canMoveAndFire = fKnown.canMoveAndFire;
+                fTmpl.minRange = std::max<std::int32_t>(1, fKnown.minRange);
+                fTmpl.maxRange = std::max(fTmpl.minRange, fKnown.maxRange);
+                fTmpl.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*pFriendly);
                 const double eStrike = std::max(0.0, oracle.baseDamageWithAmmo(
                     *pEnemy, *pFriendly, eu.minRange, eu.minRange, eu.maxRange));
                 if (eStrike <= 0.0)
                     continue;
-                const double ourCounter = (eu.canMoveAndFire && fKnown.canMoveAndFire && fKnown.hasWeapons)
-                    ? std::max(0.0, oracle.baseDamageWithAmmo(*pFriendly, *pEnemy, 1, 1, 1))
+                const double ourCounter = (fKnown.hasWeapons &&
+                    canCounterAtDist(eu.minRange, fTmpl.minRange, fTmpl.maxRange, fTmpl.canCounterOnRangeAttacks))
+                    ? std::max(0.0, oracle.baseDamageWithAmmo(
+                          *pFriendly, *pEnemy, eu.minRange, fTmpl.minRange, fTmpl.maxRange))
                     : 0.0;
                 const MilliFunds strikeThreat = static_cast<MilliFunds>(std::llround(
-                    UnifiedProductionModel::enemyFirstStrikeNetThreat(fTmpl, fullEnemy, eStrike, ourCounter)));
+                    UnifiedProductionModel::enemyFirstStrikeNetThreat(fTmpl, fullEnemy, eStrike, ourCounter, eu.minRange)));
                 if (strikeThreat > 0)
                 {
                     threatSum += strikeThreat;
@@ -3500,8 +3620,9 @@ namespace Coordinator
                     for (std::size_t pi = 0; pi < propCount; ++pi)
                     {
                         auto & cp = input.properties[pi];
-                        if (cp.blocked || cp.owner != OwnerSign::Enemy)
+                        if (cp.blocked || (cp.owner != OwnerSign::Enemy && cp.owner != OwnerSign::Neutral))
                             continue;
+                        const bool isNeutralProp = cp.owner == OwnerSign::Neutral;
                         const bool midCaptureByOurs = std::ranges::any_of(liveFriendlyUnits, [&](const auto & pair) {
                             const auto & fk = knowledge.units()[static_cast<std::size_t>(pair.first)];
                             return fk.capturePoints > 0 && fk.x == cp.tile.x && fk.y == cp.tile.y;
@@ -3511,7 +3632,9 @@ namespace Coordinator
                         const std::int32_t capArrive = minAnchorTurns(ownAnchors, cp.tile);
                         if (capArrive >= UNIFIED_PROD_UNREACHABLE_TURNS)
                         {
-                            cp.blocked = true;
+                            // Island neutrals are captured via amphibious ferries; only mark unreachable enemy land props blocked.
+                            if (!isNeutralProp)
+                                cp.blocked = true;
                             continue;
                         }
                         const std::int32_t capFinish = std::min<std::int32_t>(horizon, std::max<std::int32_t>(1, capArrive) + 1);
@@ -3529,6 +3652,9 @@ namespace Coordinator
                                 continue;
                             }
                             if (!pEnemy->hasWeapons())
+                                continue;
+                            // For neutral properties, only non-capturing combat guards block cappers so equal Inf races stay contested.
+                            if (isNeutralProp && eu.canCapture)
                                 continue;
                             const std::int32_t tStrike = getGuardStrikeTurn(gi, pi);
                             if (tStrike <= capFinish)
@@ -3557,6 +3683,7 @@ namespace Coordinator
                                 fTmpl.minRange = fMinR;
                                 fTmpl.maxRange = fMaxR;
                                 fTmpl.canMoveAndFire = esc.known.canMoveAndFire;
+                                fTmpl.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*esc.unit);
                                 fTmpl.hasWeapons = true;
                                 for (const std::size_t gei : activeGuardEnemyIdx)
                                 {
@@ -3565,8 +3692,10 @@ namespace Coordinator
                                     const double bDmg = oracle.baseDamageWithAmmo(
                                         *esc.unit, *pGuard, fMinR, fMinR, fMaxR) *
                                         (static_cast<double>(esc.unit->getHp()) / UNIFIED_PROD_FULL_HP);
-                                    const double rDmg = (esc.known.canMoveAndFire && geu.canMoveAndFire && fMinR == 1 && geu.minRange == 1)
-                                        ? std::max(0.0, oracle.baseDamageWithAmmo(*pGuard, *esc.unit, 1, 1, 1))
+                                    const double rDmg = canCounterAtDist(
+                                        fMinR, geu.minRange, geu.maxRange, geu.canCounterOnRangeAttacks)
+                                        ? std::max(0.0, oracle.baseDamageWithAmmo(
+                                              *pGuard, *esc.unit, fMinR, geu.minRange, geu.maxRange))
                                         : 0.0;
                                     if (UnifiedProductionModel::firstStrikeNetTrade(fTmpl, geu, bDmg, rDmg, fMinR) > 0.0)
                                     {

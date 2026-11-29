@@ -1486,12 +1486,60 @@ namespace Coordinator
         else
         {
             const auto conflicts = result.plan.rebuildVacateEdges(problem.m_occupancy);
-            if (!conflicts.empty())
+            for (const VacateConflict & conflict : conflicts)
             {
-                result.error =
-                    MasterAssignmentReplayError::VacateConflict;
-                result.actionIndex = conflicts.front().moverAction;
-                return result;
+                bool sequentialKillResolved = false;
+                if (conflict.occupantAction == NO_ACTION && conflict.occupantUnit != NO_UNIT)
+                {
+                    // Allow multi-shooter sequential defense-star kills to pass into prepareReplyPassPlan's exact check.
+                    const MasterCandidate * moverCand = nullptr;
+                    for (const MasterActor & actor : problem.m_actors)
+                    {
+                        const auto slot = static_cast<std::size_t>(actor.canonicalSlot);
+                        if (result.actionIndices[slot] == conflict.moverAction &&
+                            choices[slot] != NO_CANDIDATE)
+                        {
+                            moverCand = &actor.candidates[static_cast<std::size_t>(choices[slot])];
+                            break;
+                        }
+                    }
+                    if (moverCand != nullptr &&
+                        !moverCand->requiredKilledKnowledgeIndices.empty() &&
+                        std::ranges::find(moverCand->requiredKilledEnemyIds, conflict.occupantUnit) !=
+                            moverCand->requiredKilledEnemyIds.end())
+                    {
+                        std::vector<std::int32_t> seqKillers;
+                        for (std::int32_t idx = 0; idx < result.plan.actionCount(); ++idx)
+                        {
+                            if (idx == conflict.moverAction)
+                                continue;
+                            const PlannedAction & a = result.plan.action(idx);
+                            if (isLiveState(a.state) && a.targetUnitId == conflict.occupantUnit &&
+                                a.plannedDamageSteps > 0)
+                                seqKillers.push_back(idx);
+                        }
+                        if (seqKillers.size() >= 2)
+                        {
+                            sequentialKillResolved = true;
+                            for (const std::int32_t killerAction : seqKillers)
+                            {
+                                if (!result.plan.hasEdge(killerAction, conflict.moverAction) &&
+                                    !result.plan.addEdge(killerAction, conflict.moverAction, PlanEdgeKind::Wallbreak))
+                                {
+                                    sequentialKillResolved = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!sequentialKillResolved)
+                {
+                    result.error =
+                        MasterAssignmentReplayError::VacateConflict;
+                    result.actionIndex = conflict.moverAction;
+                    return result;
+                }
             }
         }
         for (const MasterActor & actor : problem.m_actors)
@@ -1613,7 +1661,21 @@ namespace Coordinator
             }
             for (const std::int32_t reqEnemyId : cand.requiredKilledEnemyIds)
             {
-                const auto killers = result.plan.lethalContributorsOn(reqEnemyId);
+                auto killers = result.plan.lethalContributorsOn(reqEnemyId);
+                // Multi-shooter sequential defense-star drops can kill even when solo damageSteps sum below full HP.
+                if (killers.empty() && !cand.requiredKilledKnowledgeIndices.empty())
+                {
+                    for (std::int32_t idx = 0; idx < result.plan.actionCount(); ++idx)
+                    {
+                        if (idx == actionIndex)
+                            continue;
+                        const PlannedAction & a = result.plan.action(idx);
+                        if (isLiveState(a.state) && a.targetUnitId == reqEnemyId && a.plannedDamageSteps > 0)
+                            killers.push_back(idx);
+                    }
+                    if (killers.size() < 2)
+                        killers.clear();
+                }
                 if (killers.empty())
                 {
                     result.error = MasterAssignmentReplayError::DependencyRejected;

@@ -188,10 +188,14 @@ namespace Coordinator
 
         int attackRingPathCostPublic(int ki, TilePoint from, TilePoint target, int minR, int maxR) const;
 
+        int tilePathDistancePublic(int ki, TilePoint from, TilePoint to, bool allowAdjacent) const;
+
         int indirectScreenContactCount(int ownKi, TilePoint ownPos, std::span<const int> choices = {}) const;
 
         bool isJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR,
                                           std::span<const int> choices = {}) const;
+
+        bool isUnitConceded(int ki) const;
 
         bool indirectCoversMeleeSquares(int fcKi, TilePoint indirectPos, int moveBudget, int minR, int maxR,
                                         TilePoint defendedTile, std::uint8_t adjMask,
@@ -380,6 +384,12 @@ namespace Coordinator
 
         std::pair<int, int> unitAttackRange(int ki) const;
 
+        bool unitCanMoveAndFire(int ki) const;
+
+        bool unitCanCounterOnRangeAttacks(int ki) const;
+
+        bool unitCanCounterAtDistance(int defenderKi, int fireDist) const;
+
         static bool tileEnterable(const MobilityCostGrid & grid, TilePoint t);
 
         std::vector<std::int32_t> buildReversePathDistancesOnGrid(
@@ -458,6 +468,7 @@ namespace Coordinator
             int maxRange{1};
             std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
             bool canMoveAndFire{true};
+            bool canCounterOnRangeAttacks{false};
             bool screenableByDirect{true};
             bool capper{false};
             MilliFunds fullFirstStrikeThreat{0};
@@ -635,6 +646,9 @@ namespace Coordinator
 
         std::map<int, std::vector<TilePoint>> m_targetableEnemiesByKi;
         std::map<int, std::vector<TilePoint>> m_alternateFrontAnchorsByKi;
+        std::vector<std::uint8_t> m_enemyClusterOverwhelmed;
+        std::vector<std::uint8_t> m_unitOriginConceded;
+        std::vector<int> m_prodGridToLocalGrid;
         std::map<std::tuple<int, int, int, std::vector<int>>, std::vector<std::int32_t>> m_enemyPathDistByTargetSet;
         std::map<int, const std::vector<std::int32_t> *> m_enemyPathDistByKi;
         std::map<int, std::vector<std::int32_t>> m_factoryPathDistByGrid;

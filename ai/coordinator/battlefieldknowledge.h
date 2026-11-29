@@ -46,6 +46,7 @@ namespace Coordinator
         qint32 minRange{1};
         qint32 maxRange{1};
         bool canMoveAndFire{false};
+        bool canCounterOnRangeAttacks{false};
         bool canFire{false};
         // Capability; captureRate is a fact about this tile only.
         bool canCapture{false};

@@ -1,5 +1,7 @@
 #include "ai/coordinator/battlefieldknowledge.h"
 
+#include <algorithm>
+
 #include "game/GameEnums.h"
 #include "game/building.h"
 #include "game/gamemap.h"
@@ -80,6 +82,13 @@ namespace
         known.minRange = unit.getMinRange(position);
         known.maxRange = unit.getMaxRange(position);
         known.canMoveAndFire = unit.canMoveAndFire(position);
+        if (known.maxRange > 1)
+        {
+            const qint32 probeDist = std::max<qint32>(2, known.minRange);
+            known.canCounterOnRangeAttacks = unit.canCounterAttack(
+                nullptr, position, &unit, QPoint(position.x() + probeDist, position.y()),
+                GameEnums::LuckDamageMode_Average);
+        }
         known.canFire = canFireAnyWeapon(unit);
         // Gated so CO capture hooks skip non capturers.
         known.canCapture = unit.canCapture();
