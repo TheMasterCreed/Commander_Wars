@@ -8659,7 +8659,8 @@ namespace Coordinator
                 if (d >= UNIFIED_UNREACHABLE_COST)
                     continue;
                 const int mv = std::max(1, cp.movement);
-                const int walkT = d == 0 ? 0 : (d + mv - 1) / mv;
+                // A capper within 1 move walks onto the property and starts capturing on the same turn.
+                const int walkT = d <= mv ? 0 : (d - 1) / mv;
                 bestWalkTurn = std::min(bestWalkTurn, walkT + FERRY_DEFAULT_CAP_TURNS);
             }
             m_ferryProperties.push_back({pt, swing, stratBonus, bestWalkTurn});
@@ -8705,7 +8706,7 @@ namespace Coordinator
                     if (d >= UNIFIED_UNREACHABLE_COST)
                         continue;
                     const int mv = std::max(1, cp.movement);
-                    const int walkT = d == 0 ? 0 : (d + mv - 1) / mv;
+                    const int walkT = d <= mv ? 0 : (d - 1) / mv;
                     bestEnemyWalkTurn = std::min(bestEnemyWalkTurn, walkT + FERRY_DEFAULT_CAP_TURNS);
                 }
                 m_ferryProperties.push_back({pt, swing, stratBonus, bestEnemyWalkTurn});
@@ -8896,7 +8897,7 @@ namespace Coordinator
                                     const int cost = pDists[pi][uIdx];
                                     const auto & fp = m_ferryProperties[pi];
                                     // Exact dominance prune: skip properties that cannot beat walkClaimTurn even at minimum actTurn.
-                                    const int minWalkT = cost == 0 ? 0 : (cost + maxCapMoveForGrid - 1) / maxCapMoveForGrid;
+                                    const int minWalkT = cost <= maxCapMoveForGrid ? 0 : (cost - 1) / maxCapMoveForGrid;
                                     const int minOwnT = minDropActTurn + minWalkT + FERRY_DEFAULT_CAP_TURNS;
                                     if (fp.walkClaimTurn >= UNIFIED_UNREACHABLE_COST || minOwnT < fp.walkClaimTurn)
                                     {
@@ -8916,8 +8917,9 @@ namespace Coordinator
                                         UNIFIED_UNREACHABLE_COST)
                                 {
                                     const int sailT = std::max(1, (trOriginDist + trMove - 1) / trMove);
-                                    const int walkT = (cd.propWalkCosts.front().second + MAP_HORIZON_CAPPER_SPEED - 1) /
-                                                      MAP_HORIZON_CAPPER_SPEED;
+                                    const int firstCost = cd.propWalkCosts.front().second;
+                                    const int walkT = firstCost <= MAP_HORIZON_CAPPER_SPEED
+                                        ? 0 : (firstCost - 1) / MAP_HORIZON_CAPPER_SPEED;
                                     minIslandFerryEta = std::min(minIslandFerryEta, sailT + walkT);
                                 }
                             }
@@ -9377,7 +9379,7 @@ namespace Coordinator
                                 const int walkCost = gridTileDistance(nGridId, curTile, propTile, false);
                                 if (walkCost < UNIFIED_UNREACHABLE_COST)
                                 {
-                                    const int walkTurns = walkCost == 0 ? 0 : (walkCost + nMove - 1) / nMove;
+                                    const int walkTurns = walkCost <= nMove ? 0 : (walkCost - 1) / nMove;
                                     bestOwnTurn = std::min(bestOwnTurn, curTurn + unloadDelay + walkTurns + FERRY_CAP_TURNS);
                                 }
                             }
@@ -9436,7 +9438,8 @@ namespace Coordinator
                         : gridTileDistance(pGridId, curTile, m_ferryProperties[static_cast<std::size_t>(pi)].tile, false);
                     if (stepCost >= UNIFIED_UNREACHABLE_COST)
                         continue;
-                    const int walkTurns = stepCost == 0 ? 0 : (stepCost + pMove - 1) / pMove;
+                    // A capper within 1 move walks onto the property and starts capturing on the same turn.
+                    const int walkTurns = stepCost <= pMove ? 0 : (stepCost - 1) / pMove;
                     const int ownTurn = curTurn + walkTurns + FERRY_CAP_TURNS;
                     if (ownTurn >= H)
                         continue;

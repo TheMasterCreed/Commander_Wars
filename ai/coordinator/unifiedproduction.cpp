@@ -1807,8 +1807,8 @@ namespace Coordinator
                             if (pIdx < livePassengerFwd[li].size() &&
                                 livePassengerFwd[li][pIdx] < std::numeric_limits<std::int32_t>::max())
                             {
-                                const std::int32_t wt = livePassengerFwd[li][pIdx] == 0
-                                    ? 0 : (livePassengerFwd[li][pIdx] + lp.movementPoints - 1) / lp.movementPoints;
+                                const std::int32_t wt = livePassengerFwd[li][pIdx] <= lp.movementPoints
+                                    ? 0 : (livePassengerFwd[li][pIdx] - 1) / lp.movementPoints;
                                 fast->liveCapperWalkFloor[pi] = std::min(fast->liveCapperWalkFloor[pi], wt + capTurns);
                             }
                         }
@@ -1896,8 +1896,9 @@ namespace Coordinator
                                         revTable[pi][uIdx] >= std::numeric_limits<std::int32_t>::max())
                                         continue;
                                     const std::int32_t walkCost = revTable[pi][uIdx];
-                                    const std::int32_t walkTurns = walkCost == 0
-                                        ? 0 : (walkCost + capTmpl.movementPoints - 1) / capTmpl.movementPoints;
+                                    // A capper within 1 move walks onto the property and starts capturing on the same turn.
+                                    const std::int32_t walkTurns = walkCost <= capTmpl.movementPoints
+                                        ? 0 : (walkCost - 1) / capTmpl.movementPoints;
                                     auto & list = propDrops[pi];
                                     bool updated = false;
                                     for (auto & [dt, wt] : list)
@@ -2964,7 +2965,7 @@ namespace Coordinator
                                 if (m_input.properties[pi].blocked) continue;
                                 const std::int32_t c = p2p[static_cast<std::size_t>(fCurP)][pi];
                                 if (c >= std::numeric_limits<std::int32_t>::max()) continue;
-                                const std::int32_t wt = (c + tmpl.movementPoints - 1) / tmpl.movementPoints;
+                                const std::int32_t wt = c <= tmpl.movementPoints ? 0 : (c - 1) / tmpl.movementPoints;
                                 const std::int32_t ownT = fCurT + wt + capTurns;
                                 if (ownT >= ferryH || ownT >= ferryClaims[pi]) continue;
                                 const MilliFunds g = std::max<MilliFunds>(
@@ -3211,7 +3212,7 @@ namespace Coordinator
                 {
                     const std::int32_t wt = travelTurnsSiteToProp(static_cast<int>(si), static_cast<int>(pi), cTmpl);
                     if (wt < UNIFIED_PROD_UNREACHABLE_TURNS)
-                        walkFloor[pi] = std::min(walkFloor[pi], spawnTurn + 1 + wt + capTurns);
+                        walkFloor[pi] = std::min(walkFloor[pi], spawnTurn + 1 + std::max<std::int32_t>(0, wt - 1) + capTurns);
                 }
             }
         }
@@ -3286,7 +3287,7 @@ namespace Coordinator
                             {
                                 const std::int32_t c = p2p[static_cast<std::size_t>(curProp)][pi];
                                 if (c >= std::numeric_limits<std::int32_t>::max()) continue;
-                                const std::int32_t wt = (c + chosen.capperMove - 1) / chosen.capperMove;
+                                const std::int32_t wt = c <= chosen.capperMove ? 0 : (c - 1) / chosen.capperMove;
                                 const std::int32_t ownT = curTurn + wt + capTurns;
                                 const std::int32_t baseClaim = std::min(claims[pi], walkFloor[pi]);
                                 if (ownT >= H || ownT >= baseClaim) continue;
