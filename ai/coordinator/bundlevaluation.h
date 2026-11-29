@@ -65,6 +65,18 @@ namespace Coordinator
         Repair,
         Load,
         Unload,
+        SupportAll,
+        SupportSingle,
+    };
+
+    enum class SupportActionCode : std::int8_t
+    {
+        None,
+        Ration,
+        RationMoney,
+        SingleSupply,
+        SingleRepair,
+        SingleFreeRepair,
     };
 
     // resupplied ammo is unpriced
@@ -83,6 +95,13 @@ namespace Coordinator
         std::int32_t cargoSlot{-1};
         std::int32_t cargoKnowledgeIndex{NO_UNIT};
         std::int32_t transportSlotsAvailable{1};
+        SupportActionCode supportAction{SupportActionCode::None};
+        std::int32_t partnerKnowledgeIndex{NO_UNIT};
+        TilePoint supportTargetTile{INVALID_TILE};
+        std::int32_t repairHealSteps{0};
+        MilliFunds repairFundsCost{0};
+        bool refillsFuel{false};
+        bool refillsAmmo{false};
     };
 
     // only the payload matching kind is read
@@ -140,6 +159,25 @@ namespace Coordinator
         return bundle.components.size() == 1 &&
                bundle.components.front().kind == ComponentKind::Service &&
                bundle.components.front().service.serviceKind == ServiceActionKind::Unload;
+    }
+
+    inline bool isSupportAllBundle(const ActionBundle & bundle)
+    {
+        return bundle.components.size() == 1 &&
+               bundle.components.front().kind == ComponentKind::Service &&
+               bundle.components.front().service.serviceKind == ServiceActionKind::SupportAll;
+    }
+
+    inline bool isSupportSingleBundle(const ActionBundle & bundle)
+    {
+        return bundle.components.size() == 1 &&
+               bundle.components.front().kind == ComponentKind::Service &&
+               bundle.components.front().service.serviceKind == ServiceActionKind::SupportSingle;
+    }
+
+    inline bool isSupportBundle(const ActionBundle & bundle)
+    {
+        return isSupportAllBundle(bundle) || isSupportSingleBundle(bundle);
     }
 
     // span legality is the builder's contract
@@ -304,6 +342,15 @@ namespace Coordinator
         if (facts.serviceKind == ServiceActionKind::Unload)
         {
             return facts.unloadTile != INVALID_TILE && facts.cargoSlot >= 0;
+        }
+        if (facts.serviceKind == ServiceActionKind::SupportAll)
+        {
+            return facts.refillsFuel || facts.refillsAmmo;
+        }
+        if (facts.serviceKind == ServiceActionKind::SupportSingle)
+        {
+            return facts.partnerUnitId != NO_UNIT && facts.supportTargetTile != INVALID_TILE &&
+                   (facts.refillsFuel || facts.refillsAmmo || facts.repairHealSteps > 0);
         }
         return facts.partnerUnitId != NO_UNIT && facts.partnerReplacementCost >= 0 && facts.repairCost >= 0 &&
                isLiveHpStepCount(facts.partnerHpStepsBefore) && isLiveHpStepCount(facts.partnerHpStepsAfter) &&

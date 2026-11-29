@@ -27,6 +27,7 @@ using spCoordinatedAi = std::shared_ptr<CoordinatedAi>;
 namespace Coordinator
 {
     struct MasterShadowConfig;
+    struct RememberedStealthEnemy;
     class ReplyFactsBuilder;
 }
 
@@ -125,9 +126,9 @@ private:
     spGameAction maybeUpgradeMoveToJoinOrStealth(const Coordinator::PlannedAction & planned,
                                                 const spGameAction & baseAction) const;
     void updateStealthMemory(const Coordinator::BattlefieldKnowledge & knowledge);
-    Coordinator::MilliFunds rememberedEnemySubCapital() const;
+    std::vector<Coordinator::RememberedStealthEnemy> rememberedStealthEnemies() const;
 
-    struct RememberedStealthEnemy
+    struct StealthMemoryEntry
     {
         qint32 engineUnitId{Coordinator::NO_UNIT};
         QString unitId;
@@ -142,7 +143,7 @@ private:
         qint32 stealthDailyFuel{1};
         std::vector<Coordinator::TilePoint> beliefTiles;
     };
-    std::map<qint32, RememberedStealthEnemy> m_stealthMemory;
+    std::map<qint32, StealthMemoryEntry> m_stealthMemory;
     std::set<qint32> m_visibleEnemyUnitIdsAtPlanStart;
 
     Coordinator::BattlefieldKnowledge m_dayStartKnowledge;

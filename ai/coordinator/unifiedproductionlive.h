@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/coordinator/battlefieldknowledge.h"
+#include "ai/coordinator/combatforecast.h"
 #include "ai/coordinator/coordinatorcommon.h"
 #include "ai/coordinator/damageoracle.h"
 #include "ai/coordinator/mobilityfieldcache.h"
@@ -19,5 +20,5 @@ namespace Coordinator
         MobilityFieldCache & mobilityFields, DamageOracle & oracle,
         std::span<const PropertyFacts> properties, const PropertyStockField & stockField,
         bool computeEnemyBlockDenial = true,
-        MilliFunds rememberedEnemySubCapital = 0);
+        std::span<const RememberedStealthEnemy> rememberedStealthEnemies = {});
 }

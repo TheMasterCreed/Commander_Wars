@@ -160,7 +160,16 @@ namespace Coordinator
 
         int combatObjectivePathDistance(int ki, TilePoint dest) const;
 
+        static constexpr std::size_t DEFAULT_TRANSPORT_TOP_TARGETS = 4;
+
         int transportObjectivePathDistance(int ki, TilePoint dest, bool assumeLoaded = false) const;
+
+        TilePoint transportWinningTarget(int ki, bool assumeLoaded = false) const;
+
+        std::vector<TilePoint> transportTopTargets(
+            int ki, bool assumeLoaded = false, std::size_t maxCount = DEFAULT_TRANSPORT_TOP_TARGETS) const;
+
+        int transportPathDistanceToTarget(int ki, TilePoint dest, TilePoint targetTile) const;
 
         bool hasFriendlyTransports() const { return !m_friendlyTransports.empty(); }
 
@@ -288,6 +297,8 @@ namespace Coordinator
 
         MilliFunds testTransportContinuationValue(const ReplyPassEvaluation & eval) const;
 
+        MilliFunds testStealthRevealValue(const ReplyPassEvaluation & eval) const;
+
         MilliFunds testForwardBoardCoverageValue(const ReplyPassEvaluation & eval) const;
 
         bool testIsJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR) const;
@@ -391,7 +402,8 @@ namespace Coordinator
 
         // Flags uninterruptible HQ capture starts and prices exact income swings on other own properties.
         std::pair<bool, MilliFunds> computeOwnPropertyCaptureRisk(
-            const ReplyPassEvaluation & eval, std::span<const int> vacateKills = {}) const;
+            const ReplyPassEvaluation & eval, std::span<const int> vacateKills = {},
+            MilliFunds * f1RescueOut = nullptr) const;
 
         int deployTurnsFromFactory(int ki, TilePoint tile) const;
 
@@ -413,6 +425,11 @@ namespace Coordinator
         MilliFunds computeTransportContinuationValue(const ReplyPassEvaluation & eval,
                                                      std::span<const int> vacateKills = {},
                                                      std::span<const int> deterredShooters = {}) const;
+
+        // Conserved team-union reveal-and-kill valuation for observed remembered stealth enemies.
+        MilliFunds computeStealthRevealValue(const ReplyPassEvaluation & eval,
+                                             std::span<const int> vacateKills = {},
+                                             std::span<const int> deterredShooters = {}) const;
 
         // Prices conserved repair-pad and repair-fund capital on zero-production predeployed maps.
         MilliFunds computeZeroFactoryRepairPropertyValue(const ReplyPassEvaluation & eval,
@@ -533,6 +550,15 @@ namespace Coordinator
             MilliFunds strategicBonus{0};
             int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
         };
+        struct GuardedFerryPropertyEntry
+        {
+            TilePoint tile{INVALID_TILE};
+            MilliFunds oneTurnSwing{0};
+            MilliFunds strategicBonus{0};
+            int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
+            MilliFunds enemyGuardCap{0};
+            std::vector<int> guardEnemyKis;
+        };
         struct FerryDropOption
         {
             TilePoint dropTile{INVALID_TILE};
@@ -540,6 +566,8 @@ namespace Coordinator
             int passengerGridId{-1};
             bool forCapper{true};
             std::vector<std::pair<int, int>> propWalkCosts;
+            std::vector<std::pair<int, int>> reachableEnemies;
+            std::vector<std::pair<int, int>> guardedPropWalkCosts;
             int minEnemyWalkCost{UNIFIED_UNREACHABLE_COST};
             MilliFunds maxEnemyCapAtDrop{0};
             std::vector<std::int32_t> trDistToDrop;
@@ -553,6 +581,18 @@ namespace Coordinator
             std::vector<std::int32_t> trDistToEmbark;
             std::vector<std::int32_t> pDistToEmbark;
         };
+        struct VirtualFactoryPassenger
+        {
+            TilePoint siteTile{INVALID_TILE};
+            int templateIdx{-1};
+            int gridId{-1};
+            int movement{1};
+            int capTurns{2};
+            bool isCapper{false};
+            bool isCombat{false};
+            MilliFunds cost{0};
+            bool enemy{false};
+        };
         struct FriendlyTransportPlanInfo
         {
             int trKi{NO_UNIT};
@@ -561,9 +601,12 @@ namespace Coordinator
             int loadingPlace{0};
             std::vector<FerryDropOption> drops;
             std::vector<FerryEmbarkOption> embarks;
+            std::vector<VirtualFactoryPassenger> virtualPassengers;
         };
         std::vector<FerryPropertyEntry> m_ferryProperties;
+        std::vector<GuardedFerryPropertyEntry> m_guardedFerryProperties;
         std::size_t m_friendlyFerryPropEnd{0};
+        std::size_t m_friendlyGuardedPropEnd{0};
         std::vector<FriendlyTransportPlanInfo> m_friendlyTransports;
         int m_ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
         bool m_zeroFactoryRepairMode{false};

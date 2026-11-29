@@ -18,6 +18,8 @@ namespace Coordinator
         ActionBundle bundle;
         ActorFacts actor;
         std::int32_t movementCost{0};
+        // Exact fuel burned by this move (-1 falls back to movementCost in synthetic fixtures).
+        std::int32_t movementFuelCost{-1};
         bool vacatesActiveFriendlyProduction{false};
         std::vector<MilliFunds> actorNextShotsAtOrigin;
         std::vector<MilliFunds> actorNextShotsAtDestination;

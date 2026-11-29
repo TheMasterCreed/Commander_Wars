@@ -144,6 +144,10 @@ namespace
                     break;
                 case ComponentKind::Service:
                 {
+                    if (component.service.serviceKind == ServiceActionKind::SupportAll)
+                    {
+                        break;
+                    }
                     if (component.service.serviceKind == ServiceActionKind::Unload)
                     {
                         if (component.service.unloadTile == INVALID_TILE || component.service.cargoSlot < 0)
@@ -1556,6 +1560,55 @@ namespace Coordinator
                     result.actorSlot = actor.canonicalSlot;
                     result.actionIndex = actionIndex;
                     return result;
+                }
+            }
+            if (const BundleComponent * pComp = singleComponentOf(cand.source.bundle);
+                pComp != nullptr && pComp->kind == ComponentKind::Service &&
+                pComp->service.serviceKind == ServiceActionKind::SupportSingle &&
+                cand.targetUnitId != NO_UNIT && pComp->service.supportTargetTile != INVALID_TILE)
+            {
+                std::int32_t partnerAction = NO_ACTION;
+                TilePoint partnerOrigin = INVALID_TILE;
+                TilePoint partnerDest = INVALID_TILE;
+                for (const MasterActor & pAct : problem.m_actors)
+                {
+                    if (pAct.engineUnitId != cand.targetUnitId)
+                        continue;
+                    const std::int32_t pChoice = choices[static_cast<std::size_t>(pAct.canonicalSlot)];
+                    if (pChoice == NO_CANDIDATE)
+                        break;
+                    const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
+                    partnerAction = pAct.actionIndex;
+                    partnerOrigin = pCand.origin;
+                    partnerDest = pCand.destination;
+                    break;
+                }
+                if (partnerAction != NO_ACTION && partnerAction != actionIndex &&
+                    isLiveState(result.plan.action(partnerAction).state))
+                {
+                    const TilePoint st = pComp->service.supportTargetTile;
+                    if (partnerOrigin == st && partnerDest != st)
+                    {
+                        if (!result.plan.hasEdge(actionIndex, partnerAction) &&
+                            !result.plan.addEdge(actionIndex, partnerAction, PlanEdgeKind::Service))
+                        {
+                            result.error = MasterAssignmentReplayError::InvalidAction;
+                            result.actorSlot = actor.canonicalSlot;
+                            result.actionIndex = actionIndex;
+                            return result;
+                        }
+                    }
+                    else if (partnerOrigin != st && partnerDest == st)
+                    {
+                        if (!result.plan.hasEdge(partnerAction, actionIndex) &&
+                            !result.plan.addEdge(partnerAction, actionIndex, PlanEdgeKind::Service))
+                        {
+                            result.error = MasterAssignmentReplayError::InvalidAction;
+                            result.actorSlot = actor.canonicalSlot;
+                            result.actionIndex = actionIndex;
+                            return result;
+                        }
+                    }
                 }
             }
             for (const std::int32_t reqEnemyId : cand.requiredKilledEnemyIds)

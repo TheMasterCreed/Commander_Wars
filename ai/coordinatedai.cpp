@@ -1185,11 +1185,12 @@ void CoordinatedAi::buildTurnPlan()
                 const auto cfg = Coordinator::playMasterStockControlConfig();
                 const auto turnAllowance = Coordinator::masterTurnAllowance(cfg, input.actors.size());
                 const auto combatAllowance = combatShare(turnAllowance, input, m_dayStartKnowledge);
+                const auto rememberedStealth = rememberedStealthEnemies();
                 const auto combatStart = Clock::now();
                 auto evidence = Coordinator::planUnifiedTurn(
                     traceIdentity, *m_pMap, m_dayStartKnowledge, m_mobilityFields, *handoff.handoff,
                     *replyBoard, m_propertyStock, m_assignment, m_properties, combatAllowance,
-                    replyFacts ? &*replyFacts : nullptr, m_turnLuckNonce);
+                    replyFacts ? &*replyFacts : nullptr, m_turnLuckNonce, rememberedStealth);
                 combatCompareNanos = planningNanosSince(combatStart, true);
                 evidence["elapsedNanos"] = static_cast<qint64>(combatCompareNanos);
                 evidence["allocatedCombatWork"] = static_cast<qint64>(combatAllowance);
@@ -1392,11 +1393,12 @@ void CoordinatedAi::buildTurnPlan()
             if (combat != Coordinator::CombatMode::Off && localReplySession)
             {
                 const auto* reference = planHandoff.handoff && !legacyPlanning ? &*planHandoff.handoff : nullptr;
+                const auto rememberedStealth = rememberedStealthEnemies();
                 const auto combatStart = Clock::now();
                 auto evidence = Coordinator::compareCombatPlans(combat, traceIdentity, *m_pMap, m_dayStartKnowledge,
                     m_mobilityFields, reference, replyBoard.get(), m_propertyStock, m_assignment, combatAllowance, getVariables(),
                     combat == Coordinator::CombatMode::Acting ? getSimpleProductionSystem() : nullptr,turnAllowance,
-                    replyFacts ? &*replyFacts : nullptr,&input,m_properties);
+                    replyFacts ? &*replyFacts : nullptr,&input,m_properties, rememberedStealth);
                 evidence["configuredTurnWork"] = static_cast<qint64>(turnAllowance);
                 evidence["allocatedStockWork"] = static_cast<qint64>(combat == Coordinator::CombatMode::Acting ?
                     turnAllowance - combatAllowance : turnAllowance);
@@ -3027,9 +3029,10 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                 profPrepMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profStart).count() / PROFILE_NS_TO_MS;
                 profStart = now;
             }
+            const auto rememberedStealth = rememberedStealthEnemies();
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedEnemySubCapital());
+                rememberedStealth);
             if (profileEnabled)
             {
                 const auto now = ProfileClock::now();
@@ -3232,7 +3235,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
         {
             Terrain* pTerrain = m_pMap->getTerrain(x, y);
             Unit* pUnit = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
-            if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
+            if (pUnit == nullptr || pUnit->getHpRounded() <= 0 || pUnit->isStealthed(m_pPlayer))
             {
                 continue;
             }
@@ -3258,8 +3261,10 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
             const auto liveKnowledge = Coordinator::BattlefieldKnowledge::capture(*m_pMap, *m_pPlayer);
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
             Coordinator::DamageOracle liveOracle(*m_pMap);
+            const auto rememberedStealth = rememberedStealthEnemies();
             cachedProdModel.emplace(Coordinator::buildLiveUnifiedProductionModel(
-                *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock));
+                *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, true,
+                rememberedStealth));
         }
         return *cachedProdModel;
     };
@@ -3374,7 +3379,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                             continue;
                         }
                         Unit* pTarget = m_pMap->getTerrain(pt.x(), pt.y())->getUnit();
-                        if (pTarget == nullptr || !m_pPlayer->isEnemyUnit(pTarget))
+                        if (pTarget == nullptr || pTarget->isStealthed(m_pPlayer) || !m_pPlayer->isEnemyUnit(pTarget))
                         {
                             continue;
                         }
@@ -3538,7 +3543,7 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
         {
             Terrain* pTerrain = m_pMap->getTerrain(x, y);
             Unit* pUnit = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
-            if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
+            if (pUnit == nullptr || pUnit->getHpRounded() <= 0 || pUnit->isStealthed(m_pPlayer))
             {
                 continue;
             }
@@ -3884,7 +3889,8 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                             if (md < 1 || md > explodeRange)
                                 continue;
                             Unit* pVictim = m_pMap->getTerrain(tx, ty)->getUnit();
-                            if (pVictim == nullptr || pVictim == pUnit || pVictim->getHpRounded() <= 0)
+                            if (pVictim == nullptr || pVictim == pUnit || pVictim->getHpRounded() <= 0 ||
+                                pVictim->isStealthed(m_pPlayer))
                                 continue;
                             const Coordinator::MilliFunds vCost =
                                 Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
@@ -3913,7 +3919,8 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                     for (qint32 ex = 0; ex < width; ++ex)
                     {
                         Unit* pEnemy = m_pMap->getTerrain(ex, ey)->getUnit();
-                        if (pEnemy != nullptr && m_pPlayer->isEnemyUnit(pEnemy) && pEnemy->getHpRounded() > 0)
+                        if (pEnemy != nullptr && !pEnemy->isStealthed(m_pPlayer) &&
+                            m_pPlayer->isEnemyUnit(pEnemy) && pEnemy->getHpRounded() > 0)
                             enemyFields.emplace_back(ex, ey, 1.0f);
                     }
                 }
@@ -3926,7 +3933,8 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                     if (m_pMap->onMap(crushTile.x(), crushTile.y()))
                     {
                         Unit* pVictim = m_pMap->getTerrain(crushTile.x(), crushTile.y())->getUnit();
-                        if (pVictim != nullptr && m_pPlayer->isEnemyUnit(pVictim) && pVictim->getHpRounded() > 0)
+                        if (pVictim != nullptr && !pVictim->isStealthed(m_pPlayer) &&
+                            m_pPlayer->isEnemyUnit(pVictim) && pVictim->getHpRounded() > 0)
                         {
                             UnitPathFindingSystem turnPfs(m_pMap, pUnit, m_pPlayer);
                             turnPfs.explore();
@@ -4234,23 +4242,15 @@ spGameAction CoordinatedAi::maybeUpgradeMoveToJoinOrStealth(
                 }
             }
         }
-        const bool isNaval = (pActor->getUnitType() & GameEnums::UnitType_Naval) != 0;
-        const bool isAir = (pActor->getUnitType() & GameEnums::UnitType_Air) != 0;
-        constexpr qint32 STEALTH_NAVAL_BASE_UPKEEP = 1;
-        constexpr qint32 STEALTH_NAVAL_EXTRA_UPKEEP = 4;
-        constexpr qint32 STEALTH_AIR_BASE_UPKEEP = 5;
-        constexpr qint32 STEALTH_AIR_EXTRA_UPKEEP = 3;
-        constexpr qint32 STEALTH_DEFAULT_EXTRA_UPKEEP = 3;
-        const qint32 baseDaily = isNaval ? STEALTH_NAVAL_BASE_UPKEEP : (isAir ? STEALTH_AIR_BASE_UPKEEP : 0);
-        const qint32 stealthExtra = isNaval ? STEALTH_NAVAL_EXTRA_UPKEEP
-                                            : (isAir ? STEALTH_AIR_EXTRA_UPKEEP : STEALTH_DEFAULT_EXTRA_UPKEEP);
-        const qint32 dailyMod = baseDaily > 0 ? pActor->getFuelCostModifier(QPoint(dest.x, dest.y), baseDaily) : 0;
-        const qint32 surfDaily = std::max<qint32>(0, baseDaily + dailyMod);
-        const qint32 hideDaily = std::max<qint32>(0, surfDaily + stealthExtra);
+        const bool canStealthAct = pActor->getActionList().contains(QLatin1String(ACTION_STEALTH));
+        const Coordinator::DailyFuelUpkeep upkeep =
+            Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *m_pPlayer, pActor->getUnitID(), canStealthAct);
+        const qint32 surfDaily = std::max<qint32>(0, upkeep.baseDaily);
+        const qint32 hideDaily = std::max<qint32>(0, upkeep.baseDaily + upkeep.stealthExtra);
         const qint32 movePts = std::max<qint32>(1, pActor->getBaseMovementPoints());
         const qint32 fuelAfterMove = pActor->getFuel() - moveFuel;
         qint32 returnFuelNeed = hideDaily * 2;
-        if (pActor->getMaxFuel() > 0 && (isNaval || isAir))
+        if (pActor->getMaxFuel() > 0 && hideDaily > 0)
         {
             const auto & grid = m_mobilityFields.grid(*m_pMap, *m_pPlayer, pActor->getUnitID());
             const auto distField = Coordinator::DistanceField::build(
@@ -4318,9 +4318,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
 
     std::vector<Coordinator::TilePoint> friendlyAndAlliedTiles;
     std::set<qint32> visibleIds;
-    constexpr qint32 NAVAL_STEALTH_DAILY_FUEL = 5;
-    constexpr qint32 AIR_STEALTH_DAILY_FUEL = 8;
-    constexpr qint32 DEFAULT_STEALTH_DAILY_FUEL = 3;
+    std::map<std::pair<qint32, QString>, Coordinator::DailyFuelUpkeep> upkeepCache;
 
     for (const auto & known : knowledge.units())
     {
@@ -4344,10 +4342,19 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         if (!pUnit->getActionList().contains(QLatin1String(ACTION_STEALTH)))
             continue;
         const qint32 uType = pUnit->getUnitType();
-        const qint32 daily = (uType & GameEnums::UnitType_Naval) != 0
-            ? NAVAL_STEALTH_DAILY_FUEL
-            : ((uType & GameEnums::UnitType_Air) != 0 ? AIR_STEALTH_DAILY_FUEL : DEFAULT_STEALTH_DAILY_FUEL);
-        m_stealthMemory[uid] = RememberedStealthEnemy{
+        const auto uKey = std::pair{known.ownerId, known.unitId};
+        auto uIt = upkeepCache.find(uKey);
+        if (uIt == upkeepCache.end())
+        {
+            Player * pOwner = (known.ownerId >= 0 && known.ownerId < m_pMap->getPlayerCount())
+                ? m_pMap->getPlayer(known.ownerId) : m_pPlayer;
+            const Coordinator::DailyFuelUpkeep probed = pOwner != nullptr
+                ? Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pOwner, known.unitId, true)
+                : Coordinator::DailyFuelUpkeep{};
+            uIt = upkeepCache.emplace(uKey, probed).first;
+        }
+        const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
+        m_stealthMemory[uid] = StealthMemoryEntry{
             .engineUnitId = uid,
             .unitId = known.unitId,
             .ownerId = known.ownerId,
@@ -4416,16 +4423,27 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
     }
 }
 
-Coordinator::MilliFunds CoordinatedAi::rememberedEnemySubCapital() const
+std::vector<Coordinator::RememberedStealthEnemy> CoordinatedAi::rememberedStealthEnemies() const
 {
-    Coordinator::MilliFunds total = 0;
+    std::vector<Coordinator::RememberedStealthEnemy> out;
+    out.reserve(m_stealthMemory.size());
     for (const auto & [uid, mem] : m_stealthMemory)
     {
         if (m_visibleEnemyUnitIdsAtPlanStart.contains(uid))
             continue;
-        if ((mem.unitType & GameEnums::UnitType_Naval) == 0 || mem.cost <= 0 || mem.lastSeenHp <= 0)
+        if (mem.cost <= 0 || mem.lastSeenHp <= 0 || mem.beliefTiles.empty() || mem.unitId.isEmpty())
             continue;
-        total += (mem.cost * mem.lastSeenHp) / Coordinator::UNIT_HP_STEPS;
+        Coordinator::RememberedStealthEnemy entry;
+        entry.engineUnitId = mem.engineUnitId;
+        entry.unitId = mem.unitId;
+        entry.ownerId = mem.ownerId;
+        entry.unitType = mem.unitType;
+        entry.replacementCost = mem.cost;
+        entry.lastSeenHp = static_cast<double>(mem.lastSeenHp);
+        entry.movement = mem.movementPoints;
+        entry.lastSeenTile = mem.lastSeenTile;
+        entry.beliefTiles = mem.beliefTiles;
+        out.push_back(std::move(entry));
     }
-    return total;
+    return out;
 }

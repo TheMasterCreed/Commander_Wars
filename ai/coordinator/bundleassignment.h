@@ -253,6 +253,26 @@ namespace Coordinator
         return nullptr;
     }
 
+    inline QString supportActionIdOf(SupportActionCode code)
+    {
+        switch (code)
+        {
+            case SupportActionCode::Ration:
+                return QStringLiteral("ACTION_SUPPORTALL_RATION");
+            case SupportActionCode::RationMoney:
+                return QStringLiteral("ACTION_SUPPORTALL_RATION_MONEY");
+            case SupportActionCode::SingleSupply:
+                return QStringLiteral("ACTION_SUPPORTSINGLE_SUPPLY");
+            case SupportActionCode::SingleRepair:
+                return QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR");
+            case SupportActionCode::SingleFreeRepair:
+                return QStringLiteral("ACTION_SUPPORTSINGLE_FREEREPAIR");
+            case SupportActionCode::None:
+                break;
+        }
+        return {};
+    }
+
     inline PlannedAction plannedActionFrom(const PlanActionIds & actionIds, std::span<const KnownUnitLink> links,
                                            std::int32_t engineUnitId, const CandidateBundle & candidate)
     {
@@ -304,6 +324,18 @@ namespace Coordinator
                     action.target = pComponent->service.unloadTile;
                     action.cargoSlot = pComponent->service.cargoSlot;
                 }
+                else if (pComponent->service.serviceKind == ServiceActionKind::SupportAll)
+                {
+                    action.actionId = supportActionIdOf(pComponent->service.supportAction);
+                    action.target = candidate.bundle.destination;
+                }
+                else if (pComponent->service.serviceKind == ServiceActionKind::SupportSingle)
+                {
+                    const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
+                    action.actionId = supportActionIdOf(pComponent->service.supportAction);
+                    action.targetUnitId = partner.engineUnitId;
+                    action.target = pComponent->service.supportTargetTile;
+                }
                 break;
         }
         return action;
@@ -324,6 +356,16 @@ namespace Coordinator
             if (pComponent->service.serviceKind == ServiceActionKind::Unload)
             {
                 return pComponent->service.cargoSlot >= 0 && pComponent->service.unloadTile != INVALID_TILE;
+            }
+            if (pComponent->service.serviceKind == ServiceActionKind::SupportAll)
+            {
+                return !supportActionIdOf(pComponent->service.supportAction).isEmpty();
+            }
+            if (pComponent->service.serviceKind == ServiceActionKind::SupportSingle)
+            {
+                const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
+                return !supportActionIdOf(pComponent->service.supportAction).isEmpty() &&
+                       partner.engineUnitId != NO_UNIT && pComponent->service.supportTargetTile != INVALID_TILE;
             }
             return false;
         }
@@ -396,6 +438,14 @@ namespace Coordinator
                         return ReservationResult::Invalid;
                     }
                     return plan.claimDestination(actionIndex, action.target);
+                }
+                if (pComponent->service.serviceKind == ServiceActionKind::SupportAll)
+                {
+                    return ReservationResult::Granted;
+                }
+                if (pComponent->service.serviceKind == ServiceActionKind::SupportSingle)
+                {
+                    return plan.claimService(actionIndex, action.targetUnitId, 1);
                 }
                 break;
         }

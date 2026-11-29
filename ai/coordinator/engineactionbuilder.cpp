@@ -118,6 +118,24 @@ Coordinator::EngineActionBuildResult Coordinator::buildEngineAction(
         }
         return EngineActionBuildResult{std::move(pAction), EngineActionFailure::None};
     }
+    if (planned.actionId == QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR") ||
+        planned.actionId == QStringLiteral("ACTION_SUPPORTSINGLE_FREEREPAIR") ||
+        planned.actionId == QStringLiteral("ACTION_SUPPORTSINGLE_SUPPLY"))
+    {
+        if (planned.target == INVALID_TILE || !map.onMap(planned.target.x, planned.target.y) ||
+            liveUnitIdAt(map, planned.target) != planned.targetUnitId)
+        {
+            return reject(EngineActionFailure::TargetUnavailable);
+        }
+        pAction->writeDataInt32(planned.target.x);
+        pAction->writeDataInt32(planned.target.y);
+        pAction->setInputStep(pAction->getInputStep() + 1);
+        if (!pAction->isFinalStep() || !pAction->canBePerformed())
+        {
+            return reject(EngineActionFailure::InvalidTargetStep);
+        }
+        return EngineActionBuildResult{std::move(pAction), EngineActionFailure::None};
+    }
     if (!isFireAction(planned.kind))
     {
         return EngineActionBuildResult{std::move(pAction), EngineActionFailure::None};

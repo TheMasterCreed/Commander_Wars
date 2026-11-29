@@ -969,6 +969,7 @@ namespace Coordinator
             auto & fires = slFires;
             auto & positionals = slPositionals;
             auto & offGridCapturableDests = slOffGridCapturableDests;
+            std::size_t servicePicked = 0;
             bool hasCapturableDests = false;
             if (member.stockRow != NO_STOCK_ROW)
             {
@@ -1000,9 +1001,12 @@ namespace Coordinator
                 const auto & c = member.candidates[static_cast<std::size_t>(opt)];
                 if (!c.plannable || !breakthroughDepsMetBest(slot, c))
                     continue;
-                if (isTransportLoadBundle(c.source.bundle))
+                if (isTransportLoadBundle(c.source.bundle) || isSupportBundle(c.source.bundle))
                 {
+                    const std::size_t before = picked.size();
                     addOpt(opt);
+                    if (picked.size() > before)
+                        ++servicePicked;
                     continue;
                 }
                 if (isTransportUnloadBundle(c.source.bundle))
@@ -1030,7 +1034,12 @@ namespace Coordinator
                     }
                     if (!teamIndex.destinationTaken(out.bestTeam, slot, c.destination) &&
                         !teamIndex.destinationTaken(out.bestTeam, slot, c.target))
+                    {
+                        const std::size_t before = picked.size();
                         addOpt(opt);
+                        if (picked.size() > before)
+                            ++servicePicked;
+                    }
                     continue;
                 }
                 if (teamIndex.destinationTaken(out.bestTeam, slot, c.destination))
@@ -1097,6 +1106,13 @@ namespace Coordinator
                 ? evaluator.liveEnemyPositionsFor(ki, out.bestTeam)
                 : std::vector<TilePoint>{};
             const bool hasDeadF0Enemies = indirectActor && !liveActorEnemies.empty() && liveActorEnemies.size() < actorEnemies.size();
+            const bool isTransportActor = ki >= 0 && ki < static_cast<int>(local.units.size()) &&
+                local.units[static_cast<std::size_t>(ki)].transportCapacity &&
+                local.units[static_cast<std::size_t>(ki)].loadingPlace > 0 &&
+                evaluator.hasFriendlyTransports();
+            const TilePoint trWinningTarget = isTransportActor
+                ? evaluator.transportWinningTarget(ki)
+                : INVALID_TILE;
             const auto posRank = [&](int opt) {
                 const auto & c = member.candidates[static_cast<std::size_t>(opt)];
                 const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
@@ -1143,11 +1159,11 @@ namespace Coordinator
                 }
                 if (minDist >= UNIFIED_UNREACHABLE_COST && evaluator.hasFriendlyTransports())
                     minDist = evaluator.transportObjectivePathDistance(ki, c.destination);
-                if (ki >= 0 && ki < static_cast<int>(local.units.size()) &&
-                    local.units[static_cast<std::size_t>(ki)].transportCapacity &&
-                    evaluator.hasFriendlyTransports())
+                if (isTransportActor)
                 {
-                    const int trDist = evaluator.transportObjectivePathDistance(ki, c.destination);
+                    const int trDist = trWinningTarget != INVALID_TILE
+                        ? evaluator.transportPathDistanceToTarget(ki, c.destination, trWinningTarget)
+                        : evaluator.transportObjectivePathDistance(ki, c.destination);
                     if (trDist < UNIFIED_UNREACHABLE_COST)
                         minDist = trDist;
                 }
@@ -1194,30 +1210,109 @@ namespace Coordinator
             auto & exposedRanks = slExposedRanks;
             sortByPosRank(safePositionals, nullptr);
             sortByPosRank(exposedPositionals, &exposedRanks);
-            // Keep directional diversity (factory approach, repair retreat for any damaged unit, F1 backup staging).
-            if (!friendlyRepairSites.empty() && !safePositionals.empty() &&
-                ki >= 0 && ki < static_cast<int>(knowledge.units().size()) &&
-                knowledge.units()[static_cast<std::size_t>(ki)].hpRounded < UNIT_HP_STEPS)
+            // Keep directional diversity (factory approach, repair/fuel-return retreat, support escort, F1 backup staging).
+            const bool isDamaged = ki >= 0 && ki < static_cast<int>(knowledge.units().size()) &&
+                knowledge.units()[static_cast<std::size_t>(ki)].hpRounded < UNIT_HP_STEPS;
+            bool needsFuelReturn = false;
+            if (ki >= 0 && ki < static_cast<int>(local.units.size()))
             {
-                int bestRepairOpt = NO_CANDIDATE;
-                auto bestRepairKey = std::tuple{std::numeric_limits<int>::max(), std::numeric_limits<int>::min(),
-                                                std::numeric_limits<int>::max()};
-                for (const int opt : safePositionals)
+                const auto & up = local.units[static_cast<std::size_t>(ki)];
+                if (up.maxFuel > 0 && up.dailyFuelCost > 0)
                 {
-                    const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                    const int d = evaluator.repairPathDistance(ki, c.destination);
-                    const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
-                        ? local.defense(ki, c.destination).stars : 0;
-                    const int eDist = !actorEnemies.empty() ? evaluator.enemyPathDistance(ki, c.destination) : 0;
-                    const auto key = std::tuple{d, -stars, eDist};
-                    if (key < bestRepairKey)
+                    const int originRepDist = !friendlyRepairSites.empty()
+                        ? evaluator.repairPathDistance(ki, up.tile) : UNIFIED_UNREACHABLE_COST;
+                    const int moveStep = std::max(1, up.movement);
+                    const int fuelMargin = (moveStep + up.dailyFuelCost) * 2;
+                    const int returnNeed = originRepDist < UNIFIED_UNREACHABLE_COST
+                        ? (originRepDist + ((originRepDist + moveStep - 1) / moveStep) * up.dailyFuelCost)
+                        : up.maxFuel;
+                    needsFuelReturn = up.fuel <= returnNeed + fuelMargin;
+                }
+            }
+            if (!friendlyRepairSites.empty() && (isDamaged || needsFuelReturn))
+            {
+                const auto pickBestRepairFrom = [&](const std::vector<int> & pool) {
+                    int bestRepairOpt = NO_CANDIDATE;
+                    auto bestRepairKey = std::tuple{std::numeric_limits<int>::max(), std::numeric_limits<int>::min(),
+                                                    std::numeric_limits<int>::max()};
+                    for (const int opt : pool)
                     {
-                        bestRepairKey = key;
-                        bestRepairOpt = opt;
+                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                        const int d = evaluator.repairPathDistance(ki, c.destination);
+                        const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
+                            ? local.defense(ki, c.destination).stars : 0;
+                        const int eDist = !actorEnemies.empty() ? evaluator.enemyPathDistance(ki, c.destination) : 0;
+                        const auto key = std::tuple{d, -stars, eDist};
+                        if (key < bestRepairKey)
+                        {
+                            bestRepairKey = key;
+                            bestRepairOpt = opt;
+                        }
+                    }
+                    if (bestRepairOpt != NO_CANDIDATE)
+                        addOpt(bestRepairOpt);
+                };
+                if (!safePositionals.empty())
+                    pickBestRepairFrom(safePositionals);
+                if (needsFuelReturn && !exposedPositionals.empty())
+                    pickBestRepairFrom(exposedPositionals);
+            }
+            if (needsFuelReturn && !positionals.empty())
+            {
+                int bestSupOpt = NO_CANDIDATE;
+                int bestSupDist = std::numeric_limits<int>::max();
+                for (std::size_t sKi = 0; sKi < local.units.size(); ++sKi)
+                {
+                    if (static_cast<int>(sKi) == ki)
+                        continue;
+                    const auto & sp = local.units[sKi];
+                    if (!sp.present || sp.enemy || !sp.supportsUnits || sp.tile == INVALID_TILE)
+                        continue;
+                    for (const int opt : (!safePositionals.empty() ? safePositionals : exposedPositionals))
+                    {
+                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                        const int d = manhattanDistance(c.destination, sp.tile);
+                        if (d < bestSupDist)
+                        {
+                            bestSupDist = d;
+                            bestSupOpt = opt;
+                        }
                     }
                 }
-                if (bestRepairOpt != NO_CANDIDATE)
-                    addOpt(bestRepairOpt);
+                if (bestSupOpt != NO_CANDIDATE)
+                    addOpt(bestSupOpt);
+            }
+            if (ki >= 0 && ki < static_cast<int>(local.units.size()) &&
+                local.units[static_cast<std::size_t>(ki)].supportsUnits && !safePositionals.empty())
+            {
+                int bestNeedOpt = NO_CANDIDATE;
+                std::tuple<int, int, MilliFunds> bestNeedKey{std::numeric_limits<int>::max(),
+                                                             std::numeric_limits<int>::max(), 0};
+                for (std::size_t aKi = 0; aKi < local.units.size(); ++aKi)
+                {
+                    if (static_cast<int>(aKi) == ki)
+                        continue;
+                    const auto & ap = local.units[aKi];
+                    if (!ap.present || ap.enemy || ap.carrying || ap.tile == INVALID_TILE)
+                        continue;
+                    const bool lowFuel = ap.maxFuel > 0 && ap.dailyFuelCost > 0 && ap.fuel * 2 <= ap.maxFuel;
+                    const bool damaged = ap.realHp > 0.0 && ceilHpSteps(ap.realHp) < UNIT_HP_STEPS;
+                    if (!lowFuel && !damaged)
+                        continue;
+                    for (const int opt : safePositionals)
+                    {
+                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                        const int d = manhattanDistance(c.destination, ap.tile);
+                        const auto key = std::tuple{lowFuel ? 0 : 1, d, -ap.replacementCost};
+                        if (key < bestNeedKey)
+                        {
+                            bestNeedKey = key;
+                            bestNeedOpt = opt;
+                        }
+                    }
+                }
+                if (bestNeedOpt != NO_CANDIDATE)
+                    addOpt(bestNeedOpt);
             }
             if (member.stockRow == NO_STOCK_ROW && !bestEconEval.shots.empty() &&
                 ki >= 0 && ki < static_cast<int>(local.units.size()))
@@ -1444,6 +1539,84 @@ namespace Coordinator
                         addTopForAnchor(exposedPositionals);
                 }
             }
+            if (isTransportActor)
+            {
+                for (const TilePoint tTarget : evaluator.transportTopTargets(ki))
+                {
+                    const auto addBestTowardTarget = [&](const std::vector<int> & pool) {
+                        int bestOpt = NO_CANDIDATE;
+                        std::tuple<int, int, int> bestKey{std::numeric_limits<int>::min(),
+                                                          std::numeric_limits<int>::min(),
+                                                          std::numeric_limits<int>::min()};
+                        for (const int opt : pool)
+                        {
+                            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                            const int d = evaluator.transportPathDistanceToTarget(ki, c.destination, tTarget);
+                            if (d >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+                            const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
+                                ? local.defense(ki, c.destination).stars : 0;
+                            const std::tuple<int, int, int> key{offFactory, -d, stars};
+                            if (key > bestKey)
+                            {
+                                bestKey = key;
+                                bestOpt = opt;
+                            }
+                        }
+                        if (bestOpt != NO_CANDIDATE)
+                            addOpt(bestOpt);
+                    };
+                    if (!safePositionals.empty())
+                        addBestTowardTarget(safePositionals);
+                    if (!exposedPositionals.empty())
+                        addBestTowardTarget(exposedPositionals);
+                }
+            }
+            if (!local.rememberedStealthEnemies.empty() && !positionals.empty())
+            {
+                for (const auto & re : local.rememberedStealthEnemies)
+                {
+                    if (re.beliefTiles.empty())
+                        continue;
+                    const auto addBestReveal = [&](const std::vector<int> & pool) {
+                        int bestOpt = NO_CANDIDATE;
+                        std::tuple<int, int, int, int> bestKey{std::numeric_limits<int>::min(),
+                                                               std::numeric_limits<int>::min(),
+                                                               std::numeric_limits<int>::min(),
+                                                               std::numeric_limits<int>::min()};
+                        for (const int opt : pool)
+                        {
+                            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                            int covered = 0;
+                            int minManh = std::numeric_limits<int>::max();
+                            for (const TilePoint bt : re.beliefTiles)
+                            {
+                                const int md = manhattanDistance(c.destination, bt);
+                                if (md <= 1)
+                                    ++covered;
+                                if (md < minManh)
+                                    minManh = md;
+                            }
+                            const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+                            const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
+                                ? local.defense(ki, c.destination).stars : 0;
+                            const std::tuple<int, int, int, int> key{covered, offFactory, -minManh, stars};
+                            if (key > bestKey)
+                            {
+                                bestKey = key;
+                                bestOpt = opt;
+                            }
+                        }
+                        if (bestOpt != NO_CANDIDATE)
+                            addOpt(bestOpt);
+                    };
+                    if (!safePositionals.empty())
+                        addBestReveal(safePositionals);
+                    else
+                        addBestReveal(exposedPositionals);
+                }
+            }
             if (member.stockRow != NO_STOCK_ROW && !unownedFactories.empty())
             {
                 int bestFactoryOpt = NO_CANDIDATE;
@@ -1508,7 +1681,7 @@ namespace Coordinator
             }
             for (const int opt : safePositionals)
             {
-                if (picked.size() >= maxFires + maxPositional) break;
+                if (picked.size() - servicePicked >= maxFires + maxPositional) break;
                 addOpt(opt);
             }
             return picked;
@@ -1882,6 +2055,8 @@ namespace Coordinator
                     if (slotTr < 0) continue;
                     const auto & trActor = problem.actors()[static_cast<std::size_t>(slotTr)];
                     const int trKi = trActor.knowledgeUnitIndex;
+                    const TilePoint trWinDrop = evaluator.transportWinningTarget(trKi, true);
+                    const auto trTopDrops = evaluator.transportTopTargets(trKi, true);
                     std::vector<std::pair<int, int>> sailOpts;
                     std::vector<std::pair<int, int>> condUnloadOpts;
                     std::vector<std::pair<int, int>> nestedLoadOpts;
@@ -1923,7 +2098,9 @@ namespace Coordinator
                             condUnloadOpts.emplace_back(objDist, optTr);
                             continue;
                         }
-                        const int dropDist = evaluator.transportObjectivePathDistance(trKi, cTr.destination, true);
+                        const int dropDist = trWinDrop != INVALID_TILE
+                            ? evaluator.transportPathDistanceToTarget(trKi, cTr.destination, trWinDrop)
+                            : evaluator.transportObjectivePathDistance(trKi, cTr.destination, true);
                         sailOpts.emplace_back(dropDist, optTr);
                     }
                     std::stable_sort(condUnloadOpts.begin(), condUnloadOpts.end(), [](const auto & a, const auto & b) {
@@ -1932,6 +2109,35 @@ namespace Coordinator
                     std::stable_sort(sailOpts.begin(), sailOpts.end(), [](const auto & a, const auto & b) {
                         return a.first < b.first;
                     });
+                    std::vector<int> sailTryList;
+                    sailTryList.reserve(MAX_TRANSPORT_SAIL_PARTNERS + trTopDrops.size());
+                    for (const TilePoint tDrop : trTopDrops)
+                    {
+                        int bestOpt = NO_CANDIDATE;
+                        int bestD = UNIFIED_UNREACHABLE_COST;
+                        for (const auto & [dUnused, optTr] : sailOpts)
+                        {
+                            (void)dUnused;
+                            const int d = evaluator.transportPathDistanceToTarget(
+                                trKi, trActor.candidates[static_cast<std::size_t>(optTr)].destination, tDrop);
+                            if (d < bestD)
+                            {
+                                bestD = d;
+                                bestOpt = optTr;
+                            }
+                        }
+                        if (bestOpt != NO_CANDIDATE &&
+                            std::ranges::find(sailTryList, bestOpt) == sailTryList.end())
+                            sailTryList.push_back(bestOpt);
+                    }
+                    for (const auto & [distVal, optTr] : sailOpts)
+                    {
+                        (void)distVal;
+                        if (sailTryList.size() >= MAX_TRANSPORT_SAIL_PARTNERS)
+                            break;
+                        if (std::ranges::find(sailTryList, optTr) == sailTryList.end())
+                            sailTryList.push_back(optTr);
+                    }
                     std::size_t triedCondUnload = 0;
                     for (const auto & [uDist, optTr] : condUnloadOpts)
                     {
@@ -1954,14 +2160,10 @@ namespace Coordinator
                             ++out.pairImprovements;
                         }
                     }
-                    std::size_t triedSail = 0;
-                    for (const auto & [distVal, optTr] : sailOpts)
+                    for (const int optTr : sailTryList)
                     {
-                        (void)distVal;
-                        if (triedSail >= MAX_TRANSPORT_SAIL_PARTNERS ||
-                            evaluator.evalCount() >= maxEvals || work < replayTariff)
+                        if (evaluator.evalCount() >= maxEvals || work < replayTariff)
                             break;
-                        ++triedSail;
                         trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
                         trialBuf[static_cast<std::size_t>(slotP)] = loadOpt;
                         trialBuf[static_cast<std::size_t>(slotTr)] = optTr;
@@ -1988,13 +2190,16 @@ namespace Coordinator
                         if (slotOuter < 0) continue;
                         const auto & outerActor = problem.actors()[static_cast<std::size_t>(slotOuter)];
                         const int outerKi = outerActor.knowledgeUnitIndex;
+                        const TilePoint outerWinDrop = evaluator.transportWinningTarget(outerKi, true);
                         std::vector<std::pair<int, int>> outerSailOpts;
                         for (int optOut = 0; optOut < static_cast<int>(outerActor.candidates.size()); ++optOut)
                         {
                             const auto & cOut = outerActor.candidates[static_cast<std::size_t>(optOut)];
                             if (!cOut.plannable || isTransportLoadBundle(cOut.source.bundle)) continue;
                             if (teamIndex.destinationTaken(out.bestTeam, slotOuter, cOut.destination)) continue;
-                            const int dropDist = evaluator.transportObjectivePathDistance(outerKi, cOut.destination, true);
+                            const int dropDist = outerWinDrop != INVALID_TILE
+                                ? evaluator.transportPathDistanceToTarget(outerKi, cOut.destination, outerWinDrop)
+                                : evaluator.transportObjectivePathDistance(outerKi, cOut.destination, true);
                             outerSailOpts.emplace_back(dropDist, optOut);
                         }
                         std::stable_sort(outerSailOpts.begin(), outerSailOpts.end(), [](const auto & a, const auto & b) {

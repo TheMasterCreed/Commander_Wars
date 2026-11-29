@@ -55,6 +55,7 @@ namespace Coordinator
         bool hasWeapons{false};
         bool isTransporter{false};
         bool isStealthCapable{false};
+        bool canResupplyUnits{false};
         std::int32_t loadingPlace{0};
         std::vector<int> transportableTemplateIndices;
         // Optional per-cell engine load/unload masks (empty means all enterable tiles allowed).
@@ -68,8 +69,11 @@ namespace Coordinator
         std::vector<double> returnDamageFromEnemy;
         std::vector<double> enemyFirstStrikeVsMe;
         std::vector<double> counterDamageWhenStruck;
+        // Optional engine Unit::canAttackStealthedUnit masks (empty falls back to canMoveAndFire).
+        std::vector<std::uint8_t> canAttackStealthedEnemy;
         // Indexed by templateIndex in ProductionModelInput::templates; negative means cannot hurt.
         std::vector<double> baseDamageVsTemplate;
+        std::vector<std::uint8_t> canAttackStealthedTemplate;
     };
 
     struct ProductionEnemyUnit
@@ -159,6 +163,13 @@ namespace Coordinator
         std::int32_t loadedCount{0};
     };
 
+    struct ProductionFuelEndangeredUnit
+    {
+        TilePoint tile{INVALID_TILE};
+        MilliFunds liveCapital{0};
+        std::int32_t crashDay{UNIFIED_PROD_UNREACHABLE_TURNS};
+    };
+
     struct ProductionModelInput
     {
         std::int32_t width{0};
@@ -196,6 +207,7 @@ namespace Coordinator
         std::vector<ProductionCapturableProperty> properties;
         std::vector<ProductionFriendlyPassenger> friendlyPassengers;
         std::vector<ProductionFriendlyTransport> friendlyTransports;
+        std::vector<ProductionFuelEndangeredUnit> fuelEndangeredUnits;
         // Keyed by (enemySite.x, enemySite.y, friendlyKnowledgeUnitIndex) for exact enemy-spawn box-in checks.
         std::map<std::tuple<std::int32_t, std::int32_t, int>, EnemySiteCounterThreat> enemySiteCounters;
         // Exact per-turn denial value (MilliFunds) when a surviving friendly unit blocks an enemy production site.
@@ -215,6 +227,8 @@ namespace Coordinator
         MilliFunds capperGain{0};
         MilliFunds combatGain{0};
         MilliFunds transportGain{0};
+        MilliFunds resupplyGain{0};
+        std::uint64_t rescuedFuelMask{0};
         std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
     };
 
@@ -308,7 +322,7 @@ namespace Coordinator
             std::int32_t assignedVehicles{0};
         };
 
-        enum class ProductionRole { None, Capture, Combat, Screen, Transport };
+        enum class ProductionRole { None, Capture, Combat, Screen, Transport, Resupply };
 
         struct ClaimedEnemyCoverage
         {
@@ -363,7 +377,10 @@ namespace Coordinator
             MilliFunds combatGain{0};
             MilliFunds screenGain{0};
             MilliFunds transportGain{0};
+            MilliFunds resupplyGain{0};
             std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+            bool usedCombatTransport{false};
+            std::uint64_t rescuedFuelMask{0};
             SmallClaimedCoverage claimedCoverage;
             std::span<const ClaimedEnemyCoverage> effectiveClaimedCoverage() const noexcept
             {
@@ -375,6 +392,7 @@ namespace Coordinator
         {
             MilliFunds gain{0};
             std::int32_t firstFireTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+            bool usedCombatTransport{false};
             SmallClaimedCoverage claimedCoverage;
         };
 
@@ -442,11 +460,21 @@ namespace Coordinator
         std::int32_t moveTurnsTileToEnemy(TilePoint origin, const ProductionUnitTemplate & tmpl,
                                           std::size_t enemyIdx) const;
 
+        bool isPropGuardedUncovered(std::size_t pi, std::span<const double> coverage) const;
+
+        MilliFunds evaluateGuardedIslandUnlockGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                                   std::int32_t firstFireTurn,
+                                                   std::span<const ClaimedEnemyCoverage> claimed,
+                                                   std::span<const double> coverage,
+                                                   std::span<const std::int32_t> baseClaims,
+                                                   std::vector<std::int32_t> * commitClaimsOut) const;
+
         // Traces one newly built capper sequentially over remaining horizon and optionally updates claimedTurns.
         MilliFunds evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,
                                       std::int32_t friendlyCapperCount,
                                       std::vector<std::int32_t> & claims,
-                                      bool hasDirectArmor = true) const;
+                                      bool hasDirectArmor = true,
+                                      std::span<const double> coverage = {}) const;
 
         // Exact first-strike body absorption when screening uncovered friendly direct combat units.
         MilliFunds evaluateScreenGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -457,7 +485,15 @@ namespace Coordinator
         // Exact Section 13 multi-modal ferry valuation for transports (island unlock, land acceleration, combat ferry).
         MilliFunds evaluateTransportGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                          std::int32_t friendlyCapperCount,
-                                         std::vector<std::int32_t> & claims) const;
+                                         std::vector<std::int32_t> & claims,
+                                         std::span<const double> coverage = {},
+                                         std::int32_t combatTransportSlots = 0,
+                                         SmallClaimedCoverage * claimedOut = nullptr) const;
+
+        // Exact Section 13 conserved rescue credit for fuel-endangered friendly units reachable before crashDay.
+        MilliFunds evaluateResupplyGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                        std::uint64_t rescuedFuelMask,
+                                        std::uint64_t * newlyRescuedOut = nullptr) const;
 
         static double enemyRemainingShare(const ProductionEnemyUnit & enemy, double cov);
 
@@ -494,7 +530,8 @@ namespace Coordinator
             std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
             CombatEvalResult & out,
             std::span<const std::int32_t> threatStopTurns = {},
-            const NavalState * navalState = nullptr) const;
+            const NavalState * navalState = nullptr,
+            bool hasCombatTransportSlot = false) const;
 
         CombatEvalResult evaluateCombatGain(
             int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
@@ -502,7 +539,8 @@ namespace Coordinator
             std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
             std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
             std::span<const std::int32_t> threatStopTurns = {},
-            const NavalState * navalState = nullptr) const;
+            const NavalState * navalState = nullptr,
+            bool hasCombatTransportSlot = false) const;
 
         void applyClaimedCoverage(int tmplIdx, std::span<const ClaimedEnemyCoverage> claimed,
                                   std::vector<double> & coverage,
@@ -520,7 +558,9 @@ namespace Coordinator
                                          std::vector<std::int32_t> * commitClaimsOut,
                                          MilliFunds friendlyAntiAirCapital = -1,
                                          std::span<const std::int32_t> threatStopTurns = {},
-                                         const NavalState * navalState = nullptr) const;
+                                         const NavalState * navalState = nullptr,
+                                         std::int32_t combatTransportSlots = 0,
+                                         std::uint64_t rescuedFuelMask = 0) const;
 
         std::vector<CandidateScore> paretoScoresForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                         std::span<const double> coverage,
@@ -533,7 +573,9 @@ namespace Coordinator
                                                         std::int32_t friendlyCapperCount,
                                                         MilliFunds friendlyAntiAirCapital,
                                                         std::span<const std::int32_t> threatStopTurns = {},
-                                                        const NavalState * navalState = nullptr) const;
+                                                        const NavalState * navalState = nullptr,
+                                                        std::int32_t combatTransportSlots = 0,
+                                                        std::uint64_t rescuedFuelMask = 0) const;
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                 std::span<const double> coverage,
@@ -546,7 +588,9 @@ namespace Coordinator
                                                 std::int32_t friendlyCapperCount,
                                                 MilliFunds friendlyAntiAirCapital,
                                                 std::span<const std::int32_t> threatStopTurns = {},
-                                                const NavalState * navalState = nullptr) const;
+                                                const NavalState * navalState = nullptr,
+                                                std::int32_t combatTransportSlots = 0,
+                                                std::uint64_t rescuedFuelMask = 0) const;
 
         struct GreedyTurnOutcome
         {
@@ -563,6 +607,8 @@ namespace Coordinator
             MilliFunds antiAirCapital{0};
             std::vector<std::int32_t> threatStopTurns;
             NavalState naval;
+            std::int32_t combatTransportSlots{0};
+            std::uint64_t rescuedFuelMask{0};
         };
 
         void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc) const;
@@ -585,6 +631,8 @@ namespace Coordinator
             bool capperCountChanged{false};
             bool aaChanged{false};
             bool navalChanged{false};
+            bool combatTransportSlotsChanged{false};
+            bool rescuedFuelChanged{false};
         };
 
         struct CachedE0Outcome
@@ -604,13 +652,19 @@ namespace Coordinator
             static constexpr std::uint8_t VALID_SCR = 4;
             static constexpr std::uint8_t VALID_TR = 8;
             static constexpr std::uint8_t VALID_E0 = 16;
-            static constexpr std::uint8_t VALID_ALL = VALID_CAP | VALID_CBT | VALID_SCR | VALID_TR | VALID_E0;
+            static constexpr std::uint8_t VALID_RESUP = 32;
+            static constexpr std::uint8_t VALID_ALL =
+                VALID_CAP | VALID_CBT | VALID_SCR | VALID_TR | VALID_E0 | VALID_RESUP;
             MilliFunds rawCapper{0};
             MilliFunds rawCombat{0};
             MilliFunds rawScreen{0};
             MilliFunds rawTransport{0};
+            MilliFunds rawResupply{0};
             std::int32_t combatArrival{UNIFIED_PROD_UNREACHABLE_TURNS};
+            bool combatUsedTransport{false};
+            std::uint64_t resupplyMask{0};
             SmallClaimedCoverage combatClaimed;
+            SmallClaimedCoverage transportClaimed;
             CachedE0Outcome e0;
             CandidateScore finalized;
             std::uint8_t validMask{0};
@@ -624,7 +678,8 @@ namespace Coordinator
                                                const GreedyTurnOutcome & after) const;
 
         std::uint8_t dirtyComponentMask(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-                                        const IncrementalDirtyFlags & dirty) const;
+                                        const IncrementalDirtyFlags & dirty,
+                                        bool hasCombatTransportSlot = false) const;
 
         CachedE0Outcome computeE0PadOutcome(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                             std::span<const double> coverage) const;
@@ -648,7 +703,9 @@ namespace Coordinator
                                                    bool trySeeds = true,
                                                    std::vector<std::int32_t> threatStopTurns = {},
                                                    std::optional<NavalState> navalState = std::nullopt,
-                                                   bool projectActiveClaims = true) const;
+                                                   bool projectActiveClaims = true,
+                                                   std::int32_t combatTransportSlots = 0,
+                                                   std::uint64_t rescuedFuelMask = 0) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,
@@ -668,7 +725,9 @@ namespace Coordinator
                                         std::int32_t startWave = 1,
                                         const std::vector<std::int32_t> & threatStopTurns = {},
                                         std::optional<NavalState> navalState = std::nullopt,
-                                        bool projectActiveClaims = true) const;
+                                        bool projectActiveClaims = true,
+                                        std::int32_t combatTransportSlots = 0,
+                                        std::uint64_t rescuedFuelMask = 0) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;

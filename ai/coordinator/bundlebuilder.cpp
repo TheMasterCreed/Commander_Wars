@@ -619,7 +619,12 @@ namespace
             {
                 continue;
             }
-            const bool follows = pTerrain->getUnit() != nullptr;
+            Unit* pDestUnit = pTerrain->getUnit();
+            if (pDestUnit != nullptr && pDestUnit->isStealthed(&m_context.player))
+            {
+                pDestUnit = nullptr;
+            }
+            const bool follows = pDestUnit != nullptr;
             if (follows && !Coordinator::followTileOffered(m_context.followTiles, destination, actor.tile))
             {
                 continue;
@@ -635,7 +640,7 @@ namespace
             option.path = Coordinator::pathFromEngineOrder(option.enginePath);
             if (follows)
             {
-                option.vacatingUnit = pTerrain->getUnit();
+                option.vacatingUnit = pDestUnit;
                 followOptions.push_back(std::move(option));
             }
             else
@@ -657,6 +662,8 @@ namespace
         candidate.bundle.destination = option.destination;
         candidate.bundle.path = option.path;
         candidate.movementCost = option.costs;
+        const qint32 fuelMod = actor.pUnit != nullptr ? actor.pUnit->getMovementFuelCostModifier(option.costs) : 0;
+        candidate.movementFuelCost = std::max<std::int32_t>(0, option.costs + fuelMod);
         candidate.vacatesActiveFriendlyProduction =
             m_actorOnActiveFriendlyProduction &&
             option.destination != actor.tile;
@@ -1374,10 +1381,34 @@ namespace
         if (loadingPlace > loadedCount && actionList.contains(QLatin1String(CoreAI::ACTION_UNLOAD)))
         {
             const QStringList allowedCargo = actor.pUnit->getTransportUnits();
-            const QString actorUnitId = actor.pUnit->getUnitID();
-            const bool navalBridgeBan = actorUnitId == QStringLiteral("LANDER") ||
-                                        actorUnitId == QStringLiteral("BLACK_BOAT") ||
-                                        actorUnitId == QStringLiteral("CANNONBOAT");
+            std::map<QString, bool> unloadTerrainCache;
+            const auto canUnloadOnTerrain = [&](Terrain* pT) -> bool {
+                if (pT == nullptr)
+                {
+                    return false;
+                }
+                const QString tid = pT->getID();
+                if (const auto it = unloadTerrainCache.find(tid); it != unloadTerrainCache.end())
+                {
+                    return it->second;
+                }
+                Interpreter* pInterp = Interpreter::getInstance();
+                bool ok = true;
+                if (pInterp != nullptr)
+                {
+                    QJSValueList args({JsThis::getJsThis(actor.pUnit),
+                                       JsThis::getJsThis(pT),
+                                       GameMap::getMapJsThis(&m_context.map)});
+                    const QJSValue ret = pInterp->doFunction(
+                        QLatin1String(CoreAI::ACTION_UNLOAD), QStringLiteral("isUnloadTerrain"), args);
+                    if (ret.isBool())
+                    {
+                        ok = ret.toBool();
+                    }
+                }
+                unloadTerrainCache.emplace(tid, ok);
+                return ok;
+            };
             const auto & kUnits = m_context.knowledge.units();
             const qint32 actorOwnerId = m_context.player.getPlayerID();
             for (std::size_t pKi = 0; pKi < kUnits.size(); ++pKi)
@@ -1439,14 +1470,9 @@ namespace
                     {
                         continue;
                     }
-                    if (navalBridgeBan)
+                    if (!canUnloadOnTerrain(pDestTerrain))
                     {
-                        const QString tid = pDestTerrain->getID();
-                        if (tid == QStringLiteral("BRIDGE") || tid == QStringLiteral("BRIDGE1") ||
-                            tid == QStringLiteral("BRIDGE2"))
-                        {
-                            continue;
-                        }
+                        continue;
                     }
                     if (pPass->getBaseMovementCosts(
                             option.destination.x, option.destination.y,
@@ -1504,6 +1530,163 @@ namespace
                         makeCandidate(actor, *bestOpt.second, actor.hpSteps, VictimOverride{});
                     candidate.bundle.components.push_back(Coordinator::serviceComponent(unloadFacts));
                     addCandidate(std::move(candidate), result);
+                }
+            }
+        }
+
+        // 3. Generic unit resupply / repair actions discovered strictly via actionList + canBePerformed.
+        const auto checkActionLegalAt = [&](const QString & actionId, const MoveOption & option) -> bool {
+            spGameAction pAction = MemoryManagement::create<GameAction>(actionId, &m_context.map);
+            pAction->setTarget(QPoint(actor.tile.x, actor.tile.y));
+            pAction->setMovepath(option.enginePath, option.costs);
+            return pAction->canBePerformed(actionId, EMPTY_FIELD_ACTION, &m_context.player);
+        };
+        const auto needsFuelOrAmmo = [](const Unit * pU) -> bool {
+            if (pU == nullptr)
+                return false;
+            if (pU->getMaxFuel() > 0 && pU->getFuel() < pU->getMaxFuel())
+                return true;
+            if (pU->getMaxAmmo1() > 0 && pU->getAmmo1() < pU->getMaxAmmo1())
+                return true;
+            if (pU->getMaxAmmo2() > 0 && pU->getAmmo2() < pU->getMaxAmmo2())
+                return true;
+            return false;
+        };
+
+        // 3a. Area ration actions (ACTION_SUPPORTALL_RATION / ACTION_SUPPORTALL_RATION_MONEY).
+        struct SupportAllSpec
+        {
+            QString actionId;
+            Coordinator::SupportActionCode code;
+        };
+        std::vector<SupportAllSpec> supportAllSpecs;
+        if (actionList.contains(QStringLiteral("ACTION_SUPPORTALL_RATION_MONEY")))
+            supportAllSpecs.push_back({QStringLiteral("ACTION_SUPPORTALL_RATION_MONEY"), Coordinator::SupportActionCode::RationMoney});
+        if (actionList.contains(QStringLiteral("ACTION_SUPPORTALL_RATION")))
+            supportAllSpecs.push_back({QStringLiteral("ACTION_SUPPORTALL_RATION"), Coordinator::SupportActionCode::Ration});
+        for (const auto & spec : supportAllSpecs)
+        {
+            for (const MoveOption & option : options)
+            {
+                bool anyNeedyAdj = false;
+                for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                {
+                    const Coordinator::StepVector step = Coordinator::entryStep(dir);
+                    const TilePoint adj{option.destination.x + step.dx, option.destination.y + step.dy};
+                    if (!m_context.map.onMap(adj.x, adj.y))
+                        continue;
+                    Terrain * pAdjTerrain = m_context.map.getTerrain(adj.x, adj.y);
+                    Unit * pAdj = pAdjTerrain != nullptr ? pAdjTerrain->getUnit() : nullptr;
+                    if (pAdj != nullptr && pAdj != actor.pUnit && pAdj->getOwner() == &m_context.player &&
+                        needsFuelOrAmmo(pAdj))
+                    {
+                        anyNeedyAdj = true;
+                        break;
+                    }
+                }
+                if (!anyNeedyAdj || !checkActionLegalAt(spec.actionId, option))
+                    continue;
+                const Coordinator::ServiceFacts facts{
+                    .serviceKind = Coordinator::ServiceActionKind::SupportAll,
+                    .supportAction = spec.code,
+                    .refillsFuel = true,
+                    .refillsAmmo = true,
+                };
+                Coordinator::CandidateBundle candidate =
+                    makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
+                candidate.bundle.components.push_back(Coordinator::serviceComponent(facts));
+                addCandidate(std::move(candidate), result);
+            }
+        }
+
+        // 3b. Single-target support / repair actions (FREEREPAIR / REPAIR / SUPPLY).
+        struct SupportSingleSpec
+        {
+            QString actionId;
+            Coordinator::SupportActionCode code;
+            bool heals;
+            bool freeHeal;
+        };
+        std::vector<SupportSingleSpec> supportSingleSpecs;
+        if (actionList.contains(QStringLiteral("ACTION_SUPPORTSINGLE_FREEREPAIR")))
+            supportSingleSpecs.push_back({QStringLiteral("ACTION_SUPPORTSINGLE_FREEREPAIR"),
+                                          Coordinator::SupportActionCode::SingleFreeRepair, true, true});
+        if (actionList.contains(QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR")))
+            supportSingleSpecs.push_back({QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR"),
+                                          Coordinator::SupportActionCode::SingleRepair, true, false});
+        if (actionList.contains(QStringLiteral("ACTION_SUPPORTSINGLE_SUPPLY")))
+            supportSingleSpecs.push_back({QStringLiteral("ACTION_SUPPORTSINGLE_SUPPLY"),
+                                          Coordinator::SupportActionCode::SingleSupply, false, true});
+        if (!supportSingleSpecs.empty())
+        {
+            const qint32 playerFunds = std::max<qint32>(0, m_context.player.getFunds());
+            for (const auto & spec : supportSingleSpecs)
+            {
+                for (const MoveOption & option : options)
+                {
+                    bool checkedLegal = false;
+                    bool isLegal = false;
+                    for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                    {
+                        const Coordinator::StepVector step = Coordinator::entryStep(dir);
+                        const TilePoint adj{option.destination.x + step.dx, option.destination.y + step.dy};
+                        if (!m_context.map.onMap(adj.x, adj.y))
+                            continue;
+                        Terrain * pAdjTerrain = m_context.map.getTerrain(adj.x, adj.y);
+                        Unit * pAdj = pAdjTerrain != nullptr ? pAdjTerrain->getUnit() : nullptr;
+                        if (pAdj == nullptr || pAdj == actor.pUnit || pAdj->getOwner() != &m_context.player)
+                            continue;
+                        const std::int32_t partnerKi = m_context.knowledge.unitIndexAt(adj.x, adj.y);
+                        if (partnerKi == Coordinator::NO_UNIT)
+                            continue;
+                        const std::int32_t hpBefore = std::max<std::int32_t>(1, pAdj->getHpRounded());
+                        const bool canHeal = spec.heals && hpBefore < Coordinator::UNIT_HP_STEPS;
+                        if (!canHeal && !needsFuelOrAmmo(pAdj))
+                            continue;
+                        if (!checkedLegal)
+                        {
+                            checkedLegal = true;
+                            isLegal = checkActionLegalAt(spec.actionId, option);
+                        }
+                        if (!isLegal)
+                            break;
+                        std::int32_t healSteps = canHeal ? 1 : 0;
+                        Coordinator::MilliFunds fundsCost = 0;
+                        if (healSteps > 0 && !spec.freeHeal)
+                        {
+                            const qint32 rawCost = std::max<qint32>(
+                                0, static_cast<qint32>(std::floor(
+                                       static_cast<double>(pAdj->getUnitCosts()) *
+                                       (static_cast<double>(healSteps) / Coordinator::UNIT_HP_STEPS) *
+                                       pAdj->getRepairCostModifier())));
+                            if (rawCost <= playerFunds)
+                                fundsCost = Coordinator::toMilliFunds(rawCost);
+                            else
+                                healSteps = 0;
+                        }
+                        if (healSteps == 0 && !needsFuelOrAmmo(pAdj))
+                            continue;
+                        const Coordinator::MilliFunds pCost =
+                            Coordinator::toMilliFunds(std::max<qint32>(0, pAdj->getUnitCosts()));
+                        const Coordinator::ServiceFacts facts{
+                            .partnerUnitId = partnerKi,
+                            .partnerReplacementCost = pCost,
+                            .partnerHpStepsBefore = hpBefore,
+                            .partnerHpStepsAfter = std::min(Coordinator::UNIT_HP_STEPS, hpBefore + healSteps),
+                            .serviceKind = Coordinator::ServiceActionKind::SupportSingle,
+                            .supportAction = spec.code,
+                            .partnerKnowledgeIndex = partnerKi,
+                            .supportTargetTile = adj,
+                            .repairHealSteps = healSteps,
+                            .repairFundsCost = fundsCost,
+                            .refillsFuel = true,
+                            .refillsAmmo = true,
+                        };
+                        Coordinator::CandidateBundle candidate =
+                            makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
+                        candidate.bundle.components.push_back(Coordinator::serviceComponent(facts));
+                        addCandidate(std::move(candidate), result);
+                    }
                 }
             }
         }
@@ -1658,6 +1841,8 @@ namespace
                 continue;
 
             Unit* pOcc = pTerrain->getUnit();
+            if (pOcc != nullptr && pOcc->isStealthed(&m_context.player))
+                pOcc = nullptr;
             Unit* clearingUnit = nullptr;
             Unit* vacatingUnit = nullptr;
             if (pOcc != nullptr)

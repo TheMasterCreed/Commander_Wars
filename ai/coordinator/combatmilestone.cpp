@@ -67,6 +67,8 @@
 #include "coreengine/scriptvariables.h"
 #include "coreengine/scriptvariable.h"
 #include "coreengine/interpreter.h"
+#include "coreengine/jsthis.h"
+#include "coreengine/memorymanagement.h"
 #include "ai/coordinator/hqopeningbindings.h"
 #include "ai/coordinator/retainedwalkprofile.h"
 #include "ai/coordinator/screenfirerules.h"
@@ -89,6 +91,42 @@ namespace Coordinator
         return CombatMode::Off;
     }
 
+    DailyFuelUpkeep probeUnitDailyFuelUpkeep(GameMap &map, Player &owner, const QString &unitId, bool canStealth)
+    {
+        DailyFuelUpkeep out;
+        if (unitId.isEmpty() || map.getMapWidth() <= 0 || map.getMapHeight() <= 0)
+            return out;
+        constexpr qint32 OFF_MAP_PROBE_COORD = -10;
+        Terrain * pSample = map.getTerrain(0, 0);
+        if (pSample == nullptr)
+            return out;
+        spTerrain scratchTerrain = Terrain::createTerrain(
+            pSample->getID(), OFF_MAP_PROBE_COORD, OFF_MAP_PROBE_COORD, QString(), &map);
+        if (scratchTerrain.get() == nullptr)
+            return out;
+        spUnit probe = MemoryManagement::create<Unit>(unitId, &owner, false, &map);
+        if (probe.get() == nullptr)
+            return out;
+        const qint32 maxFuel = probe->getMaxFuel();
+        if (maxFuel <= 0)
+            return out;
+        probe->setTerrain(scratchTerrain.get());
+        const auto detachGuard = qScopeGuard([&]() { probe->setTerrain(nullptr); });
+        probe->setHidden(false);
+        probe->setFuel(maxFuel);
+        probe->startOfTurn();
+        out.baseDaily = std::max<std::int32_t>(0, maxFuel - probe->getFuel());
+        if (canStealth)
+        {
+            probe->setHidden(true);
+            probe->setFuel(maxFuel);
+            probe->startOfTurn();
+            const std::int32_t hiddenDaily = std::max<std::int32_t>(0, maxFuel - probe->getFuel());
+            out.stealthExtra = std::max<std::int32_t>(0, hiddenDaily - out.baseDaily);
+        }
+        return out;
+    }
+
 } // namespace Coordinator
 
 namespace
@@ -102,7 +140,8 @@ namespace
 
     std::shared_ptr<CombatTerrain> combatTerrain(GameMap &map, const BattlefieldKnowledge &knowledge,
                                                  MobilityFieldCache &mobility,std::int64_t &work,
-                                                 std::optional<quint32> turnLuckNonce = std::nullopt)
+                                                 std::optional<quint32> turnLuckNonce = std::nullopt,
+                                                 std::span<const RememberedStealthEnemy> rememberedStealth = {})
     {
         auto terrain = std::make_shared<CombatTerrain>();
         terrain->movementCache = std::make_shared<CombatMovementCache>();
@@ -184,6 +223,7 @@ namespace
             return totalCargo;
         };
         std::vector<Unit *> liveUnits(knowledge.units().size(), nullptr);
+        std::map<std::tuple<qint32, QString, bool>, DailyFuelUpkeep> fuelUpkeepCache;
         for (std::size_t ki = 0; ki < knowledge.units().size(); ++ki)
         {
             const KnownUnit &unit = knowledge.units()[ki];
@@ -222,40 +262,29 @@ namespace
                 pawn.supportsUnits = std::any_of(supportActions.begin(), supportActions.end(), [](const QString &action) {
                     return action.startsWith(QStringLiteral("ACTION_SUPPORT"));
                 });
+                pawn.autoRation = supportActions.contains(QStringLiteral("ACTION_SUPPORTALL_RATION")) ||
+                                  supportActions.contains(QStringLiteral("ACTION_SUPPORTALL_RATION_MONEY"));
                 pawn.canStealth = supportActions.contains(QStringLiteral("ACTION_STEALTH"));
-                constexpr qint32 HELICOPTER_MAX_BASE_MOVE = 6;
-                constexpr qint32 HELICOPTER_DAILY_FUEL = 2;
-                constexpr qint32 PLANE_DAILY_FUEL = 5;
-                constexpr qint32 NAVAL_DAILY_FUEL = 1;
-                constexpr qint32 SUB_STEALTH_EXTRA_FUEL = 4;
-                constexpr qint32 AIR_STEALTH_EXTRA_FUEL = 3;
                 if (pawn.maxFuel > 0)
                 {
-                    qint32 baseDaily = 0;
-                    qint32 stealthExtra = 0;
-                    if ((pawn.unitType & GameEnums::UnitType_Naval) != 0)
+                    const auto fKey = std::tuple{unit.ownerId, unit.unitId, pawn.canStealth};
+                    auto fIt = fuelUpkeepCache.find(fKey);
+                    if (fIt == fuelUpkeepCache.end())
                     {
-                        baseDaily = NAVAL_DAILY_FUEL;
-                        stealthExtra = SUB_STEALTH_EXTRA_FUEL;
+                        Player * pUnitOwner = owner != nullptr ? owner : pObserver;
+                        const DailyFuelUpkeep probed = pUnitOwner != nullptr
+                            ? probeUnitDailyFuelUpkeep(map, *pUnitOwner, unit.unitId, pawn.canStealth)
+                            : DailyFuelUpkeep{};
+                        fIt = fuelUpkeepCache.emplace(fKey, probed).first;
                     }
-                    else if ((pawn.unitType & GameEnums::UnitType_Air) != 0)
-                    {
-                        baseDaily = live->getBaseMovementPoints() <= HELICOPTER_MAX_BASE_MOVE
-                            ? HELICOPTER_DAILY_FUEL : PLANE_DAILY_FUEL;
-                        stealthExtra = AIR_STEALTH_EXTRA_FUEL;
-                    }
-                    else if (pawn.canStealth)
-                    {
-                        stealthExtra = AIR_STEALTH_EXTRA_FUEL;
-                    }
-                    const qint32 mod = baseDaily > 0
-                        ? live->getFuelCostModifier(QPoint(unit.x, unit.y), baseDaily) : 0;
-                    pawn.stealthFuelExtra = stealthExtra;
-                    pawn.dailyFuelCost = std::max<qint32>(0, baseDaily + mod + (pawn.isStealthed ? stealthExtra : 0));
+                    pawn.stealthFuelExtra = fIt->second.stealthExtra;
+                    pawn.dailyFuelCost = std::max<std::int32_t>(
+                        0, fIt->second.baseDaily + (pawn.isStealthed ? fIt->second.stealthExtra : 0));
                 }
                 pawn.loadedCargoCost = hideEnemyCargo ? 0 : sumNestedCargoCapital(sumNestedCargoCapital, live);
                 pawn.ammoByWeapon = {live->getMaxAmmo1() < 0 ? -1 : live->getAmmo1(),
                                      live->getMaxAmmo2() < 0 ? -1 : live->getAmmo2()};
+                pawn.maxAmmoByWeapon = {live->getMaxAmmo1(), live->getMaxAmmo2()};
                 pawn.replacementCost = toMilliFunds(live->getUnitCosts());
                 pawn.availableShots = std::numeric_limits<int>::max();
                 if (!live->getWeapon1ID().isEmpty() && live->getMaxAmmo1() > 0 && live->hasAmmo1())
@@ -333,44 +362,120 @@ namespace
                 if (allowedCargo.contains(knowledge.units()[static_cast<std::size_t>(pKi)].unitId))
                     trPawn.compatiblePassengerKis.push_back(pKi);
             }
-            const bool isTransportPlane = trKu.unitId == QStringLiteral("TRANSPORTPLANE");
-            const bool isNavalTransport = (trPawn.unitType & GameEnums::UnitType_Naval) != 0;
-            if (isTransportPlane || isNavalTransport)
+            std::map<std::pair<QString, QString>, bool> loadTerrainCache;
+            std::map<std::pair<QString, QString>, bool> unloadTerrainCache;
+            Interpreter * pInterp = Interpreter::getInstance();
+            if (pInterp != nullptr)
             {
                 std::vector<std::uint8_t> loadMask(cellCount, 1);
                 std::vector<std::uint8_t> unloadMask(cellCount, 1);
+                bool anyLoadBlocked = false;
+                bool anyUnloadBlocked = false;
                 for (int y = 0; y < terrain->height; ++y)
                 {
                     for (int x = 0; x < terrain->width; ++x)
                     {
                         Terrain * pT = map.getTerrain(x, y);
-                        const QString tid = pT != nullptr ? pT->getID() : QString();
+                        if (pT == nullptr)
+                            continue;
+                        const QString tid = pT->getID();
+                        const auto cacheKey = std::pair{trKu.unitId, tid};
+                        auto lIt = loadTerrainCache.find(cacheKey);
+                        if (lIt == loadTerrainCache.end())
+                        {
+                            QJSValueList lArgs({JsThis::getJsThis(pTr), JsThis::getJsThis(pT)});
+                            const QJSValue lRet = pInterp->doFunction(
+                                QLatin1String(CoreAI::ACTION_LOAD), QStringLiteral("isLoadingTerrain"), lArgs);
+                            lIt = loadTerrainCache.emplace(cacheKey, !lRet.isBool() || lRet.toBool()).first;
+                        }
+                        auto uIt = unloadTerrainCache.find(cacheKey);
+                        if (uIt == unloadTerrainCache.end())
+                        {
+                            QJSValueList uArgs({JsThis::getJsThis(pTr), JsThis::getJsThis(pT), GameMap::getMapJsThis(&map)});
+                            const QJSValue uRet = pInterp->doFunction(
+                                QLatin1String(CoreAI::ACTION_UNLOAD), QStringLiteral("isUnloadTerrain"), uArgs);
+                            uIt = unloadTerrainCache.emplace(cacheKey, !uRet.isBool() || uRet.toBool()).first;
+                        }
                         const std::size_t cIdx = static_cast<std::size_t>(y) * static_cast<std::size_t>(terrain->width) +
                                                  static_cast<std::size_t>(x);
-                        if (isTransportPlane)
+                        if (!lIt->second)
                         {
-                            const bool ok = tid == QStringLiteral("AIRPORT") ||
-                                            tid == QStringLiteral("TEMPORARY_AIRPORT") ||
-                                            tid == QStringLiteral("STREET") ||
-                                            tid == QStringLiteral("STREET1") ||
-                                            tid == QStringLiteral("SNOW_STREET") ||
-                                            tid == QStringLiteral("BRIDGE") ||
-                                            tid == QStringLiteral("BRIDGE1") ||
-                                            tid == QStringLiteral("BRIDGE2");
-                            loadMask[cIdx] = ok ? 1 : 0;
+                            loadMask[cIdx] = 0;
+                            anyLoadBlocked = true;
                         }
-                        else if (isNavalTransport)
+                        if (!uIt->second)
                         {
-                            const bool isBridge = tid == QStringLiteral("BRIDGE") ||
-                                                  tid == QStringLiteral("BRIDGE1") ||
-                                                  tid == QStringLiteral("BRIDGE2");
-                            loadMask[cIdx] = isBridge ? 0 : 1;
-                            unloadMask[cIdx] = isBridge ? 0 : 1;
+                            unloadMask[cIdx] = 0;
+                            anyUnloadBlocked = true;
                         }
                     }
                 }
-                terrain->transportLoadTerrainMask.emplace(trKi, std::move(loadMask));
-                terrain->transportUnloadTerrainMask.emplace(trKi, std::move(unloadMask));
+                if (anyLoadBlocked)
+                    terrain->transportLoadTerrainMask.emplace(trKi, std::move(loadMask));
+                if (anyUnloadBlocked)
+                    terrain->transportUnloadTerrainMask.emplace(trKi, std::move(unloadMask));
+            }
+        }
+        if (!rememberedStealth.empty())
+        {
+            std::set<std::int32_t> visibleIds;
+            for (const auto & p : terrain->units)
+            {
+                if (p.present && p.enemy && p.engineUnitId != NO_UNIT)
+                    visibleIds.insert(p.engineUnitId);
+            }
+            DamageOracle stealthOracle(map);
+            for (const auto & src : rememberedStealth)
+            {
+                if (src.unitId.isEmpty() || src.beliefTiles.empty() || src.replacementCost <= 0 ||
+                    src.lastSeenHp <= 0.0 || visibleIds.contains(src.engineUnitId))
+                    continue;
+                Player * pEnemyOwner = (src.ownerId >= 0 && src.ownerId < map.getPlayerCount())
+                    ? map.getPlayer(src.ownerId) : nullptr;
+                if (pEnemyOwner == nullptr)
+                {
+                    for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
+                    {
+                        if (knowledge.relation(pid) == Relation::Enemy)
+                        {
+                            pEnemyOwner = map.getPlayer(pid);
+                            break;
+                        }
+                    }
+                }
+                if (pEnemyOwner == nullptr)
+                    continue;
+                spUnit probe = MemoryManagement::create<Unit>(src.unitId, pEnemyOwner, false, &map);
+                if (probe.get() == nullptr)
+                    continue;
+                probe->setHidden(true);
+                RememberedStealthEnemy entry = src;
+                entry.friendlyBaseDamage.assign(terrain->units.size(), 0.0);
+                entry.counterBaseDamage.assign(terrain->units.size(), 0.0);
+                const qint32 probeMinR = std::max<qint32>(1, probe->getMinRange(QPoint(-1, -1)));
+                for (std::size_t ki = 0; ki < terrain->units.size(); ++ki)
+                {
+                    const auto & fp = terrain->units[ki];
+                    if (!fp.present || fp.enemy || !fp.hasNativeWeapon)
+                        continue;
+                    Unit * pFriendly = liveUnits[ki];
+                    if (pFriendly == nullptr)
+                        continue;
+                    const qint32 fMinR = std::max<qint32>(1, pFriendly->getMinRange(QPoint(fp.tile.x, fp.tile.y)));
+                    const qint32 fMaxR = std::max<qint32>(fMinR, pFriendly->getMaxRange(QPoint(fp.tile.x, fp.tile.y)));
+                    const double dmg = stealthOracle.baseDamageAgainst(*pFriendly, *probe, fMinR, fMinR, fMaxR);
+                    if (dmg > 0.0)
+                    {
+                        entry.friendlyBaseDamage[ki] = dmg;
+                        if (fMinR <= 1 && probeMinR <= 1)
+                        {
+                            const double cntr = stealthOracle.baseDamageAgainst(*probe, *pFriendly, 1, 1, 1);
+                            if (cntr > 0.0)
+                                entry.counterBaseDamage[ki] = cntr;
+                        }
+                    }
+                }
+                terrain->rememberedStealthEnemies.push_back(std::move(entry));
             }
         }
         auto live = [&map, &knowledge, liveUnits](int i) {
@@ -3039,6 +3144,91 @@ namespace
             {"purchaseBoundary", receipt.value("purchaseBoundary")}};
     }
 
+    // Order stealth spotters before reachable killers so mid-turn reveal replans run with killers still unmoved.
+    void applyStealthSpotterOrdering(const MasterAssignmentProblem &problem,
+                                     const CombatTerrain &local,
+                                     ReplyPassEvaluation &team)
+    {
+        if (local.rememberedStealthEnemies.empty() || !team.replay.valid() || !team.replay.complete())
+            return;
+        for (const auto & re : local.rememberedStealthEnemies)
+        {
+            if (re.beliefTiles.empty())
+                continue;
+            struct SpotterInfo
+            {
+                std::int32_t actionIndex{NO_ACTION};
+                std::vector<TilePoint> covered;
+            };
+            std::vector<SpotterInfo> spotters;
+            struct KillerInfo
+            {
+                std::int32_t actionIndex{NO_ACTION};
+                TilePoint origin{INVALID_TILE};
+                std::int32_t reach{0};
+            };
+            std::vector<KillerInfo> killers;
+            for (const auto & actor : team.actors)
+            {
+                if (actor.actorSlot < 0 || actor.actorSlot >= static_cast<int>(problem.actors().size()))
+                    continue;
+                const auto & member = problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                if (actor.candidateIndex < 0 || actor.candidateIndex >= static_cast<int>(member.candidates.size()))
+                    continue;
+                const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                std::vector<TilePoint> covered;
+                for (const TilePoint bt : re.beliefTiles)
+                {
+                    if (manhattanDistance(cand.destination, bt) <= 1)
+                        covered.push_back(bt);
+                }
+                if (!covered.empty())
+                    spotters.push_back({actor.actionIndex, std::move(covered)});
+                const int ki = member.knowledgeUnitIndex;
+                if (ki >= 0 && static_cast<std::size_t>(ki) < re.friendlyBaseDamage.size() &&
+                    re.friendlyBaseDamage[static_cast<std::size_t>(ki)] > 0.0 &&
+                    static_cast<std::size_t>(ki) < local.units.size())
+                {
+                    const auto & kp = local.units[static_cast<std::size_t>(ki)];
+                    // Lower-bound Manhattan reach (movement + direct range) for killer standby eligibility.
+                    const std::int32_t reach = std::max<std::int32_t>(1, kp.movement) + 1;
+                    killers.push_back({actor.actionIndex, cand.origin, reach});
+                }
+            }
+            if (spotters.empty() || killers.empty())
+                continue;
+            for (const auto & sp : spotters)
+            {
+                for (const auto & kl : killers)
+                {
+                    if (sp.actionIndex == kl.actionIndex)
+                        continue;
+                    bool killerCanReach = false;
+                    for (const TilePoint bt : sp.covered)
+                    {
+                        if (manhattanDistance(kl.origin, bt) <= kl.reach)
+                        {
+                            killerCanReach = true;
+                            break;
+                        }
+                    }
+                    if (!killerCanReach || team.replay.plan.hasEdge(sp.actionIndex, kl.actionIndex))
+                        continue;
+                    TurnPlan trial = team.replay.plan;
+                    if (trial.addEdge(sp.actionIndex, kl.actionIndex, PlanEdgeKind::Coverage))
+                    {
+                        const auto ord = trial.executionOrder();
+                        if (ord.cycleMembers.empty() && ord.blockedByCycle.empty())
+                        {
+                            team.replay.plan = std::move(trial);
+                            team.replay.ordering = ord;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 } // namespace
 
 namespace Coordinator
@@ -3070,7 +3260,8 @@ namespace Coordinator
                                 std::span<const PropertyFacts> properties,
                                 std::int64_t allowance,
                                 ReplyFactsBuilder *replyFacts,
-                                std::optional<quint32> turnLuckNonce)
+                                std::optional<quint32> turnLuckNonce,
+                                std::span<const RememberedStealthEnemy> rememberedStealth)
     {
         QJsonObject result{{"schema", 1},
                            {"day", identity.day},
@@ -3111,7 +3302,7 @@ namespace Coordinator
         if (profileEnabled)
             profPhaseStart = ProfileClock::now();
         std::int64_t geometry = std::max<std::int64_t>(UNIFIED_SEARCH_WORK_BUDGET, allowance);
-        auto terrain = combatTerrain(map, knowledge, mobility, geometry, turnLuckNonce);
+        auto terrain = combatTerrain(map, knowledge, mobility, geometry, turnLuckNonce, rememberedStealth);
         if (!terrain)
         {
             if (profileEnabled)
@@ -3187,7 +3378,7 @@ namespace Coordinator
             purchaseWindow.treasury = toMilliFunds(std::max<qint32>(0, pObserver->getFunds()));
             DamageOracle prodOracle(map);
             prodModel = buildLiveUnifiedProductionModel(
-                map, *pObserver, knowledge, mobility, prodOracle, properties, field);
+                map, *pObserver, knowledge, mobility, prodOracle, properties, field, true, rememberedStealth);
             if (prodModel && prodModel->valid())
             {
                 for (const auto & site : prodModel->input().sites)
@@ -3285,8 +3476,9 @@ namespace Coordinator
         local->containFrom = INVALID_TILE;
         local->workLeft = &finalWork;
         const auto mapAtStart = map.getMapHash();
-        const auto finalTeam = evaluateReplyPassPlan(
+        auto finalTeam = evaluateReplyPassPlan(
             problem, search.bestTeam, actingBoard, {}, search.bestFireOrders);
+        applyStealthSpotterOrdering(problem, *local, finalTeam);
         const bool teamOk = finalTeam.valued() && finalTeam.replay.valid() && finalTeam.replay.complete();
         const auto mismatch = std::mismatch(search.bestTeam.begin(), search.bestTeam.end(), handoff.choices.begin());
         const int changedSlot = mismatch.first == search.bestTeam.end()
@@ -3347,7 +3539,8 @@ namespace Coordinator
                                    const MasterPlanHandoff *handoff, const ReplyBoard *initialBoard,
                                    const PropertyStockField &field, AssignmentResult &assignment,
                                    std::int64_t allowance, ScriptVariables *variables, SimpleProductionSystem *actingBuyer, std::int64_t pairProofAllowance, ReplyFactsBuilder *replyFacts,
-                                   const AssignmentInput *progressInput,std::span<const PropertyFacts> progressSites)
+                                   const AssignmentInput *progressInput,std::span<const PropertyFacts> progressSites,
+                                   std::span<const RememberedStealthEnemy> rememberedStealth)
     {
         QJsonObject result{{"schema", 1},
                            {"day", identity.day},
@@ -3374,7 +3567,7 @@ namespace Coordinator
                 return result;
             }
             std::int64_t geometry = allowance / 2;
-            auto terrain = combatTerrain(map, knowledge, mobility, geometry);
+            auto terrain = combatTerrain(map, knowledge, mobility, geometry, std::nullopt, rememberedStealth);
             if (!terrain)
             {
                 result["status"] = "MULTIPLAYER_SIDES";
@@ -3403,7 +3596,7 @@ namespace Coordinator
             {
                 DamageOracle prodOracle(map);
                 prodModel = buildLiveUnifiedProductionModel(
-                    map, *pObserver, knowledge, mobility, prodOracle, progressSites, field);
+                    map, *pObserver, knowledge, mobility, prodOracle, progressSites, field, true, rememberedStealth);
             }
             std::int64_t unifiedWork = unifiedDynamicWorkBudget(problem.actors().size(), replayTariff, 0);
             const std::int64_t unifiedWorkStart = unifiedWork;
@@ -3435,7 +3628,8 @@ namespace Coordinator
                 terrain->containShooter = NO_UNIT;
                 terrain->containFrom = INVALID_TILE;
                 terrain->workLeft = &finalWork;
-                const auto finalTeam = evaluateReplyPassPlan(problem, search.bestTeam, actingBoard, {}, search.bestFireOrders);
+                auto finalTeam = evaluateReplyPassPlan(problem, search.bestTeam, actingBoard, {}, search.bestFireOrders);
+                applyStealthSpotterOrdering(problem, *terrain, finalTeam);
                 const bool teamOk = finalTeam.valued() && finalTeam.replay.valid() && finalTeam.replay.complete();
                 const auto mismatch = std::mismatch(search.bestTeam.begin(), search.bestTeam.end(), sourceChoices.begin());
                 const int changedSlot = mismatch.first == search.bestTeam.end()
@@ -3493,7 +3687,7 @@ namespace Coordinator
         }
         geometry -= setup;
         const auto beforeRules=geometry;
-        auto terrain = combatTerrain(map,knowledge,mobility,geometry);
+        auto terrain = combatTerrain(map,knowledge,mobility,geometry,std::nullopt,rememberedStealth);
         result["townCombatRulesWork"]=static_cast<qint64>(beforeRules-geometry);
         terrain->workLeft = &geometry;
         QJsonArray observedDefenders;
@@ -3724,7 +3918,7 @@ namespace Coordinator
             {
                 DamageOracle prodOracle(map);
                 prodModel = buildLiveUnifiedProductionModel(
-                    map, *pObserver, knowledge, mobility, prodOracle, progressSites, field);
+                    map, *pObserver, knowledge, mobility, prodOracle, progressSites, field, true, rememberedStealth);
             }
             const auto search = optimizeUnifiedTeam(
                 problem, knowledge, field, progressSites, *local, actingBoard,
@@ -3752,8 +3946,9 @@ namespace Coordinator
                 local->containFrom = INVALID_TILE;
                 local->workLeft = &finalWork;
                 const auto mapAtStart = map.getMapHash();
-                const auto finalTeam = evaluateReplyPassPlan(
+                auto finalTeam = evaluateReplyPassPlan(
                     problem, search.bestTeam, actingBoard, {}, search.bestFireOrders);
+                applyStealthSpotterOrdering(problem, *local, finalTeam);
                 const bool teamOk = finalTeam.valued() && finalTeam.replay.valid() && finalTeam.replay.complete();
                 const auto mismatch = std::mismatch(
                     search.bestTeam.begin(), search.bestTeam.end(), effectiveChoices.begin());
@@ -6534,7 +6729,7 @@ namespace Coordinator
                     const auto &a=reference.replay.plan.action(member.actionIndex);
                     if(a.actionId!="ACTION_WAIT" || member.stepsAfterOwnActions<=0)continue;
                     auto *building=map.getTerrain(a.destination.x,a.destination.y)->getBuilding();
-                    if(building && building->getBuildingID()=="FACTORY" && building->getOwner()==map.getPlayer(knowledge.observerId()))
+                    if(building && building->isProductionBuilding() && building->getOwner()==map.getPlayer(knowledge.observerId()))
                         openFactoryWaitSlots.push_back(member.actorSlot);
                 }
             }
@@ -8166,7 +8361,7 @@ namespace Coordinator
                             if(at.occupied.contains(site) && !occupants.contains(site))return {};
                             const auto body=occupants.find(site);
                             const int id=body==occupants.end()?NO_UNIT:body->second;
-                            arm.board.sites.emplace(site,OpenPurchaseSite{b->getBuildingID()=="FACTORY" &&
+                            arm.board.sites.emplace(site,OpenPurchaseSite{b->isProductionBuilding() &&
                                 property["owner"].toInt(-1)==knowledge.observerId(),id,id});
                         }
                         arm.board.complete=true;
@@ -8759,7 +8954,7 @@ namespace Coordinator
                         {
                             DamageOracle prodOracle(map);
                             prodModel = buildLiveUnifiedProductionModel(
-                                map, *pObserver, knowledge, mobility, prodOracle, progressSites, field);
+                                map, *pObserver, knowledge, mobility, prodOracle, progressSites, field, true, rememberedStealth);
                         }
                         const auto search=optimizeUnifiedTeam(problem,knowledge,field,progressSites,*local,actingBoard,
                             teamBeforeRefinement,stockProposed,replayTariff,unifiedWork,
@@ -8794,7 +8989,8 @@ namespace Coordinator
                             local->containFrom=INVALID_TILE;
                             local->workLeft=&finalWork;
                             // Replay directly without Counterpoint buyer preview, which rejects newly captured factories.
-                            const auto finalTeam=evaluateReplyPassPlan(problem,search.bestTeam,actingBoard,{},search.bestFireOrders);
+                            auto finalTeam=evaluateReplyPassPlan(problem,search.bestTeam,actingBoard,{},search.bestFireOrders);
+                            applyStealthSpotterOrdering(problem,*local,finalTeam);
                             const bool teamOk=finalTeam.valued() && finalTeam.replay.valid() && finalTeam.replay.complete();
                             const auto mismatch=std::mismatch(search.bestTeam.begin(),search.bestTeam.end(),effectiveChoices.begin());
                             const int changedSlot=mismatch.first==search.bestTeam.end()?NO_REPLY_PASS_ACTOR:static_cast<int>(mismatch.first-search.bestTeam.begin());

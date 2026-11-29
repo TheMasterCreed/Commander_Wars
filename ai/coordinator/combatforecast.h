@@ -16,6 +16,7 @@
 #include "ai/coordinator/combatrecruitreply.h"
 #include "ai/coordinator/orderedopeningreplay.h"
 #include <array>
+#include <QString>
 #include "ai/coordinator/replyprediction.h"
 
 namespace Coordinator
@@ -49,6 +50,7 @@ namespace Coordinator
         MilliFunds replacementCost{0};
         double realHp{-1};
         std::array<int,2> ammoByWeapon{-1,-1};
+        std::array<int,2> maxAmmoByWeapon{-1,-1};
         // A parked indirect can travel on a prior turn without moving and firing on this one.
         int travelGrid{-1};
         // The base-weapon plus terrain model cannot authenticate a different
@@ -57,6 +59,7 @@ namespace Coordinator
         // Same native movement rules as this opening, before any fuel trim.
         int movementBeforeFuel{-1};
         bool transportCapacity{},supportsUnits{};
+        bool autoRation{false};
         bool hasNativeWeapon{};
         std::int32_t unitType{0};
         std::int32_t fuel{-1};
@@ -194,6 +197,22 @@ namespace Coordinator
         bool hazardActiveE0{false};
     };
 
+    struct RememberedStealthEnemy
+    {
+        std::int32_t engineUnitId{NO_UNIT};
+        QString unitId;
+        std::int32_t ownerId{NO_OWNER};
+        std::int32_t unitType{0};
+        MilliFunds replacementCost{0};
+        double lastSeenHp{static_cast<double>(UNIT_HP_STEPS)};
+        std::int32_t movement{0};
+        TilePoint lastSeenTile{INVALID_TILE};
+        std::vector<TilePoint> beliefTiles;
+        // Indexed by knowledgeUnitIndex: max base damage friendly ki deals to / receives in counter from this stealth enemy.
+        std::vector<double> friendlyBaseDamage;
+        std::vector<double> counterBaseDamage;
+    };
+
     struct CombatTerrain
     {
         std::int32_t width{0};
@@ -224,6 +243,7 @@ namespace Coordinator
             return true;
         }
         std::vector<CombatPawn> units;
+        std::vector<RememberedStealthEnemy> rememberedStealthEnemies;
         std::vector<BreakableTerrainTile> breakableTerrains;
         std::vector<MobilityCostGrid> grids;
         std::shared_ptr<const ProductionForecastBoard> production;
