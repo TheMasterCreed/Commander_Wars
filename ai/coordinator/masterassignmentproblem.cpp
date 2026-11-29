@@ -93,14 +93,17 @@ namespace
         bool & valid)
     {
         std::vector<PendingResourceUsage> result;
-        result.push_back(PendingResourceUsage{
-            .key = MasterResourceKey{
-                .kind = MasterResourceKind::Destination,
-                .tile = candidate.bundle.destination,
-            },
-            .demand = 1,
-            .capacity = 1,
-        });
+        if (!isTransportLoadBundle(candidate.bundle))
+        {
+            result.push_back(PendingResourceUsage{
+                .key = MasterResourceKey{
+                    .kind = MasterResourceKind::Destination,
+                    .tile = candidate.bundle.destination,
+                },
+                .demand = 1,
+                .capacity = 1,
+            });
+        }
         for (const BundleComponent & component :
              candidate.bundle.components)
         {
@@ -141,6 +144,23 @@ namespace
                     break;
                 case ComponentKind::Service:
                 {
+                    if (component.service.serviceKind == ServiceActionKind::Unload)
+                    {
+                        if (component.service.unloadTile == INVALID_TILE || component.service.cargoSlot < 0)
+                        {
+                            valid = false;
+                            return {};
+                        }
+                        result.push_back(PendingResourceUsage{
+                            .key = MasterResourceKey{
+                                .kind = MasterResourceKind::Destination,
+                                .tile = component.service.unloadTile,
+                            },
+                            .demand = 1,
+                            .capacity = 1,
+                        });
+                        break;
+                    }
                     const KnownUnitLink partner =
                         linkOf(links, component.service.partnerUnitId);
                     if (partner.engineUnitId == NO_UNIT)
@@ -148,13 +168,16 @@ namespace
                         valid = false;
                         return {};
                     }
+                    const std::int32_t cap = component.service.serviceKind == ServiceActionKind::Load
+                        ? std::max<std::int32_t>(1, component.service.transportSlotsAvailable)
+                        : 1;
                     result.push_back(PendingResourceUsage{
                         .key = MasterResourceKey{
                             .kind = MasterResourceKind::Service,
                             .unitId = partner.engineUnitId,
                         },
                         .demand = 1,
-                        .capacity = 1,
+                        .capacity = cap,
                     });
                     break;
                 }
@@ -747,11 +770,19 @@ namespace Coordinator
                         static_cast<std::int32_t>(candidateSlot);
                     return result;
                 }
-                const PlannedAction action = plannedActionFrom(
+                PlannedAction action = plannedActionFrom(
                     input.actionIds,
                     input.unitLinks,
                     sourceActor.engineUnitId,
                     sourceCandidate);
+                if (const BundleComponent * pComp = singleComponentOf(sourceCandidate.bundle);
+                    pComp != nullptr && pComp->kind == ComponentKind::Service &&
+                    pComp->service.serviceKind == ServiceActionKind::Unload &&
+                    pComp->service.partnerUnitId != NO_UNIT &&
+                    pComp->service.partnerUnitId != sourceActor.knowledgeUnitIndex)
+                {
+                    action.targetUnitId = linkOf(input.unitLinks, pComp->service.partnerUnitId).engineUnitId;
+                }
                 MasterCandidate candidate;
                 candidate.identity = MasterCandidateIdentity{
                     .actorSlot = actor.canonicalSlot,
@@ -782,16 +813,33 @@ namespace Coordinator
                 candidate.plannedAction = action;
                 candidate.source = sourceCandidate;
 
-                const std::int32_t occupant = occupantAt(
-                    problem.m_occupancy, action.destination);
-                if (occupant != NO_UNIT &&
-                    occupant != actor.engineUnitId)
+                const bool isLoadAction = isTransportLoadBundle(sourceCandidate.bundle);
+                const bool isUnloadAction = isTransportUnloadBundle(sourceCandidate.bundle);
+                if (!isLoadAction)
                 {
-                    candidate.dependencies.push_back(
-                        MasterVacateRequirement{
-                            .tile = action.destination,
-                            .occupantUnitId = occupant,
-                        });
+                    const std::int32_t occupant = occupantAt(
+                        problem.m_occupancy, action.destination);
+                    if (occupant != NO_UNIT &&
+                        occupant != actor.engineUnitId)
+                    {
+                        candidate.dependencies.push_back(
+                            MasterVacateRequirement{
+                                .tile = action.destination,
+                                .occupantUnitId = occupant,
+                            });
+                    }
+                }
+                if (isUnloadAction && action.target != INVALID_TILE && action.target != action.destination)
+                {
+                    const std::int32_t unloadOcc = occupantAt(problem.m_occupancy, action.target);
+                    if (unloadOcc != NO_UNIT && unloadOcc != actor.engineUnitId)
+                    {
+                        candidate.dependencies.push_back(
+                            MasterVacateRequirement{
+                                .tile = action.target,
+                                .occupantUnitId = unloadOcc,
+                            });
+                    }
                 }
                 for (const PendingResourceUsage & usage :
                      candidatePending)
@@ -1378,6 +1426,61 @@ namespace Coordinator
                 continue;
             }
             const MasterCandidate & cand = actor.candidates[static_cast<std::size_t>(choice)];
+            if (isTransportLoadBundle(cand.source.bundle))
+            {
+                const std::int32_t transportUnitId = result.plan.action(actionIndex).targetUnitId;
+                std::int32_t transportAction = NO_ACTION;
+                for (std::int32_t idx = 0; idx < result.plan.actionCount(); ++idx)
+                {
+                    if (result.plan.action(idx).unitId == transportUnitId)
+                    {
+                        transportAction = idx;
+                        break;
+                    }
+                }
+                if (transportAction != NO_ACTION && transportAction != actionIndex &&
+                    isLiveState(result.plan.action(transportAction).state) &&
+                    !result.plan.hasEdge(actionIndex, transportAction))
+                {
+                    if (!result.plan.addEdge(actionIndex, transportAction, PlanEdgeKind::Service))
+                    {
+                        result.error = MasterAssignmentReplayError::InvalidAction;
+                        result.actorSlot = actor.canonicalSlot;
+                        result.actionIndex = actionIndex;
+                        return result;
+                    }
+                }
+            }
+            if (const BundleComponent * pComp = singleComponentOf(cand.source.bundle);
+                pComp != nullptr && pComp->kind == ComponentKind::Service &&
+                pComp->service.serviceKind == ServiceActionKind::Unload &&
+                pComp->service.partnerUnitId != NO_UNIT &&
+                pComp->service.partnerUnitId != actor.knowledgeUnitIndex)
+            {
+                bool loadedByPassenger = false;
+                for (const MasterActor & pAct : problem.m_actors)
+                {
+                    if (pAct.knowledgeUnitIndex != pComp->service.partnerUnitId)
+                        continue;
+                    const std::int32_t pChoice = choices[static_cast<std::size_t>(pAct.canonicalSlot)];
+                    if (pChoice == NO_CANDIDATE)
+                        break;
+                    const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
+                    if (isTransportLoadBundle(pCand.source.bundle) &&
+                        pCand.targetUnitId == actor.engineUnitId)
+                    {
+                        loadedByPassenger = true;
+                    }
+                    break;
+                }
+                if (!loadedByPassenger)
+                {
+                    result.error = MasterAssignmentReplayError::DependencyRejected;
+                    result.actorSlot = actor.canonicalSlot;
+                    result.actionIndex = actionIndex;
+                    return result;
+                }
+            }
             for (const std::int32_t reqEnemyId : cand.requiredKilledEnemyIds)
             {
                 const auto killers = result.plan.lethalContributorsOn(reqEnemyId);

@@ -231,7 +231,9 @@ namespace Coordinator
         std::set<std::int32_t> partners;
         for (const BundleComponent & component : bundle.components)
         {
-            if (component.kind == ComponentKind::Service && component.service.partnerUnitId != bundle.unitId)
+            if (component.kind == ComponentKind::Service &&
+                component.service.serviceKind == ServiceActionKind::Repair &&
+                component.service.partnerUnitId != bundle.unitId)
             {
                 partners.insert(component.service.partnerUnitId);
             }

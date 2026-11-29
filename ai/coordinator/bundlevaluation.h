@@ -60,6 +60,13 @@ namespace Coordinator
         std::int32_t turnsUntilOwned{NO_CAPTURE_TURNS};
     };
 
+    enum class ServiceActionKind : std::int8_t
+    {
+        Repair,
+        Load,
+        Unload,
+    };
+
     // resupplied ammo is unpriced
     struct ServiceFacts
     {
@@ -71,6 +78,11 @@ namespace Coordinator
         MilliFunds repairCost{0};
         MilliFunds partnerBestShotBefore{0};
         MilliFunds partnerBestShotAfter{0};
+        ServiceActionKind serviceKind{ServiceActionKind::Repair};
+        TilePoint unloadTile{INVALID_TILE};
+        std::int32_t cargoSlot{-1};
+        std::int32_t cargoKnowledgeIndex{NO_UNIT};
+        std::int32_t transportSlotsAvailable{1};
     };
 
     // only the payload matching kind is read
@@ -115,6 +127,20 @@ namespace Coordinator
         std::vector<TilePoint> path;
         std::vector<BundleComponent> components;
     };
+
+    inline bool isTransportLoadBundle(const ActionBundle & bundle)
+    {
+        return bundle.components.size() == 1 &&
+               bundle.components.front().kind == ComponentKind::Service &&
+               bundle.components.front().service.serviceKind == ServiceActionKind::Load;
+    }
+
+    inline bool isTransportUnloadBundle(const ActionBundle & bundle)
+    {
+        return bundle.components.size() == 1 &&
+               bundle.components.front().kind == ComponentKind::Service &&
+               bundle.components.front().service.serviceKind == ServiceActionKind::Unload;
+    }
 
     // span legality is the builder's contract
     struct PositionFacts
@@ -269,9 +295,16 @@ namespace Coordinator
         return facts.turnsUntilOwned >= 0 || facts.turnsUntilOwned == NO_CAPTURE_TURNS;
     }
 
-    // a destroyed partner cannot be revived by a repair
     constexpr bool isWellFormedService(const ServiceFacts & facts)
     {
+        if (facts.serviceKind == ServiceActionKind::Load)
+        {
+            return facts.partnerUnitId != NO_UNIT && facts.transportSlotsAvailable >= 1;
+        }
+        if (facts.serviceKind == ServiceActionKind::Unload)
+        {
+            return facts.unloadTile != INVALID_TILE && facts.cargoSlot >= 0;
+        }
         return facts.partnerUnitId != NO_UNIT && facts.partnerReplacementCost >= 0 && facts.repairCost >= 0 &&
                isLiveHpStepCount(facts.partnerHpStepsBefore) && isLiveHpStepCount(facts.partnerHpStepsAfter) &&
                facts.partnerHpStepsAfter >= facts.partnerHpStepsBefore;
@@ -390,6 +423,10 @@ namespace Coordinator
                 case ComponentKind::Service:
                 {
                     const ServiceFacts & service = component.service;
+                    if (service.serviceKind != ServiceActionKind::Repair)
+                    {
+                        break;
+                    }
                     if (std::find(servicedPartners.begin(), servicedPartners.end(), service.partnerUnitId) != servicedPartners.end())
                     {
                         return BundleValuation{};

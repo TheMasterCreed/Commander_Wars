@@ -933,10 +933,28 @@ namespace Coordinator
                 best = std::min(best, manhattanDistance(t, ep));
             return best;
         };
+        const auto sameScreeningDomain = [&](int aKi, int bKi) -> bool {
+            if (aKi < 0 || aKi >= static_cast<int>(m_local.units.size()) ||
+                bKi < 0 || bKi >= static_cast<int>(m_local.units.size()))
+                return false;
+            const auto & a = m_local.units[static_cast<std::size_t>(aKi)];
+            const auto & b = m_local.units[static_cast<std::size_t>(bKi)];
+            if (a.ignoresCollision || b.ignoresCollision)
+                return false;
+            if (a.unitType != 0 && b.unitType != 0)
+            {
+                const bool aNaval = (a.unitType & GameEnums::UnitType_Naval) != 0;
+                const bool bNaval = (b.unitType & GameEnums::UnitType_Naval) != 0;
+                return aNaval == bNaval;
+            }
+            return true;
+        };
         const int ownEnemyManh = minEnemyManh(ownPos);
         int bestCovered = 0;
         const auto scoreScreener = [&](int sKi, TilePoint sPos) {
             if (sKi == ownKi || sPos == INVALID_TILE || sPos == ownPos)
+                return;
+            if (!sameScreeningDomain(ownKi, sKi))
                 return;
             const auto [sMinR, sMaxR] = unitAttackRange(sKi);
             (void)sMaxR;
@@ -1115,6 +1133,18 @@ namespace Coordinator
             if (pos == ft)
                 return true;
         }
+        if (helperKi >= 0 && helperKi < static_cast<int>(m_local.units.size()) &&
+            m_sampleCapperKi >= 0 && m_sampleCapperKi < static_cast<int>(m_local.units.size()))
+        {
+            const auto & helper = m_local.units[static_cast<std::size_t>(helperKi)];
+            const auto & capper = m_local.units[static_cast<std::size_t>(m_sampleCapperKi)];
+            if (helper.unitType != 0 && capper.unitType != 0 &&
+                ((helper.unitType & GameEnums::UnitType_Naval) != 0) !=
+                ((capper.unitType & GameEnums::UnitType_Naval) != 0))
+            {
+                return false;
+            }
+        }
         const int move = (helperKi >= 0 && helperKi < static_cast<int>(m_local.units.size()))
             ? std::max(1, m_local.units[static_cast<std::size_t>(helperKi)].movement) : 1;
         return tilePathDistance(helperKi, pos, capDest, true) <= move;
@@ -1166,19 +1196,37 @@ namespace Coordinator
                     if (liveMin < UNIFIED_UNREACHABLE_COST)
                         d = liveMin;
                 }
-                progress -= static_cast<std::int64_t>(d);
+                if (d >= UNIFIED_UNREACHABLE_COST && !m_friendlyTransports.empty())
+                    d = transportObjectivePathDistance(ki, cand.destination);
+                const int geoDist = d < UNIFIED_UNREACHABLE_COST ? d : static_cast<int>(UNIFIED_GEO_UNREACHABLE_CAP);
+                progress -= static_cast<std::int64_t>(geoDist);
                 if (!targets.empty())
                     progress += static_cast<std::int64_t>(indirectScreenContactCount(ki, cand.destination, choices));
             }
             else if (!m_unownedProperties.empty())
             {
-                const int mv = (ki >= 0 && ki < static_cast<int>(m_local.units.size()))
-                    ? std::max(1, m_local.units[static_cast<std::size_t>(ki)].movement) : 1;
-                cappers.push_back({ki, cand.destination, mv, obsId, true, cand.capture.has_value()});
+                if (!m_friendlyTransports.empty() && !cand.capture.has_value() &&
+                    !isTransportLoadBundle(cand.source.bundle) &&
+                    unownedPropertyPathDistance(ki, cand.destination) >= UNIFIED_UNREACHABLE_COST)
+                {
+                    const int trD = transportObjectivePathDistance(ki, cand.destination);
+                    const int geoDist = trD < UNIFIED_UNREACHABLE_COST ? trD : static_cast<int>(UNIFIED_GEO_UNREACHABLE_CAP);
+                    progress -= static_cast<std::int64_t>(geoDist);
+                }
+                else
+                {
+                    const int mv = (ki >= 0 && ki < static_cast<int>(m_local.units.size()))
+                        ? std::max(1, m_local.units[static_cast<std::size_t>(ki)].movement) : 1;
+                    cappers.push_back({ki, cand.destination, mv, obsId, true, cand.capture.has_value()});
+                }
             }
             else if (!targets.empty())
             {
-                progress -= static_cast<std::int64_t>(enemyPathDistance(ki, cand.destination));
+                int d = enemyPathDistance(ki, cand.destination);
+                if (d >= UNIFIED_UNREACHABLE_COST && !m_friendlyTransports.empty())
+                    d = transportObjectivePathDistance(ki, cand.destination);
+                const int geoDist = d < UNIFIED_UNREACHABLE_COST ? d : static_cast<int>(UNIFIED_GEO_UNREACHABLE_CAP);
+                progress -= static_cast<std::int64_t>(geoDist);
             }
         }
         const std::size_t ownCapperCount = cappers.size();
@@ -1552,6 +1600,8 @@ namespace Coordinator
                 ts = tick();
                 const MilliFunds repairVal = computeRepairValue(eval, detVacateKills, f1Result.deterredShooters);
                 const MilliFunds breakableVal = computeBreakableTerrainValue(eval);
+                const MilliFunds transportVal = computeTransportContinuationValue(
+                    eval, detVacateKills, f1Result.deterredShooters);
                 addNs(m_profRepairBrkNs, ts);
 
                 MilliFunds econTotal = realized;
@@ -1562,7 +1612,8 @@ namespace Coordinator
                     !RelativeStockDetail::checkedSubtract(econTotal, trapLoss) ||
                     !RelativeStockDetail::checkedAdd(econTotal, factoryVal) ||
                     !RelativeStockDetail::checkedAdd(econTotal, repairVal) ||
-                    !RelativeStockDetail::checkedAdd(econTotal, breakableVal))
+                    !RelativeStockDetail::checkedAdd(econTotal, breakableVal) ||
+                    !RelativeStockDetail::checkedAdd(econTotal, transportVal))
                     return UnifiedTeamScore{};
 
                 if (!f1Result.deterredShooters.empty())
@@ -1580,6 +1631,7 @@ namespace Coordinator
                     const MilliFunds postStockExec = cachedPostReplyStock(eval, vacateRes.kills);
                     const MilliFunds forwardCovExec = computeForwardBoardCoverageValue(eval, &execF1, vacateRes.kills);
                     const MilliFunds repairValExec = computeRepairValue(eval, vacateRes.kills);
+                    const MilliFunds transportValExec = computeTransportContinuationValue(eval, vacateRes.kills);
                     MilliFunds ownRiskExec = ownRisk;
                     MilliFunds trapLossExec = trapLoss;
                     if (detVacateKills != vacateRes.kills)
@@ -1597,7 +1649,8 @@ namespace Coordinator
                         !RelativeStockDetail::checkedSubtract(econExec, trapLossExec) ||
                         !RelativeStockDetail::checkedAdd(econExec, factoryVal) ||
                         !RelativeStockDetail::checkedAdd(econExec, repairValExec) ||
-                        !RelativeStockDetail::checkedAdd(econExec, breakableVal))
+                        !RelativeStockDetail::checkedAdd(econExec, breakableVal) ||
+                        !RelativeStockDetail::checkedAdd(econExec, transportValExec))
                         return UnifiedTeamScore{};
                     if (econExec < econTotal)
                     {
@@ -1605,6 +1658,92 @@ namespace Coordinator
                         realized = realizedExec;
                         postStock = postStockExec;
                         forwardCov = forwardCovExec;
+                    }
+                    if (!f1Result.deterredCapShooters.empty() &&
+                        f1Result.deterredCapShooters.size() < f1Result.deterredShooters.size())
+                    {
+                        std::vector<int> nonCapDeterred;
+                        nonCapDeterred.reserve(f1Result.deterredShooters.size());
+                        for (const int ds : f1Result.deterredShooters)
+                        {
+                            if (std::ranges::find(f1Result.deterredCapShooters, ds) == f1Result.deterredCapShooters.end())
+                                nonCapDeterred.push_back(ds);
+                        }
+                        F1RetaliationResult capF1;
+                        capF1.deterredShooters = nonCapDeterred;
+                        capF1.enemyAfterF1 = f1Result.enemyAfterF1;
+                        capF1.usedFriendlies = f1Result.usedFriendlies;
+                        capF1.friendlyNextPos = f1Result.friendlyNextPos;
+                        MilliFunds capMinimax = detF1Minimax;
+                        for (const int cs : f1Result.deterredCapShooters)
+                        {
+                            const MilliFunds e0R = f1Result.deterredE0RealizedByShooter.contains(cs)
+                                ? f1Result.deterredE0RealizedByShooter.at(cs) : 0;
+                            const MilliFunds f1N = f1Result.deterredF1NetByShooter.contains(cs)
+                                ? f1Result.deterredF1NetByShooter.at(cs) : 0;
+                            if (!RelativeStockDetail::checkedSubtract(capMinimax, e0R) ||
+                                !RelativeStockDetail::checkedAdd(capMinimax, f1N))
+                                return UnifiedTeamScore{};
+                            if (const auto it = f1Result.executedEnemyAfterF1.find(cs);
+                                it != f1Result.executedEnemyAfterF1.end())
+                            {
+                                capF1.enemyAfterF1[cs] = it->second;
+                            }
+                            if (const auto itR = f1Result.deterredRetaliatorByShooter.find(cs);
+                                itR != f1Result.deterredRetaliatorByShooter.end())
+                            {
+                                capF1.usedFriendlies.push_back(itR->second);
+                                if (const auto itD = f1Result.deterredRetDestByShooter.find(cs);
+                                    itD != f1Result.deterredRetDestByShooter.end())
+                                {
+                                    capF1.friendlyNextPos[itR->second] = itD->second;
+                                }
+                            }
+                        }
+                        MilliFunds capVacateLoss = vacateRes.totalLoss;
+                        std::vector<int> capVacateKills = vacateRes.kills;
+                        if (!nonCapDeterred.empty() && vacateRes.totalLoss > 0)
+                        {
+                            const auto cVac = computeVacateRetaliationLoss(eval, nonCapDeterred);
+                            capVacateLoss = cVac.totalLoss;
+                            capVacateKills = cVac.kills;
+                        }
+                        MilliFunds realizedCap = *baseRealized;
+                        if (!RelativeStockDetail::checkedSubtract(realizedCap, capVacateLoss) ||
+                            !RelativeStockDetail::checkedAdd(realizedCap, capMinimax))
+                            return UnifiedTeamScore{};
+                        const MilliFunds postStockCap = cachedPostReplyStock(eval, capVacateKills, nonCapDeterred);
+                        const MilliFunds forwardCovCap = computeForwardBoardCoverageValue(eval, &capF1, capVacateKills);
+                        const MilliFunds repairValCap = computeRepairValue(eval, capVacateKills, nonCapDeterred);
+                        const MilliFunds transportValCap = computeTransportContinuationValue(
+                            eval, capVacateKills, nonCapDeterred);
+                        MilliFunds ownRiskCap = ownRisk;
+                        MilliFunds trapLossCap = trapLoss;
+                        if (capVacateKills != detVacateKills)
+                        {
+                            const auto [hqCapSafe, cRisk] = computeOwnPropertyCaptureRisk(eval, capVacateKills);
+                            (void)hqCapSafe;
+                            ownRiskCap = cRisk;
+                            trapLossCap = computeFollowupTrapLoss(eval, capVacateKills);
+                        }
+                        MilliFunds econCap = realizedCap;
+                        if (!RelativeStockDetail::checkedAdd(econCap, postStockCap) ||
+                            !RelativeStockDetail::checkedAdd(econCap, forwardCovCap) ||
+                            !RelativeStockDetail::checkedAdd(econCap, denial) ||
+                            !RelativeStockDetail::checkedSubtract(econCap, ownRiskCap) ||
+                            !RelativeStockDetail::checkedSubtract(econCap, trapLossCap) ||
+                            !RelativeStockDetail::checkedAdd(econCap, factoryVal) ||
+                            !RelativeStockDetail::checkedAdd(econCap, repairValCap) ||
+                            !RelativeStockDetail::checkedAdd(econCap, breakableVal) ||
+                            !RelativeStockDetail::checkedAdd(econCap, transportValCap))
+                            return UnifiedTeamScore{};
+                        if (econCap < econTotal)
+                        {
+                            econTotal = econCap;
+                            realized = realizedCap;
+                            postStock = postStockCap;
+                            forwardCov = forwardCovCap;
+                        }
                     }
                 }
 
@@ -1938,6 +2077,11 @@ namespace Coordinator
     MilliFunds UnifiedTeamEvaluator::testRepairValue(const ReplyPassEvaluation & eval) const
     {
         return computeRepairValue(eval);
+    }
+
+    MilliFunds UnifiedTeamEvaluator::testTransportContinuationValue(const ReplyPassEvaluation & eval) const
+    {
+        return computeTransportContinuationValue(eval);
     }
 
     MilliFunds UnifiedTeamEvaluator::testForwardBoardCoverageValue(const ReplyPassEvaluation & eval) const
@@ -4116,7 +4260,9 @@ namespace Coordinator
             if (hit <= 0.0)
                 return {0, victimHp};
             const double afterV = engineHpAfterReply(victimHp, hit);
-            const MilliFunds vLoss = combatCapitalLoss(victim.cost, victimHp, afterV);
+            MilliFunds vLoss = combatCapitalLoss(victim.cost, victimHp, afterV);
+            if (afterV <= 0.0 && victim.ki >= 0 && victim.ki < static_cast<int>(m_local.units.size()))
+                vLoss += m_local.units[static_cast<std::size_t>(victim.ki)].loadedCargoCost;
             MilliFunds eCounterLoss = 0;
             if (victim.directCounter && afterV > 0.0)
             {
@@ -5023,7 +5169,9 @@ namespace Coordinator
                     const double hit = engineShotDamage(rawHit);
                     if (hit <= 0.0) continue;
                     const double afterU = engineHpAfterReply(remHp, hit);
-                    const MilliFunds capLoss = combatCapitalLoss(pawn.replacementCost, remHp, afterU);
+                    MilliFunds capLoss = combatCapitalLoss(pawn.replacementCost, remHp, afterU);
+                    if (afterU <= 0.0)
+                        capLoss += pawn.loadedCargoCost;
                     MilliFunds counterLoss = 0;
                     if (sp.strikeRange == 1 && afterU > 0.0 && sp.counterBase > 0.0)
                     {
@@ -6331,6 +6479,7 @@ namespace Coordinator
                 m_enemyPathDistByKi.emplace(router.ki, &it->second);
             }
         }
+        precomputeTransportFerry();
     }
 
     std::pair<bool, MilliFunds> UnifiedTeamEvaluator::computeOwnPropertyCaptureRisk(
@@ -6810,6 +6959,7 @@ namespace Coordinator
     std::optional<MilliFunds> UnifiedTeamEvaluator::computeUnifiedRealizedMaterial(const ReplyPassEvaluation & eval) const
     {
         MilliFunds net = 0;
+        std::vector<std::uint8_t> cargoCredited(m_local.units.size(), 0);
         for (const auto & actor : eval.actors)
         {
             if (actor.ownShot.target == NO_UNIT || isTerrainTargetId(actor.ownShot.target))
@@ -6817,12 +6967,30 @@ namespace Coordinator
             if (!RelativeStockDetail::checkedAdd(net, actor.ownShot.targetCapital) ||
                 !RelativeStockDetail::checkedSubtract(net, actor.ownShot.counterCapital))
                 return std::nullopt;
+            if (actor.ownShot.targetAfter <= 0.0 &&
+                actor.ownShot.target >= 0 && actor.ownShot.target < static_cast<int>(m_local.units.size()) &&
+                cargoCredited[static_cast<std::size_t>(actor.ownShot.target)] == 0)
+            {
+                cargoCredited[static_cast<std::size_t>(actor.ownShot.target)] = 1;
+                const MilliFunds cargo = m_local.units[static_cast<std::size_t>(actor.ownShot.target)].loadedCargoCost;
+                if (cargo > 0 && !RelativeStockDetail::checkedAdd(net, cargo))
+                    return std::nullopt;
+            }
         }
         for (const auto & shot : eval.shots)
         {
             if (!RelativeStockDetail::checkedAdd(net, shot.counterCapital) ||
                 !RelativeStockDetail::checkedSubtract(net, shot.targetCapital))
                 return std::nullopt;
+            if (shot.hpStepsAfter <= 0 &&
+                shot.targetKnowledge >= 0 && shot.targetKnowledge < static_cast<int>(m_local.units.size()) &&
+                cargoCredited[static_cast<std::size_t>(shot.targetKnowledge)] == 0)
+            {
+                cargoCredited[static_cast<std::size_t>(shot.targetKnowledge)] = 1;
+                const MilliFunds cargo = m_local.units[static_cast<std::size_t>(shot.targetKnowledge)].loadedCargoCost;
+                if (cargo > 0 && !RelativeStockDetail::checkedSubtract(net, cargo))
+                    return std::nullopt;
+            }
         }
         if (!m_local.ownFire)
         {
@@ -6977,6 +7145,20 @@ namespace Coordinator
                 hpE = itRep->second <= 0 ? 0.0 : std::min(hpE, static_cast<double>(itRep->second));
             return hpE;
         };
+        struct LiveEnemyE1
+        {
+            int ki{NO_UNIT};
+            TilePoint pos{INVALID_TILE};
+            double hp{0.0};
+            int grid{-1};
+            int move{0};
+            int minR{1};
+            int maxR{1};
+            bool indirect{false};
+            MilliFunds cost{0};
+        };
+        std::vector<LiveEnemyE1> liveEnemiesE1;
+        liveEnemiesE1.reserve(m_local.units.size());
         const std::uint32_t occEnemyGen = nextOccEnemyGen();
         for (int e = 0; e < static_cast<int>(m_local.units.size()); ++e)
         {
@@ -7004,12 +7186,25 @@ namespace Coordinator
                     static_cast<std::size_t>(ePos.x);
                 m_occEnemyGen[cIdx] = occEnemyGen;
                 m_occEnemyKi[cIdx] = e;
+                const auto [eMinR, eMaxR] = unitAttackRange(e);
+                const bool eHasWeapons = e < static_cast<int>(m_knowledge.units().size())
+                    ? m_knowledge.units()[static_cast<std::size_t>(e)].hasWeapons
+                    : ep.hasNativeWeapon;
+                if (eHasWeapons && eMaxR > 0)
+                {
+                    const bool eInd = eMinR > 1 || (e < static_cast<int>(m_knowledge.units().size()) &&
+                                                    !m_knowledge.units()[static_cast<std::size_t>(e)].canMoveAndFire);
+                    liveEnemiesE1.push_back(LiveEnemyE1{
+                        .ki = e, .pos = ePos, .hp = hpE, .grid = pawnTravelGrid(ep),
+                        .move = std::max(0, ep.movement), .minR = eMinR, .maxR = eMaxR,
+                        .indirect = eInd, .cost = ep.replacementCost,
+                    });
+                }
             }
         }
 
-        const int horizon = std::max(1, m_stockField.horizonTurns());
-        std::map<int, MilliFunds> e0DecisionStakeByShooter;
         std::map<int, MilliFunds> e0RealizedByShooter;
+        std::vector<int> capperShooters;
         for (const auto & s : eval.shots)
         {
             if (s.shooterIndex < 0)
@@ -7017,23 +7212,17 @@ namespace Coordinator
             const MilliFunds realizedStake = std::max<MilliFunds>(0, s.targetCapital - s.counterCapital);
             if (realizedStake > 0)
                 RelativeStockDetail::checkedAdd(e0RealizedByShooter[s.shooterIndex], realizedStake);
-            MilliFunds stake = realizedStake;
             bool isCapTarget = false;
-            TilePoint capTile = INVALID_TILE;
             if (s.target < eval.actors.size())
             {
                 const auto & act = eval.actors[s.target];
                 if (act.actorSlot >= 0 && act.actorSlot < static_cast<int>(m_problem.actors().size()))
                 {
                     const auto & mem = m_problem.actors()[static_cast<std::size_t>(act.actorSlot)];
-                    if (act.candidateIndex >= 0 && act.candidateIndex < static_cast<int>(mem.candidates.size()))
+                    if (act.candidateIndex >= 0 && act.candidateIndex < static_cast<int>(mem.candidates.size()) &&
+                        mem.candidates[static_cast<std::size_t>(act.candidateIndex)].capture.has_value())
                     {
-                        const auto & c = mem.candidates[static_cast<std::size_t>(act.candidateIndex)];
-                        if (c.capture.has_value())
-                        {
-                            isCapTarget = true;
-                            capTile = c.destination;
-                        }
+                        isCapTarget = true;
                     }
                 }
             }
@@ -7047,27 +7236,136 @@ namespace Coordinator
                         m_knowledge.units()[static_cast<std::size_t>(obs.knowledgeIndex)].capturePoints > 0)
                     {
                         isCapTarget = true;
-                        capTile = obs.tile;
                     }
                 }
             }
-            if (isCapTarget && capTile != INVALID_TILE)
-            {
-                const int delayTurns = s.hpStepsAfter <= 0 ? std::max(1, horizon - 1) : 1;
-                RelativeStockDetail::checkedAdd(stake, propertyOneTurnSwingAt(capTile) * delayTurns);
-                if (m_productionModel != nullptr && m_productionModel->valid())
-                {
-                    RelativeStockDetail::checkedAdd(
-                        stake, m_productionModel->enemyCaptureInterruptStrategicValue(capTile, delayTurns, horizon));
-                }
-            }
-            if (stake > 0)
-                RelativeStockDetail::checkedAdd(e0DecisionStakeByShooter[s.shooterIndex], stake);
+            if (isCapTarget && std::ranges::find(capperShooters, s.shooterIndex) == capperShooters.end())
+                capperShooters.push_back(s.shooterIndex);
         }
 
         std::vector<TilePoint> claimedF1Squares;
         std::map<int, double> shooterRemHp;
-        const auto retaliateAgainst = [&](int e, TilePoint firingTile, MilliFunds & remStake, MilliFunds & remRealized) {
+        // Exact E1 counter-exposure for a direct F1 retaliator stepping onto adj from all other living enemies.
+        const auto computeE1CounterExposure = [&](int retKi, TilePoint adj, double rHpAfter, MilliFunds rCost,
+                                                  int targetEnemyKi) -> MilliFunds {
+            if (rHpAfter <= 0.0 || rCost <= 0 || liveEnemiesE1.empty())
+                return 0;
+            const TerrainDefenseRule rDef = m_local.defense ? m_local.defense(retKi, adj) : TerrainDefenseRule{};
+            struct E1Strike
+            {
+                int enemyKi{NO_UNIT};
+                double hit{0.0};
+                double rawHit{0.0};
+                double counterBase{0.0};
+                MilliFunds enemyCost{0};
+                double enemyHp{0.0};
+                TilePoint fireSq{INVALID_TILE};
+                MilliFunds approxNet{0};
+            };
+            std::vector<E1Strike> strikes;
+            for (const auto & oe : liveEnemiesE1)
+            {
+                if (oe.ki == targetEnemyKi)
+                    continue;
+                double oeHp = oe.hp;
+                if (const auto itRem = shooterRemHp.find(oe.ki); itRem != shooterRemHp.end())
+                    oeHp = std::min(oeHp, itRem->second);
+                if (oeHp <= 0.0)
+                    continue;
+                TilePoint bestSq = INVALID_TILE;
+                double baseD = 0.0;
+                if (oe.indirect)
+                {
+                    const int d = manhattanDistance(oe.pos, adj);
+                    if (d < oe.minR || d > oe.maxR)
+                        continue;
+                    baseD = maxWeaponBaseDamage(oe.ki, retKi, oe.minR);
+                    if (baseD <= 0.0)
+                        continue;
+                    bestSq = oe.pos;
+                }
+                else
+                {
+                    baseD = maxWeaponBaseDamage(oe.ki, retKi, 1);
+                    if (baseD <= 0.0 || oe.grid < 0 || oe.grid >= static_cast<int>(m_local.grids.size()))
+                        continue;
+                    int bestCost = UNIFIED_UNREACHABLE_COST;
+                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                    {
+                        const StepVector sv = entryStep(dir);
+                        const TilePoint sq{adj.x + sv.dx, adj.y + sv.dy};
+                        if (sq.x < 0 || sq.x >= m_local.width || sq.y < 0 || sq.y >= m_local.height)
+                            continue;
+                        const int mc = gridTileDistance(oe.grid, oe.pos, sq, false);
+                        if (mc <= oe.move && mc < bestCost)
+                        {
+                            bestCost = mc;
+                            bestSq = sq;
+                        }
+                    }
+                    if (bestSq == INVALID_TILE)
+                        continue;
+                }
+                const double rawH = terrainReducedDamage(rDef, baseD, oeHp, ceilHpSteps(rHpAfter));
+                const double hit = engineShotDamage(rawH);
+                if (hit <= 0.0)
+                    continue;
+                const double rNext = engineHpAfterReply(rHpAfter, hit);
+                const MilliFunds rLossE1 = combatCapitalLoss(rCost, rHpAfter, rNext);
+                const double ctrBase = (!oe.indirect && rNext > 0.0) ? maxWeaponBaseDamage(retKi, oe.ki, 1) : 0.0;
+                MilliFunds ctrLoss = 0;
+                if (ctrBase > 0.0)
+                {
+                    const TerrainDefenseRule oDef = m_local.defense ? m_local.defense(oe.ki, bestSq) : TerrainDefenseRule{};
+                    const double rawC = sameActionCounterDamage(oDef, ctrBase, rHpAfter, rawH, ceilHpSteps(oeHp));
+                    ctrLoss = combatCapitalLoss(oe.cost, oeHp, engineHpAfterReply(oeHp, engineShotDamage(rawC)));
+                }
+                if (rLossE1 > ctrLoss)
+                {
+                    strikes.push_back(E1Strike{
+                        .enemyKi = oe.ki, .hit = hit, .rawHit = rawH, .counterBase = ctrBase,
+                        .enemyCost = oe.cost, .enemyHp = oeHp, .fireSq = oe.indirect ? INVALID_TILE : bestSq,
+                        .approxNet = rLossE1 - ctrLoss,
+                    });
+                }
+            }
+            if (strikes.empty())
+                return 0;
+            std::ranges::sort(strikes, [](const E1Strike & a, const E1Strike & b) {
+                return std::tuple{a.approxNet, a.enemyKi} > std::tuple{b.approxNet, b.enemyKi};
+            });
+            std::vector<TilePoint> usedSq;
+            double remHp = rHpAfter;
+            MilliFunds totalE1Loss = 0;
+            for (const auto & st : strikes)
+            {
+                if (remHp <= 0.0)
+                    break;
+                if (st.fireSq != INVALID_TILE && std::ranges::find(usedSq, st.fireSq) != usedSq.end())
+                    continue;
+                const double rNext = engineHpAfterReply(remHp, st.hit);
+                const MilliFunds rLossE1 = combatCapitalLoss(rCost, remHp, rNext);
+                MilliFunds ctrLoss = 0;
+                if (st.counterBase > 0.0 && rNext > 0.0 && st.fireSq != INVALID_TILE)
+                {
+                    const TerrainDefenseRule oDef = m_local.defense
+                        ? m_local.defense(st.enemyKi, st.fireSq) : TerrainDefenseRule{};
+                    const double rawC = sameActionCounterDamage(
+                        oDef, st.counterBase, remHp, st.rawHit, ceilHpSteps(st.enemyHp));
+                    ctrLoss = combatCapitalLoss(
+                        st.enemyCost, st.enemyHp, engineHpAfterReply(st.enemyHp, engineShotDamage(rawC)));
+                }
+                if (rLossE1 > ctrLoss)
+                {
+                    RelativeStockDetail::checkedAdd(totalE1Loss, rLossE1 - ctrLoss);
+                    remHp = rNext;
+                    if (st.fireSq != INVALID_TILE)
+                        usedSq.push_back(st.fireSq);
+                }
+            }
+            return totalE1Loss;
+        };
+        const auto retaliateAgainst = [&](int e, TilePoint firingTile, MilliFunds & remRealized) {
             if (e < 0 || e >= static_cast<int>(m_local.units.size()) || firingTile == INVALID_TILE)
                 return;
             const auto & ep = m_local.units[static_cast<std::size_t>(e)];
@@ -7135,15 +7433,18 @@ namespace Coordinator
                     if (!canFriendlyReachFiringSquare(r.ki, r.pos, adj, r.move, occEnemyGen))
                         continue;
                     MilliFunds rLoss = 0;
+                    double rAfterCtr = r.hp;
                     if (cBase > 0.0)
                     {
                         const TerrainDefenseRule rDef = m_local.defense
                             ? m_local.defense(r.ki, adj) : TerrainDefenseRule{};
                         const double rawC = sameActionCounterDamage(
                             rDef, cBase, hpIt->second, rawHit, ceilHpSteps(r.hp));
-                        rLoss = combatCapitalLoss(r.cost, r.hp, engineHpAfterReply(r.hp, engineShotDamage(rawC)));
+                        rAfterCtr = engineHpAfterReply(r.hp, engineShotDamage(rawC));
+                        rLoss = combatCapitalLoss(r.cost, r.hp, rAfterCtr);
                     }
-                    const MilliFunds net = eLoss - rLoss;
+                    const MilliFunds e1Exposure = computeE1CounterExposure(r.ki, adj, rAfterCtr, r.cost, e);
+                    const MilliFunds net = eLoss - rLoss - e1Exposure;
                     if (net > bestNet)
                     {
                         bestNet = net;
@@ -7155,7 +7456,6 @@ namespace Coordinator
             }
             if (bestIdx >= 0 && bestNet > 0)
             {
-                // Record both executed F1 continuation and deterred-shooter abstention for minimax comparison.
                 const int retKi = readyUnits[static_cast<std::size_t>(bestIdx)].ki;
                 const TilePoint retDest = bestMeleeSq != INVALID_TILE
                     ? bestMeleeSq : readyUnits[static_cast<std::size_t>(bestIdx)].pos;
@@ -7167,10 +7467,10 @@ namespace Coordinator
                 res.executedUsedFriendlies.push_back(retKi);
                 res.executedFriendlyNextPos[retKi] = retDest;
 
-                if (bestNet <= remStake)
+                // Deterrence conservation: abstention yields 0 net material, never positive bait profit.
+                if (bestNet <= remRealized)
                 {
-                    remStake -= bestNet;
-                    remRealized = std::max<MilliFunds>(0, remRealized - bestNet);
+                    remRealized -= bestNet;
                     hpIt->second = bestAfterE;
                     res.enemyAfterF1[e] = bestAfterE;
                     res.usedFriendlies.push_back(retKi);
@@ -7181,10 +7481,20 @@ namespace Coordinator
                 {
                     if (std::ranges::find(res.deterredShooters, e) == res.deterredShooters.end())
                         res.deterredShooters.push_back(e);
+                    if (std::ranges::find(capperShooters, e) != capperShooters.end() &&
+                        std::ranges::find(res.deterredCapShooters, e) == res.deterredCapShooters.end())
+                    {
+                        res.deterredCapShooters.push_back(e);
+                    }
+                    RelativeStockDetail::checkedAdd(res.deterredF1NetByShooter[e], bestNet);
                     if (remRealized > 0)
+                    {
+                        RelativeStockDetail::checkedAdd(res.deterredE0RealizedByShooter[e], remRealized);
                         RelativeStockDetail::checkedAdd(res.minimaxTotal, remRealized);
+                    }
+                    res.deterredRetaliatorByShooter[e] = retKi;
+                    res.deterredRetDestByShooter[e] = retDest;
                     remRealized = 0;
-                    remStake = 0;
                 }
             }
         };
@@ -7192,18 +7502,15 @@ namespace Coordinator
         {
             if (shot.shooterIndex < 0)
                 continue;
-            retaliateAgainst(shot.shooterIndex, shot.firingTile,
-                             e0DecisionStakeByShooter[shot.shooterIndex],
-                             e0RealizedByShooter[shot.shooterIndex]);
+            retaliateAgainst(shot.shooterIndex, shot.firingTile, e0RealizedByShooter[shot.shooterIndex]);
         }
         res.shotsMinimaxTotal = res.minimaxTotal;
         for (const auto & vs : vacateStrikes)
         {
             if (vs.attackerKi < 0 || vs.netGain <= 0)
                 continue;
-            MilliFunds vStake = vs.netGain;
             MilliFunds vRealized = vs.netGain;
-            retaliateAgainst(vs.attackerKi, vs.firingTile, vStake, vRealized);
+            retaliateAgainst(vs.attackerKi, vs.firingTile, vRealized);
         }
         return res;
     }
@@ -7313,10 +7620,10 @@ namespace Coordinator
                 }
                 continue;
             }
-            if ((m_friendlyRepairSites.empty() && capturingPads.empty()) || hpAfter >= UNIFIED_HP_STEPS_DOUBLE)
+            const bool hasFuelUpkeep = pawn.maxFuel > 0 && pawn.dailyFuelCost > 0;
+            const bool needsHeal = hpAfter < UNIFIED_HP_STEPS_DOUBLE;
+            if (!hasFuelUpkeep && ((m_friendlyRepairSites.empty() && capturingPads.empty()) || !needsHeal))
                 continue;
-            const double healSteps = std::min(
-                static_cast<double>(UNIFIED_CITY_REPAIR_STEPS), UNIFIED_HP_STEPS_DOUBLE - hpAfter);
             int minRepairDist = UNIFIED_UNREACHABLE_COST;
             bool canHealAtDest = false;
             if (!m_friendlyRepairSites.empty())
@@ -7360,6 +7667,31 @@ namespace Coordinator
                 }
             }
             const int move = std::max(1, pawn.movement);
+            if (hasFuelUpkeep && !canHealAtDest)
+            {
+                const int fuelAfterMove = pawn.fuel - std::max(0, cand.source.movementCost);
+                const int fuelNextTurn = fuelAfterMove - pawn.dailyFuelCost;
+                bool fuelDoomed = fuelNextTurn < 0;
+                if (!fuelDoomed && minRepairDist < UNIFIED_UNREACHABLE_COST)
+                {
+                    const int turnsHome = std::max(1, (minRepairDist + move - 1) / move);
+                    const int minDaily = std::max(0, pawn.dailyFuelCost - (pawn.isStealthed ? pawn.stealthFuelExtra : 0));
+                    const int requiredToReturn = minRepairDist + std::max(0, turnsHome - 1) * minDaily;
+                    if (fuelNextTurn < requiredToReturn)
+                        fuelDoomed = true;
+                }
+                if (fuelDoomed)
+                {
+                    const MilliFunds doomLoss = combatCapitalLoss(cost, hpAfter, 0.0) + pawn.loadedCargoCost;
+                    if (doomLoss > 0)
+                        RelativeStockDetail::checkedSubtract(total, doomLoss);
+                    continue;
+                }
+            }
+            if ((m_friendlyRepairSites.empty() && capturingPads.empty()) || !needsHeal)
+                continue;
+            const double healSteps = std::min(
+                static_cast<double>(UNIFIED_CITY_REPAIR_STEPS), UNIFIED_HP_STEPS_DOUBLE - hpAfter);
             int turnsToRepair = canHealAtDest
                 ? 0
                 : (minRepairDist < UNIFIED_UNREACHABLE_COST ? 1 + (minRepairDist + move - 1) / move : horizon);
@@ -8070,6 +8402,1225 @@ namespace Coordinator
                 }
             }
         }
+    }
+
+    void UnifiedTeamEvaluator::precomputeTransportFerry()
+    {
+        m_friendlyTransports.clear();
+        m_ferryProperties.clear();
+        const int baseHorizon = std::max(1, m_stockField.horizonTurns());
+        m_ferryHorizon = baseHorizon;
+
+        std::vector<int> transportKis;
+        bool anyEnemyTransport = false;
+        for (int ki = 0; ki < static_cast<int>(m_local.units.size()); ++ki)
+        {
+            const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
+            if (pawn.present && pawn.transportCapacity && pawn.loadingPlace > 0)
+            {
+                transportKis.push_back(ki);
+                if (pawn.enemy)
+                    anyEnemyTransport = true;
+            }
+        }
+        if (transportKis.empty() || m_local.width <= 0 || m_local.height <= 0)
+            return;
+
+        static constexpr int FERRY_DEFAULT_CAP_TURNS = 2;
+        static constexpr std::size_t MAX_FERRY_DROP_OPTIONS = 24;
+        static constexpr std::size_t MAX_FERRY_EMBARK_OPTIONS = 16;
+        static constexpr int FERRY_HORIZON_SLACK = 2;
+
+        // Collect all unowned capturable properties for friendly transports [0, friendlyPropEnd).
+        for (const auto & prop : m_properties)
+        {
+            if (!prop.capturable)
+                continue;
+            const Relation rel = m_knowledge.relation(prop.ownerId);
+            if (rel == Relation::Own || rel == Relation::Allied)
+                continue;
+            const TilePoint pt{prop.x, prop.y};
+            const MilliFunds swing = propertyOneTurnSwingAt(pt);
+            MilliFunds stratBonus = 0;
+            if (m_productionModel != nullptr && m_productionModel->valid())
+            {
+                if (prop.canProduce)
+                    stratBonus += m_productionModel->siteCaptureProductionSurplus(pt, 0, baseHorizon);
+                stratBonus += m_productionModel->combatBonusCaptureValue(pt, 0, baseHorizon);
+            }
+            if (prop.objective == ObjectiveKind::Headquarters)
+                stratBonus += UNIFIED_NEUTRAL_PROPERTY_INCOME * baseHorizon;
+            if (swing <= 0 && stratBonus <= 0)
+                continue;
+            int bestWalkTurn = UNIFIED_UNREACHABLE_COST;
+            for (int cKi = 0; cKi < static_cast<int>(m_local.units.size()); ++cKi)
+            {
+                const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                if (!cp.present || cp.enemy || !cp.capper || cp.tile == INVALID_TILE)
+                    continue;
+                const int cGrid = pawnTravelGrid(cp);
+                if (cGrid < 0 || cGrid >= static_cast<int>(m_local.grids.size()))
+                    continue;
+                const int d = gridTileDistance(cGrid, cp.tile, pt, false);
+                if (d >= UNIFIED_UNREACHABLE_COST)
+                    continue;
+                const int mv = std::max(1, cp.movement);
+                const int walkT = d == 0 ? 0 : (d + mv - 1) / mv;
+                bestWalkTurn = std::min(bestWalkTurn, walkT + FERRY_DEFAULT_CAP_TURNS);
+            }
+            m_ferryProperties.push_back({pt, swing, stratBonus, bestWalkTurn});
+        }
+        const std::size_t friendlyPropEnd = m_ferryProperties.size();
+
+        // Symmetrically collect enemy-targetable properties [friendlyPropEnd, end) and friendly unit positions for enemy transports.
+        std::vector<TilePoint> friendlyUnitPositions;
+        MilliFunds maxFriendlyUnitCap = 0;
+        if (anyEnemyTransport)
+        {
+            for (const auto & prop : m_properties)
+            {
+                if (!prop.capturable)
+                    continue;
+                const Relation rel = m_knowledge.relation(prop.ownerId);
+                if (rel == Relation::Enemy)
+                    continue;
+                const TilePoint pt{prop.x, prop.y};
+                const MilliFunds swing = propertyOneTurnSwingAt(pt);
+                MilliFunds stratBonus = 0;
+                if (m_productionModel != nullptr && m_productionModel->valid())
+                {
+                    if (prop.canProduce)
+                        stratBonus += m_productionModel->siteCaptureProductionSurplus(pt, 0, baseHorizon);
+                    stratBonus += m_productionModel->combatBonusCaptureValue(pt, 0, baseHorizon);
+                }
+                if (prop.objective == ObjectiveKind::Headquarters && (rel == Relation::Own || rel == Relation::Allied))
+                    stratBonus += UNIFIED_NEUTRAL_PROPERTY_INCOME * baseHorizon;
+                if (swing <= 0 && stratBonus <= 0)
+                    continue;
+                int bestEnemyWalkTurn = UNIFIED_UNREACHABLE_COST;
+                for (int cKi = 0; cKi < static_cast<int>(m_local.units.size()); ++cKi)
+                {
+                    const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                    if (!cp.present || !cp.enemy || !cp.capper || cp.tile == INVALID_TILE)
+                        continue;
+                    const int cGrid = pawnTravelGrid(cp);
+                    if (cGrid < 0 || cGrid >= static_cast<int>(m_local.grids.size()))
+                        continue;
+                    const int d = gridTileDistance(cGrid, cp.tile, pt, false);
+                    if (d >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    const int mv = std::max(1, cp.movement);
+                    const int walkT = d == 0 ? 0 : (d + mv - 1) / mv;
+                    bestEnemyWalkTurn = std::min(bestEnemyWalkTurn, walkT + FERRY_DEFAULT_CAP_TURNS);
+                }
+                m_ferryProperties.push_back({pt, swing, stratBonus, bestEnemyWalkTurn});
+            }
+            for (const auto & up : m_local.units)
+            {
+                if (!up.present || up.enemy || up.tile == INVALID_TILE)
+                    continue;
+                friendlyUnitPositions.push_back(up.tile);
+                if (up.replacementCost > maxFriendlyUnitCap)
+                    maxFriendlyUnitCap = up.replacementCost;
+            }
+        }
+
+        // Precompute reverse distance tables from each ferry property and target front per unique passenger grid.
+        std::map<int, std::vector<std::vector<std::int32_t>>> propDistByPGrid;
+        std::map<int, std::vector<std::int32_t>> enemyDistByPGrid;
+        std::map<int, std::vector<std::int32_t>> friendlyDistByPGrid;
+        const auto ensurePassengerGridDists = [&](int pGridId, bool forCapper, bool isEnemyTr) {
+            if (pGridId < 0 || pGridId >= static_cast<int>(m_local.grids.size()))
+                return;
+            if (forCapper && !propDistByPGrid.contains(pGridId))
+            {
+                auto & vec = propDistByPGrid[pGridId];
+                vec.resize(m_ferryProperties.size());
+                for (std::size_t pi = 0; pi < m_ferryProperties.size(); ++pi)
+                {
+                    const std::array<TilePoint, 1> t{m_ferryProperties[pi].tile};
+                    vec[pi] = buildReversePathDistances(pGridId, t);
+                }
+            }
+            if (!forCapper && !isEnemyTr && !enemyDistByPGrid.contains(pGridId) && !m_enemyPositions.empty())
+            {
+                enemyDistByPGrid[pGridId] = buildReversePathDistances(pGridId, m_enemyPositions, 1, 1);
+            }
+            if (!forCapper && isEnemyTr && !friendlyDistByPGrid.contains(pGridId) && !friendlyUnitPositions.empty())
+            {
+                friendlyDistByPGrid[pGridId] = buildReversePathDistances(pGridId, friendlyUnitPositions, 1, 1);
+            }
+        };
+
+        int minIslandFerryEta = UNIFIED_UNREACHABLE_COST;
+        const auto cellIdxOf = [&](TilePoint t) -> std::size_t {
+            return static_cast<std::size_t>(t.y) * static_cast<std::size_t>(m_local.width) +
+                   static_cast<std::size_t>(t.x);
+        };
+
+        for (const int trKi : transportKis)
+        {
+            const auto & trPawn = m_local.units[static_cast<std::size_t>(trKi)];
+            const int trGridId = pawnTravelGrid(trPawn);
+            if (trGridId < 0 || trGridId >= static_cast<int>(m_local.grids.size()))
+                continue;
+            const auto & trGrid = m_local.grids[static_cast<std::size_t>(trGridId)];
+            const int trMove = std::max(1, trPawn.movement);
+
+            FriendlyTransportPlanInfo info;
+            info.trKi = trKi;
+            info.trGridId = trGridId;
+            info.trMove = trMove;
+            info.loadingPlace = trPawn.loadingPlace;
+
+            const auto loadMaskIt = m_local.transportLoadTerrainMask.find(trKi);
+            const auto unloadMaskIt = m_local.transportUnloadTerrainMask.find(trKi);
+            const auto canLoadAt = [&](TilePoint t) -> bool {
+                if (!tileEnterable(trGrid, t))
+                    return false;
+                if (loadMaskIt != m_local.transportLoadTerrainMask.end())
+                {
+                    const std::size_t idx = cellIdxOf(t);
+                    if (idx < loadMaskIt->second.size() && loadMaskIt->second[idx] == 0)
+                        return false;
+                }
+                return true;
+            };
+            const auto canUnloadAt = [&](TilePoint t) -> bool {
+                if (!tileEnterable(trGrid, t))
+                    return false;
+                if (unloadMaskIt != m_local.transportUnloadTerrainMask.end())
+                {
+                    const std::size_t idx = cellIdxOf(t);
+                    if (idx < unloadMaskIt->second.size() && unloadMaskIt->second[idx] == 0)
+                        return false;
+                }
+                return true;
+            };
+
+            // Collect unique (passengerGridId, isCapper) pairs across loaded cargo and compatible passengers.
+            std::vector<std::pair<int, bool>> passengerSpecs;
+            const auto addSpecPair = [&](int pGrid, bool capFlag) {
+                if (pGrid < 0 || pGrid >= static_cast<int>(m_local.grids.size()))
+                    return;
+                const std::pair<int, bool> spec{pGrid, capFlag};
+                if (std::ranges::find(passengerSpecs, spec) == passengerSpecs.end())
+                    passengerSpecs.push_back(spec);
+            };
+            const auto addSpec = [&](int pKi) {
+                if (pKi < 0 || pKi >= static_cast<int>(m_local.units.size()))
+                    return;
+                const auto & p = m_local.units[static_cast<std::size_t>(pKi)];
+                const int pGrid = pawnTravelGrid(p);
+                addSpecPair(pGrid, p.capper);
+                if (p.transportCapacity && p.loadingPlace > 0)
+                {
+                    addSpecPair(pGrid, true);
+                    addSpecPair(pGrid, false);
+                }
+            };
+            for (const int cKi : trPawn.loadedCargoKis)
+                addSpec(cKi);
+            for (const int pKi : trPawn.compatiblePassengerKis)
+                addSpec(pKi);
+            if (passengerSpecs.empty())
+                continue;
+
+            const std::array<TilePoint, 1> trOriginArr{trPawn.tile};
+            const auto trOriginFwd = buildReversePathDistances(trGridId, trOriginArr);
+            const bool isEnemyTr = trPawn.enemy;
+            const std::size_t propBegin = isEnemyTr ? friendlyPropEnd : 0;
+            const std::size_t propEnd = isEnemyTr ? m_ferryProperties.size() : friendlyPropEnd;
+
+            for (const auto & [pGridId, isCapper] : passengerSpecs)
+            {
+                ensurePassengerGridDists(pGridId, isCapper, isEnemyTr);
+                const auto & pGrid = m_local.grids[static_cast<std::size_t>(pGridId)];
+
+                struct CandidateDrop
+                {
+                    TilePoint dropTile{INVALID_TILE};
+                    TilePoint unloadTile{INVALID_TILE};
+                    MilliFunds rankValue{0};
+                    int trOriginDist{UNIFIED_UNREACHABLE_COST};
+                    std::vector<std::pair<int, int>> propWalkCosts;
+                    int minEnemyWalkCost{UNIFIED_UNREACHABLE_COST};
+                    MilliFunds maxEnemyCapAtDrop{0};
+                };
+                std::vector<CandidateDrop> rawDrops;
+                for (int y = 0; y < m_local.height; ++y)
+                {
+                    for (int x = 0; x < m_local.width; ++x)
+                    {
+                        const TilePoint d{x, y};
+                        if (!canUnloadAt(d) || !tileEnterable(pGrid, d))
+                            continue;
+                        const std::size_t dIdx = cellIdxOf(d);
+                        const int trOriginDist = dIdx < trOriginFwd.size() &&
+                            trOriginFwd[dIdx] < std::numeric_limits<std::int32_t>::max()
+                            ? trOriginFwd[dIdx] : UNIFIED_UNREACHABLE_COST;
+                        if (trOriginDist >= UNIFIED_UNREACHABLE_COST)
+                            continue;
+                        for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                        {
+                            const StepVector step = entryStep(dir);
+                            const TilePoint u{x + step.dx, y + step.dy};
+                            if (u.x < 0 || u.x >= m_local.width || u.y < 0 || u.y >= m_local.height)
+                                continue;
+                            if (!tileEnterable(pGrid, u))
+                                continue;
+                            const std::size_t uIdx = cellIdxOf(u);
+                            CandidateDrop cd;
+                            cd.dropTile = d;
+                            cd.unloadTile = u;
+                            cd.trOriginDist = trOriginDist;
+                            if (isCapper)
+                            {
+                                const auto & pDists = propDistByPGrid[pGridId];
+                                for (std::size_t pi = propBegin; pi < propEnd; ++pi)
+                                {
+                                    if (uIdx >= pDists[pi].size() ||
+                                        pDists[pi][uIdx] >= std::numeric_limits<std::int32_t>::max())
+                                        continue;
+                                    const int cost = pDists[pi][uIdx];
+                                    const auto & fp = m_ferryProperties[pi];
+                                    // Prefer drops unlocking unreachable islands or accelerating walk claims.
+                                    if (fp.walkClaimTurn >= UNIFIED_UNREACHABLE_COST ||
+                                        cost < fp.walkClaimTurn * MAP_HORIZON_CAPPER_SPEED)
+                                    {
+                                        cd.propWalkCosts.emplace_back(static_cast<int>(pi), cost);
+                                        const MilliFunds propScore =
+                                            fp.oneTurnSwing * baseHorizon + fp.strategicBonus;
+                                        cd.rankValue += propScore / std::max(1, 1 + cost);
+                                    }
+                                }
+                                if (cd.propWalkCosts.empty())
+                                    continue;
+                                std::ranges::sort(cd.propWalkCosts, [](const auto & a, const auto & b) {
+                                    return a.second < b.second;
+                                });
+                                if (cd.propWalkCosts.front().second < UNIFIED_UNREACHABLE_COST &&
+                                    m_ferryProperties[static_cast<std::size_t>(cd.propWalkCosts.front().first)].walkClaimTurn >=
+                                        UNIFIED_UNREACHABLE_COST)
+                                {
+                                    const int sailT = std::max(1, (trOriginDist + trMove - 1) / trMove);
+                                    const int walkT = (cd.propWalkCosts.front().second + MAP_HORIZON_CAPPER_SPEED - 1) /
+                                                      MAP_HORIZON_CAPPER_SPEED;
+                                    minIslandFerryEta = std::min(minIslandFerryEta, sailT + walkT);
+                                }
+                            }
+                            else
+                            {
+                                const auto & targetDistMap = isEnemyTr ? friendlyDistByPGrid : enemyDistByPGrid;
+                                const auto eIt = targetDistMap.find(pGridId);
+                                if (eIt == targetDistMap.end() || uIdx >= eIt->second.size() ||
+                                    eIt->second[uIdx] >= std::numeric_limits<std::int32_t>::max())
+                                    continue;
+                                cd.minEnemyWalkCost = eIt->second[uIdx];
+                                if (isEnemyTr)
+                                {
+                                    cd.maxEnemyCapAtDrop = maxFriendlyUnitCap;
+                                }
+                                else
+                                {
+                                    for (const auto & fe : m_forwardEnemies)
+                                    {
+                                        if (fe.cost > cd.maxEnemyCapAtDrop)
+                                            cd.maxEnemyCapAtDrop = fe.cost;
+                                    }
+                                }
+                                cd.rankValue = cd.maxEnemyCapAtDrop / std::max(1, 1 + cd.minEnemyWalkCost);
+                            }
+                            if (cd.rankValue > 0)
+                                rawDrops.push_back(std::move(cd));
+                        }
+                    }
+                }
+                std::stable_sort(rawDrops.begin(), rawDrops.end(), [](const CandidateDrop & a, const CandidateDrop & b) {
+                    if (a.rankValue != b.rankValue) return a.rankValue > b.rankValue;
+                    return a.trOriginDist < b.trOriginDist;
+                });
+                // Keep best drop per unique dropTile up to MAX_FERRY_DROP_OPTIONS.
+                std::vector<TilePoint> seenDropTiles;
+                const std::size_t dropStartIdx = info.drops.size();
+                for (auto & cd : rawDrops)
+                {
+                    if (info.drops.size() - dropStartIdx >= MAX_FERRY_DROP_OPTIONS)
+                        break;
+                    if (std::ranges::find(seenDropTiles, cd.dropTile) != seenDropTiles.end())
+                        continue;
+                    seenDropTiles.push_back(cd.dropTile);
+                    FerryDropOption opt;
+                    opt.dropTile = cd.dropTile;
+                    opt.unloadTile = cd.unloadTile;
+                    opt.passengerGridId = pGridId;
+                    opt.forCapper = isCapper;
+                    opt.propWalkCosts = std::move(cd.propWalkCosts);
+                    opt.minEnemyWalkCost = cd.minEnemyWalkCost;
+                    opt.maxEnemyCapAtDrop = cd.maxEnemyCapAtDrop;
+                    const std::array<TilePoint, 1> dArr{cd.dropTile};
+                    opt.trDistToDrop = buildReversePathDistances(trGridId, dArr);
+                    info.drops.push_back(std::move(opt));
+                }
+
+                // Precompute top embark tiles reachable by both transport and compatible passengers.
+                if (info.drops.size() > dropStartIdx)
+                {
+                    struct CandidateEmbark
+                    {
+                        TilePoint tile{INVALID_TILE};
+                        int bestDropIdx{-1};
+                        int sailCost{UNIFIED_UNREACHABLE_COST};
+                        int trOriginDist{UNIFIED_UNREACHABLE_COST};
+                    };
+                    std::vector<CandidateEmbark> rawEmbarks;
+                    for (int y = 0; y < m_local.height; ++y)
+                    {
+                        for (int x = 0; x < m_local.width; ++x)
+                        {
+                            const TilePoint e{x, y};
+                            if (!canLoadAt(e) || !tileEnterable(pGrid, e))
+                                continue;
+                            const std::size_t eIdx = cellIdxOf(e);
+                            const int trOriginDist = eIdx < trOriginFwd.size() &&
+                                trOriginFwd[eIdx] < std::numeric_limits<std::int32_t>::max()
+                                ? trOriginFwd[eIdx] : UNIFIED_UNREACHABLE_COST;
+                            if (trOriginDist >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            bool anyPassengerReaches = false;
+                            for (const int pKi : trPawn.compatiblePassengerKis)
+                            {
+                                const auto & pp = m_local.units[static_cast<std::size_t>(pKi)];
+                                if (pawnTravelGrid(pp) != pGridId || pp.tile == INVALID_TILE)
+                                    continue;
+                                if (gridTileDistance(pGridId, pp.tile, e, false) < UNIFIED_UNREACHABLE_COST)
+                                {
+                                    anyPassengerReaches = true;
+                                    break;
+                                }
+                            }
+                            if (!anyPassengerReaches)
+                                continue;
+                            int bestDIdx = -1;
+                            int bestSail = UNIFIED_UNREACHABLE_COST;
+                            for (std::size_t di = dropStartIdx; di < info.drops.size(); ++di)
+                            {
+                                const auto & drop = info.drops[di];
+                                if (eIdx < drop.trDistToDrop.size() &&
+                                    drop.trDistToDrop[eIdx] < bestSail)
+                                {
+                                    bestSail = drop.trDistToDrop[eIdx];
+                                    bestDIdx = static_cast<int>(di);
+                                }
+                            }
+                            if (bestDIdx >= 0 && bestSail < UNIFIED_UNREACHABLE_COST)
+                                rawEmbarks.push_back({e, bestDIdx, bestSail, trOriginDist});
+                        }
+                    }
+                    std::stable_sort(rawEmbarks.begin(), rawEmbarks.end(),
+                                     [](const CandidateEmbark & a, const CandidateEmbark & b) {
+                        return (a.trOriginDist + a.sailCost) < (b.trOriginDist + b.sailCost);
+                    });
+                    for (std::size_t ei = 0; ei < rawEmbarks.size() && ei < MAX_FERRY_EMBARK_OPTIONS; ++ei)
+                    {
+                        const auto & ce = rawEmbarks[ei];
+                        FerryEmbarkOption eOpt;
+                        eOpt.embarkTile = ce.tile;
+                        eOpt.passengerGridId = pGridId;
+                        eOpt.bestDropIdx = ce.bestDropIdx;
+                        eOpt.sailCostToBestDrop = ce.sailCost;
+                        const std::array<TilePoint, 1> eArr{ce.tile};
+                        eOpt.trDistToEmbark = buildReversePathDistances(trGridId, eArr);
+                        eOpt.pDistToEmbark = buildReversePathDistances(pGridId, eArr);
+                        info.embarks.push_back(std::move(eOpt));
+                    }
+                }
+            }
+
+            if (!info.drops.empty())
+                m_friendlyTransports.push_back(std::move(info));
+        }
+
+        // Order outer transports (able to carry another friendly transport) before inner ones for nested conservation.
+        std::stable_sort(m_friendlyTransports.begin(), m_friendlyTransports.end(),
+                         [&](const FriendlyTransportPlanInfo & a, const FriendlyTransportPlanInfo & b) {
+            const auto & pa = m_local.units[static_cast<std::size_t>(a.trKi)];
+            const auto & pb = m_local.units[static_cast<std::size_t>(b.trKi)];
+            const bool aCarriesB = std::ranges::find(pa.compatiblePassengerKis, b.trKi) != pa.compatiblePassengerKis.end();
+            const bool bCarriesA = std::ranges::find(pb.compatiblePassengerKis, a.trKi) != pb.compatiblePassengerKis.end();
+            return aCarriesB && !bCarriesA;
+        });
+
+        if (minIslandFerryEta < UNIFIED_UNREACHABLE_COST)
+        {
+            const int needed = minIslandFerryEta + FERRY_DEFAULT_CAP_TURNS + FERRY_HORIZON_SLACK;
+            m_ferryHorizon = std::clamp(std::max(baseHorizon, needed), baseHorizon, MAX_MAP_REACH_HORIZON);
+        }
+    }
+
+    int UnifiedTeamEvaluator::transportObjectivePathDistance(int ki, TilePoint dest, bool assumeLoaded) const
+    {
+        if (m_friendlyTransports.empty() || ki < 0 || ki >= static_cast<int>(m_local.units.size()) ||
+            dest.x < 0 || dest.x >= m_local.width || dest.y < 0 || dest.y >= m_local.height)
+            return UNIFIED_UNREACHABLE_COST;
+        const std::size_t cIdx = static_cast<std::size_t>(dest.y) * static_cast<std::size_t>(m_local.width) +
+                                 static_cast<std::size_t>(dest.x);
+        const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
+        if (pawn.transportCapacity && pawn.loadingPlace > 0)
+        {
+            for (const auto & info : m_friendlyTransports)
+            {
+                if (info.trKi != ki)
+                    continue;
+                int best = UNIFIED_UNREACHABLE_COST;
+                if (assumeLoaded || pawn.loadedUnitCount > 0)
+                {
+                    for (const auto & drop : info.drops)
+                    {
+                        if (cIdx < drop.trDistToDrop.size() && drop.trDistToDrop[cIdx] < best)
+                            best = drop.trDistToDrop[cIdx];
+                    }
+                }
+                else
+                {
+                    for (const auto & emb : info.embarks)
+                    {
+                        if (cIdx < emb.trDistToEmbark.size() && emb.trDistToEmbark[cIdx] < best)
+                            best = emb.trDistToEmbark[cIdx];
+                    }
+                }
+                return best;
+            }
+            return UNIFIED_UNREACHABLE_COST;
+        }
+        const int pGridId = pawnTravelGrid(pawn);
+        int best = UNIFIED_UNREACHABLE_COST;
+        for (const auto & info : m_friendlyTransports)
+        {
+            if (m_local.units[static_cast<std::size_t>(info.trKi)].enemy)
+                continue;
+            for (const auto & emb : info.embarks)
+            {
+                if (emb.passengerGridId == pGridId && cIdx < emb.pDistToEmbark.size() &&
+                    emb.pDistToEmbark[cIdx] < best)
+                {
+                    best = emb.pDistToEmbark[cIdx];
+                }
+            }
+        }
+        return best;
+    }
+
+    MilliFunds UnifiedTeamEvaluator::computeTransportContinuationValue(
+        const ReplyPassEvaluation & eval,
+        std::span<const int> vacateKills,
+        std::span<const int> deterredShooters) const
+    {
+        if (m_friendlyTransports.empty())
+            return 0;
+
+        const int H = std::max(1, m_ferryHorizon);
+        static constexpr int FERRY_CAP_TURNS = 2;
+        const auto cellIdxOf = [&](TilePoint t) -> std::size_t {
+            return static_cast<std::size_t>(t.y) * static_cast<std::size_t>(m_local.width) +
+                   static_cast<std::size_t>(t.x);
+        };
+        const auto propValueAtTurn = [&](std::size_t pi, int ownTurn) -> MilliFunds {
+            if (pi >= m_ferryProperties.size() || ownTurn >= H)
+                return 0;
+            const auto & fp = m_ferryProperties[pi];
+            const MilliFunds rawStream = fp.oneTurnSwing * static_cast<MilliFunds>(std::max(0, H - ownTurn));
+            const MilliFunds scaledStream = scalePaybackToRelevanceHorizon(rawStream, H);
+            const MilliFunds scaledStrat = fp.strategicBonus > 0
+                ? (fp.strategicBonus * static_cast<MilliFunds>(std::max(0, H - ownTurn))) / H
+                : 0;
+            return scaledStream + scaledStrat;
+        };
+        const auto propMarginalAtTurn = [&](std::size_t pi, int ownTurn) -> MilliFunds {
+            const MilliFunds vNew = propValueAtTurn(pi, ownTurn);
+            const MilliFunds vOld = propValueAtTurn(pi, m_ferryProperties[pi].walkClaimTurn);
+            return std::max<MilliFunds>(0, vNew - vOld);
+        };
+
+        // Map actor post-action destinations, survival, load, and unload actions.
+        std::map<int, TilePoint> actorDest;
+        std::map<int, bool> actorAlive;
+        std::map<int, std::vector<int>> loadingInto;
+        std::map<int, std::pair<int, TilePoint>> unloadingFrom;
+        std::set<int> loadingPassengers;
+        std::set<int> capturingPassengers;
+        std::map<int, int> capturingRemTurns;
+        for (const auto & actor : eval.actors)
+        {
+            const auto & member = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+            const int ki = member.knowledgeUnitIndex;
+            const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+            double detHp = 0.0;
+            const bool restored = isOnlyHitByDeterred(eval, ki, deterredShooters, detHp);
+            const bool dead = (!restored && actor.stepsAfterReply <= 0) ||
+                              std::ranges::find(vacateKills, ki) != vacateKills.end();
+            actorDest[ki] = cand.destination;
+            actorAlive[ki] = !dead;
+            if (cand.capture.has_value())
+            {
+                capturingPassengers.insert(ki);
+                capturingRemTurns[ki] = std::max(0, cand.capture->turnsUntilOwned);
+            }
+            if (const auto * comp = singleComponentOf(cand.source.bundle);
+                comp != nullptr && comp->kind == ComponentKind::Service)
+            {
+                if (comp->service.serviceKind == ServiceActionKind::Load)
+                {
+                    loadingInto[comp->service.partnerUnitId].push_back(ki);
+                    loadingPassengers.insert(ki);
+                }
+                else if (comp->service.serviceKind == ServiceActionKind::Unload)
+                {
+                    unloadingFrom[ki] = {comp->service.cargoKnowledgeIndex, comp->service.unloadTile};
+                }
+            }
+        }
+
+        static constexpr int MAX_NESTED_TRANSPORT_DEPTH = 4;
+        const auto effectiveCargoOf = [&](int carrierKi) -> std::vector<int> {
+            std::vector<int> cargo;
+            if (carrierKi < 0 || carrierKi >= static_cast<int>(m_local.units.size()))
+                return cargo;
+            int skipKi = NO_UNIT;
+            if (const auto uIt = unloadingFrom.find(carrierKi); uIt != unloadingFrom.end())
+                skipKi = uIt->second.first;
+            for (const int cKi : m_local.units[static_cast<std::size_t>(carrierKi)].loadedCargoKis)
+            {
+                if (cKi != skipKi)
+                    cargo.push_back(cKi);
+            }
+            if (const auto lIt = loadingInto.find(carrierKi); lIt != loadingInto.end())
+            {
+                for (const int pKi : lIt->second)
+                {
+                    if (pKi != skipKi)
+                        cargo.push_back(pKi);
+                }
+            }
+            return cargo;
+        };
+        const auto recursiveCargoLossOnly = [&](auto && self, int carrierKi, int depth) -> MilliFunds {
+            if (depth >= MAX_NESTED_TRANSPORT_DEPTH)
+                return 0;
+            MilliFunds loss = 0;
+            for (const int cKi : effectiveCargoOf(carrierKi))
+            {
+                if (cKi < 0 || cKi >= static_cast<int>(m_local.units.size()))
+                    continue;
+                const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                const double cHp = cp.realHp > 0.0 ? cp.realHp : static_cast<double>(UNIT_HP_STEPS);
+                RelativeStockDetail::checkedAdd(loss, combatCapitalLoss(cp.replacementCost, cHp, 0.0));
+                RelativeStockDetail::checkedAdd(loss, self(self, cKi, depth + 1));
+            }
+            return loss;
+        };
+        const auto hasNestedCapper = [&](auto && self, int uKi, int depth) -> bool {
+            if (depth >= MAX_NESTED_TRANSPORT_DEPTH || uKi < 0 || uKi >= static_cast<int>(m_local.units.size()))
+                return false;
+            if (m_local.units[static_cast<std::size_t>(uKi)].capper)
+                return true;
+            for (const int cKi : effectiveCargoOf(uKi))
+            {
+                if (self(self, cKi, depth + 1))
+                    return true;
+            }
+            return false;
+        };
+        const auto hasNestedCombat = [&](auto && self, int uKi, int depth) -> bool {
+            if (depth >= MAX_NESTED_TRANSPORT_DEPTH || uKi < 0 || uKi >= static_cast<int>(m_local.units.size()))
+                return false;
+            if (m_local.units[static_cast<std::size_t>(uKi)].hasNativeWeapon)
+                return true;
+            for (const int cKi : effectiveCargoOf(uKi))
+            {
+                if (self(self, cKi, depth + 1))
+                    return true;
+            }
+            return false;
+        };
+
+        // Exact E0 danger on a freshly unloaded cargo unit placed at unloadTile (including nested cargo on kill).
+        const auto cargoE0ExposureAt = [&](int cargoKi, TilePoint uTile) -> MilliFunds {
+            if (cargoKi < 0 || cargoKi >= static_cast<int>(m_local.units.size()) || uTile == INVALID_TILE)
+                return 0;
+            const auto & cp = m_local.units[static_cast<std::size_t>(cargoKi)];
+            if (cp.replacementCost <= 0)
+                return 0;
+            const double cargoHp = cp.realHp > 0.0 ? cp.realHp : static_cast<double>(UNIT_HP_STEPS);
+            const TerrainDefenseRule defRule = m_local.defense ? m_local.defense(cargoKi, uTile) : TerrainDefenseRule{};
+            const MilliFunds nestedLossOnKill = recursiveCargoLossOnly(recursiveCargoLossOnly, cargoKi, 0);
+            MilliFunds worstLoss = 0;
+            for (const auto & fe : m_forwardEnemies)
+            {
+                if (const auto it = eval.enemyAfterOwn.find(fe.ki);
+                    it != eval.enemyAfterOwn.end() && it->second <= 0)
+                    continue;
+                if (std::ranges::find(deterredShooters, fe.ki) != deterredShooters.end())
+                    continue;
+                const double baseDmg = maxWeaponBaseDamage(fe.ki, cargoKi, fe.minRange);
+                if (baseDmg <= 0.0)
+                    continue;
+                const int eMove = fe.canMoveAndFire ? fe.move : 0;
+                if (!canUnitReachAttack(fe.ki, fe.initialTile, uTile, eMove, fe.minRange, fe.maxRange))
+                    continue;
+                const auto & ep = m_local.units[static_cast<std::size_t>(fe.ki)];
+                const double eHp = ep.realHp > 0.0 ? ep.realHp : static_cast<double>(UNIT_HP_STEPS);
+                const double rawHit = terrainReducedDamage(defRule, baseDmg, eHp, ceilHpSteps(cargoHp));
+                const double hit = engineShotDamage(rawHit);
+                if (hit <= 0.0)
+                    continue;
+                const double afterC = engineHpAfterReply(cargoHp, hit);
+                MilliFunds loss = combatCapitalLoss(cp.replacementCost, cargoHp, afterC);
+                if (afterC <= 0.0 && nestedLossOnKill > 0)
+                    RelativeStockDetail::checkedAdd(loss, nestedLossOnKill);
+                if (loss > worstLoss)
+                    worstLoss = loss;
+            }
+            return worstLoss;
+        };
+
+        // Sequential island capture or counterfactual combat speedup from dropping passenger pKi onto drop at actTurn.
+        const auto dropValueForImpl = [&](auto && self, int pKi, const FerryDropOption & drop, int actTurn,
+                                          std::span<const std::uint8_t> claimedProps,
+                                          std::vector<int> * usedPropsOut, int depth) -> MilliFunds {
+            if (pKi < 0 || pKi >= static_cast<int>(m_local.units.size()) || actTurn >= H ||
+                depth >= MAX_NESTED_TRANSPORT_DEPTH)
+                return 0;
+            const auto & pp = m_local.units[static_cast<std::size_t>(pKi)];
+            const int pMove = std::max(1, pp.movement);
+            const int pGridId = pawnTravelGrid(pp);
+
+            // Recursive nested transport (e.g. Infantry inside APC unloaded from Lander).
+            if (pp.transportCapacity && pp.loadingPlace > 0)
+            {
+                const std::vector<int> nestedKis = effectiveCargoOf(pKi);
+                if (nestedKis.empty())
+                    return 0;
+                const int unloadDelay = m_local.transporterRefresh ? 0 : 1;
+                MilliFunds totalNested = 0;
+                std::vector<std::uint8_t> localClaimed(claimedProps.begin(), claimedProps.end());
+                for (const int nKi : nestedKis)
+                {
+                    if (nKi < 0 || nKi >= static_cast<int>(m_local.units.size()))
+                        continue;
+                    const auto & np = m_local.units[static_cast<std::size_t>(nKi)];
+                    const int nMove = std::max(1, np.movement);
+                    const int nGridId = pawnTravelGrid(np);
+                    if (drop.forCapper && np.capper)
+                    {
+                        int curTurn = actTurn;
+                        TilePoint curTile = drop.unloadTile;
+                        for (const auto & [pi, firstDriveCost] : drop.propWalkCosts)
+                        {
+                            if (pi < 0 || static_cast<std::size_t>(pi) >= m_ferryProperties.size() ||
+                                localClaimed[static_cast<std::size_t>(pi)] != 0)
+                                continue;
+                            const TilePoint propTile = m_ferryProperties[static_cast<std::size_t>(pi)].tile;
+                            int bestOwnTurn = UNIFIED_UNREACHABLE_COST;
+                            const int driveCost = (curTile == drop.unloadTile)
+                                ? firstDriveCost
+                                : gridTileDistance(pGridId, curTile, propTile, true);
+                            if (driveCost < UNIFIED_UNREACHABLE_COST)
+                            {
+                                const int driveTurns = driveCost == 0 ? 0 : (driveCost + pMove - 1) / pMove;
+                                bestOwnTurn = std::min(bestOwnTurn, curTurn + driveTurns + unloadDelay + FERRY_CAP_TURNS);
+                            }
+                            if (nGridId >= 0)
+                            {
+                                const int walkCost = gridTileDistance(nGridId, curTile, propTile, false);
+                                if (walkCost < UNIFIED_UNREACHABLE_COST)
+                                {
+                                    const int walkTurns = walkCost == 0 ? 0 : (walkCost + nMove - 1) / nMove;
+                                    bestOwnTurn = std::min(bestOwnTurn, curTurn + unloadDelay + walkTurns + FERRY_CAP_TURNS);
+                                }
+                            }
+                            if (bestOwnTurn >= H)
+                                continue;
+                            const MilliFunds marginal = propMarginalAtTurn(static_cast<std::size_t>(pi), bestOwnTurn);
+                            if (marginal <= 0)
+                                continue;
+                            totalNested += marginal;
+                            localClaimed[static_cast<std::size_t>(pi)] = 1;
+                            if (usedPropsOut != nullptr)
+                                usedPropsOut->push_back(pi);
+                            curTurn = bestOwnTurn;
+                            curTile = propTile;
+                        }
+                    }
+                    else if (!drop.forCapper && np.hasNativeWeapon && np.replacementCost > 0)
+                    {
+                        const int driveTurns = drop.minEnemyWalkCost < UNIFIED_UNREACHABLE_COST
+                            ? (drop.minEnemyWalkCost == 0 ? 0 : (drop.minEnemyWalkCost + pMove - 1) / pMove)
+                            : UNIFIED_UNREACHABLE_COST;
+                        const int arriveTurn = driveTurns < UNIFIED_UNREACHABLE_COST
+                            ? actTurn + driveTurns + unloadDelay : H;
+                        if (arriveTurn < H)
+                        {
+                            const double nHp = np.realHp > 0.0 ? np.realHp : static_cast<double>(UNIT_HP_STEPS);
+                            const MilliFunds nCap = static_cast<MilliFunds>(
+                                std::llround(static_cast<double>(np.replacementCost) * (nHp / UNIFIED_HP_STEPS_DOUBLE)));
+                            const MilliFunds stake = drop.maxEnemyCapAtDrop > 0 ? std::min(nCap, drop.maxEnemyCapAtDrop) : nCap;
+                            totalNested += (stake * static_cast<MilliFunds>(H - arriveTurn)) / H;
+                        }
+                    }
+                    else if (np.transportCapacity && np.loadingPlace > 0)
+                    {
+                        totalNested += self(self, nKi, drop, actTurn + unloadDelay, localClaimed, usedPropsOut, depth + 1);
+                    }
+                }
+                return totalNested;
+            }
+
+            if (drop.forCapper)
+            {
+                if (!pp.capper)
+                    return 0;
+                MilliFunds gain = 0;
+                int curTurn = actTurn;
+                TilePoint curTile = drop.unloadTile;
+                std::vector<std::uint8_t> localClaimed(claimedProps.begin(), claimedProps.end());
+                for (const auto & [pi, firstWalkCost] : drop.propWalkCosts)
+                {
+                    if (pi < 0 || static_cast<std::size_t>(pi) >= m_ferryProperties.size() ||
+                        localClaimed[static_cast<std::size_t>(pi)] != 0)
+                        continue;
+                    const int stepCost = (curTile == drop.unloadTile)
+                        ? firstWalkCost
+                        : gridTileDistance(pGridId, curTile, m_ferryProperties[static_cast<std::size_t>(pi)].tile, false);
+                    if (stepCost >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    const int walkTurns = stepCost == 0 ? 0 : (stepCost + pMove - 1) / pMove;
+                    const int ownTurn = curTurn + walkTurns + FERRY_CAP_TURNS;
+                    if (ownTurn >= H)
+                        continue;
+                    const MilliFunds marginal = propMarginalAtTurn(static_cast<std::size_t>(pi), ownTurn);
+                    if (marginal <= 0)
+                        continue;
+                    gain += marginal;
+                    localClaimed[static_cast<std::size_t>(pi)] = 1;
+                    if (usedPropsOut != nullptr)
+                        usedPropsOut->push_back(pi);
+                    curTurn = ownTurn;
+                    curTile = m_ferryProperties[static_cast<std::size_t>(pi)].tile;
+                }
+                return gain;
+            }
+            if (!pp.hasNativeWeapon || pp.replacementCost <= 0 || drop.minEnemyWalkCost >= UNIFIED_UNREACHABLE_COST)
+                return 0;
+            const int eTurns = drop.minEnemyWalkCost == 0 ? 0 : (drop.minEnemyWalkCost + pMove - 1) / pMove;
+            const int arriveTurn = actTurn + eTurns;
+            if (arriveTurn >= H)
+                return 0;
+            int walkArriveTurn = H;
+            if (pp.present && pp.tile != INVALID_TILE)
+            {
+                const int walkCost = enemyPathDistance(pKi, pp.tile);
+                if (walkCost < UNIFIED_UNREACHABLE_COST)
+                    walkArriveTurn = walkCost == 0 ? 0 : (walkCost + pMove - 1) / pMove;
+            }
+            if (arriveTurn >= walkArriveTurn)
+                return 0;
+            const double pHp = pp.realHp > 0.0 ? pp.realHp : static_cast<double>(UNIT_HP_STEPS);
+            const MilliFunds pCap = static_cast<MilliFunds>(
+                std::llround(static_cast<double>(pp.replacementCost) * (pHp / UNIFIED_HP_STEPS_DOUBLE)));
+            const MilliFunds stake = drop.maxEnemyCapAtDrop > 0 ? std::min(pCap, drop.maxEnemyCapAtDrop) : pCap;
+            const MilliFunds ferryVal = (stake * static_cast<MilliFunds>(H - arriveTurn)) / H;
+            const MilliFunds walkVal = walkArriveTurn < H
+                ? (stake * static_cast<MilliFunds>(H - walkArriveTurn)) / H
+                : 0;
+            return std::max<MilliFunds>(0, ferryVal - walkVal);
+        };
+        const auto dropValueFor = [&](int pKi, const FerryDropOption & drop, int actTurn,
+                                      std::span<const std::uint8_t> claimedProps,
+                                      std::vector<int> * usedPropsOut = nullptr) -> MilliFunds {
+            return dropValueForImpl(dropValueForImpl, pKi, drop, actTurn, claimedProps, usedPropsOut, 0);
+        };
+
+        MilliFunds total = 0;
+        std::vector<std::uint8_t> claimedProps(m_ferryProperties.size(), 0);
+        std::set<int> usedWaitingPassengers;
+        std::set<int> claimedNestedTransports;
+        std::vector<std::uint8_t> claimedEnemyProps(m_ferryProperties.size(), 0);
+        std::set<int> usedEnemyWaitingPassengers;
+        std::set<int> claimedEnemyNestedTransports;
+        std::set<std::pair<int, int>> friendlyFinalTiles;
+        for (int uKi = 0; uKi < static_cast<int>(m_local.units.size()); ++uKi)
+        {
+            const auto & up = m_local.units[static_cast<std::size_t>(uKi)];
+            if (!up.present || up.enemy || loadingPassengers.contains(uKi))
+                continue;
+            if (actorAlive.contains(uKi) && !actorAlive[uKi])
+                continue;
+            const TilePoint dest = actorDest.contains(uKi) ? actorDest[uKi] : up.tile;
+            if (dest != INVALID_TILE)
+                friendlyFinalTiles.insert({dest.x, dest.y});
+        }
+        std::set<int> killedEnemies;
+        for (const auto & [eKi, eHp] : eval.enemyAfterOwn)
+        {
+            if (eHp <= 0)
+                killedEnemies.insert(eKi);
+        }
+
+        const auto standaloneTransportValue = [&](int innerTrKi) -> MilliFunds {
+            for (const auto & innerInfo : m_friendlyTransports)
+            {
+                if (innerInfo.trKi != innerTrKi)
+                    continue;
+                const auto & innerPawn = m_local.units[static_cast<std::size_t>(innerTrKi)];
+                const TilePoint innerDest = actorDest.contains(innerTrKi) ? actorDest[innerTrKi] : innerPawn.tile;
+                if (innerDest.x < 0 || innerDest.x >= m_local.width || innerDest.y < 0 || innerDest.y >= m_local.height)
+                    return 0;
+                const std::size_t innerDestIdx = cellIdxOf(innerDest);
+                MilliFunds sumVal = 0;
+                for (const int cKi : effectiveCargoOf(innerTrKi))
+                {
+                    if (cKi < 0 || cKi >= static_cast<int>(m_local.units.size()))
+                        continue;
+                    const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                    const int cGrid = pawnTravelGrid(cp);
+                    const bool asCapper = hasNestedCapper(hasNestedCapper, cKi, 0);
+                    MilliFunds bestC = 0;
+                    for (const auto & drop : innerInfo.drops)
+                    {
+                        if (drop.passengerGridId != cGrid || drop.forCapper != asCapper)
+                            continue;
+                        if (innerDestIdx >= drop.trDistToDrop.size() ||
+                            drop.trDistToDrop[innerDestIdx] >= std::numeric_limits<std::int32_t>::max())
+                            continue;
+                        const int sailCost = drop.trDistToDrop[innerDestIdx];
+                        const int spentDelay = actorDest.contains(innerTrKi) ? 0 : 1;
+                        const int sailTurns = spentDelay + (sailCost == 0 ? 0 : (sailCost + innerInfo.trMove - 1) / innerInfo.trMove);
+                        const int actTurn = std::max(1, sailTurns) + (m_local.transporterRefresh ? 0 : 1);
+                        bestC = std::max(bestC, dropValueFor(cKi, drop, actTurn, claimedProps, nullptr));
+                    }
+                    sumVal += bestC;
+                }
+                return sumVal;
+            }
+            return 0;
+        };
+
+        for (const auto & info : m_friendlyTransports)
+        {
+            const int trKi = info.trKi;
+            const auto & trPawn = m_local.units[static_cast<std::size_t>(trKi)];
+
+            // Symmetric enemy transport continuation (-D_enemy): killing the transport or blocking its drops prevents its threat.
+            if (trPawn.enemy)
+            {
+                if (killedEnemies.contains(trKi) || claimedEnemyNestedTransports.contains(trKi))
+                    continue;
+                if (trPawn.tile.x < 0 || trPawn.tile.x >= m_local.width ||
+                    trPawn.tile.y < 0 || trPawn.tile.y >= m_local.height)
+                    continue;
+                const std::size_t eTrIdx = cellIdxOf(trPawn.tile);
+                const auto dropBlockedByUs = [&](const FerryDropOption & drop) -> bool {
+                    return friendlyFinalTiles.contains({drop.dropTile.x, drop.dropTile.y}) ||
+                           friendlyFinalTiles.contains({drop.unloadTile.x, drop.unloadTile.y});
+                };
+                if (!trPawn.loadedCargoKis.empty())
+                {
+                    for (const int cKi : trPawn.loadedCargoKis)
+                    {
+                        if (cKi < 0 || cKi >= static_cast<int>(m_local.units.size()))
+                            continue;
+                        const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                        const int cGrid = pawnTravelGrid(cp);
+                        const bool cargoAsCapper = hasNestedCapper(hasNestedCapper, cKi, 0);
+                        MilliFunds bestVal = 0;
+                        std::vector<int> bestProps;
+                        for (const auto & drop : info.drops)
+                        {
+                            if (drop.passengerGridId != cGrid || drop.forCapper != cargoAsCapper || dropBlockedByUs(drop))
+                                continue;
+                            if (eTrIdx >= drop.trDistToDrop.size() ||
+                                drop.trDistToDrop[eTrIdx] >= std::numeric_limits<std::int32_t>::max())
+                                continue;
+                            const int sailCost = drop.trDistToDrop[eTrIdx];
+                            const int sailTurns = sailCost == 0 ? 0 : (sailCost + info.trMove - 1) / info.trMove;
+                            const int actTurn = sailTurns + ((m_local.transporterRefresh && !cp.cargoHasMoved) ? 0 : 1);
+                            std::vector<int> candProps;
+                            const MilliFunds val = dropValueFor(cKi, drop, actTurn, claimedEnemyProps, &candProps);
+                            if (val > bestVal)
+                            {
+                                bestVal = val;
+                                bestProps = std::move(candProps);
+                            }
+                        }
+                        if (bestVal > 0)
+                        {
+                            RelativeStockDetail::checkedSubtract(total, bestVal);
+                            for (const int pi : bestProps)
+                                claimedEnemyProps[static_cast<std::size_t>(pi)] = 1;
+                        }
+                    }
+                    continue;
+                }
+                if (trPawn.loadedUnitCount > 0)
+                    continue;
+                MilliFunds bestEnemyStage = 0;
+                int bestEnemyPass = NO_UNIT;
+                std::vector<int> bestEnemyStageProps;
+                for (const int pKi : trPawn.compatiblePassengerKis)
+                {
+                    if (killedEnemies.contains(pKi) || usedEnemyWaitingPassengers.contains(pKi))
+                        continue;
+                    const auto & pp = m_local.units[static_cast<std::size_t>(pKi)];
+                    if (!pp.present || pp.carrying)
+                        continue;
+                    const bool stageAsCapper = hasNestedCapper(hasNestedCapper, pKi, 0);
+                    const bool stageAsCombat = !stageAsCapper && hasNestedCombat(hasNestedCombat, pKi, 0);
+                    if (!stageAsCapper && !stageAsCombat)
+                        continue;
+                    if (pp.tile.x < 0 || pp.tile.x >= m_local.width || pp.tile.y < 0 || pp.tile.y >= m_local.height)
+                        continue;
+                    const int pGrid = pawnTravelGrid(pp);
+                    const int pMove = std::max(1, pp.movement);
+                    const std::size_t pIdx = cellIdxOf(pp.tile);
+                    for (const auto & emb : info.embarks)
+                    {
+                        if (emb.passengerGridId != pGrid || emb.bestDropIdx < 0 ||
+                            static_cast<std::size_t>(emb.bestDropIdx) >= info.drops.size())
+                            continue;
+                        const auto & drop = info.drops[static_cast<std::size_t>(emb.bestDropIdx)];
+                        if (drop.forCapper != stageAsCapper || dropBlockedByUs(drop))
+                            continue;
+                        if (eTrIdx >= emb.trDistToEmbark.size() || pIdx >= emb.pDistToEmbark.size() ||
+                            emb.trDistToEmbark[eTrIdx] >= std::numeric_limits<std::int32_t>::max() ||
+                            emb.pDistToEmbark[pIdx] >= std::numeric_limits<std::int32_t>::max())
+                            continue;
+                        const int trMeetT = emb.trDistToEmbark[eTrIdx] == 0 ? 0
+                            : (emb.trDistToEmbark[eTrIdx] + info.trMove - 1) / info.trMove;
+                        const int pMeetT = emb.pDistToEmbark[pIdx] == 0 ? 0
+                            : (emb.pDistToEmbark[pIdx] + pMove - 1) / pMove;
+                        const int tLoad = std::max(trMeetT, pMeetT) + 1;
+                        const int sailTurns = std::max(1, (emb.sailCostToBestDrop + info.trMove - 1) / info.trMove);
+                        const int actTurn = tLoad + sailTurns + (m_local.transporterRefresh ? 0 : 1);
+                        std::vector<int> candProps;
+                        const MilliFunds val = dropValueFor(pKi, drop, actTurn, claimedEnemyProps, &candProps);
+                        if (val > bestEnemyStage)
+                        {
+                            bestEnemyStage = val;
+                            bestEnemyPass = pKi;
+                            bestEnemyStageProps = std::move(candProps);
+                        }
+                    }
+                }
+                if (bestEnemyStage > 0 && bestEnemyPass != NO_UNIT)
+                {
+                    usedEnemyWaitingPassengers.insert(bestEnemyPass);
+                    if (m_local.units[static_cast<std::size_t>(bestEnemyPass)].transportCapacity)
+                        claimedEnemyNestedTransports.insert(bestEnemyPass);
+                    RelativeStockDetail::checkedSubtract(total, bestEnemyStage);
+                    for (const int pi : bestEnemyStageProps)
+                        claimedEnemyProps[static_cast<std::size_t>(pi)] = 1;
+                }
+                continue;
+            }
+
+            if (loadingPassengers.contains(trKi) || claimedNestedTransports.contains(trKi))
+                continue;
+            const bool trSurvived = actorAlive.contains(trKi) ? actorAlive[trKi] : true;
+            const TilePoint trDest = actorDest.contains(trKi) ? actorDest[trKi] : trPawn.tile;
+
+            // Price newly-loaded passengers (and their nested cargo) killed if the transport itself dies in E0/vacate.
+            const auto loadIt = loadingInto.find(trKi);
+            if (!trSurvived)
+            {
+                if (loadIt != loadingInto.end())
+                {
+                    for (const int pKi : loadIt->second)
+                    {
+                        if (pKi >= 0 && pKi < static_cast<int>(m_local.units.size()))
+                        {
+                            const auto & pp = m_local.units[static_cast<std::size_t>(pKi)];
+                            const double pHp = pp.realHp > 0.0 ? pp.realHp : static_cast<double>(UNIT_HP_STEPS);
+                            RelativeStockDetail::checkedSubtract(
+                                total, combatCapitalLoss(pp.replacementCost, pHp, 0.0));
+                            RelativeStockDetail::checkedSubtract(
+                                total, recursiveCargoLossOnly(recursiveCargoLossOnly, pKi, 0));
+                        }
+                    }
+                }
+                continue;
+            }
+            if (trDest.x < 0 || trDest.x >= m_local.width || trDest.y < 0 || trDest.y >= m_local.height)
+                continue;
+            const std::size_t trDestIdx = cellIdxOf(trDest);
+
+            // 1. Price ACTION_UNLOAD cargo delivered onto unloadTile this turn.
+            int unloadedCargoKi = NO_UNIT;
+            if (const auto uIt = unloadingFrom.find(trKi); uIt != unloadingFrom.end())
+            {
+                unloadedCargoKi = uIt->second.first;
+                const TilePoint uTile = uIt->second.second;
+                if (unloadedCargoKi >= 0 && unloadedCargoKi < static_cast<int>(m_local.units.size()))
+                {
+                    const auto & cp = m_local.units[static_cast<std::size_t>(unloadedCargoKi)];
+                    const int cGrid = pawnTravelGrid(cp);
+                    const bool newlyLoaded = loadingPassengers.contains(unloadedCargoKi);
+                    const int actTurn = (m_local.transporterRefresh && !cp.cargoHasMoved && !newlyLoaded) ? 0 : 1;
+                    const bool unloadAsCapper = hasNestedCapper(hasNestedCapper, unloadedCargoKi, 0);
+                    // Build an on-the-spot drop entry for the exact chosen unloadTile.
+                    FerryDropOption exactDrop;
+                    exactDrop.dropTile = trDest;
+                    exactDrop.unloadTile = uTile;
+                    exactDrop.passengerGridId = cGrid;
+                    exactDrop.forCapper = unloadAsCapper;
+                    if (unloadAsCapper)
+                    {
+                        for (std::size_t pi = 0; pi < m_ferryProperties.size(); ++pi)
+                        {
+                            const int d = gridTileDistance(
+                                cGrid, uTile, m_ferryProperties[pi].tile, cp.transportCapacity && cp.loadingPlace > 0);
+                            if (d < UNIFIED_UNREACHABLE_COST)
+                                exactDrop.propWalkCosts.emplace_back(static_cast<int>(pi), d);
+                        }
+                        std::ranges::sort(exactDrop.propWalkCosts, [](const auto & a, const auto & b) {
+                            return a.second < b.second;
+                        });
+                    }
+                    else
+                    {
+                        int minE = UNIFIED_UNREACHABLE_COST;
+                        for (const auto & fe : m_forwardEnemies)
+                        {
+                            const int d = gridTileDistance(cGrid, uTile, fe.initialTile, true);
+                            if (d < minE) minE = d;
+                            if (fe.cost > exactDrop.maxEnemyCapAtDrop) exactDrop.maxEnemyCapAtDrop = fe.cost;
+                        }
+                        exactDrop.minEnemyWalkCost = minE;
+                    }
+                    std::vector<int> usedProps;
+                    const MilliFunds deliverVal = dropValueFor(
+                        unloadedCargoKi, exactDrop, actTurn, claimedProps, &usedProps);
+                    const MilliFunds e0Loss = cargoE0ExposureAt(unloadedCargoKi, uTile);
+                    const MilliFunds netUnload = deliverVal - e0Loss;
+                    RelativeStockDetail::checkedAdd(total, netUnload);
+                    for (const int pi : usedProps)
+                        claimedProps[static_cast<std::size_t>(pi)] = 1;
+                }
+            }
+
+            // 2. Price carried cargo (pre-loaded and not unloaded, plus newly loaded this turn via ACTION_LOAD).
+            const std::vector<int> aboardKis = effectiveCargoOf(trKi);
+
+            if (!aboardKis.empty())
+            {
+                for (const int cKi : aboardKis)
+                {
+                    if (cKi < 0 || cKi >= static_cast<int>(m_local.units.size()))
+                        continue;
+                    const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                    const int cGrid = pawnTravelGrid(cp);
+                    const bool cargoAsCapper = hasNestedCapper(hasNestedCapper, cKi, 0);
+                    const bool newlyLoaded = loadingPassengers.contains(cKi);
+                    MilliFunds bestVal = 0;
+                    std::vector<int> bestProps;
+                    for (const auto & drop : info.drops)
+                    {
+                        if (drop.passengerGridId != cGrid || drop.forCapper != cargoAsCapper)
+                            continue;
+                        if (trDestIdx >= drop.trDistToDrop.size() ||
+                            drop.trDistToDrop[trDestIdx] >= std::numeric_limits<std::int32_t>::max())
+                            continue;
+                        const int sailCost = drop.trDistToDrop[trDestIdx];
+                        const int spentDelay = actorDest.contains(trKi) ? 0 : 1;
+                        const int rawSailTurns = spentDelay + (sailCost == 0 ? 0 : (sailCost + info.trMove - 1) / info.trMove);
+                        const int unloadTurn = std::max(1, rawSailTurns);
+                        const bool canActSameTurn = m_local.transporterRefresh && !(unloadTurn == 0 && (newlyLoaded || cp.cargoHasMoved));
+                        const int actTurn = unloadTurn + (canActSameTurn ? 0 : 1);
+                        std::vector<int> candProps;
+                        const MilliFunds val = dropValueFor(cKi, drop, actTurn, claimedProps, &candProps);
+                        if (val > bestVal)
+                        {
+                            bestVal = val;
+                            bestProps = std::move(candProps);
+                        }
+                    }
+                    if (bestVal > 0)
+                    {
+                        RelativeStockDetail::checkedAdd(total, bestVal);
+                        for (const int pi : bestProps)
+                            claimedProps[static_cast<std::size_t>(pi)] = 1;
+                    }
+                }
+                continue;
+            }
+
+            // 3. Empty transport staging: match best compatible waiting passenger (including nested transports & combat speedups).
+            MilliFunds bestStageVal = 0;
+            int bestPassengerKi = NO_UNIT;
+            std::vector<int> bestStageProps;
+            for (const int pKi : trPawn.compatiblePassengerKis)
+            {
+                if (usedWaitingPassengers.contains(pKi) || loadingPassengers.contains(pKi))
+                    continue;
+                if (actorAlive.contains(pKi) && !actorAlive[pKi])
+                    continue;
+                const auto & pp = m_local.units[static_cast<std::size_t>(pKi)];
+                if (!pp.present || pp.carrying)
+                    continue;
+                const bool stageAsCapper = hasNestedCapper(hasNestedCapper, pKi, 0);
+                const bool stageAsCombat = !stageAsCapper && hasNestedCombat(hasNestedCombat, pKi, 0);
+                if (!stageAsCapper && !stageAsCombat)
+                    continue;
+                const TilePoint pDest = actorDest.contains(pKi) ? actorDest[pKi] : pp.tile;
+                if (pDest.x < 0 || pDest.x >= m_local.width || pDest.y < 0 || pDest.y >= m_local.height)
+                    continue;
+                const int capWaitTurns = capturingRemTurns.contains(pKi) ? (capturingRemTurns[pKi] + 1) : 0;
+                const int pGrid = pawnTravelGrid(pp);
+                const int pMove = std::max(1, pp.movement);
+                const std::size_t pDestIdx = cellIdxOf(pDest);
+                const MilliFunds innerStandalone = (pp.transportCapacity && pp.loadingPlace > 0)
+                    ? standaloneTransportValue(pKi) : 0;
+                for (const auto & emb : info.embarks)
+                {
+                    if (emb.passengerGridId != pGrid || emb.bestDropIdx < 0 ||
+                        static_cast<std::size_t>(emb.bestDropIdx) >= info.drops.size())
+                        continue;
+                    if (trDestIdx >= emb.trDistToEmbark.size() || pDestIdx >= emb.pDistToEmbark.size() ||
+                        emb.trDistToEmbark[trDestIdx] >= std::numeric_limits<std::int32_t>::max() ||
+                        emb.pDistToEmbark[pDestIdx] >= std::numeric_limits<std::int32_t>::max())
+                        continue;
+                    const int trCost = emb.trDistToEmbark[trDestIdx];
+                    const int pCost = emb.pDistToEmbark[pDestIdx];
+                    const int trMeetT = trCost == 0 ? 0 : (trCost + info.trMove - 1) / info.trMove;
+                    const int pMeetT = capWaitTurns + (pCost == 0 ? 0 : (pCost + pMove - 1) / pMove);
+                    // Strictly 1+ turns behind loading on Turn 0 so ACTION_LOAD always dominates waiting at embark.
+                    const int tLoad = std::max(trMeetT, pMeetT) + 1;
+                    const int sailTurns = std::max(1, (emb.sailCostToBestDrop + info.trMove - 1) / info.trMove);
+                    const int actTurn = tLoad + sailTurns + (m_local.transporterRefresh ? 0 : 1);
+                    const auto & drop = info.drops[static_cast<std::size_t>(emb.bestDropIdx)];
+                    if (drop.forCapper != stageAsCapper)
+                        continue;
+                    std::vector<int> candProps;
+                    const MilliFunds val = dropValueFor(pKi, drop, actTurn, claimedProps, &candProps);
+                    if (val > innerStandalone && val > bestStageVal)
+                    {
+                        bestStageVal = val;
+                        bestPassengerKi = pKi;
+                        bestStageProps = std::move(candProps);
+                    }
+                }
+            }
+            if (bestStageVal > 0 && bestPassengerKi != NO_UNIT)
+            {
+                usedWaitingPassengers.insert(bestPassengerKi);
+                if (m_local.units[static_cast<std::size_t>(bestPassengerKi)].transportCapacity)
+                    claimedNestedTransports.insert(bestPassengerKi);
+                RelativeStockDetail::checkedAdd(total, bestStageVal);
+                for (const int pi : bestStageProps)
+                    claimedProps[static_cast<std::size_t>(pi)] = 1;
+            }
+        }
+        return total;
     }
 
     UnifiedTeamEvaluator::~UnifiedTeamEvaluator()

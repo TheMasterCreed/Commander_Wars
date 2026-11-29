@@ -59,6 +59,7 @@ namespace Coordinator
             std::int32_t effIndirectCap{0};
             std::int32_t effIndirectCount{0};
             MilliFunds effAntiAirCap{0};
+            MilliFunds effAntiSubCap{0};
             std::vector<std::uint64_t> coverageBits;
             std::vector<std::int32_t> threatStopTurns;
             friend bool operator==(const CombatCacheKey &, const CombatCacheKey &) = default;
@@ -76,6 +77,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCap));
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.effAntiAirCap));
+                prodHashCombine(h, static_cast<std::size_t>(k.effAntiSubCap));
                 for (const std::uint64_t b : k.coverageBits)
                     prodHashCombine(h, static_cast<std::size_t>(b));
                 for (const std::int32_t t : k.threatStopTurns)
@@ -141,6 +143,10 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.capperCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.antiAirCapital));
+                prodHashCombine(h, static_cast<std::size_t>(k.naval.directCapital));
+                prodHashCombine(h, static_cast<std::size_t>(k.naval.directCount));
+                prodHashCombine(h, static_cast<std::size_t>(k.naval.indirectCount));
+                prodHashCombine(h, static_cast<std::size_t>(k.naval.antiSubCapital));
                 for (const std::int32_t v : k.quantizedCoverage)
                     prodHashCombine(h, static_cast<std::size_t>(v));
                 for (const std::int32_t c : k.claims)
@@ -155,6 +161,7 @@ namespace Coordinator
         {
             std::int32_t sReachTurns{0};
             MilliFunds airAaThreshold{-1};
+            MilliFunds subAntiSubThreshold{-1};
             bool skippedWhenScreened{false};
             double rawExcess{0.0};
         };
@@ -173,14 +180,36 @@ namespace Coordinator
             MilliFunds threat{0};
         };
 
+        struct TransportFerryLeg
+        {
+            std::int32_t propIdx{-1};
+            std::int32_t arriveTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+            std::int32_t roundTripTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+            int capperGridId{-1};
+            std::int32_t capperMove{1};
+            std::int32_t capperRate{static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP)};
+        };
+
+        struct TransportSiteData
+        {
+            std::int32_t compatibleLiveCappers{0};
+            bool hasOwnCapperFactory{false};
+            std::vector<TransportFerryLeg> capperLegs;
+            MilliFunds combatFerryGain{0};
+            std::int32_t minCombatArriveTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+        };
+
         std::size_t siteCount{0};
         std::size_t tmplCount{0};
         std::size_t enemyCount{0};
         std::int32_t ownSiteCount{0};
         bool hasLiveAirEnemy{false};
+        bool hasLiveSubEnemy{false};
         MilliFunds maxOwnBuildableCost{0};
         MilliFunds liveDirectEnemyCap{0};
         MilliFunds minGroundScreenCost{0};
+        MilliFunds liveNavalDirectEnemyCap{0};
+        MilliFunds minNavalScreenCost{0};
         std::vector<std::vector<std::vector<std::int32_t>>> siteForwardByGrid;
         std::vector<std::vector<std::vector<std::int32_t>>> siteToPropByGrid;
         std::vector<std::vector<std::vector<std::int32_t>>> propToPropByGrid;
@@ -191,11 +220,15 @@ namespace Coordinator
         std::vector<std::uint8_t> enemyContestsNeutralProp;
         std::vector<MilliFunds> siteMinDirectVehicleCost;
         std::vector<std::uint8_t> tmplAntiAirCapable;
+        std::vector<std::uint8_t> tmplAntiSubCapable;
         std::vector<MilliFunds> sortedDirectEnemyCaps;
+        std::vector<MilliFunds> sortedNavalDirectEnemyCaps;
         std::vector<std::int32_t> groundEnemyStrikersByTmpl;
         std::vector<std::vector<ScreenThreatStep>> screenThreatBySiteEnemy;
         std::vector<std::vector<FactoryCounterEntry>> factoryCounters;
         std::vector<std::vector<IndirectZoneEntry>> indirectZoneTargets;
+        std::vector<TransportSiteData> transportBySiteTmpl;
+        std::vector<std::int32_t> liveTransportClaimTurns;
         std::unordered_map<TomorrowCacheKey, MilliFunds, TomorrowCacheKeyHash> tomorrowCache;
         std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> tileForwardCost;
         std::unordered_map<ProdFireRingKey, std::vector<std::int32_t>, ProdFireRingKeyHash> enemyFireRingCost;
@@ -208,10 +241,12 @@ namespace Coordinator
             std::vector<CandidateScore> capperScored;
             std::vector<CandidateScore> directScored;
             std::vector<CandidateScore> indirectScored;
+            std::vector<CandidateScore> transportScored;
             for (const auto & sc : scored)
             {
                 const auto & tm = templates[static_cast<std::size_t>(sc.templateIndex)];
                 if (tm.canCapture) capperScored.push_back(sc);
+                else if (tm.isTransporter && sc.role == ProductionRole::Transport) transportScored.push_back(sc);
                 else if (tm.canMoveAndFire) directScored.push_back(sc);
                 else indirectScored.push_back(sc);
             }
@@ -235,11 +270,13 @@ namespace Coordinator
             std::vector<CandidateScore> capPareto = paretoOf(capperScored);
             std::vector<CandidateScore> dirPareto = paretoOf(directScored);
             std::vector<CandidateScore> indPareto = paretoOf(indirectScored);
+            std::vector<CandidateScore> trPareto = paretoOf(transportScored);
             std::vector<CandidateScore> combined;
-            combined.reserve(capPareto.size() + dirPareto.size() + indPareto.size());
+            combined.reserve(capPareto.size() + dirPareto.size() + indPareto.size() + trPareto.size());
             for (const auto & sc : dirPareto) combined.push_back(sc);
             for (const auto & sc : indPareto) combined.push_back(sc);
             for (const auto & sc : capPareto) combined.push_back(sc);
+            for (const auto & sc : trPareto) combined.push_back(sc);
             if (combined.size() > UNIFIED_PROD_PARETO_PER_SITE)
             {
                 std::vector<CandidateScore> capped;
@@ -440,6 +477,10 @@ namespace Coordinator
         next.friendlyIndirectCount = state.indirectCount;
         next.friendlyCapperCount = state.capperCount;
         next.friendlyAntiAirCapital = state.antiAirCapital;
+        next.friendlyNavalDirectCapital = state.naval.directCapital;
+        next.friendlyNavalDirectCount = state.naval.directCount;
+        next.friendlyNavalIndirectCount = state.naval.indirectCount;
+        next.friendlyAntiSubCapital = state.naval.antiSubCapital;
         for (std::size_t i = 0; i < state.coverage.size(); ++i)
             next.enemies[i].initialFriendlyCoverage = state.coverage[i];
         for (std::size_t i = 0; i < state.claims.size(); ++i)
@@ -496,11 +537,8 @@ namespace Coordinator
         if (it == m_captureSitePerTurnSurplus.end() || it->second <= 0)
             return 0;
         const std::int32_t activeProductionTurns = std::max<std::int32_t>(0, horizon - captureTurn - 1);
-        // Sum each future turn's remaining-horizon build share: sum_{k=1..A} k / H = A*(A+1) / (2*H).
-        const std::int64_t weightedTurns =
-            static_cast<std::int64_t>(activeProductionTurns) * (activeProductionTurns + 1);
         return static_cast<MilliFunds>(
-            (static_cast<__int128>(it->second) * weightedTurns) / (2 * std::max<std::int32_t>(1, horizon)));
+            (static_cast<__int128>(it->second) * activeProductionTurns) / std::max<std::int32_t>(1, horizon));
     }
 
     MilliFunds UnifiedProductionModel::combatBonusCaptureValue(TilePoint tile, std::int32_t ownTurn, std::int32_t horizon) const
@@ -749,14 +787,21 @@ namespace Coordinator
 
         std::int32_t computedSlots = 0;
         m_liveGroundEnemyCount = 0;
+        m_liveNavalEnemyCount = 0;
         for (const auto & enemy : m_input.enemies)
         {
             if (enemy.hp <= 0.0 || enemy.bypassesGroundScreen)
                 continue;
-            if (!enemy.isProjected)
+            const bool isNaval = (enemy.unitType & GameEnums::UnitType_Naval) != 0;
+            if (!enemy.isProjected && !isNaval)
                 computedSlots += std::max<std::int32_t>(1, enemy.directAttackSlots);
             if (enemy.replacementCost > 0)
-                ++m_liveGroundEnemyCount;
+            {
+                if (isNaval)
+                    ++m_liveNavalEnemyCount;
+                else
+                    ++m_liveGroundEnemyCount;
+            }
         }
         m_totalFrontDirectSlots = m_input.totalFrontDirectSlots > 0 ? m_input.totalFrontDirectSlots : computedSlots;
 
@@ -1259,6 +1304,7 @@ namespace Coordinator
         }
 
         fast->tmplAntiAirCapable.assign(tmplCount, 0);
+        fast->tmplAntiSubCapable.assign(tmplCount, 0);
         for (std::size_t ti = 0; ti < tmplCount; ++ti)
         {
             const auto & tmpl = m_input.templates[ti];
@@ -1269,26 +1315,64 @@ namespace Coordinator
             for (std::size_t ei = 0; ei < m_input.enemies.size() && ei < tmpl.baseDamageVsEnemy.size() && !aa; ++ei)
                 if (m_input.enemies[ei].bypassesGroundScreen && tmpl.baseDamageVsEnemy[ei] > 0.0) aa = true;
             fast->tmplAntiAirCapable[ti] = aa ? 1 : 0;
+
+            if (tmpl.canMoveAndFire && (tmpl.unitType & GameEnums::UnitType_Naval) != 0)
+            {
+                bool antiSub = false;
+                for (std::size_t j = 0; j < tmplCount && j < tmpl.baseDamageVsTemplate.size() && !antiSub; ++j)
+                {
+                    if (m_input.templates[j].isStealthCapable &&
+                        (m_input.templates[j].unitType & GameEnums::UnitType_Naval) != 0 &&
+                        tmpl.baseDamageVsTemplate[j] > 0.0)
+                    {
+                        antiSub = true;
+                    }
+                }
+                for (std::size_t ei = 0; ei < m_input.enemies.size() && ei < tmpl.baseDamageVsEnemy.size() && !antiSub; ++ei)
+                {
+                    if (m_input.enemies[ei].isStealthCapable &&
+                        (m_input.enemies[ei].unitType & GameEnums::UnitType_Naval) != 0 &&
+                        tmpl.baseDamageVsEnemy[ei] > 0.0)
+                    {
+                        antiSub = true;
+                    }
+                }
+                fast->tmplAntiSubCapable[ti] = antiSub ? 1 : 0;
+            }
         }
 
         for (const auto & enemy : m_input.enemies)
         {
             if (enemy.hp > 0.0 && !enemy.isProjected && enemy.bypassesGroundScreen && enemy.replacementCost > 0)
                 fast->hasLiveAirEnemy = true;
+            if (enemy.hp > 0.0 && !enemy.isProjected && enemy.isStealthCapable &&
+                (enemy.unitType & GameEnums::UnitType_Naval) != 0 && enemy.replacementCost > 0)
+                fast->hasLiveSubEnemy = true;
             if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
-                (enemy.unitType & GameEnums::UnitType_Naval) == 0 &&
                 !enemy.canCapture && !enemy.isProjected)
             {
-                fast->sortedDirectEnemyCaps.push_back(static_cast<MilliFunds>(std::llround(
-                    static_cast<double>(enemy.replacementCost) * (enemy.hp / UNIFIED_PROD_FULL_HP))));
+                const MilliFunds cap = static_cast<MilliFunds>(std::llround(
+                    static_cast<double>(enemy.replacementCost) * (enemy.hp / UNIFIED_PROD_FULL_HP)));
+                if ((enemy.unitType & GameEnums::UnitType_Naval) != 0)
+                    fast->sortedNavalDirectEnemyCaps.push_back(cap);
+                else
+                    fast->sortedDirectEnemyCaps.push_back(cap);
             }
         }
         std::ranges::sort(fast->sortedDirectEnemyCaps, std::greater<>{});
+        std::ranges::sort(fast->sortedNavalDirectEnemyCaps, std::greater<>{});
         fast->minGroundScreenCost = 0;
+        fast->minNavalScreenCost = 0;
         for (const auto & tmpl : m_input.templates)
         {
-            if (tmpl.cost > 0 && !tmpl.bypassesGroundDefense && (tmpl.unitType & GameEnums::UnitType_Naval) == 0 &&
-                (fast->minGroundScreenCost == 0 || tmpl.cost < fast->minGroundScreenCost))
+            if (tmpl.cost <= 0 || tmpl.bypassesGroundDefense)
+                continue;
+            if ((tmpl.unitType & GameEnums::UnitType_Naval) != 0)
+            {
+                if (tmpl.canMoveAndFire && (fast->minNavalScreenCost == 0 || tmpl.cost < fast->minNavalScreenCost))
+                    fast->minNavalScreenCost = tmpl.cost;
+            }
+            else if (fast->minGroundScreenCost == 0 || tmpl.cost < fast->minGroundScreenCost)
             {
                 fast->minGroundScreenCost = tmpl.cost;
             }
@@ -1298,6 +1382,12 @@ namespace Coordinator
         {
             for (const MilliFunds cap : fast->sortedDirectEnemyCaps)
                 fast->liveDirectEnemyCap += cap;
+        }
+        fast->liveNavalDirectEnemyCap = m_input.enemyNavalDirectCapital;
+        if (fast->liveNavalDirectEnemyCap <= 0)
+        {
+            for (const MilliFunds cap : fast->sortedNavalDirectEnemyCaps)
+                fast->liveNavalDirectEnemyCap += cap;
         }
         fast->groundEnemyStrikersByTmpl.assign(tmplCount, 0);
         for (std::size_t ti = 0; ti < tmplCount; ++ti)
@@ -1416,6 +1506,10 @@ namespace Coordinator
                         const bool isAirVsGround = !tmpl.bypassesGroundDefense && ct.bypassesGroundDefense;
                         if (isAirVsGround && m_input.enemyAirCapital <= 0)
                             continue;
+                        const bool isSubVsNaval = (tmpl.unitType & GameEnums::UnitType_Naval) != 0 &&
+                            ct.isStealthCapable && (ct.unitType & GameEnums::UnitType_Naval) != 0;
+                        if (isSubVsNaval && m_input.enemySubCapital <= 0)
+                            continue;
                         if (siteBudget > 0 && ct.cost > siteBudget)
                             continue;
                         const std::int32_t ctCorridorTurns = siteToSiteAttackTurns(eSiteIdx, static_cast<int>(si), ct);
@@ -1448,7 +1542,8 @@ namespace Coordinator
                         entries.push_back({
                             sReachTurns,
                             isAirVsGround ? (m_input.enemyAirCapital + ct.cost / 2) : -1,
-                            !ct.bypassesGroundDefense && ct.maxRange <= 1,
+                            isSubVsNaval ? (m_input.enemySubCapital + ct.cost / 2) : -1,
+                            !ct.bypassesGroundDefense && !ct.isStealthCapable && ct.maxRange <= 1,
                             rawExcess
                         });
                     }
@@ -1572,7 +1667,14 @@ namespace Coordinator
             }
         }
 
-        // 3. Precompute per-turn marginal production surplus of capturing each unowned Factory, Airport, or Port.
+        // 2b. Precompute multi-modal transport ferry legs (island unlock, land acceleration, combat ferrying).
+        m_ferryHorizon = m_input.horizonTurns;
+        fast->transportBySiteTmpl.resize(siteCount * tmplCount);
+        fast->liveTransportClaimTurns.assign(propCount, UNIFIED_PROD_UNREACHABLE_TURNS);
+        const bool anyTransportTemplate = std::ranges::any_of(m_input.templates, [](const ProductionUnitTemplate & t) {
+            return t.isTransporter && t.loadingPlace > 0 && t.movementPoints > 0 && t.gridId >= 0;
+        });
+        // 2. Precompute recurring non-transport per-turn marginal production surplus before transport ferry data.
         std::vector<int> ownSites;
         for (int i = 0; i < static_cast<int>(siteCount); ++i)
         {
@@ -1606,8 +1708,498 @@ namespace Coordinator
                     computedSurplus.emplace(si, withSite - baseline);
             }
             m_captureSitePerTurnSurplus = std::move(computedSurplus);
+            if (m_fast)
+            {
+                m_fast->capperCache.clear();
+                m_fast->tomorrowCache.clear();
+            }
         }
-        // Clear caches populated during precompute before m_captureSitePerTurnSurplus was finalized.
+
+        // 3. Precompute multi-modal ferry reachability for transport templates (island unlock + combat ferrying).
+        if (anyTransportTemplate && m_input.width > 0 && m_input.height > 0)
+        {
+            static constexpr std::int32_t FERRY_PROD_CAP_TURNS = 2;
+            static constexpr std::int32_t FERRY_PROD_SLACK = 2;
+            static constexpr std::size_t MAX_FERRY_EMBARKS_PER_SITE = 12;
+            const std::size_t cells = static_cast<std::size_t>(m_input.width) * static_cast<std::size_t>(m_input.height);
+            const auto cellIdxOf = [&](TilePoint t) -> std::size_t {
+                return static_cast<std::size_t>(t.y) * static_cast<std::size_t>(m_input.width) +
+                       static_cast<std::size_t>(t.x);
+            };
+            // Precompute reverse distance from each property for capper grids used by transports.
+            std::map<int, std::vector<std::vector<std::int32_t>>> propRevByGrid;
+            const auto ensurePropRev = [&](int gId) {
+                if (gId < 0 || gId >= static_cast<int>(m_input.grids.size()) || propRevByGrid.contains(gId))
+                    return;
+                auto & vec = propRevByGrid[gId];
+                vec.resize(propCount);
+                for (std::size_t pi = 0; pi < propCount; ++pi)
+                {
+                    const std::array<TilePoint, 1> pt{m_input.properties[pi].tile};
+                    vec[pi] = buildReverseDistances(gId, pt, 0, 0);
+                }
+            };
+            std::map<int, std::vector<std::int32_t>> enemyRevByGrid;
+            std::vector<TilePoint> liveEnemyTiles;
+            MilliFunds maxLiveEnemyCap = 0;
+            for (const auto & e : m_input.enemies)
+            {
+                if (e.hp > 0.0 && !e.isProjected && e.tile != INVALID_TILE && e.replacementCost > 0)
+                {
+                    liveEnemyTiles.push_back(e.tile);
+                    const MilliFunds cap = static_cast<MilliFunds>(std::llround(
+                        static_cast<double>(e.replacementCost) * (e.hp / UNIFIED_PROD_FULL_HP)));
+                    maxLiveEnemyCap = std::max(maxLiveEnemyCap, cap);
+                }
+            }
+            const auto ensureEnemyRev = [&](int gId) {
+                if (gId < 0 || gId >= static_cast<int>(m_input.grids.size()) ||
+                    enemyRevByGrid.contains(gId) || liveEnemyTiles.empty())
+                    return;
+                enemyRevByGrid[gId] = buildReverseDistances(gId, liveEnemyTiles, 1, 1);
+            };
+
+            // Determine which own factories build each capper template, and cache forward grids from live passengers.
+            std::map<int, std::vector<TilePoint>> capperFactoryTiles;
+            for (const auto & s : m_input.sites)
+            {
+                if (s.owner != OwnerSign::Ours) continue;
+                for (const int ti : s.buildableTemplateIndices)
+                {
+                    if (ti >= 0 && ti < static_cast<int>(tmplCount) && m_input.templates[static_cast<std::size_t>(ti)].canCapture)
+                        capperFactoryTiles[ti].push_back(s.tile);
+                }
+            }
+            std::vector<std::vector<std::int32_t>> livePassengerFwd(m_input.friendlyPassengers.size());
+            for (std::size_t li = 0; li < m_input.friendlyPassengers.size(); ++li)
+            {
+                const auto & lp = m_input.friendlyPassengers[li];
+                if (lp.gridId >= 0 && lp.gridId < static_cast<int>(m_input.grids.size()) && lp.tile != INVALID_TILE)
+                    livePassengerFwd[li] = buildForwardDistances(lp.gridId, lp.tile);
+            }
+
+            std::int32_t minIslandFerryEta = UNIFIED_PROD_UNREACHABLE_TURNS;
+            for (std::size_t ti = 0; ti < tmplCount; ++ti)
+            {
+                const auto & trTmpl = m_input.templates[ti];
+                if (!trTmpl.isTransporter || trTmpl.loadingPlace <= 0 || trTmpl.movementPoints <= 0 ||
+                    trTmpl.gridId < 0 || trTmpl.gridId >= static_cast<int>(m_input.grids.size()))
+                    continue;
+                const auto & trGrid = m_input.grids[static_cast<std::size_t>(trTmpl.gridId)];
+                const auto canLoadCell = [&](TilePoint t) -> bool {
+                    if (!tileEnterable(trGrid, t)) return false;
+                    const std::size_t idx = cellIdxOf(t);
+                    return trTmpl.canLoadAtCell.empty() || (idx < trTmpl.canLoadAtCell.size() && trTmpl.canLoadAtCell[idx] != 0);
+                };
+                const auto canUnloadCell = [&](TilePoint t) -> bool {
+                    if (!tileEnterable(trGrid, t)) return false;
+                    const std::size_t idx = cellIdxOf(t);
+                    return trTmpl.canUnloadAtCell.empty() || (idx < trTmpl.canUnloadAtCell.size() && trTmpl.canUnloadAtCell[idx] != 0);
+                };
+
+                // Pick representative capper template this transport can carry.
+                int bestCapTi = -1;
+                for (const int cti : trTmpl.transportableTemplateIndices)
+                {
+                    if (cti < 0 || cti >= static_cast<int>(tmplCount)) continue;
+                    const auto & ct = m_input.templates[static_cast<std::size_t>(cti)];
+                    if (!ct.canCapture || ct.gridId < 0 || ct.movementPoints <= 0) continue;
+                    if (bestCapTi < 0 || ct.cost < m_input.templates[static_cast<std::size_t>(bestCapTi)].cost)
+                        bestCapTi = cti;
+                }
+                if (bestCapTi < 0 && trTmpl.transportableTemplateIndices.empty())
+                {
+                    // Fallback for unit-test templates that did not populate transportableTemplateIndices explicitly.
+                    for (std::size_t cti = 0; cti < tmplCount; ++cti)
+                    {
+                        const auto & ct = m_input.templates[cti];
+                        if (ct.canCapture && ct.gridId >= 0 && ct.movementPoints > 0)
+                        {
+                            bestCapTi = static_cast<int>(cti);
+                            break;
+                        }
+                    }
+                }
+                const auto canCarryTemplate = [&](int candTi) -> bool {
+                    if (trTmpl.transportableTemplateIndices.empty())
+                        return candTi >= 0 && candTi < static_cast<int>(tmplCount) &&
+                               !m_input.templates[static_cast<std::size_t>(candTi)].bypassesGroundDefense &&
+                               (m_input.templates[static_cast<std::size_t>(candTi)].unitType & GameEnums::UnitType_Naval) == 0;
+                    return std::ranges::find(trTmpl.transportableTemplateIndices, candTi) !=
+                           trTmpl.transportableTemplateIndices.end();
+                };
+
+                // Precompute drop tiles for capper ferrying and reverse transport distances to each property's best drop tiles.
+                std::vector<std::vector<std::pair<TilePoint, std::int32_t>>> propDrops(propCount);
+                if (bestCapTi >= 0)
+                {
+                    const auto & capTmpl = m_input.templates[static_cast<std::size_t>(bestCapTi)];
+                    ensurePropRev(capTmpl.gridId);
+                    const auto & capGrid = m_input.grids[static_cast<std::size_t>(capTmpl.gridId)];
+                    const auto & revTable = propRevByGrid[capTmpl.gridId];
+                    for (int y = 0; y < m_input.height; ++y)
+                    {
+                        for (int x = 0; x < m_input.width; ++x)
+                        {
+                            const TilePoint d{x, y};
+                            if (!canUnloadCell(d) || !tileEnterable(capGrid, d))
+                                continue;
+                            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                            {
+                                const StepVector st = entryStep(dir);
+                                const TilePoint u{x + st.dx, y + st.dy};
+                                if (u.x < 0 || u.x >= m_input.width || u.y < 0 || u.y >= m_input.height ||
+                                    !tileEnterable(capGrid, u))
+                                    continue;
+                                const std::size_t uIdx = cellIdxOf(u);
+                                for (std::size_t pi = 0; pi < propCount; ++pi)
+                                {
+                                    if (uIdx >= revTable[pi].size() ||
+                                        revTable[pi][uIdx] >= std::numeric_limits<std::int32_t>::max())
+                                        continue;
+                                    const std::int32_t walkCost = revTable[pi][uIdx];
+                                    const std::int32_t walkTurns = walkCost == 0
+                                        ? 0 : (walkCost + capTmpl.movementPoints - 1) / capTmpl.movementPoints;
+                                    auto & list = propDrops[pi];
+                                    bool updated = false;
+                                    for (auto & [dt, wt] : list)
+                                    {
+                                        if (dt == d)
+                                        {
+                                            wt = std::min(wt, walkTurns);
+                                            updated = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!updated)
+                                        list.emplace_back(d, walkTurns);
+                                }
+                            }
+                        }
+                    }
+                    // Keep closest drop tiles per property so site-embark evaluation stays O(embarks * drops).
+                    static constexpr std::size_t MAX_DROPS_PER_PROP = 8;
+                    for (auto & list : propDrops)
+                    {
+                        std::ranges::sort(list, [](const auto & a, const auto & b) { return a.second < b.second; });
+                        if (list.size() > MAX_DROPS_PER_PROP)
+                            list.resize(MAX_DROPS_PER_PROP);
+                    }
+                }
+
+                // Collect live compatible cappers and stranded combat units for this transport template.
+                std::vector<std::size_t> compatLiveCapperIdx;
+                std::vector<std::size_t> strandedCombatIdx;
+                for (std::size_t li = 0; li < m_input.friendlyPassengers.size(); ++li)
+                {
+                    const auto & lp = m_input.friendlyPassengers[li];
+                    if (lp.templateIndex >= 0 && !canCarryTemplate(lp.templateIndex))
+                        continue;
+                    if (lp.canCapture)
+                    {
+                        compatLiveCapperIdx.push_back(li);
+                    }
+                    else if (lp.hasWeapons && lp.liveCapital > 0 && lp.gridId >= 0 && !liveEnemyTiles.empty())
+                    {
+                        ensureEnemyRev(lp.gridId);
+                        const auto & eRev = enemyRevByGrid[lp.gridId];
+                        const std::size_t pIdx = cellIdxOf(lp.tile);
+                        if (pIdx < eRev.size() && eRev[pIdx] >= std::numeric_limits<std::int32_t>::max())
+                            strandedCombatIdx.push_back(li);
+                    }
+                }
+
+                const auto & siteFwdList = m_siteForwardCost[trTmpl.gridId];
+                for (std::size_t si = 0; si < siteCount; ++si)
+                {
+                    const auto & site = m_input.sites[si];
+                    if (std::ranges::find(site.buildableTemplateIndices, static_cast<int>(ti)) ==
+                        site.buildableTemplateIndices.end())
+                        continue;
+                    auto & tsd = fast->transportBySiteTmpl[si * tmplCount + ti];
+                    tsd.compatibleLiveCappers = static_cast<std::int32_t>(compatLiveCapperIdx.size());
+                    tsd.hasOwnCapperFactory = bestCapTi >= 0 && capperFactoryTiles.contains(bestCapTi) &&
+                                              !capperFactoryTiles[bestCapTi].empty();
+                    if (si >= siteFwdList.size() || siteFwdList[si].size() < cells)
+                        continue;
+                    const auto & trFromSite = siteFwdList[si];
+
+                    if (bestCapTi >= 0 && (tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory))
+                    {
+                        const auto & capTmpl = m_input.templates[static_cast<std::size_t>(bestCapTi)];
+                        const auto & capGrid = m_input.grids[static_cast<std::size_t>(capTmpl.gridId)];
+                        // Find best embark tiles reachable by trGrid from site and by a live/factory capper.
+                        struct EmbarkChoice
+                        {
+                            TilePoint tile{INVALID_TILE};
+                            std::int32_t meetTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+                        };
+                        std::vector<EmbarkChoice> embarks;
+                        for (int y = 0; y < m_input.height; ++y)
+                        {
+                            for (int x = 0; x < m_input.width; ++x)
+                            {
+                                const TilePoint e{x, y};
+                                if (!canLoadCell(e) || !tileEnterable(capGrid, e))
+                                    continue;
+                                const std::size_t eIdx = cellIdxOf(e);
+                                if (trFromSite[eIdx] >= std::numeric_limits<std::int32_t>::max())
+                                    continue;
+                                const std::int32_t trT = trFromSite[eIdx] == 0
+                                    ? 0 : (trFromSite[eIdx] + trTmpl.movementPoints - 1) / trTmpl.movementPoints;
+                                std::int32_t bestCapT = UNIFIED_PROD_UNREACHABLE_TURNS;
+                                for (const std::size_t li : compatLiveCapperIdx)
+                                {
+                                    const auto & lf = livePassengerFwd[li];
+                                    if (eIdx < lf.size() && lf[eIdx] < std::numeric_limits<std::int32_t>::max())
+                                    {
+                                        const std::int32_t mv = std::max<std::int32_t>(1, m_input.friendlyPassengers[li].movementPoints);
+                                        const std::int32_t wt = lf[eIdx] == 0 ? 0 : (lf[eIdx] + mv - 1) / mv;
+                                        bestCapT = std::min(bestCapT, wt);
+                                    }
+                                }
+                                if (bestCapT >= UNIFIED_PROD_UNREACHABLE_TURNS && tsd.hasOwnCapperFactory)
+                                {
+                                    const auto & capSiteFwds = m_siteForwardCost[capTmpl.gridId];
+                                    for (std::size_t fsi = 0; fsi < siteCount && fsi < capSiteFwds.size(); ++fsi)
+                                    {
+                                        if (m_input.sites[fsi].owner != OwnerSign::Ours) continue;
+                                        if (std::ranges::find(m_input.sites[fsi].buildableTemplateIndices, bestCapTi) ==
+                                            m_input.sites[fsi].buildableTemplateIndices.end())
+                                            continue;
+                                        if (eIdx < capSiteFwds[fsi].size() &&
+                                            capSiteFwds[fsi][eIdx] < std::numeric_limits<std::int32_t>::max())
+                                        {
+                                            const std::int32_t wt = 1 + (capSiteFwds[fsi][eIdx] + capTmpl.movementPoints - 1) /
+                                                                        capTmpl.movementPoints;
+                                            bestCapT = std::min(bestCapT, wt);
+                                        }
+                                    }
+                                }
+                                if (bestCapT < UNIFIED_PROD_UNREACHABLE_TURNS)
+                                    embarks.push_back({e, std::max(trT, bestCapT)});
+                            }
+                        }
+                        std::ranges::sort(embarks, [](const EmbarkChoice & a, const EmbarkChoice & b) {
+                            return a.meetTurns < b.meetTurns;
+                        });
+                        if (embarks.size() > MAX_FERRY_EMBARKS_PER_SITE)
+                            embarks.resize(MAX_FERRY_EMBARKS_PER_SITE);
+
+                        std::vector<std::vector<std::int32_t>> embarkFwd;
+                        embarkFwd.reserve(embarks.size());
+                        for (const auto & em : embarks)
+                            embarkFwd.push_back(buildForwardDistances(trTmpl.gridId, em.tile));
+
+                        for (std::size_t pi = 0; pi < propCount; ++pi)
+                        {
+                            if (propDrops[pi].empty()) continue;
+                            std::int32_t bestArrive = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            std::int32_t bestRoundTrip = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            for (std::size_t ei = 0; ei < embarks.size(); ++ei)
+                            {
+                                const auto & ef = embarkFwd[ei];
+                                for (const auto & [dTile, walkTurns] : propDrops[pi])
+                                {
+                                    const std::size_t dIdx = cellIdxOf(dTile);
+                                    if (dIdx >= ef.size() || ef[dIdx] >= std::numeric_limits<std::int32_t>::max())
+                                        continue;
+                                    const std::int32_t sailTurns = std::max<std::int32_t>(
+                                        1, (ef[dIdx] + trTmpl.movementPoints - 1) / trTmpl.movementPoints);
+                                    const std::int32_t arrive = 1 + embarks[ei].meetTurns + sailTurns + walkTurns;
+                                    if (arrive < bestArrive)
+                                    {
+                                        bestArrive = arrive;
+                                        bestRoundTrip = sailTurns * 2;
+                                    }
+                                }
+                            }
+                            if (bestArrive < UNIFIED_PROD_UNREACHABLE_TURNS)
+                            {
+                                tsd.capperLegs.push_back({
+                                    static_cast<std::int32_t>(pi),
+                                    bestArrive,
+                                    bestRoundTrip,
+                                    capTmpl.gridId,
+                                    std::max<std::int32_t>(1, capTmpl.movementPoints),
+                                    std::max<std::int32_t>(1, capTmpl.captureRate > 0 ? capTmpl.captureRate : static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP)),
+                                });
+                                if (m_input.properties[pi].claimedTurn >= m_input.horizonTurns &&
+                                    bestArrive < minIslandFerryEta)
+                                {
+                                    minIslandFerryEta = bestArrive;
+                                }
+                            }
+                        }
+                    }
+
+                    // Stranded combat armor ferrying (e.g. Lander carrying Tank/Artillery off home island).
+                    if (!strandedCombatIdx.empty() && maxLiveEnemyCap > 0)
+                    {
+                        MilliFunds totalCombatUnlock = 0;
+                        std::int32_t minCArrive = UNIFIED_PROD_UNREACHABLE_TURNS;
+                        std::int32_t slotsUsed = 0;
+                        for (const std::size_t li : strandedCombatIdx)
+                        {
+                            if (slotsUsed >= trTmpl.loadingPlace)
+                                break;
+                            const auto & lp = m_input.friendlyPassengers[li];
+                            const auto & pGrid = m_input.grids[static_cast<std::size_t>(lp.gridId)];
+                            const auto & eRev = enemyRevByGrid[lp.gridId];
+                            const auto & pFwd = livePassengerFwd[li];
+                            std::int32_t bestEmbarkT = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            TilePoint bestEmbark = INVALID_TILE;
+                            for (int y = 0; y < m_input.height; ++y)
+                            {
+                                for (int x = 0; x < m_input.width; ++x)
+                                {
+                                    const TilePoint e{x, y};
+                                    if (!canLoadCell(e) || !tileEnterable(pGrid, e)) continue;
+                                    const std::size_t eIdx = cellIdxOf(e);
+                                    if (trFromSite[eIdx] >= std::numeric_limits<std::int32_t>::max() ||
+                                        eIdx >= pFwd.size() || pFwd[eIdx] >= std::numeric_limits<std::int32_t>::max())
+                                        continue;
+                                    const std::int32_t tTr = trFromSite[eIdx] == 0
+                                        ? 0 : (trFromSite[eIdx] + trTmpl.movementPoints - 1) / trTmpl.movementPoints;
+                                    const std::int32_t tP = pFwd[eIdx] == 0
+                                        ? 0 : (pFwd[eIdx] + std::max<std::int32_t>(1, lp.movementPoints) - 1) /
+                                              std::max<std::int32_t>(1, lp.movementPoints);
+                                    const std::int32_t mt = std::max(tTr, tP);
+                                    if (mt < bestEmbarkT)
+                                    {
+                                        bestEmbarkT = mt;
+                                        bestEmbark = e;
+                                    }
+                                }
+                            }
+                            if (bestEmbark == INVALID_TILE) continue;
+                            const auto eFwd = buildForwardDistances(trTmpl.gridId, bestEmbark);
+                            std::int32_t bestArrive = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            for (int y = 0; y < m_input.height; ++y)
+                            {
+                                for (int x = 0; x < m_input.width; ++x)
+                                {
+                                    const TilePoint d{x, y};
+                                    if (!canUnloadCell(d) || !tileEnterable(pGrid, d)) continue;
+                                    const std::size_t dIdx = cellIdxOf(d);
+                                    if (dIdx >= eFwd.size() || eFwd[dIdx] >= std::numeric_limits<std::int32_t>::max())
+                                        continue;
+                                    const std::int32_t sailT = std::max<std::int32_t>(
+                                        1, (eFwd[dIdx] + trTmpl.movementPoints - 1) / trTmpl.movementPoints);
+                                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                                    {
+                                        const StepVector st = entryStep(dir);
+                                        const TilePoint u{x + st.dx, y + st.dy};
+                                        if (u.x < 0 || u.x >= m_input.width || u.y < 0 || u.y >= m_input.height ||
+                                            !tileEnterable(pGrid, u))
+                                            continue;
+                                        const std::size_t uIdx = cellIdxOf(u);
+                                        if (uIdx >= eRev.size() || eRev[uIdx] >= std::numeric_limits<std::int32_t>::max())
+                                            continue;
+                                        const std::int32_t walkT = (eRev[uIdx] + std::max<std::int32_t>(1, lp.movementPoints) - 1) /
+                                                                   std::max<std::int32_t>(1, lp.movementPoints);
+                                        bestArrive = std::min(bestArrive, 1 + bestEmbarkT + sailT + walkT);
+                                    }
+                                }
+                            }
+                            if (bestArrive < m_input.horizonTurns)
+                            {
+                                const MilliFunds stake = std::min(lp.liveCapital, maxLiveEnemyCap);
+                                totalCombatUnlock += (stake * static_cast<MilliFunds>(m_input.horizonTurns - bestArrive)) /
+                                                     std::max<std::int32_t>(1, m_input.horizonTurns);
+                                minCArrive = std::min(minCArrive, bestArrive);
+                                ++slotsUsed;
+                            }
+                        }
+                        tsd.combatFerryGain = totalCombatUnlock;
+                        tsd.minCombatArriveTurns = minCArrive;
+                    }
+                }
+            }
+
+            if (minIslandFerryEta < UNIFIED_PROD_UNREACHABLE_TURNS)
+            {
+                const std::int32_t needed = minIslandFerryEta + FERRY_PROD_CAP_TURNS + FERRY_PROD_SLACK;
+                m_ferryHorizon = std::clamp(std::max(m_input.horizonTurns, needed), m_input.horizonTurns, MAX_MAP_REACH_HORIZON);
+            }
+
+            // Account for existing live own transports so already-served island clusters do not cause transport spam.
+            for (const auto & liveTr : m_input.friendlyTransports)
+            {
+                if (liveTr.templateIndex < 0 || liveTr.templateIndex >= static_cast<int>(tmplCount) || liveTr.loadingPlace <= 0)
+                    continue;
+                int bestSite = -1;
+                std::int32_t bestLegs = 0;
+                for (std::size_t si = 0; si < siteCount; ++si)
+                {
+                    if (m_input.sites[si].owner != OwnerSign::Ours) continue;
+                    const auto & tsd = fast->transportBySiteTmpl[si * tmplCount + static_cast<std::size_t>(liveTr.templateIndex)];
+                    if (static_cast<std::int32_t>(tsd.capperLegs.size()) > bestLegs)
+                    {
+                        bestLegs = static_cast<std::int32_t>(tsd.capperLegs.size());
+                        bestSite = static_cast<int>(si);
+                    }
+                }
+                if (bestSite < 0) continue;
+                const auto & tsd = fast->transportBySiteTmpl[
+                    static_cast<std::size_t>(bestSite) * tmplCount + static_cast<std::size_t>(liveTr.templateIndex)];
+                // Each live transport covers up to loadingPlace island clusters sequentially.
+                std::int32_t trips = std::max<std::int32_t>(1, liveTr.loadingPlace);
+                for (std::int32_t trip = 0; trip < trips; ++trip)
+                {
+                    int bestPi = -1;
+                    std::int32_t bestOwn = UNIFIED_PROD_UNREACHABLE_TURNS;
+                    int bestCapGrid = -1;
+                    std::int32_t bestCapMove = 1;
+                    for (const auto & leg : tsd.capperLegs)
+                    {
+                        const std::size_t pi = static_cast<std::size_t>(leg.propIdx);
+                        if (pi >= propCount) continue;
+                        const std::int32_t ownT = std::max<std::int32_t>(1, leg.arriveTurns - 1) + FERRY_PROD_CAP_TURNS;
+                        if (ownT < m_ferryHorizon && ownT < fast->liveTransportClaimTurns[pi] &&
+                            ownT < m_input.properties[pi].claimedTurn && ownT < bestOwn)
+                        {
+                            bestOwn = ownT;
+                            bestPi = leg.propIdx;
+                            bestCapGrid = leg.capperGridId;
+                            bestCapMove = leg.capperMove;
+                        }
+                    }
+                    if (bestPi < 0) break;
+                    fast->liveTransportClaimTurns[static_cast<std::size_t>(bestPi)] = bestOwn;
+                    // Also trace the landed capper's sequential captures on that same island.
+                    std::int32_t curT = bestOwn;
+                    int curP = bestPi;
+                    if (bestCapGrid >= 0 && m_propToPropCost.contains(bestCapGrid))
+                    {
+                        const auto & p2p = m_propToPropCost.at(bestCapGrid);
+                        while (curT < m_ferryHorizon)
+                        {
+                            int nextP = -1;
+                            std::int32_t nextOwn = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            for (std::size_t pi = 0; pi < propCount; ++pi)
+                            {
+                                const std::int32_t c = p2p[static_cast<std::size_t>(curP)][pi];
+                                if (c >= std::numeric_limits<std::int32_t>::max()) continue;
+                                const std::int32_t wt = (c + bestCapMove - 1) / bestCapMove;
+                                const std::int32_t ownT = curT + wt + FERRY_PROD_CAP_TURNS;
+                                if (ownT < m_ferryHorizon && ownT < fast->liveTransportClaimTurns[pi] &&
+                                    ownT < m_input.properties[pi].claimedTurn && ownT < nextOwn)
+                                {
+                                    nextOwn = ownT;
+                                    nextP = static_cast<int>(pi);
+                                }
+                            }
+                            if (nextP < 0) break;
+                            fast->liveTransportClaimTurns[static_cast<std::size_t>(nextP)] = nextOwn;
+                            curT = nextOwn;
+                            curP = nextP;
+                        }
+                    }
+                }
+            }
+        }
+        // Clear caches populated during precompute before transport tables were finalized.
         if (m_fast)
         {
             m_fast->capperCache.clear();
@@ -1684,10 +2276,16 @@ namespace Coordinator
 
     std::vector<std::int32_t> UnifiedProductionModel::buildClaimedTurns(std::span<const std::int32_t> overrideTurns) const
     {
-        std::vector<std::int32_t> claimed(m_input.properties.size(), m_input.horizonTurns);
+        const std::int32_t maxClaim = std::max(m_input.horizonTurns, m_ferryHorizon);
+        std::vector<std::int32_t> claimed(m_input.properties.size(), maxClaim);
         for (std::size_t i = 0; i < m_input.properties.size(); ++i)
         {
-            claimed[i] = (i < overrideTurns.size()) ? overrideTurns[i] : m_input.properties[i].claimedTurn;
+            std::int32_t c = (i < overrideTurns.size()) ? overrideTurns[i] : m_input.properties[i].claimedTurn;
+            if (c >= m_input.horizonTurns)
+                c = maxClaim;
+            if (m_fast && i < m_fast->liveTransportClaimTurns.size())
+                c = std::min(c, m_fast->liveTransportClaimTurns[i]);
+            claimed[i] = c;
         }
         return claimed;
     }
@@ -2312,6 +2910,195 @@ namespace Coordinator
         return bestShieldSurplus;
     }
 
+    MilliFunds UnifiedProductionModel::evaluateTransportGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                                             std::int32_t friendlyCapperCount,
+                                                             std::vector<std::int32_t> & claims) const
+    {
+        if (!m_fast || siteIdx < 0 || tmplIdx < 0 ||
+            static_cast<std::size_t>(siteIdx) >= m_input.sites.size() ||
+            static_cast<std::size_t>(tmplIdx) >= m_input.templates.size())
+            return 0;
+        const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
+        if (!tmpl.isTransporter || tmpl.loadingPlace <= 0 || tmpl.movementPoints <= 0)
+            return 0;
+        const std::size_t keyIdx =
+            static_cast<std::size_t>(siteIdx) * m_input.templates.size() + static_cast<std::size_t>(tmplIdx);
+        if (keyIdx >= m_fast->transportBySiteTmpl.size())
+            return 0;
+        const auto & tsd = m_fast->transportBySiteTmpl[keyIdx];
+        const std::int32_t H = std::max<std::int32_t>(1, m_ferryHorizon);
+        if (spawnTurn >= H - 1)
+            return 0;
+
+        const auto ferryPropVal = [&](std::size_t pi, std::int32_t ownTurn) -> MilliFunds {
+            if (pi >= m_input.properties.size() || ownTurn >= H)
+                return 0;
+            const auto & prop = m_input.properties[pi];
+            if (prop.blocked)
+                return 0;
+            const MilliFunds mult = prop.owner == OwnerSign::Enemy ? 2 : 1;
+            const MilliFunds rawIncome = prop.income * mult * static_cast<MilliFunds>(H - ownTurn);
+            MilliFunds total = scalePaybackToRelevanceHorizon(rawIncome, H);
+            if (prop.hqEliminationValue > 0)
+                total += (prop.hqEliminationValue * static_cast<MilliFunds>(H - ownTurn)) / H;
+            if (prop.offensiveBonus > 0 || prop.defensiveBonus > 0 || prop.powerChargeBonus > 0)
+                total += combatBonusCaptureValue(prop.tile, ownTurn, H);
+            total += siteCaptureProductionSurplus(prop.tile, ownTurn, H);
+            return total;
+        };
+
+        // Same-landmass counterfactual: transports only earn speedup over foot cappers spawned at own capper sites.
+        std::vector<std::int32_t> walkFloor(claims.size(), H);
+        for (std::size_t pi = 0; pi < claims.size() && pi < m_input.properties.size(); ++pi)
+            walkFloor[pi] = claims[pi];
+        for (std::size_t si = 0; si < m_input.sites.size(); ++si)
+        {
+            const auto & ownS = m_input.sites[si];
+            if (ownS.owner != OwnerSign::Ours)
+                continue;
+            for (const int cti : ownS.buildableTemplateIndices)
+            {
+                if (cti < 0 || cti >= static_cast<int>(m_input.templates.size()))
+                    continue;
+                const auto & cTmpl = m_input.templates[static_cast<std::size_t>(cti)];
+                if (!cTmpl.canCapture || cTmpl.captureRate <= 0 || cTmpl.movementPoints <= 0)
+                    continue;
+                const std::int32_t capTurns = std::max<std::int32_t>(
+                    1, (m_input.capturePointsToCapture + cTmpl.captureRate - 1) / cTmpl.captureRate);
+                for (std::size_t pi = 0; pi < m_input.properties.size() && pi < walkFloor.size(); ++pi)
+                {
+                    const std::int32_t wt = travelTurnsSiteToProp(static_cast<int>(si), static_cast<int>(pi), cTmpl);
+                    if (wt < UNIFIED_PROD_UNREACHABLE_TURNS)
+                        walkFloor[pi] = std::min(walkFloor[pi], spawnTurn + 1 + wt + capTurns);
+                }
+            }
+        }
+
+        MilliFunds totalGain = 0;
+        const std::int32_t availCappers =
+            tsd.compatibleLiveCappers + (tsd.hasOwnCapperFactory ? 1 : 0) +
+            (tsd.compatibleLiveCappers == 0 && !tsd.hasOwnCapperFactory ? friendlyCapperCount : 0);
+        if (!tsd.capperLegs.empty() && availCappers > 0)
+        {
+            const std::int32_t tripPassengers = std::min<std::int32_t>(tmpl.loadingPlace, availCappers);
+            std::int32_t waveDelay = spawnTurn;
+            for (int wave = 0; wave < 2; ++wave)
+            {
+                std::int32_t maxRoundTrip = 0;
+                bool anyWaveGain = false;
+                for (std::int32_t slot = 0; slot < tripPassengers; ++slot)
+                {
+                    int bestLegIdx = -1;
+                    MilliFunds bestMarginal = 0;
+                    std::int32_t bestOwnTurn = H;
+                    for (std::size_t li = 0; li < tsd.capperLegs.size(); ++li)
+                    {
+                        const auto & leg = tsd.capperLegs[li];
+                        const std::size_t pi = static_cast<std::size_t>(leg.propIdx);
+                        if (pi >= m_input.properties.size() || pi >= claims.size())
+                            continue;
+                        const std::int32_t capTurns = std::max<std::int32_t>(
+                            1, (m_input.capturePointsToCapture + leg.capperRate - 1) / leg.capperRate);
+                        const std::int32_t ownTurn = waveDelay + leg.arriveTurns + capTurns;
+                        const std::int32_t baseClaim = std::min(claims[pi], walkFloor[pi]);
+                        if (ownTurn >= H || ownTurn >= baseClaim)
+                            continue;
+                        const MilliFunds marginal = std::max<MilliFunds>(
+                            0, ferryPropVal(pi, ownTurn) - ferryPropVal(pi, baseClaim));
+                        if (marginal > bestMarginal)
+                        {
+                            bestMarginal = marginal;
+                            bestLegIdx = static_cast<int>(li);
+                            bestOwnTurn = ownTurn;
+                        }
+                    }
+                    if (bestLegIdx < 0 || bestMarginal <= 0)
+                        break;
+                    const auto & chosen = tsd.capperLegs[static_cast<std::size_t>(bestLegIdx)];
+                    anyWaveGain = true;
+                    totalGain += bestMarginal;
+                    claims[static_cast<std::size_t>(chosen.propIdx)] = bestOwnTurn;
+                    maxRoundTrip = std::max(maxRoundTrip, chosen.roundTripTurns);
+
+                    std::int32_t curTurn = bestOwnTurn;
+                    int curProp = chosen.propIdx;
+                    if (chosen.capperGridId >= 0 && m_propToPropCost.contains(chosen.capperGridId))
+                    {
+                        const auto & p2p = m_propToPropCost.at(chosen.capperGridId);
+                        const std::int32_t capTurns = std::max<std::int32_t>(
+                            1, (m_input.capturePointsToCapture + chosen.capperRate - 1) / chosen.capperRate);
+                        while (curTurn < H)
+                        {
+                            int nextP = -1;
+                            MilliFunds nextMarginal = 0;
+                            std::int32_t nextOwn = H;
+                            for (std::size_t pi = 0; pi < m_input.properties.size() && pi < claims.size(); ++pi)
+                            {
+                                const std::int32_t c = p2p[static_cast<std::size_t>(curProp)][pi];
+                                if (c >= std::numeric_limits<std::int32_t>::max()) continue;
+                                const std::int32_t wt = (c + chosen.capperMove - 1) / chosen.capperMove;
+                                const std::int32_t ownT = curTurn + wt + capTurns;
+                                const std::int32_t baseClaim = std::min(claims[pi], walkFloor[pi]);
+                                if (ownT >= H || ownT >= baseClaim) continue;
+                                const MilliFunds m = std::max<MilliFunds>(
+                                    0, ferryPropVal(pi, ownT) - ferryPropVal(pi, baseClaim));
+                                if (m > nextMarginal)
+                                {
+                                    nextMarginal = m;
+                                    nextP = static_cast<int>(pi);
+                                    nextOwn = ownT;
+                                }
+                            }
+                            if (nextP < 0 || nextMarginal <= 0)
+                                break;
+                            totalGain += nextMarginal;
+                            claims[static_cast<std::size_t>(nextP)] = nextOwn;
+                            curTurn = nextOwn;
+                            curProp = nextP;
+                        }
+                    }
+                }
+                if (!anyWaveGain || maxRoundTrip <= 0)
+                    break;
+                waveDelay += maxRoundTrip;
+                if (waveDelay >= H - 2)
+                    break;
+            }
+        }
+
+        if (tsd.combatFerryGain > 0 && spawnTurn < m_input.horizonTurns)
+        {
+            const MilliFunds scaledCombat =
+                (tsd.combatFerryGain * static_cast<MilliFunds>(m_input.horizonTurns - spawnTurn)) /
+                std::max<std::int32_t>(1, m_input.horizonTurns);
+            totalGain += scaledCombat;
+        }
+
+        if (totalGain > 0)
+        {
+            MilliFunds maxInterceptLoss = 0;
+            const TilePoint siteTile = m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
+            for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+            {
+                const auto & enemy = m_input.enemies[ei];
+                if (enemy.hp <= 0.0 || enemy.isProjected || enemy.replacementCost <= 0)
+                    continue;
+                const double strike = ei < tmpl.enemyFirstStrikeVsMe.size() ? tmpl.enemyFirstStrikeVsMe[ei] : 0.0;
+                if (strike <= 0.0) continue;
+                const std::int32_t eTurns = enemyAttackTurnsToTile(ei, siteTile);
+                if (eTurns > 2) continue;
+                const double hitHp = std::min(
+                    UNIFIED_PROD_FULL_HP,
+                    (strike * (enemy.hp / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                const MilliFunds loss = static_cast<MilliFunds>(std::llround(
+                    (static_cast<double>(tmpl.cost) * hitHp) / UNIFIED_PROD_FULL_HP));
+                maxInterceptLoss = std::max(maxInterceptLoss, loss);
+            }
+            totalGain = std::max<MilliFunds>(0, totalGain - maxInterceptLoss);
+        }
+        return totalGain;
+    }
+
     double UnifiedProductionModel::enemyRemainingShare(const ProductionEnemyUnit & enemy, double cov)
     {
         (void)enemy;
@@ -2355,12 +3142,38 @@ namespace Coordinator
         return false;
     }
 
+    bool UnifiedProductionModel::templateAntiSubCapable(int tmplIdx) const
+    {
+        if (m_fast && static_cast<std::size_t>(tmplIdx) < m_fast->tmplAntiSubCapable.size())
+            return m_fast->tmplAntiSubCapable[static_cast<std::size_t>(tmplIdx)] != 0;
+        const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
+        if (!tmpl.hasWeapons || !tmpl.canMoveAndFire || tmpl.cost <= 0 ||
+            (tmpl.unitType & GameEnums::UnitType_Naval) == 0)
+            return false;
+        for (std::size_t j = 0; j < m_input.templates.size() && j < tmpl.baseDamageVsTemplate.size(); ++j)
+        {
+            if (m_input.templates[j].isStealthCapable &&
+                (m_input.templates[j].unitType & GameEnums::UnitType_Naval) != 0 &&
+                tmpl.baseDamageVsTemplate[j] > 0.0)
+                return true;
+        }
+        for (std::size_t ei = 0; ei < m_input.enemies.size() && ei < tmpl.baseDamageVsEnemy.size(); ++ei)
+        {
+            if (m_input.enemies[ei].isStealthCapable &&
+                (m_input.enemies[ei].unitType & GameEnums::UnitType_Naval) != 0 &&
+                tmpl.baseDamageVsEnemy[ei] > 0.0)
+                return true;
+        }
+        return false;
+    }
+
     [[gnu::noinline]] UnifiedProductionModel::CombatEvalResult UnifiedProductionModel::evaluateCombatGain(
     int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
     MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
     std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
     std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
-    std::span<const std::int32_t> threatStopTurns) const
+    std::span<const std::int32_t> threatStopTurns,
+    const NavalState * navalState) const
     {
         (void)friendlyScreenBodies;
         (void)friendlyCombatCount;
@@ -2372,41 +3185,56 @@ namespace Coordinator
         if (fallbackMoveTurns >= UNIFIED_PROD_UNREACHABLE_TURNS)
             return {0, UNIFIED_PROD_UNREACHABLE_TURNS, {}};
 
+        const NavalState effNaval = navalState != nullptr ? *navalState : initialNavalState();
+        const bool isNavalTmpl = (tmpl.unitType & GameEnums::UnitType_Naval) != 0;
         const std::int32_t horizon = m_input.horizonTurns;
         const std::int32_t enemyCount = static_cast<std::int32_t>(m_input.enemies.size());
-        MilliFunds liveDirectEnemyCap = m_fast ? m_fast->liveDirectEnemyCap : m_input.enemyDirectCapital;
+        const MilliFunds domainDirectCapital = isNavalTmpl ? effNaval.directCapital : friendlyDirectCapital;
+        const std::int32_t domainDirectVehicles = isNavalTmpl ? effNaval.directCount : friendlyDirectVehicles;
+        const std::int32_t domainIndirectCount = isNavalTmpl ? effNaval.indirectCount : friendlyIndirectCount;
+        const std::int32_t domainLiveEnemyCount = isNavalTmpl ? m_liveNavalEnemyCount : m_liveGroundEnemyCount;
+        const std::int32_t domainFrontSlots = isNavalTmpl ? 0 : m_totalFrontDirectSlots;
+        MilliFunds liveDirectEnemyCap = isNavalTmpl
+            ? (m_fast ? m_fast->liveNavalDirectEnemyCap : m_input.enemyNavalDirectCapital)
+            : (m_fast ? m_fast->liveDirectEnemyCap : m_input.enemyDirectCapital);
         if (!m_fast && liveDirectEnemyCap <= 0)
         {
             for (const auto & enemy : m_input.enemies)
             {
+                const bool enemyNaval = (enemy.unitType & GameEnums::UnitType_Naval) != 0;
                 if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
-                    !enemy.canCapture && !enemy.isProjected)
+                    enemyNaval == isNavalTmpl && !enemy.canCapture && !enemy.isProjected)
                 {
                     liveDirectEnemyCap += static_cast<MilliFunds>(std::llround(
                         static_cast<double>(enemy.replacementCost) * (enemy.hp / UNIFIED_PROD_FULL_HP)));
                 }
             }
         }
-        const std::int32_t totalScreenBodies = friendlyDirectVehicles + friendlyScreenBodies;
+        const std::int32_t totalScreenBodies = isNavalTmpl
+            ? effNaval.directCount
+            : (friendlyDirectVehicles + friendlyScreenBodies);
         std::int32_t directEnemyCount = 0;
         MilliFunds simulEnemyDirectCap = 0;
-        if (m_fast && !m_fast->sortedDirectEnemyCaps.empty())
+        const auto * sortedDomainCaps = m_fast
+            ? (isNavalTmpl ? &m_fast->sortedNavalDirectEnemyCaps : &m_fast->sortedDirectEnemyCaps)
+            : nullptr;
+        if (sortedDomainCaps != nullptr && !sortedDomainCaps->empty())
         {
-            directEnemyCount = static_cast<std::int32_t>(m_fast->sortedDirectEnemyCaps.size());
-            const std::int32_t capCount = m_totalFrontDirectSlots > 0
-                ? std::min(m_totalFrontDirectSlots, directEnemyCount)
+            directEnemyCount = static_cast<std::int32_t>(sortedDomainCaps->size());
+            const std::int32_t capCount = domainFrontSlots > 0
+                ? std::min(domainFrontSlots, directEnemyCount)
                 : directEnemyCount;
             for (std::int32_t k = 0; k < capCount; ++k)
-                simulEnemyDirectCap += m_fast->sortedDirectEnemyCaps[static_cast<std::size_t>(k)];
+                simulEnemyDirectCap += (*sortedDomainCaps)[static_cast<std::size_t>(k)];
         }
         else if (!m_fast)
         {
             std::vector<MilliFunds> caps;
             for (const auto & enemy : m_input.enemies)
             {
+                const bool enemyNaval = (enemy.unitType & GameEnums::UnitType_Naval) != 0;
                 if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.bypassesGroundScreen &&
-                    (enemy.unitType & GameEnums::UnitType_Naval) == 0 &&
-                    !enemy.canCapture && !enemy.isProjected)
+                    enemyNaval == isNavalTmpl && !enemy.canCapture && !enemy.isProjected)
                 {
                     caps.push_back(static_cast<MilliFunds>(std::llround(
                         static_cast<double>(enemy.replacementCost) * (enemy.hp / UNIFIED_PROD_FULL_HP))));
@@ -2416,54 +3244,60 @@ namespace Coordinator
             {
                 std::ranges::sort(caps, std::greater<>{});
                 directEnemyCount = static_cast<std::int32_t>(caps.size());
-                const std::int32_t capCount = m_totalFrontDirectSlots > 0
-                    ? std::min(m_totalFrontDirectSlots, directEnemyCount)
+                const std::int32_t capCount = domainFrontSlots > 0
+                    ? std::min(domainFrontSlots, directEnemyCount)
                     : directEnemyCount;
                 for (std::int32_t k = 0; k < capCount; ++k)
                     simulEnemyDirectCap += caps[static_cast<std::size_t>(k)];
             }
             else if (liveDirectEnemyCap > 0)
             {
-                directEnemyCount = std::max<std::int32_t>(1, m_input.enemyDirectCount);
+                directEnemyCount = std::max<std::int32_t>(
+                    1, isNavalTmpl ? m_input.enemyNavalDirectCount : m_input.enemyDirectCount);
                 simulEnemyDirectCap = liveDirectEnemyCap;
             }
         }
         else if (liveDirectEnemyCap > 0)
         {
-            directEnemyCount = std::max<std::int32_t>(1, m_input.enemyDirectCount);
+            directEnemyCount = std::max<std::int32_t>(
+                1, isNavalTmpl ? m_input.enemyNavalDirectCount : m_input.enemyDirectCount);
             simulEnemyDirectCap = liveDirectEnemyCap;
         }
-        const std::int32_t simulAttackers = m_totalFrontDirectSlots > 0
-            ? std::min(m_totalFrontDirectSlots, directEnemyCount)
+        const std::int32_t simulAttackers = domainFrontSlots > 0
+            ? std::min(domainFrontSlots, directEnemyCount)
             : directEnemyCount;
-        const std::int32_t nextInd = friendlyIndirectCount + 1;
-        const std::int32_t reqDirectVehicles = m_totalFrontDirectSlots > 0
-            ? std::min(m_totalFrontDirectSlots, nextInd)
+        const std::int32_t nextInd = domainIndirectCount + 1;
+        const std::int32_t reqDirectVehicles = domainFrontSlots > 0
+            ? std::min(domainFrontSlots, nextInd)
             : nextInd;
-        const std::int32_t reqScreenBodies = m_totalFrontDirectSlots > 0
-            ? std::min(m_totalFrontDirectSlots, 2 * nextInd)
-            : (2 * nextInd);
+        const std::int32_t reqScreenBodies = domainFrontSlots > 0
+            ? std::min(domainFrontSlots, 2 * nextInd)
+            : (isNavalTmpl ? nextInd : 2 * nextInd);
         const std::size_t siteTmplEnemyBase =
             (static_cast<std::size_t>(siteIdx) * m_input.templates.size() + static_cast<std::size_t>(tmplIdx)) *
             m_input.enemies.size();
-        // Screen holds E0 when frontage slots are plugged and either direct capital matches simultaneous E0 attackers or sacrificial screen bodies absorb E0.
+        // Screen holds E0 when domain frontage is plugged and direct capital matches simultaneous E0 attackers or sacrificial screens absorb E0.
         const bool screenGeometryIntact =
-            friendlyDirectVehicles >= reqDirectVehicles &&
+            domainDirectVehicles >= reqDirectVehicles &&
             totalScreenBodies >= reqScreenBodies &&
-            friendlyDirectCapital >= tmpl.cost * static_cast<MilliFunds>(nextInd);
-        const std::int32_t reqWallBodies = m_totalFrontDirectSlots > 0
-            ? m_totalFrontDirectSlots : reqScreenBodies;
+            domainDirectCapital >= tmpl.cost * static_cast<MilliFunds>(nextInd);
+        const std::int32_t reqWallBodies = domainFrontSlots > 0
+            ? domainFrontSlots : reqScreenBodies;
         const bool hasDirectParity =
-            friendlyDirectCapital >= static_cast<MilliFunds>(nextInd) * simulEnemyDirectCap;
+            domainDirectCapital >= static_cast<MilliFunds>(nextInd) * simulEnemyDirectCap;
         const bool hasBodyDepth = (totalScreenBodies - simulAttackers >= reqWallBodies);
         const bool indirectProtectedByScreen = !tmpl.canMoveAndFire && tmpl.maxRange > 1 &&
             screenGeometryIntact && (hasDirectParity || hasBodyDepth);
-        MilliFunds minScreenUnitCost = (m_fast && m_fast->minGroundScreenCost > 0) ? m_fast->minGroundScreenCost : 0;
+        MilliFunds minScreenUnitCost = isNavalTmpl
+            ? ((m_fast && m_fast->minNavalScreenCost > 0) ? m_fast->minNavalScreenCost : 0)
+            : ((m_fast && m_fast->minGroundScreenCost > 0) ? m_fast->minGroundScreenCost : 0);
         if (minScreenUnitCost <= 0)
         {
             for (const auto & t : m_input.templates)
             {
-                if (t.cost > 0 && !t.bypassesGroundDefense && (t.unitType & GameEnums::UnitType_Naval) == 0 &&
+                const bool tNaval = (t.unitType & GameEnums::UnitType_Naval) != 0;
+                if (t.cost > 0 && !t.bypassesGroundDefense && tNaval == isNavalTmpl &&
+                    (!isNavalTmpl || t.canMoveAndFire) &&
                     (minScreenUnitCost == 0 || t.cost < minScreenUnitCost))
                 {
                     minScreenUnitCost = t.cost;
@@ -2476,7 +3310,7 @@ namespace Coordinator
         if (m_fast)
         {
             const bool isIndirect = !tmpl.canMoveAndFire && tmpl.maxRange > 1;
-            const bool isGroundDirect = tmpl.canMoveAndFire && tmpl.minRange == 1 && !tmpl.bypassesGroundDefense;
+            const bool isGroundDirect = tmpl.canMoveAndFire && tmpl.minRange == 1 && !tmpl.bypassesGroundDefense && !isNavalTmpl;
             combatKey.siteIdx = siteIdx;
             combatKey.tmplIdx = tmplIdx;
             combatKey.spawnTurn = spawnTurn;
@@ -2485,11 +3319,13 @@ namespace Coordinator
             combatKey.effDirectVehicles =
                 (isGroundDirect && friendlyDirectVehicles > m_totalFrontDirectSlots) ? friendlyDirectVehicles : 0;
             combatKey.effIndirectCap = (isIndirect && !tmpl.bypassesGroundDefense)
-                ? std::max<std::int32_t>(1, std::min(totalScreenBodies / 2, m_liveGroundEnemyCount))
+                ? std::max<std::int32_t>(1, std::min(isNavalTmpl ? totalScreenBodies : totalScreenBodies / 2, domainLiveEnemyCount))
                 : 0;
-            combatKey.effIndirectCount = isIndirect ? friendlyIndirectCount : 0;
+            combatKey.effIndirectCount = isIndirect ? domainIndirectCount : 0;
             combatKey.effAntiAirCap =
                 (m_input.enemyAirCapital > 0 && !tmpl.bypassesGroundDefense) ? friendlyAntiAirCapital : 0;
+            combatKey.effAntiSubCap =
+                (m_input.enemySubCapital > 0 && isNavalTmpl) ? effNaval.antiSubCapital : 0;
             combatKey.coverageBits.resize(coverage.size());
             for (std::size_t i = 0; i < coverage.size(); ++i)
                 combatKey.coverageBits[i] = std::bit_cast<std::uint64_t>(coverage[i]);
@@ -2576,18 +3412,18 @@ namespace Coordinator
                 const std::int32_t setupTurn = (!tmpl.canMoveAndFire && (moveTurns > 0 || !firstTarget)) ? 1 : 0;
                 const std::int32_t frontSlots = std::max<std::int32_t>(enemy.directAttackSlots, m_totalFrontDirectSlots);
                 const bool congestedDirectChoke = tmpl.canMoveAndFire && tmpl.minRange == 1 &&
-                    !tmpl.bypassesGroundDefense && !enemy.bypassesGroundScreen &&
+                    !tmpl.bypassesGroundDefense && !isNavalTmpl && !enemy.bypassesGroundScreen &&
                     frontSlots > 0 && friendlyDirectVehicles > frontSlots;
                 const std::int32_t indirectTargetCap = std::max<std::int32_t>(
-                    1, std::min(totalScreenBodies / 2, m_liveGroundEnemyCount));
+                    1, std::min(isNavalTmpl ? totalScreenBodies : totalScreenBodies / 2, domainLiveEnemyCount));
                 const bool congestedIndirect = !tmpl.canMoveAndFire && tmpl.maxRange > 1 &&
-                    !tmpl.bypassesGroundDefense && friendlyIndirectCount >= indirectTargetCap;
+                    !tmpl.bypassesGroundDefense && domainIndirectCount >= indirectTargetCap;
                 const std::int32_t chokeQueueTurns = congestedDirectChoke
                     ? std::min<std::int32_t>(
                           2, (friendlyDirectVehicles - frontSlots) / std::max<std::int32_t>(1, frontSlots))
                     : (congestedIndirect
                            ? std::min<std::int32_t>(
-                                 2, (friendlyIndirectCount - indirectTargetCap + 1) / indirectTargetCap)
+                                 2, (domainIndirectCount - indirectTargetCap + 1) / indirectTargetCap)
                            : 0);
                 const std::int32_t earliestEngage = enemy.spawnDelayTurns + 1;
                 const std::int32_t fireTurn =
@@ -2613,6 +3449,8 @@ namespace Coordinator
                 double targetGain = 0.0;
                 const bool openFieldMobile = !tmpl.canMoveAndFire && enemy.movementPoints > 0 &&
                     enemy.directAttackSlots > 1;
+                const bool fasterFleeingEnemy = enemy.movementPoints > tmpl.movementPoints &&
+                    enemy.directAttackSlots > 1 && retDmg <= 0.0;
                 const auto & threatFromTurn = m_enemyThreatFromTurn[static_cast<std::size_t>(ei)];
                 const std::int32_t prevStopTurn =
                     static_cast<std::size_t>(ei) < threatStopTurns.size()
@@ -2676,6 +3514,32 @@ namespace Coordinator
                     simHp = std::max(0.0, simHp - bestAmbushHpLoss);
                     targetGain -= bestAmbushLoss;
                 }
+                else if (tmpl.canMoveAndFire && moveTurns > 1 && !enemy.canMoveAndFire && enemy.maxRange >= 2)
+                {
+                    const double eStrike = static_cast<std::size_t>(ei) < tmpl.enemyFirstStrikeVsMe.size()
+                        ? tmpl.enemyFirstStrikeVsMe[static_cast<std::size_t>(ei)] : 0.0;
+                    if (eStrike > 0.0 && simEnemyHp > 0.0)
+                    {
+                        const std::int32_t moveStep = std::max<std::int32_t>(1, tmpl.movementPoints);
+                        const std::int32_t ringSpan = std::max<std::int32_t>(1, enemy.maxRange - enemy.minRange + 1);
+                        std::int32_t forcedShots = ringSpan / moveStep;
+                        if (approachFrom != INVALID_TILE)
+                        {
+                            const std::int32_t aDist = manhattanDistance(enemy.tile, approachFrom);
+                            if (aDist >= enemy.minRange && aDist <= enemy.maxRange)
+                                forcedShots = std::max<std::int32_t>(1, forcedShots);
+                        }
+                        forcedShots = std::min(moveTurns - 1, forcedShots);
+                        for (std::int32_t s = 0; s < forcedShots && simHp > 0.0; ++s)
+                        {
+                            const double dealtToUs = std::min(
+                                simHp,
+                                (eStrike * (simEnemyHp / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                            simHp = std::max(0.0, simHp - dealtToUs);
+                            targetGain -= (static_cast<double>(tmpl.cost) * dealtToUs) / UNIFIED_PROD_FULL_HP;
+                        }
+                    }
+                }
                 else if (tmpl.canMoveAndFire && moveTurns > 1 && enemy.directAttackSlots > 1 &&
                          enemy.canMoveAndFire &&
                          enemyAttackTurnsToTile(static_cast<std::size_t>(ei), approachFrom) < moveTurns)
@@ -2711,6 +3575,7 @@ namespace Coordinator
                         targetGain += (cCapGain + cDenial - usLoss);
                     }
                 }
+                // Covering hard-counter strips HP before chaining; capital loss is already deducted once in maxCounterRisk.
                 auto applyCoveringHardCounter = [&](double & hp) {
                     if (hp <= 0.0 || bestSq == INVALID_TILE)
                         return;
@@ -2758,7 +3623,7 @@ namespace Coordinator
                 double remainingCapHp = simEnemyHp;
                 while (simTurn < horizon && simHp > 0.0 && simEnemyHp > 0.0 && simAmmo > 0)
                 {
-                    if (openFieldMobile && simTurn > fireTurn)
+                    if ((openFieldMobile || fasterFleeingEnemy) && simTurn > fireTurn)
                         break;
                     const double scaledDmg =
                         baseDmg * (simHp / UNIFIED_PROD_FULL_HP) * defenderTerrainFactor(enemy, simEnemyHp);
@@ -3002,6 +3867,8 @@ namespace Coordinator
                     continue;
                 if (fc.airAaThreshold >= 0 && friendlyAntiAirCapital >= fc.airAaThreshold)
                     continue;
+                if (fc.subAntiSubThreshold >= 0 && effNaval.antiSubCapital >= fc.subAntiSubThreshold)
+                    continue;
                 if (fc.rawExcess > maxCounterRisk)
                     maxCounterRisk = fc.rawExcess;
             }
@@ -3064,7 +3931,8 @@ namespace Coordinator
                                  std::int32_t friendlyIndirectCount,
                                  std::int32_t friendlyCapperCount, bool commitClaims,
                                  MilliFunds friendlyAntiAirCapital,
-                                 std::span<const std::int32_t> threatStopTurns) const
+                                 std::span<const std::int32_t> threatStopTurns,
+                                 const NavalState * navalState) const
     {
         const MilliFunds effAntiAirCap =
             friendlyAntiAirCapital >= 0 ? friendlyAntiAirCapital : m_input.friendlyAntiAirCapital;
@@ -3111,15 +3979,22 @@ namespace Coordinator
         CombatEvalResult combatRes = evaluateCombatGain(
             siteIdx, tmplIdx, spawnTurn, coverage, friendlyDirectCapital, friendlyDirectVehicles,
             friendlyCombatCount, screens.additionalBodies, friendlyIndirectCount, effAntiAirCap,
-            threatStopTurns);
+            threatStopTurns, navalState);
         out.combatGain = combatRes.gain;
         out.arrivalTurns = combatRes.firstFireTurn;
         out.claimedCoverage = std::move(combatRes.claimedCoverage);
         out.screenGain = evaluateScreenGain(
             siteIdx, tmplIdx, spawnTurn, friendlyDirectCapital, friendlyDirectVehicles,
             friendlyIndirectCount, screens.additionalBodies + screens.assignedVehicles);
-        // Conserve single-unit action economy: each unit performs one primary role (capture, combat, or screen).
-        out.utility = std::max({out.capperGain, out.combatGain, out.screenGain});
+        std::vector<std::int32_t> transportClaims;
+        if (tmpl.isTransporter && tmpl.loadingPlace > 0)
+        {
+            transportClaims = claimedTurns;
+            out.transportGain = evaluateTransportGain(
+                siteIdx, tmplIdx, spawnTurn, friendlyCapperCount, transportClaims);
+        }
+        // Conserve single-unit action economy: each unit performs one primary role (capture, combat, screen, or transport).
+        out.utility = std::max({out.capperGain, out.combatGain, out.screenGain, out.transportGain});
 
         const auto & site = m_input.sites[static_cast<std::size_t>(siteIdx)];
         if (site.owner == OwnerSign::Ours &&
@@ -3240,6 +4115,7 @@ namespace Coordinator
                 {
                     out.survivingCapital = 0;
                     out.screenGain = 0;
+                    out.transportGain = 0;
                     const MilliFunds holdCredit = (anyCapperReaches && !unspentCapperFree) ? oneTurnSiteHoldValue : 0;
                     out.capperGain = 0;
                     out.combatGain = 0;
@@ -3251,7 +4127,8 @@ namespace Coordinator
                     out.capperGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.capperGain) * frac));
                     out.combatGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.combatGain) * frac));
                     out.screenGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.screenGain) * frac));
-                    const MilliFunds bestRole = std::max({out.capperGain, out.combatGain, out.screenGain});
+                    out.transportGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.transportGain) * frac));
+                    const MilliFunds bestRole = std::max({out.capperGain, out.combatGain, out.screenGain, out.transportGain});
                     const MilliFunds holdCredit = anyCapperReaches ? oneTurnSiteHoldValue : 0;
                     const MilliFunds idleCost = (!tmpl.hasWeapons && !tmpl.canCapture && bestRole <= 0)
                         ? tmpl.cost
@@ -3261,7 +4138,7 @@ namespace Coordinator
             }
         }
         // Only the selected surviving role reserves the opportunities it was paid for.
-        const MilliFunds roleValue = std::max({out.capperGain, out.combatGain, out.screenGain});
+        const MilliFunds roleValue = std::max({out.capperGain, out.combatGain, out.screenGain, out.transportGain});
         if (roleValue > 0 && out.survivingCapital > 0)
         {
             if (out.capperGain == roleValue)
@@ -3269,6 +4146,12 @@ namespace Coordinator
                 out.role = ProductionRole::Capture;
                 if (commitClaims)
                     claimedTurns = std::move(captureClaims);
+            }
+            else if (out.transportGain == roleValue)
+            {
+                out.role = ProductionRole::Transport;
+                if (commitClaims)
+                    claimedTurns = std::move(transportClaims);
             }
             else if (out.combatGain == roleValue)
                 out.role = ProductionRole::Combat;
@@ -3288,7 +4171,8 @@ namespace Coordinator
                                         std::int32_t friendlyIndirectCount,
                                         std::int32_t friendlyCapperCount,
                                         MilliFunds friendlyAntiAirCapital,
-                                        std::span<const std::int32_t> threatStopTurns) const
+                                        std::span<const std::int32_t> threatStopTurns,
+                                        const NavalState * navalState) const
     {
         const auto & site = m_input.sites[static_cast<std::size_t>(siteIdx)];
         std::vector<CandidateScore> scored;
@@ -3303,7 +4187,7 @@ namespace Coordinator
                 siteIdx, ti, spawnTurn, coverage, claimedTurns, friendlyDirectCapital,
                 friendlyDirectVehicles, friendlyCombatCount, screens,
                 friendlyIndirectCount, friendlyCapperCount, false, friendlyAntiAirCapital,
-                threatStopTurns);
+                threatStopTurns, navalState);
             if (sc.utility > 0)
                 scored.push_back(sc);
         }
@@ -3349,12 +4233,26 @@ namespace Coordinator
             ++state.combatCount;
             if (templateAntiAirCapable(sc.templateIndex))
                 state.antiAirCapital += sc.survivingCapital;
-            if (isDirectVehicle)
+            if (templateAntiSubCapable(sc.templateIndex))
+                state.naval.antiSubCapital += sc.survivingCapital;
+            if ((tmpl.unitType & GameEnums::UnitType_Naval) != 0)
+            {
+                if (tmpl.canMoveAndFire && !tmpl.canCapture)
+                {
+                    state.naval.directCapital += sc.survivingCapital;
+                    ++state.naval.directCount;
+                }
+                else if (!tmpl.canMoveAndFire && tmpl.maxRange > 1)
+                {
+                    ++state.naval.indirectCount;
+                }
+            }
+            else if (isDirectVehicle)
             {
                 state.directCapital += sc.survivingCapital;
                 ++state.directVehicles;
             }
-            else if (!tmpl.canMoveAndFire && tmpl.maxRange > 1 && (tmpl.unitType & GameEnums::UnitType_Naval) == 0)
+            else if (!tmpl.canMoveAndFire && tmpl.maxRange > 1)
                 ++state.indirectCount;
         }
     }
@@ -3364,7 +4262,7 @@ namespace Coordinator
         return scoreSiteTemplate(site, ti, wave, state.coverage, state.claims, state.directCapital,
                                  state.directVehicles, state.combatCount, state.screens,
                                  state.indirectCount, state.capperCount, commit, state.antiAirCapital,
-                                 state.threatStopTurns);
+                                 state.threatStopTurns, &state.naval);
     }
 
     [[gnu::noinline]] UnifiedProductionModel::GreedyTurnOutcome UnifiedProductionModel::evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
@@ -3378,16 +4276,18 @@ namespace Coordinator
                                            std::int32_t friendlyCapperCount,
                                            MilliFunds friendlyAntiAirCapital,
                                            bool trySeeds,
-                                           std::vector<std::int32_t> threatStopTurns) const
+                                           std::vector<std::int32_t> threatStopTurns,
+                                           std::optional<NavalState> navalState) const
     {
         if (threatStopTurns.size() != m_input.enemies.size())
             threatStopTurns.assign(m_input.enemies.size(), m_input.horizonTurns);
         const MilliFunds initAntiAir =
             friendlyAntiAirCapital >= 0 ? friendlyAntiAirCapital : m_input.friendlyAntiAirCapital;
+        const NavalState initNaval = navalState.has_value() ? *navalState : initialNavalState();
         GreedyTurnOutcome emptyOut{0, std::max<MilliFunds>(0, budget), coverage, claimedTurns,
                                    friendlyDirectCapital, friendlyDirectVehicles, friendlyCombatCount,
                                    screens, friendlyIndirectCount, friendlyCapperCount, initAntiAir,
-                                   threatStopTurns};
+                                   threatStopTurns, initNaval};
         if (siteIndices.empty() || budget <= 0)
             return emptyOut;
         // Pre-score initial state once across all sites/templates so both greedy packs and Pareto seeds reuse it.
@@ -3410,7 +4310,7 @@ namespace Coordinator
                     siteIdx, ti, spawnTurn, coverage, scratchClaims, friendlyDirectCapital,
                     friendlyDirectVehicles, friendlyCombatCount, screens,
                     friendlyIndirectCount, friendlyCapperCount, false, initAntiAir,
-                    threatStopTurns);
+                    threatStopTurns, &initNaval);
                 if (sc.utility > 0)
                     initScores[s].push_back(sc);
             }
@@ -3440,6 +4340,7 @@ namespace Coordinator
             out.capperCount = friendlyCapperCount;
             out.antiAirCapital = initAntiAir;
             out.threatStopTurns = threatStopTurns;
+            out.naval = initNaval;
             std::vector<std::uint8_t> used(siteIndices.size(), 0);
             if (forcedSite >= 0 && forcedTmpl >= 0)
             {
@@ -3454,12 +4355,13 @@ namespace Coordinator
                 }
                 if (cachedForced == nullptr || cachedForced->cost > out.remainingFunds || cachedForced->utility <= 0)
                     return emptyOut;
-                if (m_input.templates[static_cast<std::size_t>(forcedTmpl)].canCapture)
+                if (m_input.templates[static_cast<std::size_t>(forcedTmpl)].canCapture ||
+                    m_input.templates[static_cast<std::size_t>(forcedTmpl)].isTransporter)
                 {
                     const auto sc = scoreSiteTemplate(
                         siteIndices[static_cast<std::size_t>(forcedSite)], forcedTmpl, spawnTurn, out.coverage,
                         out.claims, out.directCapital, out.directVehicles, out.combatCount, out.screens,
-                        out.indirectCount, out.capperCount, true, out.antiAirCapital, out.threatStopTurns);
+                        out.indirectCount, out.capperCount, true, out.antiAirCapital, out.threatStopTurns, &out.naval);
                     if (sc.cost > out.remainingFunds || sc.utility <= 0)
                         return emptyOut;
                     advancePurchase(out, sc);
@@ -3511,7 +4413,7 @@ namespace Coordinator
                         const auto sc = scoreSiteTemplate(
                             siteIdx, ti, spawnTurn, out.coverage, out.claims, out.directCapital,
                             out.directVehicles, out.combatCount, out.screens, out.indirectCount,
-                            out.capperCount, false, out.antiAirCapital, out.threatStopTurns);
+                            out.capperCount, false, out.antiAirCapital, out.threatStopTurns, &out.naval);
                         if (sc.utility <= 0)
                             continue;
                         const double eff = packByRawUtility
@@ -3535,12 +4437,13 @@ namespace Coordinator
                     topTmpl = bestCand.templateIndex;
                 }
                 firstPick = false;
-                if (m_input.templates[static_cast<std::size_t>(bestCand.templateIndex)].canCapture)
+                if (m_input.templates[static_cast<std::size_t>(bestCand.templateIndex)].canCapture ||
+                    m_input.templates[static_cast<std::size_t>(bestCand.templateIndex)].isTransporter)
                 {
                     const auto committed = scoreSiteTemplate(
                         siteIndices[static_cast<std::size_t>(bestS)], bestCand.templateIndex, spawnTurn, out.coverage,
                         out.claims, out.directCapital, out.directVehicles, out.combatCount, out.screens,
-                        out.indirectCount, out.capperCount, true, out.antiAirCapital, out.threatStopTurns);
+                        out.indirectCount, out.capperCount, true, out.antiAirCapital, out.threatStopTurns, &out.naval);
                     advancePurchase(out, committed);
                 }
                 else
@@ -3706,7 +4609,8 @@ namespace Coordinator
                                 std::int32_t friendlyCapperCount,
                                 MilliFunds friendlyAntiAirCapital,
                                 std::int32_t startWave,
-                                const std::vector<std::int32_t> & threatStopTurns) const
+                                const std::vector<std::int32_t> & threatStopTurns,
+                                std::optional<NavalState> navalState) const
     {
         if (allOwnSites.empty() || startWave <= 0 ||
             startWave > UNIFIED_PROD_FUTURE_WAVES || startWave >= m_input.horizonTurns - 1)
@@ -3717,6 +4621,7 @@ namespace Coordinator
         const MilliFunds waveFunds = std::max<MilliFunds>(0, tomorrowFunds);
         const MilliFunds initAntiAir =
             friendlyAntiAirCapital >= 0 ? friendlyAntiAirCapital : m_input.friendlyAntiAirCapital;
+        const NavalState initNaval = navalState.has_value() ? *navalState : initialNavalState();
         TomorrowCacheKey cacheKey;
         cacheKey.startWave = startWave;
         cacheKey.siteCount = static_cast<std::int32_t>(allOwnSites.size());
@@ -3731,6 +4636,7 @@ namespace Coordinator
         cacheKey.indirectCount = friendlyIndirectCount;
         cacheKey.capperCount = 0;
         cacheKey.antiAirCapital = initAntiAir;
+        cacheKey.naval = initNaval;
         cacheKey.quantizedCoverage.reserve(coverage.size());
         for (const double c : coverage)
             cacheKey.quantizedCoverage.push_back(static_cast<std::int32_t>(std::llround(c * UNIFIED_PROD_COVERAGE_CACHE_SCALE)));
@@ -3752,11 +4658,11 @@ namespace Coordinator
                   allOwnSites, waveFunds, startWave, coverage, claimedTurns,
                   friendlyDirectCapital, friendlyDirectVehicles, friendlyCombatCount,
                   screens, friendlyIndirectCount, friendlyCapperCount, initAntiAir,
-                  startWave == 1, initStopTurns)
+                  startWave == 1, initStopTurns, initNaval)
             : GreedyTurnOutcome{0, 0, coverage, claimedTurns, friendlyDirectCapital,
                                 friendlyDirectVehicles, friendlyCombatCount, screens,
                                 friendlyIndirectCount, friendlyCapperCount, initAntiAir,
-                                initStopTurns};
+                                initStopTurns, initNaval};
         MilliFunds totalFuture = out.utility;
         const std::int32_t nextWave = startWave + 1;
         if (nextWave < m_input.horizonTurns - 1)
@@ -3774,7 +4680,7 @@ namespace Coordinator
                         allOwnSites, nextFunds, out.coverage, out.claims,
                         out.directCapital, out.directVehicles, out.combatCount,
                         out.screens, out.indirectCount, out.capperCount, out.antiAirCapital,
-                        nextWave, out.threatStopTurns);
+                        nextWave, out.threatStopTurns, out.naval);
                 }
                 else if (out.remainingFunds > 0 && nextFunds > 0)
                 {
@@ -3795,7 +4701,8 @@ namespace Coordinator
         return {0, funds, coverage, claims, m_input.friendlyDirectCapital, effectiveDirectVehicles(),
                 m_input.friendlyCombatUnitCount, initialScreens(), m_input.friendlyIndirectCount,
                 m_input.friendlyCapperCount, m_input.friendlyAntiAirCapital,
-                std::vector<std::int32_t>(m_input.enemies.size(), m_input.horizonTurns)};
+                std::vector<std::int32_t>(m_input.enemies.size(), m_input.horizonTurns),
+                initialNavalState()};
     }
 
     MilliFunds UnifiedProductionModel::tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state) const
@@ -3804,14 +4711,14 @@ namespace Coordinator
             std::max<MilliFunds>(0, state.remainingFunds + scheduledIncomeForWave(1, state.claims) - m_input.nextTurnRepairBill),
             state.coverage, state.claims, state.directCapital, state.directVehicles, state.combatCount,
             state.screens, state.indirectCount, state.capperCount, state.antiAirCapital,
-            1, state.threatStopTurns);
+            1, state.threatStopTurns, state.naval);
     }
 
     ProductionBuildOrder UnifiedProductionModel::purchaseOrder(int site, const CandidateScore & sc) const
     {
         return {.tile = m_input.sites[site].tile, .unitId = m_input.templates[sc.templateIndex].unitId,
                 .templateIndex = sc.templateIndex, .cost = sc.cost, .survivingCapital = sc.survivingCapital, .utility = sc.utility,
-                .capperGain = sc.capperGain, .combatGain = sc.combatGain, .arrivalTurns = sc.arrivalTurns};
+                .capperGain = sc.capperGain, .combatGain = sc.combatGain, .transportGain = sc.transportGain, .arrivalTurns = sc.arrivalTurns};
     }
 
     bool UnifiedProductionModel::affordableSearchFits(std::span<const int> sites, MilliFunds funds) const
@@ -3948,7 +4855,7 @@ namespace Coordinator
                         site, ti, 0, state.coverage, scratchClaims, state.directCapital,
                         state.directVehicles, state.combatCount, state.screens,
                         state.indirectCount, state.capperCount, false, state.antiAirCapital,
-                        state.threatStopTurns);
+                        state.threatStopTurns, &state.naval);
                     if (sc.utility > 0)
                         scored.push_back(sc);
                 }
@@ -3960,7 +4867,8 @@ namespace Coordinator
                         m_input.templates[ti].cost <= 0 || m_input.templates[ti].cost > state.remainingFunds)
                         continue;
                     auto next = state;
-                    if (m_input.templates[static_cast<std::size_t>(ti)].canCapture)
+                    if (m_input.templates[static_cast<std::size_t>(ti)].canCapture ||
+                        m_input.templates[static_cast<std::size_t>(ti)].isTransporter)
                     {
                         const auto sc = quotePurchase(site, ti, 0, next, true);
                         if (sc.utility <= 0) continue;
@@ -4033,7 +4941,7 @@ namespace Coordinator
             return paretoTemplatesForSite(
                 sites[pos], budget, 0, state.coverage, state.claims, state.directCapital,
                 state.directVehicles, state.combatCount, state.screens, state.indirectCount,
-                state.capperCount, state.antiAirCapital, state.threatStopTurns);
+                state.capperCount, state.antiAirCapital, state.threatStopTurns, &state.naval);
         };
         struct Addition { std::size_t pos; int ti; double key; MilliFunds utility; };
         const auto pack = [&](Assignment choices, bool byRaw) {

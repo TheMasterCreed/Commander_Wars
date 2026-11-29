@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -123,9 +124,29 @@ private:
     bool tryExecuteUnifiedUnitSpecialActions();
     spGameAction maybeUpgradeMoveToJoinOrStealth(const Coordinator::PlannedAction & planned,
                                                 const spGameAction & baseAction) const;
+    void updateStealthMemory(const Coordinator::BattlefieldKnowledge & knowledge);
+    Coordinator::MilliFunds rememberedEnemySubCapital() const;
+
+    struct RememberedStealthEnemy
+    {
+        qint32 engineUnitId{Coordinator::NO_UNIT};
+        QString unitId;
+        qint32 ownerId{Coordinator::NO_OWNER};
+        Coordinator::TilePoint lastSeenTile{Coordinator::INVALID_TILE};
+        qint32 lastSeenDay{0};
+        qint32 lastSeenHp{Coordinator::UNIT_HP_STEPS};
+        qint32 lastSeenFuel{0};
+        qint32 movementPoints{0};
+        qint32 unitType{0};
+        Coordinator::MilliFunds cost{0};
+        qint32 stealthDailyFuel{1};
+        std::vector<Coordinator::TilePoint> beliefTiles;
+    };
+    std::map<qint32, RememberedStealthEnemy> m_stealthMemory;
+    std::set<qint32> m_visibleEnemyUnitIdsAtPlanStart;
 
     Coordinator::BattlefieldKnowledge m_dayStartKnowledge;
-    Coordinator::MobilityFieldCache m_mobilityFields;
+    mutable Coordinator::MobilityFieldCache m_mobilityFields;
     Coordinator::AttackOpportunityField m_attackOpportunities;
     std::vector<Coordinator::PropertyFacts> m_properties;
     Coordinator::PropertyStockField m_propertyStock;

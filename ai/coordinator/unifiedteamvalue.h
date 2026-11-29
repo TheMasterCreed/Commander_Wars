@@ -33,6 +33,7 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_STOCK_TUNE_ROUNDS = 40;
     inline constexpr std::int32_t UNIFIED_CITY_REPAIR_STEPS = 2;
     inline constexpr std::int32_t UNIFIED_UNREACHABLE_COST = std::numeric_limits<std::int32_t>::max() / 4;
+    inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_CAP = 10'000;
     inline constexpr std::size_t UNIFIED_OPEN_SITE_MASK_BITS = 64;
     inline constexpr double UNIFIED_HP_STEPS_DOUBLE = 10.0;
     inline constexpr std::size_t UNIFIED_MAX_FRONT_ANCHORS = 3;
@@ -118,6 +119,11 @@ namespace Coordinator
         std::vector<int> usedFriendlies;
         std::map<int, TilePoint> friendlyNextPos;
         std::vector<int> deterredShooters;
+        std::vector<int> deterredCapShooters;
+        std::map<int, MilliFunds> deterredF1NetByShooter;
+        std::map<int, MilliFunds> deterredE0RealizedByShooter;
+        std::map<int, int> deterredRetaliatorByShooter;
+        std::map<int, TilePoint> deterredRetDestByShooter;
         std::map<int, double> executedEnemyAfterF1;
         std::vector<int> executedUsedFriendlies;
         std::map<int, TilePoint> executedFriendlyNextPos;
@@ -152,6 +158,10 @@ namespace Coordinator
         int unownedFactoryPathDistance(int ki, TilePoint dest) const;
 
         int combatObjectivePathDistance(int ki, TilePoint dest) const;
+
+        int transportObjectivePathDistance(int ki, TilePoint dest, bool assumeLoaded = false) const;
+
+        bool hasFriendlyTransports() const { return !m_friendlyTransports.empty(); }
 
         int gridTileDistance(int gridId, TilePoint from, TilePoint goal, bool allowAdjacent = false) const;
 
@@ -275,6 +285,8 @@ namespace Coordinator
 
         MilliFunds testRepairValue(const ReplyPassEvaluation & eval) const;
 
+        MilliFunds testTransportContinuationValue(const ReplyPassEvaluation & eval) const;
+
         MilliFunds testForwardBoardCoverageValue(const ReplyPassEvaluation & eval) const;
 
         bool testIsJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR) const;
@@ -376,6 +388,13 @@ namespace Coordinator
         MilliFunds computeRepairValue(const ReplyPassEvaluation & eval,
                                       std::span<const int> vacateKills = {},
                                       std::span<const int> deterredShooters = {}) const;
+
+        void precomputeTransportFerry();
+
+        // Pure Section 13 multi-modal ferry continuation value (MilliFunds, gamma = 1, MobilityCostGrid).
+        MilliFunds computeTransportContinuationValue(const ReplyPassEvaluation & eval,
+                                                     std::span<const int> vacateKills = {},
+                                                     std::span<const int> deterredShooters = {}) const;
 
         // Prices conserved repair-pad and repair-fund capital on zero-production predeployed maps.
         MilliFunds computeZeroFactoryRepairPropertyValue(const ReplyPassEvaluation & eval,
@@ -489,6 +508,45 @@ namespace Coordinator
         std::vector<TilePoint> m_enemyCapperFactories;
         std::vector<TilePoint> m_friendlyFactories;
         std::vector<TilePoint> m_friendlyRepairSites;
+        struct FerryPropertyEntry
+        {
+            TilePoint tile{INVALID_TILE};
+            MilliFunds oneTurnSwing{0};
+            MilliFunds strategicBonus{0};
+            int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
+        };
+        struct FerryDropOption
+        {
+            TilePoint dropTile{INVALID_TILE};
+            TilePoint unloadTile{INVALID_TILE};
+            int passengerGridId{-1};
+            bool forCapper{true};
+            std::vector<std::pair<int, int>> propWalkCosts;
+            int minEnemyWalkCost{UNIFIED_UNREACHABLE_COST};
+            MilliFunds maxEnemyCapAtDrop{0};
+            std::vector<std::int32_t> trDistToDrop;
+        };
+        struct FerryEmbarkOption
+        {
+            TilePoint embarkTile{INVALID_TILE};
+            int passengerGridId{-1};
+            int bestDropIdx{-1};
+            int sailCostToBestDrop{UNIFIED_UNREACHABLE_COST};
+            std::vector<std::int32_t> trDistToEmbark;
+            std::vector<std::int32_t> pDistToEmbark;
+        };
+        struct FriendlyTransportPlanInfo
+        {
+            int trKi{NO_UNIT};
+            int trGridId{-1};
+            int trMove{1};
+            int loadingPlace{0};
+            std::vector<FerryDropOption> drops;
+            std::vector<FerryEmbarkOption> embarks;
+        };
+        std::vector<FerryPropertyEntry> m_ferryProperties;
+        std::vector<FriendlyTransportPlanInfo> m_friendlyTransports;
+        int m_ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
         bool m_zeroFactoryRepairMode{false};
         std::vector<OwnCapturableProperty> m_ownCapturableProperties;
         std::vector<ForwardEnemySummary> m_forwardEnemies;

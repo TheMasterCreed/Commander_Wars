@@ -72,6 +72,8 @@ namespace Coordinator
         // attack target tile or capture building tile
         TilePoint target{INVALID_TILE};
         std::int32_t targetUnitId{NO_UNIT};
+        // loaded cargo slot index for ACTION_UNLOAD (-1 otherwise)
+        std::int32_t cargoSlot{-1};
         // section 13.1 lexicographic action value
         TerminalValue marginalValue{};
         std::int32_t plannedDamageSteps{0};
@@ -375,19 +377,27 @@ namespace Coordinator
             return tileClaimant(m_captureClaims, buildingTile);
         }
 
-        ReservationResult claimService(std::int32_t actionIndex, std::int32_t partnerUnitId)
+        ReservationResult claimService(std::int32_t actionIndex, std::int32_t partnerUnitId, std::int32_t capacity = 1)
         {
-            if (!hasAction(actionIndex) || partnerUnitId == NO_UNIT)
+            if (!hasAction(actionIndex) || partnerUnitId == NO_UNIT || capacity <= 0)
             {
                 return ReservationResult::Invalid;
             }
-            const std::size_t slot = findService(partnerUnitId);
-            if (slot < m_serviceClaims.size())
+            std::int32_t used = 0;
+            for (const ServiceClaim & claim : m_serviceClaims)
             {
-                if (m_serviceClaims[slot].actionIndex == actionIndex)
+                if (claim.partnerUnitId != partnerUnitId)
+                {
+                    continue;
+                }
+                if (claim.actionIndex == actionIndex)
                 {
                     return ReservationResult::Granted;
                 }
+                ++used;
+            }
+            if (used >= capacity)
+            {
                 return ReservationResult::Conflict;
             }
             m_serviceClaims.push_back(ServiceClaim{partnerUnitId, actionIndex});
@@ -578,17 +588,15 @@ namespace Coordinator
         std::vector<VacateConflict> addVacateEdges(std::span<const OccupancyEntry> occupancy)
         {
             std::vector<VacateConflict> conflicts;
-            for (std::int32_t index = 0; index < actionCount(); ++index)
-            {
-                const PlannedAction & mover = action(index);
-                if (!isLiveState(mover.state) || !isMovingBundle(mover.kind))
+            const auto checkTileVacate = [&](std::int32_t index, const PlannedAction & mover, TilePoint tile) {
+                if (tile == INVALID_TILE)
                 {
-                    continue;
+                    return;
                 }
-                const std::int32_t occupantUnit = occupantAt(occupancy, mover.destination);
+                const std::int32_t occupantUnit = occupantAt(occupancy, tile);
                 if (occupantUnit == NO_UNIT || occupantUnit == mover.unitId)
                 {
-                    continue;
+                    return;
                 }
                 const std::int32_t occupantAction = liveActionOfUnit(occupantUnit);
                 if (occupantAction == NO_ACTION)
@@ -603,17 +611,42 @@ namespace Coordinator
                                 addEdge(killerAction, index, PlanEdgeKind::Wallbreak);
                             }
                         }
-                        continue;
+                        return;
                     }
                     conflicts.push_back(VacateConflict{index, occupantUnit, occupantAction});
-                    continue;
+                    return;
                 }
-                if (!vacatesTile(action(occupantAction), mover.destination))
+                if (!vacatesTile(action(occupantAction), tile))
                 {
                     conflicts.push_back(VacateConflict{index, occupantUnit, occupantAction});
+                    return;
+                }
+                if (!hasEdge(occupantAction, index))
+                {
+                    addEdge(occupantAction, index, PlanEdgeKind::Vacate);
+                }
+            };
+            for (std::int32_t index = 0; index < actionCount(); ++index)
+            {
+                const PlannedAction & mover = action(index);
+                if (!isLiveState(mover.state))
+                {
                     continue;
                 }
-                addEdge(occupantAction, index, PlanEdgeKind::Vacate);
+                const bool isUnload = (mover.kind == PlanBundleKind::Service || mover.kind == PlanBundleKind::MoveAndService) &&
+                    mover.cargoSlot >= 0;
+                if (!isMovingBundle(mover.kind) && !isUnload)
+                {
+                    continue;
+                }
+                if (isMovingBundle(mover.kind) || (isUnload && mover.kind == PlanBundleKind::MoveAndService))
+                {
+                    checkTileVacate(index, mover, mover.destination);
+                }
+                if (isUnload && mover.target != INVALID_TILE && mover.target != mover.destination)
+                {
+                    checkTileVacate(index, mover, mover.target);
+                }
             }
             return conflicts;
         }
@@ -770,7 +803,8 @@ namespace Coordinator
 
         static bool vacatesTile(const PlannedAction & occupant, TilePoint occupiedTile)
         {
-            return isMovingBundle(occupant.kind) && occupant.destination != occupiedTile;
+            return (isMovingBundle(occupant.kind) || occupant.kind == PlanBundleKind::MoveAndService) &&
+                   occupant.destination != occupiedTile;
         }
 
         static std::size_t findTile(const std::vector<TileClaim> & claims, TilePoint tile)

@@ -218,6 +218,9 @@ namespace
                                    std::vector<Coordinator::CandidateBundle> & result);
         void addCaptureCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
                                   std::vector<Coordinator::CandidateBundle> & result);
+        void addTransportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
+                                    UnitPathFindingSystem & pfs,
+                                    std::vector<Coordinator::CandidateBundle> & result);
         std::shared_ptr<const Coordinator::SurvivorWeaponFacts> survivorWeapon(int actorIndex);
         std::shared_ptr<const Coordinator::SurvivorWeaponFacts> m_survivorWeapon;
         const Coordinator::PropertyFacts* propertyAt(const TilePoint & tile) const;
@@ -1080,6 +1083,291 @@ namespace
         }
     }
 
+    void CandidateBuilder::addTransportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
+                                                  UnitPathFindingSystem & pfs,
+                                                  std::vector<Coordinator::CandidateBundle> & result)
+    {
+        if (actor.pUnit == nullptr)
+        {
+            return;
+        }
+        const QStringList actionList = actor.pUnit->getActionList();
+        const QString actorUnitId = actor.pUnit->getUnitID();
+
+        // 1. ACTION_LOAD onto reachable friendly transports with free slots.
+        if (actor.pUnit->getLoadedUnitCount() == 0 && actionList.contains(QLatin1String(CoreAI::ACTION_LOAD)))
+        {
+            for (const QPoint & node : pfs.getAllNodePointsFast(actor.movementPoints + NODE_COST_BOUND_MARGIN))
+            {
+                const TilePoint dest{node.x(), node.y()};
+                if (dest == actor.tile || !m_context.map.onMap(dest.x, dest.y))
+                {
+                    continue;
+                }
+                Terrain* pTerrain = m_context.map.getTerrain(dest.x, dest.y);
+                Unit* pTransport = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
+                if (pTransport == nullptr || pTransport == actor.pUnit ||
+                    pTransport->getOwner() != &m_context.player ||
+                    pTransport->getLoadingPlace() <= pTransport->getLoadedUnitCount() ||
+                    !pTransport->getTransportUnits().contains(actorUnitId))
+                {
+                    continue;
+                }
+                const std::int32_t transportKi = m_context.knowledge.unitIndexAt(dest.x, dest.y);
+                if (transportKi == Coordinator::NO_UNIT || transportKi == actor.unitIndex)
+                {
+                    continue;
+                }
+                const std::vector<QPoint> enginePath = pfs.getPathFast(dest.x, dest.y);
+                if (enginePath.empty())
+                {
+                    continue;
+                }
+                const qint32 costs = pfs.getCosts(enginePath);
+                spGameAction pLoadAction = MemoryManagement::create<GameAction>(CoreAI::ACTION_LOAD, &m_context.map);
+                pLoadAction->setTarget(QPoint(actor.tile.x, actor.tile.y));
+                pLoadAction->setMovepath(enginePath, costs);
+                if (!pLoadAction->canBePerformed(CoreAI::ACTION_LOAD, EMPTY_FIELD_ACTION, &m_context.player))
+                {
+                    continue;
+                }
+                MoveOption opt;
+                opt.destination = dest;
+                opt.path = Coordinator::pathFromEngineOrder(enginePath);
+                opt.enginePath = enginePath;
+                opt.costs = costs;
+                const std::int32_t trHp = std::max<std::int32_t>(1, pTransport->getHpRounded());
+                const Coordinator::ServiceFacts loadFacts{
+                    .partnerUnitId = transportKi,
+                    .partnerReplacementCost = replacementCost(transportKi, *pTransport),
+                    .partnerHpStepsBefore = trHp,
+                    .partnerHpStepsAfter = trHp,
+                    .serviceKind = Coordinator::ServiceActionKind::Load,
+                    .transportSlotsAvailable = std::max<std::int32_t>(
+                        1, pTransport->getLoadingPlace() - pTransport->getLoadedUnitCount()),
+                };
+                Coordinator::CandidateBundle candidate = makeCandidate(actor, opt, actor.hpSteps, VictimOverride{});
+                candidate.bundle.components.push_back(Coordinator::serviceComponent(loadFacts));
+                addCandidate(std::move(candidate), result);
+            }
+        }
+
+        // 2. ACTION_UNLOAD for loaded transports reaching legal drop tiles.
+        const qint32 loadedCount = actor.pUnit->getLoadedUnitCount();
+        if (loadedCount > 0 && actionList.contains(QLatin1String(CoreAI::ACTION_UNLOAD)))
+        {
+            std::vector<std::int32_t> cargoKnowledgeIndices;
+            const auto & kUnits = m_context.knowledge.units();
+            for (std::size_t ki = 0; ki < kUnits.size(); ++ki)
+            {
+                if (kUnits[ki].carrier == actor.unitIndex)
+                {
+                    cargoKnowledgeIndices.push_back(static_cast<std::int32_t>(ki));
+                }
+            }
+            for (const MoveOption & option : options)
+            {
+                spGameAction pUnloadAction =
+                    MemoryManagement::create<GameAction>(CoreAI::ACTION_UNLOAD, &m_context.map);
+                pUnloadAction->setTarget(QPoint(actor.tile.x, actor.tile.y));
+                pUnloadAction->setMovepath(option.enginePath, option.costs);
+                if (!pUnloadAction->canBePerformed(CoreAI::ACTION_UNLOAD, EMPTY_FIELD_ACTION, &m_context.player))
+                {
+                    continue;
+                }
+                for (qint32 slot = 0; slot < loadedCount; ++slot)
+                {
+                    Unit* pCargo = actor.pUnit->getLoadedUnit(slot);
+                    if (pCargo == nullptr)
+                    {
+                        continue;
+                    }
+                    if (pCargo->getBaseMovementCosts(
+                            option.destination.x, option.destination.y,
+                            option.destination.x, option.destination.y) <= 0)
+                    {
+                        continue;
+                    }
+                    const std::int32_t cargoKi =
+                        static_cast<std::size_t>(slot) < cargoKnowledgeIndices.size()
+                            ? cargoKnowledgeIndices[static_cast<std::size_t>(slot)]
+                            : Coordinator::NO_UNIT;
+                    const std::int32_t cargoHp = std::max<std::int32_t>(1, pCargo->getHpRounded());
+                    const Coordinator::MilliFunds cargoCost =
+                        Coordinator::toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
+                    for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                    {
+                        const Coordinator::StepVector step = Coordinator::entryStep(dir);
+                        const TilePoint adj{option.destination.x + step.dx, option.destination.y + step.dy};
+                        if (!m_context.map.onMap(adj.x, adj.y))
+                        {
+                            continue;
+                        }
+                        Terrain* pAdjTerrain = m_context.map.getTerrain(adj.x, adj.y);
+                        if (pAdjTerrain == nullptr)
+                        {
+                            continue;
+                        }
+                        Unit* pAdjUnit = pAdjTerrain->getUnit();
+                        if (pAdjUnit != nullptr && pAdjUnit != actor.pUnit &&
+                            !pAdjUnit->isStealthed(&m_context.player))
+                        {
+                            continue;
+                        }
+                        if (pCargo->getBaseMovementCosts(
+                                adj.x, adj.y, option.destination.x, option.destination.y) <= 0)
+                        {
+                            continue;
+                        }
+                        const Coordinator::ServiceFacts unloadFacts{
+                            .partnerUnitId = actor.unitIndex,
+                            .partnerReplacementCost = cargoCost,
+                            .partnerHpStepsBefore = cargoHp,
+                            .partnerHpStepsAfter = cargoHp,
+                            .serviceKind = Coordinator::ServiceActionKind::Unload,
+                            .unloadTile = adj,
+                            .cargoSlot = slot,
+                            .cargoKnowledgeIndex = cargoKi,
+                        };
+                        Coordinator::CandidateBundle candidate =
+                            makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
+                        candidate.bundle.components.push_back(Coordinator::serviceComponent(unloadFacts));
+                        addCandidate(std::move(candidate), result);
+                    }
+                }
+            }
+        }
+
+        // 2b. Conditional ACTION_UNLOAD for unmoved compatible passengers that can ACTION_LOAD into this transport this turn.
+        const qint32 loadingPlace = actor.pUnit->getLoadingPlace();
+        if (loadingPlace > loadedCount && actionList.contains(QLatin1String(CoreAI::ACTION_UNLOAD)))
+        {
+            const QStringList allowedCargo = actor.pUnit->getTransportUnits();
+            const QString actorUnitId = actor.pUnit->getUnitID();
+            const bool navalBridgeBan = actorUnitId == QStringLiteral("LANDER") ||
+                                        actorUnitId == QStringLiteral("BLACK_BOAT") ||
+                                        actorUnitId == QStringLiteral("CANNONBOAT");
+            const auto & kUnits = m_context.knowledge.units();
+            const qint32 actorOwnerId = m_context.player.getPlayerID();
+            for (std::size_t pKi = 0; pKi < kUnits.size(); ++pKi)
+            {
+                const auto & ku = kUnits[pKi];
+                if (ku.carrier != Coordinator::KnownUnit::NO_CARRIER || ku.ownerId != actorOwnerId ||
+                    ku.hasMoved || ku.hpRounded <= 0 || !allowedCargo.contains(ku.unitId))
+                {
+                    continue;
+                }
+                if (static_cast<std::int32_t>(pKi) == actor.unitIndex)
+                {
+                    continue;
+                }
+                Terrain* pPassTerrain = m_context.map.onMap(ku.x, ku.y)
+                    ? m_context.map.getTerrain(ku.x, ku.y) : nullptr;
+                Unit* pPass = pPassTerrain != nullptr ? pPassTerrain->getUnit() : nullptr;
+                if (pPass == nullptr || pPass == actor.pUnit || pPass->getHasMoved())
+                {
+                    continue;
+                }
+                if (!pPass->getActionList().contains(QLatin1String(CoreAI::ACTION_LOAD)))
+                {
+                    continue;
+                }
+                UnitPathFindingSystem passPfs(&m_context.map, pPass, &m_context.player);
+                passPfs.explore();
+                const auto passPath = passPfs.getPathFast(actor.tile.x, actor.tile.y);
+                if (passPath.empty())
+                {
+                    continue;
+                }
+                spGameAction pLoadCheck = MemoryManagement::create<GameAction>(CoreAI::ACTION_LOAD, &m_context.map);
+                pLoadCheck->setTarget(QPoint(ku.x, ku.y));
+                pLoadCheck->setMovepath(passPath, passPfs.getCosts(passPath));
+                if (!pLoadCheck->canBePerformed(CoreAI::ACTION_LOAD, EMPTY_FIELD_ACTION, &m_context.player))
+                {
+                    continue;
+                }
+                const std::int32_t passHp = std::max<std::int32_t>(1, pPass->getHpRounded());
+                const Coordinator::MilliFunds passCost =
+                    Coordinator::toMilliFunds(std::max<qint32>(0, pPass->getUnitCosts()));
+                // Keep one conditional Unload per unique unloadTile (highest terrain defense for the transport).
+                std::map<std::pair<std::int32_t, std::int32_t>, std::pair<qint32, const MoveOption*>> bestDropByUnloadTile;
+                for (const MoveOption & option : options)
+                {
+                    Terrain* pDestTerrain = m_context.map.getTerrain(option.destination.x, option.destination.y);
+                    if (pDestTerrain == nullptr)
+                    {
+                        continue;
+                    }
+                    if (navalBridgeBan)
+                    {
+                        const QString tid = pDestTerrain->getID();
+                        if (tid == QStringLiteral("BRIDGE") || tid == QStringLiteral("BRIDGE1") ||
+                            tid == QStringLiteral("BRIDGE2"))
+                        {
+                            continue;
+                        }
+                    }
+                    if (pPass->getBaseMovementCosts(
+                            option.destination.x, option.destination.y,
+                            option.destination.x, option.destination.y) <= 0)
+                    {
+                        continue;
+                    }
+                    const qint32 destStars = pDestTerrain->getDefense(actor.pUnit);
+                    for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                    {
+                        const Coordinator::StepVector step = Coordinator::entryStep(dir);
+                        const TilePoint adj{option.destination.x + step.dx, option.destination.y + step.dy};
+                        if (!m_context.map.onMap(adj.x, adj.y))
+                        {
+                            continue;
+                        }
+                        Terrain* pAdjTerrain = m_context.map.getTerrain(adj.x, adj.y);
+                        if (pAdjTerrain == nullptr)
+                        {
+                            continue;
+                        }
+                        Unit* pAdjUnit = pAdjTerrain->getUnit();
+                        if (pAdjUnit != nullptr && pAdjUnit != actor.pUnit && pAdjUnit != pPass &&
+                            !pAdjUnit->isStealthed(&m_context.player))
+                        {
+                            continue;
+                        }
+                        if (pPass->getBaseMovementCosts(
+                                adj.x, adj.y, option.destination.x, option.destination.y) <= 0)
+                        {
+                            continue;
+                        }
+                        const std::pair<std::int32_t, std::int32_t> adjKey{adj.x, adj.y};
+                        const auto it = bestDropByUnloadTile.find(adjKey);
+                        if (it == bestDropByUnloadTile.end() || destStars > it->second.first)
+                        {
+                            bestDropByUnloadTile[adjKey] = {destStars, &option};
+                        }
+                    }
+                }
+                for (const auto & [adjKey, bestOpt] : bestDropByUnloadTile)
+                {
+                    const TilePoint adj{adjKey.first, adjKey.second};
+                    const Coordinator::ServiceFacts unloadFacts{
+                        .partnerUnitId = static_cast<std::int32_t>(pKi),
+                        .partnerReplacementCost = passCost,
+                        .partnerHpStepsBefore = passHp,
+                        .partnerHpStepsAfter = passHp,
+                        .serviceKind = Coordinator::ServiceActionKind::Unload,
+                        .unloadTile = adj,
+                        .cargoSlot = loadedCount,
+                        .cargoKnowledgeIndex = static_cast<std::int32_t>(pKi),
+                    };
+                    Coordinator::CandidateBundle candidate =
+                        makeCandidate(actor, *bestOpt.second, actor.hpSteps, VictimOverride{});
+                    candidate.bundle.components.push_back(Coordinator::serviceComponent(unloadFacts));
+                    addCandidate(std::move(candidate), result);
+                }
+            }
+        }
+    }
+
     std::vector<Coordinator::CandidateBundle> CandidateBuilder::build(std::int32_t actorUnitIndex,
                                                                       std::optional<std::size_t> & todayCount)
     {
@@ -1128,6 +1416,7 @@ namespace
                 addPositionalCandidates(actor, options, candidates);
                 addFireCandidates(actor, options, candidates);
                 addCaptureCandidates(actor, options, candidates);
+                addTransportCandidates(actor, options, pfs, candidates);
             },
             // The master enforces the prior occupant's departure and the engine revalidates the order live.
             [&](std::vector<Coordinator::CandidateBundle> & candidates)

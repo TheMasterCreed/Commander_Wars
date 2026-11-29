@@ -18,5 +18,6 @@ namespace Coordinator
         GameMap & map, Player & player, const BattlefieldKnowledge & knowledge,
         MobilityFieldCache & mobilityFields, DamageOracle & oracle,
         std::span<const PropertyFacts> properties, const PropertyStockField & stockField,
-        bool computeEnemyBlockDenial = true);
+        bool computeEnemyBlockDenial = true,
+        MilliFunds rememberedEnemySubCapital = 0);
 }

@@ -163,8 +163,27 @@ namespace
                (hook.value.isNull() || hook.value.kind()==GuardedScriptValueKind::Undefined)))ordinaryFiringOrder.insert(type);
         }
         work-=ruleWork.stats().spent();
-        for (const KnownUnit &unit : knowledge.units())
+        terrain->transporterRefresh =
+            map.getGameRules() == nullptr || map.getGameRules()->getTransporterRefresh();
+        const auto sumNestedCargoCapital = [](auto && self, const Unit * u) -> MilliFunds {
+            if (u == nullptr)
+                return 0;
+            MilliFunds totalCargo = 0;
+            for (qint32 c = 0; c < u->getLoadedUnitCount(); ++c)
+            {
+                if (const Unit * cargo = u->getLoadedUnit(c))
+                {
+                    totalCargo += (toMilliFunds(std::max<qint32>(0, cargo->getUnitCosts())) *
+                                   std::max<qint32>(1, cargo->getHpRounded())) / UNIT_HP_STEPS;
+                    totalCargo += self(self, cargo);
+                }
+            }
+            return totalCargo;
+        };
+        std::vector<Unit *> liveUnits(knowledge.units().size(), nullptr);
+        for (std::size_t ki = 0; ki < knowledge.units().size(); ++ki)
         {
+            const KnownUnit &unit = knowledge.units()[ki];
             CombatPawn pawn{{unit.x, unit.y},
                             unit.carrier == KnownUnit::NO_CARRIER && unit.hpRounded > 0,
                             knowledge.relation(unit.ownerId) == Relation::Enemy,
@@ -173,9 +192,11 @@ namespace
                             unit.movementPoints};
             pawn.capper = unit.canCapture;
             pawn.carrying = unit.canCapture && unit.capturePoints > 0;
+            pawn.carrierKnowledgeIndex = unit.carrier;
             if (pawn.present)
             {
                 auto *live = map.getTerrain(unit.x, unit.y)->getUnit();
+                liveUnits[ki] = live;
                 const auto untrimmed=static_cast<std::int64_t>(live->getBaseMovementPoints())+
                     live->getBonusMovementpoints(QPoint(unit.x,unit.y));
                 pawn.movementBeforeFuel=static_cast<int>(std::clamp<std::int64_t>(untrimmed,0,std::numeric_limits<int>::max()));
@@ -185,9 +206,51 @@ namespace
                     owner->getCO(1) || live->getUnitRank()!=GameEnums::UnitRank_None;
                 pawn.realHp = live->getHp();
                 pawn.hasNativeWeapon = !live->getWeapon1ID().isEmpty() || !live->getWeapon2ID().isEmpty();
-                pawn.transportCapacity=live->getLoadingPlace()>0;
-                const auto supportActions=live->getActionList();
-                pawn.supportsUnits=std::any_of(supportActions.begin(),supportActions.end(),[](const QString &action){return action.startsWith(QStringLiteral("ACTION_SUPPORT"));});
+                pawn.unitType = live->getUnitType();
+                pawn.fuel = live->getFuel();
+                pawn.maxFuel = live->getMaxFuel();
+                pawn.isStealthed = live->isStatusStealthed();
+                Player * pObserver = map.getPlayer(knowledge.observerId());
+                const bool hideEnemyCargo = pawn.enemy && pObserver != nullptr && live->getTransportHidden(pObserver);
+                pawn.loadingPlace = live->getLoadingPlace();
+                pawn.loadedUnitCount = hideEnemyCargo ? 0 : live->getLoadedUnitCount();
+                pawn.transportCapacity = pawn.loadingPlace > 0;
+                const auto supportActions = live->getActionList();
+                pawn.supportsUnits = std::any_of(supportActions.begin(), supportActions.end(), [](const QString &action) {
+                    return action.startsWith(QStringLiteral("ACTION_SUPPORT"));
+                });
+                pawn.canStealth = supportActions.contains(QStringLiteral("ACTION_STEALTH"));
+                constexpr qint32 HELICOPTER_MAX_BASE_MOVE = 6;
+                constexpr qint32 HELICOPTER_DAILY_FUEL = 2;
+                constexpr qint32 PLANE_DAILY_FUEL = 5;
+                constexpr qint32 NAVAL_DAILY_FUEL = 1;
+                constexpr qint32 SUB_STEALTH_EXTRA_FUEL = 4;
+                constexpr qint32 AIR_STEALTH_EXTRA_FUEL = 3;
+                if (pawn.maxFuel > 0)
+                {
+                    qint32 baseDaily = 0;
+                    qint32 stealthExtra = 0;
+                    if ((pawn.unitType & GameEnums::UnitType_Naval) != 0)
+                    {
+                        baseDaily = NAVAL_DAILY_FUEL;
+                        stealthExtra = SUB_STEALTH_EXTRA_FUEL;
+                    }
+                    else if ((pawn.unitType & GameEnums::UnitType_Air) != 0)
+                    {
+                        baseDaily = live->getBaseMovementPoints() <= HELICOPTER_MAX_BASE_MOVE
+                            ? HELICOPTER_DAILY_FUEL : PLANE_DAILY_FUEL;
+                        stealthExtra = AIR_STEALTH_EXTRA_FUEL;
+                    }
+                    else if (pawn.canStealth)
+                    {
+                        stealthExtra = AIR_STEALTH_EXTRA_FUEL;
+                    }
+                    const qint32 mod = baseDaily > 0
+                        ? live->getFuelCostModifier(QPoint(unit.x, unit.y), baseDaily) : 0;
+                    pawn.stealthFuelExtra = stealthExtra;
+                    pawn.dailyFuelCost = std::max<qint32>(0, baseDaily + mod + (pawn.isStealthed ? stealthExtra : 0));
+                }
+                pawn.loadedCargoCost = hideEnemyCargo ? 0 : sumNestedCargoCapital(sumNestedCargoCapital, live);
                 pawn.ammoByWeapon = {live->getMaxAmmo1() < 0 ? -1 : live->getAmmo1(),
                                      live->getMaxAmmo2() < 0 ? -1 : live->getAmmo2()};
                 pawn.replacementCost = toMilliFunds(live->getUnitCosts());
@@ -196,6 +259,42 @@ namespace
                     pawn.availableShots = live->getAmmo1();
                 if (!live->getWeapon2ID().isEmpty() && live->getMaxAmmo2() > 0 && live->hasAmmo2())
                     pawn.availableShots = std::min(pawn.availableShots, live->getAmmo2());
+            }
+            else if (unit.carrier != KnownUnit::NO_CARRIER && unit.hpRounded > 0 &&
+                     unit.carrier >= 0 && unit.carrier < static_cast<int>(terrain->units.size()))
+            {
+                const qint32 slotIdx = static_cast<qint32>(
+                    terrain->units[static_cast<std::size_t>(unit.carrier)].loadedCargoKis.size());
+                terrain->units[static_cast<std::size_t>(unit.carrier)].loadedCargoKis.push_back(static_cast<std::int32_t>(ki));
+                pawn.cargoSlotIndex = slotIdx;
+                Unit * pCarrier = liveUnits[static_cast<std::size_t>(unit.carrier)];
+                if (pCarrier != nullptr && slotIdx >= 0 && slotIdx < pCarrier->getLoadedUnitCount())
+                {
+                    if (Unit * pCargo = pCarrier->getLoadedUnit(slotIdx))
+                    {
+                        liveUnits[ki] = pCargo;
+                        pawn.engineUnitId = pCargo->getUniqueID();
+                        pawn.realHp = pCargo->getHp();
+                        pawn.capper = pCargo->canCapture();
+                        pawn.hasNativeWeapon = !pCargo->getWeapon1ID().isEmpty() || !pCargo->getWeapon2ID().isEmpty();
+                        pawn.unitType = pCargo->getUnitType();
+                        pawn.movement = std::max<qint32>(0, pCargo->getBaseMovementPoints());
+                        pawn.replacementCost = toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
+                        pawn.cargoHasMoved = pCargo->getHasMoved();
+                        pawn.loadingPlace = pCargo->getLoadingPlace();
+                        pawn.loadedUnitCount = pCargo->getLoadedUnitCount();
+                        pawn.transportCapacity = pawn.loadingPlace > 0;
+                        pawn.loadedCargoCost = sumNestedCargoCapital(sumNestedCargoCapital, pCargo);
+                        if (pawn.movement > 0 && pCargo->getOwner() != nullptr)
+                        {
+                            auto [entry, fresh] = profiles.try_emplace({unit.ownerId, unit.unitId}, terrain->grids.size());
+                            if (fresh)
+                                terrain->grids.push_back(mobility.grid(map, *pCargo->getOwner(), unit.unitId));
+                            pawn.travelGrid = entry->second;
+                            pawn.grid = entry->second;
+                        }
+                    }
+                }
             }
             const bool canRefreshWeapon = unit.ownerId == knowledge.observerId() && unit.hasMoved && pawn.hasNativeWeapon;
             if (pawn.present && (unit.movementPoints > 0 || unit.canCapture || unit.canFire || canRefreshWeapon))
@@ -208,7 +307,72 @@ namespace
             }
             terrain->units.push_back(pawn);
         }
-        auto live = [&map, &knowledge](int i) {
+        // Populate compatible passengers and engine-truthful load/unload terrain masks for friendly and enemy transports.
+        const std::size_t cellCount = static_cast<std::size_t>(terrain->width) * static_cast<std::size_t>(terrain->height);
+        for (int trKi = 0; trKi < static_cast<int>(terrain->units.size()); ++trKi)
+        {
+            auto & trPawn = terrain->units[static_cast<std::size_t>(trKi)];
+            if (!trPawn.present || !trPawn.transportCapacity || trPawn.loadingPlace <= 0)
+                continue;
+            const auto & trKu = knowledge.units()[static_cast<std::size_t>(trKi)];
+            Terrain * pTrTerrain = map.onMap(trKu.x, trKu.y) ? map.getTerrain(trKu.x, trKu.y) : nullptr;
+            Unit * pTr = pTrTerrain != nullptr ? pTrTerrain->getUnit() : nullptr;
+            if (pTr == nullptr)
+                continue;
+            const QStringList allowedCargo = pTr->getTransportUnits();
+            for (int pKi = 0; pKi < static_cast<int>(terrain->units.size()); ++pKi)
+            {
+                if (pKi == trKi || !terrain->units[static_cast<std::size_t>(pKi)].present ||
+                    terrain->units[static_cast<std::size_t>(pKi)].enemy != trPawn.enemy)
+                    continue;
+                if (knowledge.units()[static_cast<std::size_t>(pKi)].ownerId != trKu.ownerId)
+                    continue;
+                if (allowedCargo.contains(knowledge.units()[static_cast<std::size_t>(pKi)].unitId))
+                    trPawn.compatiblePassengerKis.push_back(pKi);
+            }
+            const bool isTransportPlane = trKu.unitId == QStringLiteral("TRANSPORTPLANE");
+            const bool isNavalTransport = (trPawn.unitType & GameEnums::UnitType_Naval) != 0;
+            if (isTransportPlane || isNavalTransport)
+            {
+                std::vector<std::uint8_t> loadMask(cellCount, 1);
+                std::vector<std::uint8_t> unloadMask(cellCount, 1);
+                for (int y = 0; y < terrain->height; ++y)
+                {
+                    for (int x = 0; x < terrain->width; ++x)
+                    {
+                        Terrain * pT = map.getTerrain(x, y);
+                        const QString tid = pT != nullptr ? pT->getID() : QString();
+                        const std::size_t cIdx = static_cast<std::size_t>(y) * static_cast<std::size_t>(terrain->width) +
+                                                 static_cast<std::size_t>(x);
+                        if (isTransportPlane)
+                        {
+                            const bool ok = tid == QStringLiteral("AIRPORT") ||
+                                            tid == QStringLiteral("TEMPORARY_AIRPORT") ||
+                                            tid == QStringLiteral("STREET") ||
+                                            tid == QStringLiteral("STREET1") ||
+                                            tid == QStringLiteral("SNOW_STREET") ||
+                                            tid == QStringLiteral("BRIDGE") ||
+                                            tid == QStringLiteral("BRIDGE1") ||
+                                            tid == QStringLiteral("BRIDGE2");
+                            loadMask[cIdx] = ok ? 1 : 0;
+                        }
+                        else if (isNavalTransport)
+                        {
+                            const bool isBridge = tid == QStringLiteral("BRIDGE") ||
+                                                  tid == QStringLiteral("BRIDGE1") ||
+                                                  tid == QStringLiteral("BRIDGE2");
+                            loadMask[cIdx] = isBridge ? 0 : 1;
+                            unloadMask[cIdx] = isBridge ? 0 : 1;
+                        }
+                    }
+                }
+                terrain->transportLoadTerrainMask.emplace(trKi, std::move(loadMask));
+                terrain->transportUnloadTerrainMask.emplace(trKi, std::move(unloadMask));
+            }
+        }
+        auto live = [&map, &knowledge, liveUnits](int i) {
+            if (i >= 0 && i < static_cast<int>(liveUnits.size()) && liveUnits[static_cast<std::size_t>(i)] != nullptr)
+                return liveUnits[static_cast<std::size_t>(i)];
             const auto &u = knowledge.units()[i];
             return map.getTerrain(u.x, u.y)->getUnit();
         };

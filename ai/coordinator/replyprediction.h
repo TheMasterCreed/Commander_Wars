@@ -131,6 +131,16 @@ namespace Coordinator
         prepareSurvivorReplies(own.chain, planReplyOccupancy(actions, board),
             [&](std::size_t index) { return actions[index].pCandidate->bundle.unitId; },
             [&](std::size_t index) -> PlanReplyEntry & { return resolved.entries[index]; }, targets);
+        for (std::size_t index = 0; index < actions.size(); ++index)
+        {
+            if (isTransportLoadBundle(actions[index].pCandidate->bundle))
+            {
+                resolved.entries[index].shooterSlots.clear();
+                resolved.entries[index].firingTiles.clear();
+                resolved.entries[index].shots.clear();
+                targets[index].shooters.clear();
+            }
+        }
         for (const PlanReplyEntry & entry : resolved.entries)
         {
             for (const std::size_t slot : entry.shooterSlots)

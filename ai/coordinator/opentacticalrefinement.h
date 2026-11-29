@@ -273,9 +273,11 @@ namespace Coordinator
             const int s = other.canonicalSlot;
             if (s == skipSlot || s < 0 || s >= static_cast<int>(team.size())) continue;
             const int idx = team[static_cast<std::size_t>(s)];
-            if (idx >= 0 && idx < static_cast<int>(other.candidates.size()) &&
-                other.candidates[static_cast<std::size_t>(idx)].destination == tile)
-                return true;
+            if (idx < 0 || idx >= static_cast<int>(other.candidates.size())) continue;
+            const auto & oc = other.candidates[static_cast<std::size_t>(idx)];
+            if (isTransportLoadBundle(oc.source.bundle)) continue;
+            if (oc.destination == tile) return true;
+            if (isTransportUnloadBundle(oc.source.bundle) && oc.target == tile) return true;
         }
         return false;
     }

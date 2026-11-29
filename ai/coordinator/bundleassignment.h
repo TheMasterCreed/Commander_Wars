@@ -291,6 +291,19 @@ namespace Coordinator
                 action.target = candidate.bundle.destination;
                 break;
             case ComponentKind::Service:
+                if (pComponent->service.serviceKind == ServiceActionKind::Load)
+                {
+                    const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
+                    action.actionId = QStringLiteral("ACTION_LOAD");
+                    action.targetUnitId = partner.engineUnitId;
+                    action.target = candidate.bundle.destination;
+                }
+                else if (pComponent->service.serviceKind == ServiceActionKind::Unload)
+                {
+                    action.actionId = QStringLiteral("ACTION_UNLOAD");
+                    action.target = pComponent->service.unloadTile;
+                    action.cargoSlot = pComponent->service.cargoSlot;
+                }
                 break;
         }
         return action;
@@ -300,6 +313,20 @@ namespace Coordinator
                                      const CandidateBundle & candidate)
     {
         const PlanBundleKind kind = planBundleKindOf(candidate.bundle);
+        const BundleComponent* pComponent = singleComponentOf(candidate.bundle);
+        if (pComponent != nullptr && pComponent->kind == ComponentKind::Service)
+        {
+            if (pComponent->service.serviceKind == ServiceActionKind::Load)
+            {
+                const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
+                return partner.engineUnitId != NO_UNIT && partner.tile != INVALID_TILE;
+            }
+            if (pComponent->service.serviceKind == ServiceActionKind::Unload)
+            {
+                return pComponent->service.cargoSlot >= 0 && pComponent->service.unloadTile != INVALID_TILE;
+            }
+            return false;
+        }
         if (planActionIdFor(actionIds, kind).isEmpty())
         {
             return false;
@@ -308,7 +335,6 @@ namespace Coordinator
         {
             return true;
         }
-        const BundleComponent* pComponent = singleComponentOf(candidate.bundle);
         if (pComponent == nullptr)
         {
             return false;
@@ -326,12 +352,19 @@ namespace Coordinator
                                       std::optional<std::int32_t> replayDamage = std::nullopt)
     {
         const PlannedAction & action = plan.action(actionIndex);
-        const ReservationResult destination = plan.claimDestination(actionIndex, action.destination);
-        if (destination != ReservationResult::Granted)
-        {
-            return destination;
-        }
         const BundleComponent* pComponent = singleComponentOf(candidate.bundle);
+        const bool isLoad = pComponent != nullptr && pComponent->kind == ComponentKind::Service &&
+            pComponent->service.serviceKind == ServiceActionKind::Load;
+        const bool isUnload = pComponent != nullptr && pComponent->kind == ComponentKind::Service &&
+            pComponent->service.serviceKind == ServiceActionKind::Unload;
+        if (!isLoad)
+        {
+            const ReservationResult destination = plan.claimDestination(actionIndex, action.destination);
+            if (destination != ReservationResult::Granted)
+            {
+                return destination;
+            }
+        }
         if (pComponent == nullptr)
         {
             return ReservationResult::Granted;
@@ -351,6 +384,19 @@ namespace Coordinator
             case ComponentKind::Capture:
                 return plan.claimCapture(actionIndex, action.destination);
             case ComponentKind::Service:
+                if (isLoad)
+                {
+                    return plan.claimService(
+                        actionIndex, action.targetUnitId, std::max<std::int32_t>(1, pComponent->service.transportSlotsAvailable));
+                }
+                if (isUnload)
+                {
+                    if (action.target == INVALID_TILE)
+                    {
+                        return ReservationResult::Invalid;
+                    }
+                    return plan.claimDestination(actionIndex, action.target);
+                }
                 break;
         }
         return ReservationResult::Invalid;

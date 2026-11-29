@@ -82,6 +82,42 @@ Coordinator::EngineActionBuildResult Coordinator::buildEngineAction(
     {
         return reject(EngineActionFailure::IllegalAction);
     }
+    if (planned.actionId == QStringLiteral("ACTION_UNLOAD"))
+    {
+        qint32 resolvedSlot = planned.cargoSlot;
+        if (planned.targetUnitId != NO_UNIT && planned.targetUnitId != pUnit->getUniqueID())
+        {
+            for (qint32 slot = 0; slot < pUnit->getLoadedUnitCount(); ++slot)
+            {
+                if (const Unit* pCargo = pUnit->getLoadedUnit(slot);
+                    pCargo != nullptr && pCargo->getUniqueID() == planned.targetUnitId)
+                {
+                    resolvedSlot = slot;
+                    break;
+                }
+            }
+        }
+        if (resolvedSlot < 0 || resolvedSlot >= pUnit->getLoadedUnitCount() ||
+            planned.target == INVALID_TILE || !map.onMap(planned.target.x, planned.target.y))
+        {
+            return reject(EngineActionFailure::TargetUnavailable);
+        }
+        pAction->writeDataString(QString::number(resolvedSlot));
+        pAction->setInputStep(pAction->getInputStep() + 1);
+        pAction->writeDataInt32(planned.target.x);
+        pAction->writeDataInt32(planned.target.y);
+        pAction->setInputStep(pAction->getInputStep() + 1);
+        if (!pAction->isFinalStep())
+        {
+            pAction->writeDataString(QStringLiteral("ACTION_WAIT"));
+            pAction->setInputStep(pAction->getInputStep() + 1);
+        }
+        if (!pAction->isFinalStep() || !pAction->canBePerformed())
+        {
+            return reject(EngineActionFailure::InvalidTargetStep);
+        }
+        return EngineActionBuildResult{std::move(pAction), EngineActionFailure::None};
+    }
     if (!isFireAction(planned.kind))
     {
         return EngineActionBuildResult{std::move(pAction), EngineActionFailure::None};

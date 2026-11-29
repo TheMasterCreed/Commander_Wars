@@ -246,6 +246,42 @@ namespace Coordinator
         out.bestTeam.assign(startingTeam.begin(), startingTeam.end());
         if (out.bestTeam.size() != problem.actors().size()) return out;
 
+        const auto conditionalUnloadPassKi = [](const MasterActor & trAct, const MasterCandidate & c) -> int {
+            const BundleComponent * comp = singleComponentOf(c.source.bundle);
+            if (comp != nullptr && comp->kind == ComponentKind::Service &&
+                comp->service.serviceKind == ServiceActionKind::Unload &&
+                comp->service.partnerUnitId != NO_UNIT &&
+                comp->service.partnerUnitId != trAct.knowledgeUnitIndex)
+                return comp->service.partnerUnitId;
+            return NO_UNIT;
+        };
+        const auto rawAllowedByPrior = std::move(allowedByPrior);
+        allowedByPrior = [&](const std::vector<int> & team) -> bool {
+            for (const auto & trAct : problem.actors())
+            {
+                const int ch = team[static_cast<std::size_t>(trAct.canonicalSlot)];
+                if (ch < 0 || ch >= static_cast<int>(trAct.candidates.size())) continue;
+                const int reqPassKi = conditionalUnloadPassKi(trAct, trAct.candidates[static_cast<std::size_t>(ch)]);
+                if (reqPassKi == NO_UNIT) continue;
+                bool passLoaded = false;
+                for (const auto & pAct : problem.actors())
+                {
+                    if (pAct.knowledgeUnitIndex != reqPassKi) continue;
+                    const int pCh = team[static_cast<std::size_t>(pAct.canonicalSlot)];
+                    if (pCh >= 0 && pCh < static_cast<int>(pAct.candidates.size()))
+                    {
+                        const auto & pCand = pAct.candidates[static_cast<std::size_t>(pCh)];
+                        if (isTransportLoadBundle(pCand.source.bundle) && pCand.targetUnitId == trAct.engineUnitId)
+                            passLoaded = true;
+                    }
+                    break;
+                }
+                if (!passLoaded)
+                    return false;
+            }
+            return rawAllowedByPrior(team);
+        };
+
         UnifiedTeamEvaluator evaluator(problem, knowledge, field, properties, local, actingBoard,
                                        replayTariff, work, std::move(hqRankFn), std::move(buildSlotsFn),
                                        productionModel);
@@ -510,8 +546,39 @@ namespace Coordinator
             {
                 if (opt == currentOpt || seen[static_cast<std::size_t>(opt)]) continue;
                 const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                if (!c.plannable || !breakthroughDepsMet(out.bestTeam, slot, c) ||
-                    openRefinementDestinationTaken(problem, out.bestTeam, slot, c.destination))
+                if (!c.plannable || !breakthroughDepsMet(out.bestTeam, slot, c))
+                    continue;
+                if (isTransportLoadBundle(c.source.bundle))
+                {
+                    addOpt(opt);
+                    continue;
+                }
+                if (isTransportUnloadBundle(c.source.bundle))
+                {
+                    const int reqPassKi = conditionalUnloadPassKi(member, c);
+                    if (reqPassKi != NO_UNIT)
+                    {
+                        bool passLoaded = false;
+                        for (const auto & pAct : problem.actors())
+                        {
+                            if (pAct.knowledgeUnitIndex != reqPassKi) continue;
+                            const int pCh = out.bestTeam[static_cast<std::size_t>(pAct.canonicalSlot)];
+                            if (pCh >= 0 && pCh < static_cast<int>(pAct.candidates.size()))
+                            {
+                                const auto & pCand = pAct.candidates[static_cast<std::size_t>(pCh)];
+                                if (isTransportLoadBundle(pCand.source.bundle) && pCand.targetUnitId == member.engineUnitId)
+                                    passLoaded = true;
+                            }
+                            break;
+                        }
+                        if (!passLoaded) continue;
+                    }
+                    if (!openRefinementDestinationTaken(problem, out.bestTeam, slot, c.destination) &&
+                        !openRefinementDestinationTaken(problem, out.bestTeam, slot, c.target))
+                        addOpt(opt);
+                    continue;
+                }
+                if (openRefinementDestinationTaken(problem, out.bestTeam, slot, c.destination))
                     continue;
                 if (c.capture.has_value())
                     addOpt(opt);
@@ -608,6 +675,16 @@ namespace Coordinator
                 else if (!actorEnemies.empty())
                 {
                     minDist = evaluator.enemyPathDistance(ki, c.destination);
+                }
+                if (minDist >= UNIFIED_UNREACHABLE_COST && evaluator.hasFriendlyTransports())
+                    minDist = evaluator.transportObjectivePathDistance(ki, c.destination);
+                if (ki >= 0 && ki < static_cast<int>(local.units.size()) &&
+                    local.units[static_cast<std::size_t>(ki)].transportCapacity &&
+                    evaluator.hasFriendlyTransports())
+                {
+                    const int trDist = evaluator.transportObjectivePathDistance(ki, c.destination);
+                    if (trDist < UNIFIED_UNREACHABLE_COST)
+                        minDist = trDist;
                 }
                 const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
                     ? local.defense(ki, c.destination).stars : 0;
@@ -1306,6 +1383,181 @@ namespace Coordinator
                 }
                 if (improvedPair)
                     ++out.pairImprovements;
+            }
+        }
+
+        // Coupled same-turn Load-and-Sail pass: pair passenger ACTION_LOAD with transport's best sail move.
+        if (evaluator.hasFriendlyTransports() && evaluator.evalCount() < maxEvals && work >= replayTariff)
+        {
+            static constexpr std::size_t MAX_TRANSPORT_SAIL_PARTNERS = 6;
+            for (const auto & passenger : problem.actors())
+            {
+                const int slotP = passenger.canonicalSlot;
+                if (!unifiedCanChangeSlot(problem, passenger)) continue;
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
+                for (int loadOpt = 0; loadOpt < static_cast<int>(passenger.candidates.size()); ++loadOpt)
+                {
+                    const auto & loadCand = passenger.candidates[static_cast<std::size_t>(loadOpt)];
+                    if (!loadCand.plannable || !isTransportLoadBundle(loadCand.source.bundle)) continue;
+                    const int trEngineId = loadCand.targetUnitId;
+                    int slotTr = -1;
+                    for (const auto & trAct : problem.actors())
+                    {
+                        if (trAct.engineUnitId == trEngineId && unifiedCanChangeSlot(problem, trAct))
+                        {
+                            slotTr = trAct.canonicalSlot;
+                            break;
+                        }
+                    }
+                    if (slotTr < 0) continue;
+                    const auto & trActor = problem.actors()[static_cast<std::size_t>(slotTr)];
+                    const int trKi = trActor.knowledgeUnitIndex;
+                    std::vector<std::pair<int, int>> sailOpts;
+                    std::vector<std::pair<int, int>> condUnloadOpts;
+                    std::vector<std::pair<int, int>> nestedLoadOpts;
+                    const int passKi = passenger.knowledgeUnitIndex;
+                    for (int optTr = 0; optTr < static_cast<int>(trActor.candidates.size()); ++optTr)
+                    {
+                        const auto & cTr = trActor.candidates[static_cast<std::size_t>(optTr)];
+                        if (!cTr.plannable) continue;
+                        if (isTransportLoadBundle(cTr.source.bundle))
+                        {
+                            nestedLoadOpts.emplace_back(optTr, cTr.targetUnitId);
+                            continue;
+                        }
+                        if (openRefinementDestinationTaken(problem, out.bestTeam, slotTr, cTr.destination)) continue;
+                        const int reqPassKi = conditionalUnloadPassKi(trActor, cTr);
+                        if (reqPassKi != NO_UNIT)
+                        {
+                            if (reqPassKi != passKi) continue;
+                            bool unloadTileTaken = false;
+                            for (const auto & other : problem.actors())
+                            {
+                                if (other.canonicalSlot == slotTr || other.canonicalSlot == slotP) continue;
+                                const int oCh = out.bestTeam[static_cast<std::size_t>(other.canonicalSlot)];
+                                if (oCh >= 0 && oCh < static_cast<int>(other.candidates.size()) &&
+                                    other.candidates[static_cast<std::size_t>(oCh)].destination == cTr.target)
+                                {
+                                    unloadTileTaken = true;
+                                    break;
+                                }
+                            }
+                            if (unloadTileTaken) continue;
+                            const int objDist = (passKi >= 0 && passKi < static_cast<int>(local.units.size()) &&
+                                                 local.units[static_cast<std::size_t>(passKi)].capper)
+                                ? evaluator.unownedPropertyPathDistance(passKi, cTr.target)
+                                : evaluator.enemyPathDistance(passKi, cTr.target);
+                            condUnloadOpts.emplace_back(objDist, optTr);
+                            continue;
+                        }
+                        const int dropDist = evaluator.transportObjectivePathDistance(trKi, cTr.destination, true);
+                        sailOpts.emplace_back(dropDist, optTr);
+                    }
+                    std::stable_sort(condUnloadOpts.begin(), condUnloadOpts.end(), [](const auto & a, const auto & b) {
+                        return a.first < b.first;
+                    });
+                    std::stable_sort(sailOpts.begin(), sailOpts.end(), [](const auto & a, const auto & b) {
+                        return a.first < b.first;
+                    });
+                    std::size_t triedCondUnload = 0;
+                    for (const auto & [uDist, optTr] : condUnloadOpts)
+                    {
+                        (void)uDist;
+                        if (triedCondUnload >= MAX_TRANSPORT_SAIL_PARTNERS ||
+                            evaluator.evalCount() >= maxEvals || work < replayTariff)
+                            break;
+                        ++triedCondUnload;
+                        std::vector<int> trial = out.bestTeam;
+                        trial[static_cast<std::size_t>(slotP)] = loadOpt;
+                        trial[static_cast<std::size_t>(slotTr)] = optTr;
+                        if (!allowedByPrior(trial)) continue;
+                        ReplyPassEvaluation econEval;
+                        const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval);
+                        if (score.strictlyBetterThan(out.bestScore))
+                        {
+                            out.bestTeam = std::move(trial);
+                            out.bestScore = score;
+                            bestEconEval = std::move(econEval);
+                            ++out.pairImprovements;
+                        }
+                    }
+                    std::size_t triedSail = 0;
+                    for (const auto & [distVal, optTr] : sailOpts)
+                    {
+                        (void)distVal;
+                        if (triedSail >= MAX_TRANSPORT_SAIL_PARTNERS ||
+                            evaluator.evalCount() >= maxEvals || work < replayTariff)
+                            break;
+                        ++triedSail;
+                        std::vector<int> trial = out.bestTeam;
+                        trial[static_cast<std::size_t>(slotP)] = loadOpt;
+                        trial[static_cast<std::size_t>(slotTr)] = optTr;
+                        if (!allowedByPrior(trial)) continue;
+                        ReplyPassEvaluation econEval;
+                        const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval);
+                        if (score.strictlyBetterThan(out.bestScore))
+                        {
+                            out.bestTeam = std::move(trial);
+                            out.bestScore = score;
+                            bestEconEval = std::move(econEval);
+                            ++out.pairImprovements;
+                        }
+                    }
+                    // 3-unit nested chain: passenger -> inner transport -> outer transport -> sail.
+                    for (const auto & [innerLoadOpt, outerEngineId] : nestedLoadOpts)
+                    {
+                        if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
+                        int slotOuter = -1;
+                        for (const auto & outAct : problem.actors())
+                        {
+                            if (outAct.engineUnitId == outerEngineId && outAct.canonicalSlot != slotP &&
+                                outAct.canonicalSlot != slotTr && unifiedCanChangeSlot(problem, outAct))
+                            {
+                                slotOuter = outAct.canonicalSlot;
+                                break;
+                            }
+                        }
+                        if (slotOuter < 0) continue;
+                        const auto & outerActor = problem.actors()[static_cast<std::size_t>(slotOuter)];
+                        const int outerKi = outerActor.knowledgeUnitIndex;
+                        std::vector<std::pair<int, int>> outerSailOpts;
+                        for (int optOut = 0; optOut < static_cast<int>(outerActor.candidates.size()); ++optOut)
+                        {
+                            const auto & cOut = outerActor.candidates[static_cast<std::size_t>(optOut)];
+                            if (!cOut.plannable || isTransportLoadBundle(cOut.source.bundle)) continue;
+                            if (openRefinementDestinationTaken(problem, out.bestTeam, slotOuter, cOut.destination)) continue;
+                            const int dropDist = evaluator.transportObjectivePathDistance(outerKi, cOut.destination, true);
+                            outerSailOpts.emplace_back(dropDist, optOut);
+                        }
+                        std::stable_sort(outerSailOpts.begin(), outerSailOpts.end(), [](const auto & a, const auto & b) {
+                            return a.first < b.first;
+                        });
+                        static constexpr std::size_t MAX_NESTED_OUTER_SAIL = 4;
+                        std::size_t triedOuter = 0;
+                        for (const auto & [oDist, optOut] : outerSailOpts)
+                        {
+                            (void)oDist;
+                            if (triedOuter >= MAX_NESTED_OUTER_SAIL ||
+                                evaluator.evalCount() >= maxEvals || work < replayTariff)
+                                break;
+                            ++triedOuter;
+                            std::vector<int> trial = out.bestTeam;
+                            trial[static_cast<std::size_t>(slotP)] = loadOpt;
+                            trial[static_cast<std::size_t>(slotTr)] = innerLoadOpt;
+                            trial[static_cast<std::size_t>(slotOuter)] = optOut;
+                            if (!allowedByPrior(trial)) continue;
+                            ReplyPassEvaluation econEval;
+                            const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval);
+                            if (score.strictlyBetterThan(out.bestScore))
+                            {
+                                out.bestTeam = std::move(trial);
+                                out.bestScore = score;
+                                bestEconEval = std::move(econEval);
+                                ++out.pairImprovements;
+                            }
+                        }
+                    }
+                }
             }
         }
 

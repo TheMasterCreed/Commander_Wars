@@ -58,6 +58,21 @@ namespace Coordinator
         int movementBeforeFuel{-1};
         bool transportCapacity{},supportsUnits{};
         bool hasNativeWeapon{};
+        std::int32_t unitType{0};
+        std::int32_t fuel{-1};
+        std::int32_t maxFuel{-1};
+        std::int32_t dailyFuelCost{0};
+        bool isStealthed{false};
+        bool canStealth{false};
+        std::int32_t stealthFuelExtra{0};
+        std::int32_t loadingPlace{0};
+        std::int32_t loadedUnitCount{0};
+        MilliFunds loadedCargoCost{0};
+        std::int32_t carrierKnowledgeIndex{NO_UNIT};
+        std::int32_t cargoSlotIndex{-1};
+        bool cargoHasMoved{false};
+        std::vector<std::int32_t> loadedCargoKis;
+        std::vector<std::int32_t> compatiblePassengerKis;
     };
 
     struct ProductionForecastBoard;
@@ -155,6 +170,10 @@ namespace Coordinator
         bool completeProductionMenu{};
         bool ordinaryCaptureInstallments{};
         bool terrainAwareFiringTile{false};
+        bool transporterRefresh{true};
+        // Non-bridge / valid load-unload terrain mask per unit (optional, empty means all enterable tiles allowed).
+        std::map<int, std::vector<std::uint8_t>> transportLoadTerrainMask;
+        std::map<int, std::vector<std::uint8_t>> transportUnloadTerrainMask;
         std::function<bool(int,int,std::int64_t&)> certifyRetainedWalkProfile;
         std::shared_ptr<const ScreenFireProfile> screenFire;
         std::shared_ptr<ScreenRuleDemand> screenDemand;
@@ -244,8 +263,16 @@ namespace Coordinator
             {
                 const auto &bundle = actions[i].pCandidate->bundle;
                 auto &pawn = m_units.at(bundle.unitId);
-                pawn.tile = bundle.destination;
-                pawn.present = resolved.targets[i].target.hp > 0;
+                if (isTransportLoadBundle(bundle))
+                {
+                    pawn.tile = bundle.destination;
+                    pawn.present = false;
+                }
+                else
+                {
+                    pawn.tile = bundle.destination;
+                    pawn.present = resolved.targets[i].target.hp > 0;
+                }
             }
             for (const auto &[index, damage] : resolved.own.chain.chain)
             {

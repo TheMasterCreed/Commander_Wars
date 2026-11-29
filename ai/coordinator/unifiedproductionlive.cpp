@@ -29,9 +29,11 @@ namespace Coordinator
         GameMap & map, Player & player, const BattlefieldKnowledge & knowledge,
         MobilityFieldCache & mobilityFields, DamageOracle & oracle,
         std::span<const PropertyFacts> properties, const PropertyStockField & stockField,
-        bool computeEnemyBlockDenial)
+        bool computeEnemyBlockDenial,
+        MilliFunds rememberedEnemySubCapital)
     {
         ProductionModelInput input;
+        input.enemySubCapital = std::max<MilliFunds>(0, rememberedEnemySubCapital);
         input.width = knowledge.width();
         input.height = knowledge.height();
         input.horizonTurns = stockField.horizonTurns() > 0 ? stockField.horizonTurns() : UNIFIED_PROD_DEFAULT_HORIZON;
@@ -222,10 +224,12 @@ namespace Coordinator
             tmpl.canCapture = probe.canCapture();
             tmpl.captureRate = tmpl.canCapture ? std::max<qint32>(0, probe.getCaptureRate(pos)) : 0;
             tmpl.hasWeapons = probe.hasWeapons();
-            tmpl.isTransporter = probe.getLoadingPlace() > 0;
+            tmpl.loadingPlace = probe.getLoadingPlace();
+            tmpl.isTransporter = tmpl.loadingPlace > 0;
+            tmpl.isStealthCapable = probe.getActionList().contains(QStringLiteral("ACTION_STEALTH"));
             tmpl.unitType = probe.getUnitType();
             tmpl.bypassesGroundDefense = (tmpl.unitType == GameEnums::UnitType_Air);
-            if (tmpl.movementPoints > 0 && (tmpl.canCapture || tmpl.hasWeapons))
+            if (tmpl.movementPoints > 0 && (tmpl.canCapture || tmpl.hasWeapons || tmpl.isTransporter))
             {
                 const int gridId = static_cast<int>(input.grids.size());
                 input.grids.push_back(mobilityFields.grid(map, player, unitId));
@@ -285,6 +289,60 @@ namespace Coordinator
             }
             siteEnemyOwnerId.push_back(site.owner == OwnerSign::Enemy ? prop.ownerId : NO_OWNER);
             input.sites.push_back(std::move(site));
+        }
+
+        // Populate exact transportable template lists and engine load/unload terrain masks for all transport templates.
+        const std::size_t liveMapCells = static_cast<std::size_t>(std::max<qint32>(0, input.width)) *
+                                         static_cast<std::size_t>(std::max<qint32>(0, input.height));
+        for (std::size_t ti = 0; ti < input.templates.size(); ++ti)
+        {
+            auto & tmpl = input.templates[ti];
+            if (!tmpl.isTransporter || tmpl.loadingPlace <= 0)
+                continue;
+            Unit probe(tmpl.unitId, &player, false, &map);
+            const QStringList cargoIds = probe.getTransportUnits();
+            for (const QString & cid : cargoIds)
+            {
+                if (const auto it = templateById.find(cid); it != templateById.end())
+                    tmpl.transportableTemplateIndices.push_back(it->second);
+            }
+            const bool isTransportPlane = tmpl.unitId == QStringLiteral("TRANSPORTPLANE");
+            const bool isNavalTransport = (tmpl.unitType & GameEnums::UnitType_Naval) != 0;
+            if ((isTransportPlane || isNavalTransport) && liveMapCells > 0)
+            {
+                tmpl.canLoadAtCell.assign(liveMapCells, 1);
+                tmpl.canUnloadAtCell.assign(liveMapCells, 1);
+                for (qint32 y = 0; y < input.height; ++y)
+                {
+                    for (qint32 x = 0; x < input.width; ++x)
+                    {
+                        Terrain * pT = map.getTerrain(x, y);
+                        const QString tid = pT != nullptr ? pT->getID() : QString();
+                        const std::size_t cIdx = static_cast<std::size_t>(y) * static_cast<std::size_t>(input.width) +
+                                                 static_cast<std::size_t>(x);
+                        if (isTransportPlane)
+                        {
+                            const bool ok = tid == QStringLiteral("AIRPORT") ||
+                                            tid == QStringLiteral("TEMPORARY_AIRPORT") ||
+                                            tid == QStringLiteral("STREET") ||
+                                            tid == QStringLiteral("STREET1") ||
+                                            tid == QStringLiteral("SNOW_STREET") ||
+                                            tid == QStringLiteral("BRIDGE") ||
+                                            tid == QStringLiteral("BRIDGE1") ||
+                                            tid == QStringLiteral("BRIDGE2");
+                            tmpl.canLoadAtCell[cIdx] = ok ? 1 : 0;
+                        }
+                        else if (isNavalTransport)
+                        {
+                            const bool isBridge = tid == QStringLiteral("BRIDGE") ||
+                                                  tid == QStringLiteral("BRIDGE1") ||
+                                                  tid == QStringLiteral("BRIDGE2");
+                            tmpl.canLoadAtCell[cIdx] = isBridge ? 0 : 1;
+                            tmpl.canUnloadAtCell[cIdx] = isBridge ? 0 : 1;
+                        }
+                    }
+                }
+            }
         }
 
         // Scale open-ended production horizon to actual MobilityCostGrid factory-to-property capper travel on large maps.
@@ -410,6 +468,47 @@ namespace Coordinator
                         if (known.canMoveAndFire && known.movementPoints > 0)
                             totalMobileCapperHp += std::max(0.0, static_cast<double>(pUnit->getHp()));
                     }
+                    const qint32 liveLoadPlace = pUnit->getLoadingPlace();
+                    const int unitTmplIdx = templateById.contains(known.unitId) ? templateById[known.unitId] : -1;
+                    if (liveLoadPlace > 0)
+                    {
+                        input.friendlyTransports.push_back(ProductionFriendlyTransport{
+                            .tile = {known.x, known.y},
+                            .templateIndex = unitTmplIdx,
+                            .loadingPlace = liveLoadPlace,
+                            .loadedCount = pUnit->getLoadedUnitCount(),
+                        });
+                    }
+                    else if (known.movementPoints > 0 && (known.canCapture || known.hasWeapons))
+                    {
+                        int pGridId = unitTmplIdx >= 0 ? input.templates[static_cast<std::size_t>(unitTmplIdx)].gridId : -1;
+                        if (pGridId < 0)
+                        {
+                            if (const auto git = gridByUnitId.find(known.unitId); git != gridByUnitId.end())
+                            {
+                                pGridId = git->second;
+                            }
+                            else
+                            {
+                                pGridId = static_cast<int>(input.grids.size());
+                                input.grids.push_back(mobilityFields.grid(map, player, known.unitId));
+                                gridByUnitId.emplace(known.unitId, pGridId);
+                            }
+                        }
+                        const MilliFunds pLiveCap = static_cast<MilliFunds>(std::llround(
+                            static_cast<double>(toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()))) *
+                            (std::max(0.0, static_cast<double>(pUnit->getHp())) / UNIFIED_PROD_FULL_HP)));
+                        input.friendlyPassengers.push_back(ProductionFriendlyPassenger{
+                            .tile = {known.x, known.y},
+                            .gridId = pGridId,
+                            .movementPoints = known.movementPoints,
+                            .canCapture = known.canCapture,
+                            .captureRate = known.canCapture ? std::max<qint32>(1, known.captureRate) : 0,
+                            .hasWeapons = known.hasWeapons,
+                            .liveCapital = pLiveCap,
+                            .templateIndex = unitTmplIdx,
+                        });
+                    }
                 }
                 if (known.hasWeapons)
                 {
@@ -418,10 +517,22 @@ namespace Coordinator
                         (std::max(0.0, static_cast<double>(pUnit->getHp())) / UNIFIED_PROD_FULL_HP)));
                     input.totalFriendlyCombatCapital += liveCap;
                     ++input.friendlyCombatUnitCount;
-                    // Keep local screen anchors own-army and non-naval so ocean ships or distant allies never inflate land screenGain.
-                    if (rel == Relation::Own && (pUnit->getUnitType() & GameEnums::UnitType_Naval) == 0)
+                    // Track ground and naval screen anchors separately so ocean ships never inflate land screenGain and vice versa.
+                    if (rel == Relation::Own)
                     {
-                        if (known.canMoveAndFire && !known.canCapture)
+                        if ((pUnit->getUnitType() & GameEnums::UnitType_Naval) != 0)
+                        {
+                            if (known.canMoveAndFire && !known.canCapture)
+                            {
+                                input.friendlyNavalDirectCapital += liveCap;
+                                ++input.friendlyNavalDirectCount;
+                            }
+                            else if (!known.canMoveAndFire && known.maxRange > 1)
+                            {
+                                ++input.friendlyNavalIndirectCount;
+                            }
+                        }
+                        else if (known.canMoveAndFire && !known.canCapture)
                         {
                             input.friendlyDirectCapital += liveCap;
                             ++input.friendlyDirectVehicleCount;
@@ -449,6 +560,7 @@ namespace Coordinator
             eu.captureRate = known.canCapture ? std::max<std::int32_t>(0, known.captureRate) : 0;
             eu.unitType = pUnit->getUnitType();
             eu.bypassesGroundScreen = (eu.unitType == GameEnums::UnitType_Air);
+            eu.isStealthCapable = pUnit->getActionList().contains(QStringLiteral("ACTION_STEALTH"));
             if (Terrain * pEnemyTerrain = map.getTerrain(known.x, known.y))
             {
                 eu.defenseStars = eu.bypassesGroundScreen ? 0 : std::max<qint32>(0, pEnemyTerrain->getBaseDefense());
@@ -488,11 +600,20 @@ namespace Coordinator
                 input.totalEnemyCombatCapital += liveCap;
                 if (eu.bypassesGroundScreen)
                     input.enemyAirCapital += liveCap;
-                if (known.canMoveAndFire && !eu.canCapture && !eu.bypassesGroundScreen &&
-                    (eu.unitType & GameEnums::UnitType_Naval) == 0)
+                if (eu.isStealthCapable && (eu.unitType & GameEnums::UnitType_Naval) != 0)
+                    input.enemySubCapital += liveCap;
+                if (known.canMoveAndFire && !eu.canCapture && !eu.bypassesGroundScreen)
                 {
-                    input.enemyDirectCapital += liveCap;
-                    ++input.enemyDirectCount;
+                    if ((eu.unitType & GameEnums::UnitType_Naval) != 0)
+                    {
+                        input.enemyNavalDirectCapital += liveCap;
+                        ++input.enemyNavalDirectCount;
+                    }
+                    else
+                    {
+                        input.enemyDirectCapital += liveCap;
+                        ++input.enemyDirectCount;
+                    }
                 }
                 ++liveEnemyByUnitType[eu.unitType];
             }
@@ -634,10 +755,12 @@ namespace Coordinator
                 tmpl.canCapture = probe->canCapture();
                 tmpl.captureRate = tmpl.canCapture ? std::max<qint32>(0, probe->getCaptureRate(pos)) : 0;
                 tmpl.hasWeapons = probe->hasWeapons();
-                tmpl.isTransporter = probe->getLoadingPlace() > 0;
+                tmpl.loadingPlace = probe->getLoadingPlace();
+                tmpl.isTransporter = tmpl.loadingPlace > 0;
+                tmpl.isStealthCapable = probe->getActionList().contains(QStringLiteral("ACTION_STEALTH"));
                 tmpl.unitType = probe->getUnitType();
                 tmpl.bypassesGroundDefense = (tmpl.unitType == GameEnums::UnitType_Air);
-                if (tmpl.movementPoints > 0 && (tmpl.canCapture || tmpl.hasWeapons))
+                if (tmpl.movementPoints > 0 && (tmpl.canCapture || tmpl.hasWeapons || tmpl.isTransporter))
                 {
                     const int gid = static_cast<int>(eInp.grids.size());
                     eInp.grids.push_back(mobilityFields.grid(map, *pEnemy, unitId));
@@ -1158,6 +1281,7 @@ namespace Coordinator
 
         // 4. Compute exact existing friendly coverage on each enemy unit, allocating specialized responders first.
         std::vector<Unit *> airProbeCheck;
+        std::vector<Unit *> subProbeCheck;
         std::vector<std::unique_ptr<Unit>> ownedAirProbes;
         for (const auto & tmpl : input.templates)
         {
@@ -1165,6 +1289,11 @@ namespace Coordinator
             {
                 ownedAirProbes.push_back(std::make_unique<Unit>(tmpl.unitId, &player, false, &map));
                 airProbeCheck.push_back(ownedAirProbes.back().get());
+            }
+            if (tmpl.isStealthCapable && (tmpl.unitType & GameEnums::UnitType_Naval) != 0 && tmpl.hasWeapons)
+            {
+                ownedAirProbes.push_back(std::make_unique<Unit>(tmpl.unitId, &player, false, &map));
+                subProbeCheck.push_back(ownedAirProbes.back().get());
             }
         }
         struct LiveFriendlyPlan
@@ -1183,15 +1312,23 @@ namespace Coordinator
             {
                 const qint32 minR = std::max<qint32>(1, known.minRange);
                 const qint32 maxR = std::max<qint32>(1, known.maxRange);
+                const MilliFunds fCost = toMilliFunds(std::max<qint32>(0, pFriendly->getUnitCosts()));
+                const MilliFunds fLiveCap = static_cast<MilliFunds>(
+                    std::llround(static_cast<double>(fCost) * (fHp / UNIFIED_PROD_FULL_HP)));
                 const bool countersAir = std::ranges::any_of(airProbeCheck, [&](Unit * pAir) {
                     const double d = oracle.baseDamageWithAmmo(*pFriendly, *pAir, minR, minR, maxR);
                     return (d / UNIFIED_PROD_HP_PERCENT_PER_STEP) * 2.0 >= UNIFIED_PROD_FULL_HP;
                 });
                 if (countersAir)
+                    input.friendlyAntiAirCapital += fLiveCap;
+                if (known.canMoveAndFire && (pFriendly->getUnitType() & GameEnums::UnitType_Naval) != 0)
                 {
-                    const MilliFunds fCost = toMilliFunds(std::max<qint32>(0, pFriendly->getUnitCosts()));
-                    input.friendlyAntiAirCapital += static_cast<MilliFunds>(
-                        std::llround(static_cast<double>(fCost) * (fHp / UNIFIED_PROD_FULL_HP)));
+                    const bool countersSub = std::ranges::any_of(subProbeCheck, [&](Unit * pSub) {
+                        const double d = oracle.baseDamageWithAmmo(*pFriendly, *pSub, minR, minR, maxR);
+                        return (d / UNIFIED_PROD_HP_PERCENT_PER_STEP) * 2.0 >= UNIFIED_PROD_FULL_HP;
+                    });
+                    if (countersSub)
+                        input.friendlyAntiSubCapital += fLiveCap;
                 }
             }
             std::size_t posTargets = 0;

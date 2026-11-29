@@ -163,7 +163,9 @@ namespace Coordinator
         {
             return std::any_of(bundle.components.begin(), bundle.components.end(), [&](const BundleComponent & part)
             {
-                return part.kind == ComponentKind::Service && part.service.partnerUnitId == bundle.unitId;
+                return part.kind == ComponentKind::Service &&
+                       part.service.serviceKind == ServiceActionKind::Repair &&
+                       part.service.partnerUnitId == bundle.unitId;
             });
         }
 
