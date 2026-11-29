@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <queue>
+#include <span>
 #include <vector>
 
 #include "ai/coordinator/coordinatorcommon.h"
@@ -32,6 +34,8 @@ namespace Coordinator
 
     constexpr std::int32_t IMPASSABLE_COST = -1;
     constexpr std::int32_t UNREACHABLE = -1;
+    constexpr std::int32_t DIAL_MAX_EDGE_COST = 32;
+    constexpr std::int32_t ACTIVATION_DIAL_MAX_MP = 32;
 
     struct StepVector
     {
@@ -113,6 +117,29 @@ namespace Coordinator
             return m_costs[index(x, y, direction)];
         }
 
+        std::int32_t uncheckedCost(std::size_t cellIndex, EntryDirection direction) const
+        {
+            return m_costs[cellIndex * ENTRY_DIRECTION_COUNT + static_cast<std::size_t>(direction)];
+        }
+
+        bool tileEnterable(std::int32_t x, std::int32_t y) const
+        {
+            if (!onGrid(x, y))
+            {
+                return false;
+            }
+            const std::size_t base = (static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) +
+                                      static_cast<std::size_t>(x)) * ENTRY_DIRECTION_COUNT;
+            for (std::size_t d = 0; d < ENTRY_DIRECTION_COUNT; ++d)
+            {
+                if (m_costs[base + d] != IMPASSABLE_COST)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         void setCost(std::int32_t x, std::int32_t y, EntryDirection direction, std::int32_t value)
         {
             if (onGrid(x, y))
@@ -127,12 +154,21 @@ namespace Coordinator
                     ++m_zeroCostCount;
                 }
                 slot = value;
+                if (value > m_maxCost)
+                {
+                    m_maxCost = value;
+                }
             }
         }
 
         bool hasZeroCost() const
         {
             return m_zeroCostCount > 0;
+        }
+
+        std::int32_t maxEdgeCost() const
+        {
+            return m_maxCost;
         }
 
         void setTileCost(std::int32_t x, std::int32_t y, std::int32_t value)
@@ -153,7 +189,10 @@ namespace Coordinator
             return grid;
         }
 
-        friend bool operator==(const MobilityCostGrid &, const MobilityCostGrid &) = default;
+        friend bool operator==(const MobilityCostGrid & lhs, const MobilityCostGrid & rhs)
+        {
+            return lhs.m_width == rhs.m_width && lhs.m_height == rhs.m_height && lhs.m_costs == rhs.m_costs;
+        }
 
     private:
         std::size_t index(std::int32_t x, std::int32_t y, EntryDirection direction) const
@@ -166,7 +205,312 @@ namespace Coordinator
         std::int32_t m_height{0};
         std::vector<std::int32_t> m_costs;
         std::int32_t m_zeroCostCount{0};
+        std::int32_t m_maxCost{0};
     };
+
+    inline std::vector<std::int32_t> computeForwardDistances(const MobilityCostGrid & grid, TilePoint origin)
+    {
+        const std::int32_t w = grid.width();
+        const std::int32_t h = grid.height();
+        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
+        if (!grid.onGrid(origin.x, origin.y))
+        {
+            return dist;
+        }
+        const std::int32_t originIdx = origin.y * w + origin.x;
+        dist[static_cast<std::size_t>(originIdx)] = 0;
+        if (grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST)
+        {
+            thread_local std::vector<std::vector<std::int32_t>> buckets;
+            const std::size_t numBuckets = static_cast<std::size_t>(std::max<std::int32_t>(0, grid.maxEdgeCost())) + 1;
+            if (buckets.size() < numBuckets)
+            {
+                buckets.resize(numBuckets);
+            }
+            for (std::size_t b = 0; b < numBuckets; ++b)
+            {
+                buckets[b].clear();
+            }
+            buckets[0].push_back(originIdx);
+            std::size_t remaining = 1;
+            std::int32_t curDist = 0;
+            std::size_t curBucket = 0;
+            while (remaining > 0)
+            {
+                while (buckets[curBucket].empty())
+                {
+                    ++curDist;
+                    if (++curBucket == numBuckets)
+                    {
+                        curBucket = 0;
+                    }
+                }
+                auto & bucket = buckets[curBucket];
+                for (std::size_t head = 0; head < bucket.size(); ++head)
+                {
+                    const std::int32_t curIdx = bucket[head];
+                    --remaining;
+                    if (curDist > dist[static_cast<std::size_t>(curIdx)])
+                    {
+                        continue;
+                    }
+                    const std::int32_t cx = curIdx % w;
+                    const std::int32_t cy = curIdx / w;
+                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                    {
+                        const StepVector step = entryStep(dir);
+                        const std::int32_t nx = cx + step.dx;
+                        const std::int32_t ny = cy + step.dy;
+                        if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+                        {
+                            continue;
+                        }
+                        const std::size_t nextIdx = static_cast<std::size_t>(ny * w + nx);
+                        const std::int32_t c = grid.uncheckedCost(nextIdx, dir);
+                        if (c < 0)
+                        {
+                            continue;
+                        }
+                        const std::int32_t nd = curDist + c;
+                        if (nd < dist[nextIdx])
+                        {
+                            dist[nextIdx] = nd;
+                            std::size_t nb = curBucket + static_cast<std::size_t>(c);
+                            if (nb >= numBuckets)
+                            {
+                                nb -= numBuckets;
+                            }
+                            buckets[nb].push_back(static_cast<std::int32_t>(nextIdx));
+                            ++remaining;
+                        }
+                    }
+                }
+                bucket.clear();
+            }
+            return dist;
+        }
+        using Node = std::pair<std::int32_t, std::int32_t>;
+        constexpr auto cmp = [](const Node & a, const Node & b) { return a.first > b.first; };
+        thread_local std::vector<Node> heap;
+        heap.clear();
+        heap.push_back({0, originIdx});
+        while (!heap.empty())
+        {
+            std::pop_heap(heap.begin(), heap.end(), cmp);
+            const auto [d, curIdx] = heap.back();
+            heap.pop_back();
+            if (d > dist[static_cast<std::size_t>(curIdx)])
+            {
+                continue;
+            }
+            const std::int32_t cx = curIdx % w;
+            const std::int32_t cy = curIdx / w;
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                const std::int32_t nx = cx + step.dx;
+                const std::int32_t ny = cy + step.dy;
+                if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+                {
+                    continue;
+                }
+                const std::size_t nextIdx = static_cast<std::size_t>(ny * w + nx);
+                const std::int32_t c = grid.uncheckedCost(nextIdx, dir);
+                if (c < 0)
+                {
+                    continue;
+                }
+                const std::int32_t nd = d + c;
+                if (nd < dist[nextIdx])
+                {
+                    dist[nextIdx] = nd;
+                    heap.push_back({nd, static_cast<std::int32_t>(nextIdx)});
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                }
+            }
+        }
+        return dist;
+    }
+
+    inline std::vector<std::int32_t> computeReverseDistances(const MobilityCostGrid & grid,
+                                                             std::span<const TilePoint> targets,
+                                                             std::int32_t minRange,
+                                                             std::int32_t maxRange)
+    {
+        const std::int32_t w = grid.width();
+        const std::int32_t h = grid.height();
+        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
+        if (targets.empty() || w <= 0 || h <= 0)
+        {
+            return dist;
+        }
+        const bool useDial = grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST;
+        thread_local std::vector<std::vector<std::int32_t>> buckets;
+        using Node = std::pair<std::int32_t, std::int32_t>;
+        constexpr auto cmp = [](const Node & a, const Node & b) { return a.first > b.first; };
+        thread_local std::vector<Node> heap;
+        std::size_t numBuckets = 1;
+        if (useDial)
+        {
+            numBuckets = static_cast<std::size_t>(std::max<std::int32_t>(0, grid.maxEdgeCost())) + 1;
+            if (buckets.size() < numBuckets)
+            {
+                buckets.resize(numBuckets);
+            }
+            for (std::size_t b = 0; b < numBuckets; ++b)
+            {
+                buckets[b].clear();
+            }
+        }
+        else
+        {
+            heap.clear();
+        }
+        std::size_t remaining = 0;
+        const auto seedCell = [&](std::int32_t x, std::int32_t y) {
+            const std::int32_t idx = y * w + x;
+            if (dist[static_cast<std::size_t>(idx)] > 0)
+            {
+                dist[static_cast<std::size_t>(idx)] = 0;
+                if (useDial)
+                {
+                    buckets[0].push_back(idx);
+                    ++remaining;
+                }
+                else
+                {
+                    heap.push_back({0, idx});
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                }
+            }
+        };
+        for (const TilePoint t : targets)
+        {
+            if (!grid.onGrid(t.x, t.y))
+            {
+                continue;
+            }
+            if (minRange == 0)
+            {
+                seedCell(t.x, t.y);
+            }
+            if (maxRange >= 1)
+            {
+                const std::int32_t x0 = std::max<std::int32_t>(0, t.x - maxRange);
+                const std::int32_t x1 = std::min<std::int32_t>(w - 1, t.x + maxRange);
+                const std::int32_t y0 = std::max<std::int32_t>(0, t.y - maxRange);
+                const std::int32_t y1 = std::min<std::int32_t>(h - 1, t.y + maxRange);
+                for (std::int32_t y = y0; y <= y1; ++y)
+                {
+                    for (std::int32_t x = x0; x <= x1; ++x)
+                    {
+                        const std::int32_t d = std::abs(x - t.x) + std::abs(y - t.y);
+                        if (d < minRange || d > maxRange || !grid.tileEnterable(x, y))
+                        {
+                            continue;
+                        }
+                        seedCell(x, y);
+                    }
+                }
+            }
+        }
+        if (useDial)
+        {
+            std::int32_t curDist = 0;
+            std::size_t curBucket = 0;
+            while (remaining > 0)
+            {
+                while (buckets[curBucket].empty())
+                {
+                    ++curDist;
+                    if (++curBucket == numBuckets)
+                    {
+                        curBucket = 0;
+                    }
+                }
+                auto & bucket = buckets[curBucket];
+                for (std::size_t head = 0; head < bucket.size(); ++head)
+                {
+                    const std::int32_t curIdx = bucket[head];
+                    --remaining;
+                    if (curDist > dist[static_cast<std::size_t>(curIdx)])
+                    {
+                        continue;
+                    }
+                    const std::int32_t cx = curIdx % w;
+                    const std::int32_t cy = curIdx / w;
+                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                    {
+                        const StepVector step = entryStep(dir);
+                        const std::int32_t px = cx - step.dx;
+                        const std::int32_t py = cy - step.dy;
+                        if (px < 0 || py < 0 || px >= w || py >= h)
+                        {
+                            continue;
+                        }
+                        const std::int32_t c = grid.uncheckedCost(static_cast<std::size_t>(curIdx), dir);
+                        if (c < 0)
+                        {
+                            continue;
+                        }
+                        const std::size_t prevIdx = static_cast<std::size_t>(py * w + px);
+                        const std::int32_t nd = curDist + c;
+                        if (nd < dist[prevIdx])
+                        {
+                            dist[prevIdx] = nd;
+                            std::size_t nb = curBucket + static_cast<std::size_t>(c);
+                            if (nb >= numBuckets)
+                            {
+                                nb -= numBuckets;
+                            }
+                            buckets[nb].push_back(static_cast<std::int32_t>(prevIdx));
+                            ++remaining;
+                        }
+                    }
+                }
+                bucket.clear();
+            }
+            return dist;
+        }
+        while (!heap.empty())
+        {
+            std::pop_heap(heap.begin(), heap.end(), cmp);
+            const auto [d, curIdx] = heap.back();
+            heap.pop_back();
+            if (d > dist[static_cast<std::size_t>(curIdx)])
+            {
+                continue;
+            }
+            const std::int32_t cx = curIdx % w;
+            const std::int32_t cy = curIdx / w;
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                const std::int32_t px = cx - step.dx;
+                const std::int32_t py = cy - step.dy;
+                if (px < 0 || py < 0 || px >= w || py >= h)
+                {
+                    continue;
+                }
+                const std::int32_t c = grid.uncheckedCost(static_cast<std::size_t>(curIdx), dir);
+                if (c < 0)
+                {
+                    continue;
+                }
+                const std::size_t prevIdx = static_cast<std::size_t>(py * w + px);
+                const std::int32_t nd = d + c;
+                if (nd < dist[prevIdx])
+                {
+                    dist[prevIdx] = nd;
+                    heap.push_back({nd, static_cast<std::int32_t>(prevIdx)});
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                }
+            }
+        }
+        return dist;
+    }
 
     constexpr std::int32_t UNBOUNDED_DISTANCE = -1;
 
@@ -196,6 +540,98 @@ namespace Coordinator
                     {
                         field.m_distances[field.index(source.x, source.y)] = 0;
                     }
+                }
+                return field;
+            }
+            if (grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST)
+            {
+                const std::int32_t w = grid.width();
+                const std::int32_t h = grid.height();
+                thread_local std::vector<std::vector<std::int32_t>> buckets;
+                const std::size_t numBuckets = static_cast<std::size_t>(std::max<std::int32_t>(0, grid.maxEdgeCost())) + 1;
+                if (buckets.size() < numBuckets)
+                {
+                    buckets.resize(numBuckets);
+                }
+                for (std::size_t b = 0; b < numBuckets; ++b)
+                {
+                    buckets[b].clear();
+                }
+                std::size_t remaining = 0;
+                for (const TilePoint & source : sources)
+                {
+                    if (!grid.onGrid(source.x, source.y))
+                    {
+                        continue;
+                    }
+                    const std::int32_t srcIdx = source.y * w + source.x;
+                    if (field.m_distances[static_cast<std::size_t>(srcIdx)] != 0)
+                    {
+                        field.m_distances[static_cast<std::size_t>(srcIdx)] = 0;
+                        buckets[0].push_back(srcIdx);
+                        ++remaining;
+                    }
+                }
+                std::int32_t curDist = 0;
+                std::size_t curBucket = 0;
+                while (remaining > 0)
+                {
+                    while (buckets[curBucket].empty())
+                    {
+                        ++curDist;
+                        if (++curBucket == numBuckets)
+                        {
+                            curBucket = 0;
+                        }
+                    }
+                    auto & bucket = buckets[curBucket];
+                    for (std::size_t head = 0; head < bucket.size(); ++head)
+                    {
+                        const std::int32_t curIdx = bucket[head];
+                        --remaining;
+                        if (curDist > field.m_distances[static_cast<std::size_t>(curIdx)])
+                        {
+                            continue;
+                        }
+                        const std::int32_t cx = curIdx % w;
+                        const std::int32_t cy = curIdx / w;
+                        for (const EntryDirection direction : EXPANSION_ORDER)
+                        {
+                            const StepVector step = entryStep(direction);
+                            const std::int32_t neighbourX = cx + step.dx;
+                            const std::int32_t neighbourY = cy + step.dy;
+                            if (neighbourX < 0 || neighbourY < 0 || neighbourX >= w || neighbourY >= h)
+                            {
+                                continue;
+                            }
+                            const std::size_t neighbourIndex = static_cast<std::size_t>(neighbourY * w + neighbourX);
+                            const std::int32_t cost = expansion == FieldExpansion::FromSources
+                                ? grid.uncheckedCost(neighbourIndex, direction)
+                                : grid.uncheckedCost(static_cast<std::size_t>(curIdx), oppositeDirection(direction));
+                            if (cost < 0)
+                            {
+                                continue;
+                            }
+                            const std::int32_t candidate = curDist + cost;
+                            if (bounded && candidate > maxDistance)
+                            {
+                                continue;
+                            }
+                            const std::int32_t known = field.m_distances[neighbourIndex];
+                            if (known == UNREACHABLE || candidate < known)
+                            {
+                                field.m_distances[neighbourIndex] = candidate;
+                                std::size_t nb = curBucket + static_cast<std::size_t>(cost);
+                                if (nb >= numBuckets)
+                                {
+                                    nb -= numBuckets;
+                                }
+                                buckets[nb].push_back(static_cast<std::int32_t>(neighbourIndex));
+                                ++remaining;
+                            }
+                        }
+                    }
+                    bucket.clear();
                 }
                 return field;
             }
@@ -296,6 +732,22 @@ namespace Coordinator
             }
         };
 
+        static constexpr EntryDirection oppositeDirection(EntryDirection direction)
+        {
+            switch (direction)
+            {
+                case EntryDirection::West:
+                    return EntryDirection::East;
+                case EntryDirection::East:
+                    return EntryDirection::West;
+                case EntryDirection::South:
+                    return EntryDirection::North;
+                case EntryDirection::North:
+                    return EntryDirection::South;
+            }
+            return EntryDirection::North;
+        }
+
         // Both charge the tile being entered; ToTargets enters the settled tile, FromSources the neighbour.
         static std::int32_t stepCost(const MobilityCostGrid & grid, FieldExpansion expansion, const TilePoint & settled, const TilePoint & neighbour)
         {
@@ -375,8 +827,99 @@ namespace Coordinator
                 state.read = true;
                 ++unsettledReadTiles;
             }
-            std::int64_t sequence = 0;
             freshState(index(origin.x, origin.y)).label = ActivationLabel{0, 0, 0};
+            if (movementPoints > 0 && movementPoints <= ACTIVATION_DIAL_MAX_MP)
+            {
+                const std::int32_t stride = movementPoints + 1;
+                const std::size_t numBuckets = static_cast<std::size_t>(movementPoints) * 2 + 1;
+                if (m_dialBuckets.size() < numBuckets)
+                {
+                    m_dialBuckets.resize(numBuckets);
+                }
+                for (std::size_t b = 0; b < numBuckets; ++b)
+                {
+                    m_dialBuckets[b].clear();
+                }
+                m_dialBuckets[0].push_back(DialEntry{0, origin.x, origin.y});
+                std::size_t remaining = 1;
+                std::int64_t curL = 0;
+                std::size_t curBucket = 0;
+                while (remaining > 0 && unsettledReadTiles > 0)
+                {
+                    while (m_dialBuckets[curBucket].empty())
+                    {
+                        ++curL;
+                        if (++curBucket == numBuckets)
+                        {
+                            curBucket = 0;
+                        }
+                    }
+                    const std::int32_t curBoundaries = static_cast<std::int32_t>(curL / stride);
+                    const std::int32_t curSpent = static_cast<std::int32_t>(curL % stride);
+                    auto & bucket = m_dialBuckets[curBucket];
+                    // Value-copy by index cursor so cost == 0 pushes into the active bucket stay valid.
+                    for (std::size_t head = 0; head < bucket.size() && unsettledReadTiles > 0; ++head)
+                    {
+                        const DialEntry current = bucket[head];
+                        --remaining;
+                        TileState & settled = freshState(index(current.x, current.y));
+                        if (settled.settled)
+                        {
+                            continue;
+                        }
+                        settled.settled = true;
+                        if (settled.read)
+                        {
+                            --unsettledReadTiles;
+                        }
+                        for (const EntryDirection direction : EXPANSION_ORDER)
+                        {
+                            const StepVector step = entryStep(direction);
+                            const std::int32_t neighbourX = current.x + step.dx;
+                            const std::int32_t neighbourY = current.y + step.dy;
+                            if (!grid.onGrid(neighbourX, neighbourY))
+                            {
+                                continue;
+                            }
+                            const std::size_t neighbourIdx = index(neighbourX, neighbourY);
+                            const std::int32_t cost = grid.uncheckedCost(neighbourIdx, direction);
+                            if (cost < 0 || cost > movementPoints)
+                            {
+                                continue;
+                            }
+                            TileState & neighbour = freshState(neighbourIdx);
+                            if (neighbour.settled)
+                            {
+                                continue;
+                            }
+                            const ActivationLabel candidate =
+                                enteredLabel(ActivationLabel{curBoundaries, curSpent, current.cost}, cost,
+                                             movementPoints);
+                            if (beyondActivationLimit(arrivalActivationsOf(candidate.boundaries), activationLimit))
+                            {
+                                continue;
+                            }
+                            if (neighbour.label.boundaries != UNREACHABLE && !isEarlier(candidate, neighbour.label))
+                            {
+                                continue;
+                            }
+                            neighbour.label = candidate;
+                            const std::int64_t nextL =
+                                static_cast<std::int64_t>(candidate.boundaries) * stride + candidate.spent;
+                            std::size_t nextBucket = curBucket + static_cast<std::size_t>(nextL - curL);
+                            if (nextBucket >= numBuckets)
+                            {
+                                nextBucket -= numBuckets;
+                            }
+                            m_dialBuckets[nextBucket].push_back(DialEntry{candidate.cost, neighbourX, neighbourY});
+                            ++remaining;
+                        }
+                    }
+                    bucket.clear();
+                }
+                return;
+            }
+            std::int64_t sequence = 0;
             push(HeapEntry{0, 0, 0, sequence, origin.x, origin.y});
             while (!m_heap.empty() && unsettledReadTiles > 0)
             {
@@ -616,11 +1159,19 @@ namespace Coordinator
             return static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) + static_cast<std::size_t>(x);
         }
 
+        struct DialEntry
+        {
+            std::int32_t cost;
+            std::int32_t x;
+            std::int32_t y;
+        };
+
         std::int32_t m_width{0};
         std::int32_t m_height{0};
         TilePoint m_origin{INVALID_TILE};
         std::int64_t m_generation{0};
         std::vector<TileState> m_states;
         std::vector<HeapEntry> m_heap;
+        std::vector<std::vector<DialEntry>> m_dialBuckets;
     };
 }

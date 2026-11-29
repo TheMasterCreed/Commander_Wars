@@ -1080,7 +1080,7 @@ namespace Coordinator
     MasterAssignmentReplayResult replayMasterAssignment(
         const MasterAssignmentProblem & problem,
         std::span<const std::int32_t> choices,
-        const ReplyPredictionSetup & prediction, bool combatHelpers)
+        const ReplyPredictionSetup & prediction, bool combatHelpers, bool copyPaths)
     {
         // A changed helper retains its original reservation priority. Untouched fixed actions stay pinned.
         const auto changedHelper = [&](const MasterActor & actor) {
@@ -1130,6 +1130,39 @@ namespace Coordinator
             }
         }
 
+        const auto validSourcePath = [](const PlannedAction & src) -> bool {
+            if (isMovingBundle(src.kind) && src.path.empty())
+            {
+                return false;
+            }
+            return src.path.empty() || src.path.back() == src.destination;
+        };
+        const auto copyPlannedAction = [copyPaths](const PlannedAction & src) -> PlannedAction {
+            if (copyPaths)
+            {
+                return src;
+            }
+            PlannedAction dst;
+            dst.actionIndex = src.actionIndex;
+            dst.unitId = src.unitId;
+            dst.kind = src.kind;
+            dst.actionId = src.actionId;
+            dst.destination = src.destination;
+            dst.target = src.target;
+            dst.targetUnitId = src.targetUnitId;
+            dst.cargoSlot = src.cargoSlot;
+            dst.marginalValue = src.marginalValue;
+            dst.plannedDamageSteps = src.plannedDamageSteps;
+            dst.state = src.state;
+            return dst;
+        };
+        const std::size_t expectedActionCount = problem.m_actionTemplates.size() + problem.m_actors.size();
+        result.plan.reserveActions(expectedActionCount);
+        std::vector<const PlannedAction*> sourceActions;
+        if (!copyPaths)
+        {
+            sourceActions.reserve(expectedActionCount);
+        }
         for (std::int32_t actionIndex = 0;
              actionIndex <
                  static_cast<std::int32_t>(
@@ -1146,7 +1179,8 @@ namespace Coordinator
             const MasterActor* actor = actorSlot >= 0
                 ? &problem.m_actors[static_cast<std::size_t>(actorSlot)]
                 : nullptr;
-            PlannedAction action = actionTemplate;
+            const PlannedAction* pSource = &actionTemplate;
+            PlannedAction action;
             if (actor != nullptr)
             {
                 result.actionIndices[static_cast<std::size_t>(actor->canonicalSlot)] = actionIndex;
@@ -1155,6 +1189,13 @@ namespace Coordinator
                         actor->canonicalSlot)];
                 if (choice == NO_CANDIDATE)
                 {
+                    if (!copyPaths && !validSourcePath(actionTemplate))
+                    {
+                        result.error = MasterAssignmentReplayError::InvalidAction;
+                        result.actionIndex = actionIndex;
+                        return result;
+                    }
+                    action = copyPlannedAction(actionTemplate);
                     action.plannedDamageSteps = 0;
                 }
                 else
@@ -1162,18 +1203,39 @@ namespace Coordinator
                     const MasterCandidate & candidate =
                         actor->candidates[static_cast<std::size_t>(
                             choice)];
-                    action = candidate.plannedAction;
+                    pSource = &candidate.plannedAction;
+                    if (!copyPaths && !validSourcePath(candidate.plannedAction))
+                    {
+                        result.error = MasterAssignmentReplayError::InvalidAction;
+                        result.actionIndex = actionIndex;
+                        return result;
+                    }
+                    action = copyPlannedAction(candidate.plannedAction);
                     action.state = incumbentTuple || !problem.canChangeActor(actor->canonicalSlot)
                         ? actionTemplate.state : PlanActionState::Pending;
                 }
             }
-            if (result.plan.addAction(std::move(action)) ==
+            else
+            {
+                if (!copyPaths && !validSourcePath(actionTemplate))
+                {
+                    result.error = MasterAssignmentReplayError::InvalidAction;
+                    result.actionIndex = actionIndex;
+                    return result;
+                }
+                action = copyPlannedAction(actionTemplate);
+            }
+            if (result.plan.addAction(std::move(action), copyPaths) ==
                 NO_ACTION)
             {
                 result.error =
                     MasterAssignmentReplayError::InvalidAction;
                 result.actionIndex = actionIndex;
                 return result;
+            }
+            if (!copyPaths)
+            {
+                sourceActions.push_back(pSource);
             }
         }
 
@@ -1183,39 +1245,50 @@ namespace Coordinator
             if (actor.actionIndex == NO_ACTION && choices[slot] != NO_CANDIDATE)
             {
                 const auto & candidate = actor.candidates[static_cast<std::size_t>(choices[slot])];
-                const auto index = result.plan.addAction(candidate.plannedAction);
+                if (!copyPaths && !validSourcePath(candidate.plannedAction))
+                {
+                    result.error = MasterAssignmentReplayError::InvalidAction;
+                    result.actorSlot = actor.canonicalSlot;
+                    return result;
+                }
+                const auto index = result.plan.addAction(copyPlannedAction(candidate.plannedAction), copyPaths);
                 if (index == NO_ACTION)
                 {
                     result.error = MasterAssignmentReplayError::InvalidAction;
                     result.actorSlot = actor.canonicalSlot;
                     return result;
                 }
+                if (!copyPaths)
+                {
+                    sourceActions.push_back(&candidate.plannedAction);
+                }
                 result.actionIndices[slot] = index;
             }
         }
 
-        const auto requestedDamage = [&](const MasterActor & actor)
-        {
-            const auto choice = choices[static_cast<std::size_t>(actor.canonicalSlot)];
-            const auto & candidate = actor.candidates[static_cast<std::size_t>(choice)];
-            const auto* component = singleComponentOf(candidate.source.bundle);
-            if (component == nullptr || component->kind != ComponentKind::Fire)
-            {
-                return 0;
-            }
-            return incumbentTuple || (!problem.canChangeActor(actor.canonicalSlot) && !changedHelper(actor))
-                ? actor.incumbentDamageSteps : component->fire.damageSteps;
-        };
+        std::vector<std::int32_t> requestedDamageBySlot(problem.m_actors.size(), 0);
+        std::vector<std::uint8_t> canChangeBySlot(problem.m_actors.size(), 0);
         std::vector<const MasterActor*> claimOrder;
         claimOrder.reserve(problem.m_actors.size());
         for (const MasterActor & actor : problem.m_actors)
         {
-            const auto actionIndex = result.actionIndices[static_cast<std::size_t>(actor.canonicalSlot)];
+            const std::size_t slot = static_cast<std::size_t>(actor.canonicalSlot);
+            const auto actionIndex = result.actionIndices[slot];
             if (actionIndex != NO_ACTION &&
                 isLiveState(result.plan.action(actionIndex).state) &&
-                choices[static_cast<std::size_t>(
-                    actor.canonicalSlot)] != NO_CANDIDATE)
+                choices[slot] != NO_CANDIDATE)
             {
+                const bool changeable = problem.canChangeActor(actor.canonicalSlot);
+                canChangeBySlot[slot] = changeable ? 1 : 0;
+                const auto & candidate = actor.candidates[static_cast<std::size_t>(choices[slot])];
+                const auto* component = singleComponentOf(candidate.source.bundle);
+                if (component != nullptr && component->kind == ComponentKind::Fire)
+                {
+                    requestedDamageBySlot[slot] =
+                        incumbentTuple || (!changeable && !changedHelper(actor))
+                            ? actor.incumbentDamageSteps
+                            : component->fire.damageSteps;
+                }
                 claimOrder.push_back(&actor);
             }
         }
@@ -1224,30 +1297,30 @@ namespace Coordinator
             claimOrder.end(),
             [&](const MasterActor* left, const MasterActor* right)
             {
-                if ((requestedDamage(*left) == 0) != (requestedDamage(*right) == 0))
+                const std::size_t ls = static_cast<std::size_t>(left->canonicalSlot);
+                const std::size_t rs = static_cast<std::size_t>(right->canonicalSlot);
+                if ((requestedDamageBySlot[ls] == 0) != (requestedDamageBySlot[rs] == 0))
                 {
-                    return requestedDamage(*left) == 0;
+                    return requestedDamageBySlot[ls] == 0;
                 }
-                if (problem.canChangeActor(left->canonicalSlot) != problem.canChangeActor(right->canonicalSlot))
+                if (canChangeBySlot[ls] != canChangeBySlot[rs])
                 {
-                    return !problem.canChangeActor(left->canonicalSlot);
+                    return canChangeBySlot[ls] == 0;
                 }
-                return result.actionIndices[static_cast<std::size_t>(left->canonicalSlot)] <
-                       result.actionIndices[static_cast<std::size_t>(right->canonicalSlot)];
+                return result.actionIndices[ls] < result.actionIndices[rs];
             });
         for (const MasterActor* actor : claimOrder)
         {
-            const std::int32_t choice =
-                choices[static_cast<std::size_t>(
-                    actor->canonicalSlot)];
+            const std::size_t slot = static_cast<std::size_t>(actor->canonicalSlot);
+            const std::int32_t choice = choices[slot];
             const MasterCandidate & candidate =
                 actor->candidates[static_cast<std::size_t>(choice)];
-            const auto actionIndex = result.actionIndices[static_cast<std::size_t>(actor->canonicalSlot)];
+            const auto actionIndex = result.actionIndices[slot];
             const ReservationResult claim = claimCandidate(
                 result.plan,
                 actionIndex,
                 candidate,
-                requestedDamage(*actor));
+                requestedDamageBySlot[slot]);
             if (claim != ReservationResult::Granted)
             {
                 result.error =
@@ -1301,9 +1374,13 @@ namespace Coordinator
             }
         }
 
-        const auto sameIntent = [](const PlannedAction & left, const PlannedAction & right)
+        const auto sameIntent = [&](std::int32_t actionIdx, const PlannedAction & right)
         {
-            return left.kind == right.kind && left.actionId == right.actionId && left.path == right.path &&
+            const PlannedAction & left = result.plan.action(actionIdx);
+            const auto & leftPath = copyPaths
+                ? left.path
+                : sourceActions[static_cast<std::size_t>(actionIdx)]->path;
+            return left.kind == right.kind && left.actionId == right.actionId && leftPath == right.path &&
                    left.destination == right.destination && left.target == right.target &&
                    left.targetUnitId == right.targetUnitId;
         };
@@ -1346,8 +1423,8 @@ namespace Coordinator
                 }
                 else if (!incumbentTuple && edge.kind != PlanEdgeKind::Vacate)
                 {
-                    prerequisiteValid = sameIntent(from, problem.m_actionTemplates[edge.from]) &&
-                                        sameIntent(to, problem.m_actionTemplates[edge.to]);
+                    prerequisiteValid = sameIntent(edge.from, problem.m_actionTemplates[edge.from]) &&
+                                        sameIntent(edge.to, problem.m_actionTemplates[edge.to]);
                     if (!prerequisiteValid)
                     {
                         result.error = MasterAssignmentReplayError::UnsupportedDependency;
@@ -1619,7 +1696,9 @@ namespace Coordinator
     std::optional<ContinuationKey> masterPlanContinuationKey(
         const MasterAssignmentProblem & problem, const TurnPlan & plan)
     {
+        const auto actors = problem.actors();
         std::vector<PlanRowAction> actions;
+        actions.reserve(static_cast<std::size_t>(plan.actionCount()));
         for (std::int32_t index = 0; index < plan.actionCount(); ++index)
         {
             const auto & action = plan.action(index);
@@ -1627,9 +1706,9 @@ namespace Coordinator
             {
                 continue;
             }
-            const auto actor = std::find_if(problem.actors().begin(), problem.actors().end(),
-                [&](const auto & entry) { return entry.engineUnitId == action.unitId; });
-            if (actor == problem.actors().end())
+            const auto actor = std::lower_bound(actors.begin(), actors.end(), action.unitId,
+                [](const MasterActor & entry, std::int32_t unitId) { return entry.engineUnitId < unitId; });
+            if (actor == actors.end() || actor->engineUnitId != action.unitId)
             {
                 return std::nullopt;
             }

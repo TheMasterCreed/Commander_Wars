@@ -75,12 +75,73 @@ namespace Coordinator
         std::vector<std::int32_t> compatiblePassengerKis;
     };
 
+    struct CombatPosPawn
+    {
+        TilePoint tile{INVALID_TILE};
+        bool present{false};
+        bool enemy{false};
+        bool ignoresCollision{false};
+        std::int32_t grid{-1};
+        std::int32_t movement{0};
+        std::int32_t engineUnitId{NO_UNIT};
+        bool capper{false};
+        bool carrying{false};
+    };
+
+    struct CombatReplyPair
+    {
+        const ReplyShooterFacts *facts{};
+        const ReplyShotBase *base{};
+        TilePoint firing{INVALID_TILE};
+        ResolvedReplyShot shot;
+        double firstHitRemaining{-1};
+        double rawPrimary{};
+        std::optional<OpeningLaneExchange> native;
+        std::vector<CombatFiringOption> firingOptions;
+
+        void reset()
+        {
+            facts = nullptr;
+            base = nullptr;
+            firing = INVALID_TILE;
+            shot = ResolvedReplyShot{};
+            firstHitRemaining = -1;
+            rawPrimary = 0.0;
+            native.reset();
+            firingOptions.clear();
+        }
+    };
+
     struct ProductionForecastBoard;
     struct CombatMovementCache
     {
         using Key = std::tuple<int,int,int,bool,std::vector<int>>;
         using UnblockedKey = std::tuple<int,int,int>;
         using Costs = std::shared_ptr<const std::vector<std::int32_t>>;
+        struct ReplyScratch
+        {
+            std::vector<CombatPosPawn> posUnits;
+            std::vector<std::int32_t> posCells;
+            std::vector<Costs> posReach;
+            std::vector<std::int32_t> posReachDirty;
+            Key posLookupKey{};
+            std::vector<int> targetUnits;
+            std::vector<std::uint8_t> completedCaptures;
+            std::vector<std::array<int, 2>> counterLoad;
+            std::vector<std::size_t> poolPosByUnit;
+            std::vector<std::size_t> shooterCounts;
+            std::vector<std::size_t> lastTarget;
+            std::vector<std::size_t> shooterOffsets;
+            std::vector<std::size_t> edgeTargets;
+            std::vector<CombatReplyPair> activePairs;
+            std::vector<std::size_t> writeCursor;
+            std::vector<OneActionTarget> targets;
+            std::vector<bool> spent;
+            std::vector<TilePoint> reserved;
+            std::vector<double> realHp;
+            std::vector<TilePoint> firedFrom;
+            std::vector<std::uint8_t> shooterAllowed;
+        };
         struct KeyHash
         {
             static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
@@ -117,6 +178,7 @@ namespace Coordinator
         std::unordered_map<Key,Costs,KeyHash> fields;
         std::unordered_map<UnblockedKey,UnblockedField,UnblockedKeyHash> unblockedFields;
         std::map<const MobilityCostGrid*,int> minimumEntryCost;
+        ReplyScratch replyScratch;
         int hits{}, misses{};
     };
     struct BreakableTerrainTile
@@ -249,14 +311,36 @@ namespace Coordinator
     class CombatReplyPosition
     {
       public:
+        using PosPawn = CombatPosPawn;
+
         CombatReplyPosition(const CombatTerrain &terrain, std::span<const PlanReplyAction> actions,
-                            const ResolvedPlanReply &resolved)
-            : m_terrain(terrain), m_units(terrain.units),
-              m_cells(static_cast<std::size_t>(terrain.width) * terrain.height, NO_UNIT)
+                            const ResolvedPlanReply &resolved,
+                            CombatMovementCache::ReplyScratch *scratch = nullptr)
+            : m_terrain(terrain),
+              m_units(scratch ? scratch->posUnits : m_ownedUnits),
+              m_cells(scratch ? scratch->posCells : m_ownedCells),
+              m_reach(scratch ? scratch->posReach : m_ownedReach),
+              m_reachDirty(scratch ? scratch->posReachDirty : m_ownedReachDirty),
+              m_lookupKey(scratch ? scratch->posLookupKey : m_ownedLookupKey)
         {
+            const std::size_t cellCount = static_cast<std::size_t>(terrain.width) * terrain.height;
+            m_cells.assign(cellCount, NO_UNIT);
+            clearReach();
+            if (m_reach.size() != terrain.units.size())
+            {
+                m_reach.assign(terrain.units.size(), nullptr);
+            }
+            m_units.clear();
+            m_units.reserve(terrain.units.size());
+            for (const CombatPawn & src : terrain.units)
+            {
+                m_units.push_back(PosPawn{
+                    src.tile, src.present, src.enemy, src.ignoresCollision,
+                    src.grid, src.movement, src.engineUnitId, src.capper, src.carrying});
+            }
             if(terrain.orderedOpening && terrain.orderedOpening->afterService.size()==m_units.size())
                 for(std::size_t i=0;i<m_units.size();++i)if(m_units[i].enemy){
-                    const auto mp=unchangedOpeningMovement(false,m_units[i].movementBeforeFuel,terrain.orderedOpening->afterService[i].fuel);
+                    const auto mp=unchangedOpeningMovement(false,terrain.units[i].movementBeforeFuel,terrain.orderedOpening->afterService[i].fuel);
                     if(mp)m_units[i].movement=*mp;
                 }
             for (std::size_t i = 0; i < actions.size(); ++i)
@@ -291,6 +375,11 @@ namespace Coordinator
             }
         }
 
+        ~CombatReplyPosition()
+        {
+            clearReach();
+        }
+
         bool sameLivingRoster(const OpeningLaneState &state) const
         {
             if(state.size()!=m_units.size())return false;
@@ -310,15 +399,22 @@ namespace Coordinator
             if (pawn.tile == tile)
                 return 0;
             if (pawn.grid < 0 || !m_terrain.grids[pawn.grid].onGrid(tile.x, tile.y) ||
-                m_cells[cell(tile)] != NO_UNIT || m_terrain.friendlyBirthSites.contains({tile.x,tile.y}))
+                m_cells[cell(tile)] != NO_UNIT ||
+                (!m_terrain.friendlyBirthSites.empty() && m_terrain.friendlyBirthSites.contains({tile.x, tile.y})))
                 return UNREACHABLE;
-            auto [it, fresh] = m_reach.try_emplace(unit);
-            if (fresh)
-                it->second = reachable(pawn);
-            return (*it->second)[cell(tile)];
+            CombatMovementCache::Costs & slot = m_reach[static_cast<std::size_t>(unit)];
+            if (!slot)
+            {
+                slot = reachable(pawn);
+                m_reachDirty.push_back(unit);
+            }
+            return (*slot)[cell(tile)];
         }
 
-        bool hasReachField(int id) const { return m_reach.contains(id); }
+        bool hasReachField(int id) const
+        {
+            return id >= 0 && id < static_cast<int>(m_reach.size()) && m_reach[static_cast<std::size_t>(id)] != nullptr;
+        }
 
         TilePoint firingTile(const ReplyShooterFacts &shooter)
         {
@@ -429,7 +525,7 @@ namespace Coordinator
                 pawn.tile = reserved[i] = exits[k];
                 m_cells[cell(pawn.tile)] = i;
             }
-            m_reach.clear();
+            clearReach();
         }
 
         void refreshExits(CombatEncirclement &trap) const
@@ -470,7 +566,7 @@ namespace Coordinator
                 m_cells[cell(m_units[target].tile)] = NO_UNIT;
                 m_units[target].present = false;
             }
-            m_reach.clear();
+            clearReach();
         }
 
         void applyOpeningFight(const OpeningRecruitFight &shot)
@@ -480,7 +576,7 @@ namespace Coordinator
             pawn.tile=shot.from;
             pawn.present=shot.stockAfter>0;
             if(pawn.present) m_cells[cell(pawn.tile)]=shot.shooter;
-            m_reach.clear();
+            clearReach();
         }
 
         std::vector<TilePoint> locations() const
@@ -498,17 +594,26 @@ namespace Coordinator
         }
 
       private:
+        void clearReach()
+        {
+            for (const std::int32_t unit : m_reachDirty)
+            {
+                m_reach[static_cast<std::size_t>(unit)].reset();
+            }
+            m_reachDirty.clear();
+        }
+
         std::size_t cell(TilePoint tile) const
         {
             return static_cast<std::size_t>(tile.y) * m_terrain.width + tile.x;
         }
 
-        CombatMovementCache::Costs reachable(const CombatPawn &pawn)
+        CombatMovementCache::Costs reachable(const PosPawn &pawn)
         {
             const auto &grid = m_terrain.grids[pawn.grid];
             auto *cache = m_terrain.movementCache.get();
             const int startCell = static_cast<int>(cell(pawn.tile));
-            CombatMovementCache::Key key;
+            const bool hasBirthSites = !m_terrain.friendlyBirthSites.empty();
             if (cache)
             {
                 if (!m_terrain.pay(1))
@@ -569,15 +674,15 @@ namespace Coordinator
                     ++cache->hits;
                     return uIt->second.costs;
                 }
-                std::vector<int> blocked;
+                auto &blocked = std::get<4>(m_lookupKey);
+                blocked.clear();
                 for (const int slot : uIt->second.reachableCells)
                 {
                     if (slot == startCell)
                         continue;
                     const auto occupant = m_cells[slot];
-                    const TilePoint pt{slot % m_terrain.width, slot / m_terrain.width};
                     if ((occupant != NO_UNIT && !m_units[occupant].enemy) ||
-                        m_terrain.friendlyBirthSites.contains({pt.x, pt.y}))
+                        (hasBirthSites && m_terrain.friendlyBirthSites.contains({slot % m_terrain.width, slot / m_terrain.width})))
                     {
                         blocked.push_back(slot);
                     }
@@ -587,8 +692,11 @@ namespace Coordinator
                     ++cache->hits;
                     return uIt->second.costs;
                 }
-                key = {pawn.grid, startCell, pawn.movement, false, std::move(blocked)};
-                if (auto prior = cache->fields.find(key); prior != cache->fields.end())
+                std::get<0>(m_lookupKey) = pawn.grid;
+                std::get<1>(m_lookupKey) = startCell;
+                std::get<2>(m_lookupKey) = pawn.movement;
+                std::get<3>(m_lookupKey) = false;
+                if (auto prior = cache->fields.find(m_lookupKey); prior != cache->fields.end())
                 {
                     ++cache->hits;
                     return prior->second;
@@ -627,7 +735,7 @@ namespace Coordinator
                     const auto slot = cell(next);
                     const auto occupant = m_cells[slot];
                     if (!pawn.ignoresCollision && ((occupant != NO_UNIT && !m_units[occupant].enemy) ||
-                        m_terrain.friendlyBirthSites.contains({next.x,next.y})))
+                        (hasBirthSites && m_terrain.friendlyBirthSites.contains({next.x,next.y}))))
                         continue;
                     if (costs[slot] >= 0 && costs[slot] <= cost + price)
                         continue;
@@ -639,16 +747,23 @@ namespace Coordinator
             {
                 if (cache->fields.size() >= CombatMovementCache::maxEntries)
                     cache->fields.clear();
-                cache->fields.emplace(std::move(key), computed);
+                cache->fields.emplace(m_lookupKey, computed);
             }
             return computed;
         }
 
         static constexpr std::int32_t MAX_SETTLED_PER_REPLAY = 100000;
         const CombatTerrain &m_terrain;
-        std::vector<CombatPawn> m_units;
-        std::vector<std::int32_t> m_cells;
-        std::map<std::int32_t,CombatMovementCache::Costs> m_reach;
+        std::vector<PosPawn> m_ownedUnits;
+        std::vector<std::int32_t> m_ownedCells;
+        std::vector<CombatMovementCache::Costs> m_ownedReach;
+        std::vector<std::int32_t> m_ownedReachDirty;
+        CombatMovementCache::Key m_ownedLookupKey{};
+        std::vector<PosPawn> &m_units;
+        std::vector<std::int32_t> &m_cells;
+        std::vector<CombatMovementCache::Costs> &m_reach;
+        std::vector<std::int32_t> &m_reachDirty;
+        CombatMovementCache::Key &m_lookupKey;
         std::int32_t m_settled{0};
         bool m_exhausted{false};
     };
@@ -686,7 +801,10 @@ namespace Coordinator
                                                        std::vector<OpeningLaneAction> *servicedShots=nullptr,
                                                        std::vector<int> *counterWeapons=nullptr)
     {
-        CombatReplyPosition position(terrain, actions, resolved);
+        CombatMovementCache::ReplyScratch localScratch;
+        CombatMovementCache::ReplyScratch &scratch =
+            terrain.movementCache ? terrain.movementCache->replyScratch : localScratch;
+        CombatReplyPosition position(terrain, actions, resolved, &scratch);
         if (realAfter)
         {
             for (int i = 0; i < static_cast<int>(terrain.units.size()); ++i)
@@ -700,29 +818,37 @@ namespace Coordinator
         for (const auto &[index, damage] : resolved.own.chain.chain)
             if (!isTerrainTargetId(index))
                 enemyReplyHp[index] = damage.after;
+        run.pool.reserve(resolved.startHp.size());
+        run.poolHp.reserve(resolved.startHp.size());
         for (const auto &[index, startHp] : resolved.startHp)
         {
             run.pool.push_back(index);
             const auto changed = resolved.own.chain.chain.find(index);
             run.poolHp.push_back(changed == resolved.own.chain.chain.end() ? startHp : changed->second.after);
         }
-        std::vector<int> targetUnits;
-        std::vector<bool> completedCaptures;
+        auto &targetUnits = scratch.targetUnits;
+        auto &completedCaptures = scratch.completedCaptures;
+        targetUnits.clear();
+        completedCaptures.clear();
+        targetUnits.reserve(actions.size() + terrain.observedDefenders.size());
+        completedCaptures.reserve(actions.size() + terrain.observedDefenders.size());
         for(const auto &action:actions){
             const auto &bundle=action.pCandidate->bundle;
             targetUnits.push_back(bundle.unitId);
             completedCaptures.push_back(std::any_of(bundle.components.begin(),bundle.components.end(),[](const auto &c){
                 return c.kind==ComponentKind::Capture && c.capture.turnsUntilOwned==0;
-            }));
+            }) ? 1 : 0);
         }
         for(const auto &defender:terrain.observedDefenders){
             targetUnits.push_back(defender.knowledgeIndex);
-            completedCaptures.push_back(false);
+            completedCaptures.push_back(0);
         }
         if(targetUnits.size()!=resolved.targets.size())return std::nullopt;
         // All defenders share the same E0 resource timeline, including those
         // whose F0 shot is part of this plan rather than the observed prefix.
-        std::vector<std::array<int,2>> counterLoad;
+        auto &counterLoad = scratch.counterLoad;
+        counterLoad.clear();
+        counterLoad.reserve(targetUnits.size());
         for(std::size_t i=0;i<targetUnits.size();++i){
             auto rounds=terrain.units.at(targetUnits[i]).ammoByWeapon;
             if(i<resolved.own.ownShots.size()){
@@ -738,22 +864,34 @@ namespace Coordinator
         if (!terrain.pay(static_cast<std::int64_t>(resolved.targets.size()) * (1 + run.pool.size()) * (1 + run.pool.size()) +
                          static_cast<std::int64_t>(terrain.width) * terrain.height))
             return std::nullopt;
-        struct Pair
+        using Pair = CombatReplyPair;
+        const std::size_t shooterCount = run.pool.size();
+        constexpr std::size_t NO_POOL_POS = std::numeric_limits<std::size_t>::max();
+        auto &poolPosByUnit = scratch.poolPosByUnit;
+        poolPosByUnit.assign(terrain.units.size(), NO_POOL_POS);
+        for (std::size_t s = 0; s < shooterCount; ++s)
         {
-            const ReplyShooterFacts *facts{};
-            const ReplyShotBase *base{};
-            TilePoint firing{INVALID_TILE};
-            ResolvedReplyShot shot;
-            double firstHitRemaining{-1},rawPrimary{};
-            std::optional<OpeningLaneExchange> native;
-            std::vector<CombatFiringOption> firingOptions;
+            const int uid = run.pool[s];
+            if (uid >= 0 && uid < static_cast<int>(poolPosByUnit.size()))
+                poolPosByUnit[static_cast<std::size_t>(uid)] = s;
+        }
+        const auto poolSlotOf = [&](int shooterIndex) -> std::size_t {
+            if (shooterIndex >= 0 && shooterIndex < static_cast<int>(poolPosByUnit.size()))
+            {
+                const std::size_t pos = poolPosByUnit[static_cast<std::size_t>(shooterIndex)];
+                if (pos != NO_POOL_POS)
+                    return pos;
+            }
+            return static_cast<std::size_t>(
+                std::lower_bound(run.pool.begin(), run.pool.end(), shooterIndex) - run.pool.begin());
         };
-        const std::size_t targetStride = resolved.targets.size();
-        std::vector<Pair> pairsFlat(run.pool.size() * targetStride);
-        const auto pairAt = [&](std::size_t s, std::size_t t) -> Pair & {
-            return pairsFlat[s * targetStride + t];
-        };
-        std::vector<OneActionTarget> targets;
+        auto &shooterCounts = scratch.shooterCounts;
+        auto &lastTarget = scratch.lastTarget;
+        auto &targets = scratch.targets;
+        shooterCounts.assign(shooterCount, 0);
+        lastTarget.assign(shooterCount, NO_POOL_POS);
+        targets.clear();
+        targets.reserve(resolved.targets.size());
         for (std::size_t t = 0; t < resolved.targets.size(); ++t)
         {
             targets.push_back(resolved.targets[t].target);
@@ -761,21 +899,79 @@ namespace Coordinator
             for (const auto slot : entry.shooterSlots)
             {
                 const auto &facts = entry.pFacts->tile->shooters[slot];
-                const auto s =
-                    std::lower_bound(run.pool.begin(), run.pool.end(), facts.shooterIndex) - run.pool.begin();
                 const auto counter = entry.pFacts->shots[slot].counterRawBase;
                 if (!std::isfinite(counter) || counter > std::numeric_limits<std::int32_t>::max())
                     return std::nullopt;
-                auto & cell = pairAt(static_cast<std::size_t>(s), t);
+                const std::size_t s = poolSlotOf(facts.shooterIndex);
+                if (lastTarget[s] != t)
+                {
+                    lastTarget[s] = t;
+                    ++shooterCounts[s];
+                }
+            }
+        }
+        auto &shooterOffsets = scratch.shooterOffsets;
+        shooterOffsets.assign(shooterCount + 1, 0);
+        for (std::size_t s = 0; s < shooterCount; ++s)
+            shooterOffsets[s + 1] = shooterOffsets[s] + shooterCounts[s];
+        const std::size_t totalEdges = shooterOffsets[shooterCount];
+        auto &edgeTargets = scratch.edgeTargets;
+        auto &activePairs = scratch.activePairs;
+        auto &writeCursor = scratch.writeCursor;
+        edgeTargets.assign(totalEdges, 0);
+        if (activePairs.size() < totalEdges)
+            activePairs.resize(totalEdges);
+        for (std::size_t ei = 0; ei < totalEdges; ++ei)
+            activePairs[ei].reset();
+        writeCursor.assign(shooterOffsets.begin(),
+                           shooterOffsets.begin() + static_cast<std::ptrdiff_t>(shooterCount));
+        std::fill(lastTarget.begin(), lastTarget.end(), NO_POOL_POS);
+        for (std::size_t t = 0; t < resolved.targets.size(); ++t)
+        {
+            const auto &entry = resolved.entries[t];
+            for (const auto slot : entry.shooterSlots)
+            {
+                const auto &facts = entry.pFacts->tile->shooters[slot];
+                const std::size_t s = poolSlotOf(facts.shooterIndex);
+                std::size_t edgeIdx = 0;
+                if (lastTarget[s] == t)
+                {
+                    edgeIdx = writeCursor[s] - 1;
+                }
+                else
+                {
+                    lastTarget[s] = t;
+                    edgeIdx = writeCursor[s]++;
+                    edgeTargets[edgeIdx] = t;
+                }
+                auto & cell = activePairs[edgeIdx];
                 cell.facts = &facts;
                 cell.base = &entry.pFacts->shots[slot];
             }
         }
+        auto &shooterAllowed = scratch.shooterAllowed;
+        shooterAllowed.assign(shooterCount, 1);
+        for (std::size_t s = 0; s < shooterCount; ++s)
+        {
+            const int id = run.pool[s];
+            if (run.poolHp[s] <= 0 ||
+                (terrain.policy == TacticalReply::InfantryCapture && terrain.units[id].capper) ||
+                (terrain.policy == TacticalReply::PreserveCapture && terrain.units[id].carrying) ||
+                (terrain.policy == TacticalReply::WaitOnProperty && terrain.units[id].engineUnitId == terrain.replyTarget) ||
+                (terrain.openingRecruitTarget && terrain.openingRecruitTarget->shooter == id))
+            {
+                shooterAllowed[s] = 0;
+            }
+        }
         CombatEncirclement trap;
         bool contain = false;
-        std::vector<bool> spent(terrain.units.size());
-        std::vector<TilePoint> reserved(terrain.units.size(), INVALID_TILE);
-        std::vector<double> realHp;
+        auto &spent = scratch.spent;
+        auto &reserved = scratch.reserved;
+        auto &realHp = scratch.realHp;
+        spent.assign(terrain.units.size(), false);
+        reserved.assign(terrain.units.size(), INVALID_TILE);
+        realHp.clear();
+        realHp.reserve(resolved.targets.size());
         for (std::size_t t = 0; t < resolved.targets.size(); ++t)
         {
             realHp.push_back(targets[t].hp);
@@ -814,7 +1010,8 @@ namespace Coordinator
             const auto before = shooterRealHp(shooter, hp, pair.facts->onOwnBuilding);
             return hp - ceilHpSteps(engineHpAfterReply(before, damage));
         };
-        std::vector<TilePoint> firedFrom;
+        auto &firedFrom = scratch.firedFrom;
+        firedFrom.clear();
         bool incompleteOpening=false;
         const auto *ordered=terrain.orderedOpening;
         const auto orders=ordered?std::span<const OpeningLaneAction>(ordered->prefix):std::span<const OpeningLaneAction>{};
@@ -888,10 +1085,10 @@ namespace Coordinator
             if(found!=run.pool.end() && *found==gun)run.poolHp[found-run.pool.begin()]=hp;
         };
         tryNewborn(false);
-        run.reply = oneActionReply(
-            targets, run.pool,
-            [&](std::size_t s, std::size_t t) {
-                auto &pair = pairAt(s, t);
+        run.reply = oneActionReplySparse(
+            targets, run.pool, shooterOffsets, edgeTargets,
+            [&](std::size_t edge, std::size_t s, std::size_t t) {
+                auto &pair = activePairs[edge];
                 const auto *forced=prefix.next();
                 if(forced && (run.pool[s]!=forced->shot.shooter || targetUnits[t]!=forced->shot.target))return false;
                 if (terrain.policy == TacticalReply::BypassUnit && terrain.replyTarget != NO_UNIT && targets[t].unitId == terrain.replyTarget)
@@ -991,8 +1188,8 @@ namespace Coordinator
                 }
                 return true;
             },
-            [&](std::size_t s, std::size_t t, std::int32_t hp) {
-                auto &pair=pairAt(s, t);
+            [&](std::size_t edge, std::size_t, std::size_t t, std::int32_t hp) {
+                auto &pair=activePairs[edge];
                 const auto &shot=pair.shot;
                 if(prefix.next() && prepared)return prepared->native.hit;
                 const auto damage=pair.native?pair.native->hit:pricedTerrainDamage(resolved.entries[t].pFacts->terrain,shot,shot.pricedHpSteps,hp);
@@ -1002,8 +1199,8 @@ namespace Coordinator
                     pair.firstHitRemaining=engineHpAfterReply(realHp[t],engineShotDamage(damage));
                 return damage;
             },
-            [&](std::size_t s, std::size_t t, std::int32_t hp) {
-                const auto &pair = pairAt(s, t);
+            [&](std::size_t edge, std::size_t s, std::size_t t, std::int32_t hp) {
+                const auto &pair = activePairs[edge];
                 if(prefix.next() && prepared)return combatCapitalLoss(pair.facts->cost,prepared->shooterBefore/10.,prepared->shooterAfter/10.);
                 if (terrain.ownFire)
                 {
@@ -1029,9 +1226,9 @@ namespace Coordinator
                 return bookDamage(pair.facts->cost,counterSteps(pair,run.pool[s],
                     counterDamage(pair.shot,run.pool[s],pair.firing,hp,realHp[t],pair.rawPrimary)));
             },
-            [&](std::size_t s, std::size_t t) { return pairAt(s, t).facts->captureCost; },
-            [&](const OneActionShot &chosen) {
-                const auto &pair = pairAt(chosen.shooter, chosen.target);
+            [&](std::size_t edge, std::size_t, std::size_t) { return activePairs[edge].facts->captureCost; },
+            [&](std::size_t edge, const OneActionShot &chosen) {
+                const auto &pair = activePairs[edge];
                 const auto hp = pair.shot.pricedHpSteps;
                 const auto id = run.pool[chosen.shooter];
                 const auto *expected=prefix.next();
@@ -1148,7 +1345,7 @@ namespace Coordinator
                     return capping ? 1 : 0;
                 const bool infantry = terrain.units[run.pool[shooter]].capper;
                 return ((infantry && capping) || (!infantry && vehicle)) ? 1 : 0;
-            }, static_cast<bool>(terrain.ownFire));
+            }, static_cast<bool>(terrain.ownFire), shooterAllowed);
         if (position.exhausted())
             return std::nullopt;
         if (contain && trap.targetKnowledge != NO_UNIT)

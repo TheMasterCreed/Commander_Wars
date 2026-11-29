@@ -183,6 +183,12 @@ namespace Coordinator
     public:
         TurnPlan() = default;
 
+        void reserveActions(std::size_t count)
+        {
+            m_actions.reserve(count);
+            m_destinationClaims.reserve(count);
+        }
+
         bool equivalentState(const TurnPlan & other) const
         {
             return m_actions == other.m_actions &&
@@ -198,9 +204,9 @@ namespace Coordinator
         }
 
         // NO_ACTION on a duplicate unit or an inconsistent path
-        std::int32_t addAction(PlannedAction action)
+        std::int32_t addAction(PlannedAction action, bool requirePath = true)
         {
-            if (!acceptableShape(action) || actionOfUnit(action.unitId) != NO_ACTION)
+            if (!acceptableShape(action, requirePath) || actionOfUnit(action.unitId) != NO_ACTION)
             {
                 return NO_ACTION;
             }
@@ -588,17 +594,92 @@ namespace Coordinator
         std::vector<VacateConflict> addVacateEdges(std::span<const OccupancyEntry> occupancy)
         {
             std::vector<VacateConflict> conflicts;
+            const std::int32_t totalActions = actionCount();
+            bool anyMover = false;
+            for (std::int32_t index = 0; index < totalActions; ++index)
+            {
+                const PlannedAction & mover = action(index);
+                if (!isLiveState(mover.state))
+                {
+                    continue;
+                }
+                const bool isUnload = (mover.kind == PlanBundleKind::Service || mover.kind == PlanBundleKind::MoveAndService) &&
+                    mover.cargoSlot >= 0;
+                if (isMovingBundle(mover.kind) || isUnload)
+                {
+                    anyMover = true;
+                    break;
+                }
+            }
+            if (!anyMover)
+            {
+                return conflicts;
+            }
+            static constexpr std::size_t LINEAR_OCC_LIMIT = 12;
+            static constexpr unsigned TILE_KEY_SHIFT = 32;
+            std::vector<std::pair<std::uint64_t, std::int32_t>> tileIndex;
+            const auto packTile = [](TilePoint tile) -> std::uint64_t {
+                return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(tile.x)) << TILE_KEY_SHIFT) |
+                       static_cast<std::uint64_t>(static_cast<std::uint32_t>(tile.y));
+            };
+            if (occupancy.size() > LINEAR_OCC_LIMIT)
+            {
+                tileIndex.reserve(occupancy.size());
+                for (const OccupancyEntry & entry : occupancy)
+                {
+                    tileIndex.emplace_back(packTile(entry.tile), entry.unitId);
+                }
+                std::stable_sort(tileIndex.begin(), tileIndex.end(),
+                                 [](const auto & lhs, const auto & rhs) { return lhs.first < rhs.first; });
+            }
+            const auto lookupOccupant = [&](TilePoint tile) -> std::int32_t {
+                if (tileIndex.empty())
+                {
+                    return occupantAt(occupancy, tile);
+                }
+                const std::uint64_t key = packTile(tile);
+                const auto it = std::lower_bound(tileIndex.begin(), tileIndex.end(), key,
+                                                 [](const auto & entry, std::uint64_t target) { return entry.first < target; });
+                return (it != tileIndex.end() && it->first == key) ? it->second : NO_UNIT;
+            };
+            std::vector<std::pair<std::int32_t, std::int32_t>> liveByUnit;
+            if (static_cast<std::size_t>(totalActions) > LINEAR_OCC_LIMIT)
+            {
+                liveByUnit.reserve(static_cast<std::size_t>(totalActions));
+                for (std::int32_t index = 0; index < totalActions; ++index)
+                {
+                    if (isLiveState(action(index).state))
+                    {
+                        liveByUnit.emplace_back(action(index).unitId, index);
+                    }
+                }
+                if (!std::is_sorted(liveByUnit.begin(), liveByUnit.end(),
+                                    [](const auto & lhs, const auto & rhs) { return lhs.first < rhs.first; }))
+                {
+                    std::sort(liveByUnit.begin(), liveByUnit.end(),
+                              [](const auto & lhs, const auto & rhs) { return lhs.first < rhs.first; });
+                }
+            }
+            const auto lookupLiveAction = [&](std::int32_t unitId) -> std::int32_t {
+                if (liveByUnit.empty())
+                {
+                    return liveActionOfUnit(unitId);
+                }
+                const auto it = std::lower_bound(liveByUnit.begin(), liveByUnit.end(), unitId,
+                                                 [](const auto & entry, std::int32_t target) { return entry.first < target; });
+                return (it != liveByUnit.end() && it->first == unitId) ? it->second : NO_ACTION;
+            };
             const auto checkTileVacate = [&](std::int32_t index, const PlannedAction & mover, TilePoint tile) {
                 if (tile == INVALID_TILE)
                 {
                     return;
                 }
-                const std::int32_t occupantUnit = occupantAt(occupancy, tile);
+                const std::int32_t occupantUnit = lookupOccupant(tile);
                 if (occupantUnit == NO_UNIT || occupantUnit == mover.unitId)
                 {
                     return;
                 }
-                const std::int32_t occupantAction = liveActionOfUnit(occupantUnit);
+                const std::int32_t occupantAction = lookupLiveAction(occupantUnit);
                 if (occupantAction == NO_ACTION)
                 {
                     const auto killers = lethalContributorsOn(occupantUnit);
@@ -626,7 +707,7 @@ namespace Coordinator
                     addEdge(occupantAction, index, PlanEdgeKind::Vacate);
                 }
             };
-            for (std::int32_t index = 0; index < actionCount(); ++index)
+            for (std::int32_t index = 0; index < totalActions; ++index)
             {
                 const PlannedAction & mover = action(index);
                 if (!isLiveState(mover.state))
@@ -655,13 +736,38 @@ namespace Coordinator
         OrderingResult executionOrder() const
         {
             const std::size_t count = static_cast<std::size_t>(actionCount());
+            OrderingResult result;
+            result.order.reserve(count);
+            if (m_edges.empty())
+            {
+                for (std::int32_t index = 0; index < actionCount(); ++index)
+                {
+                    if (isLiveState(action(index).state))
+                    {
+                        result.order.push_back(index);
+                    }
+                }
+                std::sort(result.order.begin(), result.order.end(), [&](std::int32_t lhs, std::int32_t rhs) {
+                    return outranksInPlan(action(lhs), action(rhs));
+                });
+                return result;
+            }
             std::vector<bool> live(count, false);
+            std::size_t liveCount = 0;
             for (std::int32_t index = 0; index < actionCount(); ++index)
             {
-                live[static_cast<std::size_t>(index)] = isLiveState(action(index).state);
+                const bool isLive = isLiveState(action(index).state);
+                live[static_cast<std::size_t>(index)] = isLive;
+                if (isLive)
+                {
+                    ++liveCount;
+                }
             }
-            Adjacency forward(count);
-            Adjacency backward(count);
+            std::vector<std::int32_t> head(count, NO_ACTION);
+            std::vector<std::int32_t> nextEdge;
+            std::vector<std::int32_t> edgeTo;
+            nextEdge.reserve(m_edges.size());
+            edgeTo.reserve(m_edges.size());
             std::vector<std::int32_t> indegree(count, 0);
             for (const PlanEdge & dependency : m_edges)
             {
@@ -671,28 +777,62 @@ namespace Coordinator
                 {
                     continue;
                 }
-                forward[from].push_back(dependency.to);
-                backward[to].push_back(dependency.from);
+                const std::int32_t e = static_cast<std::int32_t>(edgeTo.size());
+                edgeTo.push_back(dependency.to);
+                nextEdge.push_back(head[from]);
+                head[from] = e;
                 ++indegree[to];
             }
-            std::vector<bool> emitted(count, false);
-            OrderingResult result;
-            result.order.reserve(count);
-            for (std::size_t step = 0; step < count; ++step)
+            const auto heapLess = [&](std::int32_t lhs, std::int32_t rhs) {
+                return outranksInPlan(action(rhs), action(lhs));
+            };
+            std::vector<std::int32_t> readyHeap;
+            readyHeap.reserve(liveCount);
+            for (std::int32_t index = 0; index < actionCount(); ++index)
             {
-                const std::int32_t next = pickNextReady(indegree, emitted, live);
-                if (next == NO_ACTION)
+                const std::size_t slot = static_cast<std::size_t>(index);
+                if (live[slot] && indegree[slot] == 0)
                 {
-                    break;
-                }
-                emitted[static_cast<std::size_t>(next)] = true;
-                result.order.push_back(next);
-                for (std::int32_t successor : forward[static_cast<std::size_t>(next)])
-                {
-                    --indegree[static_cast<std::size_t>(successor)];
+                    readyHeap.push_back(index);
                 }
             }
-            splitUnordered(forward, backward, live, emitted, result);
+            std::make_heap(readyHeap.begin(), readyHeap.end(), heapLess);
+            std::vector<bool> emitted(count, false);
+            while (!readyHeap.empty())
+            {
+                std::pop_heap(readyHeap.begin(), readyHeap.end(), heapLess);
+                const std::int32_t next = readyHeap.back();
+                readyHeap.pop_back();
+                emitted[static_cast<std::size_t>(next)] = true;
+                result.order.push_back(next);
+                for (std::int32_t e = head[static_cast<std::size_t>(next)]; e != NO_ACTION;
+                     e = nextEdge[static_cast<std::size_t>(e)])
+                {
+                    const std::int32_t successor = edgeTo[static_cast<std::size_t>(e)];
+                    if (--indegree[static_cast<std::size_t>(successor)] == 0)
+                    {
+                        readyHeap.push_back(successor);
+                        std::push_heap(readyHeap.begin(), readyHeap.end(), heapLess);
+                    }
+                }
+            }
+            if (result.order.size() != liveCount)
+            {
+                Adjacency forward(count);
+                Adjacency backward(count);
+                for (const PlanEdge & dependency : m_edges)
+                {
+                    const std::size_t from = static_cast<std::size_t>(dependency.from);
+                    const std::size_t to = static_cast<std::size_t>(dependency.to);
+                    if (!live[from] || !live[to])
+                    {
+                        continue;
+                    }
+                    forward[from].push_back(dependency.to);
+                    backward[to].push_back(dependency.from);
+                }
+                splitUnordered(forward, backward, live, emitted, result);
+            }
             return result;
         }
 
@@ -788,11 +928,15 @@ namespace Coordinator
             std::size_t next{0};
         };
 
-        bool acceptableShape(const PlannedAction & candidate) const
+        bool acceptableShape(const PlannedAction & candidate, bool requirePath = true) const
         {
             if (candidate.unitId == NO_UNIT)
             {
                 return false;
+            }
+            if (!requirePath)
+            {
+                return true;
             }
             if (isMovingBundle(candidate.kind) && candidate.path.empty())
             {

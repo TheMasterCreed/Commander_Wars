@@ -264,6 +264,10 @@ namespace Coordinator
                 dead.push_back(unitAt(index));
             }
         }
+        if (dead.empty())
+        {
+            return live;
+        }
         return live.withoutUnits(dead);
     }
 
@@ -272,7 +276,21 @@ namespace Coordinator
     void prepareSurvivorReplies(const PlanChainRun & chain, const PlannedOccupancy & live, UnitAt && unitAt,
                                 ReplyAt && replyAt, std::span<ReplyTargetFacts> targets)
     {
-        const auto occupancy = withoutOwnActionDeaths(live, chain, unitAt);
+        bool anyDead = false;
+        for (const ActionHpOutcome & outcome : chain.outcomes)
+        {
+            if (outcome.hpSteps <= 0)
+            {
+                anyDead = true;
+                break;
+            }
+        }
+        std::optional<PlannedOccupancy> filtered;
+        if (anyDead)
+        {
+            filtered.emplace(withoutOwnActionDeaths(live, chain, unitAt));
+        }
+        const PlannedOccupancy & occupancy = filtered ? *filtered : live;
         for (std::size_t index = 0; index < targets.size(); ++index)
         {
             if (targets[index].target.hp <= 0)
@@ -281,7 +299,12 @@ namespace Coordinator
             }
             PlanReplyEntry & reply = replyAt(index);
             const auto & facts = *reply.pFacts;
-            for (std::size_t shooter = 0; shooter < facts.tile->shooters.size(); ++shooter)
+            const std::size_t shooterCount = facts.tile->shooters.size();
+            reply.shooterSlots.reserve(reply.shooterSlots.size() + shooterCount);
+            reply.firingTiles.reserve(reply.firingTiles.size() + shooterCount);
+            reply.shots.reserve(reply.shots.size() + shooterCount);
+            targets[index].shooters.reserve(targets[index].shooters.size() + shooterCount);
+            for (std::size_t shooter = 0; shooter < shooterCount; ++shooter)
             {
                 const auto & source = facts.tile->shooters[shooter];
                 const auto firingTile = replyFiringTile(source, occupancy);

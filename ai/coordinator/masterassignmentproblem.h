@@ -210,7 +210,7 @@ namespace Coordinator
         friend struct MasterAssignmentReplayResult replayMasterAssignment(
             const MasterAssignmentProblem &,
             std::span<const std::int32_t>,
-            const ReplyPredictionSetup &, bool);
+            const ReplyPredictionSetup &, bool, bool);
 
         explicit MasterAssignmentProblem(std::uint64_t sessionIdentity);
 
@@ -349,7 +349,8 @@ namespace Coordinator
     MasterAssignmentReplayResult replayMasterAssignment(
         const MasterAssignmentProblem & problem,
         std::span<const std::int32_t> choices,
-        const ReplyPredictionSetup & prediction, bool combatHelpers = false);
+        const ReplyPredictionSetup & prediction, bool combatHelpers = false,
+        bool copyPaths = true);
 
     std::optional<MilliFunds> checkedAssignmentEconomicTotal(const AssignmentResult & assignment);
 

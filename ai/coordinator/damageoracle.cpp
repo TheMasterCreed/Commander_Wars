@@ -155,16 +155,25 @@ namespace Coordinator
     double DamageOracle::bestSlotDamage(Unit & attacker, Unit & defender, std::int32_t distance, std::int32_t minRange,
                                         std::int32_t maxRange, bool firstHasAmmo, bool secondHasAmmo)
     {
-        if (defender.isStatusStealthed() && !attacker.canAttackStealthedUnit(&defender))
+        if ((!firstHasAmmo && !secondHasAmmo) ||
+            (defender.isStatusStealthed() && !attacker.canAttackStealthedUnit(&defender)))
         {
             return NO_WEAPON_DAMAGE;
         }
-        const WeaponSlot first{attacker.getWeapon1ID(), firstHasAmmo,
-                               static_cast<std::int32_t>(attacker.getTypeOfWeapon1())};
-        const WeaponSlot second{attacker.getWeapon2ID(), secondHasAmmo,
-                                static_cast<std::int32_t>(attacker.getTypeOfWeapon2())};
-        return std::max(slotBaseDamage(first, defender, distance, minRange, maxRange),
-                        slotBaseDamage(second, defender, distance, minRange, maxRange));
+        double best = NO_WEAPON_DAMAGE;
+        if (firstHasAmmo)
+        {
+            const WeaponSlot first{attacker.getWeapon1ID(), true,
+                                   static_cast<std::int32_t>(attacker.getTypeOfWeapon1())};
+            best = std::max(best, slotBaseDamage(first, defender, distance, minRange, maxRange));
+        }
+        if (secondHasAmmo)
+        {
+            const WeaponSlot second{attacker.getWeapon2ID(), true,
+                                    static_cast<std::int32_t>(attacker.getTypeOfWeapon2())};
+            best = std::max(best, slotBaseDamage(second, defender, distance, minRange, maxRange));
+        }
+        return best;
     }
 
     void DamageOracle::setLuckPeek(quint32 turnNonce, qint32 ownPlayerId)

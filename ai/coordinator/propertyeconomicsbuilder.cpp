@@ -3,6 +3,7 @@
 #include <utility>
 
 #include <QHash>
+#include <QSet>
 
 #include "ai/coordinator/battlefieldknowledge.h"
 #include "ai/coreai.h"
@@ -79,21 +80,12 @@ namespace
     }
 
     // A neutral building runs no owner filter, so the observer who would capture it stands in for one.
-    QStringList neutralProductionList(GameMap & map, const Coordinator::BattlefieldKnowledge & knowledge, Building & building)
+    QStringList neutralProductionList(const QSet<QString> & observerBuildSet, Building & building)
     {
-        Player* pObserver = map.getPlayer(knowledge.observerId());
-        if (pObserver == nullptr)
-        {
-            AI_CONSOLE_PRINT("Coordinator::buildPropertyEconomics() no observer " +
-                             QString::number(knowledge.observerId()), GameConsole::eDEBUG);
-            return QStringList();
-        }
-        // The CO specific unit rules stay unapplied here, unlike the owned branch of getConstructionList.
-        const QStringList observerBuildList = pObserver->getBuildList();
         QStringList productionList;
         for (const QString & unitId : building.getConstructionList())
         {
-            if (observerBuildList.contains(unitId))
+            if (observerBuildSet.contains(unitId))
             {
                 productionList.append(unitId);
             }
@@ -135,9 +127,18 @@ namespace Coordinator
         properties.reserve(buildings.size());
         QHash<QString, BuildingIdFacts> knownFacts;
         QHash<QString, bool> unitCanCaptureCache;
+        QHash<QString, QStringList> neutralProdListCache;
         Player* pObserver = knowledge.observerId() >= 0 && knowledge.observerId() < map.getPlayerCount()
             ? map.getPlayer(knowledge.observerId())
             : nullptr;
+        QSet<QString> observerBuildSet;
+        if (pObserver != nullptr)
+        {
+            for (const QString & unitId : pObserver->getBuildList())
+            {
+                observerBuildSet.insert(unitId);
+            }
+        }
         for (std::size_t i = 0; i < buildings.size(); ++i)
         {
             const KnownBuilding & known = buildings[i];
@@ -170,7 +171,21 @@ namespace Coordinator
             };
             if (facts.canProduce && facts.ownerId == NO_OWNER)
             {
-                facts.productionList = neutralProductionList(map, knowledge, *pBuilding);
+                if (pObserver == nullptr)
+                {
+                    AI_CONSOLE_PRINT("Coordinator::buildPropertyEconomics() no observer " +
+                                     QString::number(knowledge.observerId()), GameConsole::eDEBUG);
+                }
+                else
+                {
+                    auto cachedProd = neutralProdListCache.constFind(known.buildingId);
+                    if (cachedProd == neutralProdListCache.constEnd())
+                    {
+                        cachedProd = neutralProdListCache.insert(
+                            known.buildingId, neutralProductionList(observerBuildSet, *pBuilding));
+                    }
+                    facts.productionList = cachedProd.value();
+                }
             }
             else if (facts.canProduce)
             {

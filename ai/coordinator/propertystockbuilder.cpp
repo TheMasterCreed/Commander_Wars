@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 #include <QString>
@@ -190,8 +191,8 @@ namespace
 
     struct BlockedStockGrid
     {
-        Coordinator::MobilityCostGrid terrain;
-        std::size_t slot;
+        const Coordinator::MobilityCostGrid* pTerrain{nullptr};
+        std::size_t slot{0};
     };
 
     std::size_t blockedStockGridSlot(std::vector<Coordinator::MobilityCostGrid> & grids,
@@ -201,13 +202,27 @@ namespace
     {
         for (const BlockedStockGrid & overlay : overlays)
         {
-            if (overlay.terrain == terrain)
+            if (overlay.pTerrain == &terrain)
             {
                 return overlay.slot;
             }
         }
         const auto slot = stockGridSlot(grids, terrain.withBlockedTiles(blockers));
-        overlays.push_back({terrain, slot});
+        overlays.push_back({&terrain, slot});
+        return slot;
+    }
+
+    std::size_t unblockedStockGridSlot(std::vector<Coordinator::MobilityCostGrid> & grids,
+                                       std::unordered_map<const Coordinator::MobilityCostGrid*, std::size_t> & ptrCache,
+                                       const Coordinator::MobilityCostGrid & grid)
+    {
+        const auto found = ptrCache.find(&grid);
+        if (found != ptrCache.end())
+        {
+            return found->second;
+        }
+        const auto slot = stockGridSlot(grids, grid);
+        ptrCache.emplace(&grid, slot);
         return slot;
     }
 
@@ -231,14 +246,33 @@ namespace Coordinator
 
     std::int32_t PropertyStockField::ourRowOf(std::int32_t knowledgeIndex) const
     {
-        for (std::size_t row = 0; row < m_ours.rows.size(); ++row)
+        if (knowledgeIndex < 0)
         {
-            if (m_ours.rows[row].knowledgeIndex == knowledgeIndex)
-            {
-                return static_cast<std::int32_t>(row);
-            }
+            return NO_STOCK_ROW;
         }
-        return NO_STOCK_ROW;
+        if (m_ourRowIndexCount != m_ours.rows.size())
+        {
+            std::int32_t maxKi = -1;
+            for (const PropertyStockRow & r : m_ours.rows)
+            {
+                if (r.knowledgeIndex > maxKi)
+                {
+                    maxKi = r.knowledgeIndex;
+                }
+            }
+            m_ourRowByKnowledge.assign(static_cast<std::size_t>(maxKi + 1), NO_STOCK_ROW);
+            for (std::size_t row = 0; row < m_ours.rows.size(); ++row)
+            {
+                const std::int32_t ki = m_ours.rows[row].knowledgeIndex;
+                if (ki >= 0 && m_ourRowByKnowledge[static_cast<std::size_t>(ki)] == NO_STOCK_ROW)
+                {
+                    m_ourRowByKnowledge[static_cast<std::size_t>(ki)] = static_cast<std::int32_t>(row);
+                }
+            }
+            m_ourRowIndexCount = m_ours.rows.size();
+        }
+        const auto idx = static_cast<std::size_t>(knowledgeIndex);
+        return idx < m_ourRowByKnowledge.size() ? m_ourRowByKnowledge[idx] : NO_STOCK_ROW;
     }
 
     const MarginalTable & PropertyStockField::marginalFor(std::int32_t row, std::int32_t excludedColumn)
@@ -3010,6 +3044,7 @@ namespace Coordinator
                                                std::span<const PropertyFacts> properties,
                                                MobilityFieldCache & mobility, std::int32_t horizonTurns)
     {
+        MobilityFieldCache::ScopedFreeze freezeMobility(mobility, map);
         PropertyStockField field;
         field.m_horizonTurns = horizonTurns;
         field.m_width = knowledge.width();
@@ -3054,6 +3089,7 @@ namespace Coordinator
         field.m_ownedBaseline = ownedBaseline(holdings, horizonTurns);
         const auto blockers = captureRouteBlockers(knowledge);
         std::vector<BlockedStockGrid> overlays;
+        std::unordered_map<const MobilityCostGrid*, std::size_t> unblockedPtrCache;
         const std::vector<KnownUnit> & units = knowledge.units();
         for (std::size_t index = 0; index < units.size(); ++index)
         {
@@ -3078,7 +3114,7 @@ namespace Coordinator
             const MobilityCostGrid & grid = mobility.grid(map, *pOwner, known.unitId);
             const auto gridSlot = side == Side::Ours && !known.ignoresUnitCollision && !blockers.empty()
                 ? blockedStockGridSlot(field.m_grids, overlays, grid, blockers)
-                : stockGridSlot(field.m_grids, grid);
+                : unblockedStockGridSlot(field.m_grids, unblockedPtrCache, grid);
             const PropertyStockRow row{
                 .knowledgeIndex = static_cast<std::int32_t>(index),
                 .gridIdentity = static_cast<std::int32_t>(gridSlot),

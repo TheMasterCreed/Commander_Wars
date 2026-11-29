@@ -389,56 +389,79 @@ namespace Coordinator
         }
     }
 
-    // Pure: the replay runs without reply prediction, so the problem's shared tally is never touched.
-    inline ReplyPassEvaluation evaluateReplyPassPlan(const MasterAssignmentProblem & problem,
-                                                     std::span<const std::int32_t> choices,
-                                                     const ReplyBoard & board, CombatFireOrder fireOrder = {},
-                                                     std::span<const CombatFireOrder> extraFireOrders = {})
+    struct PreparedReplyPassPlan
+    {
+        ReplyPassNoValue reason{ReplyPassNoValue::NotEvaluated};
+        std::int32_t actorSlot{NO_REPLY_PASS_ACTOR};
+        MasterAssignmentReplayResult replay;
+        MasterReplyActions owned;
+        ResolvedPlanReply resolved;
+        std::vector<ReplyPassActor> initialActors;
+
+        bool ready() const
+        {
+            return reason == ReplyPassNoValue::None;
+        }
+    };
+
+    inline PreparedReplyPassPlan prepareReplyPassPlan(const MasterAssignmentProblem & problem,
+                                                      std::span<const std::int32_t> choices,
+                                                      const ReplyBoard & board, CombatFireOrder fireOrder = {},
+                                                      std::span<const CombatFireOrder> extraFireOrders = {},
+                                                      bool copyPaths = true)
     {
         using namespace ReplyPassEvaluationDetail;
         pumpUiEventsIfDue();
-        ReplyPassEvaluation result;
-        result.replay = replayMasterAssignment(problem, choices, ReplyPredictionSetup{}, board.combat != nullptr);
-        const MasterAssignmentReplayResult & replay = result.replay;
+        PreparedReplyPassPlan prepared;
+        const auto fail = [&](ReplyPassNoValue reason, std::int32_t slot = NO_REPLY_PASS_ACTOR) -> PreparedReplyPassPlan
+        {
+            prepared.reason = reason;
+            prepared.actorSlot = slot;
+            return prepared;
+        };
+        prepared.replay = replayMasterAssignment(problem, choices, ReplyPredictionSetup{}, board.combat != nullptr, copyPaths);
+        const MasterAssignmentReplayResult & replay = prepared.replay;
         if (!replay.valid())
         {
-            return refuse(result, ReplyPassNoValue::ReplayInvalid, replay.actorSlot);
+            return fail(ReplyPassNoValue::ReplayInvalid, replay.actorSlot);
         }
         if (!replay.complete())
         {
-            return refuse(result, ReplyPassNoValue::ReplayIncomplete);
+            return fail(ReplyPassNoValue::ReplayIncomplete);
         }
         if (board.combat != nullptr)
         {
-            removeIncomingCombinedFireConflict(result.replay, fireOrder);
+            removeIncomingCombinedFireConflict(prepared.replay, fireOrder);
             for (const CombatFireOrder extraOrder : extraFireOrders)
-                removeIncomingCombinedFireConflict(result.replay, extraOrder);
+                removeIncomingCombinedFireConflict(prepared.replay, extraOrder);
         }
-        if (!installCombatFireOrder(result.replay, fireOrder))
-            return refuse(result, ReplyPassNoValue::ReplayInvalid);
+        if (!installCombatFireOrder(prepared.replay, fireOrder))
+            return fail(ReplyPassNoValue::ReplayInvalid);
         if (!extraFireOrders.empty())
-            installCombatFireOrders(result.replay, extraFireOrders);
-        const std::optional<MasterReplyActions> owned = masterReplyActions(problem.actors(), choices, replay);
+            installCombatFireOrders(prepared.replay, extraFireOrders);
+        std::optional<MasterReplyActions> owned = masterReplyActions(problem.actors(), choices, replay);
         if (!owned)
         {
-            return refuse(result, ReplyPassNoValue::UnownedAction);
+            return fail(ReplyPassNoValue::UnownedAction);
         }
-        const std::vector<PlanReplyAction> & actions = owned->actions;
+        prepared.owned = std::move(*owned);
+        const std::vector<PlanReplyAction> & actions = prepared.owned.actions;
+        prepared.initialActors.reserve(actions.size());
         for (std::size_t index = 0; index < actions.size(); ++index)
         {
-            const std::size_t slot = owned->actorSlots[index];
+            const std::size_t slot = prepared.owned.actorSlots[index];
             const std::int32_t actorSlot = static_cast<std::int32_t>(slot);
             const CandidateBundle & candidate = *actions[index].pCandidate;
             if (!ReplyPredictionDetail::resolvable(actions[index]) ||
                 !actorRealHpFits(candidate.replyFacts->actorRealHp) || !replyTilesOnBoard(candidate, board))
             {
-                return refuse(result, ReplyPassNoValue::MissingFacts, actorSlot);
+                return fail(ReplyPassNoValue::MissingFacts, actorSlot);
             }
             if (servesSelf(candidate.bundle))
             {
-                return refuse(result, ReplyPassNoValue::SelfService, actorSlot);
+                return fail(ReplyPassNoValue::SelfService, actorSlot);
             }
-            result.actors.push_back(ReplyPassActor{
+            prepared.initialActors.push_back(ReplyPassActor{
                 .actorSlot = actorSlot,
                 .engineUnitId = actions[index].engineUnitId,
                 .actionIndex = actions[index].actionIndex,
@@ -448,38 +471,67 @@ namespace Coordinator
                 .stockRow = problem.actors()[slot].stockRow,
             });
         }
-        if (board.combat && board.combat->policy == TacticalReply::WaitOnProperty)
-            for (int i = 0; i < static_cast<int>(board.combat->units.size()); ++i)
-                if (board.combat->units[i].enemy && board.combat->units[i].engineUnitId == board.combat->replyTarget)
-                    result.enemyWaiting = i;
-        const auto observed=board.combat?std::span<const ObservedReplyDefender>(board.combat->observedDefenders):std::span<const ObservedReplyDefender>{};
-        const auto resolved=resolvePlanReply(actions,board,board.combat?&board.combat->ownFire:nullptr,observed);
-        if (!resolved.complete)
+        const auto observed = board.combat
+            ? std::span<const ObservedReplyDefender>(board.combat->observedDefenders)
+            : std::span<const ObservedReplyDefender>{};
+        prepared.resolved = resolvePlanReply(actions, board, board.combat ? &board.combat->ownFire : nullptr, observed);
+        if (!prepared.resolved.complete)
         {
-            const bool named = resolved.failedAction < result.actors.size();
-            return refuse(result, noValueOf(resolved.own.status),
-                          named ? result.actors[resolved.failedAction].actorSlot : NO_REPLY_PASS_ACTOR);
+            const bool named = prepared.resolved.failedAction < prepared.initialActors.size();
+            return fail(noValueOf(prepared.resolved.own.status),
+                        named ? prepared.initialActors[prepared.resolved.failedAction].actorSlot : NO_REPLY_PASS_ACTOR);
         }
         if (board.combat != nullptr)
         {
-            for (const auto & entry : result.actors)
+            for (const auto & entry : prepared.initialActors)
             {
                 const auto & cand = problem.actors()[static_cast<std::size_t>(entry.actorSlot)]
                                         .candidates[static_cast<std::size_t>(entry.candidateIndex)];
                 for (const std::int32_t reqKi : cand.requiredKilledKnowledgeIndices)
                 {
-                    const auto it = resolved.own.chain.chain.find(reqKi);
-                    if (it == resolved.own.chain.chain.end() || it->second.after > 0)
+                    const auto it = prepared.resolved.own.chain.chain.find(reqKi);
+                    if (it == prepared.resolved.own.chain.chain.end() || it->second.after > 0)
                     {
-                        return refuse(result, ReplyPassNoValue::ReplayInvalid, entry.actorSlot);
+                        return fail(ReplyPassNoValue::ReplayInvalid, entry.actorSlot);
                     }
                 }
             }
         }
-        if (const std::optional<std::size_t> overflow = oneActionOverflowTarget(resolved))
+        if (const std::optional<std::size_t> overflow = oneActionOverflowTarget(prepared.resolved))
         {
-            return refuse(result, ReplyPassNoValue::Arithmetic, *overflow<result.actors.size()?result.actors[*overflow].actorSlot:NO_REPLY_PASS_ACTOR);
+            return fail(ReplyPassNoValue::Arithmetic,
+                        *overflow < prepared.initialActors.size() ? prepared.initialActors[*overflow].actorSlot : NO_REPLY_PASS_ACTOR);
         }
+        prepared.reason = ReplyPassNoValue::None;
+        return prepared;
+    }
+
+    inline ReplyPassEvaluation finishReplyPassPlan(const PreparedReplyPassPlan & prepared,
+                                                   const MasterAssignmentProblem & problem,
+                                                   const ReplyBoard & board,
+                                                   bool includeReplay = true)
+    {
+        using namespace ReplyPassEvaluationDetail;
+        ReplyPassEvaluation result;
+        if (includeReplay)
+        {
+            result.replay = prepared.replay;
+        }
+        if (!prepared.ready())
+        {
+            return refuse(result, prepared.reason, prepared.actorSlot);
+        }
+        const MasterAssignmentReplayResult & replay = prepared.replay;
+        const std::vector<PlanReplyAction> & actions = prepared.owned.actions;
+        const ResolvedPlanReply & resolved = prepared.resolved;
+        const auto observed = board.combat
+            ? std::span<const ObservedReplyDefender>(board.combat->observedDefenders)
+            : std::span<const ObservedReplyDefender>{};
+        result.actors = prepared.initialActors;
+        if (board.combat && board.combat->policy == TacticalReply::WaitOnProperty)
+            for (int i = 0; i < static_cast<int>(board.combat->units.size()); ++i)
+                if (board.combat->units[i].enemy && board.combat->units[i].engineUnitId == board.combat->replyTarget)
+                    result.enemyWaiting = i;
         std::vector<int> counterWeapons;
         std::optional<PlanReplyRun> projected = board.combat
             ? combatPlanReply(resolved, actions, *board.combat, result.combatLocations, result.enemyReplyHp,
@@ -492,6 +544,7 @@ namespace Coordinator
             for (const auto &[index, target] : resolved.own.chain.chain)
                 result.enemyAfterOwn[index] = target.after;
         result.pairsExamined = run.reply.pairsExamined;
+        result.shots.reserve(run.reply.shots.size());
         for (const OneActionShot &shot : run.reply.shots)
         {
             const int victim=shot.target<actions.size()?actions[shot.target].pCandidate->bundle.unitId:
@@ -623,6 +676,18 @@ namespace Coordinator
         std::sort(result.afterOwnActions.begin(), result.afterOwnActions.end());
         std::sort(result.afterReply.begin(), result.afterReply.end());
         result.reason = ReplyPassNoValue::None;
+        return result;
+    }
+
+    // Pure: the replay runs without reply prediction, so the problem's shared tally is never touched.
+    inline ReplyPassEvaluation evaluateReplyPassPlan(const MasterAssignmentProblem & problem,
+                                                     std::span<const std::int32_t> choices,
+                                                     const ReplyBoard & board, CombatFireOrder fireOrder = {},
+                                                     std::span<const CombatFireOrder> extraFireOrders = {})
+    {
+        PreparedReplyPassPlan prepared = prepareReplyPassPlan(problem, choices, board, fireOrder, extraFireOrders);
+        ReplyPassEvaluation result = finishReplyPassPlan(prepared, problem, board, false);
+        result.replay = std::move(prepared.replay);
         return result;
     }
 }

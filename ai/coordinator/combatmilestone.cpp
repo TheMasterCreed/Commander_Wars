@@ -20,6 +20,9 @@
 #include "ai/coordinator/pairdiscoverycheckpoint.h"
 #include "coreengine/settings.h"
 #endif
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <set>
 #include <numeric>
 #include <string_view>
@@ -386,14 +389,50 @@ namespace
             const auto &victim = knowledge.units()[b];
             return oracle.estimateAtHp(a, *live(a), from, b, *live(b), {victim.x, victim.y}, actorHp, targetHp, targetAmmo);
         };
-        terrain->weapon = TownStockWeapon{{},[live, &knowledge, oracle = DamageOracle(map)](TownStockWeapon::Map &cache,int a, int b, int distance) mutable {
+        const std::size_t weaponUnitCount = terrain->units.size();
+        const std::size_t weaponPairCount = weaponUnitCount * weaponUnitCount;
+        auto weaponD1 = std::make_shared<std::vector<double>>(weaponPairCount, 0.0);
+        auto weaponD1Filled = std::make_shared<std::vector<std::uint8_t>>(weaponPairCount, 0);
+        terrain->weapon = TownStockWeapon{{},[live, &knowledge, oracle = DamageOracle(map), weaponUnitCount, weaponD1, weaponD1Filled](TownStockWeapon::Map &cache,int a, int b, int distance) mutable {
+            if (distance == 1 && a >= 0 && b >= 0 &&
+                static_cast<std::size_t>(a) < weaponUnitCount &&
+                static_cast<std::size_t>(b) < weaponUnitCount)
+            {
+                const std::size_t idx = static_cast<std::size_t>(a) * weaponUnitCount + static_cast<std::size_t>(b);
+                if ((*weaponD1Filled)[idx] == 0)
+                {
+                    (*weaponD1)[idx] = oracle.baseDamageAgainst(*live(a), *live(b), distance,
+                                                                knowledge.units()[a].minRange,
+                                                                knowledge.units()[a].maxRange);
+                    (*weaponD1Filled)[idx] = 1;
+                }
+                return (*weaponD1)[idx];
+            }
             auto [it, fresh] = cache.try_emplace({a, b, distance});
             if (fresh)
                 it->second = oracle.baseDamageAgainst(*live(a), *live(b), distance, knowledge.units()[a].minRange,
                                                       knowledge.units()[a].maxRange);
             return it->second;
         }};
-        terrain->weaponSlots = TownStockSlots{{},[live, &knowledge, oracle = DamageOracle(map)](TownStockSlots::Map &cache,int actor,int target,int distance) mutable {
+        auto weaponSlotsD1 = std::make_shared<std::vector<std::array<double, 2>>>(weaponPairCount);
+        auto weaponSlotsD1Filled = std::make_shared<std::vector<std::uint8_t>>(weaponPairCount, 0);
+        terrain->weaponSlots = TownStockSlots{{},[live, &knowledge, oracle = DamageOracle(map), weaponUnitCount, weaponSlotsD1, weaponSlotsD1Filled](TownStockSlots::Map &cache,int actor,int target,int distance) mutable {
+            if (distance == 1 && actor >= 0 && target >= 0 &&
+                static_cast<std::size_t>(actor) < weaponUnitCount &&
+                static_cast<std::size_t>(target) < weaponUnitCount)
+            {
+                const std::size_t idx = static_cast<std::size_t>(actor) * weaponUnitCount + static_cast<std::size_t>(target);
+                if ((*weaponSlotsD1Filled)[idx] == 0)
+                {
+                    const auto &unit = knowledge.units()[actor];
+                    auto &a = *live(actor);
+                    auto &b = *live(target);
+                    (*weaponSlotsD1)[idx] = {oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,true,false),
+                                             oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,false,true)};
+                    (*weaponSlotsD1Filled)[idx] = 1;
+                }
+                return (*weaponSlotsD1)[idx];
+            }
             auto [it,fresh] = cache.try_emplace({actor,target,distance});
             if (fresh)
             {
@@ -1259,10 +1298,122 @@ namespace
         return CombatRank{terminal, security, 0, terminal == TerminalClass::Unresolved ? funds : 0};
     }
 
+    struct HqReachMemo
+    {
+        struct UnblockedKey
+        {
+            int gridIdx{-1};
+            int sx{0};
+            int sy{0};
+            int movement{0};
+            int maxActs{0};
+            bool operator==(const UnblockedKey &) const = default;
+        };
+        struct UnblockedKeyHash
+        {
+            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
+            static constexpr std::size_t HASH_SHIFT = 6;
+            std::size_t operator()(const UnblockedKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.gridIdx) * HASH_MIX;
+                h ^= static_cast<std::size_t>(k.sx) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                h ^= static_cast<std::size_t>(k.sy) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                h ^= static_cast<std::size_t>(k.movement) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                h ^= static_cast<std::size_t>(k.maxActs) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                return h;
+            }
+        };
+        struct UnblockedEntry
+        {
+            int homeArrival{UNREACHABLE};
+            std::vector<std::int8_t> activationsByCell;
+        };
+
+        int width{0};
+        int height{0};
+        TilePoint home{INVALID_TILE};
+        std::vector<TilePoint> allGridTiles;
+        std::vector<TilePoint> homeTargets;
+        ActivationField reach;
+        std::unordered_map<UnblockedKey, UnblockedEntry, UnblockedKeyHash> unblockedCache;
+        std::vector<TilePoint> blockersBuf;
+        std::vector<TilePoint> beforeCacheBuf;
+        std::vector<std::uint8_t> spentBuf;
+        std::vector<std::uint8_t> actorSeenBuf;
+
+        HqReachMemo(int w, int h, TilePoint hqHome)
+            : width(std::max(0, w)), height(std::max(0, h)), home(hqHome)
+        {
+            if (home != INVALID_TILE)
+                homeTargets.push_back(home);
+        }
+
+        const UnblockedEntry & getUnblocked(int gridIdx, const MobilityCostGrid & grid,
+                                            TilePoint start, int movement, int maxActs)
+        {
+            const UnblockedKey key{gridIdx, start.x, start.y, movement, maxActs};
+            auto [it, fresh] = unblockedCache.try_emplace(key);
+            if (!fresh)
+                return it->second;
+            if (allGridTiles.empty() && width > 0 && height > 0)
+            {
+                allGridTiles.reserve(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+                for (int y = 0; y < height; ++y)
+                    for (int x = 0; x < width; ++x)
+                        allGridTiles.push_back(TilePoint{x, y});
+            }
+            reach.build(grid, start, movement, maxActs, allGridTiles);
+            UnblockedEntry & entry = it->second;
+            entry.homeArrival = reach.activations(home.x, home.y);
+            if (entry.homeArrival > 0)
+            {
+                entry.activationsByCell.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), -1);
+                for (int y = 0; y < height; ++y)
+                {
+                    const std::size_t row = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+                    for (int x = 0; x < width; ++x)
+                    {
+                        const int a = reach.activations(x, y);
+                        if (a >= 0)
+                            entry.activationsByCell[row + static_cast<std::size_t>(x)] = static_cast<std::int8_t>(a);
+                    }
+                }
+            }
+            return entry;
+        }
+
+        int arrivalWithBlockers(int gridIdx, const MobilityCostGrid & grid,
+                                TilePoint start, int movement, int maxActs,
+                                bool ignoresCollision, const std::vector<TilePoint> & blockers)
+        {
+            const UnblockedEntry & entry = getUnblocked(gridIdx, grid, start, movement, maxActs);
+            if (entry.homeArrival <= 0 || ignoresCollision)
+                return entry.homeArrival;
+            bool anyBlockerOnPath = false;
+            for (const TilePoint b : blockers)
+            {
+                if (b.x < 0 || b.y < 0 || b.x >= width || b.y >= height)
+                    continue;
+                const std::int8_t bAct = entry.activationsByCell[
+                    static_cast<std::size_t>(b.y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(b.x)];
+                if (bAct >= 0 && bAct <= entry.homeArrival)
+                {
+                    anyBlockerOnPath = true;
+                    break;
+                }
+            }
+            if (!anyBlockerOnPath)
+                return entry.homeArrival;
+            reach.build(grid.withBlockedTiles(blockers), start, movement, maxActs, homeTargets);
+            return reach.activations(home.x, home.y);
+        }
+    };
+
     inline std::optional<CombatRank> unifiedHqRank(
         GameMap & map, const HeadquartersWatch & watch, const CombatTerrain & terrain,
         const BattlefieldKnowledge & knowledge, const MasterAssignmentProblem & problem,
-        const PropertyStockField & field, const ReplyPassEvaluation & eval)
+        const PropertyStockField & field, const ReplyPassEvaluation & eval,
+        HqReachMemo * reachMemo = nullptr)
     {
         TerminalClass terminal = TerminalClass::Unresolved;
         int guard = NO_UNIT;
@@ -1270,105 +1421,150 @@ namespace
         const bool gainedHQ = ownHQ.gained;
         if (ownHQ.won)
             terminal = TerminalClass::ForcedWin;
-        std::vector<TilePoint> blockers;
-        blockers.reserve(eval.combatLocations.size());
-        for (int i = 0; i < static_cast<int>(eval.combatLocations.size()); ++i)
-        {
-            const auto tileAt = eval.combatLocations[static_cast<std::size_t>(i)];
-            if (tileAt == INVALID_TILE || terrain.units[static_cast<std::size_t>(i)].enemy)
-                continue;
-            if (tileAt == watch.home)
-                guard = i;
-            else
-                blockers.push_back(tileAt);
-        }
         bool approaching = false;
         bool canEnterBeforeReturn = false;
-        std::vector<std::uint8_t> spentEnemyActions(terrain.units.size(), 0);
-        if (eval.openingRecruitFight && eval.openingRecruitFight->shooter >= 0 &&
-            eval.openingRecruitFight->shooter < static_cast<int>(spentEnemyActions.size()))
-            spentEnemyActions[static_cast<std::size_t>(eval.openingRecruitFight->shooter)] = 1;
-        for (const auto & shot : eval.shots)
-        {
-            if (shot.shooterIndex >= 0 && shot.shooterIndex < static_cast<int>(spentEnemyActions.size()))
-                spentEnemyActions[static_cast<std::size_t>(shot.shooterIndex)] = 1;
-        }
-        for (const auto & order : eval.encirclement.blockOrders)
-        {
-            if (order.unitIndex >= 0 && order.unitIndex < static_cast<int>(spentEnemyActions.size()))
-                spentEnemyActions[static_cast<std::size_t>(order.unitIndex)] = 1;
-        }
-        if (eval.enemyWaiting >= 0 && eval.enemyWaiting < static_cast<int>(spentEnemyActions.size()))
-            spentEnemyActions[static_cast<std::size_t>(eval.enemyWaiting)] = 1;
+        std::vector<std::uint8_t> ownedSpentEnemyActions;
+        std::vector<std::uint8_t> & spentEnemyActions =
+            reachMemo != nullptr ? reachMemo->spentBuf : ownedSpentEnemyActions;
+        bool spentPopulated = false;
+        const auto populateSpentEnemyActions = [&]() {
+            if (spentPopulated)
+                return;
+            spentPopulated = true;
+            spentEnemyActions.assign(terrain.units.size(), 0);
+            if (eval.openingRecruitFight && eval.openingRecruitFight->shooter >= 0 &&
+                eval.openingRecruitFight->shooter < static_cast<int>(spentEnemyActions.size()))
+                spentEnemyActions[static_cast<std::size_t>(eval.openingRecruitFight->shooter)] = 1;
+            for (const auto & shot : eval.shots)
+            {
+                if (shot.shooterIndex >= 0 && shot.shooterIndex < static_cast<int>(spentEnemyActions.size()))
+                    spentEnemyActions[static_cast<std::size_t>(shot.shooterIndex)] = 1;
+            }
+            for (const auto & order : eval.encirclement.blockOrders)
+            {
+                if (order.unitIndex >= 0 && order.unitIndex < static_cast<int>(spentEnemyActions.size()))
+                    spentEnemyActions[static_cast<std::size_t>(order.unitIndex)] = 1;
+            }
+            if (eval.enemyWaiting >= 0 && eval.enemyWaiting < static_cast<int>(spentEnemyActions.size()))
+                spentEnemyActions[static_cast<std::size_t>(eval.enemyWaiting)] = 1;
+        };
 
-        std::optional<std::vector<TilePoint>> beforeCache;
-        ActivationField reach;
-        const std::vector<TilePoint> homeTargets{watch.home};
-        for (const int i : watch.approaching)
+        if (!watch.approaching.empty())
         {
-            const auto & pawn = terrain.units[static_cast<std::size_t>(i)];
-            const auto & unit = knowledge.units()[static_cast<std::size_t>(i)];
-            const auto it = eval.enemyAfterOwn.find(i);
-            const int hp = it == eval.enemyAfterOwn.end() ? unit.hpRounded : it->second;
-            if (hp <= 0)
-                continue;
-            const bool standing = pawn.tile == watch.home;
-            const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false);
-            if (standing && !ownHQ.won &&
-                openingHqFinish(hp, rate, unit.capturePoints, field.capturePointsToCapture(),
-                                gainedHQ, watch.standingTerrain, false) == OpeningHqFinish::Unverified)
+            std::vector<TilePoint> ownedBlockers;
+            std::vector<TilePoint> & blockers =
+                reachMemo != nullptr ? reachMemo->blockersBuf : ownedBlockers;
+            blockers.clear();
+            blockers.reserve(eval.combatLocations.size());
+            for (int i = 0; i < static_cast<int>(eval.combatLocations.size()); ++i)
             {
-                constexpr int HQ_CAPTURE_LOSS_SECURITY = -3;
-                return CombatRank{TerminalClass::ForcedLoss, HQ_CAPTURE_LOSS_SECURITY, 0, 0};
+                const auto tileAt = eval.combatLocations[static_cast<std::size_t>(i)];
+                if (tileAt == INVALID_TILE || terrain.units[static_cast<std::size_t>(i)].enemy)
+                    continue;
+                if (tileAt == watch.home)
+                    guard = i;
+                else
+                    blockers.push_back(tileAt);
             }
-            if (!terrain.pay(2LL * terrain.width * terrain.height))
-                return {};
-            const auto & grid = terrain.grids[static_cast<std::size_t>(pawn.grid)];
-            const auto position = eval.combatLocations[static_cast<std::size_t>(i)];
-            const bool used = spentEnemyActions[static_cast<std::size_t>(i)] != 0;
-            reach.build(pawn.ignoresCollision ? grid : grid.withBlockedTiles(blockers),
-                        position == INVALID_TILE ? pawn.tile : position, pawn.movement, used ? 1 : 2,
-                        homeTargets);
-            const int arrival = reach.activations(watch.home.x, watch.home.y);
-            if (arrival > 0 && position != INVALID_TILE)
+            populateSpentEnemyActions();
+
+            bool beforeCacheBuilt = false;
+            std::vector<TilePoint> ownedBeforeCache;
+            std::vector<TilePoint> & beforeCache =
+                reachMemo != nullptr ? reachMemo->beforeCacheBuf : ownedBeforeCache;
+            ActivationField localReach;
+            const std::vector<TilePoint> localHomeTargets{watch.home};
+            for (const int i : watch.approaching)
             {
-                approaching = true;
-                canEnterBeforeReturn |= !used && arrival == 1;
-            }
-            if (!standing && !ownHQ.won && guard == NO_UNIT &&
-                openingHqFinish(hp, rate, 0, field.capturePointsToCapture(), gainedHQ, {}, false) ==
-                    OpeningHqFinish::Unverified)
-            {
-                if (!beforeCache)
+                const auto & pawn = terrain.units[static_cast<std::size_t>(i)];
+                const auto & unit = knowledge.units()[static_cast<std::size_t>(i)];
+                const auto it = eval.enemyAfterOwn.find(i);
+                const int hp = it == eval.enemyAfterOwn.end() ? unit.hpRounded : it->second;
+                if (hp <= 0)
+                    continue;
+                const bool standing = pawn.tile == watch.home;
+                const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false);
+                if (standing && !ownHQ.won &&
+                    openingHqFinish(hp, rate, unit.capturePoints, field.capturePointsToCapture(),
+                                    gainedHQ, watch.standingTerrain, false) == OpeningHqFinish::Unverified)
                 {
-                    beforeCache.emplace();
-                    std::vector<std::uint8_t> actorSeen(terrain.units.size(), 0);
-                    for (const auto & a : eval.actors)
-                    {
-                        const int ki = problem.actors()[static_cast<std::size_t>(a.actorSlot)].knowledgeUnitIndex;
-                        if (ki >= 0 && ki < static_cast<int>(actorSeen.size()))
-                            actorSeen[static_cast<std::size_t>(ki)] = 1;
-                        if (a.stepsAfterOwnActions > 0)
-                            beforeCache->push_back(eval.replay.plan.action(a.actionIndex).destination);
-                    }
-                    for (int k = 0; k < static_cast<int>(terrain.units.size()); ++k)
-                    {
-                        if (terrain.units[static_cast<std::size_t>(k)].present &&
-                            !terrain.units[static_cast<std::size_t>(k)].enemy &&
-                            actorSeen[static_cast<std::size_t>(k)] == 0)
-                            beforeCache->push_back(terrain.units[static_cast<std::size_t>(k)].tile);
-                    }
+                    constexpr int HQ_CAPTURE_LOSS_SECURITY = -3;
+                    return CombatRank{TerminalClass::ForcedLoss, HQ_CAPTURE_LOSS_SECURITY, 0, 0};
                 }
-                if (std::ranges::find(*beforeCache, watch.home) == beforeCache->end())
+                if (!terrain.pay(2LL * terrain.width * terrain.height))
+                    return {};
+                const auto & grid = terrain.grids[static_cast<std::size_t>(pawn.grid)];
+                const auto position = eval.combatLocations[static_cast<std::size_t>(i)];
+                const bool used = spentEnemyActions[static_cast<std::size_t>(i)] != 0;
+                const TilePoint startTile = position == INVALID_TILE ? pawn.tile : position;
+                const int maxActs = used ? 1 : 2;
+                int arrival = UNREACHABLE;
+                if (reachMemo != nullptr)
                 {
-                    if (!terrain.pay(2LL * terrain.width * terrain.height))
-                        return {};
-                    reach.build(pawn.ignoresCollision ? grid : grid.withBlockedTiles(*beforeCache),
-                                pawn.tile, pawn.movement, 1, homeTargets);
-                    if (reach.activations(watch.home.x, watch.home.y) == 1)
+                    arrival = reachMemo->arrivalWithBlockers(
+                        pawn.grid, grid, startTile, pawn.movement, maxActs, pawn.ignoresCollision, blockers);
+                }
+                else
+                {
+                    localReach.build(pawn.ignoresCollision ? grid : grid.withBlockedTiles(blockers),
+                                     startTile, pawn.movement, maxActs, localHomeTargets);
+                    arrival = localReach.activations(watch.home.x, watch.home.y);
+                }
+                if (arrival > 0 && position != INVALID_TILE)
+                {
+                    approaching = true;
+                    canEnterBeforeReturn |= !used && arrival == 1;
+                }
+                if (!standing && !ownHQ.won && guard == NO_UNIT &&
+                    openingHqFinish(hp, rate, 0, field.capturePointsToCapture(), gainedHQ, {}, false) ==
+                        OpeningHqFinish::Unverified)
+                {
+                    if (!beforeCacheBuilt)
                     {
-                        constexpr int HQ_CAPTURE_LOSS_SECURITY = -3;
-                        return CombatRank{TerminalClass::ForcedLoss, HQ_CAPTURE_LOSS_SECURITY, 0, 0};
+                        beforeCacheBuilt = true;
+                        beforeCache.clear();
+                        std::vector<std::uint8_t> ownedActorSeen;
+                        std::vector<std::uint8_t> & actorSeen =
+                            reachMemo != nullptr ? reachMemo->actorSeenBuf : ownedActorSeen;
+                        actorSeen.assign(terrain.units.size(), 0);
+                        for (const auto & a : eval.actors)
+                        {
+                            const auto & actor = problem.actors()[static_cast<std::size_t>(a.actorSlot)];
+                            const int ki = actor.knowledgeUnitIndex;
+                            if (ki >= 0 && ki < static_cast<int>(actorSeen.size()))
+                                actorSeen[static_cast<std::size_t>(ki)] = 1;
+                            if (a.stepsAfterOwnActions > 0)
+                                beforeCache.push_back(actor.candidates[static_cast<std::size_t>(a.candidateIndex)].destination);
+                        }
+                        for (int k = 0; k < static_cast<int>(terrain.units.size()); ++k)
+                        {
+                            if (terrain.units[static_cast<std::size_t>(k)].present &&
+                                !terrain.units[static_cast<std::size_t>(k)].enemy &&
+                                actorSeen[static_cast<std::size_t>(k)] == 0)
+                                beforeCache.push_back(terrain.units[static_cast<std::size_t>(k)].tile);
+                        }
+                    }
+                    if (std::ranges::find(beforeCache, watch.home) == beforeCache.end())
+                    {
+                        if (!terrain.pay(2LL * terrain.width * terrain.height))
+                            return {};
+                        int beforeArrival = UNREACHABLE;
+                        if (reachMemo != nullptr)
+                        {
+                            beforeArrival = reachMemo->arrivalWithBlockers(
+                                pawn.grid, grid, pawn.tile, pawn.movement, 1, pawn.ignoresCollision, beforeCache);
+                        }
+                        else
+                        {
+                            localReach.build(pawn.ignoresCollision ? grid : grid.withBlockedTiles(beforeCache),
+                                             pawn.tile, pawn.movement, 1, localHomeTargets);
+                            beforeArrival = localReach.activations(watch.home.x, watch.home.y);
+                        }
+                        if (beforeArrival == 1)
+                        {
+                            constexpr int HQ_CAPTURE_LOSS_SECURITY = -3;
+                            return CombatRank{TerminalClass::ForcedLoss, HQ_CAPTURE_LOSS_SECURITY, 0, 0};
+                        }
                     }
                 }
             }
@@ -1390,56 +1586,99 @@ namespace
             int enemyFinishableCaps = 0;
             if (needUnitTallies)
             {
-                std::vector<std::uint8_t> seenActor(terrain.units.size(), 0);
-                for (const auto & actor : eval.actors)
+                const bool pureNoUnitsRule = watch.hasNoUnitsRule && watch.killLimit == 0 && watch.coUnitLimit == 0;
+                if (pureNoUnitsRule)
                 {
-                    const int ki = problem.actors()[static_cast<std::size_t>(actor.actorSlot)].knowledgeUnitIndex;
-                    if (ki >= 0 && ki < static_cast<int>(seenActor.size()))
+                    for (const auto & actor : eval.actors)
                     {
-                        seenActor[static_cast<std::size_t>(ki)] = 1;
-                        ++ownInitial;
-                        if (actor.stepsAfterReply > 0)
-                            ++ownAlive;
-                        else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
-                            ++ownCoKilled;
+                        const int ki = problem.actors()[static_cast<std::size_t>(actor.actorSlot)].knowledgeUnitIndex;
+                        if (ki >= 0 && ki < static_cast<int>(terrain.units.size()))
+                        {
+                            ++ownInitial;
+                            if (actor.stepsAfterReply > 0)
+                                ++ownAlive;
+                        }
+                    }
+                    if (ownAlive > 0)
+                    {
+                        for (int ki = 0; ki < static_cast<int>(terrain.units.size()); ++ki)
+                        {
+                            const auto & p = terrain.units[static_cast<std::size_t>(ki)];
+                            if (!p.present || !p.enemy) continue;
+                            ++enemyInitial;
+                            int remSteps = ki < static_cast<int>(knowledge.units().size())
+                                ? knowledge.units()[static_cast<std::size_t>(ki)].hpRounded
+                                : ceilHpSteps(p.realHp >= 0.0 ? p.realHp : UNIT_HP_STEPS);
+                            if (const auto itR = eval.enemyReplyHp.find(ki); itR != eval.enemyReplyHp.end())
+                                remSteps = itR->second;
+                            else if (const auto itO = eval.enemyAfterOwn.find(ki); itO != eval.enemyAfterOwn.end())
+                                remSteps = itO->second;
+                            if (remSteps > 0)
+                            {
+                                ++enemyAlive;
+                                break;
+                            }
+                        }
                     }
                 }
-                for (int ki = 0; ki < static_cast<int>(terrain.units.size()); ++ki)
+                if (!pureNoUnitsRule || ownAlive == 0)
                 {
-                    const auto & p = terrain.units[static_cast<std::size_t>(ki)];
-                    if (!p.present) continue;
-                    if (p.enemy)
+                    ownInitial = 0;
+                    ownAlive = 0;
+                    std::vector<std::uint8_t> seenActor(terrain.units.size(), 0);
+                    for (const auto & actor : eval.actors)
                     {
-                        ++enemyInitial;
-                        int remSteps = ki < static_cast<int>(knowledge.units().size())
-                            ? knowledge.units()[static_cast<std::size_t>(ki)].hpRounded
-                            : ceilHpSteps(p.realHp >= 0.0 ? p.realHp : UNIT_HP_STEPS);
-                        if (const auto itR = eval.enemyReplyHp.find(ki); itR != eval.enemyReplyHp.end())
-                            remSteps = itR->second;
-                        else if (const auto itO = eval.enemyAfterOwn.find(ki); itO != eval.enemyAfterOwn.end())
-                            remSteps = itO->second;
-                        if (remSteps > 0)
-                            ++enemyAlive;
-                        else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
-                            ++enemyCoKilled;
+                        const int ki = problem.actors()[static_cast<std::size_t>(actor.actorSlot)].knowledgeUnitIndex;
+                        if (ki >= 0 && ki < static_cast<int>(seenActor.size()))
+                        {
+                            seenActor[static_cast<std::size_t>(ki)] = 1;
+                            ++ownInitial;
+                            if (actor.stepsAfterReply > 0)
+                                ++ownAlive;
+                            else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
+                                ++ownCoKilled;
+                        }
                     }
-                    else if (seenActor[static_cast<std::size_t>(ki)] == 0 &&
-                             ki < static_cast<int>(knowledge.units().size()) &&
-                             knowledge.units()[static_cast<std::size_t>(ki)].hpRounded > 0)
+                    for (int ki = 0; ki < static_cast<int>(terrain.units.size()); ++ki)
                     {
-                        ++ownInitial;
-                        bool alive = true;
-                        if (const auto itOwn = eval.realAfterReply.find(ki); itOwn != eval.realAfterReply.end())
-                            alive = ceilHpSteps(itOwn->second) > 0;
-                        if (alive)
-                            ++ownAlive;
-                        else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
-                            ++ownCoKilled;
+                        const auto & p = terrain.units[static_cast<std::size_t>(ki)];
+                        if (!p.present) continue;
+                        if (p.enemy)
+                        {
+                            ++enemyInitial;
+                            int remSteps = ki < static_cast<int>(knowledge.units().size())
+                                ? knowledge.units()[static_cast<std::size_t>(ki)].hpRounded
+                                : ceilHpSteps(p.realHp >= 0.0 ? p.realHp : UNIT_HP_STEPS);
+                            if (const auto itR = eval.enemyReplyHp.find(ki); itR != eval.enemyReplyHp.end())
+                                remSteps = itR->second;
+                            else if (const auto itO = eval.enemyAfterOwn.find(ki); itO != eval.enemyAfterOwn.end())
+                                remSteps = itO->second;
+                            if (remSteps > 0)
+                                ++enemyAlive;
+                            else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
+                                ++enemyCoKilled;
+                        }
+                        else if (seenActor[static_cast<std::size_t>(ki)] == 0 &&
+                                 ki < static_cast<int>(knowledge.units().size()) &&
+                                 knowledge.units()[static_cast<std::size_t>(ki)].hpRounded > 0)
+                        {
+                            ++ownInitial;
+                            bool alive = true;
+                            if (const auto itOwn = eval.realAfterReply.find(ki); itOwn != eval.realAfterReply.end())
+                                alive = ceilHpSteps(itOwn->second) > 0;
+                            if (alive)
+                                ++ownAlive;
+                            else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
+                                ++ownCoKilled;
+                        }
+                        if (pureNoUnitsRule && enemyAlive > 0 && ownAlive > 0)
+                            break;
                     }
                 }
             }
             if (needCaptureTallies)
             {
+                populateSpentEnemyActions();
                 for (const auto & actor : eval.actors)
                 {
                     const auto & cand = problem.actors()[static_cast<std::size_t>(actor.actorSlot)]
@@ -1551,12 +1790,13 @@ namespace
         std::vector<bool> acted(terrain.units.size());
         for (const auto &actor:team.actors)
         {
-            acted[problem.actors()[actor.actorSlot].knowledgeUnitIndex]=true;
+            const auto & member = problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+            acted[member.knowledgeUnitIndex]=true;
             if (actor.stepsAfterOwnActions>0)
             {
-                const auto at=team.replay.plan.action(actor.actionIndex).destination;
+                const auto at = member.candidates[static_cast<std::size_t>(actor.candidateIndex)].destination;
                 result.occupied.emplace(at.x,at.y);
-                result.defenders.emplace_back(problem.actors()[actor.actorSlot].knowledgeUnitIndex,at);
+                result.defenders.emplace_back(member.knowledgeUnitIndex,at);
             }
             else if (result.available<std::numeric_limits<int>::max()) ++result.available;
         }
@@ -1571,6 +1811,131 @@ namespace
         }
         return result;
     }
+
+    struct FastBuildSlots
+    {
+        static constexpr std::size_t INLINE_SITE_CAP = 64;
+
+        const MasterAssignmentProblem * problem{nullptr};
+        const CombatTerrain * terrain{nullptr};
+        const PurchaseWindow * window{nullptr};
+        int width{0};
+        int height{0};
+        bool useFallback{false};
+        std::vector<std::int16_t> siteIndexAtGrid;
+        std::vector<std::pair<int, std::int16_t>> nonActorUnitsOnSites;
+
+        FastBuildSlots(const MasterAssignmentProblem & prob, const CombatTerrain & terr, const PurchaseWindow & win)
+            : problem(&prob), terrain(&terr), window(&win), width(std::max(0, terr.width)), height(std::max(0, terr.height))
+        {
+            if (win.sitesByCost.empty() || win.treasury < win.sitesByCost.front().first)
+                return;
+            if (width <= 0 || height <= 0 ||
+                win.sitesByCost.size() > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max()))
+            {
+                useFallback = true;
+                return;
+            }
+            siteIndexAtGrid.assign(static_cast<std::size_t>(width) * static_cast<std::size_t>(height), -1);
+            for (std::size_t k = 0; k < win.sitesByCost.size(); ++k)
+            {
+                const Cell site = win.sitesByCost[k].second;
+                if (site.first < 0 || site.second < 0 || site.first >= width || site.second >= height)
+                {
+                    useFallback = true;
+                    return;
+                }
+                const std::size_t ci = static_cast<std::size_t>(site.second) * static_cast<std::size_t>(width) +
+                    static_cast<std::size_t>(site.first);
+                if (siteIndexAtGrid[ci] >= 0)
+                {
+                    useFallback = true;
+                    return;
+                }
+                siteIndexAtGrid[ci] = static_cast<std::int16_t>(k);
+            }
+            std::vector<std::uint8_t> isActorKi(terr.units.size(), 0);
+            for (const auto & member : prob.actors())
+            {
+                if (member.knowledgeUnitIndex >= 0 && member.knowledgeUnitIndex < static_cast<int>(isActorKi.size()))
+                    isActorKi[static_cast<std::size_t>(member.knowledgeUnitIndex)] = 1;
+            }
+            for (int i = 0; i < static_cast<int>(terr.units.size()); ++i)
+            {
+                const auto & unit = terr.units[static_cast<std::size_t>(i)];
+                if (!unit.present || isActorKi[static_cast<std::size_t>(i)] != 0)
+                    continue;
+                if (unit.tile.x < 0 || unit.tile.y < 0 || unit.tile.x >= width || unit.tile.y >= height)
+                    continue;
+                const std::size_t ci = static_cast<std::size_t>(unit.tile.y) * static_cast<std::size_t>(width) +
+                    static_cast<std::size_t>(unit.tile.x);
+                if (siteIndexAtGrid[ci] >= 0)
+                    nonActorUnitsOnSites.emplace_back(i, siteIndexAtGrid[ci]);
+            }
+        }
+
+        int count(const ReplyPassEvaluation & eval) const
+        {
+            if (window->sitesByCost.empty() || window->treasury < window->sitesByCost.front().first)
+                return 0;
+            if (useFallback || eval.actors.size() != problem->actors().size())
+            {
+                const auto at = purchaseBoundary(*problem, *terrain, eval, window->unitSlots);
+                return window->affordable([&](Cell c) { return at.occupied.contains(c); }, at.available);
+            }
+            const std::size_t siteCount = window->sitesByCost.size();
+            std::array<std::uint8_t, INLINE_SITE_CAP> stackOcc{};
+            std::vector<std::uint8_t> heapOcc;
+            std::uint8_t * occ = stackOcc.data();
+            if (siteCount > INLINE_SITE_CAP)
+            {
+                heapOcc.assign(siteCount, 0);
+                occ = heapOcc.data();
+            }
+            int available = window->unitSlots;
+            for (const auto & actor : eval.actors)
+            {
+                if (actor.stepsAfterOwnActions > 0)
+                {
+                    const TilePoint at = problem->actors()[static_cast<std::size_t>(actor.actorSlot)]
+                        .candidates[static_cast<std::size_t>(actor.candidateIndex)].destination;
+                    if (at.x >= 0 && at.y >= 0 && at.x < width && at.y < height)
+                    {
+                        const std::int16_t sIdx = siteIndexAtGrid[static_cast<std::size_t>(at.y) * static_cast<std::size_t>(width) +
+                            static_cast<std::size_t>(at.x)];
+                        if (sIdx >= 0)
+                            occ[static_cast<std::size_t>(sIdx)] = 1;
+                    }
+                }
+                else if (available < std::numeric_limits<int>::max())
+                {
+                    ++available;
+                }
+            }
+            for (const auto & [uIdx, sIdx] : nonActorUnitsOnSites)
+            {
+                if (occ[static_cast<std::size_t>(sIdx)] != 0)
+                    continue;
+                const auto hp = eval.enemyAfterOwn.find(uIdx);
+                if (hp != eval.enemyAfterOwn.end() && hp->second <= 0)
+                    continue;
+                occ[static_cast<std::size_t>(sIdx)] = 1;
+            }
+            MilliFunds funds = window->treasury;
+            int builds = 0;
+            for (std::size_t k = 0; k < siteCount; ++k)
+            {
+                const MilliFunds cost = window->sitesByCost[k].first;
+                if (builds >= available || cost > funds)
+                    break;
+                if (occ[k] != 0)
+                    continue;
+                funds -= cost;
+                ++builds;
+            }
+            return builds;
+        }
+    };
 
     // A gun cannot remove a screen and move through it on the same activation.
     // Keep blockers that no OTHER living, loaded hostile could even hit this
@@ -2722,10 +3087,36 @@ namespace Coordinator
             result["status"] = "EMPTY_TEAM";
             return result;
         }
+        MobilityFieldCache::ScopedFreeze mobilityFreeze(mobility, map);
+        const char * profilePath = std::getenv("COW_UNIFIED_PROFILE");
+        const bool profileEnabled = profilePath != nullptr && profilePath[0] != '\0';
+        using ProfileClock = std::chrono::steady_clock;
+        static constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
+        double profTerrainMs = 0.0;
+        double profProdMs = 0.0;
+        double profRefMs = 0.0;
+        double profSearchMs = 0.0;
+        double profFinalMs = 0.0;
+        ProfileClock::time_point profPhaseStart;
+        const auto flushPlanProfile = qScopeGuard([&]() {
+            if (!profileEnabled)
+                return;
+            if (std::FILE * f = std::fopen(profilePath, "a"))
+            {
+                std::fprintf(f, "plan_terrain=%.1f plan_prod=%.1f plan_ref=%.1f plan_search=%.1f plan_final=%.1f\n",
+                             profTerrainMs, profProdMs, profRefMs, profSearchMs, profFinalMs);
+                std::fclose(f);
+            }
+        });
+        if (profileEnabled)
+            profPhaseStart = ProfileClock::now();
         std::int64_t geometry = std::max<std::int64_t>(UNIFIED_SEARCH_WORK_BUDGET, allowance);
         auto terrain = combatTerrain(map, knowledge, mobility, geometry, turnLuckNonce);
         if (!terrain)
         {
+            if (profileEnabled)
+                profTerrainMs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ProfileClock::now() - profPhaseStart).count() / PROFILE_NS_TO_MS;
             result["status"] = "TERRAIN_UNAVAILABLE";
             return result;
         }
@@ -2777,6 +3168,13 @@ namespace Coordinator
         }
         ReplyBoard actingBoard = initialBoard;
         actingBoard.combat = local;
+        if (profileEnabled)
+        {
+            const auto now = ProfileClock::now();
+            profTerrainMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profPhaseStart).count() /
+                PROFILE_NS_TO_MS;
+            profPhaseStart = now;
+        }
 
         PurchaseWindow purchaseWindow;
         std::optional<UnifiedProductionModel> prodModel;
@@ -2808,6 +3206,13 @@ namespace Coordinator
                 std::sort(purchaseWindow.sitesByCost.begin(), purchaseWindow.sitesByCost.end());
             }
         }
+        if (profileEnabled)
+        {
+            const auto now = ProfileClock::now();
+            profProdMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profPhaseStart).count() /
+                PROFILE_NS_TO_MS;
+            profPhaseStart = now;
+        }
 
         const std::int64_t replayTariff = std::max<std::int64_t>(
             1, static_cast<std::int64_t>(problem.actors().size()) * 16 +
@@ -2816,6 +3221,13 @@ namespace Coordinator
         std::int64_t refWork = std::max(unifiedWork, replayTariff * 2 + UNIFIED_FINAL_REPLAY_WORK_FLOOR);
         local->workLeft = &refWork;
         const auto sourceReference = evaluateReplyPassPlan(problem, handoff.choices, actingBoard);
+        if (profileEnabled)
+        {
+            const auto now = ProfileClock::now();
+            profRefMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profPhaseStart).count() /
+                PROFILE_NS_TO_MS;
+            profPhaseStart = now;
+        }
         if (!sourceReference.valued())
         {
             result["status"] = "REFERENCE_UNAVAILABLE";
@@ -2823,12 +3235,13 @@ namespace Coordinator
         }
         const std::int64_t unifiedWorkStart = unifiedWork;
         local->workLeft = &unifiedWork;
+        HqReachMemo hqReachMemo(local->width, local->height, hq.home);
         const auto hqRankFor = [&](const ReplyPassEvaluation & eval) -> std::optional<CombatRank> {
-            return unifiedHqRank(map, hq, *local, knowledge, problem, field, eval);
+            return unifiedHqRank(map, hq, *local, knowledge, problem, field, eval, &hqReachMemo);
         };
+        const FastBuildSlots fastBuildSlots(problem, *local, purchaseWindow);
         const auto buildSlotsFor = [&](const ReplyPassEvaluation & eval) {
-            const auto at = purchaseBoundary(problem, *local, eval, purchaseWindow.unitSlots);
-            return purchaseWindow.affordable([&](Cell c) { return at.occupied.contains(c); }, at.available);
+            return fastBuildSlots.count(eval);
         };
         const auto allowAll = [&](const std::vector<int> &) { return true; };
         const auto stockProposed = handoff.stockProposal
@@ -2838,6 +3251,13 @@ namespace Coordinator
             problem, knowledge, field, properties, *local, actingBoard,
             handoff.choices, stockProposed, replayTariff, unifiedWork,
             hqRankFor, buildSlotsFor, allowAll, prodModel ? &*prodModel : nullptr);
+        if (profileEnabled)
+        {
+            const auto now = ProfileClock::now();
+            profSearchMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profPhaseStart).count() /
+                PROFILE_NS_TO_MS;
+            profPhaseStart = now;
+        }
         const auto scoreJson = [](const UnifiedTeamScore & s) {
             return unifiedScoreToJson(s);
         };
@@ -2905,8 +3325,14 @@ namespace Coordinator
             result["status"] = "OPEN_TACTICAL_REFINEMENT";
             result["choices"] = chosen;
             result["executionOrder"] = physicalTeam["executionOrder"];
+            if (profileEnabled)
+                profFinalMs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    ProfileClock::now() - profPhaseStart).count() / PROFILE_NS_TO_MS;
             return result;
         }
+        if (profileEnabled)
+            profFinalMs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                ProfileClock::now() - profPhaseStart).count() / PROFILE_NS_TO_MS;
         unifiedReceipt["status"] = "PUBLICATION_REFUSED";
         unifiedReceipt["refusalReason"] = !teamOk ? "NO_FINAL_TEAM"
             : !mapOk ? "MAP_CHANGED"
@@ -2938,6 +3364,7 @@ namespace Coordinator
             result["status"] = "NO_BUDGET";
             return result;
         }
+        MobilityFieldCache::ScopedFreeze mobilityFreeze(mobility, map);
         if (map.getPlayerCount() != 2)
         {
             if (mode != CombatMode::Acting || !progressInput || handoff->problem.actors().empty() ||
@@ -2965,8 +3392,9 @@ namespace Coordinator
             const std::int64_t replayTariff = std::max<std::int64_t>(
                 1, static_cast<std::int64_t>(problem.actors().size()) * 16 +
                        static_cast<std::int64_t>(terrain->units.size()) * 8);
+            HqReachMemo hqReachMemo(terrain->width, terrain->height, hq.home);
             const auto hqRankFor = [&](const ReplyPassEvaluation & eval) -> std::optional<CombatRank> {
-                return unifiedHqRank(map, hq, *terrain, knowledge, problem, field, eval);
+                return unifiedHqRank(map, hq, *terrain, knowledge, problem, field, eval, &hqReachMemo);
             };
             const auto buildSlotsFor = [&](const ReplyPassEvaluation &) { return 0; };
             const auto allowAll = [&](const std::vector<int> &) { return true; };
@@ -3279,12 +3707,13 @@ namespace Coordinator
             std::int64_t unifiedWork = unifiedDynamicWorkBudget(problem.actors().size(), replayTariff, allowance);
             const std::int64_t unifiedWorkStart = unifiedWork;
             local->workLeft = &unifiedWork;
+            HqReachMemo hqReachMemo(local->width, local->height, hq.home);
             const auto hqRankFor = [&](const ReplyPassEvaluation &eval) -> std::optional<CombatRank> {
-                return unifiedHqRank(map, hq, *local, knowledge, problem, field, eval);
+                return unifiedHqRank(map, hq, *local, knowledge, problem, field, eval, &hqReachMemo);
             };
+            const FastBuildSlots fastBuildSlots(problem, *local, purchaseWindow);
             const auto buildSlotsFor = [&](const ReplyPassEvaluation &eval) {
-                const auto at = purchaseBoundary(problem, *local, eval, purchaseWindow.unitSlots);
-                return purchaseWindow.affordable([&](Cell c) { return at.occupied.contains(c); }, at.available);
+                return fastBuildSlots.count(eval);
             };
             const auto allowAll = [&](const std::vector<int> &) { return true; };
             const auto stockProposed = handoff->stockProposal
@@ -8298,12 +8727,13 @@ namespace Coordinator
                             if(selected.size()==int(teamBeforeRefinement.size()))
                                 for(int i=0;i<selected.size();++i)teamBeforeRefinement[i]=selected[i].toInt();
                         }
+                        HqReachMemo hqReachMemo(local->width, local->height, hq.home);
                         const auto hqRankFor=[&](const ReplyPassEvaluation &eval) -> std::optional<CombatRank>{
-                            return unifiedHqRank(map, hq, *local, knowledge, problem, field, eval);
+                            return unifiedHqRank(map, hq, *local, knowledge, problem, field, eval, &hqReachMemo);
                         };
+                        const FastBuildSlots fastBuildSlots(problem,*local,purchaseWindow);
                         const auto buildSlotsFor=[&](const ReplyPassEvaluation &eval){
-                            const auto at=purchaseBoundary(problem,*local,eval,purchaseWindow.unitSlots);
-                            return purchaseWindow.affordable([&](Cell c){return at.occupied.contains(c);},at.available);
+                            return fastBuildSlots.count(eval);
                         };
                         const auto allowedByPrior=[&](const std::vector<int> &v){
                             const PlanKey key{v,NO_UNIT,NO_UNIT};

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <tuple>
 #include <utility>
 
 #include <QPoint>
@@ -114,6 +115,22 @@ namespace
 
     bool mapHasPositionFireRangeModifier(GameMap & map)
     {
+        Interpreter* pInterpreter = Interpreter::getInstance();
+        if (pInterpreter == nullptr)
+        {
+            return true;
+        }
+        static const QString FIRERANGE_FUNCTION = QStringLiteral("getFirerangeModifier");
+        static const QString ENEMY_FIRERANGE_FUNCTION = QStringLiteral("getEnemyFirerangeModifier");
+        static const QString MIN_FIRERANGE_FUNCTION = QStringLiteral("getMinFirerangeModifier");
+        static const QString ENEMY_MIN_FIRERANGE_FUNCTION = QStringLiteral("getEnemyMinFirerangeModifier");
+        const auto scriptHasAnyRangeHook = [&](const QString & objId) {
+            return pInterpreter->exists(objId, FIRERANGE_FUNCTION) ||
+                   pInterpreter->exists(objId, ENEMY_FIRERANGE_FUNCTION) ||
+                   pInterpreter->exists(objId, MIN_FIRERANGE_FUNCTION) ||
+                   pInterpreter->exists(objId, ENEMY_MIN_FIRERANGE_FUNCTION);
+        };
+        QSet<QString> checkedCoObjects;
         const qint32 playerCount = map.getPlayerCount();
         for (qint32 player = 0; player < playerCount; ++player)
         {
@@ -124,18 +141,34 @@ namespace
             }
             for (qint32 slot = 0; slot < Coordinator::MobilityEpoch::CO_SLOT_COUNT; ++slot)
             {
-                if (pPlayer->getCO(static_cast<quint8>(slot)) != nullptr)
+                CO* pCO = pPlayer->getCO(static_cast<quint8>(slot));
+                if (pCO == nullptr)
                 {
-                    return true;
+                    continue;
+                }
+                const QString coId = pCO->getCoID();
+                if (!coId.isEmpty() && !checkedCoObjects.contains(coId))
+                {
+                    checkedCoObjects.insert(coId);
+                    if (scriptHasAnyRangeHook(coId))
+                    {
+                        return true;
+                    }
+                }
+                for (const QString & perk : pCO->getPerkList())
+                {
+                    if (perk.isEmpty() || checkedCoObjects.contains(perk))
+                    {
+                        continue;
+                    }
+                    checkedCoObjects.insert(perk);
+                    if (scriptHasAnyRangeHook(perk))
+                    {
+                        return true;
+                    }
                 }
             }
         }
-        Interpreter* pInterpreter = Interpreter::getInstance();
-        if (pInterpreter == nullptr)
-        {
-            return true;
-        }
-        static const QString FIRERANGE_FUNCTION = QStringLiteral("getFirerangeModifier");
         QSet<QString> checked;
         const qint32 width = map.getMapWidth();
         const qint32 height = map.getMapHeight();
@@ -154,7 +187,8 @@ namespace
                     continue;
                 }
                 checked.insert(terrainId);
-                if (pInterpreter->exists(terrainId, FIRERANGE_FUNCTION))
+                if (pInterpreter->exists(terrainId, FIRERANGE_FUNCTION) ||
+                    pInterpreter->exists(terrainId, MIN_FIRERANGE_FUNCTION))
                 {
                     return true;
                 }
@@ -233,10 +267,14 @@ namespace
         Coordinator::BundleBuildCache* m_pCache{nullptr};
         std::vector<MilliFunds> m_actorShotsAtOrigin;
         std::vector<MilliFunds> m_enemyShotsAtOrigin;
+        std::map<std::tuple<std::int32_t, std::int32_t, std::int32_t, std::int32_t>, std::vector<MilliFunds>> m_destActorShotsCache;
+        std::map<std::tuple<std::int32_t, std::int32_t, std::int32_t>, std::vector<MilliFunds>> m_destEnemyShotsCache;
+        std::map<std::pair<std::int32_t, std::int32_t>, std::int8_t> m_directBaseDamagePositive;
         std::int32_t m_generationIndex{0};
         std::int32_t m_actorEngineUnitId{Coordinator::NO_UNIT};
         Unit* m_pActor{nullptr};
         bool m_actorOnActiveFriendlyProduction{false};
+        std::int8_t m_actorHasDirectWeapon{-1};
     };
 
     void CandidateBuilder::ensureCacheInitialized()
@@ -407,7 +445,7 @@ namespace
                                                            std::int32_t excludedVictimIndex)
     {
         std::vector<MilliFunds> span;
-        if (shooter.hpSteps <= 0 || shooter.side == Side::Bystander)
+        if (shooter.hpSteps <= 0 || shooter.side == Side::Bystander || !shooter.pUnit->hasWeapons())
         {
             return span;
         }
@@ -462,6 +500,24 @@ namespace
                     Coordinator::manhattanDistance(shooter.tile, victimTile) > maxReachDistance)
                 {
                     continue;
+                }
+                if (shooter.minRange == 1 && shooter.maxRange == 1)
+                {
+                    const auto dKey = std::pair{shooter.unitIndex, targetIndex};
+                    auto [dIt, dFresh] = m_directBaseDamagePositive.try_emplace(dKey, std::int8_t{-1});
+                    if (dFresh)
+                    {
+                        if (Unit* pV = liveUnit(targetIndex); pV != nullptr)
+                        {
+                            const double baseDmg = m_context.oracle.baseDamageAgainst(
+                                *shooter.pUnit, *pV, 1, 1, 1);
+                            dIt->second = baseDmg > 0.0 ? std::int8_t{1} : std::int8_t{0};
+                        }
+                    }
+                    if (dIt->second == 0)
+                    {
+                        continue;
+                    }
                 }
                 if (pReach == nullptr)
                 {
@@ -619,8 +675,28 @@ namespace
             moved.tile = option.destination;
             moved.hpSteps = actorHpStepsAfter;
             moved.movementPoints = movedMovementPoints(known, option.costs);
-            candidate.actorNextShotsAtDestination = nextShotSpan(moved, damaged, Coordinator::NO_UNIT);
-            candidate.enemyShotsOnActorAtDestination = enemyShotSpan(moved, damaged);
+            if (damaged.unitIndex == Coordinator::NO_UNIT)
+            {
+                const auto aKey = std::tuple{option.destination.x, option.destination.y, moved.movementPoints, actorHpStepsAfter};
+                auto [aIt, aFresh] = m_destActorShotsCache.try_emplace(aKey);
+                if (aFresh)
+                {
+                    aIt->second = nextShotSpan(moved, damaged, Coordinator::NO_UNIT);
+                }
+                candidate.actorNextShotsAtDestination = aIt->second;
+                const auto eKey = std::tuple{option.destination.x, option.destination.y, actorHpStepsAfter};
+                auto [eIt, eFresh] = m_destEnemyShotsCache.try_emplace(eKey);
+                if (eFresh)
+                {
+                    eIt->second = enemyShotSpan(moved, damaged);
+                }
+                candidate.enemyShotsOnActorAtDestination = eIt->second;
+            }
+            else
+            {
+                candidate.actorNextShotsAtDestination = nextShotSpan(moved, damaged, Coordinator::NO_UNIT);
+                candidate.enemyShotsOnActorAtDestination = enemyShotSpan(moved, damaged);
+            }
         }
         return candidate;
     }
@@ -842,27 +918,45 @@ namespace
         {
             return;
         }
-        if (m_pCache->positionFireRangeFixed)
         {
             const std::vector<std::int32_t> & targets = sideUnits(Coordinator::opposingSide(actor.side));
             const std::vector<Coordinator::KnownUnit> & units = m_context.knowledge.units();
-            const std::int32_t maxBound = std::max(actor.maxRange, 1);
+            std::int32_t minBound = 1;
+            if (m_pCache->positionFireRangeFixed && actor.minRange > 1)
+            {
+                if (m_actorHasDirectWeapon < 0)
+                {
+                    m_actorHasDirectWeapon = actor.pUnit->hasDirectWeapon() ? 1 : 0;
+                }
+                if (m_actorHasDirectWeapon == 0)
+                {
+                    minBound = actor.minRange;
+                }
+            }
+            const std::int32_t maxBound = m_pCache->positionFireRangeFixed
+                ? std::max(actor.maxRange, 1)
+                : std::max<std::int32_t>(actor.pUnit->getMaxRange(QPoint(option.destination.x, option.destination.y)), 1);
             bool anyInRange = false;
             for (const std::int32_t targetIndex : targets)
             {
                 const Coordinator::KnownUnit & victim = units[static_cast<std::size_t>(targetIndex)];
-                if (victim.hpRounded > 0 &&
-                    Coordinator::manhattanDistance(option.destination, TilePoint{victim.x, victim.y}) <= maxBound)
+                if (victim.hpRounded > 0)
                 {
-                    anyInRange = true;
-                    break;
+                    const std::int32_t dist =
+                        Coordinator::manhattanDistance(option.destination, TilePoint{victim.x, victim.y});
+                    if (dist >= minBound && dist <= maxBound)
+                    {
+                        anyInRange = true;
+                        break;
+                    }
                 }
             }
             if (!anyInRange)
             {
                 for (const TilePoint terrainTile : m_pCache->breakableTerrainTiles)
                 {
-                    if (Coordinator::manhattanDistance(option.destination, terrainTile) <= maxBound)
+                    const std::int32_t dist = Coordinator::manhattanDistance(option.destination, terrainTile);
+                    if (dist >= minBound && dist <= maxBound)
                     {
                         anyInRange = true;
                         break;
@@ -1097,7 +1191,27 @@ namespace
         // 1. ACTION_LOAD onto reachable friendly transports with free slots.
         if (actor.pUnit->getLoadedUnitCount() == 0 && actionList.contains(QLatin1String(CoreAI::ACTION_LOAD)))
         {
-            for (const QPoint & node : pfs.getAllNodePointsFast(actor.movementPoints + NODE_COST_BOUND_MARGIN))
+            bool hasCompatibleTransport = false;
+            for (const std::int32_t ownIdx : m_pCache->oursUnits)
+            {
+                if (ownIdx == actor.unitIndex)
+                {
+                    continue;
+                }
+                Unit* pCandidateTr = liveUnit(ownIdx);
+                if (pCandidateTr != nullptr && pCandidateTr != actor.pUnit &&
+                    pCandidateTr->getOwner() == &m_context.player &&
+                    pCandidateTr->getLoadingPlace() > pCandidateTr->getLoadedUnitCount() &&
+                    pCandidateTr->getTransportUnits().contains(actorUnitId))
+                {
+                    hasCompatibleTransport = true;
+                    break;
+                }
+            }
+            for (const QPoint & node :
+                 hasCompatibleTransport
+                     ? pfs.getAllNodePointsFast(actor.movementPoints + NODE_COST_BOUND_MARGIN)
+                     : std::vector<QPoint>{})
             {
                 const TilePoint dest{node.x(), node.y()};
                 if (dest == actor.tile || !m_context.map.onMap(dest.x, dest.y))
@@ -1167,14 +1281,15 @@ namespace
             }
             for (const MoveOption & option : options)
             {
-                spGameAction pUnloadAction =
-                    MemoryManagement::create<GameAction>(CoreAI::ACTION_UNLOAD, &m_context.map);
-                pUnloadAction->setTarget(QPoint(actor.tile.x, actor.tile.y));
-                pUnloadAction->setMovepath(option.enginePath, option.costs);
-                if (!pUnloadAction->canBePerformed(CoreAI::ACTION_UNLOAD, EMPTY_FIELD_ACTION, &m_context.player))
+                struct LegalDrop
                 {
-                    continue;
-                }
+                    qint32 slot{0};
+                    std::int32_t cargoKi{Coordinator::NO_UNIT};
+                    std::int32_t cargoHp{1};
+                    Coordinator::MilliFunds cargoCost{0};
+                    TilePoint adj{Coordinator::INVALID_TILE};
+                };
+                std::vector<LegalDrop> legalDrops;
                 for (qint32 slot = 0; slot < loadedCount; ++slot)
                 {
                     Unit* pCargo = actor.pUnit->getLoadedUnit(slot);
@@ -1219,21 +1334,37 @@ namespace
                         {
                             continue;
                         }
-                        const Coordinator::ServiceFacts unloadFacts{
-                            .partnerUnitId = actor.unitIndex,
-                            .partnerReplacementCost = cargoCost,
-                            .partnerHpStepsBefore = cargoHp,
-                            .partnerHpStepsAfter = cargoHp,
-                            .serviceKind = Coordinator::ServiceActionKind::Unload,
-                            .unloadTile = adj,
-                            .cargoSlot = slot,
-                            .cargoKnowledgeIndex = cargoKi,
-                        };
-                        Coordinator::CandidateBundle candidate =
-                            makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
-                        candidate.bundle.components.push_back(Coordinator::serviceComponent(unloadFacts));
-                        addCandidate(std::move(candidate), result);
+                        legalDrops.push_back(LegalDrop{slot, cargoKi, cargoHp, cargoCost, adj});
                     }
+                }
+                if (legalDrops.empty())
+                {
+                    continue;
+                }
+                spGameAction pUnloadAction =
+                    MemoryManagement::create<GameAction>(CoreAI::ACTION_UNLOAD, &m_context.map);
+                pUnloadAction->setTarget(QPoint(actor.tile.x, actor.tile.y));
+                pUnloadAction->setMovepath(option.enginePath, option.costs);
+                if (!pUnloadAction->canBePerformed(CoreAI::ACTION_UNLOAD, EMPTY_FIELD_ACTION, &m_context.player))
+                {
+                    continue;
+                }
+                for (const LegalDrop & drop : legalDrops)
+                {
+                    const Coordinator::ServiceFacts unloadFacts{
+                        .partnerUnitId = actor.unitIndex,
+                        .partnerReplacementCost = drop.cargoCost,
+                        .partnerHpStepsBefore = drop.cargoHp,
+                        .partnerHpStepsAfter = drop.cargoHp,
+                        .serviceKind = Coordinator::ServiceActionKind::Unload,
+                        .unloadTile = drop.adj,
+                        .cargoSlot = drop.slot,
+                        .cargoKnowledgeIndex = drop.cargoKi,
+                    };
+                    Coordinator::CandidateBundle candidate =
+                        makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
+                    candidate.bundle.components.push_back(Coordinator::serviceComponent(unloadFacts));
+                    addCandidate(std::move(candidate), result);
                 }
             }
         }
@@ -1271,6 +1402,16 @@ namespace
                 if (!pPass->getActionList().contains(QLatin1String(CoreAI::ACTION_LOAD)))
                 {
                     continue;
+                }
+                const Coordinator::MobilityCostGrid* pPassGrid = mobilityGridFor(static_cast<std::int32_t>(pKi));
+                if (pPassGrid != nullptr && !pPassGrid->hasZeroCost())
+                {
+                    const qint32 manh = Coordinator::manhattanDistance(TilePoint{ku.x, ku.y}, actor.tile);
+                    if (manh > ku.movementPoints &&
+                        manh > std::max<qint32>(ku.movementPoints, pPass->getMovementpoints(QPoint(ku.x, ku.y))))
+                    {
+                        continue;
+                    }
                 }
                 UnitPathFindingSystem passPfs(&m_context.map, pPass, &m_context.player);
                 passPfs.explore();
@@ -1371,6 +1512,7 @@ namespace
     std::vector<Coordinator::CandidateBundle> CandidateBuilder::build(std::int32_t actorUnitIndex,
                                                                       std::optional<std::size_t> & todayCount)
     {
+        Coordinator::MobilityFieldCache::ScopedFreeze mobilityFreeze(m_context.mobility, m_context.map);
         std::vector<Coordinator::CandidateBundle> result;
         const std::int64_t oracleCallsBefore = m_context.oracle.callCount();
         const std::int64_t oracleHitsBefore = m_context.oracle.hitCount();
@@ -1437,6 +1579,7 @@ namespace
     {
         if (killableEnemies.empty())
             return;
+        Coordinator::MobilityFieldCache::ScopedFreeze mobilityFreeze(m_context.mobility, m_context.map);
         m_generationIndex = 0;
         for (const Coordinator::CandidateBundle & existing : result)
         {

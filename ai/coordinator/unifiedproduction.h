@@ -5,6 +5,7 @@
 #include "ai/coordinator/propertyeconomics.h"
 #include "ai/coordinator/propertystockfield.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -232,9 +233,21 @@ namespace Coordinator
     class UnifiedProductionModel
     {
     public:
+        struct PrecomputedForwardGrid
+        {
+            int gridId{-1};
+            TilePoint origin{INVALID_TILE};
+            std::vector<std::int32_t> dist;
+        };
+
         UnifiedProductionModel() = default;
 
         explicit UnifiedProductionModel(ProductionModelInput input);
+
+        UnifiedProductionModel(ProductionModelInput input,
+                               std::vector<PrecomputedForwardGrid> precomputedForward);
+
+        UnifiedProductionModel cloneForNextWave(ProductionModelInput next) const;
 
         bool valid() const;
 
@@ -304,6 +317,41 @@ namespace Coordinator
             std::int32_t stopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         };
 
+        static constexpr std::size_t UNIFIED_PROD_INLINE_CLAIMED_CAP = 6;
+
+        struct SmallClaimedCoverage
+        {
+            std::array<ClaimedEnemyCoverage, UNIFIED_PROD_INLINE_CLAIMED_CAP> inlineItems{};
+            std::uint8_t inlineCount{0};
+            std::vector<ClaimedEnemyCoverage> overflow;
+
+            void clear() noexcept
+            {
+                inlineCount = 0;
+                overflow.clear();
+            }
+            void push_back(const ClaimedEnemyCoverage & item)
+            {
+                if (overflow.empty() && inlineCount < UNIFIED_PROD_INLINE_CLAIMED_CAP)
+                {
+                    inlineItems[inlineCount++] = item;
+                    return;
+                }
+                if (overflow.empty())
+                {
+                    overflow.reserve(UNIFIED_PROD_INLINE_CLAIMED_CAP + 2);
+                    overflow.insert(overflow.end(), inlineItems.begin(), inlineItems.begin() + inlineCount);
+                }
+                overflow.push_back(item);
+            }
+            std::span<const ClaimedEnemyCoverage> span() const noexcept
+            {
+                return overflow.empty()
+                    ? std::span<const ClaimedEnemyCoverage>(inlineItems.data(), inlineCount)
+                    : std::span<const ClaimedEnemyCoverage>(overflow);
+            }
+        };
+
         struct CandidateScore
         {
             int templateIndex{-1};
@@ -316,14 +364,18 @@ namespace Coordinator
             MilliFunds screenGain{0};
             MilliFunds transportGain{0};
             std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
-            std::vector<ClaimedEnemyCoverage> claimedCoverage;
+            SmallClaimedCoverage claimedCoverage;
+            std::span<const ClaimedEnemyCoverage> effectiveClaimedCoverage() const noexcept
+            {
+                return claimedCoverage.span();
+            }
         };
 
         struct CombatEvalResult
         {
             MilliFunds gain{0};
             std::int32_t firstFireTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
-            std::vector<ClaimedEnemyCoverage> claimedCoverage;
+            SmallClaimedCoverage claimedCoverage;
         };
 
         static bool tileEnterable(const MobilityCostGrid & grid, TilePoint t);
@@ -333,7 +385,22 @@ namespace Coordinator
 
         std::vector<std::int32_t> buildForwardDistances(int gridId, TilePoint origin) const;
 
-        void precompute();
+        void precompute(std::vector<PrecomputedForwardGrid> precomputedForward = {});
+
+        void recomputeDynamicTables();
+
+        const std::vector<std::int32_t> * getSiteForward(int gridId, int siteIdx) const;
+
+        const std::vector<std::int32_t> * getTileForward(int gridId, TilePoint origin) const;
+
+        void ensureSiteTmplPrecomputed(int siteIdx, int tmplIdx) const;
+        void ensureDynSiteTmplCombat(int siteIdx, int tmplIdx) const;
+
+        std::pair<std::int32_t, TilePoint> tileToEnemyMoveAndSquare(
+            TilePoint origin,
+            const ProductionUnitTemplate & tmpl,
+            std::size_t enemyIdx,
+            const std::vector<std::int32_t> * preloadedFwd = nullptr) const;
 
         int findSiteIndex(TilePoint tile, OwnerSign owner) const;
 
@@ -420,7 +487,16 @@ namespace Coordinator
         }
 
         // Sequential horizon combat trace (exact mirror of evaluateCapperGain): pure conservation, zero weights.
-        [[gnu::noinline]] CombatEvalResult evaluateCombatGain(
+        [[gnu::noinline]] bool evaluateCombatGainCached(
+            int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
+            MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
+            std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
+            std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
+            CombatEvalResult & out,
+            std::span<const std::int32_t> threatStopTurns = {},
+            const NavalState * navalState = nullptr) const;
+
+        CombatEvalResult evaluateCombatGain(
             int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
             MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
             std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
@@ -434,16 +510,30 @@ namespace Coordinator
 
         CandidateScore scoreSiteTemplate(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                          std::span<const double> coverage,
-                                         std::vector<std::int32_t> & claimedTurns,
+                                         std::span<const std::int32_t> claimedTurns,
                                          MilliFunds friendlyDirectCapital,
                                          std::int32_t friendlyDirectVehicles,
                                          std::int32_t friendlyCombatCount,
                                          ScreenInventory screens,
                                          std::int32_t friendlyIndirectCount,
-                                         std::int32_t friendlyCapperCount, bool commitClaims,
+                                         std::int32_t friendlyCapperCount,
+                                         std::vector<std::int32_t> * commitClaimsOut,
                                          MilliFunds friendlyAntiAirCapital = -1,
                                          std::span<const std::int32_t> threatStopTurns = {},
                                          const NavalState * navalState = nullptr) const;
+
+        std::vector<CandidateScore> paretoScoresForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
+                                                        std::span<const double> coverage,
+                                                        const std::vector<std::int32_t> & claimedTurns,
+                                                        MilliFunds friendlyDirectCapital,
+                                                        std::int32_t friendlyDirectVehicles,
+                                                        std::int32_t friendlyCombatCount,
+                                                        ScreenInventory screens,
+                                                        std::int32_t friendlyIndirectCount,
+                                                        std::int32_t friendlyCapperCount,
+                                                        MilliFunds friendlyAntiAirCapital,
+                                                        std::span<const std::int32_t> threatStopTurns = {},
+                                                        const NavalState * navalState = nullptr) const;
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                 std::span<const double> coverage,
@@ -479,6 +569,72 @@ namespace Coordinator
 
         CandidateScore quotePurchase(int site, int ti, int wave, GreedyTurnOutcome & state, bool commit) const;
 
+        CandidateScore quotePurchaseReadOnly(int site, int ti, int wave, const GreedyTurnOutcome & state) const;
+
+        struct IncrementalDirtyFlags
+        {
+            std::uint64_t covOrStopChangedMask{0};
+            bool claimsChanged{false};
+            bool directCapChanged{false};
+            bool directVehChanged{false};
+            bool directChokeChanged{false};
+            bool hasDirectArmorChanged{false};
+            bool combatPresenceChanged{false};
+            bool screensChanged{false};
+            bool indirectChanged{false};
+            bool capperCountChanged{false};
+            bool aaChanged{false};
+            bool navalChanged{false};
+        };
+
+        struct CachedE0Outcome
+        {
+            double remHp{UNIFIED_PROD_FULL_HP};
+            MilliFunds ourSpawnLoss{0};
+            MilliFunds enemyCounterLoss{0};
+            bool anyPadEvent{false};
+            bool anyCapperReaches{false};
+            bool unspentCapperFree{false};
+        };
+
+        struct CachedTemplateScore
+        {
+            static constexpr std::uint8_t VALID_CAP = 1;
+            static constexpr std::uint8_t VALID_CBT = 2;
+            static constexpr std::uint8_t VALID_SCR = 4;
+            static constexpr std::uint8_t VALID_TR = 8;
+            static constexpr std::uint8_t VALID_E0 = 16;
+            static constexpr std::uint8_t VALID_ALL = VALID_CAP | VALID_CBT | VALID_SCR | VALID_TR | VALID_E0;
+            MilliFunds rawCapper{0};
+            MilliFunds rawCombat{0};
+            MilliFunds rawScreen{0};
+            MilliFunds rawTransport{0};
+            std::int32_t combatArrival{UNIFIED_PROD_UNREACHABLE_TURNS};
+            SmallClaimedCoverage combatClaimed;
+            CachedE0Outcome e0;
+            CandidateScore finalized;
+            std::uint8_t validMask{0};
+        };
+
+        IncrementalDirtyFlags computeDirtyFlags(const GreedyTurnOutcome & before,
+                                                const GreedyTurnOutcome & after,
+                                                const CandidateScore & sc) const;
+
+        IncrementalDirtyFlags computeStateDiff(const GreedyTurnOutcome & before,
+                                               const GreedyTurnOutcome & after) const;
+
+        std::uint8_t dirtyComponentMask(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                        const IncrementalDirtyFlags & dirty) const;
+
+        CachedE0Outcome computeE0PadOutcome(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                            std::span<const double> coverage) const;
+
+        void finalizeCachedTemplateScore(int siteIdx, int tmplIdx, CachedTemplateScore & slot) const;
+
+        CandidateScore scoreSiteTemplateIncremental(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                                    const GreedyTurnOutcome & state,
+                                                    CachedTemplateScore & slot) const;
+
         [[gnu::noinline]] GreedyTurnOutcome evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
                                                    std::int32_t spawnTurn, std::vector<double> coverage,
                                                    std::vector<std::int32_t> claimedTurns,
@@ -491,11 +647,13 @@ namespace Coordinator
                                                    MilliFunds friendlyAntiAirCapital = -1,
                                                    bool trySeeds = true,
                                                    std::vector<std::int32_t> threatStopTurns = {},
-                                                   std::optional<NavalState> navalState = std::nullopt) const;
+                                                   std::optional<NavalState> navalState = std::nullopt,
+                                                   bool projectActiveClaims = true) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,
-                                           std::int32_t nextWave) const;
+                                           std::int32_t nextWave,
+                                           bool projectActiveClaims = true) const;
 
         MilliFunds evaluateTomorrowBest(std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
                                         const std::vector<double> & coverage,
@@ -509,12 +667,14 @@ namespace Coordinator
                                         MilliFunds friendlyAntiAirCapital = -1,
                                         std::int32_t startWave = 1,
                                         const std::vector<std::int32_t> & threatStopTurns = {},
-                                        std::optional<NavalState> navalState = std::nullopt) const;
+                                        std::optional<NavalState> navalState = std::nullopt,
+                                        bool projectActiveClaims = true) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;
 
-        MilliFunds tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state) const;
+        MilliFunds tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state,
+                                 bool projectActiveClaims = true) const;
 
         ProductionBuildOrder purchaseOrder(int site, const CandidateScore & sc) const;
 
@@ -523,32 +683,13 @@ namespace Coordinator
 
         void searchExactToday(std::span<const int> sites, std::span<const int> futureSites,
                               MilliFunds funds, const std::vector<double> & coverage,
-                              const std::vector<std::int32_t> & claims, ProductionPlan & best, bool exhaustive) const;
+                              const std::vector<std::int32_t> & claims, ProductionPlan & best, bool exhaustive,
+                              bool cacheSubsets = false) const;
 
         [[gnu::noinline]] void searchGreedyWithBigAlternatives(std::span<const int> sites, std::span<const int> futureSites,
                                              MilliFunds funds, const std::vector<double> & coverage,
-                                             const std::vector<std::int32_t> & claims, ProductionPlan & best) const;
-
-        struct TomorrowCacheKey
-        {
-            std::int32_t startWave{1};
-            std::int32_t siteCount{0};
-            int firstSite{-1};
-            MilliFunds tomorrowFunds{0};
-            MilliFunds directCapital{0};
-            std::int32_t directVehicles{0};
-            std::int32_t combatCount{0};
-            std::int32_t screenBodies{0};
-            std::int32_t screenVehicles{0};
-            std::int32_t indirectCount{0};
-            std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
-            NavalState naval;
-            std::vector<std::int32_t> quantizedCoverage;
-            std::vector<std::int32_t> claims;
-            std::vector<std::int32_t> threatStopTurns;
-            auto operator<=>(const TomorrowCacheKey &) const = default;
-        };
+                                             const std::vector<std::int32_t> & claims, ProductionPlan & best,
+                                             bool projectActiveClaims = true) const;
 
         ProductionModelInput m_input;
         std::vector<MilliFunds> m_enemyPerTurnThreat;
@@ -559,14 +700,6 @@ namespace Coordinator
         std::int32_t m_liveGroundEnemyCount{0};
         std::int32_t m_liveNavalEnemyCount{0};
         std::int32_t m_ferryHorizon{UNIFIED_PROD_DEFAULT_HORIZON};
-        std::map<int, std::vector<std::vector<std::int32_t>>> m_siteForwardCost;
-        mutable std::map<std::tuple<int, int, int>, std::vector<std::int32_t>> m_tileForwardCost;
-        std::map<int, std::vector<std::vector<std::int32_t>>> m_siteToPropCost;
-        std::map<int, std::vector<std::vector<std::int32_t>>> m_propToPropCost;
-        mutable std::map<std::tuple<int, std::int32_t, std::int32_t, std::size_t>, std::vector<std::int32_t>>
-            m_enemyFireRingCost;
-        std::map<int, MilliFunds> m_captureSitePerTurnSurplus;
-        mutable std::map<TomorrowCacheKey, MilliFunds> m_tomorrowCache;
         struct FastCache;
         mutable std::shared_ptr<FastCache> m_fast;
     };

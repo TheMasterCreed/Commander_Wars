@@ -27,8 +27,15 @@ namespace
         return cost < 0 ? Coordinator::IMPASSABLE_COST : cost;
     }
 
-    bool mapHasAnyCo(GameMap & map)
+    bool mapHasCoMovementModifier(GameMap & map)
     {
+        Interpreter* pInterpreter = Interpreter::getInstance();
+        if (pInterpreter == nullptr)
+        {
+            return true;
+        }
+        static const QString MODIFIER_FUNCTION = QStringLiteral("getMovementcostModifier");
+        QSet<QString> checked;
         const qint32 playerCount = map.getPlayerCount();
         for (qint32 player = 0; player < playerCount; ++player)
         {
@@ -39,9 +46,30 @@ namespace
             }
             for (qint32 slot = 0; slot < Coordinator::MobilityEpoch::CO_SLOT_COUNT; ++slot)
             {
-                if (pPlayer->getCO(static_cast<quint8>(slot)) != nullptr)
+                CO* pCO = pPlayer->getCO(static_cast<quint8>(slot));
+                if (pCO == nullptr)
                 {
-                    return true;
+                    continue;
+                }
+                const QString coId = pCO->getCoID();
+                if (!coId.isEmpty() && !checked.contains(coId))
+                {
+                    checked.insert(coId);
+                    if (pInterpreter->exists(coId, MODIFIER_FUNCTION))
+                    {
+                        return true;
+                    }
+                }
+                for (const QString & perk : pCO->getPerkList())
+                {
+                    if (!perk.isEmpty() && !checked.contains(perk))
+                    {
+                        checked.insert(perk);
+                        if (pInterpreter->exists(perk, MODIFIER_FUNCTION))
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -93,7 +121,8 @@ namespace
         friend auto operator<=>(const TileCostKey &, const TileCostKey &) = default;
     };
 
-    Coordinator::MobilityCostGrid buildMobilityGrid(GameMap & map, Player & owner, const QString & unitId)
+    Coordinator::MobilityCostGrid buildMobilityGrid(GameMap & map, Player & owner, const QString & unitId,
+                                                    bool hasTerrainMod, bool hasCoMoveMod)
     {
         const qint32 width = map.getMapWidth();
         const qint32 height = map.getMapHeight();
@@ -101,10 +130,10 @@ namespace
         spUnit pUnit = MemoryManagement::create<Unit>(unitId, &owner, false, &map);
         const bool directionIndependent =
             MovementTableManager::getInstance()->getSupportsFastPfs(pUnit->getMovementType()) &&
-            !mapHasTerrainMovementModifier(map);
+            !hasTerrainMod;
         if (directionIndependent)
         {
-            const bool memoizeByTileKind = !mapHasAnyCo(map);
+            const bool memoizeByTileKind = !hasCoMoveMod;
             std::map<TileCostKey, qint32> costByTileKind;
             for (qint32 y = 0; y < height; ++y)
             {
@@ -256,11 +285,112 @@ namespace Coordinator
         m_grids.clear();
         m_epoch = MobilityEpoch();
         m_hasEpoch = false;
+        m_epochHasTerrainMod.reset();
+        m_epochHasCoMoveMod.reset();
         m_buildCount = 0;
     }
 
-    std::size_t MobilityFieldCache::entryIndex(GameMap & map, Player & owner, const QString & unitId)
+    bool MobilityFieldCache::matchesEpoch(GameMap & map) const
     {
+        if (!m_hasEpoch || map.getTerrainGeneration() != m_epoch.terrainGeneration)
+        {
+            return false;
+        }
+        GameRules* pRules = map.getGameRules();
+        const qint32 weatherId = pRules != nullptr ? pRules->getCurrentWeatherId() : MobilityEpoch::NO_WEATHER;
+        if (weatherId != m_epoch.weatherId)
+        {
+            return false;
+        }
+        const qint32 playerCount = map.getPlayerCount();
+        if (static_cast<std::size_t>(std::max<qint32>(0, playerCount)) != m_epoch.playerTeams.size())
+        {
+            return false;
+        }
+        qsizetype coSlotIndex = 0;
+        for (qint32 player = 0; player < playerCount; ++player)
+        {
+            Player* pPlayer = map.getPlayer(player);
+            const qint32 team = pPlayer != nullptr ? pPlayer->getTeam() : MobilityEpoch::NO_OWNER;
+            if (team != m_epoch.playerTeams[static_cast<std::size_t>(player)])
+            {
+                return false;
+            }
+            for (qint32 slot = 0; slot < MobilityEpoch::CO_SLOT_COUNT; ++slot, ++coSlotIndex)
+            {
+                CO* pCO = pPlayer != nullptr ? pPlayer->getCO(static_cast<quint8>(slot)) : nullptr;
+                const qint32 powerMode = pCO != nullptr ? static_cast<qint32>(pCO->getPowerMode()) : MobilityEpoch::NO_CO;
+                if (powerMode != m_epoch.coPowerModes[static_cast<std::size_t>(coSlotIndex)])
+                {
+                    return false;
+                }
+                if (pCO == nullptr)
+                {
+                    if (!m_epoch.coIds[coSlotIndex].isEmpty() || !m_epoch.coPerks[coSlotIndex].isEmpty())
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                if (pCO->getCoID() != m_epoch.coIds[coSlotIndex])
+                {
+                    return false;
+                }
+                const QStringList perks = pCO->getPerkList();
+                const QString & expectedPerks = m_epoch.coPerks[coSlotIndex];
+                if (perks.isEmpty())
+                {
+                    if (!expectedPerks.isEmpty())
+                    {
+                        return false;
+                    }
+                }
+                else if (perks.size() == 1)
+                {
+                    if (perks.front() != expectedPerks)
+                    {
+                        return false;
+                    }
+                }
+                else if (perks.join(QChar(',')) != expectedPerks)
+                {
+                    return false;
+                }
+            }
+        }
+        const qint32 width = map.getMapWidth();
+        const qint32 height = map.getMapHeight();
+        std::size_t bldgIdx = 0;
+        for (qint32 y = 0; y < height; ++y)
+        {
+            for (qint32 x = 0; x < width; ++x)
+            {
+                Building* pBuilding = map.getTerrain(x, y)->getBuilding();
+                if (pBuilding == nullptr)
+                {
+                    continue;
+                }
+                if (bldgIdx >= m_epoch.buildingOwners.size())
+                {
+                    return false;
+                }
+                Player* pOwner = pBuilding->getOwner();
+                const qint32 ownerId = pOwner != nullptr ? pOwner->getPlayerID() : MobilityEpoch::NO_OWNER;
+                if (ownerId != m_epoch.buildingOwners[bldgIdx++])
+                {
+                    return false;
+                }
+            }
+        }
+        return bldgIdx == m_epoch.buildingOwners.size();
+    }
+
+    void MobilityFieldCache::ensureEpoch(GameMap & map)
+    {
+        if (m_hasEpoch && matchesEpoch(map))
+        {
+            return;
+        }
         MobilityEpoch epoch = MobilityEpoch::capture(map);
         if (!m_hasEpoch || !(epoch == m_epoch))
         {
@@ -272,6 +402,14 @@ namespace Coordinator
             m_epoch = std::move(epoch);
             m_hasEpoch = true;
         }
+    }
+
+    std::size_t MobilityFieldCache::entryIndex(GameMap & map, Player & owner, const QString & unitId)
+    {
+        if (!m_hasEpoch || m_freezeDepth == 0)
+        {
+            ensureEpoch(map);
+        }
         const MobilityProfile profile{owner.getPlayerID(), unitId};
         for (std::size_t entry = 0; entry < m_entries.size(); ++entry)
         {
@@ -280,7 +418,15 @@ namespace Coordinator
                 return entry;
             }
         }
-        MobilityCostGrid grid = buildMobilityGrid(map, owner, unitId);
+        if (!m_epochHasTerrainMod.has_value())
+        {
+            m_epochHasTerrainMod = mapHasTerrainMovementModifier(map);
+        }
+        if (!m_epochHasCoMoveMod.has_value())
+        {
+            m_epochHasCoMoveMod = mapHasCoMovementModifier(map);
+        }
+        MobilityCostGrid grid = buildMobilityGrid(map, owner, unitId, *m_epochHasTerrainMod, *m_epochHasCoMoveMod);
         ++m_buildCount;
         std::size_t gridIndex = m_grids.size();
         for (std::size_t candidate = 0; candidate < m_grids.size(); ++candidate)

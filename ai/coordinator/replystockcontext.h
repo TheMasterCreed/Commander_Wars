@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include "ai/coordinator/masterassignmentfuture.h"
@@ -272,11 +273,40 @@ namespace Coordinator
             std::optional<PricedRow> priced;
         };
 
+        struct EnemyClaim
+        {
+            std::int32_t turns{0};
+            std::size_t row{0};
+            std::size_t col{0};
+
+            friend constexpr auto operator<=>(const EnemyClaim &, const EnemyClaim &) = default;
+        };
+
+        struct KilledRowsHash
+        {
+            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
+            static constexpr std::size_t HASH_SHIFT = 6;
+
+            std::size_t operator()(const std::vector<std::size_t> & rows) const noexcept
+            {
+                std::size_t h = rows.size() * HASH_MIX;
+                for (const std::size_t r : rows)
+                {
+                    h ^= r + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                }
+                return h;
+            }
+        };
+
         ReplyStockStatus extend(const ContinuationKey & key, ReplyStockCounters & counters);
         ReplyStockStatus claimKey(const ContinuationKey & key, std::vector<bool> & capturedNodes,
                                   std::vector<bool> & acting, std::span<const std::uint8_t> blockedNodes = {}) const;
         ReplyStockStatus keyInstance(const ContinuationKey & key, SequentialInstance & instance,
                                      std::span<const std::uint8_t> blockedNodes = {}) const;
+        ReplyStockStatus syncScratchInstance(const ContinuationKey & key,
+                                             std::span<const std::uint8_t> blockedNodes = {});
+        bool prepareScratchForcedModel(const ContinuationKey & key,
+                                       std::span<const std::uint8_t> blockedNodes = {});
         ReplyStockStatus composeCeiling(const ContinuationKey & key, ReplyStockCeiling & result);
         ReplyStockStatus composeFloor(const ContinuationKey & key, const ReplyStockFloor * reference,
                                       ReplyStockFloor & result, std::span<const std::uint8_t> blockedNodes = {},
@@ -299,17 +329,29 @@ namespace Coordinator
 
         std::unique_ptr<PropertyStockField> m_field;
         std::vector<std::int32_t> m_nodeSlots;
+        std::vector<std::int32_t> m_nodeOfSlot;
         std::vector<PropertyStockColumn> m_nodeColumns;
         std::vector<SequentialClassKey> m_classKeys;
         std::vector<SequentialClassTable> m_classTables;
         std::vector<std::int32_t> m_classOfRow;
         std::vector<SequentialRow> m_dayRows;
-        std::map<CanonicalPlanActionKey, ActionEntry> m_actions;
+        std::vector<std::int32_t> m_minOurDayTurn;
+        std::vector<std::int32_t> m_enemyRowByKnowledge;
+        std::vector<EnemyClaim> m_allEnemyClaims;
+        std::vector<std::int32_t> m_baseClaimedEnemyTurn;
+        mutable std::uint64_t m_lastKilledMask{0};
+        mutable const std::vector<std::int32_t>* m_pLastClaimedTurn{nullptr};
+        mutable std::unordered_map<std::uint64_t, std::vector<std::int32_t>> m_claimedEnemyTurnByMask;
+        mutable std::unordered_map<std::vector<std::size_t>, std::vector<std::int32_t>, KilledRowsHash>
+            m_claimedEnemyTurnByRows;
+        std::unordered_map<CanonicalPlanActionKey, ActionEntry, CanonicalPlanActionKeyHash> m_actions;
         std::vector<MilliFunds> m_prices;
         std::uint64_t m_priceVersion{0};
         std::vector<MasterFuturePricedClass> m_pricedClasses;
         std::vector<bool> m_classPriced;
         std::vector<std::optional<PricedRow>> m_pricedDayRows;
+        SequentialInstance m_scratchInstance;
+        MasterPlanPricingModel m_scratchForcedModel;
         RefinementLedger m_meter;
         bool m_valid{false};
     };

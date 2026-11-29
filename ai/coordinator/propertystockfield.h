@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include "ai/coordinator/mobilityfield.h"
@@ -225,12 +226,56 @@ namespace Coordinator
             friend constexpr auto operator<=>(const ArrivalKey &, const ArrivalKey &) = default;
         };
 
+        struct ArrivalKeyHash
+        {
+            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
+            static constexpr std::size_t HASH_SHIFT = 6;
+
+            std::size_t operator()(const ArrivalKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.gridIdentity) * HASH_MIX;
+                h ^= static_cast<std::size_t>(k.movementPoints) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                h ^= static_cast<std::size_t>(k.x) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                h ^= static_cast<std::size_t>(k.y) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                return h;
+            }
+        };
+
         struct MarginalKey
         {
             std::int32_t row{NO_STOCK_ROW};
             std::int32_t excludedColumn{NO_STOCK_COLUMN};
 
             friend constexpr auto operator<=>(const MarginalKey &, const MarginalKey &) = default;
+        };
+
+        struct MarginalKeyHash
+        {
+            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
+            static constexpr std::size_t HASH_SHIFT = 6;
+
+            std::size_t operator()(const MarginalKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.row) * HASH_MIX;
+                h ^= static_cast<std::size_t>(k.excludedColumn) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                return h;
+            }
+        };
+
+        struct RemovedRowsHash
+        {
+            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
+            static constexpr std::size_t HASH_SHIFT = 6;
+
+            std::size_t operator()(const std::vector<std::int32_t> & rows) const noexcept
+            {
+                std::size_t h = rows.size() * HASH_MIX;
+                for (const std::int32_t r : rows)
+                {
+                    h ^= static_cast<std::size_t>(r) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                }
+                return h;
+            }
         };
 
         const ArrivalVectors & arrivalsFrom(std::int32_t gridIdentity, std::int32_t movementPoints,
@@ -270,11 +315,18 @@ namespace Coordinator
         std::vector<std::int32_t> m_enemyArrivals;
         std::vector<MobilityCostGrid> m_grids;
         ActivationField m_reach;
-        std::map<ArrivalKey, ArrivalVectors> m_arrivals;
+        AssignmentSolver m_scratchSolver;
+        mutable std::vector<std::int32_t> m_ourRowByKnowledge;
+        mutable std::size_t m_ourRowIndexCount{0};
+        mutable std::vector<std::int32_t> m_enemyRowByKnowledge;
+        mutable std::size_t m_enemyRowIndexCount{0};
+        std::unordered_map<ArrivalKey, ArrivalVectors, ArrivalKeyHash> m_arrivals;
         // Kept apart from m_arrivals so a raw request never answers a clipped one, nor the reverse.
-        std::map<ArrivalKey, ArrivalVectors> m_rawArrivals;
-        std::map<MarginalKey, MarginalTable> m_marginals;
-        std::map<std::int32_t, MilliFunds> m_enemyOptimaWithoutRow;
+        std::unordered_map<ArrivalKey, ArrivalVectors, ArrivalKeyHash> m_rawArrivals;
+        std::unordered_map<MarginalKey, MarginalTable, MarginalKeyHash> m_marginals;
+        std::unordered_map<std::int32_t, MilliFunds> m_enemyOptimaWithoutRow;
+        std::unordered_map<std::uint64_t, MilliFunds> m_enemyLossByMask;
+        std::unordered_map<std::vector<std::int32_t>, MilliFunds, RemovedRowsHash> m_enemyLossByRows;
 #ifdef COW_COORDINATED_REFINEMENT_TESTING
         LaterListMeasure m_laterMeasure;
 #endif

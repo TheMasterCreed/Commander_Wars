@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -439,26 +441,56 @@ bool CoordinatedAi::ensureFactLayers()
 void CoordinatedAi::buildFactLayers()
 {
     using Clock = std::chrono::steady_clock;
+    static constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
+    const char * profilePath = std::getenv("COW_UNIFIED_PROFILE");
+    const bool profileEnabled = profilePath != nullptr && profilePath[0] != '\0';
     const bool timed =
         Coordinator::decisionTraceEnabled() ||
         Coordinator::planningTimingAuditEnabled();
     Clock::time_point factStart;
+    Clock::time_point profStart;
+    double profCaptureMs = 0.0;
+    double profAttackMs = 0.0;
+    double profPropsMs = 0.0;
+    double profStockMs = 0.0;
     if (timed)
     {
         factStart = Clock::now();
+    }
+    if (profileEnabled)
+    {
+        profStart = Clock::now();
     }
     m_dayStartKnowledge =
         Coordinator::BattlefieldKnowledge::capture(*m_pMap, *m_pPlayer);
     updateStealthMemory(m_dayStartKnowledge);
     Coordinator::pumpUiEventsIfDue();
+    if (profileEnabled)
+    {
+        const auto now = Clock::now();
+        profCaptureMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profStart).count() / PROFILE_NS_TO_MS;
+        profStart = now;
+    }
     // MobilityFieldCache validates MobilityEpoch on lookup and invalidates on terrain, weather, CO, or owner changes.
     m_attackOpportunities =
         Coordinator::buildAttackOpportunityField(
             *m_pMap, m_dayStartKnowledge, m_mobilityFields);
     Coordinator::pumpUiEventsIfDue();
+    if (profileEnabled)
+    {
+        const auto now = Clock::now();
+        profAttackMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profStart).count() / PROFILE_NS_TO_MS;
+        profStart = now;
+    }
     m_properties =
         Coordinator::buildPropertyEconomics(*m_pMap, m_dayStartKnowledge);
     Coordinator::pumpUiEventsIfDue();
+    if (profileEnabled)
+    {
+        const auto now = Clock::now();
+        profPropsMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profStart).count() / PROFILE_NS_TO_MS;
+        profStart = now;
+    }
     Clock::time_point propertyStockStart;
     if (timed)
     {
@@ -470,6 +502,17 @@ void CoordinatedAi::buildFactLayers()
         m_properties,
         m_mobilityFields,
         Coordinator::makeValuationContext(*m_pMap).horizonTurns);
+    if (profileEnabled)
+    {
+        profStockMs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - profStart).count() /
+            PROFILE_NS_TO_MS;
+        if (std::FILE * f = std::fopen(profilePath, "a"))
+        {
+            std::fprintf(f, "ai_facts_capture=%.1f ai_facts_attack=%.1f ai_facts_props=%.1f ai_facts_stock=%.1f\n",
+                         profCaptureMs, profAttackMs, profPropsMs, profStockMs);
+            std::fclose(f);
+        }
+    }
     if (timed)
     {
         const Clock::time_point factEnd = Clock::now();
@@ -831,6 +874,14 @@ void CoordinatedAi::buildTurnPlan()
     }
     const std::vector<Coordinator::TilePoint> followTiles =
         Coordinator::followTilesFor(buildFollowTiles, std::move(plannableTiles));
+    static constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
+    const char * profilePath = std::getenv("COW_UNIFIED_PROFILE");
+    const bool profileEnabled = profilePath != nullptr && profilePath[0] != '\0';
+    Clock::time_point profCandStart;
+    if (profileEnabled)
+    {
+        profCandStart = Clock::now();
+    }
     for (std::size_t slot = 0; slot < units.size(); ++slot)
     {
         Coordinator::pumpUiEventsIfDue();
@@ -933,6 +984,14 @@ void CoordinatedAi::buildTurnPlan()
     }
 
     // Stage 2: append 1-pass breakthrough candidates across enemies killable this turn.
+    double profCandGenMs = 0.0;
+    double profBreakthroughMs = 0.0;
+    if (profileEnabled)
+    {
+        const auto now = Clock::now();
+        profCandGenMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profCandStart).count() / PROFILE_NS_TO_MS;
+        profCandStart = now;
+    }
     if (directUnifiedActing && !input.actors.empty())
     {
         std::vector<std::int32_t> maxDmgByEnemyKi(units.size(), 0);
@@ -996,6 +1055,17 @@ void CoordinatedAi::buildTurnPlan()
                         maxCandidatesPerActor, buildStats.candidateCount - btBefore);
                 }
             }
+        }
+    }
+
+    if (profileEnabled)
+    {
+        profBreakthroughMs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - profCandStart).count() /
+            PROFILE_NS_TO_MS;
+        if (std::FILE * f = std::fopen(profilePath, "a"))
+        {
+            std::fprintf(f, "ai_candgen=%.1f ai_breakthrough=%.1f\n", profCandGenMs, profBreakthroughMs);
+            std::fclose(f);
         }
     }
 
@@ -2935,14 +3005,49 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
         m_unifiedOpenSiteCount = openSites.size();
         if (!openSites.empty() && currentFunds > 0)
         {
+            using ProfileClock = std::chrono::steady_clock;
+            static constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
+            const char * profilePath = std::getenv("COW_UNIFIED_PROFILE");
+            const bool profileEnabled = profilePath != nullptr && profilePath[0] != '\0';
+            ProfileClock::time_point profStart;
+            double profPrepMs = 0.0;
+            double profModelMs = 0.0;
+            double profPlanMs = 0.0;
+            if (profileEnabled)
+            {
+                profStart = ProfileClock::now();
+            }
             const auto liveKnowledge = Coordinator::BattlefieldKnowledge::capture(*m_pMap, *m_pPlayer);
             updateStealthMemory(liveKnowledge);
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
             Coordinator::DamageOracle liveOracle(*m_pMap);
+            if (profileEnabled)
+            {
+                const auto now = ProfileClock::now();
+                profPrepMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profStart).count() / PROFILE_NS_TO_MS;
+                profStart = now;
+            }
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
                 rememberedEnemySubCapital());
+            if (profileEnabled)
+            {
+                const auto now = ProfileClock::now();
+                profModelMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profStart).count() / PROFILE_NS_TO_MS;
+                profStart = now;
+            }
             const auto plan = model.planBuilds(openSites, Coordinator::toMilliFunds(currentFunds));
+            if (profileEnabled)
+            {
+                profPlanMs = std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - profStart).count() /
+                    PROFILE_NS_TO_MS;
+                if (std::FILE * f = std::fopen(profilePath, "a"))
+                {
+                    std::fprintf(f, "ai_build_prep=%.1f ai_build_model=%.1f ai_build_plan=%.1f\n",
+                                 profPrepMs, profModelMs, profPlanMs);
+                    std::fclose(f);
+                }
+            }
             m_unifiedBuildQueue = plan.orders;
 
             QJsonArray orderArr;

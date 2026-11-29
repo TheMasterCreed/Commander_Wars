@@ -27,11 +27,33 @@ namespace Coordinator
         MasterReplyActions result;
         result.actions.reserve(replay.ordering.order.size());
         result.actorSlots.reserve(replay.ordering.order.size());
+        const std::size_t noSlot = actors.size();
+        const std::size_t actionBound = static_cast<std::size_t>(std::max<std::int32_t>(0, replay.plan.actionCount()));
+        std::vector<std::size_t> slotByAction(actionBound, noSlot);
+        for (std::size_t slot = 0; slot < replay.actionIndices.size(); ++slot)
+        {
+            const std::int32_t idx = replay.actionIndices[slot];
+            if (idx >= 0 && static_cast<std::size_t>(idx) < actionBound && slotByAction[static_cast<std::size_t>(idx)] == noSlot)
+            {
+                slotByAction[static_cast<std::size_t>(idx)] = slot;
+            }
+        }
         for (const std::int32_t actionIndex : replay.ordering.order)
         {
-            const auto found = std::find(replay.actionIndices.begin(), replay.actionIndices.end(), actionIndex);
-            const auto slot = static_cast<std::size_t>(found - replay.actionIndices.begin());
-            if (found == replay.actionIndices.end() || choices[slot] == NO_CANDIDATE)
+            std::size_t slot = noSlot;
+            if (actionIndex >= 0 && static_cast<std::size_t>(actionIndex) < actionBound)
+            {
+                slot = slotByAction[static_cast<std::size_t>(actionIndex)];
+            }
+            else
+            {
+                const auto found = std::find(replay.actionIndices.begin(), replay.actionIndices.end(), actionIndex);
+                if (found != replay.actionIndices.end())
+                {
+                    slot = static_cast<std::size_t>(found - replay.actionIndices.begin());
+                }
+            }
+            if (slot >= actors.size() || choices[slot] == NO_CANDIDATE)
             {
                 return std::nullopt;
             }

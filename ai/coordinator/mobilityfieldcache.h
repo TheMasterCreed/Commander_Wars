@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <QString>
@@ -48,6 +49,32 @@ namespace Coordinator
     class MobilityFieldCache
     {
     public:
+        // Validates epoch once on entry and skips per-call epoch scans during read-only planning.
+        class ScopedFreeze
+        {
+        public:
+            ScopedFreeze(MobilityFieldCache & cache, GameMap & map)
+                : m_cache(&cache)
+            {
+                m_cache->ensureEpoch(map);
+                ++m_cache->m_freezeDepth;
+            }
+
+            ~ScopedFreeze()
+            {
+                if (m_cache != nullptr && m_cache->m_freezeDepth > 0)
+                {
+                    --m_cache->m_freezeDepth;
+                }
+            }
+
+            ScopedFreeze(const ScopedFreeze &) = delete;
+            ScopedFreeze & operator=(const ScopedFreeze &) = delete;
+
+        private:
+            MobilityFieldCache* m_cache{nullptr};
+        };
+
         // The reference stays valid until the next grid() call, which may detect a new epoch and drop every grid.
         const MobilityCostGrid & grid(GameMap & map, Player & owner, const QString & unitId);
         void clear();
@@ -80,10 +107,15 @@ namespace Coordinator
             std::size_t gridIndex{0};
         };
 
+        bool matchesEpoch(GameMap & map) const;
+        void ensureEpoch(GameMap & map);
         std::size_t entryIndex(GameMap & map, Player & owner, const QString & unitId);
 
         MobilityEpoch m_epoch;
         bool m_hasEpoch{false};
+        std::int32_t m_freezeDepth{0};
+        std::optional<bool> m_epochHasTerrainMod;
+        std::optional<bool> m_epochHasCoMoveMod;
         std::vector<Entry> m_entries;
         // Owning pointers keep grid() references valid across later inserts.
         std::vector<std::unique_ptr<MobilityCostGrid>> m_grids;

@@ -340,6 +340,22 @@ namespace Coordinator
         VacateRetaliationResult computeVacateRetaliationLoss(
             const ReplyPassEvaluation & eval, std::span<const int> deterredShooters = {}) const;
 
+        int gridMinStepCost(int effGrid) const;
+
+        const std::vector<std::int32_t> * reverseTileDistField(int effGrid, TilePoint goal, bool allowAdjacent) const;
+
+        const std::vector<std::int32_t> * reverseRingDistField(int effGrid, TilePoint target, int effMin, int effMax) const;
+
+        int indirectScreenContactCountWithKilled(int ownKi, TilePoint ownPos, std::span<const int> choices,
+                                                 std::span<const std::uint8_t> killed, bool anyKilled) const;
+
+        bool hasAnyExposedActiveCapper(std::span<const int> choices) const;
+
+        void fillKilledEnemiesInChoices(std::span<const int> choices, std::vector<std::uint8_t> & killed,
+                                        bool & anyKilled) const;
+
+        void populateEvalSnapshot(const ReplyPassEvaluation & eval) const;
+
         std::vector<std::uint8_t> killedEnemiesInChoices(std::span<const int> choices) const;
 
         // Prices E1 follow-up loss for trapped units with conserved 1-action-per-enemy capacity.
@@ -355,7 +371,8 @@ namespace Coordinator
         static bool tileEnterable(const MobilityCostGrid & grid, TilePoint t);
 
         std::vector<std::int32_t> buildReversePathDistancesOnGrid(
-            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0) const;
+            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0,
+            int minStepCost = -1, int maxFiniteCost = -1) const;
 
         std::vector<std::int32_t> buildReversePathDistances(
             int gridId, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0) const;
@@ -611,6 +628,9 @@ namespace Coordinator
         mutable std::int64_t m_profTrapNs{0};
         mutable std::int64_t m_profFactoryNs{0};
         mutable std::int64_t m_profRepairBrkNs{0};
+        mutable std::int64_t m_profTransportNs{0};
+        mutable std::int64_t m_profGeoNs{0};
+        mutable std::int64_t m_profCtorNs{0};
         struct FastCache;
         mutable std::shared_ptr<FastCache> m_fast;
 

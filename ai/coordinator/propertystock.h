@@ -189,7 +189,7 @@ namespace Coordinator
             m_columnPotential.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, 0);
             m_columnRow.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, FREE_COLUMN);
             m_columnPredecessor.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, 0);
-            m_columnAvailable.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, true);
+            m_columnAvailable.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, 1);
             m_augmentations = 0;
             for (std::int32_t row = 1; row <= m_rowCount; ++row)
             {
@@ -283,7 +283,7 @@ namespace Coordinator
         void withdrawColumn(std::int32_t column)
         {
             const std::int32_t freedRow = m_columnRow[static_cast<std::size_t>(column)];
-            m_columnAvailable[static_cast<std::size_t>(column)] = false;
+            m_columnAvailable[static_cast<std::size_t>(column)] = 0;
             m_columnRow[static_cast<std::size_t>(column)] = FREE_COLUMN;
             augmentFrom(freedRow);
         }
@@ -292,25 +292,45 @@ namespace Coordinator
         {
             ++m_augmentations;
             m_reduced.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, ASSIGNMENT_INFINITY);
-            m_visited.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, false);
+            m_visited.assign(static_cast<std::size_t>(m_paddedColumnCount) + 1, 0);
             m_columnRow[0] = row;
             std::int32_t current = 0;
             do
             {
-                m_visited[static_cast<std::size_t>(current)] = true;
+                m_visited[static_cast<std::size_t>(current)] = 1;
                 const std::int32_t sourceRow = m_columnRow[static_cast<std::size_t>(current)];
+                const MilliFunds rowPot = m_rowPotential[static_cast<std::size_t>(sourceRow)];
+                const MilliFunds* rowWeights =
+                    m_weights.data() + static_cast<std::size_t>(sourceRow - 1) * static_cast<std::size_t>(m_columnCount);
                 MilliFunds step = ASSIGNMENT_INFINITY;
                 std::int32_t next = 0;
-                for (std::int32_t column = 1; column <= m_paddedColumnCount; ++column)
+                for (std::int32_t column = 1; column <= m_columnCount; ++column)
                 {
                     const std::size_t slot = static_cast<std::size_t>(column);
-                    if (m_visited[slot] || !m_columnAvailable[slot])
+                    if (m_visited[slot] != 0 || m_columnAvailable[slot] == 0)
                     {
                         continue;
                     }
-                    const MilliFunds candidate = costOf(sourceRow, column) -
-                                                 m_rowPotential[static_cast<std::size_t>(sourceRow)] -
-                                                 m_columnPotential[slot];
+                    const MilliFunds candidate = -rowWeights[slot - 1] - rowPot - m_columnPotential[slot];
+                    if (candidate < m_reduced[slot])
+                    {
+                        m_reduced[slot] = candidate;
+                        m_columnPredecessor[slot] = current;
+                    }
+                    if (m_reduced[slot] < step)
+                    {
+                        step = m_reduced[slot];
+                        next = column;
+                    }
+                }
+                for (std::int32_t column = m_columnCount + 1; column <= m_paddedColumnCount; ++column)
+                {
+                    const std::size_t slot = static_cast<std::size_t>(column);
+                    if (m_visited[slot] != 0 || m_columnAvailable[slot] == 0)
+                    {
+                        continue;
+                    }
+                    const MilliFunds candidate = -rowPot - m_columnPotential[slot];
                     if (candidate < m_reduced[slot])
                     {
                         m_reduced[slot] = candidate;
@@ -325,7 +345,7 @@ namespace Coordinator
                 for (std::int32_t column = 0; column <= m_paddedColumnCount; ++column)
                 {
                     const std::size_t slot = static_cast<std::size_t>(column);
-                    if (m_visited[slot])
+                    if (m_visited[slot] != 0)
                     {
                         m_rowPotential[static_cast<std::size_t>(m_columnRow[slot])] += step;
                         m_columnPotential[slot] -= step;
@@ -354,9 +374,9 @@ namespace Coordinator
         std::vector<MilliFunds> m_columnPotential;
         std::vector<std::int32_t> m_columnRow;
         std::vector<std::int32_t> m_columnPredecessor;
-        std::vector<bool> m_columnAvailable;
+        std::vector<std::uint8_t> m_columnAvailable;
         std::vector<MilliFunds> m_reduced;
-        std::vector<bool> m_visited;
+        std::vector<std::uint8_t> m_visited;
         std::int64_t m_augmentations{0};
     };
 
