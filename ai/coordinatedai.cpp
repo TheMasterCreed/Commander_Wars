@@ -418,6 +418,7 @@ void CoordinatedAi::process()
             return;
         }
         m_turnMode = GameEnums::AiTurnMode_StartOfDay;
+        recordEndOfTurnFriendlies();
         finishTurn();
         return;
     }
@@ -1182,9 +1183,21 @@ void CoordinatedAi::buildTurnPlan()
                 built.valid() && built.problem ? &*built.problem : nullptr, m_assignment);
             if (handoff.status == Coordinator::MasterPlanHandoffStatus::Ready && handoff.handoff && replyBoard)
             {
+                static constexpr std::size_t UNIFIED_FULL_BUDGET_MAX_UNITS = 50;
+                static constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
+                static constexpr std::int64_t UNIFIED_OVER_CAP_WORK_BUDGET = 15'000'000;
                 const auto cfg = Coordinator::playMasterStockControlConfig();
                 const auto turnAllowance = Coordinator::masterTurnAllowance(cfg, input.actors.size());
-                const auto combatAllowance = combatShare(turnAllowance, input, m_dayStartKnowledge);
+                std::size_t ownedUnits = 0;
+                for (const auto & ku : m_dayStartKnowledge.units())
+                {
+                    if (m_dayStartKnowledge.relation(ku.ownerId) == Coordinator::Relation::Own && ku.hpRounded > 0)
+                        ++ownedUnits;
+                }
+                const std::int64_t combatAllowance = ownedUnits <= UNIFIED_FULL_BUDGET_MAX_UNITS
+                    ? std::max<std::int64_t>(
+                          combatShare(turnAllowance, input, m_dayStartKnowledge), UNIFIED_FULL_SEARCH_WORK_BUDGET)
+                    : UNIFIED_OVER_CAP_WORK_BUDGET;
                 const auto rememberedStealth = rememberedStealthEnemies();
                 const auto combatStart = Clock::now();
                 auto evidence = Coordinator::planUnifiedTurn(
@@ -4308,6 +4321,52 @@ spGameAction CoordinatedAi::maybeUpgradeMoveToJoinOrStealth(
     return spGameAction();
 }
 
+void CoordinatedAi::recordEndOfTurnFriendlies()
+{
+    m_prevEndOfTurnFriendlies.clear();
+    m_prevEndOfTurnDay = -1;
+    if (m_pMap == nullptr || m_pPlayer == nullptr)
+        return;
+    m_prevEndOfTurnDay = m_pMap->getCurrentDay();
+    spQmlVectorUnit pUnits = m_pPlayer->getSpUnits();
+    if (pUnits.get() == nullptr)
+        return;
+    std::map<std::pair<QString, bool>, qint32> dailyFuelCache;
+    for (qint32 i = 0; i < pUnits->size(); ++i)
+    {
+        Unit * pUnit = pUnits->at(i);
+        if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
+            continue;
+        const qint32 ux = pUnit->Unit::getX();
+        const qint32 uy = pUnit->Unit::getY();
+        if (!m_pMap->onMap(ux, uy))
+            continue;
+        const qint32 fuel = pUnit->getFuel();
+        const qint32 maxFuel = pUnit->getMaxFuel();
+        qint32 dailyFuel = 0;
+        if (maxFuel > 0)
+        {
+            const auto key = std::pair{pUnit->getUnitID(), pUnit->getHidden()};
+            auto it = dailyFuelCache.find(key);
+            if (it == dailyFuelCache.end())
+            {
+                const auto probed = Coordinator::probeUnitDailyFuelUpkeep(
+                    *m_pMap, *m_pPlayer, pUnit->getUnitID(), pUnit->getHidden());
+                const qint32 totalDaily = std::max<qint32>(0, probed.baseDaily + (pUnit->getHidden() ? probed.stealthExtra : 0));
+                it = dailyFuelCache.emplace(key, totalDaily).first;
+            }
+            dailyFuel = it->second;
+        }
+        m_prevEndOfTurnFriendlies.push_back(PreviousFriendlyUnitSnapshot{
+            .engineUnitId = pUnit->getUniqueID(),
+            .unitId = pUnit->getUnitID(),
+            .tile = {ux, uy},
+            .hpRounded = pUnit->getHpRounded(),
+            .lowFuel = maxFuel > 0 && dailyFuel > 0 && fuel <= dailyFuel,
+        });
+    }
+}
+
 void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge & knowledge)
 {
     if (m_pMap == nullptr || m_pPlayer == nullptr)
@@ -4316,7 +4375,16 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
     const qint32 horizon = std::max<qint32>(1, Coordinator::makeValuationContext(*m_pMap).horizonTurns);
     m_visibleEnemyUnitIdsAtPlanStart.clear();
 
+    struct VisibleEnemyRef
+    {
+        Unit * pUnit{nullptr};
+        Coordinator::TilePoint tile{Coordinator::INVALID_TILE};
+        qint32 minR{1};
+        qint32 maxR{1};
+    };
     std::vector<Coordinator::TilePoint> friendlyAndAlliedTiles;
+    std::vector<VisibleEnemyRef> visibleEnemies;
+    std::map<qint32, qint32> currentOwnHpByUid;
     std::set<qint32> visibleIds;
     std::map<std::pair<qint32, QString>, Coordinator::DailyFuelUpkeep> upkeepCache;
 
@@ -4328,6 +4396,11 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         if (rel == Coordinator::Relation::Own || rel == Coordinator::Relation::Allied)
         {
             friendlyAndAlliedTiles.push_back({known.x, known.y});
+            if (rel == Coordinator::Relation::Own && m_pMap->onMap(known.x, known.y))
+            {
+                if (Unit * pOwn = m_pMap->getTerrain(known.x, known.y)->getUnit())
+                    currentOwnHpByUid[pOwn->getUniqueID()] = known.hpRounded;
+            }
             continue;
         }
         if (rel != Coordinator::Relation::Enemy)
@@ -4339,6 +4412,14 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         const qint32 uid = pUnit->getUniqueID();
         m_visibleEnemyUnitIdsAtPlanStart.insert(uid);
         visibleIds.insert(uid);
+        const qint32 vMinR = std::max<qint32>(1, pUnit->getMinRange(QPoint(known.x, known.y)));
+        const qint32 vMaxR = std::max<qint32>(vMinR, pUnit->getMaxRange(QPoint(known.x, known.y)));
+        visibleEnemies.push_back(VisibleEnemyRef{
+            .pUnit = pUnit,
+            .tile = {known.x, known.y},
+            .minR = vMinR,
+            .maxR = vMaxR,
+        });
         if (!pUnit->getActionList().contains(QLatin1String(ACTION_STEALTH)))
             continue;
         const qint32 uType = pUnit->getUnitType();
@@ -4420,6 +4501,172 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
             it = m_stealthMemory.erase(it);
         else
             ++it;
+    }
+
+    // Zero-cheating ambush inference: narrow or seed stealth belief from observed enemy-turn victims unexplained by visible enemies.
+    if (m_prevEndOfTurnDay >= 0 && currentDay == m_prevEndOfTurnDay + 1 && !m_prevEndOfTurnFriendlies.empty())
+    {
+        Coordinator::DamageOracle ambushOracle(*m_pMap);
+        std::vector<PreviousFriendlyUnitSnapshot> unexplainedVictims;
+        for (const auto & prev : m_prevEndOfTurnFriendlies)
+        {
+            const auto hpIt = currentOwnHpByUid.find(prev.engineUnitId);
+            const qint32 curHp = hpIt != currentOwnHpByUid.end() ? hpIt->second : 0;
+            if (curHp >= prev.hpRounded)
+                continue;
+            if (curHp == 0 && prev.lowFuel)
+                continue;
+            spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, m_pPlayer, false, m_pMap);
+            if (victimProbe.get() == nullptr)
+                continue;
+            bool explainedByVisible = false;
+            for (const auto & ve : visibleEnemies)
+            {
+                if (ve.pUnit == nullptr)
+                    continue;
+                const qint32 d = Coordinator::manhattanDistance(ve.tile, prev.tile);
+                if (d < ve.minR || d > ve.maxR)
+                    continue;
+                if (ambushOracle.baseDamageAgainst(*ve.pUnit, *victimProbe, d, ve.minR, ve.maxR) > 0.0)
+                {
+                    explainedByVisible = true;
+                    break;
+                }
+            }
+            if (!explainedByVisible)
+                unexplainedVictims.push_back(prev);
+        }
+
+        const qint32 mapW = knowledge.width();
+        const qint32 mapH = knowledge.height();
+        std::vector<qint32> matchedMemoryIds;
+        for (const auto & victim : unexplainedVictims)
+        {
+            spUnit victimProbe = MemoryManagement::create<Unit>(victim.unitId, m_pPlayer, false, m_pMap);
+            if (victimProbe.get() == nullptr)
+                continue;
+            std::vector<Coordinator::TilePoint> legalAdj;
+            for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+            {
+                const Coordinator::StepVector sv = Coordinator::entryStep(dir);
+                const Coordinator::TilePoint adj{victim.tile.x + sv.dx, victim.tile.y + sv.dy};
+                if (adj.x < 0 || adj.x >= mapW || adj.y < 0 || adj.y >= mapH)
+                    continue;
+                if (knowledge.unitIndexAt(adj.x, adj.y) != Coordinator::NO_UNIT)
+                    continue;
+                const bool adjToFriendly = std::ranges::any_of(friendlyAndAlliedTiles, [&](Coordinator::TilePoint fp) {
+                    return Coordinator::manhattanDistance(fp, adj) <= 1;
+                });
+                if (!adjToFriendly)
+                    legalAdj.push_back(adj);
+            }
+            if (legalAdj.empty())
+                continue;
+
+            bool matchedExisting = false;
+            for (auto & [uid, mem] : m_stealthMemory)
+            {
+                if (visibleIds.contains(uid) ||
+                    std::ranges::find(matchedMemoryIds, uid) != matchedMemoryIds.end())
+                    continue;
+                Player * pOwner = (mem.ownerId >= 0 && mem.ownerId < m_pMap->getPlayerCount())
+                    ? m_pMap->getPlayer(mem.ownerId) : nullptr;
+                if (pOwner == nullptr)
+                    continue;
+                const auto & grid = m_mobilityFields.grid(*m_pMap, *pOwner, mem.unitId);
+                std::vector<Coordinator::TilePoint> narrowed;
+                for (const Coordinator::TilePoint adj : legalAdj)
+                {
+                    if (std::ranges::find(mem.beliefTiles, adj) != mem.beliefTiles.end() &&
+                        grid.tileEnterable(adj.x, adj.y))
+                        narrowed.push_back(adj);
+                }
+                if (narrowed.empty())
+                    continue;
+                spUnit memProbe = MemoryManagement::create<Unit>(mem.unitId, pOwner, false, m_pMap);
+                if (memProbe.get() == nullptr)
+                    continue;
+                memProbe->setHidden(true);
+                if (ambushOracle.baseDamageAgainst(*memProbe, *victimProbe, 1, 1, 1) <= 0.0)
+                    continue;
+                mem.beliefTiles = std::move(narrowed);
+                mem.lastSeenDay = currentDay;
+                mem.lastSeenTile = mem.beliefTiles.front();
+                matchedMemoryIds.push_back(uid);
+                matchedExisting = true;
+                break;
+            }
+            if (matchedExisting || unexplainedVictims.size() > 2)
+                continue;
+
+            // Synthesize a remembered stealth entry strictly from public buildable ACTION_STEALTH templates matching terrain and weapon.
+            StealthMemoryEntry bestSynth;
+            bool foundSynth = false;
+            for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
+            {
+                if (knowledge.relation(pid) != Coordinator::Relation::Enemy)
+                    continue;
+                Player * pEnemy = m_pMap->getPlayer(pid);
+                if (pEnemy == nullptr || pEnemy->getIsDefeated())
+                    continue;
+                for (const QString & buildId : pEnemy->getBuildList())
+                {
+                    spUnit tmplProbe = MemoryManagement::create<Unit>(buildId, pEnemy, false, m_pMap);
+                    if (tmplProbe.get() == nullptr ||
+                        !tmplProbe->getActionList().contains(QLatin1String(ACTION_STEALTH)))
+                        continue;
+                    tmplProbe->setHidden(true);
+                    if (ambushOracle.baseDamageAgainst(*tmplProbe, *victimProbe, 1, 1, 1) <= 0.0)
+                        continue;
+                    const auto & grid = m_mobilityFields.grid(*m_pMap, *pEnemy, buildId);
+                    std::vector<Coordinator::TilePoint> enterableAdj;
+                    for (const Coordinator::TilePoint adj : legalAdj)
+                    {
+                        if (grid.tileEnterable(adj.x, adj.y))
+                            enterableAdj.push_back(adj);
+                    }
+                    if (enterableAdj.empty())
+                        continue;
+                    const auto uKey = std::pair{pid, buildId};
+                    auto uIt = upkeepCache.find(uKey);
+                    if (uIt == upkeepCache.end())
+                    {
+                        const Coordinator::DailyFuelUpkeep probed =
+                            Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pEnemy, buildId, true);
+                        uIt = upkeepCache.emplace(uKey, probed).first;
+                    }
+                    const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
+                    const Coordinator::MilliFunds candCost =
+                        Coordinator::toMilliFunds(std::max<qint32>(0, tmplProbe->getUnitCosts()));
+                    if (!foundSynth || candCost > bestSynth.cost)
+                    {
+                        foundSynth = true;
+                        bestSynth = StealthMemoryEntry{
+                            .engineUnitId = Coordinator::NO_UNIT,
+                            .unitId = buildId,
+                            .ownerId = pid,
+                            .lastSeenTile = enterableAdj.front(),
+                            .lastSeenDay = currentDay,
+                            .lastSeenHp = Coordinator::UNIT_HP_STEPS,
+                            .lastSeenFuel = std::max<qint32>(0, tmplProbe->getMaxFuel()),
+                            .movementPoints = std::max<qint32>(0, tmplProbe->getBaseMovementPoints()),
+                            .unitType = tmplProbe->getUnitType(),
+                            .cost = candCost,
+                            .stealthDailyFuel = daily,
+                            .beliefTiles = std::move(enterableAdj),
+                        };
+                    }
+                }
+            }
+            if (foundSynth)
+            {
+                const qint32 synthId = m_nextSyntheticStealthId--;
+                bestSynth.engineUnitId = synthId;
+                m_stealthMemory[synthId] = std::move(bestSynth);
+            }
+        }
+        m_prevEndOfTurnFriendlies.clear();
+        m_prevEndOfTurnDay = -1;
     }
 }
 

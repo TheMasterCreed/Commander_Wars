@@ -453,26 +453,29 @@ namespace
                 entry.friendlyBaseDamage.assign(terrain->units.size(), 0.0);
                 entry.counterBaseDamage.assign(terrain->units.size(), 0.0);
                 const qint32 probeMinR = std::max<qint32>(1, probe->getMinRange(QPoint(-1, -1)));
+                const qint32 probeMaxR = std::max<qint32>(probeMinR, probe->getMaxRange(QPoint(-1, -1)));
                 for (std::size_t ki = 0; ki < terrain->units.size(); ++ki)
                 {
                     const auto & fp = terrain->units[ki];
-                    if (!fp.present || fp.enemy || !fp.hasNativeWeapon)
+                    if (!fp.present || fp.enemy)
                         continue;
                     Unit * pFriendly = liveUnits[ki];
                     if (pFriendly == nullptr)
                         continue;
-                    const qint32 fMinR = std::max<qint32>(1, pFriendly->getMinRange(QPoint(fp.tile.x, fp.tile.y)));
-                    const qint32 fMaxR = std::max<qint32>(fMinR, pFriendly->getMaxRange(QPoint(fp.tile.x, fp.tile.y)));
-                    const double dmg = stealthOracle.baseDamageAgainst(*pFriendly, *probe, fMinR, fMinR, fMaxR);
-                    if (dmg > 0.0)
+                    if (fp.hasNativeWeapon)
                     {
-                        entry.friendlyBaseDamage[ki] = dmg;
-                        if (fMinR <= 1 && probeMinR <= 1)
-                        {
-                            const double cntr = stealthOracle.baseDamageAgainst(*probe, *pFriendly, 1, 1, 1);
-                            if (cntr > 0.0)
-                                entry.counterBaseDamage[ki] = cntr;
-                        }
+                        const qint32 fMinR = std::max<qint32>(1, pFriendly->getMinRange(QPoint(fp.tile.x, fp.tile.y)));
+                        const qint32 fMaxR = std::max<qint32>(fMinR, pFriendly->getMaxRange(QPoint(fp.tile.x, fp.tile.y)));
+                        const double dmg = stealthOracle.baseDamageAgainst(*pFriendly, *probe, fMinR, fMinR, fMaxR);
+                        if (dmg > 0.0)
+                            entry.friendlyBaseDamage[ki] = dmg;
+                    }
+                    // Populate stealth offensive damage against all present friendly units (including unarmed transports and indirects).
+                    if (probeMinR <= 1)
+                    {
+                        const double cntr = stealthOracle.baseDamageAgainst(*probe, *pFriendly, 1, 1, probeMaxR);
+                        if (cntr > 0.0)
+                            entry.counterBaseDamage[ki] = cntr;
                     }
                 }
                 terrain->rememberedStealthEnemies.push_back(std::move(entry));
@@ -891,6 +894,8 @@ namespace
     {
         TilePoint home{INVALID_TILE}, away{INVALID_TILE};
         std::set<int> approaching;
+        std::set<int> approachingTransports;
+        std::set<int> directUnloadTransports;
         HeadquartersTransitTiles transit;
         std::vector<TilePoint> sites;
         int standing{NO_UNIT};
@@ -1036,6 +1041,76 @@ namespace
             watch.approaching.insert(i);
             if (!pawn.ignoresCollision)
                 addHeadquartersTransitTiles(watch.transit,terrain.grids[pawn.grid],pawn.tile,watch.home,pawn.movement);
+        }
+        // Track legally visible loaded enemy transports carrying a capper within 1 sail turn of own HQ (zero fog cheating).
+        for (int trKi = 0; trKi < static_cast<int>(terrain.units.size()); ++trKi)
+        {
+            const auto & trPawn = terrain.units[static_cast<std::size_t>(trKi)];
+            if (!trPawn.present || !trPawn.enemy || !trPawn.transportCapacity ||
+                trPawn.loadedUnitCount <= 0 || trPawn.loadedCargoKis.empty() ||
+                trPawn.movement <= 0 || trPawn.grid < 0 ||
+                trPawn.grid >= static_cast<int>(terrain.grids.size()))
+                continue;
+            int maxCargoMove = 0;
+            for (const int cKi : trPawn.loadedCargoKis)
+            {
+                if (cKi >= 0 && cKi < static_cast<int>(terrain.units.size()) &&
+                    terrain.units[static_cast<std::size_t>(cKi)].capper &&
+                    terrain.units[static_cast<std::size_t>(cKi)].movement > 0)
+                {
+                    maxCargoMove = std::max(maxCargoMove, terrain.units[static_cast<std::size_t>(cKi)].movement);
+                }
+            }
+            if (maxCargoMove <= 0)
+                continue;
+            const int homeDist = std::abs(trPawn.tile.x - watch.home.x) + std::abs(trPawn.tile.y - watch.home.y);
+            if (homeDist > trPawn.movement + maxCargoMove + 1)
+                continue;
+            const auto maskIt = terrain.transportUnloadTerrainMask.find(trKi);
+            const std::vector<std::uint8_t> * unloadMask =
+                maskIt != terrain.transportUnloadTerrainMask.end() ? &maskIt->second : nullptr;
+            ActivationField trReach;
+            trReach.build(terrain.grids[static_cast<std::size_t>(trPawn.grid)], trPawn.tile, trPawn.movement, 1, {});
+            const int rad = maxCargoMove + 1;
+            const int x0 = std::max(0, watch.home.x - rad);
+            const int x1 = std::min(terrain.width - 1, watch.home.x + rad);
+            const int y0 = std::max(0, watch.home.y - rad);
+            const int y1 = std::min(terrain.height - 1, watch.home.y + rad);
+            bool canThreaten = false;
+            bool canDirectUnload = false;
+            for (int y = y0; y <= y1 && !canDirectUnload; ++y)
+            {
+                for (int x = x0; x <= x1 && !canDirectUnload; ++x)
+                {
+                    const int trAct = trReach.activations(x, y);
+                    if (trAct == UNREACHABLE || trAct > 1)
+                        continue;
+                    if (unloadMask != nullptr)
+                    {
+                        const std::size_t cIdx =
+                            static_cast<std::size_t>(y) * static_cast<std::size_t>(terrain.width) +
+                            static_cast<std::size_t>(x);
+                        if (cIdx < unloadMask->size() && (*unloadMask)[cIdx] == 0)
+                            continue;
+                    }
+                    const int dHome = std::abs(x - watch.home.x) + std::abs(y - watch.home.y);
+                    if (dHome <= 1)
+                    {
+                        canThreaten = true;
+                        canDirectUnload = true;
+                    }
+                    else if (dHome <= maxCargoMove + 1)
+                    {
+                        canThreaten = true;
+                    }
+                }
+            }
+            if (canThreaten)
+            {
+                watch.approachingTransports.insert(trKi);
+                if (canDirectUnload)
+                    watch.directUnloadTransports.insert(trKi);
+            }
         }
         if(watch.standing!=NO_UNIT)
         {
@@ -1554,7 +1629,7 @@ namespace
                 spentEnemyActions[static_cast<std::size_t>(eval.enemyWaiting)] = 1;
         };
 
-        if (!watch.approaching.empty())
+        if (!watch.approaching.empty() || !watch.approachingTransports.empty())
         {
             std::vector<TilePoint> ownedBlockers;
             std::vector<TilePoint> & blockers =
@@ -1672,6 +1747,19 @@ namespace
                         }
                     }
                 }
+            }
+            for (const int trKi : watch.approachingTransports)
+            {
+                if (trKi < 0 || trKi >= static_cast<int>(knowledge.units().size()))
+                    continue;
+                const auto & trUnit = knowledge.units()[static_cast<std::size_t>(trKi)];
+                const auto it = eval.enemyAfterOwn.find(trKi);
+                const int hp = it == eval.enemyAfterOwn.end() ? trUnit.hpRounded : it->second;
+                if (hp <= 0)
+                    continue;
+                approaching = true;
+                if (watch.directUnloadTransports.contains(trKi))
+                    canEnterBeforeReturn = true;
             }
         }
         const bool needsCover = approaching && !gainedHQ;
@@ -3235,21 +3323,33 @@ namespace Coordinator
 {
     namespace
     {
-        std::int64_t unifiedDynamicWorkBudget(std::size_t actorCount, std::int64_t replayTariff,
-                                              std::int64_t allowance)
+        static constexpr std::size_t UNIFIED_FULL_BUDGET_MAX_UNITS = 50;
+        static constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
+        static constexpr std::int64_t UNIFIED_OVER_CAP_WORK_BUDGET = 15'000'000;
+
+        std::size_t countOwnedLiveUnits(const BattlefieldKnowledge & knowledge)
         {
-            const std::size_t pivot = static_cast<std::size_t>(UNIFIED_DIMINISHING_ACTOR_PIVOT);
-            if (actorCount > pivot)
+            std::size_t ownedUnits = 0;
+            for (const auto & u : knowledge.units())
+            {
+                if (knowledge.relation(u.ownerId) == Relation::Own && u.hpRounded > 0)
+                    ++ownedUnits;
+            }
+            return ownedUnits;
+        }
+
+        std::int64_t unifiedDynamicWorkBudget(std::size_t ownedUnits, std::size_t actorCount,
+                                              std::int64_t replayTariff, std::int64_t allowance)
+        {
+            if (ownedUnits > UNIFIED_FULL_BUDGET_MAX_UNITS)
             {
                 const std::int64_t cliffEvalWork =
                     replayTariff * static_cast<std::int64_t>(UNIFIED_LARGE_ARMY_MAX_EVALS);
-                return std::max<std::int64_t>(UNIFIED_SEARCH_WORK_BUDGET, cliffEvalWork);
+                return std::max<std::int64_t>(UNIFIED_OVER_CAP_WORK_BUDGET, cliffEvalWork);
             }
-            const std::int64_t scaled = static_cast<std::int64_t>(actorCount) * UNIFIED_SEARCH_WORK_PER_ACTOR;
-            const std::int64_t actorScaledWork = std::max<std::int64_t>(UNIFIED_SEARCH_WORK_BUDGET, scaled);
             const std::int64_t evalScaledWork =
                 replayTariff * static_cast<std::int64_t>(unifiedDynamicEvalBudget(static_cast<int>(actorCount)));
-            return std::max({std::max<std::int64_t>(allowance, 0), actorScaledWork, evalScaledWork});
+            return std::max({std::max<std::int64_t>(allowance, 0), UNIFIED_FULL_SEARCH_WORK_BUDGET, evalScaledWork});
         }
     }
 
@@ -3405,10 +3505,11 @@ namespace Coordinator
             profPhaseStart = now;
         }
 
+        const std::size_t ownedUnits = countOwnedLiveUnits(knowledge);
         const std::int64_t replayTariff = std::max<std::int64_t>(
             1, static_cast<std::int64_t>(problem.actors().size()) * 16 +
                    static_cast<std::int64_t>(local->units.size()) * 8);
-        std::int64_t unifiedWork = unifiedDynamicWorkBudget(problem.actors().size(), replayTariff, allowance);
+        std::int64_t unifiedWork = unifiedDynamicWorkBudget(ownedUnits, problem.actors().size(), replayTariff, allowance);
         std::int64_t refWork = std::max(unifiedWork, replayTariff * 2 + UNIFIED_FINAL_REPLAY_WORK_FLOOR);
         local->workLeft = &refWork;
         const auto sourceReference = evaluateReplyPassPlan(problem, handoff.choices, actingBoard);
@@ -3598,7 +3699,8 @@ namespace Coordinator
                 prodModel = buildLiveUnifiedProductionModel(
                     map, *pObserver, knowledge, mobility, prodOracle, progressSites, field, true, rememberedStealth);
             }
-            std::int64_t unifiedWork = unifiedDynamicWorkBudget(problem.actors().size(), replayTariff, 0);
+            std::int64_t unifiedWork = unifiedDynamicWorkBudget(
+                countOwnedLiveUnits(knowledge), problem.actors().size(), replayTariff, 0);
             const std::int64_t unifiedWorkStart = unifiedWork;
             const auto stockProposed = handoff->stockProposal
                 ? std::span<const int>(handoff->stockProposal->choices)
@@ -3898,7 +4000,8 @@ namespace Coordinator
             local->containShooter = NO_UNIT;
             ReplyBoard actingBoard = board;
             actingBoard.combat = local;
-            std::int64_t unifiedWork = unifiedDynamicWorkBudget(problem.actors().size(), replayTariff, allowance);
+            std::int64_t unifiedWork = unifiedDynamicWorkBudget(
+                countOwnedLiveUnits(knowledge), problem.actors().size(), replayTariff, allowance);
             const std::int64_t unifiedWorkStart = unifiedWork;
             local->workLeft = &unifiedWork;
             HqReachMemo hqReachMemo(local->width, local->height, hq.home);
@@ -8944,7 +9047,7 @@ namespace Coordinator
                         };
                         // Scale work budget dynamically with live actor count (diminished past 50 units).
                         const std::int64_t unifiedWorkStart=unifiedDynamicWorkBudget(
-                            problem.actors().size(),replayTariff,work-UNIFIED_FINAL_REPLAY_WORK_FLOOR);
+                            countOwnedLiveUnits(knowledge),problem.actors().size(),replayTariff,work-UNIFIED_FINAL_REPLAY_WORK_FLOOR);
                         std::int64_t unifiedWork=unifiedWorkStart;
                         const auto stockProposed=handoff->stockProposal
                             ? std::span<const int>(handoff->stockProposal->choices)

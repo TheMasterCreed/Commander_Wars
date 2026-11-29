@@ -170,6 +170,13 @@ namespace Coordinator
         std::int32_t crashDay{UNIFIED_PROD_UNREACHABLE_TURNS};
     };
 
+    struct ProductionOwnProperty
+    {
+        TilePoint tile{INVALID_TILE};
+        MilliFunds captureLoss{0};
+        bool isHq{false};
+    };
+
     struct ProductionModelInput
     {
         std::int32_t width{0};
@@ -208,6 +215,7 @@ namespace Coordinator
         std::vector<ProductionFriendlyPassenger> friendlyPassengers;
         std::vector<ProductionFriendlyTransport> friendlyTransports;
         std::vector<ProductionFuelEndangeredUnit> fuelEndangeredUnits;
+        std::vector<ProductionOwnProperty> ownProperties;
         // Keyed by (enemySite.x, enemySite.y, friendlyKnowledgeUnitIndex) for exact enemy-spawn box-in checks.
         std::map<std::tuple<std::int32_t, std::int32_t, int>, EnemySiteCounterThreat> enemySiteCounters;
         // Exact per-turn denial value (MilliFunds) when a surviving friendly unit blocks an enemy production site.
@@ -461,6 +469,8 @@ namespace Coordinator
                                           std::size_t enemyIdx) const;
 
         bool isPropGuardedUncovered(std::size_t pi, std::span<const double> coverage) const;
+
+        bool isPropHqBlocked(std::size_t pi, std::span<const double> coverage) const;
 
         MilliFunds evaluateGuardedIslandUnlockGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                                    std::int32_t firstFireTurn,

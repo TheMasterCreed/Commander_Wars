@@ -339,7 +339,8 @@ namespace Coordinator
                                                 std::span<const int> deterredShooters = {}) const;
 
         // Exact marginal value of open friendly production sites plus E0 denial from blocking enemy production sites.
-        MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval) const;
+        MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval,
+                                                  std::span<const int> deterredShooters = {}) const;
 
         double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const;
 
@@ -430,6 +431,11 @@ namespace Coordinator
         MilliFunds computeStealthRevealValue(const ReplyPassEvaluation & eval,
                                              std::span<const int> vacateKills = {},
                                              std::span<const int> deterredShooters = {}) const;
+
+        // Expected E0 strike and path-trap risk from remembered stealth belief tiles (zero fog leaks).
+        MilliFunds computeRememberedStealthRisk(const ReplyPassEvaluation & eval,
+                                                std::span<const int> vacateKills = {},
+                                                std::span<const int> deterredShooters = {}) const;
 
         // Prices conserved repair-pad and repair-fund capital on zero-production predeployed maps.
         MilliFunds computeZeroFactoryRepairPropertyValue(const ReplyPassEvaluation & eval,
@@ -542,6 +548,7 @@ namespace Coordinator
         std::vector<TilePoint> m_enemyFactories;
         std::vector<TilePoint> m_enemyCapperFactories;
         std::vector<TilePoint> m_friendlyFactories;
+        std::vector<TilePoint> m_friendlyCapperFactories;
         std::vector<TilePoint> m_friendlyRepairSites;
         struct FerryPropertyEntry
         {
@@ -549,6 +556,8 @@ namespace Coordinator
             MilliFunds oneTurnSwing{0};
             MilliFunds strategicBonus{0};
             int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
+            int bestWalkerKi{NO_UNIT};
+            int secondBestWalkTurn{UNIFIED_UNREACHABLE_COST};
         };
         struct GuardedFerryPropertyEntry
         {
@@ -558,6 +567,9 @@ namespace Coordinator
             int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
             MilliFunds enemyGuardCap{0};
             std::vector<int> guardEnemyKis;
+            bool isOwnDefense{false};
+            int threatCapTurn{UNIFIED_UNREACHABLE_COST};
+            int minCapperArriveTurn{UNIFIED_UNREACHABLE_COST};
         };
         struct FerryDropOption
         {
