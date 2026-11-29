@@ -1942,6 +1942,9 @@ namespace Coordinator
                         if (liveTr.loadingPlace <= 0 || liveTr.templateIndex < 0 ||
                             liveTr.templateIndex >= static_cast<int>(tmplCount))
                             continue;
+                        const std::int32_t freeSlots = std::max<std::int32_t>(0, liveTr.loadingPlace - liveTr.loadedCount);
+                        if (freeSlots <= 0)
+                            continue;
                         const auto & lTmpl = m_input.templates[static_cast<std::size_t>(liveTr.templateIndex)];
                         const bool sameCapRole = (liveTr.templateIndex == static_cast<int>(ti)) ||
                             (bestCapTi >= 0 && (lTmpl.transportableTemplateIndices.empty() ||
@@ -1950,7 +1953,7 @@ namespace Coordinator
                         if (sameCapRole)
                         {
                             ++tsd.liveCompatibleTransportCount;
-                            tsd.liveCompatibleTransportSlots += liveTr.loadingPlace;
+                            tsd.liveCompatibleTransportSlots += freeSlots;
                         }
                     }
                     if (si >= siteFwdList.size() || siteFwdList[si].size() < cells)
@@ -2192,10 +2195,13 @@ namespace Coordinator
                 if (bestSite < 0) continue;
                 const auto & tsd = fast->transportBySiteTmpl[
                     static_cast<std::size_t>(bestSite) * tmplCount + static_cast<std::size_t>(liveTr.templateIndex)];
+                const std::int32_t freeSlots = std::max<std::int32_t>(0, liveTr.loadingPlace - liveTr.loadedCount);
+                const std::int32_t onMapFill = std::min<std::int32_t>(
+                    freeSlots, std::max<std::int32_t>(0, remainingLiveCappers));
+                remainingLiveCappers = std::max<std::int32_t>(0, remainingLiveCappers - onMapFill);
                 const std::int32_t filledSlots = std::min<std::int32_t>(
-                    liveTr.loadingPlace, std::max<std::int32_t>(0, remainingLiveCappers));
-                remainingLiveCappers = std::max<std::int32_t>(0, remainingLiveCappers - filledSlots);
-                const std::int32_t unfilledSlots = std::max<std::int32_t>(0, liveTr.loadingPlace - filledSlots);
+                    liveTr.loadingPlace, std::max<std::int32_t>(0, liveTr.loadedCount) + onMapFill);
+                const std::int32_t unfilledSlots = std::max<std::int32_t>(0, freeSlots - onMapFill);
 
                 if (filledSlots > 0)
                 {

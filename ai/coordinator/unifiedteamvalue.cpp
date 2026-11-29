@@ -8557,7 +8557,7 @@ namespace Coordinator
                     enemyGuardCap += std::max<MilliFunds>(1, ep.replacementCost);
                     continue;
                 }
-                if (!ep.hasNativeWeapon || ep.capper)
+                if (!ep.hasNativeWeapon)
                     continue;
                 if (m_sampleCapperKi != NO_UNIT && (m_local.weapon || m_local.weaponSlots))
                 {
@@ -8568,6 +8568,35 @@ namespace Coordinator
                 }
                 if (canStrikeTileWithinTurns(eKi, pt, guardWindow))
                     enemyGuardCap += std::max<MilliFunds>(1, ep.replacementCost);
+            }
+            // An active enemy production site on the same landmass can spawn a defender before a 2-turn capture finishes.
+            if (rel == Relation::Enemy && !m_enemyFactories.empty())
+            {
+                int capGrid = (m_sampleCapperKi >= 0 && m_sampleCapperKi < static_cast<int>(m_local.units.size()))
+                    ? pawnTravelGrid(m_local.units[static_cast<std::size_t>(m_sampleCapperKi)]) : -1;
+                if (capGrid < 0)
+                {
+                    for (const auto & up : m_local.units)
+                    {
+                        if (!up.enemy && up.capper)
+                        {
+                            capGrid = pawnTravelGrid(up);
+                            if (capGrid >= 0) break;
+                        }
+                    }
+                }
+                if (capGrid >= 0 && capGrid < static_cast<int>(m_local.grids.size()))
+                {
+                    for (const TilePoint ef : m_enemyFactories)
+                    {
+                        const int fd = gridTileDistance(capGrid, ef, pt, false);
+                        if (fd < UNIFIED_UNREACHABLE_COST && fd <= MAP_HORIZON_CAPPER_SPEED * FERRY_DEFAULT_CAP_TURNS)
+                        {
+                            enemyGuardCap += UNIFIED_NEUTRAL_PROPERTY_INCOME;
+                            break;
+                        }
+                    }
+                }
             }
             if (enemyGuardCap <= 0)
                 return false;
