@@ -25,6 +25,7 @@ namespace Coordinator
             std::int32_t spawnTurn{0};
             bool hasCombatPresence{false};
             bool hasDirectArmor{true};
+            bool hasWaitingTransportSlot{false};
             std::vector<std::int32_t> claims;
             friend bool operator==(const CapperCacheKey &, const CapperCacheKey &) = default;
         };
@@ -37,6 +38,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasCombatPresence));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasDirectArmor));
+                prodHashCombine(h, static_cast<std::size_t>(k.hasWaitingTransportSlot));
                 for (const std::int32_t c : k.claims)
                     prodHashCombine(h, static_cast<std::size_t>(c));
                 return h;
@@ -193,10 +195,22 @@ namespace Coordinator
         struct TransportSiteData
         {
             std::int32_t compatibleLiveCappers{0};
+            std::int32_t liveCompatibleTransportCount{0};
+            std::int32_t liveCompatibleTransportSlots{0};
+            MilliFunds repCapperCost{0};
             bool hasOwnCapperFactory{false};
+            std::vector<TilePoint> embarkTiles;
             std::vector<TransportFerryLeg> capperLegs;
             MilliFunds combatFerryGain{0};
             std::int32_t minCombatArriveTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+        };
+
+        struct WaitingTransportBoardingLeg
+        {
+            std::int32_t propIdx{-1};
+            std::int32_t arriveTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+            int capperGridId{-1};
+            std::int32_t capperMove{1};
         };
 
         std::size_t siteCount{0};
@@ -229,6 +243,8 @@ namespace Coordinator
         std::vector<std::vector<IndirectZoneEntry>> indirectZoneTargets;
         std::vector<TransportSiteData> transportBySiteTmpl;
         std::vector<std::int32_t> liveTransportClaimTurns;
+        std::vector<std::vector<WaitingTransportBoardingLeg>> waitingTransportBySiteCapTmpl;
+        std::int32_t totalWaitingLiveTransportSlots{0};
         std::unordered_map<TomorrowCacheKey, MilliFunds, TomorrowCacheKeyHash> tomorrowCache;
         std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> tileForwardCost;
         std::unordered_map<ProdFireRingKey, std::vector<std::int32_t>, ProdFireRingKeyHash> enemyFireRingCost;
@@ -1918,8 +1934,25 @@ namespace Coordinator
                         continue;
                     auto & tsd = fast->transportBySiteTmpl[si * tmplCount + ti];
                     tsd.compatibleLiveCappers = static_cast<std::int32_t>(compatLiveCapperIdx.size());
+                    tsd.repCapperCost = bestCapTi >= 0 ? m_input.templates[static_cast<std::size_t>(bestCapTi)].cost : 0;
                     tsd.hasOwnCapperFactory = bestCapTi >= 0 && capperFactoryTiles.contains(bestCapTi) &&
                                               !capperFactoryTiles[bestCapTi].empty();
+                    for (const auto & liveTr : m_input.friendlyTransports)
+                    {
+                        if (liveTr.loadingPlace <= 0 || liveTr.templateIndex < 0 ||
+                            liveTr.templateIndex >= static_cast<int>(tmplCount))
+                            continue;
+                        const auto & lTmpl = m_input.templates[static_cast<std::size_t>(liveTr.templateIndex)];
+                        const bool sameCapRole = (liveTr.templateIndex == static_cast<int>(ti)) ||
+                            (bestCapTi >= 0 && (lTmpl.transportableTemplateIndices.empty() ||
+                                std::ranges::find(lTmpl.transportableTemplateIndices, bestCapTi) !=
+                                    lTmpl.transportableTemplateIndices.end()));
+                        if (sameCapRole)
+                        {
+                            ++tsd.liveCompatibleTransportCount;
+                            tsd.liveCompatibleTransportSlots += liveTr.loadingPlace;
+                        }
+                    }
                     if (si >= siteFwdList.size() || siteFwdList[si].size() < cells)
                         continue;
                     const auto & trFromSite = siteFwdList[si];
@@ -1985,6 +2018,9 @@ namespace Coordinator
                         });
                         if (embarks.size() > MAX_FERRY_EMBARKS_PER_SITE)
                             embarks.resize(MAX_FERRY_EMBARKS_PER_SITE);
+                        tsd.embarkTiles.reserve(embarks.size());
+                        for (const auto & em : embarks)
+                            tsd.embarkTiles.push_back(em.tile);
 
                         std::vector<std::vector<std::int32_t>> embarkFwd;
                         embarkFwd.reserve(embarks.size());
@@ -2123,7 +2159,20 @@ namespace Coordinator
                 m_ferryHorizon = std::clamp(std::max(m_input.horizonTurns, needed), m_input.horizonTurns, MAX_MAP_REACH_HORIZON);
             }
 
-            // Account for existing live own transports so already-served island clusters do not cause transport spam.
+            // Account for existing live own transports using exact live-passenger conservation:
+            // filled slots claim 2 waves of island captures, while unfilled slots expose boarding legs for newly built cappers.
+            fast->waitingTransportBySiteCapTmpl.assign(siteCount * tmplCount, {});
+            fast->totalWaitingLiveTransportSlots = 0;
+            std::int32_t remainingLiveCappers = 0;
+            if (!m_input.friendlyPassengers.empty())
+            {
+                for (const auto & lp : m_input.friendlyPassengers)
+                    if (lp.canCapture) ++remainingLiveCappers;
+            }
+            else
+            {
+                remainingLiveCappers = m_input.friendlyCapperCount;
+            }
             for (const auto & liveTr : m_input.friendlyTransports)
             {
                 if (liveTr.templateIndex < 0 || liveTr.templateIndex >= static_cast<int>(tmplCount) || liveTr.loadingPlace <= 0)
@@ -2143,57 +2192,127 @@ namespace Coordinator
                 if (bestSite < 0) continue;
                 const auto & tsd = fast->transportBySiteTmpl[
                     static_cast<std::size_t>(bestSite) * tmplCount + static_cast<std::size_t>(liveTr.templateIndex)];
-                // Each live transport covers up to loadingPlace island clusters sequentially.
-                std::int32_t trips = std::max<std::int32_t>(1, liveTr.loadingPlace);
-                for (std::int32_t trip = 0; trip < trips; ++trip)
+                const std::int32_t filledSlots = std::min<std::int32_t>(
+                    liveTr.loadingPlace, std::max<std::int32_t>(0, remainingLiveCappers));
+                remainingLiveCappers = std::max<std::int32_t>(0, remainingLiveCappers - filledSlots);
+                const std::int32_t unfilledSlots = std::max<std::int32_t>(0, liveTr.loadingPlace - filledSlots);
+
+                if (filledSlots > 0)
                 {
-                    int bestPi = -1;
-                    std::int32_t bestOwn = UNIFIED_PROD_UNREACHABLE_TURNS;
-                    int bestCapGrid = -1;
-                    std::int32_t bestCapMove = 1;
-                    for (const auto & leg : tsd.capperLegs)
+                    std::int32_t waveDelay = 0;
+                    for (int wave = 0; wave < 2; ++wave)
                     {
-                        const std::size_t pi = static_cast<std::size_t>(leg.propIdx);
-                        if (pi >= propCount) continue;
-                        const std::int32_t ownT = std::max<std::int32_t>(1, leg.arriveTurns - 1) + FERRY_PROD_CAP_TURNS;
-                        if (ownT < m_ferryHorizon && ownT < fast->liveTransportClaimTurns[pi] &&
-                            ownT < m_input.properties[pi].claimedTurn && ownT < bestOwn)
+                        std::int32_t maxRoundTrip = 0;
+                        bool anyClaim = false;
+                        for (std::int32_t trip = 0; trip < filledSlots; ++trip)
                         {
-                            bestOwn = ownT;
-                            bestPi = leg.propIdx;
-                            bestCapGrid = leg.capperGridId;
-                            bestCapMove = leg.capperMove;
-                        }
-                    }
-                    if (bestPi < 0) break;
-                    fast->liveTransportClaimTurns[static_cast<std::size_t>(bestPi)] = bestOwn;
-                    // Also trace the landed capper's sequential captures on that same island.
-                    std::int32_t curT = bestOwn;
-                    int curP = bestPi;
-                    if (bestCapGrid >= 0 && m_propToPropCost.contains(bestCapGrid))
-                    {
-                        const auto & p2p = m_propToPropCost.at(bestCapGrid);
-                        while (curT < m_ferryHorizon)
-                        {
-                            int nextP = -1;
-                            std::int32_t nextOwn = UNIFIED_PROD_UNREACHABLE_TURNS;
-                            for (std::size_t pi = 0; pi < propCount; ++pi)
+                            int bestPi = -1;
+                            std::int32_t bestOwn = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            std::int32_t bestRt = 0;
+                            int bestCapGrid = -1;
+                            std::int32_t bestCapMove = 1;
+                            for (const auto & leg : tsd.capperLegs)
                             {
-                                const std::int32_t c = p2p[static_cast<std::size_t>(curP)][pi];
-                                if (c >= std::numeric_limits<std::int32_t>::max()) continue;
-                                const std::int32_t wt = (c + bestCapMove - 1) / bestCapMove;
-                                const std::int32_t ownT = curT + wt + FERRY_PROD_CAP_TURNS;
+                                const std::size_t pi = static_cast<std::size_t>(leg.propIdx);
+                                if (pi >= propCount || m_input.properties[pi].blocked) continue;
+                                const std::int32_t ownT =
+                                    waveDelay + std::max<std::int32_t>(1, leg.arriveTurns - 1) + FERRY_PROD_CAP_TURNS;
                                 if (ownT < m_ferryHorizon && ownT < fast->liveTransportClaimTurns[pi] &&
-                                    ownT < m_input.properties[pi].claimedTurn && ownT < nextOwn)
+                                    ownT < m_input.properties[pi].claimedTurn && ownT < bestOwn)
                                 {
-                                    nextOwn = ownT;
-                                    nextP = static_cast<int>(pi);
+                                    bestOwn = ownT;
+                                    bestPi = leg.propIdx;
+                                    bestRt = leg.roundTripTurns;
+                                    bestCapGrid = leg.capperGridId;
+                                    bestCapMove = leg.capperMove;
                                 }
                             }
-                            if (nextP < 0) break;
-                            fast->liveTransportClaimTurns[static_cast<std::size_t>(nextP)] = nextOwn;
-                            curT = nextOwn;
-                            curP = nextP;
+                            if (bestPi < 0) break;
+                            anyClaim = true;
+                            maxRoundTrip = std::max(maxRoundTrip, bestRt);
+                            fast->liveTransportClaimTurns[static_cast<std::size_t>(bestPi)] = bestOwn;
+                            std::int32_t curT = bestOwn;
+                            int curP = bestPi;
+                            if (bestCapGrid >= 0 && m_propToPropCost.contains(bestCapGrid))
+                            {
+                                const auto & p2p = m_propToPropCost.at(bestCapGrid);
+                                while (curT < m_ferryHorizon)
+                                {
+                                    int nextP = -1;
+                                    std::int32_t nextOwn = UNIFIED_PROD_UNREACHABLE_TURNS;
+                                    for (std::size_t pi = 0; pi < propCount; ++pi)
+                                    {
+                                        if (m_input.properties[pi].blocked) continue;
+                                        const std::int32_t c = p2p[static_cast<std::size_t>(curP)][pi];
+                                        if (c >= std::numeric_limits<std::int32_t>::max()) continue;
+                                        const std::int32_t wt = (c + bestCapMove - 1) / bestCapMove;
+                                        const std::int32_t ownT = curT + wt + FERRY_PROD_CAP_TURNS;
+                                        if (ownT < m_ferryHorizon && ownT < fast->liveTransportClaimTurns[pi] &&
+                                            ownT < m_input.properties[pi].claimedTurn && ownT < nextOwn)
+                                        {
+                                            nextOwn = ownT;
+                                            nextP = static_cast<int>(pi);
+                                        }
+                                    }
+                                    if (nextP < 0) break;
+                                    fast->liveTransportClaimTurns[static_cast<std::size_t>(nextP)] = nextOwn;
+                                    curT = nextOwn;
+                                    curP = nextP;
+                                }
+                            }
+                        }
+                        if (!anyClaim || maxRoundTrip <= 0) break;
+                        waveDelay += maxRoundTrip;
+                        if (waveDelay >= m_ferryHorizon - 2) break;
+                    }
+                }
+
+                if (unfilledSlots > 0 && !tsd.capperLegs.empty())
+                {
+                    fast->totalWaitingLiveTransportSlots += unfilledSlots;
+                    const auto & lTmpl = m_input.templates[static_cast<std::size_t>(liveTr.templateIndex)];
+                    for (std::size_t si = 0; si < siteCount; ++si)
+                    {
+                        const auto & ownSite = m_input.sites[si];
+                        if (ownSite.owner != OwnerSign::Ours) continue;
+                        for (const int cti : ownSite.buildableTemplateIndices)
+                        {
+                            if (cti < 0 || cti >= static_cast<int>(tmplCount)) continue;
+                            const auto & cTmpl = m_input.templates[static_cast<std::size_t>(cti)];
+                            if (!cTmpl.canCapture || cTmpl.gridId < 0 || cTmpl.movementPoints <= 0) continue;
+                            const bool compat = lTmpl.transportableTemplateIndices.empty() ||
+                                std::ranges::find(lTmpl.transportableTemplateIndices, cti) !=
+                                    lTmpl.transportableTemplateIndices.end();
+                            if (!compat) continue;
+                            const auto & cFwds = m_siteForwardCost[cTmpl.gridId];
+                            if (si >= cFwds.size() || cFwds[si].size() < cells) continue;
+                            bool reachesEmbark = tsd.embarkTiles.empty();
+                            for (const TilePoint em : tsd.embarkTiles)
+                            {
+                                const std::size_t eIdx = cellIdxOf(em);
+                                if (eIdx < cFwds[si].size() && cFwds[si][eIdx] < std::numeric_limits<std::int32_t>::max())
+                                {
+                                    reachesEmbark = true;
+                                    break;
+                                }
+                            }
+                            if (!reachesEmbark) continue;
+                            auto & outLegs = fast->waitingTransportBySiteCapTmpl[si * tmplCount + static_cast<std::size_t>(cti)];
+                            for (const auto & leg : tsd.capperLegs)
+                            {
+                                bool merged = false;
+                                for (auto & existing : outLegs)
+                                {
+                                    if (existing.propIdx == leg.propIdx)
+                                    {
+                                        existing.arriveTurns = std::min(existing.arriveTurns, leg.arriveTurns);
+                                        merged = true;
+                                        break;
+                                    }
+                                }
+                                if (!merged)
+                                    outLegs.push_back({leg.propIdx, leg.arriveTurns, cTmpl.gridId, cTmpl.movementPoints});
+                            }
                         }
                     }
                 }
@@ -2673,10 +2792,10 @@ namespace Coordinator
                               std::vector<std::int32_t> & claims,
                               bool hasDirectArmor) const
     {
-        (void)friendlyCapperCount;
         const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
         if (!tmpl.canCapture || tmpl.captureRate <= 0 || tmpl.movementPoints <= 0 || m_input.properties.empty())
             return 0;
+        const std::vector<std::int32_t> origClaims = claims;
         const std::int32_t horizon = m_input.horizonTurns;
         const std::int32_t capTurns =
             (m_input.capturePointsToCapture + tmpl.captureRate - 1) / tmpl.captureRate;
@@ -2752,6 +2871,96 @@ namespace Coordinator
             claims[static_cast<std::size_t>(bestProp)] = bestOwnTurn;
             curProp = bestProp;
             curTurn = bestOwnTurn;
+        }
+        // If an unfilled live friendly transport is waiting, compare walking against boarding it to unlock outer islands.
+        const std::int32_t boughtCappers = std::max<std::int32_t>(0, friendlyCapperCount - m_input.friendlyCapperCount);
+        if (m_fast && m_fast->totalWaitingLiveTransportSlots > boughtCappers)
+        {
+            const std::size_t bKey = static_cast<std::size_t>(siteIdx) * m_input.templates.size() +
+                                     static_cast<std::size_t>(tmplIdx);
+            if (bKey < m_fast->waitingTransportBySiteCapTmpl.size() &&
+                !m_fast->waitingTransportBySiteCapTmpl[bKey].empty())
+            {
+                const std::int32_t ferryH = std::max(horizon, m_ferryHorizon);
+                const auto boardPropVal = [&](std::size_t pi, std::int32_t ownT) -> MilliFunds {
+                    if (pi >= m_input.properties.size() || ownT >= ferryH || m_input.properties[pi].blocked)
+                        return 0;
+                    const auto & pr = m_input.properties[pi];
+                    const MilliFunds mult = pr.owner == OwnerSign::Enemy ? 2 : 1;
+                    MilliFunds v = scalePaybackToRelevanceHorizon(
+                        pr.income * mult * static_cast<MilliFunds>(ferryH - ownT), ferryH);
+                    if (pr.hqEliminationValue > 0)
+                        v += (pr.hqEliminationValue * static_cast<MilliFunds>(ferryH - ownT)) / ferryH;
+                    if (pr.offensiveBonus > 0 || pr.defensiveBonus > 0 || pr.powerChargeBonus > 0)
+                        v += combatBonusCaptureValue(pr.tile, ownT, ferryH);
+                    v += siteCaptureProductionSurplus(pr.tile, ownT, ferryH);
+                    return v;
+                };
+                int bestStartP = -1;
+                std::int32_t bestStartOwn = ferryH;
+                MilliFunds bestStartGain = 0;
+                for (const auto & leg : m_fast->waitingTransportBySiteCapTmpl[bKey])
+                {
+                    const std::size_t pi = static_cast<std::size_t>(leg.propIdx);
+                    if (pi >= m_input.properties.size() || pi >= origClaims.size() || m_input.properties[pi].blocked)
+                        continue;
+                    const std::int32_t ownT = spawnTurn + leg.arriveTurns + capTurns;
+                    if (ownT >= ferryH || ownT >= origClaims[pi])
+                        continue;
+                    const MilliFunds g = std::max<MilliFunds>(0, boardPropVal(pi, ownT) - boardPropVal(pi, origClaims[pi]));
+                    if (g > bestStartGain || (g == bestStartGain && g > 0 && ownT < bestStartOwn))
+                    {
+                        bestStartGain = g;
+                        bestStartP = leg.propIdx;
+                        bestStartOwn = ownT;
+                    }
+                }
+                if (bestStartP >= 0 && bestStartGain > 0)
+                {
+                    std::vector<std::int32_t> ferryClaims = origClaims;
+                    MilliFunds ferryGain = bestStartGain;
+                    ferryClaims[static_cast<std::size_t>(bestStartP)] = bestStartOwn;
+                    std::int32_t fCurT = bestStartOwn;
+                    int fCurP = bestStartP;
+                    if (tmpl.gridId >= 0 && m_propToPropCost.contains(tmpl.gridId))
+                    {
+                        const auto & p2p = m_propToPropCost.at(tmpl.gridId);
+                        while (fCurT < ferryH)
+                        {
+                            int nextP = -1;
+                            std::int32_t nextOwn = ferryH;
+                            MilliFunds nextGain = 0;
+                            for (std::size_t pi = 0; pi < m_input.properties.size() && pi < ferryClaims.size(); ++pi)
+                            {
+                                if (m_input.properties[pi].blocked) continue;
+                                const std::int32_t c = p2p[static_cast<std::size_t>(fCurP)][pi];
+                                if (c >= std::numeric_limits<std::int32_t>::max()) continue;
+                                const std::int32_t wt = (c + tmpl.movementPoints - 1) / tmpl.movementPoints;
+                                const std::int32_t ownT = fCurT + wt + capTurns;
+                                if (ownT >= ferryH || ownT >= ferryClaims[pi]) continue;
+                                const MilliFunds g = std::max<MilliFunds>(
+                                    0, boardPropVal(pi, ownT) - boardPropVal(pi, ferryClaims[pi]));
+                                if (g > nextGain)
+                                {
+                                    nextGain = g;
+                                    nextP = static_cast<int>(pi);
+                                    nextOwn = ownT;
+                                }
+                            }
+                            if (nextP < 0 || nextGain <= 0) break;
+                            ferryGain += nextGain;
+                            ferryClaims[static_cast<std::size_t>(nextP)] = nextOwn;
+                            fCurT = nextOwn;
+                            fCurP = nextP;
+                        }
+                    }
+                    if (ferryGain > totalGain)
+                    {
+                        totalGain = ferryGain;
+                        claims = std::move(ferryClaims);
+                    }
+                }
+            }
         }
         return totalGain;
     }
@@ -2975,9 +3184,17 @@ namespace Coordinator
         }
 
         MilliFunds totalGain = 0;
-        const std::int32_t availCappers =
-            tsd.compatibleLiveCappers + (tsd.hasOwnCapperFactory ? 1 : 0) +
-            (tsd.compatibleLiveCappers == 0 && !tsd.hasOwnCapperFactory ? friendlyCapperCount : 0);
+        const std::int32_t boughtCappers = std::max<std::int32_t>(0, friendlyCapperCount - m_input.friendlyCapperCount);
+        const std::int32_t livePlusBoughtCappers =
+            (tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory)
+                ? (tsd.compatibleLiveCappers + boughtCappers)
+                : friendlyCapperCount;
+        const std::int32_t excessLiveCappers =
+            std::max<std::int32_t>(0, livePlusBoughtCappers - tsd.liveCompatibleTransportSlots);
+        // Only pair with one future factory capper on Wave 0 when no compatible live transport is already waiting unmanned.
+        const bool useFutureFactoryCapper =
+            spawnTurn == 0 && excessLiveCappers == 0 && tsd.hasOwnCapperFactory && tsd.liveCompatibleTransportCount == 0;
+        const std::int32_t availCappers = excessLiveCappers + (useFutureFactoryCapper ? 1 : 0);
         if (!tsd.capperLegs.empty() && availCappers > 0)
         {
             const std::int32_t tripPassengers = std::min<std::int32_t>(tmpl.loadingPlace, availCappers);
@@ -3952,7 +4169,10 @@ namespace Coordinator
         {
             if (m_fast)
             {
-                CapperCacheKey cKey{siteIdx, tmplIdx, spawnTurn, hasCombatPresence, hasDirectArmor, claimedTurns};
+                const std::int32_t boughtCappers =
+                    std::max<std::int32_t>(0, friendlyCapperCount - m_input.friendlyCapperCount);
+                const bool hasWaitingTr = m_fast->totalWaitingLiveTransportSlots > boughtCappers;
+                CapperCacheKey cKey{siteIdx, tmplIdx, spawnTurn, hasCombatPresence, hasDirectArmor, hasWaitingTr, claimedTurns};
                 if (const auto it = m_fast->capperCache.find(cKey); it != m_fast->capperCache.end())
                 {
                     out.capperGain = it->second.gain;

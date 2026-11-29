@@ -55,6 +55,7 @@ namespace Coordinator
         MilliFunds enemyDenial{0};
         MilliFunds ownCaptureRisk{0};
         MilliFunds factoryValue{0};
+        MilliFunds transportValue{0};
         int affordableBuildSlots{0};
         TacticalReply bindingPolicy{TacticalReply::Economic};
         int bindingTargetUnit{NO_UNIT};
@@ -545,6 +546,7 @@ namespace Coordinator
             std::vector<FerryEmbarkOption> embarks;
         };
         std::vector<FerryPropertyEntry> m_ferryProperties;
+        std::size_t m_friendlyFerryPropEnd{0};
         std::vector<FriendlyTransportPlanInfo> m_friendlyTransports;
         int m_ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
         bool m_zeroFactoryRepairMode{false};

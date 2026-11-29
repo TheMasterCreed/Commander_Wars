@@ -1498,7 +1498,8 @@ namespace
             {"forwardCoverage", qint64(s.forwardCoverage)},
             {"enemyDenial", qint64(s.enemyDenial)},
             {"ownCaptureRisk", qint64(s.ownCaptureRisk)},
-            {"factoryValue", qint64(s.factoryValue)}};
+            {"factoryValue", qint64(s.factoryValue)},
+            {"transportValue", qint64(s.transportValue)}};
     }
 
     struct Trial
