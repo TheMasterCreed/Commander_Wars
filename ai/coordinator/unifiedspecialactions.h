@@ -256,10 +256,12 @@ namespace Coordinator
                 {
                     continue;
                 }
+                // Native ACTION_CRYSTALL_HEAL sets HP to min(10, getHpRounded() + healAmount).
                 const double hpBefore = unit.realHp >= 0.0 ? unit.realHp : static_cast<double>(unit.hpSteps);
-                const double healHp = std::min(
-                    std::max(0.0, static_cast<double>(UNIT_HP_STEPS) - hpBefore),
-                    static_cast<double>(-damageSteps));
+                const double hpAfter = std::min(
+                    static_cast<double>(UNIT_HP_STEPS),
+                    static_cast<double>(unit.hpSteps) + static_cast<double>(-damageSteps));
+                const double healHp = std::max(0.0, hpAfter - hpBefore);
                 quote.netValue += static_cast<MilliFunds>(std::llround(
                     static_cast<double>(unit.replacementCost) * healHp / static_cast<double>(UNIT_HP_STEPS)));
                 if (healHp <= 0.0 && unit.needsSupplyRefill)

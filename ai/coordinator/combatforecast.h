@@ -262,6 +262,7 @@ namespace Coordinator
         std::shared_ptr<const ScreenFireProfile> screenFire;
         std::shared_ptr<ScreenRuleDemand> screenDemand;
         std::function<bool(int,TilePoint)> canRepairOnTerrain;
+        std::function<std::int32_t(int,TilePoint)> repairStepsOnTerrain;
         MilliFunds observerFunds{-1};
         MilliFunds enemyFunds{-1};
         std::vector<ObservedReplyDefender> observedDefenders;
@@ -647,19 +648,15 @@ namespace Coordinator
                 auto uIt = cache->unblockedFields.find(uKey);
                 if (uIt == cache->unblockedFields.end())
                 {
+                    // Static unblocked geometry: never charge variable cache-miss work so 1T/4T/8T workUsed is bit-identical.
                     auto computed = std::make_shared<std::vector<std::int32_t>>(m_cells.size(), UNREACHABLE);
                     auto &uCosts = *computed;
                     std::vector<int> reachCells;
                     using Entry = std::tuple<std::int32_t, std::int32_t, std::int32_t>;
                     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
-                    if (!m_terrain.pay(static_cast<std::int64_t>(uCosts.size())))
-                    {
-                        m_exhausted = true;
-                        return computed;
-                    }
                     uCosts[startCell] = 0;
                     queue.emplace(0, pawn.tile.y, pawn.tile.x);
-                    while (!queue.empty() && !m_exhausted)
+                    while (!queue.empty())
                     {
                         auto [cost, y, x] = queue.top();
                         queue.pop();
@@ -667,11 +664,6 @@ namespace Coordinator
                         if (cost != uCosts[curCell])
                             continue;
                         reachCells.push_back(curCell);
-                        if (++m_settled > MAX_SETTLED_PER_REPLAY || !m_terrain.pay(ENTRY_DIRECTION_COUNT))
-                        {
-                            m_exhausted = true;
-                            break;
-                        }
                         for (const auto direction : ENTRY_DIRECTIONS)
                         {
                             const auto step = entryStep(direction);
@@ -686,8 +678,6 @@ namespace Coordinator
                             queue.emplace(uCosts[slot], next.y, next.x);
                         }
                     }
-                    if (m_exhausted)
-                        return computed;
                     uIt = cache->unblockedFields.emplace(
                         uKey, CombatMovementCache::UnblockedField{std::move(computed), std::move(reachCells)}).first;
                 }
@@ -729,7 +719,8 @@ namespace Coordinator
             auto &costs = *computed;
             using Entry = std::tuple<std::int32_t, std::int32_t, std::int32_t>;
             std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
-            if (!m_terrain.pay(static_cast<std::int64_t>(costs.size())))
+            // Charge Dijkstra settlement work only on uncached boards so private worker caches never shift workUsed.
+            if (!cache && !m_terrain.pay(static_cast<std::int64_t>(costs.size())))
             {
                 m_exhausted = true;
                 return computed;
@@ -742,7 +733,7 @@ namespace Coordinator
                 queue.pop();
                 if (cost != costs[cell({x, y})])
                     continue;
-                if (++m_settled > MAX_SETTLED_PER_REPLAY || !m_terrain.pay(ENTRY_DIRECTION_COUNT))
+                if (!cache && (++m_settled > MAX_SETTLED_PER_REPLAY || !m_terrain.pay(ENTRY_DIRECTION_COUNT)))
                 {
                     m_exhausted = true;
                     break;

@@ -43,7 +43,7 @@ namespace Coordinator
         }
         const auto finish = [&](double real) {
             const auto steps = ceilHpSteps(real);
-            const auto rate = replyCaptureRate(target.captureRate,target.hpRounded-steps,steps <= 0);
+            const auto rate = replyCaptureRate(target.captureRate,target.hpRounded-steps,steps <= 0,target.hpRounded);
             const int points = std::max(0,captureThreshold-target.capturePoints);
             return rate > 0 ? std::min(horizon+1,points/rate + int(points%rate != 0)) : horizon+1;
         };

@@ -1162,14 +1162,50 @@ namespace
             {
                 existingPoints = pFacts->capturePoints;
             }
-            const qint32 rate = actor.pUnit->getCaptureRate(QPoint(option.destination.x, option.destination.y));
+            const QPoint destPt(option.destination.x, option.destination.y);
+            const qint32 rate = std::max<qint32>(1, actor.pUnit->getCaptureRate(destPt));
+            // Consumable capture bonuses (e.g. Mary stored bonus) and temporary active powers apply only to the first capture action.
+            qint32 followRate = rate;
+            Interpreter* pInterp = Interpreter::getInstance();
+            for (quint8 coSlot = 0; coSlot < 2; ++coSlot)
+            {
+                CO* pCO = m_context.player.getCO(coSlot);
+                if (pCO == nullptr)
+                {
+                    continue;
+                }
+                const qint32 curCoBonus = pCO->getCaptureBonus(actor.pUnit, destPt);
+                bool hasConsumeHook = false;
+                if (pInterp != nullptr)
+                {
+                    const QJSValue coObj = pInterp->getGlobal(pCO->getCoID());
+                    hasConsumeHook = coObj.isObject() &&
+                        coObj.property(QStringLiteral("consumeCaptureBonus")).isCallable();
+                }
+                if (hasConsumeHook)
+                {
+                    if (curCoBonus > 0)
+                    {
+                        followRate = std::max<qint32>(1, followRate - curCoBonus);
+                    }
+                    continue;
+                }
+                const GameEnums::PowerMode savedMode = pCO->getPowerMode();
+                if (savedMode != GameEnums::PowerMode_Off)
+                {
+                    pCO->setPowerMode(GameEnums::PowerMode_Off);
+                    const qint32 unpoweredBonus = pCO->getCaptureBonus(actor.pUnit, destPt);
+                    pCO->setPowerMode(savedMode);
+                    followRate = std::max<qint32>(1, followRate - (curCoBonus - unpoweredBonus));
+                }
+            }
             const Coordinator::CaptureFacts capture{
                 .income = Coordinator::captureIncome(*pFacts),
                 .ownerBefore = Coordinator::captureOwnerBefore(pFacts->ownerId,
                                                                m_context.knowledge.relation(pFacts->ownerId)),
                 .ownerAfter = Coordinator::OwnerSign::Ours,
                 // This bundle's own capture action already lands, so its points are spent before the count starts.
-                .turnsUntilOwned = Coordinator::captureTurnsFor(existingPoints + rate, rate, Unit::MAX_CAPTURE_POINTS),
+                .turnsUntilOwned = Coordinator::captureTurnsFor(existingPoints + rate, followRate, Unit::MAX_CAPTURE_POINTS),
             };
             Coordinator::CandidateBundle candidate = makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
             candidate.bundle.components.push_back(Coordinator::captureComponent(capture));

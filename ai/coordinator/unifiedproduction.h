@@ -48,10 +48,18 @@ namespace Coordinator
     {
         QString unitId;
         MilliFunds cost{0};
+        // Post-power unpowered effective cost for Wave 1+ (0 falls back to cost).
+        MilliFunds futureCost{0};
         std::int32_t movementPoints{0};
+        // Post-power unpowered effective MP for Wave 1+ (0 falls back to movementPoints).
+        std::int32_t futureMovementPoints{0};
         std::int32_t minRange{1};
         std::int32_t maxRange{1};
         std::int32_t maxAmmo{0};
+        // Independent weapon-slot magazines (-1 falls back to legacy maxAmmo; 0 means unlimited).
+        std::int32_t maxAmmo1{-1};
+        std::int32_t maxAmmo2{-1};
+        double defenseBonusPct{0.0};
         bool canMoveAndFire{true};
         bool canCounterOnRangeAttacks{false};
         bool canCapture{false};
@@ -65,6 +73,10 @@ namespace Coordinator
         // Optional per-cell engine load/unload masks (empty means all enterable tiles allowed).
         std::vector<std::uint8_t> canLoadAtCell;
         std::vector<std::uint8_t> canUnloadAtCell;
+        // Optional per-cell firing range overrides when CO/terrain varies range spatially.
+        std::vector<std::int16_t> tileMinRange;
+        std::vector<std::int16_t> tileMaxRange;
+        std::int32_t maxPossibleRange{0};
         bool bypassesGroundDefense{false};
         std::int32_t unitType{0};
         int gridId{-1};
@@ -73,6 +85,8 @@ namespace Coordinator
         std::vector<double> returnDamageFromEnemy;
         std::vector<double> enemyFirstStrikeVsMe;
         std::vector<double> counterDamageWhenStruck;
+        // Weapon slot used vs enemyIndex: 0=legacy/shared, 1=weapon1, 2=weapon2.
+        std::vector<std::uint8_t> weaponSlotVsEnemy;
         // Optional engine Unit::canAttackStealthedUnit masks (empty falls back to canMoveAndFire).
         std::vector<std::uint8_t> canAttackStealthedEnemy;
         // Indexed by templateIndex in ProductionModelInput::templates; negative means cannot hurt.
@@ -103,7 +117,10 @@ namespace Coordinator
         bool isStealthCapable{false};
         bool isProjected{false};
         std::int32_t defenseStars{0};
+        double defenseBonusPct{0.0};
         bool repairsOnTile{false};
+        // Negative sentinel falls back to repairsOnTile ? UNIFIED_PROD_REPAIR_STEPS : 0.
+        double repairStepsOnTile{-1.0};
         double initialFriendlyCoverage{0.0};
         std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
         MilliFunds bestE0FriendlyStrikeNet{0};
@@ -115,6 +132,10 @@ namespace Coordinator
         OwnerSign owner{OwnerSign::Neutral};
         QString buildingId;
         std::vector<int> buildableTemplateIndices;
+        // Optional per-site cost and defense overrides parallel to buildableTemplateIndices.
+        std::vector<MilliFunds> buildableTemplateCosts;
+        std::vector<MilliFunds> buildableTemplateFutureCosts;
+        std::vector<std::int32_t> buildableTemplateDefenseStars;
         MilliFunds ownerAvailableFunds{0};
         MilliFunds ownerIncome{0};
         MilliFunds ownerNetPerTurnIncome{0};
@@ -244,6 +265,9 @@ namespace Coordinator
         std::int32_t height{0};
         std::int32_t horizonTurns{UNIFIED_PROD_DEFAULT_HORIZON};
         std::int32_t capturePointsToCapture{UNIFIED_PROD_DEFAULT_CAP_POINTS};
+        bool useAdvanceWars4DamageFormula{false};
+        double terrainDefensePerStarPct{UNIFIED_PROD_DEFENSE_PER_STAR_PCT};
+        bool hpDefenseReduction{true};
         MilliFunds currentFunds{0};
         MilliFunds nextTurnIncome{0};
         MilliFunds nextTurnRepairBill{0};
@@ -335,6 +359,8 @@ namespace Coordinator
 
         UnifiedProductionModel cloneForNextWave(ProductionModelInput next) const;
 
+        UnifiedProductionModel cloneForParallelWorker() const;
+
         bool valid() const;
 
         const ProductionModelInput & input() const { return m_input; }
@@ -381,14 +407,28 @@ namespace Coordinator
         // Lists all unowned strategic bonus sites (HQ, Factories, Airports, Ports, Com Towers) for capture valuation.
         std::vector<std::pair<TilePoint, OwnerSign>> strategicCaptureTiles() const;
 
-        static double defenderTerrainFactor(const ProductionEnemyUnit & enemy, double defenderHp);
+        static double combatDefenseFactor(double defNoTerrainPct, std::int32_t defStars, double defenderHp,
+                                          bool bypassesTerrain, bool useAw4 = false,
+                                          double defensePerStarPct = UNIFIED_PROD_DEFENSE_PER_STAR_PCT,
+                                          bool hpDefenseReduction = true);
+
+        static double defenderTerrainFactor(const ProductionEnemyUnit & enemy, double defenderHp,
+                                            bool useAw4 = false,
+                                            double defensePerStarPct = UNIFIED_PROD_DEFENSE_PER_STAR_PCT,
+                                            bool hpDefenseReduction = true);
 
         static double firstStrikeNetTrade(const ProductionUnitTemplate & unit, const ProductionEnemyUnit & enemy,
-                                          double baseDmg, double returnDmg, std::int32_t fireDist = 1);
+                                          double baseDmg, double returnDmg, std::int32_t fireDist = 1,
+                                          bool useAw4 = false,
+                                          double defensePerStarPct = UNIFIED_PROD_DEFENSE_PER_STAR_PCT,
+                                          bool hpDefenseReduction = true);
 
         static double enemyFirstStrikeNetThreat(const ProductionUnitTemplate & unit, const ProductionEnemyUnit & enemy,
                                                 double enemyStrikeDmg, double ourCounterDmg,
-                                                std::int32_t fireDist = 1);
+                                                std::int32_t fireDist = 1,
+                                                bool useAw4 = false,
+                                                double defensePerStarPct = UNIFIED_PROD_DEFENSE_PER_STAR_PCT,
+                                                bool hpDefenseReduction = true);
 
     private:
         struct ScreenInventory
@@ -486,6 +526,8 @@ namespace Coordinator
 
         const std::vector<std::int32_t> * getSiteForward(int gridId, int siteIdx) const;
 
+        const std::vector<std::int32_t> * getTurnSteppedTurns(int gridId, TilePoint origin, std::int32_t movementPoints) const;
+
         const std::vector<std::int32_t> * getTileForward(int gridId, TilePoint origin) const;
 
         void ensureSiteTmplPrecomputed(int siteIdx, int tmplIdx) const;
@@ -498,6 +540,27 @@ namespace Coordinator
             const std::vector<std::int32_t> * preloadedFwd = nullptr) const;
 
         int findSiteIndex(TilePoint tile, OwnerSign owner) const;
+
+        MilliFunds templateCostFor(int siteIdx, int tmplIdx, std::int32_t spawnTurn) const;
+
+        std::int32_t templateMovePointsFor(int tmplIdx, std::int32_t spawnTurn) const;
+
+        std::int32_t siteDefenseStarsFor(int siteIdx, int tmplIdx) const;
+
+        std::pair<std::int32_t, std::int32_t> templateRangeAt(const ProductionUnitTemplate & tmpl,
+                                                               TilePoint sq) const;
+
+        double modelDefenderFactor(const ProductionEnemyUnit & enemy, double defenderHp) const;
+
+        double modelUnitDefenseFactor(const ProductionUnitTemplate & tmpl, std::int32_t defStars,
+                                      double defenderHp) const;
+
+        double modelFirstStrikeNetTrade(const ProductionUnitTemplate & unit, const ProductionEnemyUnit & enemy,
+                                        double baseDmg, double returnDmg, std::int32_t attackDist = 1) const;
+
+        double modelEnemyFirstStrikeNetThreat(const ProductionUnitTemplate & unit, const ProductionEnemyUnit & enemy,
+                                              double enemyStrikeDmg, double ourCounterDmg,
+                                              std::int32_t attackDist = 1) const;
 
         bool siteBuildsOnlyAir(int siteIdx) const;
 
@@ -571,7 +634,8 @@ namespace Coordinator
                                          std::vector<std::int32_t> & claims,
                                          std::span<const double> coverage = {},
                                          std::int32_t combatTransportSlots = 0,
-                                         SmallClaimedCoverage * claimedOut = nullptr) const;
+                                         SmallClaimedCoverage * claimedOut = nullptr,
+                                         std::int32_t boughtTotalCapperTransportSlots = 0) const;
 
         // Exact Section 13 conserved rescue credit for fuel-endangered friendly units reachable before crashDay.
         MilliFunds evaluateResupplyGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -648,7 +712,8 @@ namespace Coordinator
                                          std::uint64_t rescuedFuelMask = 0,
                                          MilliFunds frontBoughtCap = 0,
                                          std::int32_t boughtCapperTransportSlots = 0,
-                                         std::uint64_t absorbedE0StrikerMask = 0) const;
+                                         std::uint64_t absorbedE0StrikerMask = 0,
+                                         std::int32_t boughtTotalCapperTransportSlots = 0) const;
 
         std::vector<CandidateScore> paretoScoresForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                         std::span<const double> coverage,
@@ -666,7 +731,8 @@ namespace Coordinator
                                                         std::uint64_t rescuedFuelMask = 0,
                                                         MilliFunds frontBoughtCap = 0,
                                                         std::int32_t boughtCapperTransportSlots = 0,
-                                                        std::uint64_t absorbedE0StrikerMask = 0) const;
+                                                        std::uint64_t absorbedE0StrikerMask = 0,
+                                                        std::int32_t boughtTotalCapperTransportSlots = 0) const;
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                 std::span<const double> coverage,
@@ -684,7 +750,8 @@ namespace Coordinator
                                                 std::uint64_t rescuedFuelMask = 0,
                                                 MilliFunds frontBoughtCap = 0,
                                                 std::int32_t boughtCapperTransportSlots = 0,
-                                                std::uint64_t absorbedE0StrikerMask = 0) const;
+                                                std::uint64_t absorbedE0StrikerMask = 0,
+                                                std::int32_t boughtTotalCapperTransportSlots = 0) const;
 
         struct GreedyTurnOutcome
         {
@@ -706,7 +773,34 @@ namespace Coordinator
             std::array<MilliFunds, UNIFIED_PROD_MAX_FRONT_COMPONENTS> frontBoughtCap{};
             std::int32_t boughtCapperTransportSlots{0};
             std::uint64_t absorbedE0StrikerMask{0};
+            std::int32_t boughtTotalCapperTransportSlots{0};
         };
+
+        struct GreedyScalarSnapshot
+        {
+            MilliFunds directCapital{0};
+            std::int32_t directVehicles{0};
+            std::int32_t combatCount{0};
+            ScreenInventory screens;
+            std::int32_t indirectCount{0};
+            std::int32_t capperCount{0};
+            MilliFunds antiAirCapital{0};
+            NavalState naval;
+            std::int32_t combatTransportSlots{0};
+            std::uint64_t rescuedFuelMask{0};
+            std::array<MilliFunds, UNIFIED_PROD_MAX_FRONT_COMPONENTS> frontBoughtCap{};
+            std::int32_t boughtCapperTransportSlots{0};
+            std::uint64_t absorbedE0StrikerMask{0};
+            std::int32_t boughtTotalCapperTransportSlots{0};
+        };
+
+        static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s) noexcept
+        {
+            return GreedyScalarSnapshot{
+                s.directCapital, s.directVehicles, s.combatCount, s.screens, s.indirectCount, s.capperCount,
+                s.antiAirCapital, s.naval, s.combatTransportSlots, s.rescuedFuelMask, s.frontBoughtCap,
+                s.boughtCapperTransportSlots, s.absorbedE0StrikerMask, s.boughtTotalCapperTransportSlots};
+        }
 
         void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc, int siteIdx = -1) const;
 
@@ -773,6 +867,10 @@ namespace Coordinator
             std::uint8_t validMask{0};
         };
 
+        IncrementalDirtyFlags computeDirtyFlags(const GreedyScalarSnapshot & before,
+                                                const GreedyTurnOutcome & after,
+                                                const CandidateScore & sc) const;
+
         IncrementalDirtyFlags computeDirtyFlags(const GreedyTurnOutcome & before,
                                                 const GreedyTurnOutcome & after,
                                                 const CandidateScore & sc) const;
@@ -788,7 +886,8 @@ namespace Coordinator
                                             std::span<const double> coverage,
                                             std::uint64_t absorbedE0StrikerMask = 0) const;
 
-        void finalizeCachedTemplateScore(int siteIdx, int tmplIdx, CachedTemplateScore & slot) const;
+        void finalizeCachedTemplateScore(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                         CachedTemplateScore & slot) const;
 
         CandidateScore scoreSiteTemplateIncremental(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                                     const GreedyTurnOutcome & state,

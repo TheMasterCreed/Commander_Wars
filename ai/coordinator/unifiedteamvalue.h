@@ -229,6 +229,13 @@ namespace Coordinator
                 UnifiedTeamScore score;
             };
 
+            struct TransportWinEntry
+            {
+                int trKi{NO_UNIT};
+                TilePoint target{INVALID_TILE};
+                std::uint8_t loaded{0};
+            };
+
             UnifiedTeamScore score;
             ReplyPassEvaluation economicEval;
             std::int64_t workUsed{0};
@@ -238,6 +245,8 @@ namespace Coordinator
             bool hasGeodesicProgress{false};
             std::int64_t geodesicProgress{0};
             std::vector<PolicyStep> policyTrace;
+            std::vector<TransportWinEntry> transportWinTargets;
+            std::vector<std::uint8_t> econConcededMask;
         };
 
         struct WorkerEvalScratch
@@ -279,6 +288,10 @@ namespace Coordinator
                                             int & outPrunedUsed) const;
 
         void commitWorkerMetrics(std::int64_t workUsed, int evalsUsed, int prunedUsed);
+
+        void commitWorkerTransportTargets(const WorkerEvalResult & res);
+
+        void commitLastEvalTransportTargets();
 
         std::int64_t remainingWork() const { return m_work; }
 
@@ -387,7 +400,8 @@ namespace Coordinator
         MilliFunds computeForwardBoardCoverageValue(
             const ReplyPassEvaluation & eval,
             const F1RetaliationResult * f1Res = nullptr,
-            std::span<const int> vacateKills = {}) const;
+            std::span<const int> vacateKills = {},
+            bool applyStockCommitments = false) const;
         bool isOnlyHitByDeterred(const ReplyPassEvaluation & eval, int targetKi,
                                  std::span<const int> deterredShooters, double & preDeterredHpOut) const;
 
@@ -406,7 +420,8 @@ namespace Coordinator
                                                 std::span<const std::uint8_t> blocked,
                                                 const ReplyStockFloor * floor = nullptr,
                                                 std::span<const int> vacateKills = {},
-                                                std::span<const int> deterredShooters = {}) const;
+                                                std::span<const int> deterredShooters = {},
+                                                std::span<const std::int32_t> cachedWitnessTurnByNode = {}) const;
 
         // Exact marginal value of open friendly production sites plus E0 denial from blocking enemy production sites.
         MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval,
@@ -500,7 +515,7 @@ namespace Coordinator
                                       std::span<const int> vacateKills = {},
                                       std::span<const int> deterredShooters = {}) const;
 
-        void precomputeTransportFerry();
+        void precomputeTransportFerry(const ContinuationKey & initCapKey = {});
 
         // Pure Section 13 multi-modal ferry continuation value (MilliFunds, gamma = 1, MobilityCostGrid).
         MilliFunds computeTransportContinuationValue(const ReplyPassEvaluation & eval,
@@ -773,7 +788,31 @@ namespace Coordinator
         mutable std::vector<std::uint32_t> m_occEnemyGen;
         mutable std::vector<int> m_occEnemyKi;
         mutable std::uint32_t m_curOccEnemyGen{0};
-        std::map<std::pair<ContinuationKey, std::vector<std::uint8_t>>, MilliFunds> m_seqStockCache;
+        struct CapperWitnessCommitment
+        {
+            int row{NO_STOCK_ROW};
+            int firstTurn{0};
+            TilePoint firstTile{INVALID_TILE};
+        };
+        struct SeqStockCacheEntry
+        {
+            MilliFunds baseStock{0};
+            MilliFunds spawnGain{0};
+            bool hasValidFloor{false};
+            std::vector<std::int32_t> witnessTurnByNode;
+            std::vector<CapperWitnessCommitment> rowFirstSteps;
+            std::vector<std::uint8_t> witnessCapturedNode;
+        };
+        std::map<std::pair<ContinuationKey, std::vector<std::uint8_t>>, SeqStockCacheEntry> m_seqStockCache;
+        mutable std::vector<CapperWitnessCommitment> m_lastStockCommitments;
+        mutable std::vector<std::pair<int, int>> m_lastFwdCapperReadyByRow;
+        std::vector<WorkerEvalResult::TransportWinEntry> m_committedTrWinTargets;
+        std::vector<WorkerEvalResult::TransportWinEntry> m_lastEconTrWinEntries;
+        mutable const std::vector<WorkerEvalResult::TransportWinEntry> * m_activeGeoTrWinOverride{nullptr};
+        std::vector<std::uint8_t> m_committedConcededMask;
+        bool m_hasCommittedConcededMask{false};
+        std::vector<std::uint8_t> m_lastEconConcededMask;
+        mutable const std::vector<std::uint8_t> * m_activeGeoConcededOverride{nullptr};
         int m_evals{0};
         int m_pruned{0};
         const char * m_profilePath{std::getenv("COW_UNIFIED_PROFILE")};

@@ -18,6 +18,8 @@ namespace Coordinator
     inline constexpr int UNIFIED_HARD_MAX_THREADS = 16;
     inline constexpr int UNIFIED_ENV_PARSE_BASE = 10;
     inline constexpr int UNIFIED_POOL_SPIN_ITERS = 256;
+    inline constexpr unsigned int UNIFIED_BATCH_HELPER_BITS = 8u;
+    inline constexpr std::uint64_t UNIFIED_BATCH_HELPER_MASK = 0xFFULL;
 
     namespace detail
     {
@@ -120,8 +122,11 @@ namespace Coordinator
                 m_remainingHelpers.store(helperWorkers, std::memory_order_release);
                 m_exception = nullptr;
                 ++m_generation;
-                m_activeHelpersAtomic.store(helperWorkers, std::memory_order_relaxed);
-                m_generationAtomic.store(m_generation, std::memory_order_release);
+                // Pack generation and active helper count into one atomic token to prevent wide->narrow->wide skew.
+                const std::uint64_t batchTok =
+                    (m_generation << UNIFIED_BATCH_HELPER_BITS) |
+                    (static_cast<std::uint64_t>(helperWorkers) & UNIFIED_BATCH_HELPER_MASK);
+                m_batchToken.store(batchTok, std::memory_order_release);
             }
             m_cvWake.notify_all();
 
@@ -205,8 +210,10 @@ namespace Coordinator
                 {
                     if (m_stoppingAtomic.load(std::memory_order_acquire))
                         return;
-                    const std::uint64_t curGen = m_generationAtomic.load(std::memory_order_acquire);
-                    if (curGen != seenGen && workerId <= m_activeHelpersAtomic.load(std::memory_order_relaxed))
+                    const std::uint64_t tok = m_batchToken.load(std::memory_order_acquire);
+                    const std::uint64_t curGen = tok >> UNIFIED_BATCH_HELPER_BITS;
+                    const int curHelpers = static_cast<int>(tok & UNIFIED_BATCH_HELPER_MASK);
+                    if (curGen > seenGen && workerId <= curHelpers)
                     {
                         seenGen = curGen;
                         wokenFast = true;
@@ -218,7 +225,7 @@ namespace Coordinator
                 {
                     std::unique_lock<std::mutex> jobLock(m_jobMutex);
                     m_cvWake.wait(jobLock, [&] {
-                        return m_stopping || (m_generation != seenGen && workerId <= m_activeHelpers);
+                        return m_stopping || (m_generation > seenGen && workerId <= m_activeHelpers);
                     });
                     if (m_stopping)
                         return;
@@ -281,8 +288,7 @@ namespace Coordinator
         int m_activeHelpers{0};
         std::uint64_t m_generation{0};
         bool m_stopping{false};
-        std::atomic<std::uint64_t> m_generationAtomic{0};
-        std::atomic<int> m_activeHelpersAtomic{0};
+        std::atomic<std::uint64_t> m_batchToken{0};
         std::atomic<bool> m_stoppingAtomic{false};
         std::atomic<int> m_nextItem{0};
         std::atomic<int> m_remainingHelpers{0};

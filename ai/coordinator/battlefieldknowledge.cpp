@@ -104,14 +104,15 @@ namespace
         }
     }
 
-    Coordinator::KnownUnit describeUnit(Unit & unit, qint32 x, qint32 y, qint32 carrier)
+    Coordinator::KnownUnit describeUnit(Player & observer, Unit & unit, qint32 x, qint32 y, qint32 carrier)
     {
+        const bool hpHidden = unit.getHpHidden(&observer) && !unit.getPerfectHpView(&observer);
         return Coordinator::KnownUnit{
             .x = x,
             .y = y,
             .unitId = unit.getUnitID(),
             .ownerId = ownerId(unit.getOwner()),
-            .hpRounded = unit.getHpRounded(),
+            .hpRounded = hpHidden ? Unit::MAX_UNIT_HP : unit.getHpRounded(),
             .ammo1 = unit.getAmmo1(),
             .ammo2 = unit.getAmmo2(),
             .fuel = unit.getFuel(),
@@ -139,7 +140,7 @@ namespace
                 continue;
             }
             const qint32 loadedIndex = static_cast<qint32>(units.size());
-            units.push_back(describeUnit(*pLoaded, units[static_cast<std::size_t>(carrierIndex)].x,
+            units.push_back(describeUnit(observer, *pLoaded, units[static_cast<std::size_t>(carrierIndex)].x,
                                          units[static_cast<std::size_t>(carrierIndex)].y, carrierIndex));
             appendLoadedUnits(observer, *pLoaded, loadedIndex, units);
         }
@@ -193,7 +194,7 @@ namespace Coordinator
                 {
                     const qint32 unitIndex = static_cast<qint32>(knowledge.m_units.size());
                     knowledge.m_unitIndex[tile] = unitIndex;
-                    knowledge.m_units.push_back(describeUnit(*pUnit, x, y, KnownUnit::NO_CARRIER));
+                    knowledge.m_units.push_back(describeUnit(observer, *pUnit, x, y, KnownUnit::NO_CARRIER));
                     addAttackFacts(knowledge.m_units.back(), *pUnit, knowledge.m_currentTurnFuelTrimmedCappers);
                     appendLoadedUnits(observer, *pUnit, unitIndex, knowledge.m_units);
                 }

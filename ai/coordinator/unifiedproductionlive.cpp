@@ -8,6 +8,7 @@
 #include "ai/coordinator/propertyeconomics.h"
 #include "ai/coordinator/propertystockfield.h"
 #include "ai/coordinator/unifiedproduction.h"
+#include "ai/coordinator/unifiedthreadpool.h"
 #include "coreengine/interpreter.h"
 #include "coreengine/jsthis.h"
 #include "coreengine/settings.h"
@@ -154,9 +155,144 @@ namespace Coordinator
             return toMilliFunds(income * tiles);
         }
 
-        // Mirrors building.js:245-268 + unit.js:171-198 (CO repair veto, rounded-HP steps, whole affordable steps).
-        MilliFunds computeNextTurnRepairCost(Building & bldg, Unit & unit, TilePoint tile, MilliFunds availFunds)
+        bool playerHasActivePower(Player & player)
         {
+            const CO * pCo0 = player.getCO(0);
+            const CO * pCo1 = player.getCO(1);
+            return (pCo0 != nullptr && pCo0->getPowerMode() != GameEnums::PowerMode_Off) ||
+                   (pCo1 != nullptr && pCo1->getPowerMode() != GameEnums::PowerMode_Off);
+        }
+
+        // Temporarily switches active CO powers off for read-only Wave-1+ (post-power) stat/price queries.
+        struct ScopedUnpoweredCos
+        {
+            CO * co0{nullptr};
+            CO * co1{nullptr};
+            GameEnums::PowerMode prev0{GameEnums::PowerMode_Off};
+            GameEnums::PowerMode prev1{GameEnums::PowerMode_Off};
+
+            explicit ScopedUnpoweredCos(Player & player)
+            {
+                if (CO * c0 = player.getCO(0); c0 != nullptr && c0->getPowerMode() != GameEnums::PowerMode_Off)
+                {
+                    co0 = c0;
+                    prev0 = c0->getPowerMode();
+                    c0->setPowerMode(GameEnums::PowerMode_Off);
+                }
+                if (CO * c1 = player.getCO(1); c1 != nullptr && c1->getPowerMode() != GameEnums::PowerMode_Off)
+                {
+                    co1 = c1;
+                    prev1 = c1->getPowerMode();
+                    c1->setPowerMode(GameEnums::PowerMode_Off);
+                }
+            }
+
+            ~ScopedUnpoweredCos()
+            {
+                if (co0 != nullptr)
+                    co0->setPowerMode(prev0);
+                if (co1 != nullptr)
+                    co1->setPowerMode(prev1);
+            }
+        };
+
+        bool isUnitHpHiddenFor(Unit & unit, Player & viewer)
+        {
+            if (!unit.getHpHidden(&viewer))
+                return false;
+            const QPoint pt(unit.Unit::getX(), unit.Unit::getY());
+            if (CO * pCo0 = viewer.getCO(0); pCo0 != nullptr && pCo0->getPerfectHpView(&unit, pt))
+                return false;
+            if (CO * pCo1 = viewer.getCO(1); pCo1 != nullptr && pCo1->getPerfectHpView(&unit, pt))
+                return false;
+            return true;
+        }
+
+        // Probes Global[buildingId].startOfTurn once per building type to read its exact BUILDING.replenishUnit health argument (e.g. 0 on Depot, 2 on City).
+        qint32 queryBuildingRepairBaseSteps(GameMap & map, Building & bldg, std::map<QString, qint32> & cache)
+        {
+            const QString bId = bldg.getBuildingID();
+            if (const auto it = cache.find(bId); it != cache.end())
+                return it->second;
+            qint32 baseSteps = UNIFIED_PROD_REPAIR_STEPS;
+            if (Interpreter * pInterp = Interpreter::getInstance(); pInterp != nullptr && !bId.isEmpty())
+            {
+                static const QString PROBE_CODE = QStringLiteral(
+                    "(function(bId, mapObj) {"
+                    "  var bObj = Global[bId];"
+                    "  if (!bObj || typeof bObj.startOfTurn !== 'function' || typeof BUILDING === 'undefined' || typeof BUILDING.replenishUnit !== 'function') return -1;"
+                    "  var orig = BUILDING.replenishUnit;"
+                    "  var called = false;"
+                    "  var captured = 2;"
+                    "  BUILDING.replenishUnit = function(b, m, health) {"
+                    "    called = true;"
+                    "    captured = (typeof health === 'number') ? health : 2;"
+                    "  };"
+                    "  try {"
+                    "    var stub = {"
+                    "      getOwner: function() { return { getIsDefeated: function() { return false; } }; },"
+                    "      getBuildingID: function() { return bId; },"
+                    "      getTerrain: function() { return { getUnit: function() { return null; } }; },"
+                    "      setFireCount: function() {},"
+                    "      getFireCount: function() { return 0; },"
+                    "      unloadSprites: function() {},"
+                    "      getVariables: function() { return { createVariable: function() { return { readDataInt32: function() { return 0; }, readDataBool: function() { return false; }, writeDataInt32: function() {}, writeDataBool: function() {} }; } }; }"
+                    "    };"
+                    "    bObj.startOfTurn(stub, mapObj);"
+                    "  } catch (e) {"
+                    "    captured = -1;"
+                    "  } finally {"
+                    "    BUILDING.replenishUnit = orig;"
+                    "  }"
+                    "  return called ? captured : (captured < 0 ? -1 : 0);"
+                    "})");
+                const QJSValue fn = pInterp->evaluate(PROBE_CODE);
+                if (fn.isCallable())
+                {
+                    const QJSValue res = fn.call(QJSValueList({QJSValue(bId), GameMap::getMapJsThis(&map)}));
+                    if (res.isNumber())
+                    {
+                        const qint32 probed = res.toInt();
+                        if (probed >= 0)
+                            baseSteps = probed;
+                    }
+                }
+            }
+            cache.emplace(bId, baseSteps);
+            return baseSteps;
+        }
+
+        double effectiveAttackOffenseScale(Unit & attacker, QPoint atkPos, Unit * pDefender, QPoint defPos,
+                                           bool isDefender)
+        {
+            const qint32 bonus = attacker.getBonusOffensive(
+                nullptr, atkPos, pDefender, defPos, isDefender, GameEnums::LuckDamageMode_Average);
+            return std::max(0.0, (UNIFIED_PROD_PERCENT_SCALE + static_cast<double>(bonus)) / UNIFIED_PROD_PERCENT_SCALE);
+        }
+
+        double effectiveUnitDefenseBonusNoTerrain(Unit & defender, QPoint defPos, Unit * pAttacker, QPoint atkPos,
+                                                  bool isAttacker, double terrainDefPerStarPct, bool hpDefRed)
+        {
+            double bonus = static_cast<double>(defender.getBonusDefensive(
+                nullptr, defPos, pAttacker, atkPos, isAttacker, GameEnums::LuckDamageMode_Average));
+            if (defender.useTerrainDefense() && defender.getTerrain() != nullptr)
+            {
+                const double hpMalus = hpDefRed
+                    ? (static_cast<double>(defender.getHpRounded()) / UNIFIED_PROD_FULL_HP)
+                    : 1.0;
+                const double terrPts = static_cast<double>(defender.getTerrainDefense(defPos.x(), defPos.y())) *
+                    terrainDefPerStarPct * hpMalus;
+                bonus -= terrPts;
+            }
+            return bonus;
+        }
+
+        // Mirrors building.js:245-268 + unit.js:171-198 (building health, CO repair veto/bonus, rounded-HP steps, whole affordable steps).
+        MilliFunds computeNextTurnRepairCost(Building & bldg, Unit & unit, TilePoint tile, MilliFunds availFunds,
+                                             qint32 baseRepairSteps)
+        {
+            if (baseRepairSteps == 0)
+                return 0;
             const QPoint pt(tile.x, tile.y);
             if (!bldg.canRepair(&unit) || !unit.canBeRepaired(pt))
                 return 0;
@@ -164,7 +300,7 @@ namespace Coordinator
             const qint32 missingSteps = std::max<qint32>(0, UNIT_HP_STEPS - hpRounded);
             if (missingSteps <= 0)
                 return 0;
-            const qint32 repairAmount = std::max<qint32>(0, UNIFIED_PROD_REPAIR_STEPS + unit.getRepairBonus(pt));
+            const qint32 repairAmount = std::max<qint32>(0, baseRepairSteps + unit.getRepairBonus(pt));
             const qint32 maxSteps = std::min(repairAmount, missingSteps);
             if (maxSteps <= 0)
                 return 0;
@@ -224,6 +360,14 @@ namespace Coordinator
         input.horizonTurns = stockField.horizonTurns() > 0 ? stockField.horizonTurns() : UNIFIED_PROD_DEFAULT_HORIZON;
         input.capturePointsToCapture =
             stockField.capturePointsToCapture() > 0 ? stockField.capturePointsToCapture() : UNIFIED_PROD_DEFAULT_CAP_POINTS;
+        if (GameRules * pDmgRules = map.getGameRules(); pDmgRules != nullptr)
+        {
+            input.useAdvanceWars4DamageFormula =
+                (pDmgRules->getDamageFormula() == GameEnums::DamageFormula_AdvanceWars4);
+            input.terrainDefensePerStarPct = static_cast<double>(pDmgRules->getTerrainDefense());
+            input.hpDefenseReduction = pDmgRules->getHpDefenseReduction();
+        }
+        std::map<QString, qint32> buildingRepairBaseCache;
         input.currentFunds = toMilliFunds(std::max<qint32>(0, player.getFunds()));
         input.nextTurnIncome = toMilliFunds(std::max<qint32>(0, player.calcIncome()));
 
@@ -545,6 +689,7 @@ namespace Coordinator
             return res;
         };
 
+        const bool ownHasActivePower = playerHasActivePower(player);
         const auto ensureTemplateIndex = [&](const QString & unitId, TilePoint sampleTile) -> int {
             if (const auto it = templateById.find(unitId); it != templateById.end())
                 return it->second;
@@ -555,13 +700,24 @@ namespace Coordinator
             auto probe = std::make_unique<Unit>(unitId, &player, false, &map);
             ProductionUnitTemplate tmpl;
             tmpl.unitId = unitId;
-            const qint32 costFunds = player.getCosts(unitId, QPoint(sampleTile.x, sampleTile.y));
-            tmpl.cost = toMilliFunds(std::max<qint32>(0, costFunds > 0 ? costFunds : probe->getUnitCosts()));
-            tmpl.movementPoints = probe->getBaseMovementPoints();
             const QPoint pos(sampleTile.x, sampleTile.y);
+            const qint32 costFunds = player.getCosts(unitId, pos);
+            tmpl.cost = toMilliFunds(std::max<qint32>(0, costFunds > 0 ? costFunds : probe->getUnitCosts()));
+            tmpl.movementPoints = std::max<qint32>(0, probe->getMovementpoints(pos));
+            if (ownHasActivePower)
+            {
+                ScopedUnpoweredCos unpowered(player);
+                const qint32 futCostFunds = player.getCosts(unitId, pos);
+                tmpl.futureCost = toMilliFunds(std::max<qint32>(0, futCostFunds > 0 ? futCostFunds : probe->getUnitCosts()));
+                tmpl.futureMovementPoints = std::max<qint32>(0, probe->getMovementpoints(pos));
+            }
             tmpl.minRange = std::max<qint32>(1, probe->getMinRange(pos));
             tmpl.maxRange = std::max<qint32>(1, probe->getMaxRange(pos));
             tmpl.maxAmmo = std::max<qint32>(0, probe->getMaxAmmo1());
+            tmpl.maxAmmo1 = probe->getWeapon1ID().isEmpty() ? -1 : std::max<qint32>(0, probe->getMaxAmmo1());
+            tmpl.maxAmmo2 = probe->getWeapon2ID().isEmpty() ? -1 : std::max<qint32>(0, probe->getMaxAmmo2());
+            tmpl.defenseBonusPct = effectiveUnitDefenseBonusNoTerrain(
+                *probe, pos, nullptr, pos, false, input.terrainDefensePerStarPct, input.hpDefenseReduction);
             tmpl.canMoveAndFire = probe->canMoveAndFire(pos);
             tmpl.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(*probe);
             tmpl.canCapture = probe->canCapture();
@@ -618,6 +774,14 @@ namespace Coordinator
                 }
             }
             const QStringList constructionList = pBuilding->getConstructionList();
+            Terrain * pSiteTerrain = map.getTerrain(prop.x, prop.y);
+            const QPoint sitePt(prop.x, prop.y);
+            bool anyCustomSiteCost = false;
+            bool anyCustomSiteFutureCost = false;
+            bool anyCustomSiteDef = false;
+            std::vector<MilliFunds> siteCosts;
+            std::vector<MilliFunds> siteFutureCosts;
+            std::vector<std::int32_t> siteDefs;
             for (const QString & unitId : constructionList)
             {
                 if (site.owner == OwnerSign::Enemy)
@@ -631,7 +795,43 @@ namespace Coordinator
                 }
                 const int ti = ensureTemplateIndex(unitId, site.tile);
                 site.buildableTemplateIndices.push_back(ti);
+                if (site.owner == OwnerSign::Ours)
+                {
+                    const auto & tmplRef = input.templates[static_cast<std::size_t>(ti)];
+                    Unit & probeRef = *templateProbes[static_cast<std::size_t>(ti)];
+                    const qint32 sCostRaw = player.getCosts(unitId, sitePt);
+                    const MilliFunds sCost = toMilliFunds(
+                        std::max<qint32>(0, sCostRaw > 0 ? sCostRaw : probeRef.getUnitCosts()));
+                    siteCosts.push_back(sCost);
+                    if (sCost != tmplRef.cost)
+                        anyCustomSiteCost = true;
+                    MilliFunds sFutCost = tmplRef.futureCost > 0 ? tmplRef.futureCost : sCost;
+                    if (ownHasActivePower)
+                    {
+                        ScopedUnpoweredCos unpowered(player);
+                        const qint32 sFutRaw = player.getCosts(unitId, sitePt);
+                        sFutCost = toMilliFunds(
+                            std::max<qint32>(0, sFutRaw > 0 ? sFutRaw : probeRef.getUnitCosts()));
+                    }
+                    siteFutureCosts.push_back(sFutCost);
+                    const MilliFunds tmplFut = tmplRef.futureCost > 0 ? tmplRef.futureCost : tmplRef.cost;
+                    if (sFutCost != tmplFut)
+                        anyCustomSiteFutureCost = true;
+                    const std::int32_t sDef = (pSiteTerrain != nullptr && !tmplRef.bypassesGroundDefense)
+                        ? std::max<qint32>(0, pSiteTerrain->getDefense(&probeRef))
+                        : 0;
+                    siteDefs.push_back(sDef);
+                    const std::int32_t defaultDef = tmplRef.bypassesGroundDefense ? 0 : site.defenseStars;
+                    if (sDef != defaultDef)
+                        anyCustomSiteDef = true;
+                }
             }
+            if (anyCustomSiteCost)
+                site.buildableTemplateCosts = std::move(siteCosts);
+            if (anyCustomSiteFutureCost)
+                site.buildableTemplateFutureCosts = std::move(siteFutureCosts);
+            if (anyCustomSiteDef)
+                site.buildableTemplateDefenseStars = std::move(siteDefs);
             siteEnemyOwnerId.push_back(site.owner == OwnerSign::Enemy ? prop.ownerId : NO_OWNER);
             input.sites.push_back(std::move(site));
         }
@@ -660,6 +860,85 @@ namespace Coordinator
                     const std::size_t cIdx = static_cast<std::size_t>(y) * static_cast<std::size_t>(input.width) +
                                              static_cast<std::size_t>(x);
                     cellTerrainIdx[cIdx] = it->second;
+                }
+            }
+        };
+        const auto populateSpatialTemplateRanges = [&](Player & ownerPlayer,
+                                                       std::vector<ProductionUnitTemplate> & templates,
+                                                       const auto & getProbe) {
+            if (liveMapCells == 0)
+                return;
+            ensureUniqueTerrains();
+            CO * pCo0 = ownerPlayer.getCO(0);
+            CO * pCo1 = ownerPlayer.getCO(1);
+            const Unit * pCoUnit0 = pCo0 != nullptr ? pCo0->getCOUnit() : nullptr;
+            const Unit * pCoUnit1 = pCo1 != nullptr ? pCo1->getCOUnit() : nullptr;
+            const qint32 coRange0 = pCo0 != nullptr ? pCo0->getCORange() : -1;
+            const qint32 coRange1 = pCo1 != nullptr ? pCo1->getCORange() : -1;
+            const TilePoint coPos0 = pCoUnit0 != nullptr
+                ? TilePoint{pCoUnit0->Unit::getX(), pCoUnit0->Unit::getY()} : INVALID_TILE;
+            const TilePoint coPos1 = pCoUnit1 != nullptr
+                ? TilePoint{pCoUnit1->Unit::getX(), pCoUnit1->Unit::getY()} : INVALID_TILE;
+            const auto zoneBitsAt = [&](int x, int y) -> std::uint8_t {
+                std::uint8_t bits = 0;
+                if (pCoUnit0 != nullptr && coRange0 >= 0 && manhattanDistance({x, y}, coPos0) <= coRange0)
+                    bits |= 1;
+                if (pCoUnit1 != nullptr && coRange1 >= 0 && manhattanDistance({x, y}, coPos1) <= coRange1)
+                    bits |= 2;
+                return bits;
+            };
+            // Collect one representative tile per distinct (terrainIdx, coZoneBits) class on the map.
+            std::map<std::pair<std::size_t, std::uint8_t>, TilePoint> sampleByClass;
+            for (qint32 y = 0; y < input.height; ++y)
+            {
+                for (qint32 x = 0; x < input.width; ++x)
+                {
+                    const std::size_t cIdx =
+                        static_cast<std::size_t>(y) * static_cast<std::size_t>(input.width) +
+                        static_cast<std::size_t>(x);
+                    sampleByClass.try_emplace({cellTerrainIdx[cIdx], zoneBitsAt(x, y)}, TilePoint{x, y});
+                }
+            }
+            for (std::size_t ti = 0; ti < templates.size(); ++ti)
+            {
+                auto & tmpl = templates[ti];
+                if (!tmpl.hasWeapons)
+                    continue;
+                Unit * pProbe = getProbe(ti);
+                if (pProbe == nullptr)
+                    continue;
+                std::map<std::pair<std::size_t, std::uint8_t>, std::pair<std::int16_t, std::int16_t>> rangeByClass;
+                bool varies = false;
+                std::int32_t maxR = tmpl.maxRange;
+                for (const auto & [cls, samplePt] : sampleByClass)
+                {
+                    const QPoint qPt(samplePt.x, samplePt.y);
+                    const std::int32_t rMin = std::max<qint32>(1, pProbe->getMinRange(qPt));
+                    const std::int32_t rMax = std::max(rMin, static_cast<std::int32_t>(pProbe->getMaxRange(qPt)));
+                    rangeByClass.emplace(cls, std::pair{static_cast<std::int16_t>(rMin), static_cast<std::int16_t>(rMax)});
+                    if (rMin != tmpl.minRange || rMax != tmpl.maxRange)
+                    {
+                        varies = true;
+                        if (rMax > maxR)
+                            maxR = rMax;
+                    }
+                }
+                if (!varies)
+                    continue;
+                tmpl.tileMinRange.resize(liveMapCells);
+                tmpl.tileMaxRange.resize(liveMapCells);
+                tmpl.maxPossibleRange = maxR;
+                for (qint32 y = 0; y < input.height; ++y)
+                {
+                    for (qint32 x = 0; x < input.width; ++x)
+                    {
+                        const std::size_t cIdx =
+                            static_cast<std::size_t>(y) * static_cast<std::size_t>(input.width) +
+                            static_cast<std::size_t>(x);
+                        const auto [rMin, rMax] = rangeByClass[{cellTerrainIdx[cIdx], zoneBitsAt(x, y)}];
+                        tmpl.tileMinRange[cIdx] = rMin;
+                        tmpl.tileMaxRange[cIdx] = rMax;
+                    }
                 }
             }
         };
@@ -731,6 +1010,7 @@ namespace Coordinator
             }
         };
         populateTransportTemplates(input.templates, [&](std::size_t ti) { return templateProbes[ti].get(); }, templateById);
+        populateSpatialTemplateRanges(player, input.templates, [&](std::size_t ti) { return templateProbes[ti].get(); });
 
         // Scale open-ended production horizon to actual MobilityCostGrid factory-to-property capper travel on large maps (Auto mode only).
         const bool autoHorizonMode = Settings::getInstance() == nullptr ||
@@ -987,7 +1267,7 @@ namespace Coordinator
             {
                 const int uCanon = ensurePlayerUnitCanonGrid(ownerPlayer, c.unitId);
                 const auto & uFwd = getLiveFwd(uCanon, c.tile);
-                const qint32 mp = std::max<qint32>(1, c.unit->getBaseMovementPoints());
+                const qint32 mp = std::max<qint32>(1, c.unit->getMovementpoints(QPoint(c.tile.x, c.tile.y)));
                 bool canSelfRefill = false;
                 for (const auto & [bTile, pB] : ownBuildings)
                 {
@@ -1064,11 +1344,11 @@ namespace Coordinator
                     const bool needsAmmo2 = !supSlot.cap.areaRation && !supSlot.cap.singleRepair && supSlot.cap.ammo2Supply;
                     if (needsAmmo2 && supSlot.remAmmo2 <= 0)
                         continue;
-                    const qint32 supMp = pSup->getBaseMovementPoints();
-                    if (supMp <= 0)
-                        continue;
                     const TilePoint supTile{pSup->Unit::getX(), pSup->Unit::getY()};
                     if (!map.onMap(supTile.x, supTile.y))
+                        continue;
+                    const qint32 supMp = pSup->getMovementpoints(QPoint(supTile.x, supTile.y));
+                    if (supMp <= 0)
                         continue;
                     const int supCanon = ensurePlayerUnitCanonGrid(ownerPlayer, pSup->getUnitID());
                     const auto & supFwd = getLiveFwd(supCanon, supTile);
@@ -1138,8 +1418,10 @@ namespace Coordinator
                         {
                             const MilliFunds remRepairWallet = std::max<MilliFunds>(
                                 0, input.currentFunds + input.nextTurnIncome - expectedRepairDrain);
+                            const qint32 baseRep =
+                                queryBuildingRepairBaseSteps(map, *pRepairBldg, buildingRepairBaseCache);
                             expectedRepairDrain += computeNextTurnRepairCost(
-                                *pRepairBldg, *pUnit, {known.x, known.y}, remRepairWallet);
+                                *pRepairBldg, *pUnit, {known.x, known.y}, remRepairWallet, baseRep);
                         }
                     }
                     if (known.canCapture)
@@ -1245,7 +1527,9 @@ namespace Coordinator
             eu.knowledgeUnitIndex = ki;
             eu.tile = {known.x, known.y};
             eu.replacementCost = toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
-            eu.hp = std::max(0.0, static_cast<double>(pUnit->getHp()));
+            eu.hp = isUnitHpHiddenFor(*pUnit, player)
+                ? UNIFIED_PROD_FULL_HP
+                : std::max(0.0, static_cast<double>(pUnit->getHp()));
             eu.movementPoints = known.movementPoints;
             eu.minRange = std::max<qint32>(1, known.minRange);
             eu.maxRange = std::max<qint32>(1, known.maxRange);
@@ -1256,12 +1540,27 @@ namespace Coordinator
             eu.unitType = pUnit->getUnitType();
             eu.bypassesGroundScreen = !pUnit->useTerrainDefense();
             eu.isStealthCapable = pUnit->getActionList().contains(QStringLiteral("ACTION_STEALTH"));
+            const QPoint enemyPt(known.x, known.y);
+            eu.defenseBonusPct = effectiveUnitDefenseBonusNoTerrain(
+                *pUnit, enemyPt, nullptr, enemyPt, false,
+                input.terrainDefensePerStarPct, input.hpDefenseReduction);
             if (Terrain * pEnemyTerrain = map.getTerrain(known.x, known.y))
             {
-                eu.defenseStars = eu.bypassesGroundScreen ? 0 : std::max<qint32>(0, pEnemyTerrain->getBaseDefense());
+                eu.defenseStars = eu.bypassesGroundScreen
+                    ? 0
+                    : std::max<qint32>(0, pEnemyTerrain->getDefense(pUnit));
                 Building * pEnemyBldg = pEnemyTerrain->getBuilding();
-                eu.repairsOnTile = (pEnemyBldg != nullptr && pEnemyBldg->getOwner() == pUnit->getOwner() &&
-                                    pEnemyBldg->canRepair(pUnit));
+                qint32 effRepairSteps = 0;
+                if (pEnemyBldg != nullptr && pEnemyBldg->getOwner() == pUnit->getOwner() &&
+                    pEnemyBldg->canRepair(pUnit) && pUnit->canBeRepaired(enemyPt))
+                {
+                    const qint32 baseRep =
+                        queryBuildingRepairBaseSteps(map, *pEnemyBldg, buildingRepairBaseCache);
+                    if (baseRep > 0)
+                        effRepairSteps = std::max<qint32>(0, baseRep + pUnit->getRepairBonus(enemyPt));
+                }
+                eu.repairStepsOnTile = static_cast<double>(effRepairSteps);
+                eu.repairsOnTile = (effRepairSteps > 0);
             }
             if (pUnit->getOwner() != nullptr && known.movementPoints > 0)
             {
@@ -1371,6 +1670,9 @@ namespace Coordinator
                 bool bestUnused = false;
                 for (const auto & [stopTile, turns] : unloadStops)
                 {
+                    // Mirror ACTION_UNLOAD.js:58: passenger must be able to stand on the carrier's unload tile.
+                    if (pCargo->getBaseMovementCosts(stopTile.x, stopTile.y, stopTile.x, stopTile.y, false) <= 0)
+                        continue;
                     for (const EntryDirection dir : ENTRY_DIRECTIONS)
                     {
                         const StepVector st = entryStep(dir);
@@ -1383,10 +1685,8 @@ namespace Coordinator
                             continue;
                         if (Unit * pOcc = pUt->getUnit(); pOcc != nullptr && pOcc != pTrans)
                             continue;
-                        const bool enterable = std::ranges::any_of(ENTRY_DIRECTIONS, [&](EntryDirection d2) {
-                            return cGrid.cost(ux, uy, d2) != IMPASSABLE_COST;
-                        });
-                        if (!enterable)
+                        // Mirror ACTION_UNLOAD.js:68: passenger must legally step from carrier's tile into landing tile.
+                        if (pCargo->getBaseMovementCosts(ux, uy, stopTile.x, stopTile.y, false) <= 0)
                             continue;
                         const TilePoint cand{ux, uy};
                         if (std::ranges::find(usedShoreTiles, cand) != usedShoreTiles.end())
@@ -1418,8 +1718,10 @@ namespace Coordinator
                 ceu.tile = bestTile;
                 const qint32 cCost = cOwner.getCosts(cId, uPt);
                 ceu.replacementCost = toMilliFunds(std::max<qint32>(0, cCost > 0 ? cCost : pCargo->getUnitCosts()));
-                ceu.hp = std::max(0.0, static_cast<double>(pCargo->getHp()));
-                ceu.movementPoints = pCargo->getBaseMovementPoints();
+                ceu.hp = isUnitHpHiddenFor(*pCargo, viewer)
+                    ? UNIFIED_PROD_FULL_HP
+                    : std::max(0.0, static_cast<double>(pCargo->getHp()));
+                ceu.movementPoints = std::max<qint32>(0, pCargo->getMovementpoints(uPt));
                 ceu.minRange = std::max<qint32>(1, pCargo->getMinRange(uPt));
                 ceu.maxRange = std::max<qint32>(1, pCargo->getMaxRange(uPt));
                 ceu.canMoveAndFire = pCargo->canMoveAndFire(uPt);
@@ -1432,8 +1734,11 @@ namespace Coordinator
                 ceu.isStealthCapable = pCargo->getActionList().contains(QStringLiteral("ACTION_STEALTH"));
                 ceu.isProjected = false;
                 ceu.repairsOnTile = false;
+                ceu.defenseBonusPct = effectiveUnitDefenseBonusNoTerrain(
+                    *pCargo, uPt, nullptr, uPt, false,
+                    dstInput.terrainDefensePerStarPct, dstInput.hpDefenseReduction);
                 if (Terrain * pCt = map.getTerrain(bestTile.x, bestTile.y))
-                    ceu.defenseStars = ceu.bypassesGroundScreen ? 0 : std::max<qint32>(0, pCt->getBaseDefense());
+                    ceu.defenseStars = ceu.bypassesGroundScreen ? 0 : std::max<qint32>(0, pCt->getDefense(pCargo));
                 if (ceu.movementPoints > 0)
                 {
                     ceu.gridId = ensureDstGrid(cOwner, cId);
@@ -1641,7 +1946,8 @@ namespace Coordinator
                     pRb != nullptr && pRb->getOwner() == pEnemy)
                 {
                     const MilliFunds remEnemyWallet = std::max<MilliFunds>(0, eRawWave0Budget - eRepairDrain);
-                    eRepairDrain += computeNextTurnRepairCost(*pRb, *pUnit, eu.tile, remEnemyWallet);
+                    const qint32 baseRep = queryBuildingRepairBaseSteps(map, *pRb, buildingRepairBaseCache);
+                    eRepairDrain += computeNextTurnRepairCost(*pRb, *pUnit, eu.tile, remEnemyWallet, baseRep);
                 }
             }
             // Match gamemap.cpp:2725-2726: start-of-turn repairs debit before wave-0 shopping.
@@ -1654,11 +1960,15 @@ namespace Coordinator
             eInp.height = input.height;
             eInp.horizonTurns = input.horizonTurns;
             eInp.capturePointsToCapture = input.capturePointsToCapture;
+            eInp.useAdvanceWars4DamageFormula = input.useAdvanceWars4DamageFormula;
+            eInp.terrainDefensePerStarPct = input.terrainDefensePerStarPct;
+            eInp.hpDefenseReduction = input.hpDefenseReduction;
             eInp.currentFunds = eWave0Budget;
             eInp.nextTurnIncome = eIncome;
             eInp.nextTurnRepairBill = std::min(eWave0Budget + eIncome, eRepairDrain);
 
             const QStringList enemyAllowed = pEnemy->getBuildList();
+            const bool enemyHasActivePower = playerHasActivePower(*pEnemy);
             std::map<QString, int> eTemplateById;
             std::vector<Unit *> eTemplateProbes;
             std::vector<int> eCanonToLocal;
@@ -1683,10 +1993,22 @@ namespace Coordinator
                 const QPoint pos(sampleTile.x, sampleTile.y);
                 const qint32 costFunds = pEnemy->getCosts(unitId, pos);
                 tmpl.cost = toMilliFunds(std::max<qint32>(0, costFunds > 0 ? costFunds : probe.getUnitCosts()));
-                tmpl.movementPoints = probe.getBaseMovementPoints();
+                tmpl.movementPoints = std::max<qint32>(0, probe.getMovementpoints(pos));
+                if (enemyHasActivePower)
+                {
+                    ScopedUnpoweredCos unpowered(*pEnemy);
+                    const qint32 futCostFunds = pEnemy->getCosts(unitId, pos);
+                    tmpl.futureCost = toMilliFunds(
+                        std::max<qint32>(0, futCostFunds > 0 ? futCostFunds : probe.getUnitCosts()));
+                    tmpl.futureMovementPoints = std::max<qint32>(0, probe.getMovementpoints(pos));
+                }
                 tmpl.minRange = std::max<qint32>(1, probe.getMinRange(pos));
                 tmpl.maxRange = std::max<qint32>(1, probe.getMaxRange(pos));
                 tmpl.maxAmmo = std::max<qint32>(0, probe.getMaxAmmo1());
+                tmpl.maxAmmo1 = probe.getWeapon1ID().isEmpty() ? -1 : std::max<qint32>(0, probe.getMaxAmmo1());
+                tmpl.maxAmmo2 = probe.getWeapon2ID().isEmpty() ? -1 : std::max<qint32>(0, probe.getMaxAmmo2());
+                tmpl.defenseBonusPct = effectiveUnitDefenseBonusNoTerrain(
+                    probe, pos, nullptr, pos, false, eInp.terrainDefensePerStarPct, eInp.hpDefenseReduction);
                 tmpl.canMoveAndFire = probe.canMoveAndFire(pos);
                 tmpl.canCounterOnRangeAttacks = queryCanCounterOnRangeAttacks(probe);
                 tmpl.canCapture = probe.canCapture();
@@ -1735,7 +2057,7 @@ namespace Coordinator
                 if (pOcc != nullptr && pOcc->isStealthed(&player))
                     pOcc = nullptr;
                 // Enemy moves its own mobile unit off its factory before building on its upcoming turn.
-                if (pOcc == nullptr || (pOcc->getOwner() == pEnemy && pOcc->getBaseMovementPoints() > 0))
+                if (pOcc == nullptr || (pOcc->getOwner() == pEnemy && pOcc->getMovementpoints(QPoint(prop.x, prop.y)) > 0))
                     openWave0Tiles.push_back(site.tile);
                 eInp.sites.push_back(std::move(site));
             }
@@ -1796,11 +2118,24 @@ namespace Coordinator
                 targetEu.isStealthCapable = pFriendly->getActionList().contains(QStringLiteral("ACTION_STEALTH"));
                 if (Terrain * pFTerrain = map.getTerrain(fKnown.x, fKnown.y))
                 {
+                    const QPoint fPt(fKnown.x, fKnown.y);
+                    targetEu.defenseBonusPct = effectiveUnitDefenseBonusNoTerrain(
+                        *pFriendly, fPt, nullptr, fPt, false,
+                        eInp.terrainDefensePerStarPct, eInp.hpDefenseReduction);
                     targetEu.defenseStars =
-                        targetEu.bypassesGroundScreen ? 0 : std::max<qint32>(0, pFTerrain->getBaseDefense());
+                        targetEu.bypassesGroundScreen ? 0 : std::max<qint32>(0, pFTerrain->getDefense(pFriendly));
                     Building * pFBldg = pFTerrain->getBuilding();
-                    targetEu.repairsOnTile =
-                        (pFBldg != nullptr && pFBldg->getOwner() == &fOwner && pFBldg->canRepair(pFriendly));
+                    qint32 fEffRepair = 0;
+                    if (pFBldg != nullptr && pFBldg->getOwner() == &fOwner &&
+                        pFBldg->canRepair(pFriendly) && pFriendly->canBeRepaired(fPt))
+                    {
+                        const qint32 baseRep =
+                            queryBuildingRepairBaseSteps(map, *pFBldg, buildingRepairBaseCache);
+                        if (baseRep > 0)
+                            fEffRepair = std::max<qint32>(0, baseRep + pFriendly->getRepairBonus(fPt));
+                    }
+                    targetEu.repairStepsOnTile = static_cast<double>(fEffRepair);
+                    targetEu.repairsOnTile = (fEffRepair > 0);
                 }
                 if (fKnown.movementPoints > 0)
                     targetEu.gridId = ensureEnemyInputGrid(fOwner, fKnown.unitId);
@@ -2048,6 +2383,7 @@ namespace Coordinator
 
             populateFuelEndangeredUnits(*pEnemy, eOwnLiveUnits, eInp.horizonTurns, eInp.fuelEndangeredUnits);
             populateTransportTemplates(eInp.templates, [&](std::size_t ti) { return eTemplateProbes[ti]; }, eTemplateById);
+            populateSpatialTemplateRanges(*pEnemy, eInp.templates, [&](std::size_t ti) { return eTemplateProbes[ti]; });
 
             const std::size_t eTmplCount = eInp.templates.size();
             const std::size_t eTargetCount = eInp.enemies.size();
@@ -2057,6 +2393,9 @@ namespace Coordinator
             const bool eAnyStealthTarget = std::ranges::any_of(eInp.enemies, [](const ProductionEnemyUnit & e) {
                 return e.isStealthCapable;
             });
+            const QPoint eSamplePos = !allEnemyTiles.empty()
+                ? QPoint(allEnemyTiles.front().x, allEnemyTiles.front().y)
+                : QPoint(0, 0);
             for (std::size_t ti = 0; ti < eTmplCount; ++ti)
             {
                 auto & tmpl = eInp.templates[ti];
@@ -2064,6 +2403,7 @@ namespace Coordinator
                 tmpl.returnDamageFromEnemy.assign(eTargetCount, 0.0);
                 tmpl.enemyFirstStrikeVsMe.assign(eTargetCount, 0.0);
                 tmpl.counterDamageWhenStruck.assign(eTargetCount, 0.0);
+                tmpl.weaponSlotVsEnemy.assign(eTargetCount, 0);
                 tmpl.baseDamageVsTemplate.assign(eTmplCount, -1.0);
                 if (eAnyStealthTmpl)
                     tmpl.canAttackStealthedTemplate.assign(eTmplCount, 0);
@@ -2076,8 +2416,11 @@ namespace Coordinator
                 {
                     for (std::size_t tj = 0; tj < eTmplCount; ++tj)
                     {
-                        tmpl.baseDamageVsTemplate[tj] = oracle.baseDamageWithAmmo(
+                        const double rawTt = oracle.baseDamageWithAmmo(
                             probe, *eTemplateProbes[tj], tmpl.minRange, tmpl.minRange, tmpl.maxRange);
+                        tmpl.baseDamageVsTemplate[tj] = rawTt > 0.0
+                            ? rawTt * effectiveAttackOffenseScale(probe, eSamplePos, eTemplateProbes[tj], eSamplePos, false)
+                            : rawTt;
                         if (eAnyStealthTmpl && eInp.templates[tj].isStealthCapable)
                         {
                             const bool prevH = eTemplateProbes[tj]->getHidden();
@@ -2092,6 +2435,8 @@ namespace Coordinator
                 {
                     Unit * pTarget = eTargetUnits[ei];
                     const auto & target = eInp.enemies[ei];
+                    const QPoint targetPos(target.tile.x, target.tile.y);
+                    const bool targetLiveEmpty = !target.isProjected && target.spawnDelayTurns == 0 && !target.repairsOnTile;
                     if (tmpl.isStealthCapable)
                     {
                         const bool prevH = probe.getHidden();
@@ -2109,25 +2454,38 @@ namespace Coordinator
                             target.isStealthCapable && (pTarget->getHidden() || target.knowledgeUnitIndex == NO_UNIT);
                         if (!targetRequiresAntiStealth || canHitStealth)
                         {
-                            tmpl.baseDamageVsEnemy[ei] = oracle.baseDamageWithAmmo(
-                                probe, *pTarget, tmpl.minRange, tmpl.minRange, tmpl.maxRange);
+                            const auto [rawDmg, slotIdx] = oracle.bestSlotDamageWithSlot(
+                                probe, *pTarget, tmpl.minRange, tmpl.minRange, tmpl.maxRange, true, true);
+                            tmpl.baseDamageVsEnemy[ei] = rawDmg > 0.0
+                                ? rawDmg * effectiveAttackOffenseScale(probe, eSamplePos, pTarget, targetPos, false)
+                                : rawDmg;
+                            tmpl.weaponSlotVsEnemy[ei] = static_cast<std::uint8_t>(std::max<std::int8_t>(0, slotIdx));
                             if (canCounterAtDist(tmpl.minRange, target.minRange, target.maxRange, target.canCounterOnRangeAttacks))
                             {
-                                tmpl.returnDamageFromEnemy[ei] = std::max(
-                                    0.0, oracle.baseDamageWithAmmo(*pTarget, probe, tmpl.minRange, target.minRange, target.maxRange));
+                                const double rawRet = targetLiveEmpty
+                                    ? oracle.baseDamageAgainst(*pTarget, probe, tmpl.minRange, target.minRange, target.maxRange)
+                                    : oracle.baseDamageWithAmmo(*pTarget, probe, tmpl.minRange, target.minRange, target.maxRange);
+                                tmpl.returnDamageFromEnemy[ei] = rawRet > 0.0
+                                    ? rawRet * effectiveAttackOffenseScale(*pTarget, targetPos, &probe, eSamplePos, true)
+                                    : 0.0;
                             }
                         }
                     }
-                    const double eStrike = oracle.baseDamageWithAmmo(
-                        *pTarget, probe, target.minRange, target.minRange, target.maxRange);
-                    if (eStrike > 0.0)
+                    const double rawStrike = targetLiveEmpty
+                        ? oracle.baseDamageAgainst(*pTarget, probe, target.minRange, target.minRange, target.maxRange)
+                        : oracle.baseDamageWithAmmo(*pTarget, probe, target.minRange, target.minRange, target.maxRange);
+                    if (rawStrike > 0.0)
                     {
-                        tmpl.enemyFirstStrikeVsMe[ei] = eStrike;
+                        tmpl.enemyFirstStrikeVsMe[ei] =
+                            rawStrike * effectiveAttackOffenseScale(*pTarget, targetPos, &probe, eSamplePos, false);
                         if (tmpl.hasWeapons &&
                             canCounterAtDist(target.minRange, tmpl.minRange, tmpl.maxRange, tmpl.canCounterOnRangeAttacks))
                         {
-                            tmpl.counterDamageWhenStruck[ei] = std::max(
-                                0.0, oracle.baseDamageWithAmmo(probe, *pTarget, target.minRange, tmpl.minRange, tmpl.maxRange));
+                            const double rawCtr = oracle.baseDamageWithAmmo(
+                                probe, *pTarget, target.minRange, tmpl.minRange, tmpl.maxRange);
+                            tmpl.counterDamageWhenStruck[ei] = rawCtr > 0.0
+                                ? rawCtr * effectiveAttackOffenseScale(probe, eSamplePos, pTarget, targetPos, true)
+                                : 0.0;
                         }
                     }
                 }
@@ -2311,7 +2669,17 @@ namespace Coordinator
                 eu.tile = spawnTile;
                 eu.replacementCost = cost;
                 eu.hp = UNIFIED_PROD_FULL_HP * static_cast<double>(survivingCapital) / static_cast<double>(cost);
-                eu.movementPoints = probe.getBaseMovementPoints();
+                if (delayWave > 0 && enemyHasActivePower)
+                {
+                    ScopedUnpoweredCos unpowered(*pEnemy);
+                    eu.movementPoints = std::max<qint32>(0, probe.getMovementpoints(pos));
+                }
+                else
+                {
+                    eu.movementPoints = std::max<qint32>(0, probe.getMovementpoints(pos));
+                }
+                eu.defenseBonusPct = effectiveUnitDefenseBonusNoTerrain(
+                    probe, pos, nullptr, pos, false, input.terrainDefensePerStarPct, input.hpDefenseReduction);
                 eu.minRange = std::max<qint32>(1, probe.getMinRange(pos));
                 eu.maxRange = std::max<qint32>(1, probe.getMaxRange(pos));
                 eu.canMoveAndFire = probe.canMoveAndFire(pos);
@@ -2377,7 +2745,7 @@ namespace Coordinator
                             const TilePoint cand{ax, ay};
                             const int dist = frontTarget != INVALID_TILE ? manhattanDistance(cand, frontTarget) : 0;
                             const int def = map.getTerrain(ax, ay) != nullptr
-                                ? std::max<qint32>(0, map.getTerrain(ax, ay)->getBaseDefense()) : 0;
+                                ? std::max<qint32>(0, map.getTerrain(ax, ay)->getDefense(&probe)) : 0;
                             if (dist < bestStepDist || (dist == bestStepDist && def > bestStepDef))
                             {
                                 bestStepDist = dist;
@@ -2387,7 +2755,7 @@ namespace Coordinator
                         }
                     }
                     if (Terrain * pStepTerrain = map.getTerrain(stepTile.x, stepTile.y))
-                        eu.defenseStars = std::max<qint32>(0, pStepTerrain->getBaseDefense());
+                        eu.defenseStars = std::max<qint32>(0, pStepTerrain->getDefense(&probe));
                 }
                 if (delayWave == 0 && eu.canMoveAndFire && !eu.canCapture)
                 {
@@ -2536,6 +2904,17 @@ namespace Coordinator
                     }
                     return false;
                 };
+                enum class BlkJobKind { OpenWave0Without, HomeOccupiedWith, Wave1Without };
+                struct BlkJob
+                {
+                    TilePoint sTile{INVALID_TILE};
+                    BlkJobKind kind{BlkJobKind::OpenWave0Without};
+                    bool onHomeLand{false};
+                    std::vector<TilePoint> siteList;
+                };
+                std::vector<BlkJob> blkJobs;
+                blkJobs.reserve(allEnemyTiles.size());
+                bool anyWave1Blk = false;
                 for (const TilePoint sTile : allEnemyTiles)
                 {
                     // enemySiteBlockDenial is only read when a live friendly unit steps onto sTile on F0.
@@ -2543,53 +2922,118 @@ namespace Coordinator
                         continue;
                     const bool onHomeLand = isOnHomeLandmass(sTile);
                     const bool isOpenWave0 = std::ranges::find(openWave0Tiles, sTile) != openWave0Tiles.end();
-                    MilliFunds marginal = 0;
                     if (isOpenWave0)
                     {
                         if (!tileBuiltIn(ePlan0, sTile))
                             continue;
-                        std::vector<TilePoint> withoutTile;
-                        withoutTile.reserve(openWave0Tiles.size());
+                        BlkJob job;
+                        job.sTile = sTile;
+                        job.kind = BlkJobKind::OpenWave0Without;
+                        job.onHomeLand = onHomeLand;
+                        job.siteList.reserve(openWave0Tiles.size());
                         for (const TilePoint t : openWave0Tiles)
                         {
                             if (t != sTile)
-                                withoutTile.push_back(t);
+                                job.siteList.push_back(t);
                         }
-                        const MilliFunds withoutVal = withoutTile.empty()
-                            ? ePlan0.saveOnlyValue : eModel0.planBuilds(withoutTile, eWave0Budget).totalValue;
-                        marginal = std::max<MilliFunds>(0, ePlan0.totalValue - withoutVal);
+                        blkJobs.push_back(std::move(job));
                     }
                     else if (onHomeLand)
                     {
                         // Occupied home-landmass enemy sites still threaten an immediate E0 local spawn if left unblocked.
-                        std::vector<TilePoint> withTile = openWave0Tiles;
-                        withTile.push_back(sTile);
-                        const ProductionPlan planWith = eModel0.planBuilds(withTile, eWave0Budget);
-                        if (tileBuiltIn(planWith, sTile))
+                        BlkJob job;
+                        job.sTile = sTile;
+                        job.kind = BlkJobKind::HomeOccupiedWith;
+                        job.onHomeLand = true;
+                        job.siteList = openWave0Tiles;
+                        job.siteList.push_back(sTile);
+                        blkJobs.push_back(std::move(job));
+                    }
+                    else if (eModel1.has_value())
+                    {
+                        if (!tileBuiltIn(ePlan1, sTile))
+                            continue;
+                        BlkJob job;
+                        job.sTile = sTile;
+                        job.kind = BlkJobKind::Wave1Without;
+                        job.onHomeLand = false;
+                        job.siteList.reserve(allEnemyTiles.size());
+                        for (const TilePoint t : allEnemyTiles)
+                        {
+                            if (t != sTile)
+                                job.siteList.push_back(t);
+                        }
+                        anyWave1Blk = true;
+                        blkJobs.push_back(std::move(job));
+                    }
+                }
+                const auto evalBlkJob = [&](const BlkJob & job,
+                                            const UnifiedProductionModel & mdl0,
+                                            const UnifiedProductionModel * mdl1) -> MilliFunds {
+                    MilliFunds marginal = 0;
+                    if (job.kind == BlkJobKind::OpenWave0Without)
+                    {
+                        const MilliFunds withoutVal = job.siteList.empty()
+                            ? ePlan0.saveOnlyValue : mdl0.planBuilds(job.siteList, eWave0Budget).totalValue;
+                        marginal = std::max<MilliFunds>(0, ePlan0.totalValue - withoutVal);
+                    }
+                    else if (job.kind == BlkJobKind::HomeOccupiedWith)
+                    {
+                        const ProductionPlan planWith = mdl0.planBuilds(job.siteList, eWave0Budget);
+                        if (tileBuiltIn(planWith, job.sTile))
                         {
                             const MilliFunds baseVal = openWave0Tiles.empty()
                                 ? planWith.saveOnlyValue : ePlan0.totalValue;
                             marginal = std::max<MilliFunds>(0, planWith.totalValue - baseVal);
                         }
                     }
-                    else if (eModel1.has_value())
+                    else if (mdl1 != nullptr)
                     {
-                        if (!tileBuiltIn(ePlan1, sTile))
-                            continue;
-                        std::vector<TilePoint> withoutTile;
-                        withoutTile.reserve(allEnemyTiles.size());
-                        for (const TilePoint t : allEnemyTiles)
-                        {
-                            if (t != sTile)
-                                withoutTile.push_back(t);
-                        }
-                        const MilliFunds withoutVal = withoutTile.empty()
-                            ? ePlan1.saveOnlyValue : eModel1->planBuilds(withoutTile, eWave1Budget).totalValue;
+                        const MilliFunds withoutVal = job.siteList.empty()
+                            ? ePlan1.saveOnlyValue : mdl1->planBuilds(job.siteList, eWave1Budget).totalValue;
                         marginal = std::max<MilliFunds>(0, ePlan1.totalValue - withoutVal);
                     }
-                    const MilliFunds blockVal = onHomeLand ? marginal : (marginal / blockHorizon);
-                    if (blockVal > 0)
-                        enemyBlockDenialByTile.emplace(std::pair{sTile.x, sTile.y}, blockVal);
+                    return job.onHomeLand ? marginal : (marginal / blockHorizon);
+                };
+                std::vector<MilliFunds> blkVals(blkJobs.size(), 0);
+                const int blkThreads = resolvedUnifiedThreadCount();
+                if (blkJobs.size() >= 2 && blkThreads > 1 && !detail::threadLocalInUnifiedPool())
+                {
+                    const int numWorkers = std::min(blkThreads, static_cast<int>(blkJobs.size()));
+                    std::vector<UnifiedProductionModel> wModels0;
+                    std::vector<UnifiedProductionModel> wModels1;
+                    wModels0.reserve(static_cast<std::size_t>(numWorkers));
+                    for (int w = 0; w < numWorkers; ++w)
+                        wModels0.push_back(eModel0.cloneForParallelWorker());
+                    if (anyWave1Blk && eModel1.has_value())
+                    {
+                        wModels1.reserve(static_cast<std::size_t>(numWorkers));
+                        for (int w = 0; w < numWorkers; ++w)
+                            wModels1.push_back(eModel1->cloneForParallelWorker());
+                    }
+                    UnifiedThreadPool::instance().parallelFor(
+                        static_cast<int>(blkJobs.size()), numWorkers,
+                        [&](int workerIdx, int jIdx) {
+                            const UnifiedProductionModel * m1Ptr =
+                                (static_cast<std::size_t>(workerIdx) < wModels1.size())
+                                    ? &wModels1[static_cast<std::size_t>(workerIdx)]
+                                    : nullptr;
+                            blkVals[static_cast<std::size_t>(jIdx)] = evalBlkJob(
+                                blkJobs[static_cast<std::size_t>(jIdx)],
+                                wModels0[static_cast<std::size_t>(workerIdx)],
+                                m1Ptr);
+                        });
+                }
+                else
+                {
+                    const UnifiedProductionModel * m1Ptr = eModel1.has_value() ? &(*eModel1) : nullptr;
+                    for (std::size_t jIdx = 0; jIdx < blkJobs.size(); ++jIdx)
+                        blkVals[jIdx] = evalBlkJob(blkJobs[jIdx], eModel0, m1Ptr);
+                }
+                for (std::size_t jIdx = 0; jIdx < blkJobs.size(); ++jIdx)
+                {
+                    if (blkVals[jIdx] > 0)
+                        enemyBlockDenialByTile.emplace(std::pair{blkJobs[jIdx].sTile.x, blkJobs[jIdx].sTile.y}, blkVals[jIdx]);
                 }
             }
             plS3Blk += profElapsedMs(profStepT);
@@ -2630,7 +3074,7 @@ namespace Coordinator
                 eu.tile = rs.lastSeenTile;
                 eu.replacementCost = rs.replacementCost;
                 eu.hp = std::clamp(rs.lastSeenHp, 0.0, UNIFIED_PROD_FULL_HP);
-                eu.movementPoints = rs.movement > 0 ? rs.movement : probe.getBaseMovementPoints();
+                eu.movementPoints = rs.movement > 0 ? rs.movement : std::max<qint32>(0, probe.getMovementpoints(pos));
                 eu.minRange = std::max<qint32>(1, probe.getMinRange(pos));
                 eu.maxRange = std::max<qint32>(1, probe.getMaxRange(pos));
                 eu.canMoveAndFire = probe.canMoveAndFire(pos);
@@ -2915,6 +3359,15 @@ namespace Coordinator
         const bool anyStealthEnemy = std::ranges::any_of(input.enemies, [](const ProductionEnemyUnit & e) {
             return e.isStealthCapable;
         });
+        QPoint ownSamplePos(0, 0);
+        for (const auto & s : input.sites)
+        {
+            if (s.owner == OwnerSign::Ours)
+            {
+                ownSamplePos = QPoint(s.tile.x, s.tile.y);
+                break;
+            }
+        }
         for (std::size_t ti = 0; ti < tmplCount; ++ti)
         {
             pumpUiEventsIfDue();
@@ -2923,6 +3376,7 @@ namespace Coordinator
             tmpl.returnDamageFromEnemy.assign(enemyCount, 0.0);
             tmpl.enemyFirstStrikeVsMe.assign(enemyCount, 0.0);
             tmpl.counterDamageWhenStruck.assign(enemyCount, 0.0);
+            tmpl.weaponSlotVsEnemy.assign(enemyCount, 0);
             tmpl.baseDamageVsTemplate.assign(tmplCount, -1.0);
             if (anyStealthTmpl)
                 tmpl.canAttackStealthedTemplate.assign(tmplCount, 0);
@@ -2935,8 +3389,11 @@ namespace Coordinator
             {
                 for (std::size_t tj = 0; tj < tmplCount; ++tj)
                 {
-                    tmpl.baseDamageVsTemplate[tj] = oracle.baseDamageWithAmmo(
+                    const double rawTt = oracle.baseDamageWithAmmo(
                         probe, *templateProbes[tj], tmpl.minRange, tmpl.minRange, tmpl.maxRange);
+                    tmpl.baseDamageVsTemplate[tj] = rawTt > 0.0
+                        ? rawTt * effectiveAttackOffenseScale(probe, ownSamplePos, templateProbes[tj].get(), ownSamplePos, false)
+                        : rawTt;
                     if (anyStealthTmpl && input.templates[tj].isStealthCapable)
                     {
                         const bool prevH = templateProbes[tj]->getHidden();
@@ -2955,6 +3412,8 @@ namespace Coordinator
                 const auto & enemy = input.enemies[ei];
                 if (pEnemy == nullptr)
                     continue;
+                const QPoint enemyPos(enemy.tile.x, enemy.tile.y);
+                const bool enemyUsesLiveAmmo = !enemy.isProjected && enemy.spawnDelayTurns == 0 && !enemy.repairsOnTile;
                 if (tmpl.isStealthCapable)
                 {
                     const bool prevH = probe.getHidden();
@@ -2972,26 +3431,38 @@ namespace Coordinator
                         enemy.isStealthCapable && (pEnemy->getHidden() || enemy.knowledgeUnitIndex == NO_UNIT);
                     if (!enemyRequiresAntiStealth || canHitStealth)
                     {
-                        const double dmg = oracle.baseDamageWithAmmo(
-                            probe, *pEnemy, tmpl.minRange, tmpl.minRange, tmpl.maxRange);
-                        tmpl.baseDamageVsEnemy[ei] = dmg;
+                        const auto [rawDmg, slotIdx] = oracle.bestSlotDamageWithSlot(
+                            probe, *pEnemy, tmpl.minRange, tmpl.minRange, tmpl.maxRange, true, true);
+                        tmpl.baseDamageVsEnemy[ei] = rawDmg > 0.0
+                            ? rawDmg * effectiveAttackOffenseScale(probe, ownSamplePos, pEnemy, enemyPos, false)
+                            : rawDmg;
+                        tmpl.weaponSlotVsEnemy[ei] = static_cast<std::uint8_t>(std::max<std::int8_t>(0, slotIdx));
                         if (canCounterAtDist(tmpl.minRange, enemy.minRange, enemy.maxRange, enemy.canCounterOnRangeAttacks))
                         {
-                            tmpl.returnDamageFromEnemy[ei] = std::max(
-                                0.0, oracle.baseDamageWithAmmo(*pEnemy, probe, tmpl.minRange, enemy.minRange, enemy.maxRange));
+                            const double rawRet = enemyUsesLiveAmmo
+                                ? oracle.baseDamageAgainst(*pEnemy, probe, tmpl.minRange, enemy.minRange, enemy.maxRange)
+                                : oracle.baseDamageWithAmmo(*pEnemy, probe, tmpl.minRange, enemy.minRange, enemy.maxRange);
+                            tmpl.returnDamageFromEnemy[ei] = rawRet > 0.0
+                                ? rawRet * effectiveAttackOffenseScale(*pEnemy, enemyPos, &probe, ownSamplePos, true)
+                                : 0.0;
                         }
                     }
                 }
-                const double eStrike = oracle.baseDamageWithAmmo(
-                    *pEnemy, probe, enemy.minRange, enemy.minRange, enemy.maxRange);
-                if (eStrike > 0.0)
+                const double rawStrike = enemyUsesLiveAmmo
+                    ? oracle.baseDamageAgainst(*pEnemy, probe, enemy.minRange, enemy.minRange, enemy.maxRange)
+                    : oracle.baseDamageWithAmmo(*pEnemy, probe, enemy.minRange, enemy.minRange, enemy.maxRange);
+                if (rawStrike > 0.0)
                 {
-                    tmpl.enemyFirstStrikeVsMe[ei] = eStrike;
+                    tmpl.enemyFirstStrikeVsMe[ei] =
+                        rawStrike * effectiveAttackOffenseScale(*pEnemy, enemyPos, &probe, ownSamplePos, false);
                     if (tmpl.hasWeapons &&
                         canCounterAtDist(enemy.minRange, tmpl.minRange, tmpl.maxRange, tmpl.canCounterOnRangeAttacks))
                     {
-                        tmpl.counterDamageWhenStruck[ei] = std::max(
-                            0.0, oracle.baseDamageWithAmmo(probe, *pEnemy, enemy.minRange, tmpl.minRange, tmpl.maxRange));
+                        const double rawCtr = oracle.baseDamageWithAmmo(
+                            probe, *pEnemy, enemy.minRange, tmpl.minRange, tmpl.maxRange);
+                        tmpl.counterDamageWhenStruck[ei] = rawCtr > 0.0
+                            ? rawCtr * effectiveAttackOffenseScale(probe, ownSamplePos, pEnemy, enemyPos, true)
+                            : 0.0;
                     }
                 }
             }
@@ -3050,7 +3521,7 @@ namespace Coordinator
                         continue;
                     if (!probe.hasWeapons())
                         continue;
-                    const std::int32_t move = probe.getBaseMovementPoints();
+                    const std::int32_t move = std::max<qint32>(0, probe.getMovementpoints(pos));
                     const std::int32_t minR = std::max<qint32>(1, probe.getMinRange(pos));
                     const std::int32_t maxR = std::max<qint32>(1, probe.getMaxRange(pos));
                     const bool canMoveAndFire = probe.canMoveAndFire(pos);
@@ -3554,24 +4025,30 @@ namespace Coordinator
                                 if (pFriend != nullptr && pFriend->getHp() > 0.0 &&
                                     (!pFriend->getHidden() || pEnemy->canAttackStealthedUnit(pFriend)))
                                 {
-                                    const double baseDmg = oracle.baseDamageWithAmmo(*pEnemy, *pFriend, md, minR, maxR);
+                                    const double rawBaseDmg = eu.repairsOnTile
+                                        ? oracle.baseDamageWithAmmo(*pEnemy, *pFriend, md, minR, maxR)
+                                        : oracle.baseDamageAgainst(*pEnemy, *pFriend, md, minR, maxR);
+                                    const QPoint atkQPt(firingTile.x, firingTile.y);
+                                    const QPoint defQPt(x, y);
+                                    const double baseDmg = rawBaseDmg > 0.0
+                                        ? rawBaseDmg * effectiveAttackOffenseScale(*pEnemy, atkQPt, pFriend, defQPt, false)
+                                        : rawBaseDmg;
                                     if (baseDmg > 0.0)
                                     {
                                         const double fHp = std::max(0.0, static_cast<double>(pFriend->getHp()));
-                                        double defFactor = 1.0;
-                                        if (pFriend->useTerrainDefense())
-                                        {
-                                            const qint32 stars = std::max<qint32>(0, map.getTerrain(x, y)->getBaseDefense());
-                                            const double defPct = static_cast<double>(stars) *
-                                                UNIFIED_PROD_DEFENSE_PER_STAR_PCT * (fHp / UNIFIED_PROD_FULL_HP);
-                                            defFactor = std::max(
-                                                UNIFIED_PROD_MIN_DEFENSE_FACTOR,
-                                                (UNIFIED_PROD_PERCENT_SCALE - defPct) / UNIFIED_PROD_PERCENT_SCALE);
-                                        }
+                                        const qint32 fStars = pFriend->useTerrainDefense()
+                                            ? std::max<qint32>(0, map.getTerrain(x, y)->getDefense(pFriend)) : 0;
+                                        const double fDefBonus = effectiveUnitDefenseBonusNoTerrain(
+                                            *pFriend, defQPt, pEnemy, atkQPt, false,
+                                            input.terrainDefensePerStarPct, input.hpDefenseReduction);
+                                        const double defFactor = UnifiedProductionModel::combatDefenseFactor(
+                                            fDefBonus, fStars, fHp, !pFriend->useTerrainDefense(),
+                                            input.useAdvanceWars4DamageFormula,
+                                            input.terrainDefensePerStarPct, input.hpDefenseReduction);
                                         const double dealtHp = std::min(
                                             fHp, (baseDmg * (eu.hp / UNIFIED_PROD_FULL_HP) * defFactor) /
                                                      UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                                        const qint32 fCostRaw = player.getCosts(pFriend->getUnitID(), QPoint(x, y));
+                                        const qint32 fCostRaw = player.getCosts(pFriend->getUnitID(), defQPt);
                                         const MilliFunds fCost = toMilliFunds(
                                             std::max<qint32>(0, fCostRaw > 0 ? fCostRaw : pFriend->getUnitCosts()));
                                         const double fLoss = (static_cast<double>(fCost) * dealtHp) / UNIFIED_PROD_FULL_HP;
@@ -3583,11 +4060,18 @@ namespace Coordinator
                                         if (fAfterHp > 0.0 && pFriend->hasWeapons() &&
                                             canCounterAtDist(md, fMinR, fMaxR, queryCanCounterOnRangeAttacks(*pFriend)))
                                         {
-                                            const double cDmg = oracle.baseDamageWithAmmo(*pFriend, *pEnemy, md, fMinR, fMaxR);
+                                            const double rawCDmg = oracle.baseDamageAgainst(*pFriend, *pEnemy, md, fMinR, fMaxR);
+                                            const double cDmg = rawCDmg > 0.0
+                                                ? rawCDmg * effectiveAttackOffenseScale(*pFriend, defQPt, pEnemy, atkQPt, true)
+                                                : 0.0;
                                             if (cDmg > 0.0)
                                             {
+                                                const double eCtrDef = UnifiedProductionModel::combatDefenseFactor(
+                                                    eu.defenseBonusPct, eu.defenseStars, eu.hp, eu.bypassesGroundScreen,
+                                                    input.useAdvanceWars4DamageFormula,
+                                                    input.terrainDefensePerStarPct, input.hpDefenseReduction);
                                                 const double cHp = std::min(
-                                                    eu.hp, (cDmg * (fAfterHp / UNIFIED_PROD_FULL_HP)) /
+                                                    eu.hp, (cDmg * (fAfterHp / UNIFIED_PROD_FULL_HP) * eCtrDef) /
                                                                UNIFIED_PROD_HP_PERCENT_PER_STEP);
                                                 eCtrLoss = (static_cast<double>(eu.replacementCost) * cHp) / UNIFIED_PROD_FULL_HP;
                                             }
@@ -3622,7 +4106,9 @@ namespace Coordinator
                     std::ranges::fill(friendlyStrikeSeenGen, 0);
                     friendlyStrikeGen = 1;
                 }
-                const bool hasWep = pEnemy->hasWeapons();
+                // Empty live enemy gun with no start-of-turn resupply cannot fire on E0.
+                const bool hasWep = pEnemy->hasWeapons() &&
+                    (eu.repairsOnTile || pEnemy->hasAmmo1() || pEnemy->hasAmmo2());
                 if (!eu.canMoveAndFire || eu.movementPoints <= 0)
                 {
                     if (hasWep)

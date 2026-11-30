@@ -3228,6 +3228,87 @@ bool CoordinatedAi::tryPostPlanSpecialActions()
 
 namespace
 {
+    qint32 effectiveUnpoweredMovement(Unit* pUnit, QPoint pos)
+    {
+        if (pUnit == nullptr)
+        {
+            return 0;
+        }
+        Player* pOwner = pUnit->getOwner();
+        if (pOwner == nullptr)
+        {
+            return std::max<qint32>(0, pUnit->getMovementpoints(pos));
+        }
+        std::array<GameEnums::PowerMode, 2> savedModes{GameEnums::PowerMode_Off, GameEnums::PowerMode_Off};
+        std::array<CO*, 2> cos{pOwner->getCO(0), pOwner->getCO(1)};
+        for (std::size_t i = 0; i < cos.size(); ++i)
+        {
+            if (cos[i] != nullptr)
+            {
+                savedModes[i] = cos[i]->getPowerMode();
+                if (savedModes[i] != GameEnums::PowerMode_Off)
+                {
+                    cos[i]->setPowerMode(GameEnums::PowerMode_Off);
+                }
+            }
+        }
+        const qint32 mp = std::max<qint32>(0, pUnit->getMovementpoints(pos));
+        for (std::size_t i = 0; i < cos.size(); ++i)
+        {
+            if (cos[i] != nullptr && savedModes[i] != GameEnums::PowerMode_Off)
+            {
+                cos[i]->setPowerMode(savedModes[i]);
+            }
+        }
+        return mp;
+    }
+
+    void probeSiloParameters(Interpreter* pInterp, std::int32_t & outDamage, std::int32_t & outRadius)
+    {
+        outDamage = Coordinator::UNIFIED_SILO_DAMAGE_STEPS;
+        outRadius = Coordinator::UNIFIED_SILO_BLAST_RADIUS;
+        if (pInterp == nullptr)
+        {
+            return;
+        }
+        const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
+        const QJSValue dmgFnVal = pInterp->doFunction(actionId, QStringLiteral("getDamage"));
+        if (dmgFnVal.isNumber() && dmgFnVal.toNumber() > 0.0)
+        {
+            outDamage = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(dmgFnVal.toNumber())));
+        }
+        else
+        {
+            const QJSValue obj = pInterp->getGlobal(actionId);
+            if (obj.isObject())
+            {
+                const QJSValue prop = obj.property(QStringLiteral("missileDamage"));
+                if (prop.isNumber() && prop.toNumber() > 0.0)
+                {
+                    outDamage = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(prop.toNumber())));
+                }
+            }
+        }
+        const QJSValue radFnVal = pInterp->doFunction(actionId, QStringLiteral("getRadius"));
+        const QJSValue rngFnVal = radFnVal.isNumber() ? radFnVal : pInterp->doFunction(actionId, QStringLiteral("getRange"));
+        if (rngFnVal.isNumber() && rngFnVal.toNumber() >= 0.0)
+        {
+            outRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(rngFnVal.toNumber())));
+        }
+        else
+        {
+            const QJSValue obj = pInterp->getGlobal(actionId);
+            if (obj.isObject())
+            {
+                const QJSValue prop = obj.property(QStringLiteral("missileRadius"));
+                if (prop.isNumber() && prop.toNumber() >= 0.0)
+                {
+                    outRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(prop.toNumber())));
+                }
+            }
+        }
+    }
+
     Coordinator::MilliFunds visibleLoadedCargoCapital(Unit* pUnit, Player* pViewer)
     {
         if (pUnit == nullptr || pViewer == nullptr || pUnit->getLoadedUnitCount() <= 0 ||
@@ -3679,6 +3760,10 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
         return worstLoss;
     };
 
+    std::int32_t siloDamageSteps = Coordinator::UNIFIED_SILO_DAMAGE_STEPS;
+    std::int32_t siloBlastRadius = Coordinator::UNIFIED_SILO_BLAST_RADIUS;
+    probeSiloParameters(Interpreter::getInstance(), siloDamageSteps, siloBlastRadius);
+
     spGameAction bestAction;
     Coordinator::TilePoint bestTargetCenter = Coordinator::INVALID_TILE;
     Coordinator::MilliFunds bestSurplus = 0;
@@ -3813,7 +3898,8 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                 continue;
             }
             const Coordinator::SiloStrikeQuote quote = Coordinator::evaluateBestSiloStrike(
-                width, height, origin, siloTile, unitCost, pUnit->getHpRounded(), boardUnits, specialDestruction);
+                width, height, origin, siloTile, unitCost, pUnit->getHpRounded(), boardUnits, specialDestruction,
+                siloDamageSteps, siloBlastRadius);
             if (quote.netValue <= 0 || (!allowUnmovedFriendlySplash && quote.hitsUnmovedFriendly) ||
                 quote.targetCenter == Coordinator::INVALID_TILE)
             {
@@ -3889,7 +3975,7 @@ bool CoordinatedAi::tryExecuteUnifiedCoBoarding()
                 const Coordinator::MilliFunds unitCost =
                     Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
                 const Coordinator::MilliFunds boardCost = unitCost / 2;
-                const qint32 zoneReach = coRange + std::max<qint32>(0, pUnit->getBaseMovementPoints());
+                const qint32 zoneReach = coRange + std::max<qint32>(0, pUnit->getMovementpoints(QPoint(x, y)));
                 Coordinator::MilliFunds supportedCapital =
                     (unitCost * pUnit->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
                 for (qint32 oy = 0; oy < height; ++oy)
@@ -4082,9 +4168,48 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                 }
             }
 
+            const auto estimateRefillValue = [&](Unit* pAlly, bool includeMoneyRationCash) -> Coordinator::MilliFunds {
+                static constexpr double REFILL_OPERATIONAL_FRAC = 0.5;
+                static constexpr qint32 MONEY_RATION_FUEL_RATE = 20;
+                static constexpr qint32 MONEY_RATION_AMMO_RATE = 100;
+                if (pAlly == nullptr)
+                    return 0;
+                const qint32 maxFuel = pAlly->getMaxFuel();
+                const qint32 missingFuel = maxFuel > 0 ? std::max<qint32>(0, maxFuel - pAlly->getFuel()) : 0;
+                const qint32 maxA1 = pAlly->getMaxAmmo1();
+                const qint32 missingA1 = maxA1 > 0 ? std::max<qint32>(0, maxA1 - pAlly->getAmmo1()) : 0;
+                const qint32 maxA2 = pAlly->getMaxAmmo2();
+                const qint32 missingA2 = maxA2 > 0 ? std::max<qint32>(0, maxA2 - pAlly->getAmmo2()) : 0;
+                const qint32 suppliedAmmo = missingA1 + missingA2;
+                double missingFrac = 0.0;
+                if (maxFuel > 0 && missingFuel > 0)
+                    missingFrac = std::max(missingFrac, static_cast<double>(missingFuel) / static_cast<double>(maxFuel));
+                if (maxA1 > 0 && missingA1 > 0)
+                    missingFrac = std::max(missingFrac, static_cast<double>(missingA1) / static_cast<double>(maxA1));
+                if (maxA2 > 0 && missingA2 > 0)
+                    missingFrac = std::max(missingFrac, static_cast<double>(missingA2) / static_cast<double>(maxA2));
+                const Coordinator::MilliFunds allyCost =
+                    Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
+                const Coordinator::MilliFunds allyLiveCap =
+                    (allyCost * pAlly->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
+                Coordinator::MilliFunds opVal = static_cast<Coordinator::MilliFunds>(std::llround(
+                    static_cast<double>(allyLiveCap) * missingFrac * REFILL_OPERATIONAL_FRAC));
+                if (includeMoneyRationCash && (missingFuel > 0 || suppliedAmmo > 0))
+                {
+                    const double cashFunds =
+                        static_cast<double>(MONEY_RATION_FUEL_RATE * missingFuel +
+                                            MONEY_RATION_AMMO_RATE * suppliedAmmo) *
+                        static_cast<double>(m_pPlayer->getFundsModifier());
+                    opVal += static_cast<Coordinator::MilliFunds>(std::llround(
+                        cashFunds * static_cast<double>(Coordinator::MILLI_FUNDS_PER_FUND)));
+                }
+                return opVal;
+            };
+
             const auto evalSupportId = [&](const QString & supportId, bool singleTarget, bool freeHeal, bool rationAll) {
                 if (!actions.contains(supportId))
                     return;
+                const bool isMoneyRation = supportId == QLatin1String(ACTION_SUPPORTALL_RATION_MONEY);
                 UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
                 pfs.explore();
                 for (const QPoint & pt : pfs.getAllNodePointsFast())
@@ -4113,14 +4238,8 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                             Unit* pAlly = m_pMap->getTerrain(adj.x(), adj.y())->getUnit();
                             if (pAlly == nullptr || pAlly == pUnit || pAlly->getOwner() != m_pPlayer || pAlly->getHpRounded() <= 0)
                                 continue;
-                            if (needsRefuel(pAlly))
-                            {
-                                const Coordinator::MilliFunds allyCost =
-                                    Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
-                                const Coordinator::MilliFunds allyLiveCap =
-                                    (allyCost * pAlly->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
-                                totalGain += allyLiveCap / Coordinator::UNIT_HP_STEPS;
-                            }
+                            if (needsRefuel(pAlly) || isMoneyRation)
+                                totalGain += estimateRefillValue(pAlly, isMoneyRation);
                         }
                         if (totalGain > bestNet)
                         {
@@ -4147,8 +4266,6 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
 
                         const Coordinator::MilliFunds allyCost =
                             Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
-                        const Coordinator::MilliFunds allyLiveCap =
-                            (allyCost * pAlly->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
                         Coordinator::MilliFunds gain = 0;
                         if (supportId == QLatin1String(ACTION_SUPPORTSINGLE_FREEREPAIR))
                         {
@@ -4160,23 +4277,21 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                                 static_cast<double>(allyCost) * healRealHp /
                                 static_cast<double>(Coordinator::UNIT_HP_STEPS)));
                             if (needsRefuel(pAlly))
-                                gain += allyLiveCap / Coordinator::UNIT_HP_STEPS;
+                                gain += estimateRefillValue(pAlly, false);
                         }
                         else if (supportId == QLatin1String(ACTION_SUPPORTSINGLE_REPAIR))
                         {
                             const std::int32_t healSteps = std::min<std::int32_t>(
                                 1, std::max<std::int32_t>(0, Coordinator::UNIT_HP_STEPS - pAlly->getHpRounded()));
                             const Coordinator::MilliFunds repairCost = (allyCost * healSteps) / Coordinator::UNIT_HP_STEPS;
-                            if (healSteps > 0 && playerFunds >= repairCost)
-                            {
-                                // Restoring HP + fuel/ammo on the front avoids paying deployment/supply replacement.
-                                gain = needsRefuel(pAlly) ? (allyLiveCap / Coordinator::UNIT_HP_STEPS) : 0;
-                            }
+                            // Native paid repair refills ammo/fuel even at full HP ($0 repair cost).
+                            if ((healSteps == 0 || playerFunds >= repairCost) && needsRefuel(pAlly))
+                                gain = estimateRefillValue(pAlly, false);
                         }
                         else if (freeHeal || rationAll || supportId == QLatin1String(ACTION_SUPPORTSINGLE_SUPPLY))
                         {
                             if (needsRefuel(pAlly))
-                                gain = allyLiveCap / Coordinator::UNIT_HP_STEPS;
+                                gain = estimateRefillValue(pAlly, false);
                         }
                         if (gain > bestNet)
                         {
@@ -4404,7 +4519,7 @@ spGameAction CoordinatedAi::maybeUpgradeMoveToJoinOrStealth(
             Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *m_pPlayer, pActor->getUnitID(), canStealthAct);
         const qint32 surfDaily = std::max<qint32>(0, upkeep.baseDaily);
         const qint32 hideDaily = std::max<qint32>(0, upkeep.baseDaily + upkeep.stealthExtra);
-        const qint32 movePts = std::max<qint32>(1, pActor->getBaseMovementPoints());
+        const qint32 movePts = std::max<qint32>(1, effectiveUnpoweredMovement(pActor, QPoint(dest.x, dest.y)));
         const qint32 fuelAfterMove = pActor->getFuel() - moveFuel;
         qint32 returnFuelNeed = hideDaily * 2;
         if (pActor->getMaxFuel() > 0 && hideDaily > 0)
@@ -4535,7 +4650,7 @@ void CoordinatedAi::recordEndOfTurnFriendlies()
                 .ownerId = pid,
                 .tile = {ux, uy},
                 .hpRounded = pUnit->getHpRounded(),
-                .movementPoints = std::max<qint32>(0, pUnit->getBaseMovementPoints()),
+                .movementPoints = effectiveUnpoweredMovement(pUnit, QPoint(ux, uy)),
                 .lowFuel = computeLowFuel(*pOther, *pUnit),
             });
         }
@@ -4591,7 +4706,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                         .tile = {known.x, known.y},
                         .minR = vMinR,
                         .maxR = vMaxR,
-                        .movementPoints = std::max<qint32>(0, pOwn->getBaseMovementPoints()),
+                        .movementPoints = effectiveUnpoweredMovement(pOwn, QPoint(known.x, known.y)),
                         .loadingPlace = std::max<qint32>(0, pOwn->getLoadingPlace()),
                         .unitId = known.unitId,
                     });
@@ -4617,7 +4732,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
             .tile = {known.x, known.y},
             .minR = vMinR,
             .maxR = vMaxR,
-            .movementPoints = std::max<qint32>(0, pUnit->getBaseMovementPoints()),
+            .movementPoints = effectiveUnpoweredMovement(pUnit, QPoint(known.x, known.y)),
             .loadingPlace = std::max<qint32>(0, pUnit->getLoadingPlace()),
             .unitId = known.unitId,
         };
@@ -4646,7 +4761,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
             .lastSeenDay = currentDay,
             .lastSeenHp = known.hpRounded,
             .lastSeenFuel = std::max<qint32>(0, known.fuel),
-            .movementPoints = std::max<qint32>(0, pUnit->getBaseMovementPoints()),
+            .movementPoints = effectiveUnpoweredMovement(pUnit, QPoint(known.x, known.y)),
             .unitType = uType,
             .cost = Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts())),
             .stealthDailyFuel = daily,
@@ -4675,8 +4790,21 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         if (pOwner != nullptr && mem.movementPoints > 0 && mem.lastSeenTile != Coordinator::INVALID_TILE)
         {
             const auto & grid = m_mobilityFields.grid(*m_pMap, *pOwner, mem.unitId);
+            qint32 firstDayMp = mem.movementPoints;
+            if (daysMissing == 1 &&
+                ((pOwner->getCO(0) != nullptr && pOwner->getCO(0)->getPowerMode() != GameEnums::PowerMode_Off) ||
+                 (pOwner->getCO(1) != nullptr && pOwner->getCO(1)->getPowerMode() != GameEnums::PowerMode_Off)))
+            {
+                spUnit mpProbe = MemoryManagement::create<Unit>(mem.unitId, pOwner, false, m_pMap);
+                if (mpProbe.get() != nullptr)
+                {
+                    firstDayMp = std::max<qint32>(
+                        firstDayMp, mpProbe->getMovementpoints(QPoint(mem.lastSeenTile.x, mem.lastSeenTile.y)));
+                }
+            }
+            const qint32 totalMoveBudget = firstDayMp + std::max<qint32>(0, daysMissing - 1) * mem.movementPoints;
             const qint32 maxBudget = std::min<qint32>(
-                daysMissing * mem.movementPoints,
+                totalMoveBudget,
                 std::max<qint32>(0, mem.lastSeenFuel - daysMissing * mem.stealthDailyFuel));
             const auto field = Coordinator::DistanceField::build(
                 grid, std::vector<Coordinator::TilePoint>{mem.lastSeenTile},
@@ -4857,7 +4985,8 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                             .lastSeenDay = currentDay,
                             .lastSeenHp = Coordinator::UNIT_HP_STEPS,
                             .lastSeenFuel = std::max<qint32>(0, tmplProbe->getMaxFuel()),
-                            .movementPoints = std::max<qint32>(0, tmplProbe->getBaseMovementPoints()),
+                            .movementPoints = effectiveUnpoweredMovement(
+                                tmplProbe.get(), QPoint(enterableAdj.front().x, enterableAdj.front().y)),
                             .unitType = tmplProbe->getUnitType(),
                             .cost = candCost,
                             .stealthDailyFuel = daily,
@@ -5112,7 +5241,8 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                                 .lastSeenDay = currentDay,
                                 .lastSeenHp = Coordinator::UNIT_HP_STEPS,
                                 .lastSeenFuel = std::max<qint32>(0, tmplProbe->getMaxFuel()),
-                                .movementPoints = std::max<qint32>(0, tmplProbe->getBaseMovementPoints()),
+                                .movementPoints = effectiveUnpoweredMovement(
+                                tmplProbe.get(), QPoint(enterableAdj.front().x, enterableAdj.front().y)),
                                 .unitType = tmplProbe->getUnitType(),
                                 .cost = candCost,
                                 .stealthDailyFuel = daily,

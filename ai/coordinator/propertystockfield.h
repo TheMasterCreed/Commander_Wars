@@ -25,17 +25,31 @@ namespace Coordinator
         Destroyed,
     };
 
-    constexpr std::int32_t replyCaptureRate(std::int32_t originalRate, std::int32_t stepsLost, bool destroyed)
+    constexpr std::int32_t replyCaptureRate(std::int32_t originalRate, std::int32_t stepsLost, bool destroyed,
+                                            std::int32_t originalHpSteps = 0)
     {
-        if (destroyed)
+        if (destroyed || originalRate <= 0)
         {
             return 0;
         }
-        if (stepsLost == 0)
+        if (stepsLost <= 0)
         {
             return originalRate;
         }
-        return originalRate > stepsLost ? originalRate - stepsLost : 0;
+        const std::int32_t origHp = originalHpSteps > 0
+            ? originalHpSteps
+            : (originalRate > UNIT_HP_STEPS ? UNIT_HP_STEPS : originalRate);
+        const std::int32_t remHp = origHp > stepsLost ? origHp - stepsLost : 0;
+        if (remHp <= 0)
+        {
+            return 0;
+        }
+        if (originalRate == origHp)
+        {
+            return remHp;
+        }
+        // Scale proportionally with remaining HP (matches native hp + CO capture bonus(hp), e.g. Sami 15 -> 9 at 6 HP).
+        return static_cast<std::int32_t>((static_cast<std::int64_t>(originalRate) * remHp) / origHp);
     }
 
     struct PropertyStockActor
@@ -169,6 +183,12 @@ namespace Coordinator
         std::int32_t capturePointsToCapture() const
         {
             return m_capturePointsToCapture;
+        }
+
+        // The observer instance's column at a slot from columnSlotAt.
+        const PropertyStockColumn & ourColumn(std::int32_t slot) const
+        {
+            return m_ours.columns[static_cast<std::size_t>(slot)];
         }
 
         // The enemy instance's mirrored column at a slot from columnSlotAt.

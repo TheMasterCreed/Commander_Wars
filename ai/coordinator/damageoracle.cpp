@@ -155,25 +155,44 @@ namespace Coordinator
     double DamageOracle::bestSlotDamage(Unit & attacker, Unit & defender, std::int32_t distance, std::int32_t minRange,
                                         std::int32_t maxRange, bool firstHasAmmo, bool secondHasAmmo)
     {
+        return bestSlotDamageWithSlot(attacker, defender, distance, minRange, maxRange, firstHasAmmo, secondHasAmmo).first;
+    }
+
+    std::pair<double, std::int8_t> DamageOracle::bestSlotDamageWithSlot(Unit & attacker, Unit & defender,
+                                                                        std::int32_t distance, std::int32_t minRange,
+                                                                        std::int32_t maxRange,
+                                                                        bool firstHasAmmo, bool secondHasAmmo)
+    {
         if ((!firstHasAmmo && !secondHasAmmo) ||
             (defender.isStatusStealthed() && !attacker.canAttackStealthedUnit(&defender)))
         {
-            return NO_WEAPON_DAMAGE;
+            return {NO_WEAPON_DAMAGE, 0};
         }
         double best = NO_WEAPON_DAMAGE;
+        std::int8_t bestSlot = 0;
         if (firstHasAmmo)
         {
             const WeaponSlot first{attacker.getWeapon1ID(), true,
                                    static_cast<std::int32_t>(attacker.getTypeOfWeapon1())};
-            best = std::max(best, slotBaseDamage(first, defender, distance, minRange, maxRange));
+            const double dmg1 = slotBaseDamage(first, defender, distance, minRange, maxRange);
+            if (dmg1 > best)
+            {
+                best = dmg1;
+                bestSlot = 1;
+            }
         }
         if (secondHasAmmo)
         {
             const WeaponSlot second{attacker.getWeapon2ID(), true,
                                     static_cast<std::int32_t>(attacker.getTypeOfWeapon2())};
-            best = std::max(best, slotBaseDamage(second, defender, distance, minRange, maxRange));
+            const double dmg2 = slotBaseDamage(second, defender, distance, minRange, maxRange);
+            if (dmg2 > best)
+            {
+                best = dmg2;
+                bestSlot = 2;
+            }
         }
-        return best;
+        return {best, best > 0.0 ? bestSlot : static_cast<std::int8_t>(0)};
     }
 
     void DamageOracle::setLuckPeek(quint32 turnNonce, qint32 ownPlayerId)

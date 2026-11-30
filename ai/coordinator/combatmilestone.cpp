@@ -14,8 +14,10 @@
 #include <QCryptographicHash>
 #include <QScopeGuard>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include "coreengine/settings.h"
 #include "game/gameaction.h"
+#include "game/weather.h"
 #include "resource_management/movementtablemanager.h"
 #ifdef COW_COORDINATED_REFINEMENT_TESTING
 #include <QFile>
@@ -153,6 +155,39 @@ namespace
             static_cast<std::size_t>(knowledge.units().size()) * static_cast<std::size_t>(knowledge.width()) *
                 static_cast<std::size_t>(knowledge.height()),
             std::int8_t{-1});
+        auto repairStepsCache = std::make_shared<std::vector<std::int8_t>>(
+            static_cast<std::size_t>(knowledge.units().size()) * static_cast<std::size_t>(knowledge.width()) *
+                static_cast<std::size_t>(knowledge.height()),
+            std::int8_t{-1});
+        auto bldRepairHealthCache = std::make_shared<std::map<QString, qint32>>();
+        auto queryBuildingBaseRepairHealth = [bldRepairHealthCache](const QString & bldId) -> qint32 {
+            if (bldId.isEmpty())
+                return 0;
+            if (const auto it = bldRepairHealthCache->find(bldId); it != bldRepairHealthCache->end())
+                return it->second;
+            qint32 baseHealth = 2;
+            if (Interpreter * pInterp = Interpreter::getInstance(); pInterp != nullptr)
+            {
+                const QJSValue srcVal = pInterp->evaluate(
+                    QStringLiteral("(typeof %1 !== 'undefined' && typeof %1.startOfTurn === 'function') ? %1.startOfTurn.toString() : ''")
+                        .arg(bldId));
+                if (srcVal.isString())
+                {
+                    static const QRegularExpression kReplenishRe(
+                        QStringLiteral(R"(replenishUnit\s*\(\s*[^,]+,\s*[^,]+,\s*(-?\d+))"));
+                    const QRegularExpressionMatch m = kReplenishRe.match(srcVal.toString());
+                    if (m.hasMatch())
+                    {
+                        bool ok = false;
+                        const qint32 parsed = m.captured(1).toInt(&ok);
+                        if (ok)
+                            baseHealth = std::max<qint32>(0, parsed);
+                    }
+                }
+            }
+            bldRepairHealthCache->emplace(bldId, baseHealth);
+            return baseHealth;
+        };
         terrain->canRepairOnTerrain = [&map, &knowledge, repairCache, w = knowledge.width(), h = knowledge.height()](int i, TilePoint tile) {
             if (i < 0 || i >= static_cast<int>(knowledge.units().size()) || tile.x < 0 || tile.x >= w ||
                 tile.y < 0 || tile.y >= h || !map.onMap(tile.x, tile.y))
@@ -170,6 +205,34 @@ namespace
             const bool ok = source && site && site->canRepair(source, true) && source->canBeRepaired(QPoint(tile.x, tile.y));
             cached = ok ? 1 : 0;
             return ok;
+        };
+        terrain->repairStepsOnTerrain = [&map, &knowledge, repairStepsCache, queryBuildingBaseRepairHealth,
+                                         w = knowledge.width(), h = knowledge.height()](int i, TilePoint tile) -> std::int32_t {
+            if (i < 0 || i >= static_cast<int>(knowledge.units().size()) || tile.x < 0 || tile.x >= w ||
+                tile.y < 0 || tile.y >= h || !map.onMap(tile.x, tile.y))
+                return 0;
+            const std::size_t key =
+                (static_cast<std::size_t>(i) * static_cast<std::size_t>(h) + static_cast<std::size_t>(tile.y)) *
+                    static_cast<std::size_t>(w) +
+                static_cast<std::size_t>(tile.x);
+            std::int8_t & cached = (*repairStepsCache)[key];
+            if (cached >= 0)
+                return static_cast<std::int32_t>(cached);
+            const auto & u = knowledge.units()[i];
+            auto * source = map.getTerrain(u.x, u.y)->getUnit();
+            auto * site = map.getTerrain(tile.x, tile.y)->getBuilding();
+            std::int32_t steps = 0;
+            if (source && site && site->canRepair(source, true) && source->canBeRepaired(QPoint(tile.x, tile.y)))
+            {
+                const qint32 baseHealth = queryBuildingBaseRepairHealth(site->getBuildingID());
+                if (baseHealth > 0)
+                {
+                    steps = std::clamp<std::int32_t>(
+                        baseHealth + source->getRepairBonus(QPoint(tile.x, tile.y)), 0, Unit::MAX_UNIT_HP);
+                }
+            }
+            cached = static_cast<std::int8_t>(steps);
+            return steps;
         };
         terrain->width = knowledge.width();
         terrain->height = knowledge.height();
@@ -251,13 +314,15 @@ namespace
                 auto *owner=live->getOwner();
                 pawn.needsNativeTownExchange=!ordinaryFiringOrder.contains(unit.unitId) || !owner || owner->getCO(0) ||
                     owner->getCO(1) || live->getUnitRank()!=GameEnums::UnitRank_None;
-                pawn.realHp = live->getHp();
+                Player * pObserver = map.getPlayer(knowledge.observerId());
+                const bool hpHidden = pawn.enemy && pObserver != nullptr &&
+                    live->getHpHidden(pObserver) && !live->getPerfectHpView(pObserver);
+                pawn.realHp = hpHidden ? static_cast<double>(Unit::MAX_UNIT_HP) : live->getHp();
                 pawn.hasNativeWeapon = !live->getWeapon1ID().isEmpty() || !live->getWeapon2ID().isEmpty();
                 pawn.unitType = live->getUnitType();
                 pawn.fuel = live->getFuel();
                 pawn.maxFuel = live->getMaxFuel();
                 pawn.isStealthed = live->isStatusStealthed();
-                Player * pObserver = map.getPlayer(knowledge.observerId());
                 const bool hideEnemyCargo = pawn.enemy && pObserver != nullptr && live->getTransportHidden(pObserver);
                 pawn.loadingPlace = live->getLoadingPlace();
                 pawn.loadedUnitCount = hideEnemyCargo ? 0 : live->getLoadedUnitCount();
@@ -310,11 +375,19 @@ namespace
                     {
                         liveUnits[ki] = pCargo;
                         pawn.engineUnitId = pCargo->getUniqueID();
-                        pawn.realHp = pCargo->getHp();
+                        Player * pObserver = map.getPlayer(knowledge.observerId());
+                        const bool cargoHpHidden = pawn.enemy && pObserver != nullptr &&
+                            pCargo->getHpHidden(pObserver) && !pCargo->getPerfectHpView(pObserver);
+                        pawn.realHp = cargoHpHidden ? static_cast<double>(Unit::MAX_UNIT_HP) : pCargo->getHp();
                         pawn.capper = pCargo->canCapture();
                         pawn.hasNativeWeapon = !pCargo->getWeapon1ID().isEmpty() || !pCargo->getWeapon2ID().isEmpty();
                         pawn.unitType = pCargo->getUnitType();
-                        pawn.movement = std::max<qint32>(0, pCargo->getBaseMovementPoints());
+                        const QPoint carrierPos(unit.x, unit.y);
+                        pawn.movement = std::max<qint32>(0, pCargo->getMovementpoints(carrierPos));
+                        const auto cargoUntrimmed = static_cast<std::int64_t>(pCargo->getBaseMovementPoints()) +
+                            pCargo->getBonusMovementpoints(carrierPos);
+                        pawn.movementBeforeFuel = static_cast<int>(
+                            std::clamp<std::int64_t>(cargoUntrimmed, 0, std::numeric_limits<int>::max()));
                         pawn.replacementCost = toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
                         pawn.cargoHasMoved = pCargo->getHasMoved();
                         pawn.loadingPlace = pCargo->getLoadingPlace();
@@ -501,11 +574,101 @@ namespace
             const auto &victim = knowledge.units()[b];
             return oracle.estimateAtHp(a, *live(a), from, b, *live(b), {victim.x, victim.y}, actorHp, targetHp, targetAmmo);
         };
+        bool anyCO = false;
+        bool hasCombatMods = false;
+        for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
+        {
+            Player * pPlayer = map.getPlayer(pid);
+            if (pPlayer != nullptr && !pPlayer->getIsDefeated() &&
+                (pPlayer->getCO(0) != nullptr || pPlayer->getCO(1) != nullptr))
+            {
+                anyCO = true;
+                hasCombatMods = true;
+                break;
+            }
+        }
+        GameRules * pCombatRules = map.getGameRules();
+        const CaptureDamageFormula activeFormula =
+            (pCombatRules != nullptr && pCombatRules->getDamageFormula() == GameEnums::DamageFormula_AdvanceWars1_3)
+                ? CaptureDamageFormula::AdvanceWars1To3
+                : CaptureDamageFormula::AdvanceWars4;
+        if (!hasCombatMods && pCombatRules != nullptr)
+        {
+            if (pCombatRules->getRankingSystem())
+                hasCombatMods = true;
+            else if (Weather * pWeather = pCombatRules->getCurrentWeather();
+                     pWeather != nullptr &&
+                     (pWeather->getOffensiveModifier() != 0 || pWeather->getDefensiveModifier() != 0))
+                hasCombatMods = true;
+        }
+        if (!hasCombatMods)
+        {
+            for (int y = 0; y < terrain->height && !hasCombatMods; ++y)
+            {
+                for (int x = 0; x < terrain->width; ++x)
+                {
+                    if (Terrain * pT = map.getTerrain(x, y))
+                    {
+                        if (Building * pB = pT->getBuilding();
+                            pB != nullptr && (pB->getOffensiveBonus() != 0 || pB->getDefensiveBonus() != 0))
+                        {
+                            hasCombatMods = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        auto scaleCoWeaponDamage = [&map, activeFormula, hasCombatMods](Unit & attacker, Unit & defender,
+                                                                         int distance, double rawBase) -> double {
+            if (!hasCombatMods || rawBase <= 0.0)
+                return rawBase;
+            const QPoint defPos = defender.getTerrain() != nullptr ? defender.getPosition() : QPoint(0, 0);
+            const QPoint rawAtkPos = attacker.getTerrain() != nullptr ? attacker.getPosition() : defPos;
+            const int curManh = std::abs(rawAtkPos.x() - defPos.x()) + std::abs(rawAtkPos.y() - defPos.y());
+            QPoint atkPos = rawAtkPos;
+            if ((distance > 1 && curManh <= 1) || (distance <= 1 && curManh > 1))
+            {
+                const int dStep = std::max(1, distance);
+                if (map.onMap(defPos.x() + dStep, defPos.y()))
+                    atkPos = QPoint(defPos.x() + dStep, defPos.y());
+                else if (map.onMap(defPos.x() - dStep, defPos.y()))
+                    atkPos = QPoint(defPos.x() - dStep, defPos.y());
+            }
+            const qint32 offBonus = attacker.getBonusOffensive(
+                nullptr, atkPos, &defender, defPos, false, GameEnums::LuckDamageMode_Average);
+            qint32 defBonus = defender.getBonusDefensive(
+                nullptr, defPos, &attacker, atkPos, true, GameEnums::LuckDamageMode_Average);
+            GameRules * pRules = map.getGameRules();
+            if (defender.useTerrainDefense() && defender.getTerrain() != nullptr && map.onMap(defPos.x(), defPos.y()))
+            {
+                qreal hpMalus = 1.0;
+                if (pRules != nullptr && pRules->getHpDefenseReduction())
+                    hpMalus = static_cast<qreal>(defender.getHpRounded()) / Unit::MAX_UNIT_HP;
+                const qint32 perStar = pRules != nullptr ? pRules->getTerrainDefense() : 0;
+                defBonus -= static_cast<qint32>(defender.getTerrainDefense(defPos.x(), defPos.y()) * perStar * hpMalus);
+            }
+            if (offBonus == 0 && defBonus == 0)
+                return rawBase;
+            double effOff = NEUTRAL_OFFENSE + static_cast<double>(offBonus);
+            double effDef = NEUTRAL_DEFENSE + static_cast<double>(defBonus);
+            if (effDef <= 0.0)
+            {
+                effOff += effDef;
+                effDef = MIN_DEFENSE;
+            }
+            if (effOff <= 0.0)
+                return 0.0;
+            if (activeFormula == CaptureDamageFormula::AdvanceWars4)
+                return rawBase * (effOff / effDef);
+            const double classicDef = std::max(0.0, (CLASSIC_DEFENSE_CEILING - effDef) / NEUTRAL_DEFENSE);
+            return rawBase * (effOff / NEUTRAL_OFFENSE) * classicDef;
+        };
         const std::size_t weaponUnitCount = terrain->units.size();
         const std::size_t weaponPairCount = weaponUnitCount * weaponUnitCount;
         auto weaponD1 = std::make_shared<std::vector<double>>(weaponPairCount, 0.0);
         auto weaponD1Filled = std::make_shared<std::vector<std::uint8_t>>(weaponPairCount, 0);
-        terrain->weapon = TownStockWeapon{{},[live, &knowledge, oracle = DamageOracle(map), weaponUnitCount, weaponD1, weaponD1Filled](TownStockWeapon::Map &cache,int a, int b, int distance) mutable {
+        terrain->weapon = TownStockWeapon{{},[live, &knowledge, oracle = DamageOracle(map), scaleCoWeaponDamage, weaponUnitCount, weaponD1, weaponD1Filled](TownStockWeapon::Map &cache,int a, int b, int distance) mutable {
             if (distance == 1 && a >= 0 && b >= 0 &&
                 static_cast<std::size_t>(a) < weaponUnitCount &&
                 static_cast<std::size_t>(b) < weaponUnitCount)
@@ -513,22 +676,30 @@ namespace
                 const std::size_t idx = static_cast<std::size_t>(a) * weaponUnitCount + static_cast<std::size_t>(b);
                 if ((*weaponD1Filled)[idx] == 0)
                 {
-                    (*weaponD1)[idx] = oracle.baseDamageAgainst(*live(a), *live(b), distance,
+                    Unit & ua = *live(a);
+                    Unit & ub = *live(b);
+                    const double raw = oracle.baseDamageAgainst(ua, ub, distance,
                                                                 knowledge.units()[a].minRange,
                                                                 knowledge.units()[a].maxRange);
+                    (*weaponD1)[idx] = scaleCoWeaponDamage(ua, ub, distance, raw);
                     (*weaponD1Filled)[idx] = 1;
                 }
                 return (*weaponD1)[idx];
             }
             auto [it, fresh] = cache.try_emplace({a, b, distance});
             if (fresh)
-                it->second = oracle.baseDamageAgainst(*live(a), *live(b), distance, knowledge.units()[a].minRange,
-                                                      knowledge.units()[a].maxRange);
+            {
+                Unit & ua = *live(a);
+                Unit & ub = *live(b);
+                const double raw = oracle.baseDamageAgainst(ua, ub, distance, knowledge.units()[a].minRange,
+                                                            knowledge.units()[a].maxRange);
+                it->second = scaleCoWeaponDamage(ua, ub, distance, raw);
+            }
             return it->second;
         }};
         auto weaponSlotsD1 = std::make_shared<std::vector<std::array<double, 2>>>(weaponPairCount);
         auto weaponSlotsD1Filled = std::make_shared<std::vector<std::uint8_t>>(weaponPairCount, 0);
-        terrain->weaponSlots = TownStockSlots{{},[live, &knowledge, oracle = DamageOracle(map), weaponUnitCount, weaponSlotsD1, weaponSlotsD1Filled](TownStockSlots::Map &cache,int actor,int target,int distance) mutable {
+        terrain->weaponSlots = TownStockSlots{{},[live, &knowledge, oracle = DamageOracle(map), scaleCoWeaponDamage, weaponUnitCount, weaponSlotsD1, weaponSlotsD1Filled](TownStockSlots::Map &cache,int actor,int target,int distance) mutable {
             if (distance == 1 && actor >= 0 && target >= 0 &&
                 static_cast<std::size_t>(actor) < weaponUnitCount &&
                 static_cast<std::size_t>(target) < weaponUnitCount)
@@ -539,8 +710,10 @@ namespace
                     const auto &unit = knowledge.units()[actor];
                     auto &a = *live(actor);
                     auto &b = *live(target);
-                    (*weaponSlotsD1)[idx] = {oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,true,false),
-                                             oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,false,true)};
+                    const double s0 = oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,true,false);
+                    const double s1 = oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,false,true);
+                    (*weaponSlotsD1)[idx] = {scaleCoWeaponDamage(a, b, distance, s0),
+                                             scaleCoWeaponDamage(a, b, distance, s1)};
                     (*weaponSlotsD1Filled)[idx] = 1;
                 }
                 return (*weaponSlotsD1)[idx];
@@ -551,8 +724,10 @@ namespace
                 const auto &unit = knowledge.units()[actor];
                 auto &a = *live(actor);
                 auto &b = *live(target);
-                it->second = {oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,true,false),
-                              oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,false,true)};
+                const double s0 = oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,true,false);
+                const double s1 = oracle.bestSlotDamage(a,b,distance,unit.minRange,unit.maxRange,false,true);
+                it->second = {scaleCoWeaponDamage(a, b, distance, s0),
+                              scaleCoWeaponDamage(a, b, distance, s1)};
             }
             return it->second;
         }};
@@ -578,11 +753,68 @@ namespace
                     }
                     defenseGrid->unitUsesDefense[static_cast<std::size_t>(i)] = u->useTerrainDefense() ? 1 : 0;
                 }
+        bool anyModifiedTerrainStars = false;
+        auto unitStarTableIdx = std::make_shared<std::vector<int>>(terrain->units.size(), -1);
+        auto effectiveStarTables = std::make_shared<std::vector<std::vector<int>>>();
+        if (anyCO && initializedBase)
+        {
+            std::map<std::pair<qint32, QString>, int> starTableByProfile;
+            for (int i = 0; i < static_cast<int>(terrain->units.size()); ++i)
+            {
+                if (defenseGrid->unitUsesDefense[static_cast<std::size_t>(i)] == 0)
+                    continue;
+                Unit * u = live(i);
+                if (u == nullptr)
+                    continue;
+                const auto pKey = std::pair{knowledge.units()[static_cast<std::size_t>(i)].ownerId,
+                                            knowledge.units()[static_cast<std::size_t>(i)].unitId};
+                auto [it, fresh] = starTableByProfile.try_emplace(pKey, static_cast<int>(effectiveStarTables->size()));
+                if (fresh)
+                {
+                    std::vector<int> tbl(static_cast<std::size_t>(terrain->width * terrain->height), 0);
+                    for (int y = 0; y < terrain->height; ++y)
+                    {
+                        for (int x = 0; x < terrain->width; ++x)
+                        {
+                            if (Terrain * pTerrain = map.getTerrain(x, y))
+                            {
+                                const std::size_t cIdx = static_cast<std::size_t>(y * terrain->width + x);
+                                const int effStars = pTerrain->getDefense(u);
+                                tbl[cIdx] = effStars;
+                                if (effStars != defenseGrid->tileStars[cIdx])
+                                    anyModifiedTerrainStars = true;
+                            }
+                        }
+                    }
+                    effectiveStarTables->push_back(std::move(tbl));
+                }
+                (*unitStarTableIdx)[static_cast<std::size_t>(i)] = it->second;
+            }
+        }
         TownStockDefense stockDefense;
-        stockDefense.grid = defenseGrid;
-        stockDefense.invoke = [defenseGrid](TownStockDefense::Map &, int i, TilePoint at) {
-            return defenseGrid->lookup(i, at);
-        };
+        if (!anyModifiedTerrainStars)
+        {
+            stockDefense.grid = defenseGrid;
+            stockDefense.invoke = [defenseGrid](TownStockDefense::Map &, int i, TilePoint at) {
+                return defenseGrid->lookup(i, at);
+            };
+        }
+        else
+        {
+            // Pure O(1) per-profile effective-star lookup (zero JS calls inside search/worker threads).
+            stockDefense.invoke = [defenseGrid, unitStarTableIdx, effectiveStarTables](TownStockDefense::Map &, int i, TilePoint at) {
+                TerrainDefenseRule out = defenseGrid->base;
+                if (i >= 0 && i < static_cast<int>(unitStarTableIdx->size()) &&
+                    at.x >= 0 && at.x < defenseGrid->width && at.y >= 0 && at.y < defenseGrid->height)
+                {
+                    const int tIdx = (*unitStarTableIdx)[static_cast<std::size_t>(i)];
+                    if (tIdx >= 0 && tIdx < static_cast<int>(effectiveStarTables->size()))
+                        out.stars = (*effectiveStarTables)[static_cast<std::size_t>(tIdx)][
+                            static_cast<std::size_t>(at.y * defenseGrid->width + at.x)];
+                }
+                return out;
+            };
+        }
         terrain->defense = std::move(stockDefense);
         // Collect breakable terrain (Pipe Seams, Meteors) and attackable/weaponized buildings (Black Cannons, Lasers, Crystals, Death Rays).
         Unit * pSampleFriendly = nullptr;
@@ -1650,7 +1882,7 @@ namespace
             if (hp <= 0)
                 continue;
             const bool standing = pawn.tile == watch.home;
-            const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false);
+            const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false, unit.hpRounded);
             if(standing && !ownHQ.won && openingHqFinish(hp,rate,unit.capturePoints,field.capturePointsToCapture(),
                 gainedHQ,watch.standingTerrain,false)==OpeningHqFinish::Unverified)
             {
@@ -1930,7 +2162,7 @@ namespace
                 if (hp <= 0)
                     continue;
                 const bool standing = pawn.tile == watch.home;
-                const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false);
+                const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false, unit.hpRounded);
                 if (standing && !ownHQ.won &&
                     openingHqFinish(hp, rate, unit.capturePoints, field.capturePointsToCapture(),
                                     gainedHQ, watch.standingTerrain, false) == OpeningHqFinish::Unverified)
@@ -5852,7 +6084,7 @@ namespace Coordinator
                         const auto &pawn=terrain->units[hq.standing];
                         const auto hit=beforePurchases.enemyAfterOwn.find(hq.standing);
                         const int hp=hit==beforePurchases.enemyAfterOwn.end()?unit.hpRounded:hit->second;
-                        const int rate=replyCaptureRate(unit.captureRate,unit.hpRounded-hp,false);
+                        const int rate=replyCaptureRate(unit.captureRate,unit.hpRounded-hp,false,unit.hpRounded);
                         const auto ownHQ=openingHeadquartersCapture(hq,problem,field,beforePurchases);
                         const bool bothArmiesSurvive=hp>0 && std::any_of(beforePurchases.actors.begin(),beforePurchases.actors.end(),
                             [](const auto &actor){return actor.stepsAfterOwnActions>0;});

@@ -6,11 +6,13 @@
 #include "ai/coordinator/bundlebuilder.h"
 
 #include "game/building.h"
+#include "game/co.h"
 #include "game/gamemap.h"
 #include "game/gamerules.h"
 #include "game/player.h"
 #include "game/terrain.h"
 #include "game/unit.h"
+#include "game/weather.h"
 
 namespace
 {
@@ -28,6 +30,73 @@ namespace
                 break;
         }
         return Coordinator::CaptureDamageFormula::AdvanceWars4;
+    }
+
+    bool mapHasCombatModifiers(GameMap & map, std::span<const Coordinator::PropertyFacts> properties)
+    {
+        for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
+        {
+            Player * pPlayer = map.getPlayer(pid);
+            if (pPlayer != nullptr && !pPlayer->getIsDefeated() &&
+                (pPlayer->getCO(0) != nullptr || pPlayer->getCO(1) != nullptr))
+                return true;
+        }
+        GameRules * pRules = map.getGameRules();
+        if (pRules != nullptr)
+        {
+            if (pRules->getRankingSystem())
+                return true;
+            if (Weather * pWeather = pRules->getCurrentWeather();
+                pWeather != nullptr && (pWeather->getOffensiveModifier() != 0 || pWeather->getDefensiveModifier() != 0))
+                return true;
+        }
+        for (const auto & prop : properties)
+        {
+            if (Terrain * pT = map.getTerrain(prop.x, prop.y))
+            {
+                if (Building * pB = pT->getBuilding();
+                    pB != nullptr && (pB->getOffensiveBonus() != 0 || pB->getDefensiveBonus() != 0))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    double coScaledBaseDamage(GameMap & map, Coordinator::CaptureDamageFormula formula,
+                              Unit & attacker, QPoint atkPos, Unit & defender, QPoint defPos,
+                              double rawBase, bool isDefender)
+    {
+        if (rawBase <= 0.0)
+            return rawBase;
+        const qint32 offBonus = attacker.getBonusOffensive(
+            nullptr, atkPos, &defender, defPos, isDefender, GameEnums::LuckDamageMode_Average);
+        qint32 defBonus = defender.getBonusDefensive(
+            nullptr, defPos, &attacker, atkPos, !isDefender, GameEnums::LuckDamageMode_Average);
+        GameRules * pRules = map.getGameRules();
+        if (defender.useTerrainDefense() && defender.getTerrain() != nullptr && map.onMap(defPos.x(), defPos.y()))
+        {
+            qreal hpMalus = 1.0;
+            if (pRules != nullptr && pRules->getHpDefenseReduction())
+                hpMalus = static_cast<qreal>(defender.getHpRounded()) / Unit::MAX_UNIT_HP;
+            const qint32 perStar = pRules != nullptr ? pRules->getTerrainDefense() : 0;
+            defBonus -= static_cast<qint32>(defender.getTerrainDefense(defPos.x(), defPos.y()) * perStar * hpMalus);
+        }
+        if (offBonus == 0 && defBonus == 0)
+            return rawBase;
+        double effOff = Coordinator::NEUTRAL_OFFENSE + static_cast<double>(offBonus);
+        double effDef = Coordinator::NEUTRAL_DEFENSE + static_cast<double>(defBonus);
+        if (effDef <= 0.0)
+        {
+            effOff += effDef;
+            effDef = Coordinator::MIN_DEFENSE;
+        }
+        if (effOff <= 0.0)
+            return 0.0;
+        if (formula == Coordinator::CaptureDamageFormula::AdvanceWars4)
+            return rawBase * (effOff / effDef);
+        const double classicDef = std::max(
+            0.0, (Coordinator::CLASSIC_DEFENSE_CEILING - effDef) / Coordinator::NEUTRAL_DEFENSE);
+        return rawBase * (effOff / Coordinator::NEUTRAL_OFFENSE) * classicDef;
     }
 }
 
@@ -179,7 +248,6 @@ namespace Coordinator
         }
     }
 
-    // useTerrainDefense and getBaseDefense only read scripts; CO terrain modifiers are left out on purpose.
     TerrainDefenseRule projectedTerrainRule(GameMap &m_map, Unit &actor, const TilePoint &tile)
     {
         TerrainDefenseRule rule;
@@ -195,12 +263,11 @@ namespace Coordinator
         rule.formula = damageFormula(pRules->getDamageFormula());
         if (actor.useTerrainDefense())
         {
-            rule.stars = pTerrain->getBaseDefense();
+            rule.stars = pTerrain->getDefense(&actor);
         }
         return rule;
     }
 
-    // The counter is a weapon table lookup with our unit as attacker, never an engine damage call.
     std::shared_ptr<const ReplyFacts> ReplyFactsBuilder::factsFor(std::int32_t actorIndex, Unit & actor,
                                                                   const TilePoint & destination)
     {
@@ -216,6 +283,8 @@ namespace Coordinator
         facts->terrain = projectedTerrainRule(m_map,actor, destination);
         facts->actorRealHp = actor.getHp();
         const KnownUnit & actorUnit = known(actorIndex);
+        const bool applyCoScale = mapHasCombatModifiers(m_map, m_properties);
+        const QPoint defPt(destination.x, destination.y);
         facts->shots.reserve(facts->tile->shooters.size());
         for (const ReplyShooterFacts & shooter : facts->tile->shooters)
         {
@@ -224,16 +293,38 @@ namespace Coordinator
             Unit* pEnemy = shooter.live ? liveUnitFor(m_map, enemy) : nullptr;
             if (pEnemy != nullptr)
             {
+                const QPoint atkPt = !shooter.firingTiles.empty()
+                    ? QPoint(shooter.firingTiles.front().x, shooter.firingTiles.front().y)
+                    : QPoint(enemy.x, enemy.y);
                 shot.rawBase =
                     m_oracle.baseDamageAgainst(*pEnemy, actor, shooter.distance, enemy.minRange, enemy.maxRange);
                 shot.withAmmo = shot.rawBase >= 0
                                     ? shot.rawBase
                                     : m_oracle.baseDamageWithAmmo(*pEnemy, actor, shooter.distance, enemy.minRange,
                                                                   enemy.maxRange);
+                if (applyCoScale)
+                {
+                    if (shot.rawBase > 0.0)
+                    {
+                        shot.rawBase = coScaledBaseDamage(
+                            m_map, facts->terrain.formula, *pEnemy, atkPt, actor, defPt, shot.rawBase, false);
+                        shot.withAmmo = shot.rawBase;
+                    }
+                    else if (shot.withAmmo > 0.0)
+                    {
+                        shot.withAmmo = coScaledBaseDamage(
+                            m_map, facts->terrain.formula, *pEnemy, atkPt, actor, defPt, shot.withAmmo, false);
+                    }
+                }
                 if (anyCounterTile(shooter.direct, shooter.firingTiles, destination))
                 {
                     shot.counterRawBase = m_oracle.baseDamageAgainst(actor, *pEnemy, COUNTER_DISTANCE,
                                                                      actorUnit.minRange, actorUnit.maxRange);
+                    if (applyCoScale && shot.counterRawBase > 0.0)
+                    {
+                        shot.counterRawBase = coScaledBaseDamage(
+                            m_map, facts->terrain.formula, actor, defPt, *pEnemy, atkPt, shot.counterRawBase, true);
+                    }
                 }
             }
             facts->shots.push_back(shot);
