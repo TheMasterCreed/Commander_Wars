@@ -17,6 +17,7 @@ namespace Coordinator
     inline constexpr int UNIFIED_DEFAULT_MAX_THREADS = 8;
     inline constexpr int UNIFIED_HARD_MAX_THREADS = 16;
     inline constexpr int UNIFIED_ENV_PARSE_BASE = 10;
+    inline constexpr int UNIFIED_POOL_SPIN_ITERS = 256;
 
     namespace detail
     {
@@ -119,6 +120,8 @@ namespace Coordinator
                 m_remainingHelpers.store(helperWorkers, std::memory_order_release);
                 m_exception = nullptr;
                 ++m_generation;
+                m_activeHelpersAtomic.store(helperWorkers, std::memory_order_relaxed);
+                m_generationAtomic.store(m_generation, std::memory_order_release);
             }
             m_cvWake.notify_all();
 
@@ -139,6 +142,11 @@ namespace Coordinator
                 runLoop(0);
             }
 
+            for (int spin = 0; spin < UNIFIED_POOL_SPIN_ITERS &&
+                               m_remainingHelpers.load(std::memory_order_acquire) > 0; ++spin)
+            {
+                std::this_thread::yield();
+            }
             if (m_remainingHelpers.load(std::memory_order_acquire) > 0)
             {
                 std::unique_lock<std::mutex> doneLock(m_doneMutex);
@@ -164,6 +172,7 @@ namespace Coordinator
             {
                 std::lock_guard<std::mutex> jobLock(m_jobMutex);
                 m_stopping = true;
+                m_stoppingAtomic.store(true, std::memory_order_release);
             }
             m_cvWake.notify_all();
             for (std::thread & worker : m_workers)
@@ -190,6 +199,22 @@ namespace Coordinator
         {
             for (;;)
             {
+                // Brief user-space spin avoids Windows kernel futex wakeups between back-to-back actor sweeps.
+                bool wokenFast = false;
+                for (int spin = 0; spin < UNIFIED_POOL_SPIN_ITERS; ++spin)
+                {
+                    if (m_stoppingAtomic.load(std::memory_order_acquire))
+                        return;
+                    const std::uint64_t curGen = m_generationAtomic.load(std::memory_order_acquire);
+                    if (curGen != seenGen && workerId <= m_activeHelpersAtomic.load(std::memory_order_relaxed))
+                    {
+                        seenGen = curGen;
+                        wokenFast = true;
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+                if (!wokenFast)
                 {
                     std::unique_lock<std::mutex> jobLock(m_jobMutex);
                     m_cvWake.wait(jobLock, [&] {
@@ -256,6 +281,9 @@ namespace Coordinator
         int m_activeHelpers{0};
         std::uint64_t m_generation{0};
         bool m_stopping{false};
+        std::atomic<std::uint64_t> m_generationAtomic{0};
+        std::atomic<int> m_activeHelpersAtomic{0};
+        std::atomic<bool> m_stoppingAtomic{false};
         std::atomic<int> m_nextItem{0};
         std::atomic<int> m_remainingHelpers{0};
         std::exception_ptr m_exception{nullptr};

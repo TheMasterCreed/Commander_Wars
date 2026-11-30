@@ -24,6 +24,7 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_SILO_BLAST_RADIUS = 2;
     inline constexpr std::int32_t UNIFIED_SILO_DAMAGE_STEPS = 3;
     inline constexpr std::int32_t UNIFIED_NONLETHAL_MIN_HP_STEPS = 1;
+    inline constexpr double UNIFIED_NONLETHAL_MIN_REAL_HP = 0.1;
     inline constexpr std::int32_t UNIFIED_BLACKHOLE_DOOR1_DX = -2;
     inline constexpr std::int32_t UNIFIED_BLACKHOLE_DOOR2_DX = -1;
     inline constexpr std::int32_t UNIFIED_BLACKHOLE_DOOR3_DX = 0;
@@ -37,6 +38,9 @@ namespace Coordinator
         bool hasMoved{false};
         bool needsSupplyRefill{false};
         std::int32_t engineUnitId{NO_UNIT};
+        double realHp{-1.0};
+        MilliFunds loadedCargoCapital{0};
+        bool isExactOwner{true};
     };
 
     struct SiloStrikeQuote
@@ -59,20 +63,37 @@ namespace Coordinator
         bool refillsFullHpFriendly{false};
     };
 
-    // Respects engine specialDestruction rule (non-lethal special weapons floor at 1 HP step when false).
+    // Matches native ACTION_MISSILE/ACTION_EXPLODE: subtracts from rounded HP, floors at 0.1 real HP unless specialDestruction kills hull + cargo.
     inline MilliFunds specialDamageCapitalDelta(MilliFunds replacementCost,
                                                 std::int32_t hpStepsBefore,
                                                 std::int32_t damageSteps,
-                                                bool specialDestruction)
+                                                bool specialDestruction,
+                                                double realHpBefore = -1.0,
+                                                MilliFunds loadedCargoCapital = 0)
     {
         if (replacementCost <= 0 || hpStepsBefore <= 0 || damageSteps <= 0)
         {
             return 0;
         }
-        const std::int32_t minAfter = specialDestruction ? 0 : UNIFIED_NONLETHAL_MIN_HP_STEPS;
-        const std::int32_t hpAfter = std::max(minAfter, hpStepsBefore - damageSteps);
-        const std::int32_t lostSteps = std::max<std::int32_t>(0, hpStepsBefore - hpAfter);
-        return (replacementCost * lostSteps) / UNIT_HP_STEPS;
+        const double hpBefore = realHpBefore >= 0.0 ? realHpBefore : static_cast<double>(hpStepsBefore);
+        if (hpBefore <= 0.0)
+        {
+            return 0;
+        }
+        double hpAfter = static_cast<double>(hpStepsBefore - damageSteps);
+        if (!specialDestruction && hpAfter <= UNIFIED_NONLETHAL_MIN_REAL_HP)
+        {
+            hpAfter = UNIFIED_NONLETHAL_MIN_REAL_HP;
+        }
+        hpAfter = std::max(0.0, hpAfter);
+        const double lostHp = std::max(0.0, hpBefore - hpAfter);
+        MilliFunds loss = static_cast<MilliFunds>(std::llround(
+            static_cast<double>(replacementCost) * lostHp / static_cast<double>(UNIT_HP_STEPS)));
+        if (specialDestruction && hpAfter <= 0.0 && loadedCargoCapital > 0)
+        {
+            loss += loadedCargoCapital;
+        }
+        return loss;
     }
 
     inline SiloStrikeQuote evaluateBestSiloStrike(int mapWidth,
@@ -94,10 +115,18 @@ namespace Coordinator
         std::vector<SpecialActionUnit> postMoveUnits;
         postMoveUnits.reserve(boardUnits.size() + 1);
         bool hasEnemy = false;
+        double actorRealHp = -1.0;
+        MilliFunds actorCargoCapital = 0;
         for (const auto & unit : boardUnits)
         {
-            if (unit.hpSteps <= 0 || unit.tile == INVALID_TILE || unit.tile == actorOrigin)
+            if (unit.hpSteps <= 0 || unit.tile == INVALID_TILE)
             {
+                continue;
+            }
+            if (unit.tile == actorOrigin)
+            {
+                actorRealHp = unit.realHp;
+                actorCargoCapital = unit.loadedCargoCapital;
                 continue;
             }
             if (unit.isEnemy)
@@ -118,6 +147,9 @@ namespace Coordinator
             .hasMoved = true,
             .needsSupplyRefill = false,
             .engineUnitId = NO_UNIT,
+            .realHp = actorRealHp,
+            .loadedCargoCapital = actorCargoCapital,
+            .isExactOwner = true,
         });
 
         std::vector<TilePoint> candidates;
@@ -158,7 +190,8 @@ namespace Coordinator
                     continue;
                 }
                 const MilliFunds delta = specialDamageCapitalDelta(
-                    unit.replacementCost, unit.hpSteps, damageSteps, specialDestruction);
+                    unit.replacementCost, unit.hpSteps, damageSteps, specialDestruction,
+                    unit.realHp, unit.loadedCargoCapital);
                 if (unit.isEnemy)
                 {
                     enemyLoss += delta;
@@ -219,14 +252,17 @@ namespace Coordinator
             }
             if (damageSteps < 0)
             {
-                if (unit.isEnemy || targetMode == GameEnums::BuildingTarget_Enemy)
+                if (unit.isEnemy || !unit.isExactOwner || targetMode == GameEnums::BuildingTarget_Enemy)
                 {
                     continue;
                 }
-                const std::int32_t healSteps = std::min<std::int32_t>(
-                    std::max<std::int32_t>(0, UNIT_HP_STEPS - unit.hpSteps), -damageSteps);
-                quote.netValue += (unit.replacementCost * healSteps) / UNIT_HP_STEPS;
-                if (healSteps == 0 && unit.needsSupplyRefill)
+                const double hpBefore = unit.realHp >= 0.0 ? unit.realHp : static_cast<double>(unit.hpSteps);
+                const double healHp = std::min(
+                    std::max(0.0, static_cast<double>(UNIT_HP_STEPS) - hpBefore),
+                    static_cast<double>(-damageSteps));
+                quote.netValue += static_cast<MilliFunds>(std::llround(
+                    static_cast<double>(unit.replacementCost) * healHp / static_cast<double>(UNIT_HP_STEPS)));
+                if (healHp <= 0.0 && unit.needsSupplyRefill)
                 {
                     quote.refillsFullHpFriendly = true;
                 }
@@ -239,7 +275,8 @@ namespace Coordinator
                     continue;
                 }
                 const MilliFunds loss = specialDamageCapitalDelta(
-                    unit.replacementCost, unit.hpSteps, damageSteps, specialDestruction);
+                    unit.replacementCost, unit.hpSteps, damageSteps, specialDestruction,
+                    unit.realHp, unit.loadedCargoCapital);
                 quote.enemyLoss += loss;
                 quote.maxEnemyUnitCost = std::max(quote.maxEnemyUnitCost, unit.replacementCost);
                 const std::int32_t minAfter = specialDestruction ? 0 : UNIFIED_NONLETHAL_MIN_HP_STEPS;
@@ -251,7 +288,8 @@ namespace Coordinator
             else if (targetMode == GameEnums::BuildingTarget_All || targetMode == GameEnums::BuildingTarget_Own)
             {
                 quote.friendlyLoss += specialDamageCapitalDelta(
-                    unit.replacementCost, unit.hpSteps, damageSteps, specialDestruction);
+                    unit.replacementCost, unit.hpSteps, damageSteps, specialDestruction,
+                    unit.realHp, unit.loadedCargoCapital);
             }
         }
         if (damageSteps < 0)

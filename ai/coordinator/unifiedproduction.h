@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <shared_mutex>
 #include <span>
 #include <tuple>
 #include <vector>
@@ -105,6 +106,7 @@ namespace Coordinator
         bool repairsOnTile{false};
         double initialFriendlyCoverage{0.0};
         std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
+        MilliFunds bestE0FriendlyStrikeNet{0};
     };
 
     struct UnifiedProductionSite
@@ -122,6 +124,7 @@ namespace Coordinator
         // Indexed by enemyIndex when populated on own production sites for spawn-pad E0 survival.
         std::vector<std::uint8_t> enemyCanStrikeInE0;
         std::vector<std::uint8_t> enemyCapperCanStepInE0;
+        std::vector<std::uint8_t> enemyCapperCanStepInE1;
         // Earliest turn in [1, H-1] where uncovered local enemy combat surplus can occupy/overrun this site pad.
         std::int32_t overrunTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         MilliFunds overrunHoldValue{0};
@@ -131,6 +134,8 @@ namespace Coordinator
     {
         TilePoint tile{INVALID_TILE};
         MilliFunds income{0};
+        // Negative sentinel falls back to income for backward-compatible symmetric capture swing.
+        MilliFunds enemyLostIncome{-1};
         OwnerSign owner{OwnerSign::Neutral};
         std::int32_t claimedTurn{UNIFIED_PROD_DEFAULT_HORIZON};
         bool blocked{false};
@@ -220,6 +225,7 @@ namespace Coordinator
         std::int32_t captureRate{0};
         bool hasWeapons{false};
         bool bypassesGroundScreen{false};
+        bool useTerrainDefense{true};
         std::int32_t unitType{0};
         bool padOccupiedNow{false};
         // First active move/attack turn (2: newly spawned unit cannot move on its spawn turn).
@@ -227,6 +233,7 @@ namespace Coordinator
         // Indexed by knowledgeUnitIndex for zero-JS O(1) queries inside UnifiedTeamEvaluator.
         std::vector<double> baseDamageVsUnitKi;
         std::vector<double> counterFromUnitKi;
+        std::vector<double> attackDamageFromUnitKi;
         std::vector<std::uint8_t> canAttackStealthedUnitKi;
         std::vector<std::uint8_t> unitCanAttackStealthedMeKi;
     };
@@ -450,6 +457,7 @@ namespace Coordinator
             std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
             bool usedCombatTransport{false};
             std::uint64_t rescuedFuelMask{0};
+            std::uint64_t absorbedE0StrikerMask{0};
             SmallClaimedCoverage claimedCoverage;
             std::span<const ClaimedEnemyCoverage> effectiveClaimedCoverage() const noexcept
             {
@@ -639,7 +647,8 @@ namespace Coordinator
                                          std::int32_t combatTransportSlots = 0,
                                          std::uint64_t rescuedFuelMask = 0,
                                          MilliFunds frontBoughtCap = 0,
-                                         std::int32_t boughtCapperTransportSlots = 0) const;
+                                         std::int32_t boughtCapperTransportSlots = 0,
+                                         std::uint64_t absorbedE0StrikerMask = 0) const;
 
         std::vector<CandidateScore> paretoScoresForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                         std::span<const double> coverage,
@@ -656,7 +665,8 @@ namespace Coordinator
                                                         std::int32_t combatTransportSlots = 0,
                                                         std::uint64_t rescuedFuelMask = 0,
                                                         MilliFunds frontBoughtCap = 0,
-                                                        std::int32_t boughtCapperTransportSlots = 0) const;
+                                                        std::int32_t boughtCapperTransportSlots = 0,
+                                                        std::uint64_t absorbedE0StrikerMask = 0) const;
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                 std::span<const double> coverage,
@@ -673,7 +683,8 @@ namespace Coordinator
                                                 std::int32_t combatTransportSlots = 0,
                                                 std::uint64_t rescuedFuelMask = 0,
                                                 MilliFunds frontBoughtCap = 0,
-                                                std::int32_t boughtCapperTransportSlots = 0) const;
+                                                std::int32_t boughtCapperTransportSlots = 0,
+                                                std::uint64_t absorbedE0StrikerMask = 0) const;
 
         struct GreedyTurnOutcome
         {
@@ -694,6 +705,7 @@ namespace Coordinator
             std::uint64_t rescuedFuelMask{0};
             std::array<MilliFunds, UNIFIED_PROD_MAX_FRONT_COMPONENTS> frontBoughtCap{};
             std::int32_t boughtCapperTransportSlots{0};
+            std::uint64_t absorbedE0StrikerMask{0};
         };
 
         void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc, int siteIdx = -1) const;
@@ -720,6 +732,7 @@ namespace Coordinator
             bool combatTransportSlotsChanged{false};
             bool rescuedFuelChanged{false};
             bool capperTransportSlotsChanged{false};
+            bool absorbedE0Changed{false};
         };
 
         struct CachedE0Outcome
@@ -727,9 +740,12 @@ namespace Coordinator
             double remHp{UNIFIED_PROD_FULL_HP};
             MilliFunds ourSpawnLoss{0};
             MilliFunds enemyCounterLoss{0};
+            MilliFunds absorbedAltThreat{0};
+            std::uint64_t absorbedKillerMask{0};
             bool anyPadEvent{false};
             bool anyCapperReaches{false};
             bool unspentCapperFree{false};
+            bool anyE1CapperReaches{false};
         };
 
         struct CachedTemplateScore
@@ -769,7 +785,8 @@ namespace Coordinator
                                         bool hasCombatTransportSlot = false) const;
 
         CachedE0Outcome computeE0PadOutcome(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-                                            std::span<const double> coverage) const;
+                                            std::span<const double> coverage,
+                                            std::uint64_t absorbedE0StrikerMask = 0) const;
 
         void finalizeCachedTemplateScore(int siteIdx, int tmplIdx, CachedTemplateScore & slot) const;
 
@@ -848,7 +865,7 @@ namespace Coordinator
         std::int32_t m_ferryHorizon{UNIFIED_PROD_DEFAULT_HORIZON};
         struct FastCache;
         mutable std::shared_ptr<FastCache> m_fast;
-        // Shared mutex preserves copy/move semantics and serializes mutable m_fast cache queries across worker threads.
-        mutable std::shared_ptr<std::mutex> m_marginalCacheMutex{std::make_shared<std::mutex>()};
+        // Shared mutex preserves copy/move semantics and enables concurrent shared-read cache hits across worker threads.
+        mutable std::shared_ptr<std::shared_mutex> m_marginalCacheMutex{std::make_shared<std::shared_mutex>()};
     };
 }

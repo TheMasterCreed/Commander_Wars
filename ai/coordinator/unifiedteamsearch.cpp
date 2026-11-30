@@ -708,13 +708,14 @@ namespace Coordinator
         std::vector<std::vector<int>> workerTrialBufs;
         std::vector<UnifiedTeamEvaluator::WorkerEvalResult> batchResults;
 
+        static constexpr std::size_t UNIFIED_MIN_PARALLEL_BATCH = 4;
         const auto canParallelBatch = [&](std::size_t itemCount) -> bool {
-            return itemCount > 1 && searchThreads > 1 &&
+            return itemCount >= UNIFIED_MIN_PARALLEL_BATCH && searchThreads > 1 &&
                    evaluator.evalCount() > 0 && evaluator.supportsParallelEval();
         };
 
         const auto ensureWorkerBuffers = [&](std::size_t itemCount) -> int {
-            const int active = std::min<int>(searchThreads, static_cast<int>(itemCount));
+            const int active = std::min<int>(searchThreads, std::max<int>(1, static_cast<int>(itemCount) / 2));
             const int target = std::clamp(active, 1, UNIFIED_HARD_MAX_THREADS);
             if (static_cast<int>(workerScratches.size()) < target)
             {
@@ -2269,7 +2270,9 @@ namespace Coordinator
             for (int optA = 0; optA < static_cast<int>(actorA.candidates.size()); ++optA)
             {
                 const auto & c = actorA.candidates[static_cast<std::size_t>(optA)];
-                if (c.plannable && (c.capture.has_value() || c.targetUnitId != NO_UNIT))
+                const bool isLoadedUnload = isTransportUnloadBundle(c.source.bundle) &&
+                    conditionalUnloadPassKi(actorA, c) == NO_UNIT;
+                if (c.plannable && (c.capture.has_value() || c.targetUnitId != NO_UNIT || isLoadedUnload))
                     pairOptsA.push_back(optA);
             }
             for (const int optA : blockedAdvanceOpts)
@@ -2283,7 +2286,10 @@ namespace Coordinator
                 if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
                 const auto & candA = actorA.candidates[static_cast<std::size_t>(optA)];
                 if (!candA.plannable) continue;
-                const int slotB = occupantSlotAt(candA.destination, slotA);
+                const bool isUnloadA = isTransportUnloadBundle(candA.source.bundle);
+                int slotB = occupantSlotAt(candA.destination, slotA);
+                if (slotB < 0 && isUnloadA && candA.target != INVALID_TILE && candA.target != candA.destination)
+                    slotB = occupantSlotAt(candA.target, slotA);
                 if (slotB < 0)
                 {
                     if ((candA.capture.has_value() || candA.targetUnitId != NO_UNIT) &&
@@ -2308,6 +2314,13 @@ namespace Coordinator
                 }
                 if (!unifiedCanChangeSlot(problem, problem.actors()[static_cast<std::size_t>(slotB)]))
                     continue;
+                if (isUnloadA && candA.target != INVALID_TILE && candA.target != candA.destination)
+                {
+                    const int otherOccDest = occupantSlotAt(candA.destination, slotA);
+                    const int otherOccDrop = occupantSlotAt(candA.target, slotA);
+                    if (otherOccDest >= 0 && otherOccDrop >= 0 && otherOccDest != otherOccDrop)
+                        continue;
+                }
                 const auto & actorB = problem.actors()[static_cast<std::size_t>(slotB)];
                 const TilePoint curDestA =
                     actorA.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotA)])].destination;
@@ -2318,6 +2331,7 @@ namespace Coordinator
                     if (optB == out.bestTeam[static_cast<std::size_t>(slotB)]) continue;
                     const auto & candB = actorB.candidates[static_cast<std::size_t>(optB)];
                     if (!candB.plannable || candB.destination == candA.destination) continue;
+                    if (isUnloadA && candA.target != INVALID_TILE && candB.destination == candA.target) continue;
                     if (teamIndex.destinationTaken(out.bestTeam, slotB, candB.destination) &&
                         candB.destination != curDestA)
                         continue;
@@ -2462,7 +2476,19 @@ namespace Coordinator
                         return a.first < b.first;
                     });
                     std::vector<int> sailTryList;
-                    sailTryList.reserve(MAX_TRANSPORT_SAIL_PARTNERS + trTopDrops.size());
+                    sailTryList.reserve(MAX_TRANSPORT_SAIL_PARTNERS + trTopDrops.size() + 1);
+                    // Always include the transport's current selected order (including ACTION_FIRE) so sheltering passengers pair with it.
+                    const int curOptTr = out.bestTeam[static_cast<std::size_t>(slotTr)];
+                    if (curOptTr >= 0 && curOptTr < static_cast<int>(trActor.candidates.size()))
+                    {
+                        const auto & curCTr = trActor.candidates[static_cast<std::size_t>(curOptTr)];
+                        if (curCTr.plannable && !isTransportLoadBundle(curCTr.source.bundle) &&
+                            conditionalUnloadPassKi(trActor, curCTr) == NO_UNIT &&
+                            !teamIndex.destinationTaken(out.bestTeam, slotTr, curCTr.destination))
+                        {
+                            sailTryList.push_back(curOptTr);
+                        }
+                    }
                     for (const TilePoint tDrop : trTopDrops)
                     {
                         int bestOpt = NO_CANDIDATE;

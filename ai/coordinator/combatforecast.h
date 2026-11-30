@@ -253,6 +253,8 @@ namespace Coordinator
         bool ordinaryCaptureInstallments{};
         bool terrainAwareFiringTile{false};
         bool transporterRefresh{true};
+        bool specialDestruction{false};
+        int maxFerryHorizon{0};
         // Non-bridge / valid load-unload terrain mask per unit (optional, empty means all enterable tiles allowed).
         std::map<int, std::vector<std::uint8_t>> transportLoadTerrainMask;
         std::map<int, std::vector<std::uint8_t>> transportUnloadTerrainMask;

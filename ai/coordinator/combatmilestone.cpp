@@ -16,6 +16,7 @@
 #include <QJsonDocument>
 #include "coreengine/settings.h"
 #include "game/gameaction.h"
+#include "resource_management/movementtablemanager.h"
 #ifdef COW_COORDINATED_REFINEMENT_TESTING
 #include <QFile>
 #include <QSaveFile>
@@ -585,6 +586,7 @@ namespace
         terrain->defense = std::move(stockDefense);
         // Collect breakable terrain (Pipe Seams, Meteors) and attackable/weaponized buildings (Black Cannons, Lasers, Crystals, Death Rays).
         Unit * pSampleFriendly = nullptr;
+        Unit * pSampleCapper = nullptr;
         MilliFunds totalFriendlyCap = 0;
         std::int32_t friendlyCapCount = 0;
         MilliFunds totalEnemyCap = 0;
@@ -604,12 +606,53 @@ namespace
                 ++friendlyCapCount;
                 if (pSampleFriendly == nullptr)
                     pSampleFriendly = live(static_cast<int>(ki));
+                if (pSampleCapper == nullptr && p.capper)
+                    pSampleCapper = live(static_cast<int>(ki));
             }
         }
         const MilliFunds avgFriendlyCost = friendlyCapCount > 0 ? totalFriendlyCap / friendlyCapCount : 0;
         const MilliFunds avgEnemyCost = enemyCapCount > 0 ? totalEnemyCap / enemyCapCount : 0;
         const std::int32_t horizonTurns = std::max<std::int32_t>(1, makeValuationContext(map).horizonTurns);
         const bool specialDestruction = map.getGameRules() != nullptr && map.getGameRules()->getSpecialDestruction();
+        terrain->specialDestruction = specialDestruction;
+        {
+            int ferryCap = 0;
+            if (Settings * pSettings = Settings::getInstance();
+                pSettings != nullptr && pSettings->getCoordinatedHorizon() != COORDINATED_HORIZON_AUTO)
+            {
+                ferryCap = horizonTurns;
+            }
+            if (GameRules * pRules = map.getGameRules(); pRules != nullptr)
+            {
+                for (const QString & ruleId : {QStringLiteral("VICTORYRULE_TURNLIMIT"),
+                                               QStringLiteral("VICTORYRULE_TURNLIMIT_CAPTURE_RACE")})
+                {
+                    if (VictoryRule * pTl = pRules->getVictoryRule(ruleId); pTl != nullptr)
+                    {
+                        const qint32 limit = pTl->getRuleValue(0);
+                        if (limit > 0)
+                        {
+                            const int remDays = std::max<int>(1, static_cast<int>(limit - map.getCurrentDay() + 1));
+                            ferryCap = ferryCap > 0 ? std::min(ferryCap, remDays) : remDays;
+                        }
+                    }
+                }
+            }
+            terrain->maxFerryHorizon = ferryCap;
+        }
+        const QString capperMoveType = pSampleCapper != nullptr
+            ? pSampleCapper->getMovementType() : QStringLiteral("MOVE_FEET");
+        MovementTableManager * pMoveMgr = MovementTableManager::getInstance();
+        const auto underlyingTilePassableForCapper = [&](Terrain * pTile) -> bool {
+            if (pTile == nullptr)
+                return false;
+            Terrain * pBase = pTile->getBaseTerrain(QString());
+            if (pBase == nullptr || pBase == pTile)
+                return true;
+            if (pMoveMgr == nullptr)
+                return true;
+            return pMoveMgr->getBaseMovementPoints(capperMoveType, pBase, pBase, pSampleCapper) > 0;
+        };
         std::unordered_set<const Building *> seenBuildings;
         for (int y = 0; y < terrain->height; ++y)
         {
@@ -678,13 +721,17 @@ namespace
                         bool anyWeaponAction = false;
                         bool anyFieldWeapon = false;
                         bool anyReadyE0 = false;
+                        bool hadBannedWeaponAction = false;
                         const qint32 savedFire = pB->getFireCount();
                         for (const QString & actId : actions)
                         {
                             if (actId.isEmpty() || actId == QLatin1String(CoreAI::ACTION_BUILD_UNITS))
                                 continue;
                             if (!allowedActions.isEmpty() && !allowedActions.contains(actId))
+                            {
+                                hadBannedWeaponAction = true;
                                 continue;
+                            }
                             spGameAction pProbe = MemoryManagement::create<GameAction>(actId, &map);
                             pProbe->setTarget(QPoint(bx, by));
                             if (!pProbe->isFinalStep() && pProbe->getStepInputType() == QStringLiteral("FIELD"))
@@ -724,7 +771,9 @@ namespace
                         {
                             hazardDmgSteps = std::clamp<std::int32_t>(
                                 static_cast<std::int32_t>(std::llround(rawDmg)), 1, UNIT_HP_STEPS);
-                            hazardActiveE0 = anyWeaponAction ? anyReadyE0 : (savedFire > 0);
+                            hazardActiveE0 = anyWeaponAction
+                                ? anyReadyE0
+                                : (!hadBannedWeaponAction && savedFire > 0);
                             if (breakableBld && avgFriendlyCost > 0)
                             {
                                 const std::int32_t effSteps = specialDestruction
@@ -779,7 +828,10 @@ namespace
                 bt.hazardSingleTarget = hazardSingleTarget;
                 bt.hazardActiveE0 = hazardActiveE0;
                 if (breakableTerrain || breakableBld)
-                    bt.openedTiles.push_back(bt.tile);
+                {
+                    if (!bt.opensPlasma || underlyingTilePassableForCapper(pT))
+                        bt.openedTiles.push_back(bt.tile);
+                }
                 if (bt.opensPlasma)
                 {
                     std::set<std::pair<int, int>> visited{{x, y}};
@@ -800,7 +852,8 @@ namespace
                             if (pN != nullptr && pN->getID() == QLatin1String("PLASMA"))
                             {
                                 visited.emplace(nx, ny);
-                                bt.openedTiles.push_back(TilePoint{nx, ny});
+                                if (underlyingTilePassableForCapper(pN))
+                                    bt.openedTiles.push_back(TilePoint{nx, ny});
                                 q.push(TilePoint{nx, ny});
                             }
                         }
@@ -982,10 +1035,25 @@ namespace
         bool ordinaryStandingCapture{};
         HeadquartersTerrainTurn standingTerrain;
         HeadquartersTurnUnits turnUnits;
+        std::vector<TilePoint> winningEnemyHqs;
         bool hasNoUnitsRule{false};
+        bool noUnitsIgnoreWatermines{false};
+        int unitsDominationThreshold{0};
+        bool unitsDominationIgnoreWatermines{false};
+        int ownNoUnitsStart{0};
+        bool ownUnitsDomQualified{false};
+        int ownUnitsDomStart{0};
+        std::map<int, int> enemyNoUnitsStartBySeat;
+        std::map<int, int> enemyUnitsDomStartBySeat;
+        std::map<int, bool> enemyUnitsDomQualifiedBySeat;
+        std::vector<std::uint8_t> isWatermine;
         int buildingLimit{0};
+        bool buildingLimitTeamVictory{false};
         int ownBuildings{0};
         int maxEnemyBuildings{0};
+        std::map<int, int> enemyBuildingsByKey;
+        std::map<int, int> playerTeamById;
+        int observerTeam{0};
         int killLimit{0};
         int ownKills{0};
         int maxEnemyKills{0};
@@ -994,8 +1062,11 @@ namespace
         int minEnemyCoLost{0};
         std::vector<std::uint8_t> isCoUnit;
         bool captureRaceFinalTurn{false};
+        bool captureRaceTeamVictory{false};
         int captureRaceOwnBuildings{0};
         int captureRaceMaxEnemyBuildings{0};
+        std::map<int, int> captureRaceEnemyBuildingsByKey;
+        std::map<std::pair<int, int>, int> buildingOwnerByTile;
         bool turnLimitLossOnFinalTurn{false};
     };
 
@@ -1009,18 +1080,90 @@ namespace
         // Snapshot all non-HQ victory rules once per turn so search evaluation stays zero-JS and symmetric.
         Player * pObs = knowledge.observerId() >= 0 && knowledge.observerId() < map.getPlayerCount()
             ? map.getPlayer(knowledge.observerId()) : nullptr;
-        watch.hasNoUnitsRule = rules->hasVictoryRule(QStringLiteral("VICTORYRULE_NOUNITS")) ||
-            rules->hasVictoryRule(QStringLiteral("VICTORYRULE_UNITSDOMINATION"));
+        watch.observerTeam = pObs != nullptr ? pObs->getTeam() : 0;
+        for (qint32 pi = 0; pi < map.getPlayerCount(); ++pi)
+        {
+            if (Player * pPl = map.getPlayer(pi); pPl != nullptr)
+                watch.playerTeamById[pi] = pPl->getTeam();
+        }
+        watch.isWatermine.assign(terrain.units.size(), 0);
+        for (std::size_t ki = 0; ki < terrain.units.size() && ki < knowledge.units().size(); ++ki)
+        {
+            if (knowledge.units()[ki].unitId == QLatin1String("WATERMINE"))
+                watch.isWatermine[ki] = 1;
+        }
+        if (VictoryRule * pNoUnits = rules->getVictoryRule(QStringLiteral("VICTORYRULE_NOUNITS"));
+            pNoUnits != nullptr && pObs != nullptr)
+        {
+            watch.hasNoUnitsRule = true;
+            watch.noUnitsIgnoreWatermines = pNoUnits->getRuleValue(1) != 0;
+            const auto countFor = [&](Player * pPl) -> int {
+                int c = pPl->getUnitCount();
+                if (watch.noUnitsIgnoreWatermines)
+                    c -= pPl->getUnitCount(QStringLiteral("WATERMINE"));
+                return std::max(0, c);
+            };
+            watch.ownNoUnitsStart = countFor(pObs);
+            for (qint32 pi = 0; pi < map.getPlayerCount(); ++pi)
+            {
+                Player * pOther = map.getPlayer(pi);
+                if (pOther != nullptr && !pOther->getIsDefeated() && knowledge.relation(pi) == Relation::Enemy)
+                    watch.enemyNoUnitsStartBySeat[pi] = countFor(pOther);
+            }
+        }
+        if (VictoryRule * pDom = rules->getVictoryRule(QStringLiteral("VICTORYRULE_UNITSDOMINATION"));
+            pDom != nullptr && pObs != nullptr)
+        {
+            watch.unitsDominationThreshold = std::max<qint32>(0, pDom->getRuleValue(0));
+            watch.unitsDominationIgnoreWatermines = pDom->getRuleValue(1) != 0;
+            const auto countFor = [&](Player * pPl) -> int {
+                int c = pPl->getUnitCount();
+                if (watch.unitsDominationIgnoreWatermines)
+                    c -= pPl->getUnitCount(QStringLiteral("WATERMINE"));
+                return std::max(0, c);
+            };
+            const auto qualifiedFor = [&](Player * pPl, int curCount) -> bool {
+                if (watch.unitsDominationThreshold <= 0)
+                    return false;
+                if (auto * vars = pDom->getVariables(); vars != nullptr)
+                {
+                    if (auto * var = vars->getVariable(QStringLiteral("Active") + QString::number(pPl->getPlayerID()));
+                        var != nullptr)
+                    {
+                        return var->readDataInt32() >= watch.unitsDominationThreshold;
+                    }
+                }
+                return curCount >= watch.unitsDominationThreshold;
+            };
+            watch.ownUnitsDomStart = countFor(pObs);
+            watch.ownUnitsDomQualified = qualifiedFor(pObs, watch.ownUnitsDomStart);
+            for (qint32 pi = 0; pi < map.getPlayerCount(); ++pi)
+            {
+                Player * pOther = map.getPlayer(pi);
+                if (pOther != nullptr && !pOther->getIsDefeated() && knowledge.relation(pi) == Relation::Enemy)
+                {
+                    const int c = countFor(pOther);
+                    watch.enemyUnitsDomStartBySeat[pi] = c;
+                    watch.enemyUnitsDomQualifiedBySeat[pi] = qualifiedFor(pOther, c);
+                }
+            }
+        }
         if (VictoryRule * pBld = rules->getVictoryRule(QStringLiteral("VICTORYRULE_BUILDINGLIMIT"));
             pBld != nullptr && pObs != nullptr)
         {
             watch.buildingLimit = std::max<qint32>(0, pBld->getRuleValue(0));
+            watch.buildingLimitTeamVictory = pBld->getRuleValue(1) == 1;
             watch.ownBuildings = std::max<qint32>(0, pBld->getRuleProgress(0, pObs));
             for (qint32 pi = 0; pi < map.getPlayerCount(); ++pi)
             {
                 Player * pOther = map.getPlayer(pi);
                 if (pOther != nullptr && !pOther->getIsDefeated() && knowledge.relation(pi) == Relation::Enemy)
-                    watch.maxEnemyBuildings = std::max<int>(watch.maxEnemyBuildings, pBld->getRuleProgress(0, pOther));
+                {
+                    const int prog = std::max<int>(0, pBld->getRuleProgress(0, pOther));
+                    watch.maxEnemyBuildings = std::max<int>(watch.maxEnemyBuildings, prog);
+                    const int key = watch.buildingLimitTeamVictory ? pOther->getTeam() : pi;
+                    watch.enemyBuildingsByKey[key] = std::max(watch.enemyBuildingsByKey[key], prog);
+                }
             }
         }
         if (VictoryRule * pElim = rules->getVictoryRule(QStringLiteral("VICTORYRULE_ELIMINATION"));
@@ -1069,14 +1212,35 @@ namespace
             if (turnLimit > 0 && map.getCurrentDay() >= turnLimit)
             {
                 watch.captureRaceFinalTurn = true;
+                watch.captureRaceTeamVictory = pCapRace->getRuleValue(1) == 1;
                 watch.captureRaceOwnBuildings = std::max<qint32>(0, pCapRace->getRuleProgress(0, pObs));
                 for (qint32 pi = 0; pi < map.getPlayerCount(); ++pi)
                 {
                     Player * pOther = map.getPlayer(pi);
                     if (pOther != nullptr && !pOther->getIsDefeated() && knowledge.relation(pi) == Relation::Enemy)
-                        watch.captureRaceMaxEnemyBuildings = std::max<int>(
-                            watch.captureRaceMaxEnemyBuildings, pCapRace->getRuleProgress(0, pOther));
+                    {
+                        const int prog = std::max<int>(0, pCapRace->getRuleProgress(0, pOther));
+                        watch.captureRaceMaxEnemyBuildings = std::max<int>(watch.captureRaceMaxEnemyBuildings, prog);
+                        const int key = watch.captureRaceTeamVictory ? pOther->getTeam() : pi;
+                        watch.captureRaceEnemyBuildingsByKey[key] =
+                            std::max(watch.captureRaceEnemyBuildingsByKey[key], prog);
+                    }
                 }
+            }
+        }
+        if (watch.buildingLimit > 0 || watch.captureRaceFinalTurn)
+        {
+            for (const auto & b : knowledge.buildings())
+            {
+                if (!map.onMap(b.x, b.y))
+                    continue;
+                Building * pB = map.getTerrain(b.x, b.y)->getBuilding();
+                if (pB == nullptr)
+                    continue;
+                const QString bId = pB->getBuildingID();
+                if (bId == QLatin1String("TEMPORARY_AIRPORT") || bId == QLatin1String("TEMPORARY_HARBOUR"))
+                    continue;
+                watch.buildingOwnerByTile[{b.x, b.y}] = b.ownerId;
             }
         }
         if (VictoryRule * pTl = rules->getVictoryRule(QStringLiteral("VICTORYRULE_TURNLIMIT"));
@@ -1087,12 +1251,24 @@ namespace
             if (turnLimit > 0 && map.getCurrentDay() >= turnLimit && pObs->getTeam() != victoryTeam - 1)
                 watch.turnLimitLossOnFinalTurn = true;
         }
-        const bool hasHqRule = rules->hasVictoryRule(QStringLiteral("VICTORYRULE_NOHQ")) ||
-            rules->hasVictoryRule(QStringLiteral("VICTORYRULE_FIRSTHQ")) ||
+        const bool hasNoHqRule = rules->hasVictoryRule(QStringLiteral("VICTORYRULE_NOHQ")) ||
             rules->hasVictoryRule(QStringLiteral("VICTORYRULE_1NOHQ_TOWN_REPLACE"));
-        if (!hasHqRule)
+        const bool hasFirstHqRule = rules->hasVictoryRule(QStringLiteral("VICTORYRULE_FIRSTHQ"));
+        if (!hasNoHqRule && !hasFirstHqRule)
             return watch;
-        std::vector<TilePoint> own, enemy;
+        int undefeatedEnemyPlayers = 0;
+        int soleEnemyPlayerId = -1;
+        for (qint32 pi = 0; pi < map.getPlayerCount(); ++pi)
+        {
+            Player * pOther = map.getPlayer(pi);
+            if (pOther != nullptr && !pOther->getIsDefeated() && knowledge.relation(pi) == Relation::Enemy)
+            {
+                ++undefeatedEnemyPlayers;
+                soleEnemyPlayerId = pi;
+            }
+        }
+        std::vector<TilePoint> own;
+        std::map<int, std::vector<TilePoint>> enemyHqsByOwner;
         for (const auto &b : knowledge.buildings())
         {
             auto *site = map.getTerrain(b.x, b.y)->getBuilding();
@@ -1102,10 +1278,19 @@ namespace
             if (knowledge.relation(b.ownerId) == Relation::Own)
                 own.push_back({b.x, b.y});
             if (knowledge.relation(b.ownerId) == Relation::Enemy)
-                enemy.push_back({b.x, b.y});
+                enemyHqsByOwner[b.ownerId].push_back({b.x, b.y});
         }
-        if (enemy.size() == 1)
-            watch.away = enemy.front();
+        if (undefeatedEnemyPlayers == 1 && soleEnemyPlayerId >= 0)
+        {
+            const auto itSole = enemyHqsByOwner.find(soleEnemyPlayerId);
+            if (itSole != enemyHqsByOwner.end())
+            {
+                if (hasFirstHqRule || itSole->second.size() == 1)
+                    watch.winningEnemyHqs = itSole->second;
+            }
+        }
+        if (watch.winningEnemyHqs.size() == 1)
+            watch.away = watch.winningEnemyHqs.front();
         if (own.size() != 1)
             return watch;
         watch.home = own.front();
@@ -1403,7 +1588,9 @@ namespace
                 field.actionCompletesCapture({actor.stockRow, c.destination, true}))
             {
                 result.gained = true;
-                if (c.destination == watch.away)
+                if (c.destination == watch.away ||
+                    std::find(watch.winningEnemyHqs.begin(), watch.winningEnemyHqs.end(), c.destination) !=
+                        watch.winningEnemyHqs.end())
                     result.won = true;
             }
         }
@@ -1845,7 +2032,8 @@ namespace
         const bool needsCover = approaching && !gainedHQ;
         const int security = !needsCover || guard != NO_UNIT ? 0 : canEnterBeforeReturn ? -2 : -1;
         CombatRank rank{terminal, security, 0, 0};
-        const bool needUnitTallies = watch.hasNoUnitsRule || watch.killLimit > 0 || watch.coUnitLimit > 0;
+        const bool needUnitTallies = watch.hasNoUnitsRule || watch.unitsDominationThreshold > 0 ||
+            watch.killLimit > 0 || watch.coUnitLimit > 0;
         const bool needCaptureTallies = watch.buildingLimit > 0 || watch.captureRaceFinalTurn;
         if (std::get<0>(rank) == TerminalClass::Unresolved && (needUnitTallies || needCaptureTallies || watch.turnLimitLossOnFinalTurn))
         {
@@ -1853,13 +2041,31 @@ namespace
             int enemyAlive = 0;
             int ownInitial = 0;
             int ownAlive = 0;
+            int ownKilledNoUnits = 0;
+            int ownKilledDom = 0;
             int enemyCoKilled = 0;
             int ownCoKilled = 0;
+            std::map<int, int> enemyKilledNoUnitsBySeat;
+            std::map<int, int> enemyKilledDomBySeat;
             int ownFinishedCaps = 0;
-            int enemyFinishableCaps = 0;
+            int ownLostToEnemyCaps = 0;
+            std::map<int, int> enemyCapDeltaBldByKey;
+            std::map<int, int> enemyCapDeltaRaceByKey;
+            const auto seatKeyFor = [&](int ownerId, bool teamMode) -> int {
+                if (!teamMode)
+                    return ownerId;
+                const auto it = watch.playerTeamById.find(ownerId);
+                return it != watch.playerTeamById.end() ? it->second : ownerId;
+            };
+            const auto isUnitWatermine = [&](int ki) -> bool {
+                return ki >= 0 && static_cast<std::size_t>(ki) < watch.isWatermine.size() &&
+                    watch.isWatermine[static_cast<std::size_t>(ki)] != 0;
+            };
             if (needUnitTallies)
             {
-                const bool pureNoUnitsRule = watch.hasNoUnitsRule && watch.killLimit == 0 && watch.coUnitLimit == 0;
+                const bool pureNoUnitsRule = watch.hasNoUnitsRule && watch.unitsDominationThreshold == 0 &&
+                    watch.killLimit == 0 && watch.coUnitLimit == 0 && !watch.noUnitsIgnoreWatermines &&
+                    watch.enemyNoUnitsStartBySeat.size() <= 1;
                 if (pureNoUnitsRule)
                 {
                     for (const auto & actor : eval.actors)
@@ -1870,6 +2076,8 @@ namespace
                             ++ownInitial;
                             if (actor.stepsAfterReply > 0)
                                 ++ownAlive;
+                            else
+                                ++ownKilledNoUnits;
                         }
                     }
                     if (ownAlive > 0)
@@ -1891,6 +2099,8 @@ namespace
                                 ++enemyAlive;
                                 break;
                             }
+                            if (ki < static_cast<int>(knowledge.units().size()))
+                                ++enemyKilledNoUnitsBySeat[knowledge.units()[static_cast<std::size_t>(ki)].ownerId];
                         }
                     }
                 }
@@ -1898,6 +2108,10 @@ namespace
                 {
                     ownInitial = 0;
                     ownAlive = 0;
+                    ownKilledNoUnits = 0;
+                    ownKilledDom = 0;
+                    enemyKilledNoUnitsBySeat.clear();
+                    enemyKilledDomBySeat.clear();
                     std::vector<std::uint8_t> seenActor(terrain.units.size(), 0);
                     for (const auto & actor : eval.actors)
                     {
@@ -1907,9 +2121,19 @@ namespace
                             seenActor[static_cast<std::size_t>(ki)] = 1;
                             ++ownInitial;
                             if (actor.stepsAfterReply > 0)
+                            {
                                 ++ownAlive;
-                            else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
-                                ++ownCoKilled;
+                            }
+                            else
+                            {
+                                const bool wm = isUnitWatermine(ki);
+                                if (!watch.noUnitsIgnoreWatermines || !wm)
+                                    ++ownKilledNoUnits;
+                                if (!watch.unitsDominationIgnoreWatermines || !wm)
+                                    ++ownKilledDom;
+                                if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
+                                    ++ownCoKilled;
+                            }
                         }
                     }
                     for (int ki = 0; ki < static_cast<int>(terrain.units.size()); ++ki)
@@ -1927,9 +2151,21 @@ namespace
                             else if (const auto itO = eval.enemyAfterOwn.find(ki); itO != eval.enemyAfterOwn.end())
                                 remSteps = itO->second;
                             if (remSteps > 0)
+                            {
                                 ++enemyAlive;
-                            else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
-                                ++enemyCoKilled;
+                            }
+                            else
+                            {
+                                const bool wm = isUnitWatermine(ki);
+                                const int eOwner = ki < static_cast<int>(knowledge.units().size())
+                                    ? knowledge.units()[static_cast<std::size_t>(ki)].ownerId : -1;
+                                if (!watch.noUnitsIgnoreWatermines || !wm)
+                                    ++enemyKilledNoUnitsBySeat[eOwner];
+                                if (!watch.unitsDominationIgnoreWatermines || !wm)
+                                    ++enemyKilledDomBySeat[eOwner];
+                                if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
+                                    ++enemyCoKilled;
+                            }
                         }
                         else if (seenActor[static_cast<std::size_t>(ki)] == 0 &&
                                  ki < static_cast<int>(knowledge.units().size()) &&
@@ -1940,9 +2176,19 @@ namespace
                             if (const auto itOwn = eval.realAfterReply.find(ki); itOwn != eval.realAfterReply.end())
                                 alive = ceilHpSteps(itOwn->second) > 0;
                             if (alive)
+                            {
                                 ++ownAlive;
-                            else if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
-                                ++ownCoKilled;
+                            }
+                            else
+                            {
+                                const bool wm = isUnitWatermine(ki);
+                                if (!watch.noUnitsIgnoreWatermines || !wm)
+                                    ++ownKilledNoUnits;
+                                if (!watch.unitsDominationIgnoreWatermines || !wm)
+                                    ++ownKilledDom;
+                                if (ki < static_cast<int>(watch.isCoUnit.size()) && watch.isCoUnit[static_cast<std::size_t>(ki)] != 0)
+                                    ++ownCoKilled;
+                            }
                         }
                         if (pureNoUnitsRule && enemyAlive > 0 && ownAlive > 0)
                             break;
@@ -1957,7 +2203,19 @@ namespace
                     const auto & cand = problem.actors()[static_cast<std::size_t>(actor.actorSlot)]
                         .candidates[static_cast<std::size_t>(actor.candidateIndex)];
                     if (cand.capture.has_value() && cand.capture->turnsUntilOwned <= 0)
-                        ++ownFinishedCaps;
+                    {
+                        const auto ownerIt = watch.buildingOwnerByTile.find({cand.destination.x, cand.destination.y});
+                        if (ownerIt != watch.buildingOwnerByTile.end())
+                        {
+                            ++ownFinishedCaps;
+                            const int prevOwner = ownerIt->second;
+                            if (prevOwner >= 0 && knowledge.relation(prevOwner) == Relation::Enemy)
+                            {
+                                --enemyCapDeltaBldByKey[seatKeyFor(prevOwner, watch.buildingLimitTeamVictory)];
+                                --enemyCapDeltaRaceByKey[seatKeyFor(prevOwner, watch.captureRaceTeamVictory)];
+                            }
+                        }
+                    }
                 }
                 for (int ki = 0; ki < static_cast<int>(terrain.units.size()) && ki < static_cast<int>(knowledge.units().size()); ++ki)
                 {
@@ -1971,13 +2229,88 @@ namespace
                     else if (const auto itO = eval.enemyAfterOwn.find(ki); itO != eval.enemyAfterOwn.end())
                         remSteps = itO->second;
                     if (remSteps > 0 && ku.capturePoints + remSteps >= field.capturePointsToCapture())
-                        ++enemyFinishableCaps;
+                    {
+                        const auto ownerIt = watch.buildingOwnerByTile.find({ku.x, ku.y});
+                        if (ownerIt == watch.buildingOwnerByTile.end())
+                            continue;
+                        ++enemyCapDeltaBldByKey[seatKeyFor(ku.ownerId, watch.buildingLimitTeamVictory)];
+                        ++enemyCapDeltaRaceByKey[seatKeyFor(ku.ownerId, watch.captureRaceTeamVictory)];
+                        const int prevOwner = ownerIt->second;
+                        if (prevOwner >= 0)
+                        {
+                            if (prevOwner == knowledge.observerId() ||
+                                (watch.captureRaceTeamVictory && seatKeyFor(prevOwner, true) == watch.observerTeam))
+                            {
+                                ++ownLostToEnemyCaps;
+                            }
+                            else if (knowledge.relation(prevOwner) == Relation::Enemy && prevOwner != ku.ownerId)
+                            {
+                                --enemyCapDeltaBldByKey[seatKeyFor(prevOwner, watch.buildingLimitTeamVictory)];
+                                --enemyCapDeltaRaceByKey[seatKeyFor(prevOwner, watch.captureRaceTeamVictory)];
+                            }
+                        }
+                    }
                 }
             }
             const int enemyKilled = std::max(0, enemyInitial - enemyAlive);
             const int ownKilled = std::max(0, ownInitial - ownAlive);
-            const bool wonByNoUnits = watch.hasNoUnitsRule && enemyInitial > 0 && enemyAlive == 0;
-            const bool lostByNoUnits = watch.hasNoUnitsRule && ownInitial > 0 && ownAlive == 0;
+            bool wonByNoUnits = false;
+            bool lostByNoUnits = false;
+            if (watch.hasNoUnitsRule)
+            {
+                if (watch.ownNoUnitsStart > 0)
+                    lostByNoUnits = (watch.ownNoUnitsStart - ownKilledNoUnits) <= 0;
+                else
+                    lostByNoUnits = ownInitial > 0 && ownAlive == 0;
+                if (!watch.enemyNoUnitsStartBySeat.empty())
+                {
+                    bool allEnemiesEliminated = true;
+                    bool anyEnemyQualified = false;
+                    for (const auto & [seat, startCount] : watch.enemyNoUnitsStartBySeat)
+                    {
+                        if (startCount <= 0)
+                            continue;
+                        anyEnemyQualified = true;
+                        const auto kIt = enemyKilledNoUnitsBySeat.find(seat);
+                        const int killed = kIt != enemyKilledNoUnitsBySeat.end() ? kIt->second : 0;
+                        if (startCount - killed > 0)
+                        {
+                            allEnemiesEliminated = false;
+                            break;
+                        }
+                    }
+                    wonByNoUnits = anyEnemyQualified && allEnemiesEliminated;
+                }
+                else
+                {
+                    wonByNoUnits = enemyInitial > 0 && enemyAlive == 0;
+                }
+            }
+            bool wonByUnitsDom = false;
+            bool lostByUnitsDom = false;
+            if (watch.unitsDominationThreshold > 0)
+            {
+                lostByUnitsDom = watch.ownUnitsDomQualified &&
+                    (watch.ownUnitsDomStart - ownKilledDom) < watch.unitsDominationThreshold;
+                if (!watch.enemyUnitsDomStartBySeat.empty())
+                {
+                    bool allEnemiesDefeated = true;
+                    bool anyEnemyDefeated = false;
+                    for (const auto & [seat, startCount] : watch.enemyUnitsDomStartBySeat)
+                    {
+                        const auto qIt = watch.enemyUnitsDomQualifiedBySeat.find(seat);
+                        const bool qual = qIt != watch.enemyUnitsDomQualifiedBySeat.end() && qIt->second;
+                        const auto kIt = enemyKilledDomBySeat.find(seat);
+                        const int killed = kIt != enemyKilledDomBySeat.end() ? kIt->second : 0;
+                        const bool seatDefeated = qual && (startCount - killed) < watch.unitsDominationThreshold;
+                        if (seatDefeated)
+                            anyEnemyDefeated = true;
+                        else
+                            allEnemiesDefeated = false;
+                    }
+                    wonByUnitsDom = anyEnemyDefeated && allEnemiesDefeated;
+                }
+            }
             const bool wonByElim = watch.killLimit > 0 && (watch.ownKills + enemyKilled) >= watch.killLimit;
             const bool lostByElim = watch.killLimit > 0 && (watch.maxEnemyKills + ownKilled) >= watch.killLimit;
             const bool wonByCo = watch.coUnitLimit > 0 && enemyCoKilled > 0 &&
@@ -1985,14 +2318,39 @@ namespace
             const bool lostByCo = watch.coUnitLimit > 0 && ownCoKilled > 0 &&
                 (watch.ownCoLost + ownCoKilled) >= watch.coUnitLimit;
             const bool wonByBld = watch.buildingLimit > 0 && (watch.ownBuildings + ownFinishedCaps) >= watch.buildingLimit;
-            const bool lostByBld = watch.buildingLimit > 0 && (watch.maxEnemyBuildings + enemyFinishableCaps) >= watch.buildingLimit;
-            const bool wonByCapRace = watch.captureRaceFinalTurn &&
-                (watch.captureRaceOwnBuildings + ownFinishedCaps) > watch.captureRaceMaxEnemyBuildings;
-            const bool lostByCapRace = watch.captureRaceFinalTurn &&
-                (watch.captureRaceOwnBuildings + ownFinishedCaps) < watch.captureRaceMaxEnemyBuildings;
-            if (wonByNoUnits || wonByElim || wonByCo || wonByBld || wonByCapRace)
+            bool lostByBld = false;
+            if (watch.buildingLimit > 0)
+            {
+                for (const auto & [key, baseBld] : watch.enemyBuildingsByKey)
+                {
+                    const auto dIt = enemyCapDeltaBldByKey.find(key);
+                    const int delta = dIt != enemyCapDeltaBldByKey.end() ? dIt->second : 0;
+                    if (baseBld + delta >= watch.buildingLimit)
+                    {
+                        lostByBld = true;
+                        break;
+                    }
+                }
+            }
+            bool wonByCapRace = false;
+            bool lostByCapRace = false;
+            if (watch.captureRaceFinalTurn)
+            {
+                const int ownRaceTotal = watch.captureRaceOwnBuildings + ownFinishedCaps - ownLostToEnemyCaps;
+                int maxEnemyRaceTotal = 0;
+                for (const auto & [key, baseBld] : watch.captureRaceEnemyBuildingsByKey)
+                {
+                    const auto dIt = enemyCapDeltaRaceByKey.find(key);
+                    const int delta = dIt != enemyCapDeltaRaceByKey.end() ? dIt->second : 0;
+                    maxEnemyRaceTotal = std::max(maxEnemyRaceTotal, baseBld + delta);
+                }
+                wonByCapRace = ownRaceTotal > maxEnemyRaceTotal;
+                lostByCapRace = ownRaceTotal < maxEnemyRaceTotal;
+            }
+            if (wonByNoUnits || wonByUnitsDom || wonByElim || wonByCo || wonByBld || wonByCapRace)
                 std::get<0>(rank) = TerminalClass::ForcedWin;
-            else if (lostByNoUnits || lostByElim || lostByCo || lostByBld || lostByCapRace || watch.turnLimitLossOnFinalTurn)
+            else if (lostByNoUnits || lostByUnitsDom || lostByElim || lostByCo || lostByBld || lostByCapRace ||
+                     watch.turnLimitLossOnFinalTurn)
                 std::get<0>(rank) = TerminalClass::ForcedLoss;
         }
         return rank;

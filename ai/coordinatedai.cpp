@@ -3226,6 +3226,35 @@ bool CoordinatedAi::tryPostPlanSpecialActions()
     return false;
 }
 
+namespace
+{
+    Coordinator::MilliFunds visibleLoadedCargoCapital(Unit* pUnit, Player* pViewer)
+    {
+        if (pUnit == nullptr || pViewer == nullptr || pUnit->getLoadedUnitCount() <= 0 ||
+            pUnit->getTransportHidden(pViewer))
+        {
+            return 0;
+        }
+        Coordinator::MilliFunds total = 0;
+        const qint32 count = pUnit->getLoadedUnitCount();
+        for (qint32 i = 0; i < count; ++i)
+        {
+            Unit* pCargo = pUnit->getLoadedUnit(i);
+            if (pCargo == nullptr || pCargo->getHp() <= 0.0)
+            {
+                continue;
+            }
+            const Coordinator::MilliFunds cCost =
+                Coordinator::toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
+            const double cHp = std::clamp(pCargo->getHp(), 0.0, static_cast<double>(Coordinator::UNIT_HP_STEPS));
+            total += static_cast<Coordinator::MilliFunds>(std::llround(
+                static_cast<double>(cCost) * cHp / static_cast<double>(Coordinator::UNIT_HP_STEPS)));
+            total += visibleLoadedCargoCapital(pCargo, pViewer);
+        }
+        return total;
+    }
+} // namespace
+
 bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
 {
     if (m_pMap == nullptr || m_pPlayer == nullptr)
@@ -3264,6 +3293,9 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                 .hasMoved = pUnit->getHasMoved(),
                 .needsSupplyRefill = needsRefuel(pUnit),
                 .engineUnitId = pUnit->getUniqueID(),
+                .realHp = pUnit->getHp(),
+                .loadedCargoCapital = visibleLoadedCargoCapital(pUnit, m_pPlayer),
+                .isExactOwner = (pUnit->getOwner() == m_pPlayer),
             });
         }
     }
@@ -3552,7 +3584,12 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
         {
             Terrain* pTerrain = m_pMap->getTerrain(x, y);
             Building* pBuilding = pTerrain != nullptr ? pTerrain->getBuilding() : nullptr;
-            if (pBuilding != nullptr && pBuilding->isMissile() && pTerrain->getUnit() == nullptr)
+            Unit* pSiloOcc = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
+            const bool ownReadySiloActor = pSiloOcc != nullptr &&
+                pSiloOcc->getOwner() == m_pPlayer && !pSiloOcc->getHasMoved() &&
+                pSiloOcc->getAiMode() == GameEnums::GameAi_Normal && pSiloOcc->canCapture() &&
+                pSiloOcc->getActionList().contains(QLatin1String(ACTION_MISSILE));
+            if (pBuilding != nullptr && pBuilding->isMissile() && (pSiloOcc == nullptr || ownReadySiloActor))
             {
                 openSilos.push_back(Coordinator::TilePoint{x, y});
             }
@@ -3584,6 +3621,9 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                 .hasMoved = pUnit->getHasMoved(),
                 .needsSupplyRefill = needsRefuel(pUnit),
                 .engineUnitId = pUnit->getUniqueID(),
+                .realHp = pUnit->getHp(),
+                .loadedCargoCapital = visibleLoadedCargoCapital(pUnit, m_pPlayer),
+                .isExactOwner = (pUnit->getOwner() == m_pPlayer),
             });
             if (!isEnemy && pUnit->getOwner() == m_pPlayer && !pUnit->getHasMoved() &&
                 pUnit->getAiMode() == GameEnums::GameAi_Normal && pUnit->canCapture() &&
@@ -3691,8 +3731,55 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                 bestAltCapture = std::max(bestAltCapture, capVal);
             }
         }
+        if (actorKi >= 0 && actorKi < static_cast<std::int32_t>(m_dayStartKnowledge.units().size()) &&
+            pUnit->hasWeapons() && pUnit->getActionList().contains(QLatin1String(ACTION_FIRE)))
+        {
+            const bool canMoveFire = m_dayStartKnowledge.units()[static_cast<std::size_t>(actorKi)].canMoveAndFire;
+            std::vector<QPoint> fireOrigins;
+            fireOrigins.push_back(QPoint(origin.x, origin.y));
+            if (canMoveFire)
+            {
+                for (const QPoint & pt : pfs.getAllNodePointsFast())
+                {
+                    if (pt == QPoint(origin.x, origin.y) || !m_pMap->onMap(pt.x(), pt.y()))
+                        continue;
+                    if (m_pMap->getTerrain(pt.x(), pt.y())->getUnit() == nullptr)
+                        fireOrigins.push_back(pt);
+                }
+            }
+            for (const QPoint & fPt : fireOrigins)
+            {
+                const qint32 fMinR = std::max<qint32>(1, pUnit->getMinRange(fPt));
+                const qint32 fMaxR = std::max<qint32>(fMinR, pUnit->getMaxRange(fPt));
+                for (const auto & bu : boardUnits)
+                {
+                    if (!bu.isEnemy)
+                        continue;
+                    const qint32 md = Coordinator::manhattanDistance({fPt.x(), fPt.y()}, bu.tile);
+                    if (md < fMinR || md > fMaxR)
+                        continue;
+                    const std::int32_t enemyKi = m_dayStartKnowledge.unitIndexAt(bu.tile.x, bu.tile.y);
+                    Unit* pEnemy = m_pMap->getTerrain(bu.tile.x, bu.tile.y)->getUnit();
+                    if (enemyKi < 0 || pEnemy == nullptr)
+                        continue;
+                    const auto est = oracle.estimate(actorKi, *pUnit, {fPt.x(), fPt.y()}, enemyKi, *pEnemy, bu.tile);
+                    if (est.possible && est.damageSteps > 0)
+                    {
+                        const std::int32_t eHp = pEnemy->getHpRounded();
+                        Coordinator::MilliFunds eLoss = Coordinator::bookDamage(
+                            bu.replacementCost, std::min(eHp, est.damageSteps));
+                        if (est.damageSteps >= eHp)
+                            eLoss += bu.loadedCargoCapital;
+                        const Coordinator::MilliFunds selfLoss = est.counterSteps > 0
+                            ? Coordinator::bookDamage(unitCost, std::min(pUnit->getHpRounded(), est.counterSteps))
+                            : 0;
+                        bestAltFire = std::max(bestAltFire, eLoss - selfLoss);
+                    }
+                }
+            }
+        }
         const Coordinator::MilliFunds originExposure = estimateExposureAt(pUnit, actorKi, origin);
-        const Coordinator::MilliFunds baseOpportunity = origForfeit + std::max(bestAltCapture, bestAltFire);
+        const Coordinator::MilliFunds baseOpportunity = std::max({origForfeit, bestAltCapture, bestAltFire});
 
         for (const Coordinator::TilePoint siloTile : openSilos)
         {
@@ -3703,6 +3790,10 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
             }
             else
             {
+                if (m_pMap->getTerrain(siloTile.x, siloTile.y)->getUnit() != nullptr)
+                {
+                    continue;
+                }
                 if (!pfs.isReachable(siloTile.x, siloTile.y))
                 {
                     continue;
@@ -3904,7 +3995,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                         continue;
 
                     Coordinator::MilliFunds enemyLoss = 0;
-                    Coordinator::MilliFunds allyLoss = actorCap;
+                    Coordinator::MilliFunds allyLoss = actorCap + visibleLoadedCargoCapital(pUnit, m_pPlayer);
                     const qint32 y0 = std::max<qint32>(0, pt.y() - explodeRange);
                     const qint32 y1 = std::min<qint32>(height - 1, pt.y() + explodeRange);
                     const qint32 x0 = std::max<qint32>(0, pt.x() - explodeRange);
@@ -3923,7 +4014,8 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                             const Coordinator::MilliFunds vCost =
                                 Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
                             const Coordinator::MilliFunds delta = Coordinator::specialDamageCapitalDelta(
-                                vCost, pVictim->getHpRounded(), explodeDmg, specialDestruction);
+                                vCost, pVictim->getHpRounded(), explodeDmg, specialDestruction,
+                                pVictim->getHp(), visibleLoadedCargoCapital(pVictim, m_pPlayer));
                             if (m_pPlayer->isEnemyUnit(pVictim))
                                 enemyLoss += delta;
                             else
@@ -4003,6 +4095,40 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                     if (path.empty())
                         continue;
                     const qint32 moveCost = pfs.getCosts(path);
+                    if (!singleTarget)
+                    {
+                        spGameAction probe = MemoryManagement::create<GameAction>(supportId, m_pMap);
+                        probe->setTarget(origin);
+                        probe->setMovepath(path, moveCost);
+                        if (!probe->canBePerformed() || !probe->isFinalStep())
+                            continue;
+                        // Native area ration refills all adjacent eligible allies; sum order-independently.
+                        Coordinator::MilliFunds totalGain = 0;
+                        for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                        {
+                            const Coordinator::StepVector step = Coordinator::entryStep(dir);
+                            const QPoint adj(pt.x() + step.dx, pt.y() + step.dy);
+                            if (!m_pMap->onMap(adj.x(), adj.y()))
+                                continue;
+                            Unit* pAlly = m_pMap->getTerrain(adj.x(), adj.y())->getUnit();
+                            if (pAlly == nullptr || pAlly == pUnit || pAlly->getOwner() != m_pPlayer || pAlly->getHpRounded() <= 0)
+                                continue;
+                            if (needsRefuel(pAlly))
+                            {
+                                const Coordinator::MilliFunds allyCost =
+                                    Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
+                                const Coordinator::MilliFunds allyLiveCap =
+                                    (allyCost * pAlly->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
+                                totalGain += allyLiveCap / Coordinator::UNIT_HP_STEPS;
+                            }
+                        }
+                        if (totalGain > bestNet)
+                        {
+                            bestNet = totalGain;
+                            bestAction = probe;
+                        }
+                        continue;
+                    }
                     for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
                     {
                         const Coordinator::StepVector step = Coordinator::entryStep(dir);
@@ -4015,8 +4141,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                         spGameAction probe = MemoryManagement::create<GameAction>(supportId, m_pMap);
                         probe->setTarget(origin);
                         probe->setMovepath(path, moveCost);
-                        if (singleTarget)
-                            addSelectedFieldData(probe, adj);
+                        addSelectedFieldData(probe, adj);
                         if (!probe->canBePerformed() || !probe->isFinalStep())
                             continue;
 
@@ -4027,9 +4152,15 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                         Coordinator::MilliFunds gain = 0;
                         if (supportId == QLatin1String(ACTION_SUPPORTSINGLE_FREEREPAIR))
                         {
-                            const std::int32_t healSteps = std::min<std::int32_t>(
-                                1, std::max<std::int32_t>(0, Coordinator::UNIT_HP_STEPS - pAlly->getHpRounded()));
-                            gain = (allyCost * healSteps) / Coordinator::UNIT_HP_STEPS;
+                            // Native free repair adds +1.0 to real HP (clamped to 10.0) and refills fuel/ammo.
+                            const double missingRealHp = std::max(
+                                0.0, static_cast<double>(Coordinator::UNIT_HP_STEPS) - pAlly->getHp());
+                            const double healRealHp = std::min(1.0, missingRealHp);
+                            gain = static_cast<Coordinator::MilliFunds>(std::llround(
+                                static_cast<double>(allyCost) * healRealHp /
+                                static_cast<double>(Coordinator::UNIT_HP_STEPS)));
+                            if (needsRefuel(pAlly))
+                                gain += allyLiveCap / Coordinator::UNIT_HP_STEPS;
                         }
                         else if (supportId == QLatin1String(ACTION_SUPPORTSINGLE_REPAIR))
                         {
@@ -4052,8 +4183,6 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                             bestNet = gain;
                             bestAction = probe;
                         }
-                        if (!singleTarget)
-                            break;
                     }
                 }
             };
@@ -4860,6 +4989,10 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                         continue;
                     spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, pVictimOwner, false, m_pMap);
                     if (victimProbe.get() == nullptr)
+                        continue;
+                    // A vanished stealth-capable enemy (e.g. diving Sub) is already tracked in m_stealthMemory; never synthesize a second Sub.
+                    if (victimProbe->getActionList().contains(QLatin1String(ACTION_STEALTH)) ||
+                        m_stealthMemory.contains(prev.engineUnitId))
                         continue;
                     if (explainedByHostileAt(*pVictimOwner, *victimProbe, prev.tile))
                         continue;

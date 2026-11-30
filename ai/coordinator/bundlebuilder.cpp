@@ -1274,6 +1274,46 @@ namespace
             }
         }
 
+        // Shared helpers for loaded (2) and conditional (2b) ACTION_UNLOAD drop discovery.
+        std::map<QString, bool> unloadTerrainCache;
+        const auto canUnloadOnTerrain = [&](Terrain* pT) -> bool {
+            if (pT == nullptr)
+            {
+                return false;
+            }
+            const QString tid = pT->getID();
+            if (const auto it = unloadTerrainCache.find(tid); it != unloadTerrainCache.end())
+            {
+                return it->second;
+            }
+            Interpreter* pInterp = Interpreter::getInstance();
+            bool ok = true;
+            if (pInterp != nullptr)
+            {
+                QJSValueList args({JsThis::getJsThis(actor.pUnit),
+                                   JsThis::getJsThis(pT),
+                                   GameMap::getMapJsThis(&m_context.map)});
+                const QJSValue ret = pInterp->doFunction(
+                    QLatin1String(CoreAI::ACTION_UNLOAD), QStringLiteral("isUnloadTerrain"), args);
+                if (ret.isBool())
+                {
+                    ok = ret.toBool();
+                }
+            }
+            unloadTerrainCache.emplace(tid, ok);
+            return ok;
+        };
+        const auto isUnloadDropBlocked = [&](Unit* pAdjUnit, Unit* pExtraIgnored) -> bool {
+            if (pAdjUnit == nullptr || pAdjUnit == actor.pUnit || pAdjUnit == pExtraIgnored ||
+                pAdjUnit->isStealthed(&m_context.player))
+            {
+                return false;
+            }
+            // Movable friendly allies can vacate the drop tile before the transport unloads.
+            return !(pAdjUnit->getOwner() == &m_context.player && !pAdjUnit->getHasMoved() &&
+                     pAdjUnit->getAiMode() == GameEnums::GameAi_Normal);
+        };
+
         // 2. ACTION_UNLOAD for loaded transports reaching legal drop tiles.
         const qint32 loadedCount = actor.pUnit->getLoadedUnitCount();
         if (loadedCount > 0 && actionList.contains(QLatin1String(CoreAI::ACTION_UNLOAD)))
@@ -1298,6 +1338,7 @@ namespace
                     TilePoint adj{Coordinator::INVALID_TILE};
                 };
                 std::vector<LegalDrop> legalDrops;
+                bool hasImmediatelyFreeDrop = false;
                 for (qint32 slot = 0; slot < loadedCount; ++slot)
                 {
                     Unit* pCargo = actor.pUnit->getLoadedUnit(slot);
@@ -1332,8 +1373,7 @@ namespace
                             continue;
                         }
                         Unit* pAdjUnit = pAdjTerrain->getUnit();
-                        if (pAdjUnit != nullptr && pAdjUnit != actor.pUnit &&
-                            !pAdjUnit->isStealthed(&m_context.player))
+                        if (isUnloadDropBlocked(pAdjUnit, nullptr))
                         {
                             continue;
                         }
@@ -1342,6 +1382,11 @@ namespace
                         {
                             continue;
                         }
+                        if (pAdjUnit == nullptr || pAdjUnit == actor.pUnit ||
+                            pAdjUnit->isStealthed(&m_context.player))
+                        {
+                            hasImmediatelyFreeDrop = true;
+                        }
                         legalDrops.push_back(LegalDrop{slot, cargoKi, cargoHp, cargoCost, adj});
                     }
                 }
@@ -1349,13 +1394,24 @@ namespace
                 {
                     continue;
                 }
-                spGameAction pUnloadAction =
-                    MemoryManagement::create<GameAction>(CoreAI::ACTION_UNLOAD, &m_context.map);
-                pUnloadAction->setTarget(QPoint(actor.tile.x, actor.tile.y));
-                pUnloadAction->setMovepath(option.enginePath, option.costs);
-                if (!pUnloadAction->canBePerformed(CoreAI::ACTION_UNLOAD, EMPTY_FIELD_ACTION, &m_context.player))
+                if (hasImmediatelyFreeDrop)
                 {
-                    continue;
+                    spGameAction pUnloadAction =
+                        MemoryManagement::create<GameAction>(CoreAI::ACTION_UNLOAD, &m_context.map);
+                    pUnloadAction->setTarget(QPoint(actor.tile.x, actor.tile.y));
+                    pUnloadAction->setMovepath(option.enginePath, option.costs);
+                    if (!pUnloadAction->canBePerformed(CoreAI::ACTION_UNLOAD, EMPTY_FIELD_ACTION, &m_context.player))
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    Terrain* pDestTerrain = m_context.map.getTerrain(option.destination.x, option.destination.y);
+                    if (!canUnloadOnTerrain(pDestTerrain))
+                    {
+                        continue;
+                    }
                 }
                 for (const LegalDrop & drop : legalDrops)
                 {
@@ -1382,34 +1438,6 @@ namespace
         if (loadingPlace > loadedCount && actionList.contains(QLatin1String(CoreAI::ACTION_UNLOAD)))
         {
             const QStringList allowedCargo = actor.pUnit->getTransportUnits();
-            std::map<QString, bool> unloadTerrainCache;
-            const auto canUnloadOnTerrain = [&](Terrain* pT) -> bool {
-                if (pT == nullptr)
-                {
-                    return false;
-                }
-                const QString tid = pT->getID();
-                if (const auto it = unloadTerrainCache.find(tid); it != unloadTerrainCache.end())
-                {
-                    return it->second;
-                }
-                Interpreter* pInterp = Interpreter::getInstance();
-                bool ok = true;
-                if (pInterp != nullptr)
-                {
-                    QJSValueList args({JsThis::getJsThis(actor.pUnit),
-                                       JsThis::getJsThis(pT),
-                                       GameMap::getMapJsThis(&m_context.map)});
-                    const QJSValue ret = pInterp->doFunction(
-                        QLatin1String(CoreAI::ACTION_UNLOAD), QStringLiteral("isUnloadTerrain"), args);
-                    if (ret.isBool())
-                    {
-                        ok = ret.toBool();
-                    }
-                }
-                unloadTerrainCache.emplace(tid, ok);
-                return ok;
-            };
             const auto & kUnits = m_context.knowledge.units();
             const qint32 actorOwnerId = m_context.player.getPlayerID();
             for (std::size_t pKi = 0; pKi < kUnits.size(); ++pKi)
@@ -1496,8 +1524,7 @@ namespace
                             continue;
                         }
                         Unit* pAdjUnit = pAdjTerrain->getUnit();
-                        if (pAdjUnit != nullptr && pAdjUnit != actor.pUnit && pAdjUnit != pPass &&
-                            !pAdjUnit->isStealthed(&m_context.player))
+                        if (isUnloadDropBlocked(pAdjUnit, pPass))
                         {
                             continue;
                         }
