@@ -358,6 +358,10 @@ namespace Coordinator
 
         int gridMinStepCost(int effGrid) const;
 
+        int mapProdGridToLocalGrid(int prodGridId) const;
+
+        int projectedSpawnAttackRingCost(int localGrid, TilePoint from, TilePoint target, int minR, int maxR) const;
+
         const std::vector<std::int32_t> * reverseTileDistField(int effGrid, TilePoint goal, bool allowAdjacent) const;
 
         const std::vector<std::int32_t> * reverseRingDistField(int effGrid, TilePoint target, int effMin, int effMax) const;

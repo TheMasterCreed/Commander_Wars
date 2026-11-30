@@ -810,6 +810,33 @@ namespace Coordinator
                 ? (enemyFactoryMask[gridCell(t)] != 0)
                 : (std::ranges::find(enemyFactories, t) != enemyFactories.end());
         };
+        bool hasActiveHazard = false;
+        std::vector<std::uint8_t> activeHazardMask;
+        std::vector<TilePoint> offGridHazards;
+        for (const auto & bt : local.breakableTerrains)
+        {
+            if (!bt.hazardActiveE0 || bt.hazardDamageSteps <= 0 || bt.hazardTiles.empty())
+                continue;
+            if (!hasActiveHazard)
+            {
+                hasActiveHazard = true;
+                activeHazardMask.assign(gridCells, 0);
+            }
+            for (const TilePoint ht : bt.hazardTiles)
+            {
+                if (onSearchGrid(ht))
+                    activeHazardMask[gridCell(ht)] = 1;
+                else
+                    offGridHazards.push_back(ht);
+            }
+        }
+        const auto isActiveHazardTile = [&](TilePoint t) -> bool {
+            if (!hasActiveHazard)
+                return false;
+            return onSearchGrid(t)
+                ? (activeHazardMask[gridCell(t)] != 0)
+                : (std::ranges::find(offGridHazards, t) != offGridHazards.end());
+        };
         std::vector<std::uint32_t> capturableDestStamp(gridCells, 0);
         std::uint32_t curCapStamp = 0;
 
@@ -849,9 +876,10 @@ namespace Coordinator
                 continue;
             }
             const bool exposedNow = curOpt >= 0 && curOpt < static_cast<int>(member.candidates.size()) &&
-                member.candidates[static_cast<std::size_t>(curOpt)].source.replyFacts &&
-                member.candidates[static_cast<std::size_t>(curOpt)].source.replyFacts->tile &&
-                !member.candidates[static_cast<std::size_t>(curOpt)].source.replyFacts->tile->shooters.empty();
+                ((member.candidates[static_cast<std::size_t>(curOpt)].source.replyFacts &&
+                  member.candidates[static_cast<std::size_t>(curOpt)].source.replyFacts->tile &&
+                  !member.candidates[static_cast<std::size_t>(curOpt)].source.replyFacts->tile->shooters.empty()) ||
+                 isActiveHazardTile(member.candidates[static_cast<std::size_t>(curOpt)].destination));
             prioBySlot[static_cast<std::size_t>(slot)] = SlotPrioKey{exposedNow ? 1 : 2, unarmedOrder, -cost};
         }
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
@@ -1219,7 +1247,8 @@ namespace Coordinator
             safePositionals.reserve(positionals.size());
             for (const int opt : positionals)
             {
-                if (isSafeCand(member.candidates[static_cast<std::size_t>(opt)]))
+                const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                if (isSafeCand(c) && !isActiveHazardTile(c.destination))
                     safePositionals.push_back(opt);
                 else
                     exposedPositionals.push_back(opt);
@@ -1711,6 +1740,30 @@ namespace Coordinator
                 }
                 if (bestFactoryOpt != NO_CANDIDATE)
                     addOpt(bestFactoryOpt);
+            }
+            if (hasActiveHazard)
+            {
+                const bool curInHazard = currentOpt >= 0 &&
+                    currentOpt < static_cast<int>(member.candidates.size()) &&
+                    isActiveHazardTile(member.candidates[static_cast<std::size_t>(currentOpt)].destination);
+                if (curInHazard)
+                {
+                    if (!safePositionals.empty())
+                    {
+                        addOpt(safePositionals.front());
+                    }
+                    else
+                    {
+                        for (const int opt : exposedPositionals)
+                        {
+                            if (!isActiveHazardTile(member.candidates[static_cast<std::size_t>(opt)].destination))
+                            {
+                                addOpt(opt);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             // Balance safe retreat/staging tiles with low-exposure and forward/firing-ring exposed tiles.
             const std::size_t safeKeep = (member.stockRow == NO_STOCK_ROW && maxPositional > 1 && !exposedPositionals.empty())

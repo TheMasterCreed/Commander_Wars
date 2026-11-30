@@ -199,6 +199,9 @@ namespace Coordinator
     constexpr std::int32_t MAP_HORIZON_CAPPER_SPEED = 3;
     constexpr std::int32_t MAP_HORIZON_CAPTURE_TURNS = 2;
     constexpr std::int32_t MAX_MAP_REACH_HORIZON = 40;
+    constexpr std::int32_t COORDINATED_HORIZON_AUTO = 0;
+    constexpr std::int32_t MIN_CONFIGURED_HORIZON = 4;
+    constexpr std::int32_t MAX_CONFIGURED_HORIZON = 20;
 
     constexpr std::int32_t resolveHorizon(std::int32_t remainingTurnLimit)
     {
@@ -226,6 +229,24 @@ namespace Coordinator
             return remainingTurnLimit < reach ? remainingTurnLimit : reach;
         }
         return reach;
+    }
+
+    constexpr std::int32_t resolveConfiguredHorizon(std::int32_t mapWidth, std::int32_t mapHeight,
+                                                    std::int32_t remainingTurnLimit,
+                                                    std::int32_t configuredHorizon)
+    {
+        if (configuredHorizon <= COORDINATED_HORIZON_AUTO)
+        {
+            return resolveMapHorizon(mapWidth, mapHeight, remainingTurnLimit);
+        }
+        const std::int32_t clamped = configuredHorizon < MIN_CONFIGURED_HORIZON
+            ? MIN_CONFIGURED_HORIZON
+            : (configuredHorizon > MAX_CONFIGURED_HORIZON ? MAX_CONFIGURED_HORIZON : configuredHorizon);
+        if (remainingTurnLimit >= 0)
+        {
+            return remainingTurnLimit < clamped ? remainingTurnLimit : clamped;
+        }
+        return clamped;
     }
 
     // Anchors property payback to P = 10 turns when H_map > 10 while keeping strict urgency across [0, H_map).

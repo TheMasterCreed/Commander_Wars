@@ -172,6 +172,37 @@ var OptionMenu =
     {
         return [qsTr("None"), qsTr("All"), qsTr("Own"), qsTr("Ally"), qsTr("Enemy")];
     },
+    COORDINATED_HORIZON_MIN : 4,
+    COORDINATED_HORIZON_MAX : 20,
+    getCoordinatedHorizonModes : function()
+    {
+        var modes = [qsTr("Auto")];
+        for (var h = OptionMenu.COORDINATED_HORIZON_MIN; h <= OptionMenu.COORDINATED_HORIZON_MAX; ++h)
+        {
+            modes.push(h.toString());
+        }
+        return modes;
+    },
+    getCoordinatedHorizonIndex : function()
+    {
+        var cur = settings.getCoordinatedHorizon();
+        if (cur < OptionMenu.COORDINATED_HORIZON_MIN || cur > OptionMenu.COORDINATED_HORIZON_MAX)
+        {
+            return 0;
+        }
+        return cur - OptionMenu.COORDINATED_HORIZON_MIN + 1;
+    },
+    setCoordinatedHorizonIndex : function(idx)
+    {
+        if (idx <= 0)
+        {
+            settings.setCoordinatedHorizon(0);
+        }
+        else
+        {
+            settings.setCoordinatedHorizon(OptionMenu.COORDINATED_HORIZON_MIN + idx - 1);
+        }
+    },
     getBattleAnimationTypes : function()
     {
         return [qsTr("Detailed"), qsTr("Overworld"), qsTr("Detailed Fullscreen"), qsTr("Detailed Transparent"), qsTr("Fullscreen Transparent")];

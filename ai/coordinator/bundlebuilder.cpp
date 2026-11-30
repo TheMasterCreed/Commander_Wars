@@ -19,6 +19,7 @@
 #include "coreengine/gameconsole.h"
 #include "coreengine/interpreter.h"
 #include "coreengine/memorymanagement.h"
+#include "coreengine/settings.h"
 
 #include "game/building.h"
 #include "game/co.h"
@@ -1943,8 +1944,11 @@ namespace Coordinator
 
     ValuationContext makeValuationContext(GameMap & map)
     {
-        return ValuationContext{resolveMapHorizon(
-            map.getMapWidth(), map.getMapHeight(), resolveRemainingTurnLimit(map))};
+        const Settings * pSettings = Settings::getInstance();
+        const std::int32_t configuredHorizon =
+            pSettings != nullptr ? pSettings->getCoordinatedHorizon() : COORDINATED_HORIZON_AUTO;
+        return ValuationContext{resolveConfiguredHorizon(
+            map.getMapWidth(), map.getMapHeight(), resolveRemainingTurnLimit(map), configuredHorizon)};
     }
 
     std::vector<CandidateBundle> buildCandidateBundles(const BundleBuildContext & context, std::int32_t actorUnitIndex,

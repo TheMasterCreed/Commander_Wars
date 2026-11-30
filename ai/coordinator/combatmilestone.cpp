@@ -14,20 +14,23 @@
 #include <QCryptographicHash>
 #include <QScopeGuard>
 #include <QJsonDocument>
+#include "coreengine/settings.h"
+#include "game/gameaction.h"
 #ifdef COW_COORDINATED_REFINEMENT_TESTING
 #include <QFile>
 #include <QSaveFile>
 #include "ai/coordinator/pairdiscoverycheckpoint.h"
-#include "coreengine/settings.h"
 #endif
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include <unordered_set>
 #include <numeric>
 #include <string_view>
 
 #include "ai/coordinator/battlefieldknowledge.h"
+#include "ai/coordinator/bundlebuilder.h"
 #include "ai/coordinator/combatreferencerepair.h"
 #include "ai/coordinator/bundleassignment.h"
 #include "ai/coordinator/decisiontrace.h"
@@ -605,6 +608,9 @@ namespace
         }
         const MilliFunds avgFriendlyCost = friendlyCapCount > 0 ? totalFriendlyCap / friendlyCapCount : 0;
         const MilliFunds avgEnemyCost = enemyCapCount > 0 ? totalEnemyCap / enemyCapCount : 0;
+        const std::int32_t horizonTurns = std::max<std::int32_t>(1, makeValuationContext(map).horizonTurns);
+        const bool specialDestruction = map.getGameRules() != nullptr && map.getGameRules()->getSpecialDestruction();
+        std::unordered_set<const Building *> seenBuildings;
         for (int y = 0; y < terrain->height; ++y)
         {
             for (int x = 0; x < terrain->width; ++x)
@@ -613,11 +619,37 @@ namespace
                 if (pT == nullptr)
                     continue;
                 Building * pB = pT->getBuilding();
+                if (pB != nullptr && !seenBuildings.insert(pB).second)
+                    continue;
                 const bool enemyOrNeutralBld = pB != nullptr &&
                     (pB->getOwner() == nullptr ||
                      knowledge.relation(pB->getOwner()->getPlayerID()) == Relation::Enemy);
                 const bool breakableTerrain = pB == nullptr && pT->getHp() > 0;
                 const bool breakableBld = enemyOrNeutralBld && pB->getHp() > 0;
+                TilePoint targetTile{x, y};
+                if (pB != nullptr)
+                {
+                    const qint32 bx = pB->Building::getX();
+                    const qint32 by = pB->Building::getY();
+                    targetTile = {bx, by};
+                    if (breakableBld)
+                    {
+                        const qint32 bw = std::max<qint32>(1, pB->getBuildingWidth());
+                        const qint32 bh = std::max<qint32>(1, pB->getBuildingHeigth());
+                        bool foundWeakSpot = false;
+                        for (qint32 fy = by - bh + 1; fy <= by && !foundWeakSpot; ++fy)
+                        {
+                            for (qint32 fx = bx - bw + 1; fx <= bx && !foundWeakSpot; ++fx)
+                            {
+                                if (map.onMap(fx, fy) && pB->getIsAttackable(fx, fy))
+                                {
+                                    targetTile = {fx, fy};
+                                    foundWeakSpot = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 std::vector<TilePoint> hazardTiles;
                 std::int32_t hazardDmgSteps = 0;
                 bool hazardSingleTarget = true;
@@ -625,34 +657,82 @@ namespace
                 MilliFunds directWeaponStake = 0;
                 if (enemyOrNeutralBld)
                 {
+                    const qint32 bx = pB->Building::getX();
+                    const qint32 by = pB->Building::getY();
                     spQmlVectorPoint pFields(pB->getActionTargetFields());
                     if (pFields.get() != nullptr && pFields->size() > 0)
                     {
                         const QPoint offset = pB->getActionTargetOffset();
                         for (const QPoint & pt : pFields->getVector())
                         {
-                            const int tx = x + offset.x() + pt.x();
-                            const int ty = y + offset.y() + pt.y();
+                            const int tx = bx + offset.x() + pt.x();
+                            const int ty = by + offset.y() + pt.y();
                             if (map.onMap(tx, ty))
                                 hazardTiles.push_back(TilePoint{tx, ty});
                         }
                         const qreal rawDmg = pB->getDamage(pSampleFriendly);
                         const QStringList actions = pB->getActionList();
-                        const bool isSingleCannon = actions.contains(QStringLiteral("ACTION_CANNON_FIRE"));
-                        hazardSingleTarget = isSingleCannon;
-                        const qint32 fireCd = pB->getFireCount();
+                        const QStringList allowedActions = map.getGameRules() != nullptr
+                            ? map.getGameRules()->getAllowedActions()
+                            : QStringList{};
+                        bool anyWeaponAction = false;
+                        bool anyFieldWeapon = false;
+                        bool anyReadyE0 = false;
+                        const qint32 savedFire = pB->getFireCount();
+                        for (const QString & actId : actions)
+                        {
+                            if (actId.isEmpty() || actId == QLatin1String(CoreAI::ACTION_BUILD_UNITS))
+                                continue;
+                            if (!allowedActions.isEmpty() && !allowedActions.contains(actId))
+                                continue;
+                            spGameAction pProbe = MemoryManagement::create<GameAction>(actId, &map);
+                            pProbe->setTarget(QPoint(bx, by));
+                            if (!pProbe->isFinalStep() && pProbe->getStepInputType() == QStringLiteral("FIELD"))
+                            {
+                                // Single-target cannons reset fireCount to 1 at enemy startOfTurn, so they fire every E0.
+                                anyWeaponAction = true;
+                                anyFieldWeapon = true;
+                                anyReadyE0 = (pB->getOwner() != nullptr);
+                                break;
+                            }
+                            if (pProbe->isFinalStep())
+                            {
+                                anyWeaponAction = true;
+                                if (pB->getOwner() != nullptr)
+                                {
+                                    // emptyField=true bypasses current-player ownership check so we can probe enemy fireCount rules.
+                                    pB->setFireCount(1);
+                                    const bool firesEveryTurn = pProbe->canBePerformed(actId, true, pB->getOwner());
+                                    if (firesEveryTurn)
+                                    {
+                                        anyReadyE0 = true;
+                                    }
+                                    else
+                                    {
+                                        pB->setFireCount(savedFire + 1);
+                                        if (pProbe->canBePerformed(actId, true, pB->getOwner()))
+                                            anyReadyE0 = true;
+                                    }
+                                    pB->setFireCount(savedFire);
+                                }
+                            }
+                        }
+                        hazardSingleTarget = anyFieldWeapon || !anyWeaponAction;
                         const bool targetsUs = pB->getOwner() != nullptr ||
                             pB->getBuildingTargets() != GameEnums::BuildingTarget_Own;
                         if (rawDmg > 0.0 && targetsUs)
                         {
                             hazardDmgSteps = std::clamp<std::int32_t>(
                                 static_cast<std::int32_t>(std::llround(rawDmg)), 1, UNIT_HP_STEPS);
-                            hazardActiveE0 = (fireCd == 0);
+                            hazardActiveE0 = anyWeaponAction ? anyReadyE0 : (savedFire > 0);
                             if (breakableBld && avgFriendlyCost > 0)
                             {
-                                const MilliFunds perShot = bookDamage(avgFriendlyCost, hazardDmgSteps);
+                                const std::int32_t effSteps = specialDestruction
+                                    ? hazardDmgSteps
+                                    : std::min(hazardDmgSteps, UNIT_HP_STEPS - 1);
+                                const MilliFunds perShot = bookDamage(avgFriendlyCost, effSteps);
                                 const std::int32_t aoeScale = hazardSingleTarget ? 1 : 2;
-                                const MilliFunds horizonVal = perShot * aoeScale * DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+                                const MilliFunds horizonVal = perShot * aoeScale * horizonTurns;
                                 directWeaponStake = totalFriendlyCap > 0
                                     ? std::min(totalFriendlyCap, horizonVal)
                                     : horizonVal;
@@ -664,22 +744,22 @@ namespace
                                 static_cast<std::int32_t>(std::llround(-rawDmg)), 1, UNIT_HP_STEPS);
                             const MilliFunds perTurnHeal = bookDamage(avgEnemyCost, healSteps);
                             directWeaponStake = std::min(
-                                totalEnemyCap > 0 ? totalEnemyCap : perTurnHeal * DEFAULT_ECONOMIC_RELEVANCE_HORIZON,
-                                perTurnHeal * DEFAULT_ECONOMIC_RELEVANCE_HORIZON);
+                                totalEnemyCap > 0 ? totalEnemyCap : perTurnHeal * horizonTurns,
+                                perTurnHeal * horizonTurns);
                         }
                     }
                     if (breakableBld && pB->isProductionBuilding() && pB->getOwner() != nullptr)
                     {
                         const MilliFunds prodStake =
                             toMilliFunds(std::max<qint32>(0, pB->getOwner()->calcIncome())) *
-                            DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+                            horizonTurns;
                         directWeaponStake = std::max(directWeaponStake, prodStake);
                     }
                 }
                 if (!breakableTerrain && !breakableBld && !(hazardActiveE0 && hazardDmgSteps > 0 && !hazardTiles.empty()))
                     continue;
                 BreakableTerrainTile bt;
-                bt.tile = {x, y};
+                bt.tile = targetTile;
                 const qint32 rawHp = breakableBld ? pB->getHp() : (breakableTerrain ? pT->getHp() : 0);
                 if (rawHp > 0)
                 {
@@ -3323,9 +3403,7 @@ namespace Coordinator
 {
     namespace
     {
-        static constexpr std::size_t UNIFIED_FULL_BUDGET_MAX_UNITS = 50;
         static constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
-        static constexpr std::int64_t UNIFIED_OVER_CAP_WORK_BUDGET = 15'000'000;
 
         std::size_t countOwnedLiveUnits(const BattlefieldKnowledge & knowledge)
         {
@@ -3341,14 +3419,9 @@ namespace Coordinator
         std::int64_t unifiedDynamicWorkBudget(std::size_t ownedUnits, std::size_t actorCount,
                                               std::int64_t replayTariff, std::int64_t allowance)
         {
-            if (ownedUnits > UNIFIED_FULL_BUDGET_MAX_UNITS)
-            {
-                const std::int64_t cliffEvalWork =
-                    replayTariff * static_cast<std::int64_t>(UNIFIED_LARGE_ARMY_MAX_EVALS);
-                return std::max<std::int64_t>(UNIFIED_OVER_CAP_WORK_BUDGET, cliffEvalWork);
-            }
+            const std::size_t effectiveCount = std::max(ownedUnits, actorCount);
             const std::int64_t evalScaledWork =
-                replayTariff * static_cast<std::int64_t>(unifiedDynamicEvalBudget(static_cast<int>(actorCount)));
+                replayTariff * static_cast<std::int64_t>(unifiedDynamicEvalBudget(static_cast<int>(effectiveCount)));
             return std::max({std::max<std::int64_t>(allowance, 0), UNIFIED_FULL_SEARCH_WORK_BUDGET, evalScaledWork});
         }
     }

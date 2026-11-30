@@ -138,6 +138,16 @@ private:
         qint32 hpRounded{0};
         bool lowFuel{false};
     };
+    struct PreviousEnemyUnitSnapshot
+    {
+        qint32 engineUnitId{Coordinator::NO_UNIT};
+        QString unitId;
+        qint32 ownerId{Coordinator::NO_OWNER};
+        Coordinator::TilePoint tile{Coordinator::INVALID_TILE};
+        qint32 hpRounded{0};
+        qint32 movementPoints{0};
+        bool lowFuel{false};
+    };
     struct StealthMemoryEntry
     {
         qint32 engineUnitId{Coordinator::NO_UNIT};
@@ -156,6 +166,7 @@ private:
     std::map<qint32, StealthMemoryEntry> m_stealthMemory;
     std::set<qint32> m_visibleEnemyUnitIdsAtPlanStart;
     std::vector<PreviousFriendlyUnitSnapshot> m_prevEndOfTurnFriendlies;
+    std::vector<PreviousEnemyUnitSnapshot> m_prevEndOfTurnVisibleEnemies;
     qint32 m_prevEndOfTurnDay{-1};
     qint32 m_nextSyntheticStealthId{SYNTHETIC_STEALTH_UNIT_ID_START};
 

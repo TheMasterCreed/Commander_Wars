@@ -1,5 +1,6 @@
 #include "3rd_party/oxygine-framework/oxygine/actor/Stage.h"
 
+#include <algorithm>
 #include <QSettings>
 #include <QTranslator>
 #include <QLocale>
@@ -244,6 +245,23 @@ bool Settings::getCoordinatedAiStockControl()
 void Settings::setCoordinatedAiStockControl(bool newCoordinatedAiStockControl)
 {
     m_coordinatedAiStockControl = newCoordinatedAiStockControl;
+}
+
+qint32 Settings::getCoordinatedHorizon() const
+{
+    return m_coordinatedHorizon;
+}
+
+void Settings::setCoordinatedHorizon(qint32 newCoordinatedHorizon)
+{
+    if (newCoordinatedHorizon <= COORDINATED_HORIZON_AUTO)
+    {
+        m_coordinatedHorizon = COORDINATED_HORIZON_AUTO;
+    }
+    else
+    {
+        m_coordinatedHorizon = std::clamp(newCoordinatedHorizon, COORDINATED_HORIZON_MIN, COORDINATED_HORIZON_MAX);
+    }
 }
 
 bool Settings::getAutomaticUpdates()
@@ -1573,6 +1591,7 @@ void Settings::setup()
             MemoryManagement::create<Value<QString>>("Game", "AiPipeUuid", &m_pipeUuid, "", "", ""),
             MemoryManagement::create<Value<bool>>("Game", "UseAiProcess", &m_spawnAiProcess, false, false, true),
             MemoryManagement::create<Value<bool>>("Game", "CoordinatedAiStockControl", &m_coordinatedAiStockControl, false, false, true),
+            MemoryManagement::create<Value<qint32>>("Game", "CoordinatedHorizon", &m_coordinatedHorizon, COORDINATED_HORIZON_AUTO, COORDINATED_HORIZON_AUTO, COORDINATED_HORIZON_MAX),
             MemoryManagement::create<Value<qint32>>("Game", "DebounceTime", &m_debounceTimeMs, 20, 0, std::numeric_limits<qint32>::max()),
 
             // network

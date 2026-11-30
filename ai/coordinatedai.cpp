@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 #include <QCoreApplication>
@@ -3231,17 +3232,11 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
     {
         return false;
     }
-    static const QString ACTION_CANNON_FIRE_ID = QStringLiteral("ACTION_CANNON_FIRE");
-    static const QString ACTION_LASER_FIRE_ID = QStringLiteral("ACTION_LASER_FIRE");
-    static const QString ACTION_DEATHRAY_FIRE_ID = QStringLiteral("ACTION_DEATHRAY_FIRE");
-    static const QString ACTION_TALON_GUN_ID = QStringLiteral("ACTION_TALON_GUN");
-    static const QString ACTION_CRYSTALL_HEAL_ID = QStringLiteral("ACTION_CRYSTALL_HEAL");
-    static const QString ACTION_NEST_LASER_ID = QStringLiteral("ACTION_NEST_LASER");
-    static const QString ACTION_NEST_MORTAR_ID = QStringLiteral("ACTION_NEST_MORTAR");
 
     const qint32 width = m_pMap->getMapWidth();
     const qint32 height = m_pMap->getMapHeight();
     std::vector<Coordinator::SpecialActionUnit> boardUnits;
+    Unit* pSampleFriendly = nullptr;
     for (qint32 y = 0; y < height; ++y)
     {
         for (qint32 x = 0; x < width; ++x)
@@ -3252,11 +3247,20 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
             {
                 continue;
             }
+            const bool isEnemy = m_pPlayer->isEnemyUnit(pUnit);
+            if (isEnemy && !m_pPlayer->getFieldVisible(x, y))
+            {
+                continue;
+            }
+            if (!isEnemy && pSampleFriendly == nullptr)
+            {
+                pSampleFriendly = pUnit;
+            }
             boardUnits.push_back(Coordinator::SpecialActionUnit{
                 .tile = Coordinator::TilePoint{x, y},
                 .replacementCost = Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts())),
                 .hpSteps = pUnit->getHpRounded(),
-                .isEnemy = m_pPlayer->isEnemyUnit(pUnit),
+                .isEnemy = isEnemy,
                 .hasMoved = pUnit->getHasMoved(),
                 .needsSupplyRefill = needsRefuel(pUnit),
                 .engineUnitId = pUnit->getUniqueID(),
@@ -3266,6 +3270,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
 
     const GameRules* pRules = m_pMap->getGameRules();
     const bool specialDestruction = pRules != nullptr && pRules->getSpecialDestruction();
+    Interpreter* pInterpreter = Interpreter::getInstance();
     spQmlVectorBuilding pBuildings = m_pPlayer->getSpBuildings();
     std::optional<Coordinator::UnifiedProductionModel> cachedProdModel;
     const auto ensureProdModel = [&]() -> const Coordinator::UnifiedProductionModel & {
@@ -3373,7 +3378,8 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                 continue;
             }
 
-            if (actionId == ACTION_CANNON_FIRE_ID)
+            // Generic single-target field-selection building weapon (Black Cannon, Mini Cannon, modded cannons).
+            if (!pAction->isFinalStep() && pAction->getStepInputType() == QStringLiteral("FIELD"))
             {
                 spMarkedFieldData pData = pAction->getMarkedFieldStepData();
                 if (pData.get() == nullptr)
@@ -3387,7 +3393,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                 {
                     for (const QPoint & pt : *pPoints)
                     {
-                        if (!m_pMap->onMap(pt.x(), pt.y()))
+                        if (!m_pMap->onMap(pt.x(), pt.y()) || !m_pPlayer->getFieldVisible(pt.x(), pt.y()))
                         {
                             continue;
                         }
@@ -3422,25 +3428,21 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                 continue;
             }
 
-            const bool isCrystal = (actionId == ACTION_CRYSTALL_HEAL_ID);
-            const bool isLaser = (actionId == ACTION_LASER_FIRE_ID || actionId == ACTION_NEST_LASER_ID);
-            const bool isDeathray = (actionId == ACTION_DEATHRAY_FIRE_ID);
-            const bool isTalon = (actionId == ACTION_TALON_GUN_ID);
-            const bool isNestMortar = (actionId == ACTION_NEST_MORTAR_ID);
-            if (!isCrystal && !isLaser && !isDeathray && !isTalon && !isNestMortar)
+            if (!pAction->isFinalStep())
             {
                 continue;
             }
 
-            QmlVectorPoint* pRawFields = pBuilding->getActionTargetFields();
-            if (pRawFields == nullptr)
+            // Generic instant AoE building weapon/heal (Lasers, Death Rays, Talon Gun, Crystals, Mortars, modded weapons).
+            spQmlVectorPoint pFields(pBuilding->getActionTargetFields());
+            if (pFields.get() == nullptr || pFields->size() <= 0)
             {
                 continue;
             }
-            const QPoint offset = (isLaser || isNestMortar) ? QPoint(0, 0) : pBuilding->getActionTargetOffset();
+            const QPoint offset = pBuilding->getActionTargetOffset();
             std::vector<Coordinator::TilePoint> areaTiles;
-            areaTiles.reserve(static_cast<std::size_t>(pRawFields->size()));
-            for (const QPoint & rel : pRawFields->getVector())
+            areaTiles.reserve(static_cast<std::size_t>(pFields->size()));
+            for (const QPoint & rel : pFields->getVector())
             {
                 const qint32 tx = bx + offset.x() + rel.x();
                 const qint32 ty = by + offset.y() + rel.y();
@@ -3449,9 +3451,30 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                     areaTiles.push_back(Coordinator::TilePoint{tx, ty});
                 }
             }
-            const std::int32_t dmgSteps = static_cast<std::int32_t>(std::llround(pBuilding->getDamage(nullptr)));
+            if (areaTiles.empty())
+            {
+                continue;
+            }
+            std::int32_t dmgSteps = static_cast<std::int32_t>(std::llround(pBuilding->getDamage(nullptr)));
+            if (dmgSteps == 0 && pSampleFriendly != nullptr)
+            {
+                dmgSteps = static_cast<std::int32_t>(std::llround(pBuilding->getDamage(pSampleFriendly)));
+            }
+            if (dmgSteps == 0)
+            {
+                continue;
+            }
 
-            if (isNestMortar)
+            qint32 mortarRadius = 0;
+            if (pInterpreter != nullptr)
+            {
+                const QJSValue radiusProp = pInterpreter->getGlobal(actionId).property(QStringLiteral("radius"));
+                if (radiusProp.isNumber())
+                {
+                    mortarRadius = radiusProp.toInt();
+                }
+            }
+            if (mortarRadius > 0 && dmgSteps > 0)
             {
                 Coordinator::SiloStrikeQuote bestMortar;
                 for (const Coordinator::TilePoint center : areaTiles)
@@ -3461,12 +3484,12 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                     bool hitsUnmovedFriendly = false;
                     for (const auto & unit : boardUnits)
                     {
-                        if (Coordinator::manhattanDistance(unit.tile, center) > Coordinator::UNIFIED_SILO_BLAST_RADIUS)
+                        if (Coordinator::manhattanDistance(unit.tile, center) > mortarRadius)
                         {
                             continue;
                         }
                         const Coordinator::MilliFunds delta = Coordinator::specialDamageCapitalDelta(
-                            unit.replacementCost, unit.hpSteps, std::max<std::int32_t>(0, dmgSteps), specialDestruction);
+                            unit.replacementCost, unit.hpSteps, dmgSteps, specialDestruction);
                         if (unit.isEnemy)
                         {
                             enemyLoss += delta;
@@ -3490,7 +3513,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                 }
                 const bool splashOk = allowFriendlySplash ||
                     (!bestMortar.hitsUnmovedFriendly && bestMortar.friendlyLoss == 0);
-                if (bestMortar.netValue > 0 && splashOk && pAction->isFinalStep())
+                if (bestMortar.netValue > 0 && splashOk)
                 {
                     emit sigPerformAction(pAction);
                     return true;
@@ -3499,20 +3522,12 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
             }
 
             const GameEnums::BuildingTarget mode =
-                isCrystal ? GameEnums::BuildingTarget_Own : pBuilding->getBuildingTargets();
+                dmgSteps < 0 ? GameEnums::BuildingTarget_Own : pBuilding->getBuildingTargets();
             const Coordinator::AreaBuildingActionQuote quote = Coordinator::evaluateAreaBuildingAction(
                 areaTiles, boardUnits, dmgSteps, mode, specialDestruction);
-
-            bool shouldFire = false;
-            if (isCrystal || isTalon)
-            {
-                shouldFire = quote.netValue > 0;
-            }
-            else if (isDeathray || isLaser)
-            {
-                shouldFire = quote.netValue > 0 && (allowFriendlySplash || quote.friendlyLoss == 0);
-            }
-            if (shouldFire && pAction->isFinalStep())
+            const bool friendlySafe = (dmgSteps < 0) || (mode == GameEnums::BuildingTarget_Enemy) ||
+                allowFriendlySplash || (quote.friendlyLoss == 0);
+            if (quote.netValue > 0 && friendlySafe)
             {
                 emit sigPerformAction(pAction);
                 return true;
@@ -4324,46 +4339,77 @@ spGameAction CoordinatedAi::maybeUpgradeMoveToJoinOrStealth(
 void CoordinatedAi::recordEndOfTurnFriendlies()
 {
     m_prevEndOfTurnFriendlies.clear();
+    m_prevEndOfTurnVisibleEnemies.clear();
     m_prevEndOfTurnDay = -1;
     if (m_pMap == nullptr || m_pPlayer == nullptr)
         return;
     m_prevEndOfTurnDay = m_pMap->getCurrentDay();
-    spQmlVectorUnit pUnits = m_pPlayer->getSpUnits();
-    if (pUnits.get() == nullptr)
-        return;
-    std::map<std::pair<QString, bool>, qint32> dailyFuelCache;
-    for (qint32 i = 0; i < pUnits->size(); ++i)
-    {
-        Unit * pUnit = pUnits->at(i);
-        if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
-            continue;
-        const qint32 ux = pUnit->Unit::getX();
-        const qint32 uy = pUnit->Unit::getY();
-        if (!m_pMap->onMap(ux, uy))
-            continue;
-        const qint32 fuel = pUnit->getFuel();
-        const qint32 maxFuel = pUnit->getMaxFuel();
-        qint32 dailyFuel = 0;
-        if (maxFuel > 0)
+    std::map<std::tuple<qint32, QString, bool>, qint32> dailyFuelCache;
+    const auto computeLowFuel = [&](Player & owner, Unit & unit) -> bool {
+        const qint32 fuel = unit.getFuel();
+        const qint32 maxFuel = unit.getMaxFuel();
+        if (maxFuel <= 0)
+            return false;
+        const auto key = std::tuple{owner.getPlayerID(), unit.getUnitID(), unit.getHidden()};
+        auto it = dailyFuelCache.find(key);
+        if (it == dailyFuelCache.end())
         {
-            const auto key = std::pair{pUnit->getUnitID(), pUnit->getHidden()};
-            auto it = dailyFuelCache.find(key);
-            if (it == dailyFuelCache.end())
-            {
-                const auto probed = Coordinator::probeUnitDailyFuelUpkeep(
-                    *m_pMap, *m_pPlayer, pUnit->getUnitID(), pUnit->getHidden());
-                const qint32 totalDaily = std::max<qint32>(0, probed.baseDaily + (pUnit->getHidden() ? probed.stealthExtra : 0));
-                it = dailyFuelCache.emplace(key, totalDaily).first;
-            }
-            dailyFuel = it->second;
+            const auto probed = Coordinator::probeUnitDailyFuelUpkeep(
+                *m_pMap, owner, unit.getUnitID(), unit.getHidden());
+            const qint32 totalDaily = std::max<qint32>(
+                0, probed.baseDaily + (unit.getHidden() ? probed.stealthExtra : 0));
+            it = dailyFuelCache.emplace(key, totalDaily).first;
         }
-        m_prevEndOfTurnFriendlies.push_back(PreviousFriendlyUnitSnapshot{
-            .engineUnitId = pUnit->getUniqueID(),
-            .unitId = pUnit->getUnitID(),
-            .tile = {ux, uy},
-            .hpRounded = pUnit->getHpRounded(),
-            .lowFuel = maxFuel > 0 && dailyFuel > 0 && fuel <= dailyFuel,
-        });
+        return it->second > 0 && fuel <= it->second;
+    };
+    spQmlVectorUnit pUnits = m_pPlayer->getSpUnits();
+    if (pUnits.get() != nullptr)
+    {
+        for (qint32 i = 0; i < pUnits->size(); ++i)
+        {
+            Unit * pUnit = pUnits->at(i);
+            if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
+                continue;
+            const qint32 ux = pUnit->Unit::getX();
+            const qint32 uy = pUnit->Unit::getY();
+            if (!m_pMap->onMap(ux, uy))
+                continue;
+            m_prevEndOfTurnFriendlies.push_back(PreviousFriendlyUnitSnapshot{
+                .engineUnitId = pUnit->getUniqueID(),
+                .unitId = pUnit->getUnitID(),
+                .tile = {ux, uy},
+                .hpRounded = pUnit->getHpRounded(),
+                .lowFuel = computeLowFuel(*m_pPlayer, *pUnit),
+            });
+        }
+    }
+    for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
+    {
+        Player * pOther = m_pMap->getPlayer(pid);
+        if (pOther == nullptr || pOther == m_pPlayer || pOther->getIsDefeated() || !m_pPlayer->isEnemy(pOther))
+            continue;
+        spQmlVectorUnit pEnemyUnits = pOther->getSpUnits();
+        if (pEnemyUnits.get() == nullptr)
+            continue;
+        for (qint32 i = 0; i < pEnemyUnits->size(); ++i)
+        {
+            Unit * pUnit = pEnemyUnits->at(i);
+            if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
+                continue;
+            const qint32 ux = pUnit->Unit::getX();
+            const qint32 uy = pUnit->Unit::getY();
+            if (!m_pMap->onMap(ux, uy) || !m_pPlayer->getFieldVisible(ux, uy) || pUnit->isStealthed(m_pPlayer))
+                continue;
+            m_prevEndOfTurnVisibleEnemies.push_back(PreviousEnemyUnitSnapshot{
+                .engineUnitId = pUnit->getUniqueID(),
+                .unitId = pUnit->getUnitID(),
+                .ownerId = pid,
+                .tile = {ux, uy},
+                .hpRounded = pUnit->getHpRounded(),
+                .movementPoints = std::max<qint32>(0, pUnit->getBaseMovementPoints()),
+                .lowFuel = computeLowFuel(*pOther, *pUnit),
+            });
+        }
     }
 }
 
@@ -4378,13 +4424,19 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
     struct VisibleEnemyRef
     {
         Unit * pUnit{nullptr};
+        qint32 ownerId{Coordinator::NO_OWNER};
         Coordinator::TilePoint tile{Coordinator::INVALID_TILE};
         qint32 minR{1};
         qint32 maxR{1};
+        qint32 movementPoints{0};
+        qint32 loadingPlace{0};
+        QString unitId;
     };
     std::vector<Coordinator::TilePoint> friendlyAndAlliedTiles;
     std::vector<VisibleEnemyRef> visibleEnemies;
+    std::vector<VisibleEnemyRef> allVisibleUnits;
     std::map<qint32, qint32> currentOwnHpByUid;
+    std::map<qint32, std::pair<Coordinator::TilePoint, qint32>> currentVisibleEnemyByUid;
     std::set<qint32> visibleIds;
     std::map<std::pair<qint32, QString>, Coordinator::DailyFuelUpkeep> upkeepCache;
 
@@ -4396,10 +4448,25 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         if (rel == Coordinator::Relation::Own || rel == Coordinator::Relation::Allied)
         {
             friendlyAndAlliedTiles.push_back({known.x, known.y});
-            if (rel == Coordinator::Relation::Own && m_pMap->onMap(known.x, known.y))
+            if (m_pMap->onMap(known.x, known.y))
             {
                 if (Unit * pOwn = m_pMap->getTerrain(known.x, known.y)->getUnit())
-                    currentOwnHpByUid[pOwn->getUniqueID()] = known.hpRounded;
+                {
+                    if (rel == Coordinator::Relation::Own)
+                        currentOwnHpByUid[pOwn->getUniqueID()] = known.hpRounded;
+                    const qint32 vMinR = std::max<qint32>(1, pOwn->getMinRange(QPoint(known.x, known.y)));
+                    const qint32 vMaxR = std::max<qint32>(vMinR, pOwn->getMaxRange(QPoint(known.x, known.y)));
+                    allVisibleUnits.push_back(VisibleEnemyRef{
+                        .pUnit = pOwn,
+                        .ownerId = known.ownerId,
+                        .tile = {known.x, known.y},
+                        .minR = vMinR,
+                        .maxR = vMaxR,
+                        .movementPoints = std::max<qint32>(0, pOwn->getBaseMovementPoints()),
+                        .loadingPlace = std::max<qint32>(0, pOwn->getLoadingPlace()),
+                        .unitId = known.unitId,
+                    });
+                }
             }
             continue;
         }
@@ -4412,14 +4479,21 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         const qint32 uid = pUnit->getUniqueID();
         m_visibleEnemyUnitIdsAtPlanStart.insert(uid);
         visibleIds.insert(uid);
+        currentVisibleEnemyByUid[uid] = {{known.x, known.y}, known.hpRounded};
         const qint32 vMinR = std::max<qint32>(1, pUnit->getMinRange(QPoint(known.x, known.y)));
         const qint32 vMaxR = std::max<qint32>(vMinR, pUnit->getMaxRange(QPoint(known.x, known.y)));
-        visibleEnemies.push_back(VisibleEnemyRef{
+        const VisibleEnemyRef vRef{
             .pUnit = pUnit,
+            .ownerId = known.ownerId,
             .tile = {known.x, known.y},
             .minR = vMinR,
             .maxR = vMaxR,
-        });
+            .movementPoints = std::max<qint32>(0, pUnit->getBaseMovementPoints()),
+            .loadingPlace = std::max<qint32>(0, pUnit->getLoadingPlace()),
+            .unitId = known.unitId,
+        };
+        visibleEnemies.push_back(vRef);
+        allVisibleUnits.push_back(vRef);
         if (!pUnit->getActionList().contains(QLatin1String(ACTION_STEALTH)))
             continue;
         const qint32 uType = pUnit->getUnitType();
@@ -4504,7 +4578,8 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
     }
 
     // Zero-cheating ambush inference: narrow or seed stealth belief from observed enemy-turn victims unexplained by visible enemies.
-    if (m_prevEndOfTurnDay >= 0 && currentDay == m_prevEndOfTurnDay + 1 && !m_prevEndOfTurnFriendlies.empty())
+    if (m_prevEndOfTurnDay >= 0 && currentDay == m_prevEndOfTurnDay + 1 &&
+        (!m_prevEndOfTurnFriendlies.empty() || !m_prevEndOfTurnVisibleEnemies.empty()))
     {
         Coordinator::DamageOracle ambushOracle(*m_pMap);
         std::vector<PreviousFriendlyUnitSnapshot> unexplainedVictims;
@@ -4539,17 +4614,12 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
 
         const qint32 mapW = knowledge.width();
         const qint32 mapH = knowledge.height();
-        std::vector<qint32> matchedMemoryIds;
-        for (const auto & victim : unexplainedVictims)
-        {
-            spUnit victimProbe = MemoryManagement::create<Unit>(victim.unitId, m_pPlayer, false, m_pMap);
-            if (victimProbe.get() == nullptr)
-                continue;
+        const auto collectLegalAdj = [&](Coordinator::TilePoint center) {
             std::vector<Coordinator::TilePoint> legalAdj;
             for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
             {
                 const Coordinator::StepVector sv = Coordinator::entryStep(dir);
-                const Coordinator::TilePoint adj{victim.tile.x + sv.dx, victim.tile.y + sv.dy};
+                const Coordinator::TilePoint adj{center.x + sv.dx, center.y + sv.dy};
                 if (adj.x < 0 || adj.x >= mapW || adj.y < 0 || adj.y >= mapH)
                     continue;
                 if (knowledge.unitIndexAt(adj.x, adj.y) != Coordinator::NO_UNIT)
@@ -4560,6 +4630,15 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                 if (!adjToFriendly)
                     legalAdj.push_back(adj);
             }
+            return legalAdj;
+        };
+        std::vector<qint32> matchedMemoryIds;
+        for (const auto & victim : unexplainedVictims)
+        {
+            spUnit victimProbe = MemoryManagement::create<Unit>(victim.unitId, m_pPlayer, false, m_pMap);
+            if (victimProbe.get() == nullptr)
+                continue;
+            const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAdj(victim.tile);
             if (legalAdj.empty())
                 continue;
 
@@ -4665,7 +4744,267 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                 m_stealthMemory[synthId] = std::move(bestSynth);
             }
         }
+
+        // Fog-safe FFA third-party ambush inference: narrow or seed hostile stealth belief when a visible enemy suffers an unexplained strike.
+        if (!m_prevEndOfTurnVisibleEnemies.empty())
+        {
+            const bool fogOff = m_pMap->getGameRules() != nullptr &&
+                m_pMap->getGameRules()->getFogMode() == GameEnums::Fog_Off;
+            const auto hasThirdPartyEnemy = [&](Player & victimOwner) -> bool {
+                for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
+                {
+                    if (pid == victimOwner.getPlayerID() || pid == m_pPlayer->getPlayerID())
+                        continue;
+                    if (knowledge.relation(pid) != Coordinator::Relation::Enemy)
+                        continue;
+                    Player * pThird = m_pMap->getPlayer(pid);
+                    if (pThird != nullptr && !pThird->getIsDefeated() && victimOwner.isEnemy(pThird))
+                        return true;
+                }
+                return false;
+            };
+            const auto tileVisibleWithAdj = [&](Coordinator::TilePoint center) -> bool {
+                if (fogOff)
+                    return true;
+                if (!m_pMap->onMap(center.x, center.y) || !m_pPlayer->getFieldVisible(center.x, center.y))
+                    return false;
+                for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                {
+                    const Coordinator::StepVector sv = Coordinator::entryStep(dir);
+                    const qint32 ax = center.x + sv.dx;
+                    const qint32 ay = center.y + sv.dy;
+                    if (m_pMap->onMap(ax, ay) && !m_pPlayer->getFieldVisible(ax, ay))
+                        return false;
+                }
+                return true;
+            };
+            const auto explainedByHostileAt = [&](Player & victimOwner, Unit & victimProbe,
+                                                  Coordinator::TilePoint atTile) -> bool {
+                for (const auto & vu : allVisibleUnits)
+                {
+                    if (vu.pUnit == nullptr || vu.ownerId < 0 || vu.ownerId >= m_pMap->getPlayerCount())
+                        continue;
+                    Player * pOther = m_pMap->getPlayer(vu.ownerId);
+                    if (pOther == nullptr || !victimOwner.isEnemy(pOther))
+                        continue;
+                    const qint32 d = Coordinator::manhattanDistance(vu.tile, atTile);
+                    if (d < vu.minR || d > vu.maxR)
+                        continue;
+                    if (ambushOracle.baseDamageAgainst(*vu.pUnit, victimProbe, d, vu.minR, vu.maxR) > 0.0)
+                        return true;
+                }
+                return false;
+            };
+
+            struct ThirdPartyVictim
+            {
+                PreviousEnemyUnitSnapshot prev;
+                Coordinator::TilePoint primaryTile{Coordinator::INVALID_TILE};
+                Coordinator::TilePoint fallbackTile{Coordinator::INVALID_TILE};
+            };
+            std::vector<ThirdPartyVictim> thirdPartyVictims;
+            for (const auto & prev : m_prevEndOfTurnVisibleEnemies)
+            {
+                if (prev.ownerId < 0 || prev.ownerId >= m_pMap->getPlayerCount())
+                    continue;
+                Player * pVictimOwner = m_pMap->getPlayer(prev.ownerId);
+                if (pVictimOwner == nullptr || pVictimOwner->getIsDefeated() || !hasThirdPartyEnemy(*pVictimOwner))
+                    continue;
+                const auto curIt = currentVisibleEnemyByUid.find(prev.engineUnitId);
+                const bool survived = curIt != currentVisibleEnemyByUid.end();
+                if (survived)
+                {
+                    const auto [curPos, curHp] = curIt->second;
+                    if (curHp >= prev.hpRounded)
+                        continue;
+                    if (!tileVisibleWithAdj(curPos))
+                        continue;
+                    spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, pVictimOwner, false, m_pMap);
+                    if (victimProbe.get() == nullptr)
+                        continue;
+                    if (explainedByHostileAt(*pVictimOwner, *victimProbe, curPos))
+                        continue;
+                    if (curPos != prev.tile && explainedByHostileAt(*pVictimOwner, *victimProbe, prev.tile))
+                        continue;
+                    thirdPartyVictims.push_back(ThirdPartyVictim{
+                        .prev = prev,
+                        .primaryTile = curPos,
+                        .fallbackTile = (curPos != prev.tile && tileVisibleWithAdj(prev.tile))
+                            ? prev.tile : Coordinator::INVALID_TILE,
+                    });
+                }
+                else if (fogOff && !prev.lowFuel)
+                {
+                    bool couldLoadOrJoin = false;
+                    for (const auto & vu : allVisibleUnits)
+                    {
+                        if (vu.pUnit == nullptr || vu.ownerId < 0 || vu.ownerId >= m_pMap->getPlayerCount())
+                            continue;
+                        Player * pOther = m_pMap->getPlayer(vu.ownerId);
+                        if (pOther == nullptr || pVictimOwner->isEnemy(pOther))
+                            continue;
+                        const qint32 d = Coordinator::manhattanDistance(vu.tile, prev.tile);
+                        if (vu.loadingPlace > 0 && d <= prev.movementPoints + vu.movementPoints + 1)
+                        {
+                            couldLoadOrJoin = true;
+                            break;
+                        }
+                        if (vu.ownerId == prev.ownerId && vu.unitId == prev.unitId &&
+                            prev.hpRounded < Coordinator::UNIT_HP_STEPS && d <= prev.movementPoints)
+                        {
+                            couldLoadOrJoin = true;
+                            break;
+                        }
+                    }
+                    if (couldLoadOrJoin)
+                        continue;
+                    spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, pVictimOwner, false, m_pMap);
+                    if (victimProbe.get() == nullptr)
+                        continue;
+                    if (explainedByHostileAt(*pVictimOwner, *victimProbe, prev.tile))
+                        continue;
+                    thirdPartyVictims.push_back(ThirdPartyVictim{
+                        .prev = prev,
+                        .primaryTile = prev.tile,
+                        .fallbackTile = Coordinator::INVALID_TILE,
+                    });
+                }
+            }
+
+            for (const auto & tv : thirdPartyVictims)
+            {
+                Player * pVictimOwner = m_pMap->getPlayer(tv.prev.ownerId);
+                if (pVictimOwner == nullptr)
+                    continue;
+                spUnit victimProbe = MemoryManagement::create<Unit>(tv.prev.unitId, pVictimOwner, false, m_pMap);
+                if (victimProbe.get() == nullptr)
+                    continue;
+                const auto tryNarrowAt = [&](Coordinator::TilePoint center) -> bool {
+                    if (center == Coordinator::INVALID_TILE)
+                        return false;
+                    const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAdj(center);
+                    if (legalAdj.empty())
+                        return false;
+                    for (auto & [uid, mem] : m_stealthMemory)
+                    {
+                        if (visibleIds.contains(uid) ||
+                            std::ranges::find(matchedMemoryIds, uid) != matchedMemoryIds.end())
+                            continue;
+                        if (mem.ownerId == m_pPlayer->getPlayerID() ||
+                            knowledge.relation(mem.ownerId) != Coordinator::Relation::Enemy)
+                            continue;
+                        Player * pMemOwner = (mem.ownerId >= 0 && mem.ownerId < m_pMap->getPlayerCount())
+                            ? m_pMap->getPlayer(mem.ownerId) : nullptr;
+                        if (pMemOwner == nullptr || !pVictimOwner->isEnemy(pMemOwner))
+                            continue;
+                        const auto & grid = m_mobilityFields.grid(*m_pMap, *pMemOwner, mem.unitId);
+                        std::vector<Coordinator::TilePoint> narrowed;
+                        for (const Coordinator::TilePoint adj : legalAdj)
+                        {
+                            if (std::ranges::find(mem.beliefTiles, adj) != mem.beliefTiles.end() &&
+                                grid.tileEnterable(adj.x, adj.y))
+                                narrowed.push_back(adj);
+                        }
+                        if (narrowed.empty())
+                            continue;
+                        spUnit memProbe = MemoryManagement::create<Unit>(mem.unitId, pMemOwner, false, m_pMap);
+                        if (memProbe.get() == nullptr)
+                            continue;
+                        memProbe->setHidden(true);
+                        if (ambushOracle.baseDamageAgainst(*memProbe, *victimProbe, 1, 1, 1) <= 0.0)
+                            continue;
+                        mem.beliefTiles = std::move(narrowed);
+                        mem.lastSeenDay = currentDay;
+                        mem.lastSeenTile = mem.beliefTiles.front();
+                        matchedMemoryIds.push_back(uid);
+                        return true;
+                    }
+                    return false;
+                };
+                if (tryNarrowAt(tv.primaryTile) || tryNarrowAt(tv.fallbackTile))
+                    continue;
+                if (thirdPartyVictims.size() > 2)
+                    continue;
+
+                const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAdj(tv.primaryTile);
+                if (legalAdj.empty())
+                    continue;
+                StealthMemoryEntry bestSynth;
+                bool foundSynth = false;
+                for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
+                {
+                    if (pid == m_pPlayer->getPlayerID() || pid == tv.prev.ownerId ||
+                        knowledge.relation(pid) != Coordinator::Relation::Enemy)
+                        continue;
+                    Player * pThird = m_pMap->getPlayer(pid);
+                    if (pThird == nullptr || pThird->getIsDefeated() || !pVictimOwner->isEnemy(pThird))
+                        continue;
+                    for (const QString & buildId : pThird->getBuildList())
+                    {
+                        spUnit tmplProbe = MemoryManagement::create<Unit>(buildId, pThird, false, m_pMap);
+                        if (tmplProbe.get() == nullptr ||
+                            !tmplProbe->getActionList().contains(QLatin1String(ACTION_STEALTH)))
+                            continue;
+                        tmplProbe->setHidden(true);
+                        if (ambushOracle.baseDamageAgainst(*tmplProbe, *victimProbe, 1, 1, 1) <= 0.0)
+                            continue;
+                        const auto & grid = m_mobilityFields.grid(*m_pMap, *pThird, buildId);
+                        std::vector<Coordinator::TilePoint> enterableAdj;
+                        for (const Coordinator::TilePoint adj : legalAdj)
+                        {
+                            if (grid.tileEnterable(adj.x, adj.y))
+                                enterableAdj.push_back(adj);
+                        }
+                        if (enterableAdj.empty())
+                            continue;
+                        const auto uKey = std::pair{pid, buildId};
+                        auto uIt = upkeepCache.find(uKey);
+                        if (uIt == upkeepCache.end())
+                        {
+                            const Coordinator::DailyFuelUpkeep probed =
+                                Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pThird, buildId, true);
+                            uIt = upkeepCache.emplace(uKey, probed).first;
+                        }
+                        const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
+                        const Coordinator::MilliFunds candCost =
+                            Coordinator::toMilliFunds(std::max<qint32>(0, tmplProbe->getUnitCosts()));
+                        if (!foundSynth || candCost > bestSynth.cost)
+                        {
+                            foundSynth = true;
+                            bestSynth = StealthMemoryEntry{
+                                .engineUnitId = Coordinator::NO_UNIT,
+                                .unitId = buildId,
+                                .ownerId = pid,
+                                .lastSeenTile = enterableAdj.front(),
+                                .lastSeenDay = currentDay,
+                                .lastSeenHp = Coordinator::UNIT_HP_STEPS,
+                                .lastSeenFuel = std::max<qint32>(0, tmplProbe->getMaxFuel()),
+                                .movementPoints = std::max<qint32>(0, tmplProbe->getBaseMovementPoints()),
+                                .unitType = tmplProbe->getUnitType(),
+                                .cost = candCost,
+                                .stealthDailyFuel = daily,
+                                .beliefTiles = std::move(enterableAdj),
+                            };
+                        }
+                    }
+                }
+                if (foundSynth)
+                {
+                    const qint32 synthId = m_nextSyntheticStealthId--;
+                    bestSynth.engineUnitId = synthId;
+                    m_stealthMemory[synthId] = std::move(bestSynth);
+                }
+            }
+        }
+
         m_prevEndOfTurnFriendlies.clear();
+        m_prevEndOfTurnVisibleEnemies.clear();
+        m_prevEndOfTurnDay = -1;
+    }
+    else if (m_prevEndOfTurnDay >= 0 && currentDay != m_prevEndOfTurnDay)
+    {
+        m_prevEndOfTurnFriendlies.clear();
+        m_prevEndOfTurnVisibleEnemies.clear();
         m_prevEndOfTurnDay = -1;
     }
 }

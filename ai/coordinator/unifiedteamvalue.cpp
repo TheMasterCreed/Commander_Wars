@@ -543,6 +543,7 @@ namespace Coordinator
         std::vector<int> ferryPropEnemyOccKi;
         bool anyFriendlyFerryPropEnemyOcc{false};
         std::vector<std::size_t> enemyTransportDropCells;
+        std::vector<std::size_t> friendlyTransportDropCells;
         std::vector<std::uint8_t> transportRelevantKi;
         std::vector<int> transportRelevantKiList;
         bool anyEnemyTransport{false};
@@ -626,6 +627,11 @@ namespace Coordinator
         std::vector<std::uint32_t> trClaimedEnemyNestedGen;
         std::vector<std::uint32_t> trKilledEnemyGen;
         std::vector<std::uint32_t> trFriendlyFinalGen;
+        std::vector<std::uint32_t> trEnemyFinalGen;
+        std::vector<std::uint32_t> trStandaloneCombatGen;
+        std::vector<MilliFunds> trStandaloneCombatVal;
+        std::vector<std::uint32_t> trEnemyStandaloneCombatGen;
+        std::vector<MilliFunds> trEnemyStandaloneCombatVal;
         std::vector<std::uint8_t> trClaimedProps;
         std::vector<std::uint8_t> trClaimedEnemyProps;
         std::vector<std::uint8_t> trClaimedGuarded;
@@ -668,6 +674,9 @@ namespace Coordinator
             std::vector<int> uncoveredEnemyKis;
             std::vector<double> uncoveredEnemyRemHp;
             std::vector<TilePoint> uncoveredEnemyPos;
+            std::vector<int> uncoveredProjEnemyIdx;
+            std::vector<std::uint8_t> projEnemyActiveMask;
+            std::vector<std::uint8_t> projOwnActiveMask;
         };
         LocalOvermatchSummary overmatch;
         std::uint32_t curOvermatchGen{0};
@@ -939,6 +948,11 @@ namespace Coordinator
         m_fast->trClaimedEnemyNestedGen.assign(m_unitCount, 0);
         m_fast->trKilledEnemyGen.assign(m_unitCount, 0);
         m_fast->trFriendlyFinalGen.assign(m_cellCount, 0);
+        m_fast->trEnemyFinalGen.assign(m_cellCount, 0);
+        m_fast->trStandaloneCombatGen.assign(m_unitCount, 0);
+        m_fast->trStandaloneCombatVal.assign(m_unitCount, 0);
+        m_fast->trEnemyStandaloneCombatGen.assign(m_unitCount, 0);
+        m_fast->trEnemyStandaloneCombatVal.assign(m_unitCount, 0);
         m_fast->trWinTarget.assign(m_unitCount, INVALID_TILE);
         m_fast->trWinTargetLoaded.assign(m_unitCount, 0);
         m_fast->trWinTargetGen.assign(m_unitCount, 0);
@@ -1318,6 +1332,7 @@ namespace Coordinator
                 }
             }
         }
+        precomputeTransportFerry();
         if (m_profileEnabled)
             m_profCtorNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - ctorStart).count();
@@ -1348,6 +1363,45 @@ namespace Coordinator
         if (m_fast && effGrid >= 0 && static_cast<std::size_t>(effGrid) < m_fast->gridMinStepCost.size())
             return m_fast->gridMinStepCost[static_cast<std::size_t>(effGrid)];
         return 0;
+    }
+
+    int UnifiedTeamEvaluator::mapProdGridToLocalGrid(int prodGridId) const
+    {
+        if (prodGridId < 0)
+            return -1;
+        if (!m_prodGridToLocalGrid.empty())
+            return static_cast<std::size_t>(prodGridId) < m_prodGridToLocalGrid.size()
+                ? m_prodGridToLocalGrid[static_cast<std::size_t>(prodGridId)] : -1;
+        return static_cast<std::size_t>(prodGridId) < m_local.grids.size() ? prodGridId : -1;
+    }
+
+    int UnifiedTeamEvaluator::projectedSpawnAttackRingCost(
+        int localGrid, TilePoint from, TilePoint target, int minR, int maxR) const
+    {
+        if (from == INVALID_TILE || target == INVALID_TILE ||
+            from.x < 0 || from.x >= m_local.width || from.y < 0 || from.y >= m_local.height ||
+            target.x < 0 || target.x >= m_local.width || target.y < 0 || target.y >= m_local.height)
+            return UNIFIED_UNREACHABLE_COST;
+        const int effMin = std::max(1, minR);
+        const int effMax = std::max(effMin, maxR);
+        const int manh = manhattanDistance(from, target);
+        if (manh >= effMin && manh <= effMax)
+            return 0;
+        const int effGrid = (localGrid >= 0 && static_cast<std::size_t>(localGrid) < m_local.grids.size())
+            ? localGrid : (!m_local.grids.empty() ? 0 : -1);
+        if (effGrid < 0)
+            return UNIFIED_UNREACHABLE_COST;
+        if (effMin == 1 && effMax == 1)
+            return gridTileDistance(effGrid, from, target, true);
+        const auto * distField = reverseRingDistField(effGrid, target, effMin, effMax);
+        if (distField == nullptr)
+            return UNIFIED_UNREACHABLE_COST;
+        const std::size_t fromIdx =
+            static_cast<std::size_t>(from.y) * static_cast<std::size_t>(m_local.width) +
+            static_cast<std::size_t>(from.x);
+        if (fromIdx >= distField->size() || (*distField)[fromIdx] >= std::numeric_limits<std::int32_t>::max())
+            return UNIFIED_UNREACHABLE_COST;
+        return (*distField)[fromIdx];
     }
 
     const std::vector<std::int32_t> * UnifiedTeamEvaluator::reverseTileDistField(
@@ -3560,8 +3614,15 @@ namespace Coordinator
         {
             if (const int colSlot = m_stockField.columnSlotAt(tile); colSlot != NO_STOCK_COLUMN)
             {
-                const auto col = mirroredColumn(m_stockField.enemyColumn(colSlot));
-                swing = std::max<MilliFunds>(0, incomeSwing(col.income, 1, col.ownerBefore, OwnerSign::Ours));
+                if (m_stockField.enemyOptimum() > 0)
+                {
+                    const auto col = mirroredColumn(m_stockField.enemyColumn(colSlot));
+                    swing = std::max<MilliFunds>(0, incomeSwing(col.income, 1, col.ownerBefore, OwnerSign::Ours));
+                }
+                else
+                {
+                    swing = UNIFIED_NEUTRAL_PROPERTY_INCOME;
+                }
             }
         }
         if (m_productionModel != nullptr && m_productionModel->valid() && horizon > 1)
@@ -3724,9 +3785,17 @@ namespace Coordinator
             ov.uncoveredEnemyKis.clear();
             ov.uncoveredEnemyRemHp.clear();
             ov.uncoveredEnemyPos.clear();
+            ov.uncoveredProjEnemyIdx.clear();
+            ov.projEnemyActiveMask.clear();
+            ov.projOwnActiveMask.clear();
         };
         resetOvermatch();
-        if (m_forwardEnemies.empty() || (!m_local.weapon && !m_local.weaponSlots))
+        const bool hasProjEnemySpawns = m_productionModel != nullptr && m_productionModel->valid() &&
+            !m_productionModel->projectedEnemySpawns().empty();
+        const bool hasProjOwnSpawns = m_productionModel != nullptr && m_productionModel->valid() &&
+            !m_productionModel->projectedOwnSpawns().empty();
+        if ((m_forwardEnemies.empty() && !hasProjEnemySpawns) ||
+            (!m_local.weapon && !m_local.weaponSlots && !hasProjEnemySpawns && !hasProjOwnSpawns))
             return 0;
         if (horizon <= 1)
             return 0;
@@ -3894,7 +3963,7 @@ namespace Coordinator
             const MilliFunds liveCap = combatCapitalLoss(fe.cost, hpE, 0.0);
             liveEnemies.push_back({&fe, feIdx, ePos, hpE, liveCap, firedE0, usedF1, false});
         }
-        if (liveEnemies.empty())
+        if (liveEnemies.empty() && !hasProjEnemySpawns)
             return 0;
 
         struct FriendlyForwardUnit
@@ -4574,8 +4643,9 @@ namespace Coordinator
                             }
                             else
                             {
-                                uncoveredWingmanNet = wNet;
-                                break;
+                                RelativeStockDetail::checkedAdd(uncoveredWingmanNet, wNet);
+                                if (uncoveredWingmanNet >= netTradeMilli)
+                                    break;
                             }
                         }
                         netTradeMilli -= uncoveredWingmanNet;
@@ -4601,13 +4671,223 @@ namespace Coordinator
             }
         }
 
+        // Budget-conserved, pad-conserved projected next-turn spawns (1:1 ally/enemy symmetric, spawnMoveTurn >= 2).
+        std::vector<int> activeProjOwn;
+        std::vector<int> activeProjEnemy;
+        if (hasProjOwnSpawns)
+        {
+            const auto & ownSpawns = m_productionModel->projectedOwnSpawns();
+            if (m_fast)
+                m_fast->overmatch.projOwnActiveMask.assign(ownSpawns.size(), 0);
+            for (std::size_t si = 0; si < ownSpawns.size(); ++si)
+            {
+                const auto & sp = ownSpawns[si];
+                if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 || sp.padOccupiedNow ||
+                    sp.tile.x < 0 || sp.tile.x >= m_local.width || sp.tile.y < 0 || sp.tile.y >= m_local.height)
+                    continue;
+                const std::size_t cIdx = static_cast<std::size_t>(sp.tile.y) * static_cast<std::size_t>(m_local.width) +
+                    static_cast<std::size_t>(sp.tile.x);
+                if (m_occFriendlyGen[cIdx] == occFriendlyGen || m_occEnemyGen[cIdx] == occEnemyGen)
+                    continue;
+                activeProjOwn.push_back(static_cast<int>(si));
+                if (m_fast)
+                    m_fast->overmatch.projOwnActiveMask[si] = 1;
+            }
+        }
+        if (hasProjEnemySpawns)
+        {
+            const auto & enemySpawns = m_productionModel->projectedEnemySpawns();
+            if (m_fast)
+                m_fast->overmatch.projEnemyActiveMask.assign(enemySpawns.size(), 0);
+            for (std::size_t si = 0; si < enemySpawns.size(); ++si)
+            {
+                const auto & sp = enemySpawns[si];
+                if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 || sp.padOccupiedNow ||
+                    sp.tile.x < 0 || sp.tile.x >= m_local.width || sp.tile.y < 0 || sp.tile.y >= m_local.height)
+                    continue;
+                const std::size_t cIdx = static_cast<std::size_t>(sp.tile.y) * static_cast<std::size_t>(m_local.width) +
+                    static_cast<std::size_t>(sp.tile.x);
+                if (m_occFriendlyGen[cIdx] == occFriendlyGen || m_occEnemyGen[cIdx] == occEnemyGen)
+                    continue;
+                activeProjEnemy.push_back(static_cast<int>(si));
+                if (m_fast)
+                    m_fast->overmatch.projEnemyActiveMask[si] = 1;
+            }
+        }
+        const std::size_t projOwnCount = activeProjOwn.size();
+        const std::size_t projEnemyCount = activeProjEnemy.size();
+        const std::size_t totalOwnNodes = friendlyCount + projOwnCount;
+        const std::size_t totalEnemyNodes = enemyCount + projEnemyCount;
+        std::vector<double> projOwnPairHit(projOwnCount * enemyCount, 0.0);
+        if (projOwnCount > 0 && enemyCount > 0)
+        {
+            const auto & ownSpawns = m_productionModel->projectedOwnSpawns();
+            for (std::size_t poi = 0; poi < projOwnCount; ++poi)
+            {
+                const auto & po = ownSpawns[static_cast<std::size_t>(activeProjOwn[poi])];
+                const int poGrid = mapProdGridToLocalGrid(po.gridId);
+                const int poMinR = std::max(1, po.minRange);
+                const int poMaxR = std::max(poMinR, po.maxRange);
+                const std::int32_t poReady = std::max<std::int32_t>(2, po.spawnMoveTurn);
+                for (std::size_t ei = 0; ei < enemyCount; ++ei)
+                {
+                    const auto & le = liveEnemies[ei];
+                    const int eKi = le.info->ki;
+                    if (eKi < 0 || static_cast<std::size_t>(eKi) >= po.baseDamageVsUnitKi.size() || le.liveCap <= 0)
+                        continue;
+                    if (m_local.units[static_cast<std::size_t>(eKi)].isStealthed &&
+                        static_cast<std::size_t>(eKi) < po.canAttackStealthedUnitKi.size() &&
+                        po.canAttackStealthedUnitKi[static_cast<std::size_t>(eKi)] == 0)
+                        continue;
+                    const double bDmg = po.baseDamageVsUnitKi[static_cast<std::size_t>(eKi)];
+                    if (bDmg <= 0.0)
+                        continue;
+                    const int mc = projectedSpawnAttackRingCost(poGrid, po.tile, le.pos, poMinR, poMaxR);
+                    if (mc >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    std::int32_t ft = horizon;
+                    if (po.canMoveAndFire)
+                    {
+                        if (po.movementPoints <= 0 && mc > 0)
+                            continue;
+                        const std::int32_t mt = po.movementPoints > 0 ? (mc + po.movementPoints - 1) / po.movementPoints : 0;
+                        ft = std::max(poReady, poReady - 1 + mt);
+                    }
+                    else if (mc == 0 && manhattanDistance(po.tile, le.pos) >= poMinR &&
+                             manhattanDistance(po.tile, le.pos) <= poMaxR)
+                    {
+                        ft = poReady;
+                    }
+                    else if (po.movementPoints > 0)
+                    {
+                        ft = poReady + (std::max(1, mc) + po.movementPoints - 1) / po.movementPoints;
+                    }
+                    if (ft >= horizon)
+                        continue;
+                    const double rawHit = terrainReducedDamage(TerrainDefenseRule{}, bDmg, po.hp, ceilHpSteps(le.hp));
+                    const double hit = engineShotDamage(rawHit);
+                    if (hit <= 0.0)
+                        continue;
+                    const double eAfter = engineHpAfterReply(le.hp, hit);
+                    const MilliFunds eLoss = combatCapitalLoss(le.info->cost, le.hp, eAfter);
+                    const int fireDist = mc == 0
+                        ? std::clamp(manhattanDistance(po.tile, le.pos), poMinR, poMaxR) : poMaxR;
+                    MilliFunds uCtr = 0;
+                    if (eAfter > 0.0 && unitCanCounterAtDistance(eKi, fireDist) &&
+                        static_cast<std::size_t>(eKi) < po.counterFromUnitKi.size() &&
+                        po.counterFromUnitKi[static_cast<std::size_t>(eKi)] > 0.0)
+                    {
+                        const double rawC = sameActionCounterDamage(
+                            TerrainDefenseRule{}, po.counterFromUnitKi[static_cast<std::size_t>(eKi)],
+                            po.hp, rawHit, ceilHpSteps(le.hp));
+                        uCtr = combatCapitalLoss(po.cost, po.hp, engineHpAfterReply(po.hp, engineShotDamage(rawC)));
+                    }
+                    const MilliFunds net = eLoss - uCtr;
+                    if (net <= 0)
+                        continue;
+                    const double share = std::min(1.0, static_cast<double>(net) / static_cast<double>(le.liveCap));
+                    const std::int64_t cap = std::clamp<std::int64_t>(
+                        std::llround(share * static_cast<double>(BIPARTITE_FLOW_SCALE)), 1, BIPARTITE_FLOW_SCALE);
+                    const MilliFunds unitProfitFull = (le.liveCap * (horizon - ft)) / horizon;
+                    if (unitProfitFull > 0)
+                    {
+                        ourFlowArcs.push_back({friendlyCount + poi, ei, cap, unitProfitFull});
+                        projOwnPairHit[poi * enemyCount + ei] = hit;
+                        bestFriendlyTurnOnEnemy[ei] = std::min(bestFriendlyTurnOnEnemy[ei], ft);
+                    }
+                }
+            }
+        }
+        if (projEnemyCount > 0 && friendlyCount > 0)
+        {
+            const auto & enemySpawns = m_productionModel->projectedEnemySpawns();
+            for (std::size_t fi = 0; fi < friendlyCount; ++fi)
+            {
+                const auto & u = friendlies[fi];
+                if (u.ki < 0)
+                    continue;
+                const std::size_t uKi = static_cast<std::size_t>(u.ki);
+                for (std::size_t pei = 0; pei < projEnemyCount; ++pei)
+                {
+                    const auto & pe = enemySpawns[static_cast<std::size_t>(activeProjEnemy[pei])];
+                    if (uKi >= pe.counterFromUnitKi.size())
+                        continue;
+                    if (pe.isStealthCapable && uKi < pe.unitCanAttackStealthedMeKi.size() &&
+                        pe.unitCanAttackStealthedMeKi[uKi] == 0)
+                        continue;
+                    const double bDmg = pe.counterFromUnitKi[uKi];
+                    if (bDmg <= 0.0)
+                        continue;
+                    const int mc = attackRingPathCost(u.ki, u.pos, pe.tile, u.minR, u.maxR);
+                    if (mc >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    std::int32_t ft = horizon;
+                    if (u.canMoveAndFire)
+                    {
+                        if (u.move <= 0 && mc > 0)
+                            continue;
+                        const std::int32_t mt = u.move > 0 ? (mc + u.move - 1) / u.move : 0;
+                        ft = std::max<std::int32_t>(std::max<std::int32_t>(1, u.readyTurn), u.readyTurn - 1 + mt);
+                    }
+                    else if (mc == 0 && u.readyTurn <= 1 &&
+                             manhattanDistance(u.pos, pe.tile) >= u.minR &&
+                             manhattanDistance(u.pos, pe.tile) <= u.maxR)
+                    {
+                        ft = 1;
+                    }
+                    else if (u.move > 0)
+                    {
+                        ft = u.readyTurn + (std::max(1, mc) + u.move - 1) / u.move;
+                    }
+                    if (ft >= horizon)
+                        continue;
+                    const MilliFunds peCap = combatCapitalLoss(pe.cost, pe.hp, 0.0);
+                    if (peCap <= 0)
+                        continue;
+                    const double rawHit = terrainReducedDamage(TerrainDefenseRule{}, bDmg, u.hp, ceilHpSteps(pe.hp));
+                    const double hit = engineShotDamage(rawHit);
+                    if (hit <= 0.0)
+                        continue;
+                    const double peAfter = engineHpAfterReply(pe.hp, hit);
+                    const MilliFunds peLoss = combatCapitalLoss(pe.cost, pe.hp, peAfter);
+                    const int fireDist = mc == 0
+                        ? std::clamp(manhattanDistance(u.pos, pe.tile), u.minR, u.maxR) : u.maxR;
+                    MilliFunds uCtr = 0;
+                    if (peAfter > 0.0 && (fireDist == 1 || pe.canCounterOnRangeAttacks) &&
+                        uKi < pe.baseDamageVsUnitKi.size() && pe.baseDamageVsUnitKi[uKi] > 0.0)
+                    {
+                        const double rawC = sameActionCounterDamage(
+                            TerrainDefenseRule{}, pe.baseDamageVsUnitKi[uKi], u.hp, rawHit, ceilHpSteps(pe.hp));
+                        uCtr = combatCapitalLoss(u.cost, u.hp, engineHpAfterReply(u.hp, engineShotDamage(rawC)));
+                    }
+                    const MilliFunds net = peLoss - uCtr;
+                    if (net <= 0)
+                        continue;
+                    const double share = std::min(1.0, static_cast<double>(net) / static_cast<double>(peCap));
+                    const std::int64_t cap = std::clamp<std::int64_t>(
+                        std::llround(share * static_cast<double>(BIPARTITE_FLOW_SCALE)), 1, BIPARTITE_FLOW_SCALE);
+                    const MilliFunds unitProfitFull = (peCap * (horizon - ft)) / horizon;
+                    if (unitProfitFull > 0)
+                        ourFlowArcs.push_back({fi, enemyCount + pei, cap, unitProfitFull});
+                }
+            }
+        }
+
         BipartiteFlowScratch localFlowScratch;
         auto & flowScratch = m_fast ? m_fast->flowScratch : localFlowScratch;
         const MilliFunds dOurs = solveMaxWeightBipartiteFlowWithScratch(
-            friendlyCount, enemyCount, ourFlowArcs, flowScratch);
+            totalOwnNodes, totalEnemyNodes, ourFlowArcs, flowScratch);
         const std::vector<MilliFunds> ourLeftProfit = flowScratch.leftProfit;
         const std::vector<MilliFunds> ourRightProfit = flowScratch.rightProfit;
         const std::vector<int> ourPrimaryEnemy = flowScratch.leftPrimaryRight;
+        std::vector<std::int64_t> projEnemyRemFlow(projEnemyCount, BIPARTITE_FLOW_SCALE);
+        for (std::size_t pei = 0; pei < projEnemyCount; ++pei)
+        {
+            projEnemyRemFlow[pei] = std::max<std::int64_t>(
+                0, BIPARTITE_FLOW_SCALE - flowScratch.rightUsedFlow[enemyCount + pei]);
+            if (m_fast && projEnemyRemFlow[pei] > 0)
+                m_fast->overmatch.uncoveredProjEnemyIdx.push_back(activeProjEnemy[pei]);
+        }
 
         // Compute conserved post-strike enemy HP after primary friendly engagements so even fights zero out while surplus enemies fire at full HP.
         std::vector<MilliFunds> localRemCap;
@@ -4625,6 +4905,18 @@ namespace Coordinator
                 const std::size_t eIdx = static_cast<std::size_t>(matchedEi);
                 enemyHasPrimaryMatch[eIdx] = 1;
                 const double h = ourPairHit[fi * enemyCount + eIdx];
+                if (h > 0.0)
+                    ePostHp[eIdx] = engineHpAfterReply(ePostHp[eIdx], h);
+            }
+        }
+        for (std::size_t poi = 0; poi < projOwnCount; ++poi)
+        {
+            const int matchedEi = ourPrimaryEnemy[friendlyCount + poi];
+            if (matchedEi >= 0 && static_cast<std::size_t>(matchedEi) < enemyCount)
+            {
+                const std::size_t eIdx = static_cast<std::size_t>(matchedEi);
+                enemyHasPrimaryMatch[eIdx] = 1;
+                const double h = projOwnPairHit[poi * enemyCount + eIdx];
                 if (h > 0.0)
                     ePostHp[eIdx] = engineHpAfterReply(ePostHp[eIdx], h);
             }
@@ -4878,8 +5170,226 @@ namespace Coordinator
                 }
             }
         }
+        if (projEnemyCount > 0 && friendlyCount > 0)
+        {
+            const auto & enemySpawns = m_productionModel->projectedEnemySpawns();
+            for (std::size_t pei = 0; pei < projEnemyCount; ++pei)
+            {
+                if (projEnemyRemFlow[pei] <= 0)
+                    continue;
+                const auto & pe = enemySpawns[static_cast<std::size_t>(activeProjEnemy[pei])];
+                const double peRemHp = pe.hp *
+                    (static_cast<double>(projEnemyRemFlow[pei]) / static_cast<double>(BIPARTITE_FLOW_SCALE));
+                if (peRemHp <= 0.0 || pe.cost <= 0)
+                    continue;
+                const int peGrid = mapProdGridToLocalGrid(pe.gridId);
+                const int peMinR = std::max(1, pe.minRange);
+                const int peMaxR = std::max(peMinR, pe.maxRange);
+                const std::int32_t peReady = std::max<std::int32_t>(2, pe.spawnMoveTurn);
+                for (std::size_t fi = 0; fi < friendlyCount; ++fi)
+                {
+                    const auto & u = friendlies[fi];
+                    if (remFriendlyCap[fi] <= 0 || u.ki < 0 ||
+                        ourPrimaryEnemy[fi] == static_cast<int>(enemyCount + pei))
+                        continue;
+                    const std::size_t uKi = static_cast<std::size_t>(u.ki);
+                    if (uKi >= pe.baseDamageVsUnitKi.size())
+                        continue;
+                    if (m_local.units[uKi].isStealthed && uKi < pe.canAttackStealthedUnitKi.size() &&
+                        pe.canAttackStealthedUnitKi[uKi] == 0)
+                        continue;
+                    const double eBase = pe.baseDamageVsUnitKi[uKi];
+                    if (eBase <= 0.0)
+                        continue;
+                    const int eMc = projectedSpawnAttackRingCost(peGrid, pe.tile, u.pos, peMinR, peMaxR);
+                    if (eMc >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    std::int32_t eFt = horizon;
+                    if (pe.canMoveAndFire)
+                    {
+                        if (pe.movementPoints <= 0 && eMc > 0)
+                            continue;
+                        const std::int32_t mt = pe.movementPoints > 0 ? (eMc + pe.movementPoints - 1) / pe.movementPoints : 0;
+                        eFt = std::max(peReady, peReady - 1 + mt);
+                    }
+                    else if (eMc == 0 && manhattanDistance(pe.tile, u.pos) >= peMinR &&
+                             manhattanDistance(pe.tile, u.pos) <= peMaxR)
+                    {
+                        eFt = peReady;
+                    }
+                    else if (pe.movementPoints > 0)
+                    {
+                        eFt = peReady + (std::max(1, eMc) + pe.movementPoints - 1) / pe.movementPoints;
+                    }
+                    if (eFt >= horizon)
+                        continue;
+                    // Newly spawned enemy cannot move until spawnMoveTurn >= 2, so faster friendlies escape on F1.
+                    if (u.move > pe.movementPoints)
+                        continue;
+                    const double rawHit = terrainReducedDamage(TerrainDefenseRule{}, eBase, peRemHp, ceilHpSteps(u.hp));
+                    const double hit = engineShotDamage(rawHit);
+                    if (hit <= 0.0)
+                        continue;
+                    const double uAfter = engineHpAfterReply(u.hp, hit);
+                    const MilliFunds uLoss = combatCapitalLoss(u.cost, u.hp, uAfter);
+                    if (uLoss <= 0)
+                        continue;
+                    const int eFireDist = eMc == 0
+                        ? std::clamp(manhattanDistance(pe.tile, u.pos), peMinR, peMaxR) : peMaxR;
+                    MilliFunds eSameCtr = 0;
+                    if (uAfter > 0.0 && unitCanCounterAtDistance(u.ki, eFireDist) &&
+                        uKi < pe.counterFromUnitKi.size() && pe.counterFromUnitKi[uKi] > 0.0)
+                    {
+                        const double rawC = sameActionCounterDamage(
+                            TerrainDefenseRule{}, pe.counterFromUnitKi[uKi], u.hp, rawHit, ceilHpSteps(peRemHp));
+                        eSameCtr = combatCapitalLoss(
+                            pe.cost, peRemHp, engineHpAfterReply(peRemHp, engineShotDamage(rawC)));
+                    }
+                    const MilliFunds eBaseNet = uLoss - eSameCtr;
+                    if (eBaseNet <= 0)
+                        continue;
+                    // F1 first-strike guard (symmetric with live unscreened enemies at eFt >= 2).
+                    if (uKi < pe.counterFromUnitKi.size() && pe.counterFromUnitKi[uKi] > 0.0)
+                    {
+                        const double uRaw = terrainReducedDamage(
+                            TerrainDefenseRule{}, pe.counterFromUnitKi[uKi], u.hp, ceilHpSteps(peRemHp));
+                        const double uHit = engineShotDamage(uRaw);
+                        const double peAfterU = engineHpAfterReply(peRemHp, uHit);
+                        const MilliFunds peLossU = combatCapitalLoss(pe.cost, peRemHp, peAfterU);
+                        MilliFunds uCtrU = 0;
+                        if (peAfterU > 0.0 && (u.minR == 1 || pe.canCounterOnRangeAttacks) && eBase > 0.0)
+                        {
+                            const double rawCU = sameActionCounterDamage(
+                                TerrainDefenseRule{}, eBase, peRemHp, uRaw, ceilHpSteps(u.hp));
+                            uCtrU = combatCapitalLoss(
+                                u.cost, u.hp, engineHpAfterReply(u.hp, engineShotDamage(rawCU)));
+                        }
+                        if (peLossU > uCtrU)
+                            continue;
+                    }
+                    MilliFunds maxCoverRet = 0;
+                    for (std::size_t fcIdx = 0; fcIdx < friendlyCount; ++fcIdx)
+                    {
+                        const auto & fc = friendlies[fcIdx];
+                        if (fc.ki == u.ki || fc.ki < 0 ||
+                            (ourPrimaryEnemy[fcIdx] != NO_UNIT &&
+                             ourPrimaryEnemy[fcIdx] != static_cast<int>(enemyCount + pei)))
+                            continue;
+                        const std::size_t fcKi = static_cast<std::size_t>(fc.ki);
+                        if (fcKi >= pe.counterFromUnitKi.size() || pe.counterFromUnitKi[fcKi] <= 0.0)
+                            continue;
+                        const int cMc = attackRingPathCost(fc.ki, fc.pos, u.pos, fc.minR, fc.maxR);
+                        if (cMc >= UNIFIED_UNREACHABLE_COST)
+                            continue;
+                        const bool covers = fc.canMoveAndFire
+                            ? (cMc == 0 || (fc.move > 0 && cMc <= fc.move * eFt))
+                            : (cMc == 0 || (fc.move > 0 && cMc <= fc.move * (eFt - 1)));
+                        if (!covers)
+                            continue;
+                        const double fcHit = engineShotDamage(
+                            terrainReducedDamage(TerrainDefenseRule{}, pe.counterFromUnitKi[fcKi], fc.hp, ceilHpSteps(peRemHp)));
+                        const MilliFunds retLoss = combatCapitalLoss(pe.cost, peRemHp, engineHpAfterReply(peRemHp, fcHit));
+                        maxCoverRet = std::max(maxCoverRet, retLoss);
+                    }
+                    const MilliFunds netEnemyTrade = eBaseNet - maxCoverRet;
+                    if (netEnemyTrade <= 0)
+                        continue;
+                    const double share = std::min(1.0, static_cast<double>(netEnemyTrade) / static_cast<double>(remFriendlyCap[fi]));
+                    const std::int64_t cap = std::clamp<std::int64_t>(
+                        std::llround(share * static_cast<double>(BIPARTITE_FLOW_SCALE)), 1, BIPARTITE_FLOW_SCALE);
+                    const MilliFunds unitProfitFull = (remFriendlyCap[fi] * (horizon - eFt)) / horizon;
+                    if (unitProfitFull > 0)
+                    {
+                        enemyFlowArcs.push_back({enemyCount + pei, fi, cap, unitProfitFull});
+                        bestEnemyTurnOnFriendly[fi] = std::min(bestEnemyTurnOnFriendly[fi], eFt);
+                    }
+                }
+            }
+        }
+        if (projOwnCount > 0 && enemyCount > 0)
+        {
+            const auto & ownSpawns = m_productionModel->projectedOwnSpawns();
+            for (std::size_t ei = 0; ei < enemyCount; ++ei)
+            {
+                const auto & le = liveEnemies[ei];
+                if (remCap[ei] <= 0 || le.info->cost <= 0 || ePostHp[ei] <= 0.0)
+                    continue;
+                if (enemyHasPrimaryMatch[ei] != 0 && ePostHp[ei] * 2.0 <= le.hp)
+                    continue;
+                const int eKi = le.info->ki;
+                if (eKi < 0)
+                    continue;
+                const std::size_t eU = static_cast<std::size_t>(eKi);
+                for (std::size_t poi = 0; poi < projOwnCount; ++poi)
+                {
+                    if (ourPrimaryEnemy[friendlyCount + poi] == static_cast<int>(ei))
+                        continue;
+                    const auto & po = ownSpawns[static_cast<std::size_t>(activeProjOwn[poi])];
+                    if (eU >= po.counterFromUnitKi.size())
+                        continue;
+                    if (po.isStealthCapable && eU < po.unitCanAttackStealthedMeKi.size() &&
+                        po.unitCanAttackStealthedMeKi[eU] == 0)
+                        continue;
+                    const double eBase = po.counterFromUnitKi[eU];
+                    if (eBase <= 0.0)
+                        continue;
+                    const int eMc = attackRingPathCost(eKi, le.pos, po.tile, le.info->minRange, le.info->maxRange);
+                    if (eMc >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    std::int32_t eFt = horizon;
+                    if (le.info->canMoveAndFire)
+                    {
+                        if (le.info->move <= 0 && eMc > 0)
+                            continue;
+                        const std::int32_t mt = le.info->move > 0 ? (eMc + le.info->move - 1) / le.info->move : 0;
+                        eFt = std::max<std::int32_t>(1, mt);
+                    }
+                    else if (eMc == 0 && manhattanDistance(le.pos, po.tile) >= le.info->minRange &&
+                             manhattanDistance(le.pos, po.tile) <= le.info->maxRange)
+                    {
+                        eFt = 1;
+                    }
+                    else if (le.info->move > 0)
+                    {
+                        eFt = 1 + (std::max(1, eMc) + le.info->move - 1) / le.info->move;
+                    }
+                    if (eFt >= horizon)
+                        continue;
+                    const MilliFunds poCap = combatCapitalLoss(po.cost, po.hp, 0.0);
+                    if (poCap <= 0)
+                        continue;
+                    const double rawHit = terrainReducedDamage(TerrainDefenseRule{}, eBase, ePostHp[ei], ceilHpSteps(po.hp));
+                    const double hit = engineShotDamage(rawHit);
+                    if (hit <= 0.0)
+                        continue;
+                    const double poAfter = engineHpAfterReply(po.hp, hit);
+                    const MilliFunds poLoss = combatCapitalLoss(po.cost, po.hp, poAfter);
+                    const int eFireDist = eMc == 0
+                        ? std::clamp(manhattanDistance(le.pos, po.tile), le.info->minRange, le.info->maxRange)
+                        : le.info->maxRange;
+                    MilliFunds eCtr = 0;
+                    if (poAfter > 0.0 && (eFireDist == 1 || po.canCounterOnRangeAttacks) &&
+                        eU < po.baseDamageVsUnitKi.size() && po.baseDamageVsUnitKi[eU] > 0.0)
+                    {
+                        const double rawC = sameActionCounterDamage(
+                            TerrainDefenseRule{}, po.baseDamageVsUnitKi[eU], po.hp, rawHit, ceilHpSteps(ePostHp[ei]));
+                        eCtr = combatCapitalLoss(
+                            le.info->cost, ePostHp[ei], engineHpAfterReply(ePostHp[ei], engineShotDamage(rawC)));
+                    }
+                    const MilliFunds net = poLoss - eCtr;
+                    if (net <= 0)
+                        continue;
+                    const double share = std::min(1.0, static_cast<double>(net) / static_cast<double>(poCap));
+                    const std::int64_t cap = std::clamp<std::int64_t>(
+                        std::llround(share * static_cast<double>(BIPARTITE_FLOW_SCALE)), 1, BIPARTITE_FLOW_SCALE);
+                    const MilliFunds unitProfitFull = (poCap * (horizon - eFt)) / horizon;
+                    if (unitProfitFull > 0)
+                        enemyFlowArcs.push_back({ei, friendlyCount + poi, cap, unitProfitFull});
+                }
+            }
+        }
         const MilliFunds dEnemy = solveMaxWeightBipartiteFlowWithScratch(
-            enemyCount, friendlyCount, enemyFlowArcs, flowScratch);
+            totalEnemyNodes, totalOwnNodes, enemyFlowArcs, flowScratch);
         if (m_fast)
         {
             auto & ov = m_fast->overmatch;
@@ -4977,6 +5487,8 @@ namespace Coordinator
             int ki{NO_UNIT};
             TilePoint pos{INVALID_TILE};
             int move{1};
+            double hp{static_cast<double>(UNIT_HP_STEPS)};
+            int busyTurns{0};
         };
         std::vector<bool> finishingNow(nodeCount, false);
         std::vector<std::optional<ActiveNodeCapper>> activeCapper(nodeCount);
@@ -4997,6 +5509,12 @@ namespace Coordinator
             const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
             if (isTransportLoadBundle(cand.source.bundle))
                 continue;
+            double realHp = restored ? deterredHp : static_cast<double>(effSteps);
+            if (!restored)
+            {
+                if (const auto it = eval.realAfterReply.find(ki); it != eval.realAfterReply.end())
+                    realHp = it->second;
+            }
             if (member.stockRow == NO_STOCK_ROW)
             {
                 if (ki >= 0 && ki < static_cast<int>(m_local.units.size()))
@@ -5007,21 +5525,17 @@ namespace Coordinator
                     const int maxR = std::max(1, knownF.maxRange);
                     const int rawM = std::max(0, fp.movement);
                     const int moveB = unitCanMoveAndFire(ki) ? rawM : 0;
-                    double hpF = restored ? deterredHp : static_cast<double>(effSteps);
-                    if (!restored)
-                    {
-                        if (const auto it = eval.realAfterReply.find(ki); it != eval.realAfterReply.end())
-                            hpF = it->second;
-                    }
-                    if (hpF > 0.0)
-                        coverUnits.push_back({ki, cand.destination, hpF, moveB, minR, maxR, fp.replacementCost, rawM});
+                    if (realHp > 0.0)
+                        coverUnits.push_back({ki, cand.destination, realHp, moveB, minR, maxR, fp.replacementCost, rawM});
                 }
                 continue;
             }
             if (ki >= 0 && ki < static_cast<int>(m_local.units.size()))
             {
+                const int busyT = cand.capture.has_value() ? std::max(0, cand.capture->turnsUntilOwned) : 0;
                 survivingCappers.push_back({ki, cand.destination,
-                                            std::max(1, m_local.units[static_cast<std::size_t>(ki)].movement)});
+                                            std::max(1, m_local.units[static_cast<std::size_t>(ki)].movement),
+                                            realHp, busyT});
             }
             if (!cand.capture.has_value()) continue;
             const bool hasKnown = ki >= 0 && ki < static_cast<int>(m_knowledge.units().size());
@@ -5029,12 +5543,6 @@ namespace Coordinator
             const int origPts = hasKnown ? m_knowledge.units()[static_cast<std::size_t>(ki)].capturePoints : 0;
             const int origHp = hasKnown ? m_knowledge.units()[static_cast<std::size_t>(ki)].hpRounded : UNIT_HP_STEPS;
             const int carried = (cand.destination == cand.origin ? origPts : 0) + capRate;
-            double realHp = restored ? deterredHp : static_cast<double>(effSteps);
-            if (!restored)
-            {
-                if (const auto it = eval.realAfterReply.find(ki); it != eval.realAfterReply.end())
-                    realHp = it->second;
-            }
             if (m_fast && cand.destination.x >= 0 && cand.destination.x < m_local.width &&
                 cand.destination.y >= 0 && cand.destination.y < m_local.height)
             {
@@ -5094,7 +5602,7 @@ namespace Coordinator
                 }
                 continue;
             }
-            survivingCappers.push_back({ki, obs.tile, std::max(1, m_local.units[static_cast<std::size_t>(ki)].movement)});
+            survivingCappers.push_back({ki, obs.tile, std::max(1, m_local.units[static_cast<std::size_t>(ki)].movement), hpObs, 0});
         }
         std::vector<CaptureCoverActor> defenders;
         std::vector<std::int32_t> killedInF0;
@@ -5205,87 +5713,106 @@ namespace Coordinator
         std::vector<std::uint8_t> usedCover(coverUnits.size(), 0);
         const std::int32_t horizon = m_stockField.horizonTurns() > 0
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-        const bool hasOvermatchSurplus = m_fast && m_fast->overmatch.evalGen != 0 &&
+        const bool hasLiveOvermatchSurplus = m_fast && m_fast->overmatch.evalGen != 0 &&
             !m_fast->overmatch.uncoveredEnemyKis.empty();
+        const bool hasProjOvermatchSurplus = m_fast && m_fast->overmatch.evalGen != 0 &&
+            !m_fast->overmatch.uncoveredProjEnemyIdx.empty() &&
+            m_productionModel != nullptr && m_productionModel->valid();
+        const bool hasOvermatchSurplus = hasLiveOvermatchSurplus || hasProjOvermatchSurplus;
         if (m_fast)
             m_fast->overmatch.nodeEnemyOverrunTurn.assign(nodeCount, horizon);
-        // Check if uncovered enemy combat surplus overruns tile before capFinishTurn without non-conceded friendly cover.
-        const auto checkOverrunBySurplus = [&](std::size_t n, TilePoint tile, int capKi,
-                                               int capFinishTurn, int baseCarried, double baseHp,
-                                               int capOrigRate, int capOrigHp) -> bool {
-            if (!hasOvermatchSurplus || capFinishTurn >= horizon)
-                return false;
-            const auto & ov = m_fast->overmatch;
-            const TerrainDefenseRule defRule = m_local.defense ? m_local.defense(capKi, tile) : TerrainDefenseRule{};
-            double simHp = baseHp;
-            int earliestHitTurn = horizon;
-            for (std::size_t ui = 0; ui < ov.uncoveredEnemyKis.size(); ++ui)
+
+        // Pre-index active undestroyed environmental hazards (Black Cannons, Lasers, Death Rays) hitting stock tiles.
+        const bool checkHazards = m_fast ? m_fast->hasActiveBreakableHazard : !m_local.breakableTerrains.empty();
+        std::vector<const BreakableTerrainTile *> activeHazards;
+        if (checkHazards)
+        {
+            std::vector<std::pair<int, std::int32_t>> dealtByTerrain;
+            for (const auto & actor : eval.actors)
             {
-                const int eKi = ov.uncoveredEnemyKis[ui];
-                const double eRemHp = ov.uncoveredEnemyRemHp[ui];
-                const TilePoint ePos = ov.uncoveredEnemyPos[ui];
-                if (eKi < 0 || eKi >= static_cast<int>(m_local.units.size()) || eRemHp <= 0.0 || ePos == INVALID_TILE)
+                if (!isTerrainTargetId(actor.ownShot.target))
                     continue;
-                const auto [eMinR, eMaxR] = unitAttackRange(eKi);
-                const double bDmg = maxWeaponBaseDamage(eKi, capKi, eMinR);
-                if (bDmg <= 0.0)
+                const std::int32_t dealt = std::max<std::int32_t>(
+                    0, ceilHpSteps(actor.ownShot.targetBefore) - ceilHpSteps(actor.ownShot.targetAfter));
+                if (dealt <= 0)
                     continue;
-                const int eMove = std::max(0, m_local.units[static_cast<std::size_t>(eKi)].movement);
-                const int eMc = attackRingPathCost(eKi, ePos, tile, eMinR, eMaxR);
-                if (eMc >= UNIFIED_UNREACHABLE_COST)
-                    continue;
-                const bool eCanMoveFire = unitCanMoveAndFire(eKi);
-                const int eArrive = eCanMoveFire
-                    ? (eMc == 0 ? 1 : (eMove > 0 ? std::max(1, (eMc + eMove - 1) / eMove) : horizon))
-                    : (eMc == 0 ? 1 : (eMove > 0 ? 1 + (std::max(1, eMc) + eMove - 1) / eMove : horizon));
-                if (eArrive > capFinishTurn || eArrive >= horizon)
-                    continue;
-                const bool hasUnconcededCover = std::ranges::any_of(coverUnits, [&](const CaptureCoverActor & fc) {
-                    if (fc.ki == capKi)
-                        return false;
-                    if (fc.ki >= 0 && static_cast<std::size_t>(fc.ki) < ov.friendlyConcededMask.size() &&
-                        ov.friendlyConcededMask[static_cast<std::size_t>(fc.ki)] != 0)
-                        return false;
-                    const double cBase = maxWeaponBaseDamage(fc.ki, eKi, fc.strikeRange);
-                    if (cBase <= 0.0)
-                        return false;
-                    const int cMc = attackRingPathCost(fc.ki, fc.pos, tile, fc.strikeRange, fc.maxRange);
-                    if (cMc >= UNIFIED_UNREACHABLE_COST)
-                        return false;
-                    const int cMove = std::max(0, fc.rawMove);
-                    const int cArrive = unitCanMoveAndFire(fc.ki)
-                        ? (cMc == 0 ? 1 : (cMove > 0 ? std::max(1, (cMc + cMove - 1) / cMove) : horizon))
-                        : (cMc == 0 ? 1 : (cMove > 0 ? 1 + (std::max(1, cMc) + cMove - 1) / cMove : horizon));
-                    return cArrive <= eArrive;
-                });
-                if (hasUnconcededCover)
-                    continue;
-                const double hit = engineShotDamage(terrainReducedDamage(defRule, bDmg, eRemHp, ceilHpSteps(simHp)));
-                if (hit <= 0.0)
-                    continue;
-                simHp = engineHpAfterReply(simHp, hit);
-                earliestHitTurn = std::min(earliestHitTurn, eArrive);
-                if (simHp <= 0.0)
-                    break;
+                bool merged = false;
+                for (auto & entry : dealtByTerrain)
+                {
+                    if (entry.first == actor.ownShot.target)
+                    {
+                        entry.second += dealt;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged)
+                    dealtByTerrain.emplace_back(actor.ownShot.target, dealt);
             }
-            if (earliestHitTurn >= horizon)
-                return false;
-            const int remSteps = ceilHpSteps(simHp);
-            const int remRate = replyCaptureRate(capOrigRate, std::max(0, capOrigHp - remSteps), remSteps <= 0);
-            const int remCapTurns = std::max(0, capFinishTurn - earliestHitTurn + 1);
-            if (remSteps <= 0 || remRate <= 0 || baseCarried + remRate * remCapTurns < capPts)
+            for (const auto & bt : m_local.breakableTerrains)
             {
-                if (n < m_fast->overmatch.nodeEnemyOverrunTurn.size())
-                    m_fast->overmatch.nodeEnemyOverrunTurn[n] = earliestHitTurn;
-                return true;
+                if (!bt.hazardActiveE0 || bt.hazardDamageSteps <= 0 || bt.hazardTiles.empty())
+                    continue;
+                if (bt.hpSteps > 0)
+                {
+                    const int tid = encodeTerrainTargetId(bt.tile);
+                    bool destroyed = false;
+                    for (const auto & entry : dealtByTerrain)
+                    {
+                        if (entry.first == tid && entry.second >= bt.hpSteps)
+                        {
+                            destroyed = true;
+                            break;
+                        }
+                    }
+                    if (destroyed)
+                        continue;
+                }
+                activeHazards.push_back(&bt);
             }
-            return false;
+        }
+        const auto activeHazardDmgAt = [&](TilePoint tile) -> std::int32_t {
+            if (activeHazards.empty())
+                return 0;
+            if (m_fast && !m_fast->hazardCellAny.empty() &&
+                tile.x >= 0 && tile.x < m_local.width && tile.y >= 0 && tile.y < m_local.height)
+            {
+                const std::size_t cIdx =
+                    static_cast<std::size_t>(tile.y) * static_cast<std::size_t>(m_local.width) +
+                    static_cast<std::size_t>(tile.x);
+                if (cIdx < m_fast->hazardCellAny.size() && m_fast->hazardCellAny[cIdx] == 0)
+                    return 0;
+            }
+            std::int32_t dmgSum = 0;
+            for (const BreakableTerrainTile * bt : activeHazards)
+            {
+                if (std::ranges::find(bt->hazardTiles, tile) != bt->hazardTiles.end())
+                    dmgSum += bt->hazardDamageSteps;
+            }
+            return dmgSum;
         };
+
+        struct SurplusCandidateNode
+        {
+            std::size_t n{0};
+            TilePoint tile{INVALID_TILE};
+            int capKi{NO_UNIT};
+            int capFinishTurn{0};
+            int baseCarried{0};
+            double baseHp{static_cast<double>(UNIT_HP_STEPS)};
+            int capOrigRate{UNIT_HP_STEPS};
+            int capOrigHp{UNIT_HP_STEPS};
+            bool isActive{false};
+            MilliFunds nodeValue{0};
+        };
+        std::vector<SurplusCandidateNode> surplusCandidates;
+        std::vector<std::size_t> e1HitItems;
         for (std::size_t n = 0; n < nodeCount; ++n)
         {
             if (finishingNow[n]) continue;
             const TilePoint tile = m_stockContext.nodeTile(n);
             if (tile == INVALID_TILE) continue;
+            const std::int32_t tileHazardDmg = activeHazardDmgAt(tile);
             const bool maybeNearEnemyFactory = (m_fast && n < m_fast->nodeNearEnemyFactory.size())
                 ? (m_fast->nodeNearEnemyFactory[n] != 0)
                 : !m_enemyCapperFactories.empty();
@@ -5311,6 +5838,23 @@ namespace Coordinator
                         blocked[n] = 1;
                         continue;
                     }
+                    if (tileHazardDmg > 0)
+                    {
+                        const double hp1 = std::max(1.0, static_cast<double>(UNIT_HP_STEPS) - static_cast<double>(tileHazardDmg));
+                        const int s1 = ceilHpSteps(hp1);
+                        const int r1 = replyCaptureRate(UNIT_HP_STEPS, std::max(0, UNIT_HP_STEPS - s1), false);
+                        if (UNIT_HP_STEPS + r1 < capPts)
+                        {
+                            const double hp2 = std::max(1.0, hp1 - static_cast<double>(tileHazardDmg));
+                            const int s2 = ceilHpSteps(hp2);
+                            const int r2 = replyCaptureRate(UNIT_HP_STEPS, std::max(0, UNIT_HP_STEPS - s2), false);
+                            if (UNIT_HP_STEPS + r1 + r2 < capPts)
+                            {
+                                blocked[n] = 1;
+                                continue;
+                            }
+                        }
+                    }
                     if (hasOvermatchSurplus && !survivingCappers.empty())
                     {
                         int minArrive = UNIFIED_UNREACHABLE_COST;
@@ -5323,9 +5867,15 @@ namespace Coordinator
                         if (minArrive < UNIFIED_UNREACHABLE_COST)
                         {
                             const int capTurns = (capPts + UNIT_HP_STEPS - 1) / UNIT_HP_STEPS;
-                            if (checkOverrunBySurplus(n, tile, m_sampleCapperKi, minArrive + capTurns - 1, 0,
-                                                      static_cast<double>(UNIT_HP_STEPS), UNIT_HP_STEPS, UNIT_HP_STEPS))
-                                blocked[n] = 1;
+                            const int finTurn = minArrive + capTurns - 1;
+                            if (finTurn < horizon)
+                            {
+                                surplusCandidates.push_back({
+                                    n, tile, m_sampleCapperKi, finTurn, 0,
+                                    static_cast<double>(UNIT_HP_STEPS), UNIT_HP_STEPS, UNIT_HP_STEPS,
+                                    false, propertyOneTurnSwingAt(tile),
+                                });
+                            }
                         }
                     }
                     continue;
@@ -5463,13 +6013,14 @@ namespace Coordinator
             double remHpAfterE1 = baseHp;
             int remStepsAfterE1 = baseSteps;
             bool anyUncoveredHit = false;
-            double strongestFollowupBase = 0.0;
-            double strongestFollowupHp = 0.0;
+            e1HitItems.clear();
             std::uint8_t usedAdjMask = 0;
-            for (const auto & item : uncovered)
+            for (std::size_t ui = 0; ui < uncovered.size(); ++ui)
             {
+                const auto & item = uncovered[ui];
                 const auto & d = *item.d;
-                if (d.strikeRange == 1)
+                // Only pure melee defenders (maxRange == 1) consume adjacent tiles; hybrid Anti-Tanks fire at range.
+                if (d.maxRange == 1)
                 {
                     const std::uint8_t freeMask = static_cast<std::uint8_t>(item.adjMask & ~usedAdjMask);
                     if (freeMask == 0)
@@ -5484,15 +6035,17 @@ namespace Coordinator
                     }
                 }
                 anyUncoveredHit = true;
+                e1HitItems.push_back(ui);
                 const double e1Hit = engineShotDamage(terrainReducedDamage(defRule, item.baseDmg, item.effHp, remStepsAfterE1));
                 remHpAfterE1 = engineHpAfterReply(remHpAfterE1, e1Hit);
                 remStepsAfterE1 = ceilHpSteps(remHpAfterE1);
-                if (item.baseDmg * item.effHp > strongestFollowupBase * strongestFollowupHp)
-                {
-                    strongestFollowupBase = item.baseDmg;
-                    strongestFollowupHp = item.effHp;
-                }
                 if (remStepsAfterE1 <= 0) break;
+            }
+            if (tileHazardDmg > 0 && remHpAfterE1 > 1.0)
+            {
+                anyUncoveredHit = true;
+                remHpAfterE1 = std::max(1.0, remHpAfterE1 - static_cast<double>(tileHazardDmg));
+                remStepsAfterE1 = ceilHpSteps(remHpAfterE1);
             }
             if (!anyUncoveredHit)
             {
@@ -5502,8 +6055,13 @@ namespace Coordinator
                         ? std::max(1, (std::max(0, capPts - carriedBeforeE1) + std::max(1, capOrigRate) - 1) / std::max(1, capOrigRate))
                         : (capPts + UNIT_HP_STEPS - 1) / UNIT_HP_STEPS;
                     const int capFinTurn = activeCapper[n] ? (1 + capTurnsRem) : (capperArriveTurns + capTurnsRem - 1);
-                    if (checkOverrunBySurplus(n, tile, capKi, capFinTurn, carriedBeforeE1, baseHp, capOrigRate, capOrigHp))
-                        blocked[n] = 1;
+                    if (capFinTurn < horizon)
+                    {
+                        surplusCandidates.push_back({
+                            n, tile, capKi, capFinTurn, carriedBeforeE1, baseHp,
+                            capOrigRate, capOrigHp, activeCapper[n].has_value(), propertyOneTurnSwingAt(tile),
+                        });
+                    }
                 }
                 continue;
             }
@@ -5515,14 +6073,311 @@ namespace Coordinator
             const int rateAfterE1 = replyCaptureRate(
                 capOrigRate, std::max(0, capOrigHp - remStepsAfterE1), false);
             if (carriedBeforeE1 + rateAfterE1 >= capPts) continue;
-            const double e2Hit = engineShotDamage(
-                terrainReducedDamage(defRule, strongestFollowupBase, strongestFollowupHp, remStepsAfterE1));
-            const double hp2 = engineHpAfterReply(remHpAfterE1, e2Hit);
-            const int s2 = ceilHpSteps(hp2);
+            // Replay all E1 uncovered defenders plus active environmental hazards on E2.
+            double hp2 = remHpAfterE1;
+            int s2 = remStepsAfterE1;
+            for (const std::size_t ui : e1HitItems)
+            {
+                const auto & item = uncovered[ui];
+                const double e2Hit = engineShotDamage(terrainReducedDamage(defRule, item.baseDmg, item.effHp, s2));
+                hp2 = engineHpAfterReply(hp2, e2Hit);
+                s2 = ceilHpSteps(hp2);
+                if (s2 <= 0) break;
+            }
+            if (tileHazardDmg > 0 && hp2 > 1.0)
+            {
+                hp2 = std::max(1.0, hp2 - static_cast<double>(tileHazardDmg));
+                s2 = ceilHpSteps(hp2);
+            }
             const int rateAfterE2 = replyCaptureRate(
                 capOrigRate, std::max(0, capOrigHp - s2), s2 <= 0);
             if (s2 <= 0 || carriedBeforeE1 + rateAfterE1 + rateAfterE2 < capPts)
                 blocked[n] = 1;
+        }
+
+        // Conserved 1-to-1 surplus overrun pass with real combat-trade cover checks (no teleporting raiders or suicidal cover).
+        if (hasOvermatchSurplus && !surplusCandidates.empty())
+        {
+            const auto & ov = m_fast->overmatch;
+            struct OverrunRaider
+            {
+                bool isProjected{false};
+                int idxOrKi{NO_UNIT};
+                TilePoint pos{INVALID_TILE};
+                double hp{0.0};
+                MilliFunds cost{0};
+                int move{0};
+                int minR{1};
+                int maxR{1};
+                bool canMoveAndFire{true};
+                int readyTurn{1};
+                int localGrid{-1};
+            };
+            std::vector<OverrunRaider> raiders;
+            raiders.reserve(ov.uncoveredEnemyKis.size() + ov.uncoveredProjEnemyIdx.size());
+            for (std::size_t ui = 0; ui < ov.uncoveredEnemyKis.size(); ++ui)
+            {
+                const int eKi = ov.uncoveredEnemyKis[ui];
+                const double eRemHp = ov.uncoveredEnemyRemHp[ui];
+                const TilePoint ePos = ov.uncoveredEnemyPos[ui];
+                if (eKi < 0 || eKi >= static_cast<int>(m_local.units.size()) || eRemHp <= 0.0 || ePos == INVALID_TILE)
+                    continue;
+                const auto & ep = m_local.units[static_cast<std::size_t>(eKi)];
+                const bool hasWpn = ep.hasNativeWeapon ||
+                    (eKi < static_cast<int>(m_knowledge.units().size()) &&
+                     m_knowledge.units()[static_cast<std::size_t>(eKi)].hasWeapons);
+                if (!hasWpn)
+                    continue;
+                const auto [eMinR, eMaxR] = unitAttackRange(eKi);
+                raiders.push_back({
+                    false, eKi, ePos, eRemHp, ep.replacementCost,
+                    std::max(0, ep.movement), eMinR, eMaxR, unitCanMoveAndFire(eKi), 1, pawnTravelGrid(ep),
+                });
+            }
+            if (hasProjOvermatchSurplus)
+            {
+                const auto & enemySpawns = m_productionModel->projectedEnemySpawns();
+                for (const int spIdx : ov.uncoveredProjEnemyIdx)
+                {
+                    if (spIdx < 0 || static_cast<std::size_t>(spIdx) >= enemySpawns.size())
+                        continue;
+                    const auto & sp = enemySpawns[static_cast<std::size_t>(spIdx)];
+                    if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 || sp.padOccupiedNow ||
+                        sp.tile.x < 0 || sp.tile.x >= m_local.width || sp.tile.y < 0 || sp.tile.y >= m_local.height)
+                        continue;
+                    const std::size_t cIdx = static_cast<std::size_t>(sp.tile.y) * static_cast<std::size_t>(m_local.width) +
+                        static_cast<std::size_t>(sp.tile.x);
+                    if (m_occFriendlyGen[cIdx] == occFriendlyGen || m_occEnemyGen[cIdx] == occEnemyGen)
+                        continue;
+                    raiders.push_back({
+                        true, spIdx, sp.tile, sp.hp, sp.cost, std::max(0, sp.movementPoints),
+                        std::max(1, sp.minRange), std::max(1, sp.maxRange), sp.canMoveAndFire,
+                        std::max<int>(2, sp.spawnMoveTurn), mapProdGridToLocalGrid(sp.gridId),
+                    });
+                }
+            }
+            if (!raiders.empty())
+            {
+                struct OverrunCover
+                {
+                    bool isProjected{false};
+                    int idxOrKi{NO_UNIT};
+                    TilePoint pos{INVALID_TILE};
+                    double hp{0.0};
+                    MilliFunds cost{0};
+                    int rawMove{0};
+                    int strikeRange{1};
+                    int maxRange{1};
+                    bool canMoveAndFire{true};
+                    int readyTurn{1};
+                    int localGrid{-1};
+                };
+                std::vector<OverrunCover> coverPool;
+                coverPool.reserve(coverUnits.size() + survivingCappers.size());
+                for (const auto & fc : coverUnits)
+                {
+                    if (fc.ki < 0 || fc.hp <= 0.0)
+                        continue;
+                    if (static_cast<std::size_t>(fc.ki) < ov.friendlyConcededMask.size() &&
+                        ov.friendlyConcededMask[static_cast<std::size_t>(fc.ki)] != 0)
+                        continue;
+                    coverPool.push_back({
+                        false, fc.ki, fc.pos, fc.hp, fc.cost, std::max(0, fc.rawMove),
+                        fc.strikeRange, fc.maxRange, unitCanMoveAndFire(fc.ki), 1,
+                        pawnTravelGrid(m_local.units[static_cast<std::size_t>(fc.ki)]),
+                    });
+                }
+                for (const auto & sc : survivingCappers)
+                {
+                    if (sc.ki < 0 || sc.ki >= static_cast<int>(m_local.units.size()) || sc.hp <= 0.0)
+                        continue;
+                    if (static_cast<std::size_t>(sc.ki) < ov.friendlyConcededMask.size() &&
+                        ov.friendlyConcededMask[static_cast<std::size_t>(sc.ki)] != 0)
+                        continue;
+                    const auto & fp = m_local.units[static_cast<std::size_t>(sc.ki)];
+                    const bool hasWpn = fp.hasNativeWeapon ||
+                        (sc.ki < static_cast<int>(m_knowledge.units().size()) &&
+                         m_knowledge.units()[static_cast<std::size_t>(sc.ki)].hasWeapons);
+                    if (!hasWpn || fp.replacementCost <= 0)
+                        continue;
+                    const auto [minR, maxR] = unitAttackRange(sc.ki);
+                    coverPool.push_back({
+                        false, sc.ki, sc.pos, sc.hp, fp.replacementCost, std::max(0, fp.movement),
+                        minR, maxR, unitCanMoveAndFire(sc.ki), 1 + sc.busyTurns, pawnTravelGrid(fp),
+                    });
+                }
+                if (m_productionModel != nullptr && m_productionModel->valid())
+                {
+                    const auto & ownSpawns = m_productionModel->projectedOwnSpawns();
+                    for (std::size_t si = 0; si < ownSpawns.size(); ++si)
+                    {
+                        const auto & sp = ownSpawns[si];
+                        if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 || sp.padOccupiedNow ||
+                            sp.tile.x < 0 || sp.tile.x >= m_local.width || sp.tile.y < 0 || sp.tile.y >= m_local.height)
+                            continue;
+                        const std::size_t cIdx = static_cast<std::size_t>(sp.tile.y) * static_cast<std::size_t>(m_local.width) +
+                            static_cast<std::size_t>(sp.tile.x);
+                        if (m_occFriendlyGen[cIdx] == occFriendlyGen || m_occEnemyGen[cIdx] == occEnemyGen)
+                            continue;
+                        coverPool.push_back({
+                            true, static_cast<int>(si), sp.tile, sp.hp, sp.cost, std::max(0, sp.movementPoints),
+                            std::max(1, sp.minRange), std::max(1, sp.maxRange), sp.canMoveAndFire,
+                            std::max<int>(2, sp.spawnMoveTurn), mapProdGridToLocalGrid(sp.gridId),
+                        });
+                    }
+                }
+                std::stable_sort(surplusCandidates.begin(), surplusCandidates.end(),
+                                 [](const SurplusCandidateNode & a, const SurplusCandidateNode & b) {
+                                     if (a.isActive != b.isActive) return a.isActive;
+                                     if (a.capFinishTurn != b.capFinishTurn) return a.capFinishTurn < b.capFinishTurn;
+                                     if (a.nodeValue != b.nodeValue) return a.nodeValue > b.nodeValue;
+                                     return a.n < b.n;
+                                 });
+                std::vector<std::uint8_t> spentRaider(raiders.size(), 0);
+                std::vector<std::uint8_t> spentCover(coverPool.size(), 0);
+                std::vector<std::size_t> hittingRaiders;
+                static const std::vector<ProjectedProductionSpawn> emptySpawns;
+                const auto & enemySpawnsRef = (m_productionModel != nullptr && m_productionModel->valid())
+                    ? m_productionModel->projectedEnemySpawns() : emptySpawns;
+                const auto & ownSpawnsRef = (m_productionModel != nullptr && m_productionModel->valid())
+                    ? m_productionModel->projectedOwnSpawns() : emptySpawns;
+                for (const auto & candNode : surplusCandidates)
+                {
+                    if (candNode.capFinishTurn >= horizon)
+                        continue;
+                    const TerrainDefenseRule defRule = m_local.defense
+                        ? m_local.defense(candNode.capKi, candNode.tile) : TerrainDefenseRule{};
+                    double simHp = candNode.baseHp;
+                    int earliestHitTurn = horizon;
+                    hittingRaiders.clear();
+                    for (std::size_t ri = 0; ri < raiders.size(); ++ri)
+                    {
+                        if (spentRaider[ri] != 0)
+                            continue;
+                        const auto & r = raiders[ri];
+                        double bDmg = 0.0;
+                        if (!r.isProjected)
+                        {
+                            bDmg = maxWeaponBaseDamage(r.idxOrKi, candNode.capKi, r.minR);
+                        }
+                        else if (candNode.capKi >= 0 &&
+                                 static_cast<std::size_t>(candNode.capKi) < enemySpawnsRef[static_cast<std::size_t>(r.idxOrKi)].baseDamageVsUnitKi.size())
+                        {
+                            bDmg = enemySpawnsRef[static_cast<std::size_t>(r.idxOrKi)].baseDamageVsUnitKi[static_cast<std::size_t>(candNode.capKi)];
+                        }
+                        if (bDmg <= 0.0)
+                            continue;
+                        const int eMc = !r.isProjected
+                            ? attackRingPathCost(r.idxOrKi, r.pos, candNode.tile, r.minR, r.maxR)
+                            : projectedSpawnAttackRingCost(r.localGrid, r.pos, candNode.tile, r.minR, r.maxR);
+                        if (eMc >= UNIFIED_UNREACHABLE_COST)
+                            continue;
+                        const int eArrive = r.canMoveAndFire
+                            ? (eMc == 0 ? r.readyTurn : (r.move > 0 ? std::max(r.readyTurn, r.readyTurn - 1 + (eMc + r.move - 1) / r.move) : horizon))
+                            : (eMc == 0 ? r.readyTurn : (r.move > 0 ? r.readyTurn + (std::max(1, eMc) + r.move - 1) / r.move : horizon));
+                        if (eArrive > candNode.capFinishTurn || eArrive >= horizon)
+                            continue;
+                        // Conserved 1-to-1 cover check requiring a genuine favorable combat trade at actual post-E0 HP.
+                        std::size_t matchedCover = coverPool.size();
+                        for (std::size_t ci = 0; ci < coverPool.size(); ++ci)
+                        {
+                            if (spentCover[ci] != 0)
+                                continue;
+                            const auto & fc = coverPool[ci];
+                            if (!fc.isProjected && fc.idxOrKi == candNode.capKi)
+                                continue;
+                            double cBase = 0.0;
+                            double rRet = 0.0;
+                            bool rCanCounter = false;
+                            if (!fc.isProjected && !r.isProjected)
+                            {
+                                cBase = maxWeaponBaseDamage(fc.idxOrKi, r.idxOrKi, fc.strikeRange);
+                                rCanCounter = unitCanCounterAtDistance(r.idxOrKi, fc.strikeRange);
+                                if (rCanCounter)
+                                    rRet = maxWeaponBaseDamage(r.idxOrKi, fc.idxOrKi, fc.strikeRange);
+                            }
+                            else if (!fc.isProjected && r.isProjected)
+                            {
+                                const auto & pe = enemySpawnsRef[static_cast<std::size_t>(r.idxOrKi)];
+                                if (fc.idxOrKi >= 0 && static_cast<std::size_t>(fc.idxOrKi) < pe.counterFromUnitKi.size())
+                                    cBase = pe.counterFromUnitKi[static_cast<std::size_t>(fc.idxOrKi)];
+                                rCanCounter = (fc.strikeRange == 1 || pe.canCounterOnRangeAttacks);
+                                if (rCanCounter && fc.idxOrKi >= 0 &&
+                                    static_cast<std::size_t>(fc.idxOrKi) < pe.baseDamageVsUnitKi.size())
+                                    rRet = pe.baseDamageVsUnitKi[static_cast<std::size_t>(fc.idxOrKi)];
+                            }
+                            else if (fc.isProjected && !r.isProjected)
+                            {
+                                const auto & po = ownSpawnsRef[static_cast<std::size_t>(fc.idxOrKi)];
+                                if (r.idxOrKi >= 0 && static_cast<std::size_t>(r.idxOrKi) < po.baseDamageVsUnitKi.size())
+                                    cBase = po.baseDamageVsUnitKi[static_cast<std::size_t>(r.idxOrKi)];
+                                rCanCounter = unitCanCounterAtDistance(r.idxOrKi, fc.strikeRange);
+                                if (rCanCounter && r.idxOrKi >= 0 &&
+                                    static_cast<std::size_t>(r.idxOrKi) < po.counterFromUnitKi.size())
+                                    rRet = po.counterFromUnitKi[static_cast<std::size_t>(r.idxOrKi)];
+                            }
+                            if (cBase <= 0.0)
+                                continue;
+                            const int cMc = !fc.isProjected
+                                ? attackRingPathCost(fc.idxOrKi, fc.pos, candNode.tile, fc.strikeRange, fc.maxRange)
+                                : projectedSpawnAttackRingCost(fc.localGrid, fc.pos, candNode.tile, fc.strikeRange, fc.maxRange);
+                            if (cMc >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            const int cArrive = fc.canMoveAndFire
+                                ? (cMc == 0 ? fc.readyTurn : (fc.rawMove > 0 ? std::max(fc.readyTurn, fc.readyTurn - 1 + (cMc + fc.rawMove - 1) / fc.rawMove) : horizon))
+                                : (cMc == 0 ? fc.readyTurn : (fc.rawMove > 0 ? fc.readyTurn + (std::max(1, cMc) + fc.rawMove - 1) / fc.rawMove : horizon));
+                            if (cArrive > eArrive)
+                                continue;
+                            const double cRaw = terrainReducedDamage(TerrainDefenseRule{}, cBase, fc.hp, ceilHpSteps(r.hp));
+                            const double cHit = engineShotDamage(cRaw);
+                            if (cHit <= 0.0)
+                                continue;
+                            const double rAfter = engineHpAfterReply(r.hp, cHit);
+                            const MilliFunds rLoss = combatCapitalLoss(r.cost, r.hp, rAfter);
+                            MilliFunds fcCtr = 0;
+                            if (rAfter > 0.0 && rCanCounter && rRet > 0.0)
+                            {
+                                const double rawRet = sameActionCounterDamage(
+                                    TerrainDefenseRule{}, rRet, fc.hp, cRaw, ceilHpSteps(r.hp));
+                                fcCtr = combatCapitalLoss(fc.cost, fc.hp, engineHpAfterReply(fc.hp, engineShotDamage(rawRet)));
+                            }
+                            if (rLoss > 0 && rLoss >= fcCtr)
+                            {
+                                matchedCover = ci;
+                                break;
+                            }
+                        }
+                        if (matchedCover < coverPool.size())
+                        {
+                            spentCover[matchedCover] = 1;
+                            spentRaider[ri] = 1;
+                            continue;
+                        }
+                        const double hit = engineShotDamage(terrainReducedDamage(defRule, bDmg, r.hp, ceilHpSteps(simHp)));
+                        if (hit <= 0.0)
+                            continue;
+                        simHp = engineHpAfterReply(simHp, hit);
+                        earliestHitTurn = std::min(earliestHitTurn, eArrive);
+                        hittingRaiders.push_back(ri);
+                        if (simHp <= 0.0)
+                            break;
+                    }
+                    if (earliestHitTurn >= horizon)
+                        continue;
+                    const int remSteps = ceilHpSteps(simHp);
+                    const int remRate = replyCaptureRate(
+                        candNode.capOrigRate, std::max(0, candNode.capOrigHp - remSteps), remSteps <= 0);
+                    const int remCapTurns = std::max(0, candNode.capFinishTurn - earliestHitTurn + 1);
+                    if (remSteps <= 0 || remRate <= 0 || candNode.baseCarried + remRate * remCapTurns < capPts)
+                    {
+                        blocked[candNode.n] = 1;
+                        if (candNode.n < m_fast->overmatch.nodeEnemyOverrunTurn.size())
+                            m_fast->overmatch.nodeEnemyOverrunTurn[candNode.n] = earliestHitTurn;
+                        for (const std::size_t ri : hittingRaiders)
+                            spentRaider[ri] = 1;
+                    }
+                }
+            }
         }
         return blocked;
     }
@@ -8115,6 +8970,41 @@ namespace Coordinator
         }
         const int horizon = m_stockField.horizonTurns();
         const int capPts = m_stockField.capturePointsToCapture();
+        const std::uint32_t denialFriendlyOccGen = !m_enemyCapperFactories.empty() ? nextOccFriendlyGen() : 0;
+        if (denialFriendlyOccGen != 0)
+        {
+            std::vector<std::uint8_t> seenF(m_local.units.size(), 0);
+            for (const auto & actor : eval.actors)
+            {
+                const auto & member = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                const int ki = member.knowledgeUnitIndex;
+                if (ki >= 0 && static_cast<std::size_t>(ki) < seenF.size())
+                    seenF[static_cast<std::size_t>(ki)] = 1;
+                if (actor.stepsAfterReply <= 0)
+                    continue;
+                const TilePoint dst = member.candidates[static_cast<std::size_t>(actor.candidateIndex)].destination;
+                if (dst.x >= 0 && dst.x < m_local.width && dst.y >= 0 && dst.y < m_local.height)
+                    m_occFriendlyGen[static_cast<std::size_t>(dst.y) * static_cast<std::size_t>(m_local.width) +
+                                     static_cast<std::size_t>(dst.x)] = denialFriendlyOccGen;
+            }
+            for (int ki = 0; ki < static_cast<int>(m_local.units.size()); ++ki)
+            {
+                if (seenF[static_cast<std::size_t>(ki)] != 0)
+                    continue;
+                const auto & fp = m_local.units[static_cast<std::size_t>(ki)];
+                if (!fp.present || fp.enemy || fp.tile == INVALID_TILE)
+                    continue;
+                if (fp.tile.x >= 0 && fp.tile.x < m_local.width && fp.tile.y >= 0 && fp.tile.y < m_local.height)
+                    m_occFriendlyGen[static_cast<std::size_t>(fp.tile.y) * static_cast<std::size_t>(m_local.width) +
+                                     static_cast<std::size_t>(fp.tile.x)] = denialFriendlyOccGen;
+            }
+        }
+        const auto isEnemyFactoryPadBlocked = [&](TilePoint f) -> bool {
+            if (denialFriendlyOccGen == 0 || f.x < 0 || f.x >= m_local.width || f.y < 0 || f.y >= m_local.height)
+                return false;
+            return m_occFriendlyGen[static_cast<std::size_t>(f.y) * static_cast<std::size_t>(m_local.width) +
+                                    static_cast<std::size_t>(f.x)] == denialFriendlyOccGen;
+        };
         const auto isKilledInF0 = [&](int ki) {
             for (const auto & [tk, hp] : finalEnemyHp)
             {
@@ -8179,6 +9069,8 @@ namespace Coordinator
             }
             for (const TilePoint f : m_enemyCapperFactories)
             {
+                if (isEnemyFactoryPadBlocked(f))
+                    continue;
                 const int dist = m_sampleCapperKi != NO_UNIT
                     ? gridMoveCostForUnit(m_sampleCapperKi, f, propTile)
                     : (!m_local.grids.empty() ? gridTileDistance(0, f, propTile, false) : UNIFIED_UNREACHABLE_COST);
@@ -8191,7 +9083,8 @@ namespace Coordinator
                 const int capTurns = (capPts + UNIT_HP_STEPS - 1) / UNIT_HP_STEPS;
                 bestReplaceFinish = std::min(bestReplaceFinish, arriveTurns + capTurns - 1);
             }
-            if (bestReplaceFinish >= std::numeric_limits<int>::max()) return raw.delayCredit;
+            if (bestReplaceFinish >= std::numeric_limits<int>::max() || m_stockField.enemyOptimum() <= 0)
+                return raw.delayCredit;
             const int delayTurns = std::max(0, std::min(horizon, bestReplaceFinish - beforeTurns));
             const auto col = mirroredColumn(m_stockField.enemyColumn(slot));
             const MilliFunds swing = incomeSwing(col.income, delayTurns, col.ownerBefore, OwnerSign::Enemy);
@@ -8267,6 +9160,8 @@ namespace Coordinator
                                 }
                                 for (const TilePoint f : m_enemyCapperFactories)
                                 {
+                                    if (isEnemyFactoryPadBlocked(f))
+                                        continue;
                                     const int dist = m_sampleCapperKi != NO_UNIT
                                         ? gridMoveCostForUnit(m_sampleCapperKi, f, kuTile)
                                         : (!m_local.grids.empty() ? gridTileDistance(0, f, kuTile, false) : UNIFIED_UNREACHABLE_COST);
@@ -8447,6 +9342,8 @@ namespace Coordinator
                         }
                         for (const TilePoint f : m_enemyCapperFactories)
                         {
+                            if (isEnemyFactoryPadBlocked(f))
+                                continue;
                             const int dist = gridMoveCostForUnit(killedKi, f, propTile);
                             if (dist < UNIFIED_UNREACHABLE_COST)
                                 replaceArrive = std::min(replaceArrive, 1 + (dist + moveE - 1) / moveE);
@@ -8873,7 +9770,8 @@ namespace Coordinator
                 continue;
             PropertyIncome inc = captureIncome(prop);
             OwnerSign ownerBefore = prop.ownerId == NO_OWNER ? OwnerSign::Neutral : OwnerSign::Enemy;
-            if (const int colSlot = m_stockField.columnSlotAt({prop.x, prop.y}); colSlot != NO_STOCK_COLUMN)
+            if (const int colSlot = m_stockField.columnSlotAt({prop.x, prop.y});
+                colSlot != NO_STOCK_COLUMN && m_stockField.enemyOptimum() > 0)
             {
                 const auto col = mirroredColumn(m_stockField.enemyColumn(colSlot));
                 inc = col.income;
@@ -9891,7 +10789,6 @@ namespace Coordinator
                 m_enemyPathDistByKi.emplace(router.ki, &it->second);
             }
         }
-        precomputeTransportFerry();
     }
 
     std::pair<bool, MilliFunds> UnifiedTeamEvaluator::computeOwnPropertyCaptureRisk(
@@ -10036,6 +10933,24 @@ namespace Coordinator
             for (int e = 0; e < static_cast<int>(m_local.units.size()); ++e)
                 addEnemyCapper(e);
         }
+        const std::uint32_t occFriendlyGen = nextOccFriendlyGen();
+        for (const auto & f : friendlyOccupied)
+        {
+            if (f.second.x >= 0 && f.second.x < m_local.width && f.second.y >= 0 && f.second.y < m_local.height)
+            {
+                const std::size_t cIdx = static_cast<std::size_t>(f.second.y) * static_cast<std::size_t>(m_local.width) +
+                    static_cast<std::size_t>(f.second.x);
+                m_occFriendlyGen[cIdx] = occFriendlyGen;
+                m_occFriendlyKi[cIdx] = f.first;
+            }
+        }
+        const auto isFriendlyOccupied = [&](TilePoint t) {
+            if (t.x < 0 || t.x >= m_local.width || t.y < 0 || t.y >= m_local.height)
+                return false;
+            return m_occFriendlyGen[static_cast<std::size_t>(t.y) * static_cast<std::size_t>(m_local.width) +
+                                    static_cast<std::size_t>(t.x)] == occFriendlyGen;
+        };
+
         // Also include legally visible loaded enemy transport cappers able to unload onto or adjacent to own properties on E0.
         for (int trKi = 0; trKi < static_cast<int>(m_local.units.size()); ++trKi)
         {
@@ -10104,6 +11019,8 @@ namespace Coordinator
                         for (int x = x0; x <= x1 && !canLandNearProp; ++x)
                         {
                             const TilePoint uTile{x, y};
+                            if (isFriendlyOccupied(uTile))
+                                continue;
                             if (unloadMask != nullptr)
                             {
                                 const std::size_t cIdx =
@@ -10114,17 +11031,24 @@ namespace Coordinator
                             }
                             if (gridTileDistance(trGrid, trP.tile, uTile, false) > trP.movement)
                                 continue;
+                            if (!boundedCanReachGoal(trKi, trGrid, trP.tile, uTile, trP.movement,
+                                                     occFriendlyGen, INVALID_TILE, false))
+                                continue;
                             for (const EntryDirection dir : ENTRY_DIRECTIONS)
                             {
                                 const StepVector sv = entryStep(dir);
                                 const TilePoint dTile{uTile.x + sv.dx, uTile.y + sv.dy};
                                 if (dTile.x < 0 || dTile.x >= m_local.width || dTile.y < 0 || dTile.y >= m_local.height)
                                     continue;
+                                if (isFriendlyOccupied(dTile))
+                                    continue;
                                 if (cGrid >= 0 && cGrid < static_cast<int>(m_local.grids.size()) &&
                                     !tileEnterable(m_local.grids[static_cast<std::size_t>(cGrid)], dTile))
                                     continue;
                                 if (dTile == prop.tile ||
-                                    (cGrid >= 0 && gridTileDistance(cGrid, dTile, prop.tile, false) <= cp.movement))
+                                    (cGrid >= 0 && gridTileDistance(cGrid, dTile, prop.tile, false) <= cp.movement &&
+                                     boundedCanReachGoal(cKi, cGrid, dTile, prop.tile, cp.movement,
+                                                         occFriendlyGen, INVALID_TILE, false)))
                                 {
                                     canLandNearProp = true;
                                     landingTile = dTile;
@@ -10141,25 +11065,12 @@ namespace Coordinator
                 }
             }
         }
-        if (enemyCappers.empty()) return {true, 0};
-
-        const std::uint32_t occFriendlyGen = nextOccFriendlyGen();
-        for (const auto & f : friendlyOccupied)
-        {
-            if (f.second.x >= 0 && f.second.x < m_local.width && f.second.y >= 0 && f.second.y < m_local.height)
-            {
-                const std::size_t cIdx = static_cast<std::size_t>(f.second.y) * static_cast<std::size_t>(m_local.width) +
-                    static_cast<std::size_t>(f.second.x);
-                m_occFriendlyGen[cIdx] = occFriendlyGen;
-                m_occFriendlyKi[cIdx] = f.first;
-            }
-        }
-        const auto isFriendlyOccupied = [&](TilePoint t) {
-            if (t.x < 0 || t.x >= m_local.width || t.y < 0 || t.y >= m_local.height)
-                return false;
-            return m_occFriendlyGen[static_cast<std::size_t>(t.y) * static_cast<std::size_t>(m_local.width) +
-                                    static_cast<std::size_t>(t.x)] == occFriendlyGen;
-        };
+        const bool hasProjEnemyCappers = m_productionModel != nullptr && m_productionModel->valid() &&
+            std::ranges::any_of(m_productionModel->projectedEnemySpawns(), [&](const ProjectedProductionSpawn & sp) {
+                return sp.canCapture && sp.captureRate > 0 && sp.movementPoints > 0 && !sp.padOccupiedNow &&
+                    !isFriendlyOccupied(sp.tile);
+            });
+        if (enemyCappers.empty() && !hasProjEnemyCappers) return {true, 0};
         const auto enemyCapperCanReach = [&](const EnemyCapper & ec, TilePoint goal) {
             const int effGrid = (ec.grid >= 0 && ec.grid < static_cast<int>(m_local.grids.size()))
                 ? ec.grid : (!m_local.grids.empty() ? 0 : -1);
@@ -10235,10 +11146,15 @@ namespace Coordinator
         std::vector<TilePoint> globalClaimedMeleeAdj;
         bool hqCaptureStartSafe = true;
         MilliFunds totalRisk = 0;
-        const bool hasOvermatchSurplus = m_fast && m_fast->overmatch.evalGen != 0 &&
+        const bool hasLiveOvermatchSurplus = m_fast && m_fast->overmatch.evalGen != 0 &&
             !m_fast->overmatch.uncoveredEnemyKis.empty();
+        const bool hasProjOvermatchSurplus = m_fast && m_fast->overmatch.evalGen != 0 &&
+            !m_fast->overmatch.uncoveredProjEnemyIdx.empty() &&
+            m_productionModel != nullptr && m_productionModel->valid();
+        const bool hasOvermatchSurplus = hasLiveOvermatchSurplus || hasProjOvermatchSurplus;
         if (m_fast)
             m_fast->overmatch.ownPropOverrunTurn.assign(m_ownCapturableProperties.size(), horizon);
+        std::vector<std::size_t> overrunPropCandidates;
         for (std::size_t propIdx = 0; propIdx < m_ownCapturableProperties.size(); ++propIdx)
         {
             const auto & prop = m_ownCapturableProperties[propIdx];
@@ -10272,90 +11188,8 @@ namespace Coordinator
             }
             if (!strongestThreat)
             {
-                // Multi-turn combat+capper overrun risk on non-HQ own properties when uncovered enemy surplus escorts an approaching capper.
                 if (!prop.isHq && hasOvermatchSurplus)
-                {
-                    const auto & ov = m_fast->overmatch;
-                    int bestOverrunFinish = horizon;
-                    int bestEcArrive = horizon;
-                    for (const auto & ec : enemyCappers)
-                    {
-                        if (ec.fromLoadedTransport || ec.rate <= 0 || ec.movement <= 0)
-                            continue;
-                        const int dist = gridMoveCostForUnit(ec.ki, ec.pos, prop.tile);
-                        if (dist >= UNIFIED_UNREACHABLE_COST)
-                            continue;
-                        const int ecArrive = std::max(2, (dist + ec.movement - 1) / ec.movement);
-                        const int capTurns = (capPts + ec.rate - 1) / ec.rate;
-                        const int finTurn = ecArrive + capTurns - 1;
-                        if (finTurn >= horizon || finTurn >= bestOverrunFinish)
-                            continue;
-                        bool escortedBySurplus = false;
-                        for (std::size_t ui = 0; ui < ov.uncoveredEnemyKis.size(); ++ui)
-                        {
-                            const int eKi = ov.uncoveredEnemyKis[ui];
-                            if (eKi == ec.ki || eKi < 0 || eKi >= static_cast<int>(m_local.units.size()))
-                                continue;
-                            const auto [eMinR, eMaxR] = unitAttackRange(eKi);
-                            const int eMove = std::max(0, m_local.units[static_cast<std::size_t>(eKi)].movement);
-                            const int eMc = attackRingPathCost(eKi, ov.uncoveredEnemyPos[ui], prop.tile, eMinR, eMaxR);
-                            if (eMc >= UNIFIED_UNREACHABLE_COST)
-                                continue;
-                            const int eArrive = unitCanMoveAndFire(eKi)
-                                ? (eMc == 0 ? 1 : (eMove > 0 ? std::max(1, (eMc + eMove - 1) / eMove) : horizon))
-                                : (eMc == 0 ? 1 : (eMove > 0 ? 1 + (std::max(1, eMc) + eMove - 1) / eMove : horizon));
-                            if (eArrive <= ecArrive)
-                            {
-                                escortedBySurplus = true;
-                                break;
-                            }
-                        }
-                        if (!escortedBySurplus)
-                            continue;
-                        const bool hasUnconcededDefender = std::ranges::any_of(responders, [&](const FriendlyResponder & fr) {
-                            if (fr.busyCapturing || fr.ki < 0 ||
-                                static_cast<std::size_t>(fr.ki) >= ov.friendlyConcededMask.size() ||
-                                ov.friendlyConcededMask[static_cast<std::size_t>(fr.ki)] != 0)
-                                return false;
-                            if (maxWeaponBaseDamage(fr.ki, ec.ki, fr.strikeRange) <= 0.0)
-                                return false;
-                            const int fMc = attackRingPathCost(fr.ki, fr.pos, prop.tile, fr.strikeRange, fr.maxRange);
-                            if (fMc >= UNIFIED_UNREACHABLE_COST)
-                                return false;
-                            const int fMove = std::max(0, m_local.units[static_cast<std::size_t>(fr.ki)].movement);
-                            const int fArrive = unitCanMoveAndFire(fr.ki)
-                                ? (fMc == 0 ? 1 : (fMove > 0 ? std::max(1, (fMc + fMove - 1) / fMove) : horizon))
-                                : (fMc == 0 ? 1 : (fMove > 0 ? 1 + (std::max(1, fMc) + fMove - 1) / fMove : horizon));
-                            return fArrive <= ecArrive;
-                        });
-                        if (!hasUnconcededDefender)
-                        {
-                            bestOverrunFinish = finTurn;
-                            bestEcArrive = ecArrive;
-                        }
-                    }
-                    if (bestOverrunFinish < horizon && bestEcArrive < horizon)
-                    {
-                        m_fast->overmatch.ownPropOverrunTurn[propIdx] = bestOverrunFinish;
-                        const MilliFunds swing = incomeSwing(
-                            prop.income, m_stockContext.valid() ? 1 : std::max<std::int32_t>(1, horizon - bestOverrunFinish),
-                            OwnerSign::Ours, OwnerSign::Enemy);
-                        MilliFunds rawLoss = swing < 0 ? -swing : swing;
-                        if (m_productionModel != nullptr && m_productionModel->valid())
-                        {
-                            const MilliFunds strat = m_productionModel->ownStrategicCaptureLoss(prop.tile, horizon);
-                            const MilliFunds stratPart = m_stockContext.valid()
-                                ? (strat / std::max<std::int32_t>(1, horizon - 1))
-                                : ((strat * (horizon - bestOverrunFinish)) / std::max<std::int32_t>(1, horizon - 1));
-                            RelativeStockDetail::checkedAdd(rawLoss, stratPart);
-                        }
-                        const MilliFunds loss = m_stockContext.valid()
-                            ? (rawLoss * (horizon - bestOverrunFinish)) / std::max<std::int32_t>(1, horizon)
-                            : rawLoss;
-                        if (loss > 0)
-                            RelativeStockDetail::checkedAdd(totalRisk, loss);
-                    }
-                }
+                    overrunPropCandidates.push_back(propIdx);
                 continue;
             }
             ensureDefenseDetails();
@@ -10496,6 +11330,8 @@ namespace Coordinator
                     double eCounterBase{0.0};
                     TerrainDefenseRule frDef{};
                     bool indirect{false};
+                    double hqDefenderDmgBase{0.0};
+                    double hqDefenderHp{0.0};
                 };
                 const auto multiTurnCapturePrevented = [&](double remHpAfterFirstWave,
                                                            const std::vector<SpentResponderState> & spentStates) {
@@ -10522,6 +11358,15 @@ namespace Coordinator
                         {
                             if (st.hp <= 0.0)
                                 continue;
+                            // Uncovered enemy defenders counter-attack HQ rescue responders between F1 and F2+.
+                            if (st.hqDefenderDmgBase > 0.0 && st.hqDefenderHp > 0.0)
+                            {
+                                const double edHit = engineShotDamage(terrainReducedDamage(
+                                    st.frDef, st.hqDefenderDmgBase, st.hqDefenderHp, ceilHpSteps(st.hp)));
+                                st.hp = engineHpAfterReply(st.hp, edHit);
+                                if (st.hp <= 0.0)
+                                    continue;
+                            }
                             const double rawH = terrainReducedDamage(
                                 defRule, st.baseDmg, st.hp, ceilHpSteps(curEnemyHp));
                             const double h = engineShotDamage(rawH);
@@ -10583,7 +11428,7 @@ namespace Coordinator
                         const double eCtrBase = unitCanCounterAtDistance(strongestThreat->ki, fireDist)
                             ? maxWeaponBaseDamage(strongestThreat->ki, fr.ki, fireDist) : 0.0;
                         const TilePoint frDefTile = (!item.indirect && chosenAdj != INVALID_TILE) ? chosenAdj : fr.pos;
-                        const TerrainDefenseRule frDef = (eCtrBase > 0.0 && m_local.defense)
+                        const TerrainDefenseRule frDef = m_local.defense
                             ? m_local.defense(fr.ki, frDefTile) : TerrainDefenseRule{};
                         if (nextRemHp > 0.0 && eCtrBase > 0.0)
                         {
@@ -10591,12 +11436,36 @@ namespace Coordinator
                                 frDef, eCtrBase, remHp, rawHit, ceilHpSteps(fr.hp));
                             frAfterHp = engineHpAfterReply(fr.hp, engineShotDamage(rawC));
                         }
+                        double hqDefBase = 0.0;
+                        double hqDefHp = 0.0;
+                        if (prop.isHq && frAfterHp > 0.0)
+                        {
+                            double bestThreat = 0.0;
+                            for (const auto & ed : enemyDefenders)
+                            {
+                                if (ed.ki == strongestThreat->ki || ed.hp <= 0.0)
+                                    continue;
+                                const double edB = maxWeaponBaseDamage(ed.ki, fr.ki, ed.strikeRange);
+                                if (edB <= 0.0)
+                                    continue;
+                                if (!canEnemyReachAttackOccupied(
+                                        ed.ki, ed.pos, frDefTile, ed.moveBudget, ed.strikeRange, ed.maxRange,
+                                        occFriendlyGen))
+                                    continue;
+                                if (edB * ed.hp > bestThreat)
+                                {
+                                    bestThreat = edB * ed.hp;
+                                    hqDefBase = edB;
+                                    hqDefHp = ed.hp;
+                                }
+                            }
+                        }
                         remHp = nextRemHp;
                         usedAdjMask |= chosenDirMask;
                         spentOut.push_back(item.ri);
                         if (chosenAdj != INVALID_TILE)
                             adjOut.push_back(chosenAdj);
-                        spentStates.push_back({frAfterHp, item.hit, eCtrBase, frDef, item.indirect});
+                        spentStates.push_back({frAfterHp, item.hit, eCtrBase, frDef, item.indirect, hqDefBase, hqDefHp});
                         if (multiTurnCapturePrevented(remHp, spentStates))
                         {
                             if (remHpOut != nullptr)
@@ -10741,6 +11610,8 @@ namespace Coordinator
                             }
                             for (const TilePoint f : m_enemyCapperFactories)
                             {
+                                if (isFriendlyOccupied(f))
+                                    continue;
                                 const int dist = m_sampleCapperKi != NO_UNIT
                                     ? gridMoveCostForUnit(m_sampleCapperKi, f, prop.tile)
                                     : (!m_local.grids.empty() ? gridTileDistance(0, f, prop.tile, false) : UNIFIED_UNREACHABLE_COST);
@@ -10805,6 +11676,339 @@ namespace Coordinator
                         RelativeStockDetail::checkedAdd(loss, stratPart);
                     }
                     RelativeStockDetail::checkedAdd(totalRisk, loss);
+                }
+            }
+        }
+
+        // Conserved 1-to-1 multi-turn combat+capper overrun pass on non-HQ own properties with real lethality/trade checks.
+        if (hasOvermatchSurplus && !overrunPropCandidates.empty())
+        {
+            const auto & ov = m_fast->overmatch;
+            struct OwnOverrunCapper
+            {
+                bool isProjected{false};
+                int idxOrKi{NO_UNIT};
+                TilePoint pos{INVALID_TILE};
+                int rate{0};
+                int movement{0};
+                int readyTurn{2};
+                int localGrid{-1};
+            };
+            struct OwnOverrunEscort
+            {
+                bool isProjected{false};
+                int idxOrKi{NO_UNIT};
+                TilePoint pos{INVALID_TILE};
+                double hp{0.0};
+                MilliFunds cost{0};
+                int move{0};
+                int minR{1};
+                int maxR{1};
+                bool canMoveAndFire{true};
+                int readyTurn{1};
+                int localGrid{-1};
+            };
+            struct OwnOverrunDefender
+            {
+                bool isProjected{false};
+                int idxOrKi{NO_UNIT};
+                TilePoint pos{INVALID_TILE};
+                double hp{0.0};
+                MilliFunds cost{0};
+                int move{0};
+                int strikeRange{1};
+                int maxRange{1};
+                bool canMoveAndFire{true};
+                int readyTurn{1};
+                int localGrid{-1};
+            };
+            static const std::vector<ProjectedProductionSpawn> emptySpawns;
+            const auto & enemySpawnsRef = (m_productionModel != nullptr && m_productionModel->valid())
+                ? m_productionModel->projectedEnemySpawns() : emptySpawns;
+            const auto & ownSpawnsRef = (m_productionModel != nullptr && m_productionModel->valid())
+                ? m_productionModel->projectedOwnSpawns() : emptySpawns;
+
+            std::vector<OwnOverrunCapper> overrunCappers;
+            for (const auto & ec : enemyCappers)
+            {
+                if (ec.fromLoadedTransport || ec.rate <= 0 || ec.movement <= 0)
+                    continue;
+                overrunCappers.push_back({false, ec.ki, ec.pos, ec.rate, ec.movement, 2, ec.grid});
+            }
+            for (std::size_t si = 0; si < enemySpawnsRef.size(); ++si)
+            {
+                const auto & sp = enemySpawnsRef[si];
+                if (!sp.canCapture || sp.captureRate <= 0 || sp.movementPoints <= 0 ||
+                    sp.padOccupiedNow || isFriendlyOccupied(sp.tile))
+                    continue;
+                overrunCappers.push_back({
+                    true, static_cast<int>(si), sp.tile, sp.captureRate, sp.movementPoints,
+                    std::max<int>(2, sp.spawnMoveTurn), mapProdGridToLocalGrid(sp.gridId),
+                });
+            }
+            std::vector<OwnOverrunEscort> overrunEscorts;
+            for (std::size_t ui = 0; ui < ov.uncoveredEnemyKis.size(); ++ui)
+            {
+                const int eKi = ov.uncoveredEnemyKis[ui];
+                const double eRemHp = ov.uncoveredEnemyRemHp[ui];
+                const TilePoint ePos = ov.uncoveredEnemyPos[ui];
+                if (eKi < 0 || eKi >= static_cast<int>(m_local.units.size()) || eRemHp <= 0.0 || ePos == INVALID_TILE)
+                    continue;
+                const auto & ep = m_local.units[static_cast<std::size_t>(eKi)];
+                const bool hasWpn = ep.hasNativeWeapon ||
+                    (eKi < static_cast<int>(m_knowledge.units().size()) &&
+                     m_knowledge.units()[static_cast<std::size_t>(eKi)].hasWeapons);
+                if (!hasWpn)
+                    continue;
+                const auto [eMinR, eMaxR] = unitAttackRange(eKi);
+                bool dealsRealDamage = (m_sampleCapperKi != NO_UNIT && maxWeaponBaseDamage(eKi, m_sampleCapperKi, eMinR) > 0.0);
+                if (!dealsRealDamage)
+                {
+                    for (const auto & fr : responders)
+                    {
+                        if (maxWeaponBaseDamage(eKi, fr.ki, eMinR) > 0.0)
+                        {
+                            dealsRealDamage = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dealsRealDamage)
+                    continue;
+                overrunEscorts.push_back({
+                    false, eKi, ePos, eRemHp, ep.replacementCost, std::max(0, ep.movement),
+                    eMinR, eMaxR, unitCanMoveAndFire(eKi), 1, pawnTravelGrid(ep),
+                });
+            }
+            if (hasProjOvermatchSurplus)
+            {
+                for (const int spIdx : ov.uncoveredProjEnemyIdx)
+                {
+                    if (spIdx < 0 || static_cast<std::size_t>(spIdx) >= enemySpawnsRef.size())
+                        continue;
+                    const auto & sp = enemySpawnsRef[static_cast<std::size_t>(spIdx)];
+                    if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 ||
+                        sp.padOccupiedNow || isFriendlyOccupied(sp.tile))
+                        continue;
+                    const bool dealsRealDamage = std::ranges::any_of(sp.baseDamageVsUnitKi, [](double d) { return d > 0.0; });
+                    if (!dealsRealDamage)
+                        continue;
+                    overrunEscorts.push_back({
+                        true, spIdx, sp.tile, sp.hp, sp.cost, std::max(0, sp.movementPoints),
+                        std::max(1, sp.minRange), std::max(1, sp.maxRange), sp.canMoveAndFire,
+                        std::max<int>(2, sp.spawnMoveTurn), mapProdGridToLocalGrid(sp.gridId),
+                    });
+                }
+            }
+            if (!overrunCappers.empty() && !overrunEscorts.empty())
+            {
+                std::vector<OwnOverrunDefender> overrunDefenders;
+                for (const auto & fr : responders)
+                {
+                    if (fr.busyCapturing || fr.ki < 0 || fr.hp <= 0.0)
+                        continue;
+                    if (static_cast<std::size_t>(fr.ki) < ov.friendlyConcededMask.size() &&
+                        ov.friendlyConcededMask[static_cast<std::size_t>(fr.ki)] != 0)
+                        continue;
+                    const auto & fp = m_local.units[static_cast<std::size_t>(fr.ki)];
+                    const bool hasWpn = fp.hasNativeWeapon ||
+                        (fr.ki < static_cast<int>(m_knowledge.units().size()) &&
+                         m_knowledge.units()[static_cast<std::size_t>(fr.ki)].hasWeapons);
+                    if (!hasWpn)
+                        continue;
+                    overrunDefenders.push_back({
+                        false, fr.ki, fr.pos, fr.hp, fr.cost, std::max(0, fp.movement),
+                        fr.strikeRange, fr.maxRange, unitCanMoveAndFire(fr.ki), 1, pawnTravelGrid(fp),
+                    });
+                }
+                for (std::size_t si = 0; si < ownSpawnsRef.size(); ++si)
+                {
+                    const auto & sp = ownSpawnsRef[si];
+                    if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 ||
+                        sp.padOccupiedNow || isFriendlyOccupied(sp.tile))
+                        continue;
+                    overrunDefenders.push_back({
+                        true, static_cast<int>(si), sp.tile, sp.hp, sp.cost, std::max(0, sp.movementPoints),
+                        std::max(1, sp.minRange), std::max(1, sp.maxRange), sp.canMoveAndFire,
+                        std::max<int>(2, sp.spawnMoveTurn), mapProdGridToLocalGrid(sp.gridId),
+                    });
+                }
+                std::stable_sort(overrunPropCandidates.begin(), overrunPropCandidates.end(),
+                                 [&](std::size_t a, std::size_t b) {
+                                     const MilliFunds va = propertyOneTurnSwingAt(m_ownCapturableProperties[a].tile);
+                                     const MilliFunds vb = propertyOneTurnSwingAt(m_ownCapturableProperties[b].tile);
+                                     if (va != vb) return va > vb;
+                                     return a < b;
+                                 });
+                std::vector<std::uint8_t> usedOwnOverrunCapper(overrunCappers.size(), 0);
+                std::vector<std::uint8_t> usedOwnOverrunEscort(overrunEscorts.size(), 0);
+                std::vector<std::uint8_t> usedOwnOverrunDefender(overrunDefenders.size(), 0);
+
+                for (const std::size_t propIdx : overrunPropCandidates)
+                {
+                    const auto & prop = m_ownCapturableProperties[propIdx];
+                    int bestOverrunFinish = horizon;
+                    std::size_t chosenCapper = overrunCappers.size();
+                    std::size_t chosenEscort = overrunEscorts.size();
+                    for (std::size_t ci = 0; ci < overrunCappers.size(); ++ci)
+                    {
+                        if (usedOwnOverrunCapper[ci] != 0)
+                            continue;
+                        const auto & ec = overrunCappers[ci];
+                        const int dist = !ec.isProjected
+                            ? gridMoveCostForUnit(ec.idxOrKi, ec.pos, prop.tile)
+                            : (ec.localGrid >= 0 ? gridTileDistance(ec.localGrid, ec.pos, prop.tile, false) : UNIFIED_UNREACHABLE_COST);
+                        if (dist >= UNIFIED_UNREACHABLE_COST)
+                            continue;
+                        const int ecArrive = std::max(ec.readyTurn, ec.readyTurn - 1 + (dist + ec.movement - 1) / ec.movement);
+                        const int capTurns = (capPts + ec.rate - 1) / ec.rate;
+                        const int finTurn = ecArrive + capTurns - 1;
+                        if (finTurn >= horizon || finTurn >= bestOverrunFinish)
+                            continue;
+                        std::size_t matchedEscort = overrunEscorts.size();
+                        for (std::size_t ei = 0; ei < overrunEscorts.size(); ++ei)
+                        {
+                            if (usedOwnOverrunEscort[ei] != 0)
+                                continue;
+                            const auto & esc = overrunEscorts[ei];
+                            if (!esc.isProjected && !ec.isProjected && esc.idxOrKi == ec.idxOrKi)
+                                continue;
+                            if (esc.isProjected && ec.isProjected && esc.idxOrKi == ec.idxOrKi)
+                                continue;
+                            const int eMc = !esc.isProjected
+                                ? attackRingPathCost(esc.idxOrKi, esc.pos, prop.tile, esc.minR, esc.maxR)
+                                : projectedSpawnAttackRingCost(esc.localGrid, esc.pos, prop.tile, esc.minR, esc.maxR);
+                            if (eMc >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            const int eArrive = esc.canMoveAndFire
+                                ? (eMc == 0 ? esc.readyTurn : (esc.move > 0 ? std::max(esc.readyTurn, esc.readyTurn - 1 + (eMc + esc.move - 1) / esc.move) : horizon))
+                                : (eMc == 0 ? esc.readyTurn : (esc.move > 0 ? esc.readyTurn + (std::max(1, eMc) + esc.move - 1) / esc.move : horizon));
+                            if (eArrive > ecArrive)
+                                continue;
+                            // Check for a conserved unconceded friendly defender capable of contesting capper & escort at actual HP.
+                            std::size_t blockingDef = overrunDefenders.size();
+                            for (std::size_t di = 0; di < overrunDefenders.size(); ++di)
+                            {
+                                if (usedOwnOverrunDefender[di] != 0)
+                                    continue;
+                                const auto & fr = overrunDefenders[di];
+                                double dmgVsCap = 0.0;
+                                if (!fr.isProjected && !ec.isProjected)
+                                    dmgVsCap = maxWeaponBaseDamage(fr.idxOrKi, ec.idxOrKi, fr.strikeRange);
+                                else if (!fr.isProjected && ec.isProjected)
+                                {
+                                    const auto & pec = enemySpawnsRef[static_cast<std::size_t>(ec.idxOrKi)];
+                                    if (fr.idxOrKi >= 0 && static_cast<std::size_t>(fr.idxOrKi) < pec.counterFromUnitKi.size())
+                                        dmgVsCap = pec.counterFromUnitKi[static_cast<std::size_t>(fr.idxOrKi)];
+                                }
+                                else if (fr.isProjected && !ec.isProjected)
+                                {
+                                    const auto & pfr = ownSpawnsRef[static_cast<std::size_t>(fr.idxOrKi)];
+                                    if (ec.idxOrKi >= 0 && static_cast<std::size_t>(ec.idxOrKi) < pfr.baseDamageVsUnitKi.size())
+                                        dmgVsCap = pfr.baseDamageVsUnitKi[static_cast<std::size_t>(ec.idxOrKi)];
+                                }
+                                if (dmgVsCap <= 0.0)
+                                    continue;
+                                const int fMc = !fr.isProjected
+                                    ? attackRingPathCost(fr.idxOrKi, fr.pos, prop.tile, fr.strikeRange, fr.maxRange)
+                                    : projectedSpawnAttackRingCost(fr.localGrid, fr.pos, prop.tile, fr.strikeRange, fr.maxRange);
+                                if (fMc >= UNIFIED_UNREACHABLE_COST)
+                                    continue;
+                                const int fArrive = fr.canMoveAndFire
+                                    ? (fMc == 0 ? fr.readyTurn : (fr.move > 0 ? std::max(fr.readyTurn, fr.readyTurn - 1 + (fMc + fr.move - 1) / fr.move) : horizon))
+                                    : (fMc == 0 ? fr.readyTurn : (fr.move > 0 ? fr.readyTurn + (std::max(1, fMc) + fr.move - 1) / fr.move : horizon));
+                                if (fArrive > ecArrive)
+                                    continue;
+                                double fVsEsc = 0.0;
+                                double escRet = 0.0;
+                                bool escCanCtr = false;
+                                if (!fr.isProjected && !esc.isProjected)
+                                {
+                                    fVsEsc = maxWeaponBaseDamage(fr.idxOrKi, esc.idxOrKi, fr.strikeRange);
+                                    escCanCtr = unitCanCounterAtDistance(esc.idxOrKi, fr.strikeRange);
+                                    if (escCanCtr)
+                                        escRet = maxWeaponBaseDamage(esc.idxOrKi, fr.idxOrKi, fr.strikeRange);
+                                }
+                                else if (!fr.isProjected && esc.isProjected)
+                                {
+                                    const auto & pe = enemySpawnsRef[static_cast<std::size_t>(esc.idxOrKi)];
+                                    if (fr.idxOrKi >= 0 && static_cast<std::size_t>(fr.idxOrKi) < pe.counterFromUnitKi.size())
+                                        fVsEsc = pe.counterFromUnitKi[static_cast<std::size_t>(fr.idxOrKi)];
+                                    escCanCtr = (fr.strikeRange == 1 || pe.canCounterOnRangeAttacks);
+                                    if (escCanCtr && fr.idxOrKi >= 0 &&
+                                        static_cast<std::size_t>(fr.idxOrKi) < pe.baseDamageVsUnitKi.size())
+                                        escRet = pe.baseDamageVsUnitKi[static_cast<std::size_t>(fr.idxOrKi)];
+                                }
+                                else if (fr.isProjected && !esc.isProjected)
+                                {
+                                    const auto & po = ownSpawnsRef[static_cast<std::size_t>(fr.idxOrKi)];
+                                    if (esc.idxOrKi >= 0 && static_cast<std::size_t>(esc.idxOrKi) < po.baseDamageVsUnitKi.size())
+                                        fVsEsc = po.baseDamageVsUnitKi[static_cast<std::size_t>(esc.idxOrKi)];
+                                    escCanCtr = unitCanCounterAtDistance(esc.idxOrKi, fr.strikeRange);
+                                    if (escCanCtr && esc.idxOrKi >= 0 &&
+                                        static_cast<std::size_t>(esc.idxOrKi) < po.counterFromUnitKi.size())
+                                        escRet = po.counterFromUnitKi[static_cast<std::size_t>(esc.idxOrKi)];
+                                }
+                                if (fVsEsc <= 0.0)
+                                    continue;
+                                const double fRaw = terrainReducedDamage(TerrainDefenseRule{}, fVsEsc, fr.hp, ceilHpSteps(esc.hp));
+                                const double fHit = engineShotDamage(fRaw);
+                                if (fHit <= 0.0)
+                                    continue;
+                                const double escAfter = engineHpAfterReply(esc.hp, fHit);
+                                const MilliFunds escLoss = combatCapitalLoss(esc.cost, esc.hp, escAfter);
+                                MilliFunds defCtr = 0;
+                                if (escAfter > 0.0 && escCanCtr && escRet > 0.0)
+                                {
+                                    const double rawRet = sameActionCounterDamage(
+                                        TerrainDefenseRule{}, escRet, fr.hp, fRaw, ceilHpSteps(esc.hp));
+                                    defCtr = combatCapitalLoss(fr.cost, fr.hp, engineHpAfterReply(fr.hp, engineShotDamage(rawRet)));
+                                }
+                                if (escLoss > 0 && escLoss >= defCtr)
+                                {
+                                    blockingDef = di;
+                                    break;
+                                }
+                            }
+                            if (blockingDef < overrunDefenders.size())
+                            {
+                                usedOwnOverrunDefender[blockingDef] = 1;
+                                usedOwnOverrunEscort[ei] = 1;
+                                continue;
+                            }
+                            matchedEscort = ei;
+                            break;
+                        }
+                        if (matchedEscort < overrunEscorts.size())
+                        {
+                            bestOverrunFinish = finTurn;
+                            chosenCapper = ci;
+                            chosenEscort = matchedEscort;
+                        }
+                    }
+                    if (bestOverrunFinish < horizon && chosenCapper < overrunCappers.size() && chosenEscort < overrunEscorts.size())
+                    {
+                        usedOwnOverrunCapper[chosenCapper] = 1;
+                        usedOwnOverrunEscort[chosenEscort] = 1;
+                        m_fast->overmatch.ownPropOverrunTurn[propIdx] = bestOverrunFinish;
+                        const MilliFunds swing = incomeSwing(
+                            prop.income, m_stockContext.valid() ? 1 : std::max<std::int32_t>(1, horizon - bestOverrunFinish),
+                            OwnerSign::Ours, OwnerSign::Enemy);
+                        MilliFunds rawLoss = swing < 0 ? -swing : swing;
+                        if (m_productionModel != nullptr && m_productionModel->valid())
+                        {
+                            const MilliFunds strat = m_productionModel->ownStrategicCaptureLoss(prop.tile, horizon);
+                            const MilliFunds stratPart = m_stockContext.valid()
+                                ? (strat / std::max<std::int32_t>(1, horizon - 1))
+                                : ((strat * (horizon - bestOverrunFinish)) / std::max<std::int32_t>(1, horizon - 1));
+                            RelativeStockDetail::checkedAdd(rawLoss, stratPart);
+                        }
+                        const MilliFunds loss = m_stockContext.valid()
+                            ? (rawLoss * (horizon - bestOverrunFinish)) / std::max<std::int32_t>(1, horizon)
+                            : rawLoss;
+                        if (loss > 0)
+                            RelativeStockDetail::checkedAdd(totalRisk, loss);
+                    }
                 }
             }
         }
@@ -11921,13 +13125,24 @@ namespace Coordinator
             }
             if (turnsToRepair >= horizon)
                 continue;
+            // Do not credit repair value to a unit conceded/doomed before it can reach and benefit from repair.
+            int effHorizonForRepair = horizon;
+            if (m_fast && m_fast->overmatch.evalGen != 0 &&
+                static_cast<std::size_t>(ki) < m_fast->overmatch.friendlyConcededMask.size() &&
+                m_fast->overmatch.friendlyConcededMask[static_cast<std::size_t>(ki)] != 0)
+            {
+                const int ovTurn = m_fast->overmatch.friendlyOvermatchTurn[static_cast<std::size_t>(ki)];
+                if (ovTurn <= std::max(1, turnsToRepair))
+                    continue;
+                effHorizonForRepair = std::min(horizon, ovTurn);
+            }
             // Do not credit off-site repair value to a unit battered below 1.0 HP in this turn's combat.
             if (!canHealAtDest && hpAfter < 1.0 && hpAfter < hpStartReal)
                 continue;
             const MilliFunds baseCap = zeroFactoryMap ? cost : embodiedCap;
             const MilliFunds gross = static_cast<MilliFunds>(std::llround(
                 (static_cast<double>(baseCap) * healSteps) / UNIFIED_HP_STEPS_DOUBLE));
-            const MilliFunds disc = (gross * (horizon - turnsToRepair)) / horizon;
+            const MilliFunds disc = (gross * (effHorizonForRepair - turnsToRepair)) / horizon;
             const MilliFunds liveCap = static_cast<MilliFunds>(std::llround(
                 (static_cast<double>(baseCap) * hpAfter) / UNIFIED_HP_STEPS_DOUBLE));
             const MilliFunds offlineCost = (liveCap * 2 * turnsToRepair) / horizon;
@@ -13140,6 +14355,44 @@ namespace Coordinator
                 if (bestSpawnThreat > 0)
                     out.enemyGuardCap += bestSpawnThreat;
             }
+            // Budget-conserved, pad-conserved projected spawns on the defending side can also contest pt (spawnMoveTurn >= 2).
+            if (m_productionModel != nullptr && m_productionModel->valid())
+            {
+                const auto & defProjSpawns = forEnemy
+                    ? m_productionModel->projectedOwnSpawns()
+                    : m_productionModel->projectedEnemySpawns();
+                const int projWindow = FERRY_DEFAULT_CAP_TURNS + 1;
+                for (const auto & sp : defProjSpawns)
+                {
+                    if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 || sp.padOccupiedNow || sp.tile == INVALID_TILE)
+                        continue;
+                    bool padBlocked = false;
+                    for (const auto & up : m_local.units)
+                    {
+                        if (up.present && up.tile == sp.tile)
+                        {
+                            padBlocked = true;
+                            break;
+                        }
+                    }
+                    if (padBlocked)
+                        continue;
+                    if (sampleAttackerCapper != NO_UNIT &&
+                        static_cast<std::size_t>(sampleAttackerCapper) < sp.baseDamageVsUnitKi.size() &&
+                        sp.baseDamageVsUnitKi[static_cast<std::size_t>(sampleAttackerCapper)] <= 0.0)
+                        continue;
+                    const int spGrid = mapProdGridToLocalGrid(sp.gridId);
+                    const int mc = projectedSpawnAttackRingCost(spGrid, sp.tile, pt, sp.minRange, sp.maxRange);
+                    if (mc >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    const int readyT = std::max<int>(2, sp.spawnMoveTurn);
+                    const int arrT = sp.canMoveAndFire
+                        ? (mc == 0 ? readyT : (sp.movementPoints > 0 ? std::max(readyT, readyT - 1 + (mc + sp.movementPoints - 1) / sp.movementPoints) : UNIFIED_UNREACHABLE_COST))
+                        : (mc == 0 ? readyT : (sp.movementPoints > 0 ? readyT + (std::max(1, mc) + sp.movementPoints - 1) / sp.movementPoints : UNIFIED_UNREACHABLE_COST));
+                    if (arrT <= projWindow)
+                        out.enemyGuardCap += sp.cost;
+                }
+            }
             if (out.enemyGuardCap <= 0)
                 return out;
             MilliFunds attackerEscortCap = 0;
@@ -13287,6 +14540,42 @@ namespace Coordinator
         };
 
         // Collect all unowned capturable properties and threatened own properties for friendly transports [0, friendlyPropEnd).
+        const auto cellIdxOf = [&](TilePoint t) -> std::size_t {
+            return static_cast<std::size_t>(t.y) * static_cast<std::size_t>(m_local.width) +
+                   static_cast<std::size_t>(t.x);
+        };
+        // Real multi-capper stock witness turns so land APC marginal value reflects actual team capper bandwidth.
+        const bool hasStockWitness = m_stockContext.valid() &&
+            m_baselineFloor.status == ReplyStockStatus::Valid &&
+            !m_baselineFloor.witness.empty() && m_cellCount > 0;
+        std::vector<int> stockWitnessTurnByCell;
+        std::vector<std::uint8_t> stockNodeMaskByCell;
+        if (hasStockWitness)
+        {
+            stockWitnessTurnByCell.assign(m_cellCount, UNIFIED_UNREACHABLE_COST);
+            stockNodeMaskByCell.assign(m_cellCount, 0);
+            const std::size_t nCount = m_stockContext.nodeCount();
+            for (std::size_t n = 0; n < nCount; ++n)
+            {
+                const TilePoint nt = m_stockContext.nodeTile(n);
+                if (nt.x >= 0 && nt.x < m_local.width && nt.y >= 0 && nt.y < m_local.height)
+                    stockNodeMaskByCell[cellIdxOf(nt)] = 1;
+            }
+            for (const auto & rw : m_baselineFloor.witness)
+            {
+                for (const auto & st : rw.steps)
+                {
+                    if (st.node < 0 || static_cast<std::size_t>(st.node) >= nCount)
+                        continue;
+                    const TilePoint nt = m_stockContext.nodeTile(static_cast<std::size_t>(st.node));
+                    if (nt.x >= 0 && nt.x < m_local.width && nt.y >= 0 && nt.y < m_local.height)
+                    {
+                        const std::size_t cIdx = cellIdxOf(nt);
+                        stockWitnessTurnByCell[cIdx] = std::min(stockWitnessTurnByCell[cIdx], st.turn);
+                    }
+                }
+            }
+        }
         for (const auto & prop : m_properties)
         {
             if (!prop.capturable)
@@ -13355,6 +14644,20 @@ namespace Coordinator
                 else if (candTurn < secondBestWalkTurn)
                 {
                     secondBestWalkTurn = candTurn;
+                }
+            }
+            if (hasStockWitness && pt.x >= 0 && pt.x < m_local.width && pt.y >= 0 && pt.y < m_local.height)
+            {
+                const std::size_t cIdx = cellIdxOf(pt);
+                if (stockNodeMaskByCell[cIdx] != 0)
+                {
+                    const int realStockTurn = stockWitnessTurnByCell[cIdx] < UNIFIED_UNREACHABLE_COST
+                        ? stockWitnessTurnByCell[cIdx] : baseHorizon;
+                    if (realStockTurn > bestWalkTurn)
+                    {
+                        bestWalkTurn = realStockTurn;
+                        secondBestWalkTurn = std::max(secondBestWalkTurn, bestWalkTurn);
+                    }
                 }
             }
             if (guardInfo.guarded)
@@ -13513,10 +14816,6 @@ namespace Coordinator
         };
 
         int minIslandFerryEta = UNIFIED_UNREACHABLE_COST;
-        const auto cellIdxOf = [&](TilePoint t) -> std::size_t {
-            return static_cast<std::size_t>(t.y) * static_cast<std::size_t>(m_local.width) +
-                   static_cast<std::size_t>(t.x);
-        };
         std::vector<std::uint8_t> passReach(m_cellCount, 0);
         std::vector<std::uint32_t> passBfsQueue;
         passBfsQueue.reserve(m_cellCount);
@@ -13734,9 +15033,10 @@ namespace Coordinator
                             pawnTravelGrid(m_local.units[static_cast<std::size_t>(pKi)]) == pGridId)
                             maxCapMoveForGrid = std::max(maxCapMoveForGrid, m_local.units[static_cast<std::size_t>(pKi)].movement);
                 }
+                // Same-turn LOAD + drive + UNLOAD delivers a passenger ready on Turn 1.
                 const int minDropActTurn = (trPawn.loadedUnitCount > 0)
                     ? (m_local.transporterRefresh ? 0 : 1)
-                    : (m_local.transporterRefresh ? 1 : 2);
+                    : 1;
 
                 struct CandidateDrop
                 {
@@ -14100,11 +15400,22 @@ namespace Coordinator
                                     ? trOriginFwd[eIdx] : UNIFIED_UNREACHABLE_COST;
                                 if (trOriginDist >= UNIFIED_UNREACHABLE_COST)
                                     continue;
-                                // Prefer cross-landmass drops over same-island drops so invaded islands still evacuate/redeploy.
+                                // Prefer unobstructed cross-landmass drops so an opposing unit on one unload tile does not hide open adjacent landings.
+                                const auto isDropInitiallyOppBlocked = [&](const FerryDropOption & drop) -> bool {
+                                    for (const auto & up : m_local.units)
+                                    {
+                                        if (up.present && up.enemy != isEnemyTr &&
+                                            (up.tile == drop.dropTile || up.tile == drop.unloadTile))
+                                            return true;
+                                    }
+                                    return false;
+                                };
                                 int bestOffIslandDIdx = -1;
                                 int bestOffIslandSail = UNIFIED_UNREACHABLE_COST;
+                                bool bestOffIslandBlocked = true;
                                 int bestSameIslandDIdx = -1;
                                 int bestSameIslandSail = UNIFIED_UNREACHABLE_COST;
+                                bool bestSameIslandBlocked = true;
                                 for (std::size_t di = dropStartIdx; di < info.drops.size(); ++di)
                                 {
                                     const auto & drop = info.drops[di];
@@ -14112,20 +15423,25 @@ namespace Coordinator
                                         drop.trDistToDrop[eIdx] >= std::numeric_limits<std::int32_t>::max())
                                         continue;
                                     const int sCost = drop.trDistToDrop[eIdx];
+                                    const bool oppBlocked = isDropInitiallyOppBlocked(drop);
                                     const bool sameLandmass = drop.unloadTile != INVALID_TILE &&
                                         gridTileDistance(pGridId, e, drop.unloadTile, false) < UNIFIED_UNREACHABLE_COST;
                                     if (!sameLandmass)
                                     {
-                                        if (sCost < bestOffIslandSail)
+                                        if ((bestOffIslandBlocked && !oppBlocked) ||
+                                            (oppBlocked == bestOffIslandBlocked && sCost < bestOffIslandSail))
                                         {
                                             bestOffIslandSail = sCost;
                                             bestOffIslandDIdx = static_cast<int>(di);
+                                            bestOffIslandBlocked = oppBlocked;
                                         }
                                     }
-                                    else if (sCost < bestSameIslandSail)
+                                    else if ((bestSameIslandBlocked && !oppBlocked) ||
+                                             (oppBlocked == bestSameIslandBlocked && sCost < bestSameIslandSail))
                                     {
                                         bestSameIslandSail = sCost;
                                         bestSameIslandDIdx = static_cast<int>(di);
+                                        bestSameIslandBlocked = oppBlocked;
                                     }
                                 }
                                 const int bestDIdx = bestOffIslandDIdx >= 0 ? bestOffIslandDIdx : bestSameIslandDIdx;
@@ -14544,6 +15860,7 @@ namespace Coordinator
             m_fast->anyEnemyTransport = false;
             m_fast->anyFriendlyVirtualPass = false;
             m_fast->enemyTransportDropCells.clear();
+            m_fast->friendlyTransportDropCells.clear();
             for (const auto & info : m_friendlyTransports)
             {
                 markRelevant(markRelevant, info.trKi, 0);
@@ -14562,6 +15879,18 @@ namespace Coordinator
                             m_fast->enemyTransportDropCells.push_back(cellIdxOf(drop.unloadTile));
                     }
                 }
+                else
+                {
+                    for (const auto & drop : info.drops)
+                    {
+                        if (drop.dropTile.x >= 0 && drop.dropTile.x < m_local.width &&
+                            drop.dropTile.y >= 0 && drop.dropTile.y < m_local.height)
+                            m_fast->friendlyTransportDropCells.push_back(cellIdxOf(drop.dropTile));
+                        if (drop.unloadTile.x >= 0 && drop.unloadTile.x < m_local.width &&
+                            drop.unloadTile.y >= 0 && drop.unloadTile.y < m_local.height)
+                            m_fast->friendlyTransportDropCells.push_back(cellIdxOf(drop.unloadTile));
+                    }
+                }
             }
             if (m_fast->anyEnemyTransport)
             {
@@ -14576,6 +15905,10 @@ namespace Coordinator
             m_fast->enemyTransportDropCells.erase(
                 std::unique(m_fast->enemyTransportDropCells.begin(), m_fast->enemyTransportDropCells.end()),
                 m_fast->enemyTransportDropCells.end());
+            std::sort(m_fast->friendlyTransportDropCells.begin(), m_fast->friendlyTransportDropCells.end());
+            m_fast->friendlyTransportDropCells.erase(
+                std::unique(m_fast->friendlyTransportDropCells.begin(), m_fast->friendlyTransportDropCells.end()),
+                m_fast->friendlyTransportDropCells.end());
             std::sort(m_fast->transportRelevantKiList.begin(), m_fast->transportRelevantKiList.end());
             m_fast->hasTrLast = false;
             m_fast->trLastWinGen = 0;
@@ -14864,6 +16197,9 @@ namespace Coordinator
             std::fill(fc.trClaimedEnemyNestedGen.begin(), fc.trClaimedEnemyNestedGen.end(), 0);
             std::fill(fc.trKilledEnemyGen.begin(), fc.trKilledEnemyGen.end(), 0);
             std::fill(fc.trFriendlyFinalGen.begin(), fc.trFriendlyFinalGen.end(), 0);
+            std::fill(fc.trEnemyFinalGen.begin(), fc.trEnemyFinalGen.end(), 0);
+            std::fill(fc.trStandaloneCombatGen.begin(), fc.trStandaloneCombatGen.end(), 0);
+            std::fill(fc.trEnemyStandaloneCombatGen.begin(), fc.trEnemyStandaloneCombatGen.end(), 0);
             std::fill(fc.trWinTargetGen.begin(), fc.trWinTargetGen.end(), 0);
             std::fill(fc.trUsedVirtualSiteGen.begin(), fc.trUsedVirtualSiteGen.end(), 0);
             std::fill(fc.trUsedEnemyVirtualSiteGen.begin(), fc.trUsedEnemyVirtualSiteGen.end(), 0);
@@ -15039,6 +16375,33 @@ namespace Coordinator
                 if (dest.x >= 0 && dest.x < m_local.width && dest.y >= 0 && dest.y < m_local.height)
                     fc.trFriendlyFinalGen[cellIdxOf(dest)] = trGen;
             }
+        }
+        // Symmetric 1:1 surviving enemy tile occupancy for universal choke/landing blocking on friendly drops.
+        if (!fc.friendlyTransportDropCells.empty())
+        {
+            for (int eKi = 0; eKi < static_cast<int>(m_local.units.size()); ++eKi)
+            {
+                const auto & ep = m_local.units[static_cast<std::size_t>(eKi)];
+                if (!ep.present || !ep.enemy || ep.tile == INVALID_TILE || enemyHpAfterOwn(eKi) <= 0.0)
+                    continue;
+                if (ep.tile.x >= 0 && ep.tile.x < m_local.width && ep.tile.y >= 0 && ep.tile.y < m_local.height)
+                    fc.trEnemyFinalGen[cellIdxOf(ep.tile)] = trGen;
+            }
+            std::uint64_t fOccWord = 0;
+            std::size_t fBitPos = 0;
+            for (const std::size_t cell : fc.friendlyTransportDropCells)
+            {
+                if (cell < fc.trEnemyFinalGen.size() && fc.trEnemyFinalGen[cell] == trGen)
+                    fOccWord |= (1ULL << fBitPos);
+                if (++fBitPos == TEAM_BITS_PER_WORD)
+                {
+                    fc.trCurKey.push_back(fOccWord);
+                    fOccWord = 0;
+                    fBitPos = 0;
+                }
+            }
+            if (fBitPos > 0)
+                fc.trCurKey.push_back(fOccWord);
         }
         if (fc.anyEnemyTransport)
         {
@@ -15428,8 +16791,11 @@ namespace Coordinator
             int curGPropTurn = baseActTurn;
             TilePoint curGPropTile = drop.unloadTile;
             bool hasPrevGProp = false;
+            double curUnitHp = uHp;
             for (const auto & [gpi, firstPropWalkCost] : drop.guardedPropWalkCosts)
             {
+                if (curUnitHp <= 0.0)
+                    break;
                 if (gpi < 0 || static_cast<std::size_t>(gpi) >= m_guardedFerryProperties.size() ||
                     static_cast<std::size_t>(gpi) >= localClaimedGuarded.size() ||
                     localClaimedGuarded[static_cast<std::size_t>(gpi)] != 0)
@@ -15491,12 +16857,38 @@ namespace Coordinator
                         gCache.liveGuardDef.push_back(
                             m_local.defense ? m_local.defense(gKi, gTile) : TerrainDefenseRule{});
                     }
+                    // Include active unblocked projected spawns on defending side into liveGuardCap (1:1 symmetric).
+                    if (m_productionModel != nullptr && m_productionModel->valid())
+                    {
+                        const auto & defSpawns = forEnemy
+                            ? m_productionModel->projectedOwnSpawns()
+                            : m_productionModel->projectedEnemySpawns();
+                        for (const auto & sp : defSpawns)
+                        {
+                            if (!sp.hasWeapons || sp.cost <= 0 || sp.hp <= 0.0 || sp.padOccupiedNow ||
+                                sp.tile.x < 0 || sp.tile.x >= m_local.width || sp.tile.y < 0 || sp.tile.y >= m_local.height)
+                                continue;
+                            const std::size_t pIdx = cellIdxOf(sp.tile);
+                            if (fc.trFriendlyFinalGen[pIdx] == trGen || fc.trEnemyFinalGen[pIdx] == trGen)
+                                continue;
+                            const int spGrid = mapProdGridToLocalGrid(sp.gridId);
+                            const int spMc = projectedSpawnAttackRingCost(spGrid, sp.tile, gp.tile, sp.minRange, sp.maxRange);
+                            if (spMc >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            const int readyT = std::max<int>(2, sp.spawnMoveTurn);
+                            const int spArrT = sp.canMoveAndFire
+                                ? (spMc == 0 ? readyT : (sp.movementPoints > 0 ? std::max(readyT, readyT - 1 + (spMc + sp.movementPoints - 1) / sp.movementPoints) : H))
+                                : (spMc == 0 ? readyT : (sp.movementPoints > 0 ? readyT + (std::max(1, spMc) + sp.movementPoints - 1) / sp.movementPoints : H));
+                            if (spArrT < H)
+                                gCache.liveGuardCap += sp.cost;
+                        }
+                    }
                     const std::size_t nGuards = gCache.liveGuardKis.size();
                     if (nGuards > 0 && gCache.liveGuardCap > 0)
                     {
                         gCache.liveGuardOnMapDpt.assign(nGuards, 0.0);
                         gCache.liveGuardConvoyDpt.assign(nGuards, 0.0);
-                        // S_map: on-map non-loading same-side combat support across all domains.
+                        // S_map: on-map non-loading same-side combat support across all domains (filtering conceded units).
                         for (int sKi = 0; sKi < static_cast<int>(m_local.units.size()); ++sKi)
                         {
                             const std::size_t sU = static_cast<std::size_t>(sKi);
@@ -15508,6 +16900,13 @@ namespace Coordinator
                             const double sHp = !forEnemy ? friendlyHpAfterReply(sKi) : enemyHpAfterOwn(sKi);
                             if (sHp <= 0.0)
                                 continue;
+                            const bool sConceded = fc.overmatch.evalGen != 0 && sU < m_unitCount &&
+                                (!forEnemy
+                                     ? (sU < fc.overmatch.friendlyConcededMask.size() && fc.overmatch.friendlyConcededMask[sU] != 0)
+                                     : (sU < fc.overmatch.enemyConcededMask.size() && fc.overmatch.enemyConcededMask[sU] != 0));
+                            const int sOvTurn = sConceded
+                                ? (!forEnemy ? fc.overmatch.friendlyOvermatchTurn[sU] : fc.overmatch.enemyOvermatchTurn[sU])
+                                : H;
                             const auto [sMinR, sMaxR] = unitAttackRange(sKi);
                             const TilePoint sPos = (!forEnemy && fc.trActorDestGen[sU] == trGen)
                                 ? fc.trActorDestVal[sU] : sp.tile;
@@ -15528,7 +16927,7 @@ namespace Coordinator
                                 if (sDist >= UNIFIED_UNREACHABLE_COST)
                                     continue;
                                 const int sTurns = sDist == 0 ? 0 : (sDist + sMove - 1) / sMove;
-                                if (sTurns >= H)
+                                if (sTurns >= H || (sConceded && sOvTurn <= sTurns))
                                     continue;
                                 const double sShot = engineShotDamage(
                                     terrainReducedDamage(gCache.liveGuardDef[gi], sDmg, sHp, ceilHpSteps(gCache.liveGuardHp[gi])));
@@ -15558,14 +16957,29 @@ namespace Coordinator
                                 }
                             }
                         }
-                        // S_convoy: symmetric multi-transport combat cargo and melee screen pooling (no transport cap).
+                        // S_convoy: symmetric multi-transport combat cargo and melee screen pooling (filtering conceded units).
                         const auto addConvoyUnit = [&](int cKi, double cHp, int cArriveT) {
                             if (cKi < 0 || static_cast<std::size_t>(cKi) >= m_local.units.size() ||
                                 cHp <= 0.0 || cArriveT >= H)
                                 return;
-                            const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                            const std::size_t cU = static_cast<std::size_t>(cKi);
+                            const auto & cp = m_local.units[cU];
                             if (!cp.hasNativeWeapon || cp.replacementCost <= 0)
                                 return;
+                            if (cp.present && fc.overmatch.evalGen != 0 && cU < m_unitCount)
+                            {
+                                const bool cConc = !forEnemy
+                                    ? (cU < fc.overmatch.friendlyConcededMask.size() && fc.overmatch.friendlyConcededMask[cU] != 0)
+                                    : (cU < fc.overmatch.enemyConcededMask.size() && fc.overmatch.enemyConcededMask[cU] != 0);
+                                if (cConc)
+                                {
+                                    const int cOvT = !forEnemy
+                                        ? fc.overmatch.friendlyOvermatchTurn[cU]
+                                        : fc.overmatch.enemyOvermatchTurn[cU];
+                                    if (cOvT <= cArriveT)
+                                        return;
+                                }
+                            }
                             if (std::ranges::find(gCache.supportKis, cKi) != gCache.supportKis.end())
                                 return;
                             const auto [cMinR, cMaxR] = unitAttackRange(cKi);
@@ -15764,6 +17178,10 @@ namespace Coordinator
                         }
                     }
                 }
+                const MilliFunds curUCap = static_cast<MilliFunds>(
+                    std::llround(static_cast<double>(up.replacementCost) * (curUnitHp / UNIFIED_HP_STEPS_DOUBLE)));
+                if (curUCap <= 0)
+                    break;
                 bool anyDamageableGuard = false;
                 bool soloCanClearAll = true;
                 bool onMapCanClearAll = effOnMapCap > 0;
@@ -15774,57 +17192,123 @@ namespace Coordinator
                 int withOnMapClearTurns = 0;
                 int convoyClearTurns = 0;
                 int minEnemyMeleeArriveT = UNIFIED_UNREACHABLE_COST;
+                double soloEndHp = curUnitHp;
+                double withOnMapEndHp = curUnitHp;
+                double convoyEndHp = curUnitHp;
+                // O(H) turn-by-turn HP exchange helper: stops with canClear = false if attacker dies before clearing guards.
+                const auto simulatePoolClear = [&](bool includeU, bool includeOnMap, bool includeConvoy,
+                                                   MilliFunds poolCap, double & uHpEndOut, int & turnsOut) -> bool {
+                    turnsOut = 0;
+                    uHpEndOut = curUnitHp;
+                    if (poolCap <= 0)
+                        return false;
+                    double simUH = curUnitHp;
+                    double poolRatio = 1.0;
+                    for (std::size_t gi = 0; gi < nGuards; ++gi)
+                    {
+                        const int gKi = gCache.liveGuardKis[gi];
+                        const auto & gPawn = m_local.units[static_cast<std::size_t>(gKi)];
+                        const auto [gMinR, gMaxR] = unitAttackRange(gKi);
+                        (void)gMaxR;
+                        double gRemHp = gCache.liveGuardHp[gi];
+                        const double bDmg = includeU ? maxWeaponBaseDamage(uKi, gKi, uMinR) : 0.0;
+                        const double gCtrU = (includeU && unitCanCounterAtDistance(gKi, uMinR))
+                            ? maxWeaponBaseDamage(gKi, uKi, uMinR) : 0.0;
+                        const double gAttU = (includeU && gPawn.hasNativeWeapon)
+                            ? maxWeaponBaseDamage(gKi, uKi, gMinR) : 0.0;
+                        double baseOtherDpt = 0.0;
+                        if (includeOnMap)
+                        {
+                            double d = gCache.liveGuardOnMapDpt[gi];
+                            if (uInOnMap)
+                                d = std::max(0.0, d - gCache.supportUnitShotByGuard[static_cast<std::size_t>(uSuppIdx) * nGuards + gi]);
+                            baseOtherDpt += d;
+                        }
+                        if (includeConvoy)
+                        {
+                            double d = gCache.liveGuardConvoyDpt[gi];
+                            if (uInConvoy)
+                                d = std::max(0.0, d - gCache.supportUnitShotByGuard[static_cast<std::size_t>(uSuppIdx) * nGuards + gi]);
+                            baseOtherDpt += d;
+                        }
+                        const bool onlyU = includeU && !includeOnMap && !includeConvoy;
+                        bool clearedGuard = false;
+                        while (turnsOut < H && gRemHp > 0.0)
+                        {
+                            if (onlyU && simUH <= 0.0)
+                                break;
+                            if (!onlyU && poolRatio <= 0.0)
+                                break;
+                            double dealt = 0.0;
+                            double uRaw = 0.0;
+                            if (includeU && simUH > 0.0 && bDmg > 0.0)
+                            {
+                                uRaw = terrainReducedDamage(gCache.liveGuardDef[gi], bDmg, simUH, ceilHpSteps(gRemHp));
+                                dealt += engineShotDamage(uRaw);
+                            }
+                            if (baseOtherDpt > 0.0 && poolRatio > 0.0)
+                                dealt += baseOtherDpt * poolRatio;
+                            if (dealt <= 0.0)
+                                break;
+                            ++turnsOut;
+                            const double gBefore = gRemHp;
+                            gRemHp = engineHpAfterReply(gRemHp, dealt);
+                            if (gRemHp > 0.0)
+                            {
+                                // Same-action counterattack against u, plus guard's return strike on its turn.
+                                if (includeU && simUH > 0.0 && uRaw > 0.0 && gCtrU > 0.0)
+                                {
+                                    const double rawC = sameActionCounterDamage(
+                                        TerrainDefenseRule{}, gCtrU, simUH, uRaw, ceilHpSteps(gBefore));
+                                    simUH = engineHpAfterReply(simUH, engineShotDamage(rawC));
+                                }
+                                if (onlyU)
+                                {
+                                    if (simUH > 0.0 && gAttU > 0.0)
+                                    {
+                                        const double rawRet = terrainReducedDamage(
+                                            TerrainDefenseRule{}, gAttU, gRemHp, ceilHpSteps(simUH));
+                                        simUH = engineHpAfterReply(simUH, engineShotDamage(rawRet));
+                                    }
+                                }
+                                else
+                                {
+                                    const double retBase = gAttU > 0.0 ? gAttU : (gCtrU > 0.0 ? gCtrU : 0.0);
+                                    if (retBase > 0.0)
+                                    {
+                                        const double rawRet = terrainReducedDamage(
+                                            TerrainDefenseRule{}, retBase, gRemHp, UNIT_HP_STEPS);
+                                        const double retHit = engineShotDamage(rawRet);
+                                        const MilliFunds retCap = combatCapitalLoss(
+                                            up.replacementCost, UNIFIED_HP_STEPS_DOUBLE,
+                                            engineHpAfterReply(UNIFIED_HP_STEPS_DOUBLE, retHit));
+                                        poolRatio = std::max(
+                                            0.0, poolRatio - static_cast<double>(retCap) / static_cast<double>(poolCap));
+                                        if (includeU && simUH > 0.0)
+                                            simUH = std::min(simUH, curUnitHp * poolRatio);
+                                    }
+                                }
+                            }
+                            if (gRemHp <= 0.0)
+                                clearedGuard = true;
+                        }
+                        if (!clearedGuard)
+                            return false;
+                    }
+                    uHpEndOut = std::max(0.0, simUH);
+                    return turnsOut > 0 && turnsOut <= H;
+                };
+
                 for (std::size_t gi = 0; gi < nGuards; ++gi)
                 {
                     const int gKi = gCache.liveGuardKis[gi];
                     const double gHp = gCache.liveGuardHp[gi];
                     const double bDmg = maxWeaponBaseDamage(uKi, gKi, uMinR);
                     const double uShot = bDmg > 0.0
-                        ? engineShotDamage(terrainReducedDamage(gCache.liveGuardDef[gi], bDmg, uHp, ceilHpSteps(gHp)))
+                        ? engineShotDamage(terrainReducedDamage(gCache.liveGuardDef[gi], bDmg, curUnitHp, ceilHpSteps(gHp)))
                         : 0.0;
                     if (uShot > 0.0)
-                    {
                         anyDamageableGuard = true;
-                        soloClearTurns += std::max(1, static_cast<int>(std::ceil(gHp / uShot)));
-                    }
-                    else
-                    {
-                        soloCanClearAll = false;
-                    }
-                    double effOnMapDpt = gCache.liveGuardOnMapDpt[gi];
-                    if (uInOnMap)
-                    {
-                        effOnMapDpt = std::max(
-                            0.0,
-                            effOnMapDpt - gCache.supportUnitShotByGuard[static_cast<std::size_t>(uSuppIdx) * nGuards + gi]);
-                    }
-                    double effConvoyDpt = gCache.liveGuardConvoyDpt[gi];
-                    if (uInConvoy)
-                    {
-                        effConvoyDpt = std::max(
-                            0.0,
-                            effConvoyDpt - gCache.supportUnitShotByGuard[static_cast<std::size_t>(uSuppIdx) * nGuards + gi]);
-                    }
-                    if (onMapCanClearAll)
-                    {
-                        if (effOnMapDpt > 0.0)
-                            onMapOnlyClearTurns += std::max(1, static_cast<int>(std::ceil(gHp / effOnMapDpt)));
-                        else
-                            onMapCanClearAll = false;
-                    }
-                    const double withOnMapDpt = uShot + effOnMapDpt;
-                    if (withOnMapDpt > 0.0)
-                        withOnMapClearTurns += std::max(1, static_cast<int>(std::ceil(gHp / withOnMapDpt)));
-                    else
-                        withOnMapCanClearAll = false;
-                    if (convoyCanClearAll)
-                    {
-                        const double fullConvoyDpt = uShot + effOnMapDpt + effConvoyDpt;
-                        if (fullConvoyDpt > 0.0)
-                            convoyClearTurns += std::max(1, static_cast<int>(std::ceil(gHp / fullConvoyDpt)));
-                        else
-                            convoyCanClearAll = false;
-                    }
                     if (!hasMeleeScreenForProp)
                     {
                         const auto & gPawn = m_local.units[static_cast<std::size_t>(gKi)];
@@ -15847,6 +17331,14 @@ namespace Coordinator
                 }
                 if (!anyDamageableGuard)
                     continue;
+                double dummyHp = 0.0;
+                soloCanClearAll = simulatePoolClear(true, false, false, curUCap, soloEndHp, soloClearTurns);
+                onMapCanClearAll = effOnMapCap > 0 &&
+                    simulatePoolClear(false, true, false, effOnMapCap, dummyHp, onMapOnlyClearTurns);
+                withOnMapCanClearAll = effOnMapCap > 0 &&
+                    simulatePoolClear(true, true, false, curUCap + effOnMapCap, withOnMapEndHp, withOnMapClearTurns);
+                convoyCanClearAll = effConvoyCap > 0 &&
+                    simulatePoolClear(true, effOnMapCap > 0, true, curUCap + effOnMapCap + effConvoyCap, convoyEndHp, convoyClearTurns);
                 soloClearTurns = std::clamp(soloClearTurns, 1, H);
                 onMapOnlyClearTurns = std::clamp(onMapOnlyClearTurns, 1, H);
                 withOnMapClearTurns = std::clamp(withOnMapClearTurns, 1, H);
@@ -15923,9 +17415,10 @@ namespace Coordinator
                     : 0;
                 const bool soloIndirectBlocked = !hasMeleeScreenForProp && soloClearTurns > 1 && minEnemyMeleeArriveT < soloClearTurns;
                 const MilliFunds soloCredit = (soloCanClearAll && !soloIndirectBlocked)
-                    ? std::max<MilliFunds>(0, evalUnlockCredit(uArriveTurn, soloClearTurns, uCap) - baseOnMapCredit)
+                    ? std::max<MilliFunds>(0, evalUnlockCredit(uArriveTurn, soloClearTurns, curUCap) - baseOnMapCredit)
                     : 0;
                 MilliFunds credit = soloCredit;
+                double nextUnitHp = soloEndHp;
                 const int soloDoneT = uArriveTurn + soloClearTurns;
                 int unlockOwnTurn = (gp.isOwnDefense && soloDoneT <= gp.threatCapTurn)
                     ? soloDoneT : (std::max(soloDoneT, capperEta) + FERRY_CAP_TURNS);
@@ -15938,10 +17431,11 @@ namespace Coordinator
                         const int combinedEngage = std::max(uArriveTurn, effOnMapMaxArriveT);
                         const MilliFunds combCredit = std::max<MilliFunds>(
                             0,
-                            evalUnlockCredit(combinedEngage, withOnMapClearTurns, uCap + effOnMapCap) - baseOnMapCredit);
+                            evalUnlockCredit(combinedEngage, withOnMapClearTurns, curUCap + effOnMapCap) - baseOnMapCredit);
                         if (combCredit > credit)
                         {
                             credit = combCredit;
+                            nextUnitHp = withOnMapEndHp;
                             const int combDoneT = combinedEngage + withOnMapClearTurns;
                             unlockOwnTurn = (gp.isOwnDefense && combDoneT <= gp.threatCapTurn)
                                 ? combDoneT : (std::max(combDoneT, capperEta) + FERRY_CAP_TURNS);
@@ -15959,10 +17453,11 @@ namespace Coordinator
                             effOnMapCap > 0 ? effOnMapMaxArriveT : 0);
                         const MilliFunds convoyCredit = std::max<MilliFunds>(
                             0,
-                            evalUnlockCredit(convoyEngage, convoyClearTurns, uCap + effOnMapCap + effConvoyCap) - baseOnMapCredit);
+                            evalUnlockCredit(convoyEngage, convoyClearTurns, curUCap + effOnMapCap + effConvoyCap) - baseOnMapCredit);
                         if (convoyCredit > credit)
                         {
                             credit = convoyCredit;
+                            nextUnitHp = convoyEndHp;
                             const int convoyDoneT = convoyEngage + convoyClearTurns;
                             unlockOwnTurn = (gp.isOwnDefense && convoyDoneT <= gp.threatCapTurn)
                                 ? convoyDoneT : (std::max(convoyDoneT, capperEta) + FERRY_CAP_TURNS);
@@ -15972,6 +17467,7 @@ namespace Coordinator
                 if (credit <= 0)
                     continue;
                 combatGain += credit;
+                curUnitHp = nextUnitHp;
                 localClaimedGuarded[static_cast<std::size_t>(gpi)] = 1;
                 if (usedGuardedOut != nullptr)
                     usedGuardedOut->push_back(gpi);
@@ -16053,6 +17549,14 @@ namespace Coordinator
                             }
                             if (bestOwnTurn >= H)
                                 continue;
+                            if (!forEnemy && fc.overmatch.evalGen != 0 && !fc.overmatch.nodeEnemyOverrunTurn.empty() &&
+                                propTile.x >= 0 && propTile.x < m_local.width && propTile.y >= 0 && propTile.y < m_local.height)
+                            {
+                                const std::int32_t nIdx = fc.nodeIndexByCell[cellIdxOf(propTile)];
+                                if (nIdx >= 0 && static_cast<std::size_t>(nIdx) < fc.overmatch.nodeEnemyOverrunTurn.size() &&
+                                    fc.overmatch.nodeEnemyOverrunTurn[static_cast<std::size_t>(nIdx)] <= bestOwnTurn)
+                                    continue;
+                            }
                             const bool useSecondNested = !forEnemy &&
                                 static_cast<std::size_t>(nKi) < fc.trLoadingPassGen.size() &&
                                 fc.trLoadingPassGen[static_cast<std::size_t>(nKi)] == trGen &&
@@ -16112,6 +17616,17 @@ namespace Coordinator
                     const int ownTurn = curTurn + walkTurns + effCapTurns;
                     if (ownTurn >= H)
                         continue;
+                    if (!forEnemy && fc.overmatch.evalGen != 0 && !fc.overmatch.nodeEnemyOverrunTurn.empty())
+                    {
+                        const TilePoint pTile = m_ferryProperties[static_cast<std::size_t>(pi)].tile;
+                        if (pTile.x >= 0 && pTile.x < m_local.width && pTile.y >= 0 && pTile.y < m_local.height)
+                        {
+                            const std::int32_t nIdx = fc.nodeIndexByCell[cellIdxOf(pTile)];
+                            if (nIdx >= 0 && static_cast<std::size_t>(nIdx) < fc.overmatch.nodeEnemyOverrunTurn.size() &&
+                                fc.overmatch.nodeEnemyOverrunTurn[static_cast<std::size_t>(nIdx)] <= ownTurn)
+                                continue;
+                        }
+                    }
                     const bool useSecondDirect = !forEnemy &&
                         static_cast<std::size_t>(pKi) < fc.trLoadingPassGen.size() &&
                         fc.trLoadingPassGen[static_cast<std::size_t>(pKi)] == trGen &&
@@ -16804,6 +18319,95 @@ namespace Coordinator
             return (savedCap * static_cast<MilliFunds>(H - tLoad)) / H;
         };
 
+        // Memoized current-island standalone combat value so shuttling a non-capper between two islands cannot ping-pong.
+        const auto currentLandmassStandaloneCombatValue = [&](int uKi, double uHp, bool forEnemy) -> MilliFunds {
+            if (uKi < 0 || static_cast<std::size_t>(uKi) >= m_local.units.size() || uHp <= 0.0)
+                return 0;
+            const std::size_t u = static_cast<std::size_t>(uKi);
+            const auto & up = m_local.units[u];
+            if (!up.present || up.tile == INVALID_TILE || !up.hasNativeWeapon || up.replacementCost <= 0)
+                return 0;
+            // Evacuating a conceded/doomed unit off its overrun landmass has zero standalone future on that landmass.
+            const bool uConceded = !forEnemy
+                ? ((fc.overmatch.evalGen != 0 && u < fc.overmatch.friendlyConcededMask.size() &&
+                    fc.overmatch.friendlyConcededMask[u] != 0) ||
+                   (u < m_unitOriginConceded.size() && m_unitOriginConceded[u] != 0))
+                : ((fc.overmatch.evalGen != 0 && u < fc.overmatch.enemyConcededMask.size() &&
+                    fc.overmatch.enemyConcededMask[u] != 0) ||
+                   (u < m_unitOriginConceded.size() && m_unitOriginConceded[u] != 0));
+            if (uConceded)
+                return 0;
+            auto & memoGen = forEnemy ? fc.trEnemyStandaloneCombatGen : fc.trStandaloneCombatGen;
+            auto & memoVal = forEnemy ? fc.trEnemyStandaloneCombatVal : fc.trStandaloneCombatVal;
+            if (u < memoGen.size() && memoGen[u] == trGen)
+                return memoVal[u];
+            const int uGrid = pawnTravelGrid(up);
+            const int uMove = std::max(1, up.movement);
+            FerryDropOption curDrop;
+            curDrop.dropTile = up.tile;
+            curDrop.unloadTile = up.tile;
+            curDrop.passengerGridId = uGrid;
+            curDrop.forCapper = false;
+            if (!forEnemy)
+            {
+                for (const auto & fe : m_forwardEnemies)
+                {
+                    if (enemyHpAfterOwn(fe.ki) <= 0.0)
+                        continue;
+                    const int d = gridTileDistance(uGrid, up.tile, fe.initialTile, true);
+                    if (d < UNIFIED_UNREACHABLE_COST)
+                        curDrop.reachableEnemies.emplace_back(fe.ki, d);
+                }
+            }
+            else
+            {
+                for (int fKi = 0; fKi < static_cast<int>(m_local.units.size()); ++fKi)
+                {
+                    const auto & fp = m_local.units[static_cast<std::size_t>(fKi)];
+                    if (!fp.present || fp.enemy || friendlyHpAfterReply(fKi) <= 0.0)
+                        continue;
+                    const std::size_t fU = static_cast<std::size_t>(fKi);
+                    const TilePoint fPos = fc.trActorDestGen[fU] == trGen ? fc.trActorDestVal[fU] : fp.tile;
+                    const int d = gridTileDistance(uGrid, up.tile, fPos, true);
+                    if (d < UNIFIED_UNREACHABLE_COST)
+                        curDrop.reachableEnemies.emplace_back(fKi, d);
+                }
+            }
+            const std::size_t gBegin = forEnemy ? m_friendlyGuardedPropEnd : 0;
+            const std::size_t gEnd = forEnemy ? m_guardedFerryProperties.size() : m_friendlyGuardedPropEnd;
+            for (std::size_t gpi = gBegin; gpi < gEnd; ++gpi)
+            {
+                const int d = gridTileDistance(uGrid, up.tile, m_guardedFerryProperties[gpi].tile, true);
+                if (d < UNIFIED_UNREACHABLE_COST)
+                    curDrop.guardedPropWalkCosts.emplace_back(static_cast<int>(gpi), d);
+            }
+            std::ranges::sort(curDrop.guardedPropWalkCosts, [](const auto & a, const auto & b) {
+                return a.second < b.second;
+            });
+            std::vector<std::uint8_t> emptyGuarded(m_guardedFerryProperties.size(), 0);
+            const MilliFunds standalone = combatDropValueFor(
+                uKi, uHp, uMove, 0, curDrop, forEnemy, true, emptyGuarded, nullptr);
+            if (u < memoGen.size())
+            {
+                memoGen[u] = trGen;
+                memoVal[u] = standalone;
+            }
+            return standalone;
+        };
+
+        const auto dropBlockedByEnemy = [&](const FerryDropOption & drop) -> bool {
+            if (fc.friendlyTransportDropCells.empty())
+                return false;
+            const bool dBlk = drop.dropTile.x >= 0 && drop.dropTile.x < m_local.width &&
+                drop.dropTile.y >= 0 && drop.dropTile.y < m_local.height &&
+                fc.trEnemyFinalGen[cellIdxOf(drop.dropTile)] == trGen;
+            if (dBlk)
+                return true;
+            return drop.unloadTile.x >= 0 && drop.unloadTile.x < m_local.width &&
+                drop.unloadTile.y >= 0 && drop.unloadTile.y < m_local.height &&
+                fc.trEnemyFinalGen[cellIdxOf(drop.unloadTile)] == trGen;
+        };
+
         struct CapperDropMemoEntry
         {
             std::size_t dIdx{0};
@@ -16945,13 +18549,21 @@ namespace Coordinator
                         const int trSailReadyT = trCost == 0 ? 1 : (((trCost + info.trMove - 1) / info.trMove) + 1);
                         const int pBoardT = pCost == 0 ? (trCost > 0 ? 2 : 1) : ((pCost + pMove - 1) / pMove);
                         const int tLoad = std::max(trSailReadyT, pBoardT);
-                        const int sailTurns = std::max(1, (emb.sailCostToBestDrop + info.trMove - 1) / info.trMove);
-                        const int actTurn = tLoad + sailTurns + (m_local.transporterRefresh ? 0 : 1);
+                        // On turn tLoad the passenger boards and the transport still has its full move + unload.
+                        const int extraSailTurns = emb.sailCostToBestDrop <= info.trMove
+                            ? 0 : (emb.sailCostToBestDrop - 1) / info.trMove;
+                        const int actTurn = tLoad + extraSailTurns + (m_local.transporterRefresh ? 0 : 1);
                         fc.trCandProps.clear();
                         fc.trCandGuarded.clear();
-                        const MilliFunds baseVal = dropValueFor(
+                        MilliFunds baseVal = dropValueFor(
                             pKi, drop, actTurn, pHp, claimedEnemyProps, &fc.trCandProps,
                             claimedEnemyGuarded, &fc.trCandGuarded, true);
+                        if (stageAsCombat && baseVal > 0 &&
+                            gridTileDistance(pGrid, pp.tile, drop.unloadTile, true) >= UNIFIED_UNREACHABLE_COST)
+                        {
+                            const MilliFunds curStandalone = currentLandmassStandaloneCombatValue(pKi, pHp, true);
+                            baseVal = std::max<MilliFunds>(0, baseVal - curStandalone);
+                        }
                         const MilliFunds evacVal = evacuationSavedFor(
                             pKi, pHp, pGrid, pp.tile, drop.unloadTile, tLoad, true);
                         const MilliFunds val = baseVal + evacVal;
@@ -16992,8 +18604,9 @@ namespace Coordinator
                         const int pCost = emb.pDistToEmbark[sIdx];
                         const int pMeetT = 1 + (pCost <= vp.movement ? 0 : (pCost - 1) / vp.movement);
                         const int tLoad = std::max(trMeetT == 0 ? 1 : trMeetT + 1, pMeetT);
-                        const int sailTurns = std::max(1, (emb.sailCostToBestDrop + info.trMove - 1) / info.trMove);
-                        const int actTurn = tLoad + sailTurns + (m_local.transporterRefresh ? 0 : 1);
+                        const int extraSailTurns = emb.sailCostToBestDrop <= info.trMove
+                            ? 0 : (emb.sailCostToBestDrop - 1) / info.trMove;
+                        const int actTurn = tLoad + extraSailTurns + (m_local.transporterRefresh ? 0 : 1);
                         fc.trCandProps.clear();
                         fc.trCandGuarded.clear();
                         const MilliFunds val = virtualDropValueFor(
@@ -17155,6 +18768,14 @@ namespace Coordinator
                     MilliFunds netUnload = evaluateUnloadAfterE0Combo(
                         unloadedCargoKi, uTile, trDest, *exactDropPtr, actTurn,
                         claimedProps, &fc.trCandProps, claimedGuarded, &fc.trCandGuarded, false, true);
+                    if (!unloadAsCapper && newlyLoaded && netUnload > 0 &&
+                        cp.present && cp.tile != INVALID_TILE &&
+                        gridTileDistance(cGrid, cp.tile, uTile, true) >= UNIFIED_UNREACHABLE_COST)
+                    {
+                        const double uHpVal = cp.realHp > 0.0 ? cp.realHp : static_cast<double>(UNIT_HP_STEPS);
+                        const MilliFunds curStandalone = currentLandmassStandaloneCombatValue(unloadedCargoKi, uHpVal, false);
+                        netUnload = std::max<MilliFunds>(0, netUnload - curStandalone);
+                    }
                     if (isSameTurnNoopUnload)
                     {
                         netUnload = std::min<MilliFunds>(0, netUnload);
@@ -17190,9 +18811,11 @@ namespace Coordinator
                 TilePoint bestDropTile = INVALID_TILE;
                 fc.trBestProps.clear();
                 fc.trBestGuarded.clear();
+                const MilliFunds newlyLoadedStandalone = (!cargoAsCapper && newlyLoaded)
+                    ? currentLandmassStandaloneCombatValue(cKi, cHp, false) : 0;
                 for (const auto & drop : info.drops)
                 {
-                    if (drop.passengerGridId != cGrid || drop.forCapper != cargoAsCapper)
+                    if (drop.passengerGridId != cGrid || drop.forCapper != cargoAsCapper || dropBlockedByEnemy(drop))
                         continue;
                     if (trDestIdx >= drop.trDistToDrop.size() ||
                         drop.trDistToDrop[trDestIdx] >= std::numeric_limits<std::int32_t>::max())
@@ -17205,13 +18828,16 @@ namespace Coordinator
                     const int actTurn = unloadTurn + (canActSameTurn ? 0 : 1);
                     fc.trCandProps.clear();
                     fc.trCandGuarded.clear();
-                    const MilliFunds val = (unloadTurn == 1)
+                    MilliFunds val = (unloadTurn == 1)
                         ? evaluateUnloadAfterE0Combo(
                               cKi, drop.unloadTile, drop.dropTile, drop, actTurn,
                               claimedProps, &fc.trCandProps, claimedGuarded, &fc.trCandGuarded, false, false)
                         : dropValueFor(
                               cKi, drop, actTurn, cHp,
                               claimedProps, &fc.trCandProps, claimedGuarded, &fc.trCandGuarded, false);
+                    if (newlyLoadedStandalone > 0 && val > 0 && cp.present && cp.tile != INVALID_TILE &&
+                        gridTileDistance(cGrid, cp.tile, drop.unloadTile, true) >= UNIFIED_UNREACHABLE_COST)
+                        val = std::max<MilliFunds>(0, val - newlyLoadedStandalone);
                     if (val > bestVal || (val == bestVal && bestVal > 0 && sailCost < bestSailCost))
                     {
                         bestVal = val;
@@ -17290,6 +18916,8 @@ namespace Coordinator
                 const std::size_t pDestIdx = cellIdxOf(pDest);
                 const bool isNestedPass = pp.transportCapacity && pp.loadingPlace > 0;
                 const MilliFunds innerStandalone = isNestedPass ? standaloneTransportValue(pKi) : 0;
+                const MilliFunds combatCurStandalone = (!isNestedPass && stageAsCombat)
+                    ? currentLandmassStandaloneCombatValue(pKi, pHp, false) : 0;
                 // Deduplicate embark choices by bestDropIdx keeping min (actTurn, tLoad, sailCost, trCost).
                 fc.trMinActByDrop.assign(info.drops.size(), UNIFIED_UNREACHABLE_COST);
                 fc.trBestEmbIdxByDrop.assign(info.drops.size(), -1);
@@ -17303,7 +18931,7 @@ namespace Coordinator
                         static_cast<std::size_t>(emb.bestDropIdx) >= info.drops.size())
                         continue;
                     const std::size_t dIdx = static_cast<std::size_t>(emb.bestDropIdx);
-                    if (info.drops[dIdx].forCapper != stageAsCapper)
+                    if (info.drops[dIdx].forCapper != stageAsCapper || dropBlockedByEnemy(info.drops[dIdx]))
                         continue;
                     if (trDestIdx >= emb.trDistToEmbark.size() || pDestIdx >= emb.pDistToEmbark.size() ||
                         emb.trDistToEmbark[trDestIdx] >= std::numeric_limits<std::int32_t>::max() ||
@@ -17315,8 +18943,9 @@ namespace Coordinator
                     const int trSailReadyT = trCost == 0 ? 1 : (((trCost + info.trMove - 1) / info.trMove) + 1);
                     const int pBoardT = capWaitTurns + (pCost == 0 ? (trCost > 0 ? 2 : 1) : ((pCost + pMove - 1) / pMove));
                     const int tLoad = std::max(trSailReadyT, pBoardT);
-                    const int sailTurns = std::max(1, (emb.sailCostToBestDrop + info.trMove - 1) / info.trMove);
-                    const int actTurn = tLoad + sailTurns + (m_local.transporterRefresh ? 0 : 1);
+                    const int extraSailTurns = emb.sailCostToBestDrop <= info.trMove
+                        ? 0 : (emb.sailCostToBestDrop - 1) / info.trMove;
+                    const int actTurn = tLoad + extraSailTurns + (m_local.transporterRefresh ? 0 : 1);
                     if (actTurn < H &&
                         (actTurn < fc.trMinActByDrop[dIdx] ||
                          (actTurn == fc.trMinActByDrop[dIdx] &&
@@ -17407,9 +19036,12 @@ namespace Coordinator
                     {
                         fc.trCandProps.clear();
                         fc.trCandGuarded.clear();
-                        const MilliFunds baseVal = dropValueFor(
+                        MilliFunds baseVal = dropValueFor(
                             pKi, info.drops[dIdx], actTurn, pHp, claimedProps, &fc.trCandProps,
                             claimedGuarded, &fc.trCandGuarded, false);
+                        if (combatCurStandalone > 0 && baseVal > 0 &&
+                            gridTileDistance(pGrid, pDest, info.drops[dIdx].unloadTile, true) >= UNIFIED_UNREACHABLE_COST)
+                            baseVal = std::max<MilliFunds>(0, baseVal - combatCurStandalone);
                         const MilliFunds val = baseVal + evacVal;
                         if (val > innerStandalone &&
                             (val > bestStageVal ||
@@ -17446,7 +19078,7 @@ namespace Coordinator
                         static_cast<std::size_t>(emb.bestDropIdx) >= info.drops.size())
                         continue;
                     const std::size_t dIdx = static_cast<std::size_t>(emb.bestDropIdx);
-                    if (info.drops[dIdx].forCapper != vp.isCapper)
+                    if (info.drops[dIdx].forCapper != vp.isCapper || dropBlockedByEnemy(info.drops[dIdx]))
                         continue;
                     if (trDestIdx >= emb.trDistToEmbark.size() || sIdx >= emb.pDistToEmbark.size() ||
                         emb.trDistToEmbark[trDestIdx] >= std::numeric_limits<std::int32_t>::max() ||
@@ -17457,8 +19089,9 @@ namespace Coordinator
                     const int trMeetT = trCost == 0 ? 0 : (trCost + info.trMove - 1) / info.trMove;
                     const int pMeetT = 1 + (pCost <= vp.movement ? 0 : (pCost - 1) / vp.movement);
                     const int tLoad = std::max(trMeetT == 0 ? 1 : trMeetT + 1, pMeetT);
-                    const int sailTurns = std::max(1, (emb.sailCostToBestDrop + info.trMove - 1) / info.trMove);
-                    const int actTurn = tLoad + sailTurns + (m_local.transporterRefresh ? 0 : 1);
+                    const int extraSailTurns = emb.sailCostToBestDrop <= info.trMove
+                        ? 0 : (emb.sailCostToBestDrop - 1) / info.trMove;
+                    const int actTurn = tLoad + extraSailTurns + (m_local.transporterRefresh ? 0 : 1);
                     if (actTurn < H &&
                         (actTurn < fc.trMinActByDrop[dIdx] ||
                          (actTurn == fc.trMinActByDrop[dIdx] &&

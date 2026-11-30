@@ -353,8 +353,14 @@ public:
     Q_INVOKABLE QString getPipeUuid();
     Q_INVOKABLE void setSpawnAiProcess(bool newSpawnAiProcess);
     Q_INVOKABLE bool getSpawnAiProcess();
+    static constexpr qint32 COORDINATED_HORIZON_AUTO = 0;
+    static constexpr qint32 COORDINATED_HORIZON_MIN = 4;
+    static constexpr qint32 COORDINATED_HORIZON_MAX = 20;
+
     Q_INVOKABLE bool getCoordinatedAiStockControl();
     Q_INVOKABLE void setCoordinatedAiStockControl(bool newCoordinatedAiStockControl);
+    Q_INVOKABLE qint32 getCoordinatedHorizon() const;
+    Q_INVOKABLE void setCoordinatedHorizon(qint32 newCoordinatedHorizon);
     Q_INVOKABLE bool getAutomaticUpdates();
     Q_INVOKABLE void setAutomaticUpdates(bool newAutomaticUpdates);
     Q_INVOKABLE QColor getMapFolderColor();
@@ -1064,6 +1070,7 @@ private:
     QString m_pipeUuid;
     bool m_spawnAiProcess{DEFAULTAIPIPE};
     bool m_coordinatedAiStockControl{false};
+    qint32 m_coordinatedHorizon{COORDINATED_HORIZON_AUTO};
     bool m_aiSlave{false};
     bool m_syncEvents{true};
 

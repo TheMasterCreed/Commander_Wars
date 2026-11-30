@@ -17,6 +17,7 @@ namespace Coordinator
     inline constexpr int UNIFIED_SEARCH_BASE_EVALS = 10000;
     inline constexpr int UNIFIED_EVALS_PER_ACTOR = 1000;
     inline constexpr int UNIFIED_LARGE_ARMY_MAX_EVALS = 4500;
+    inline constexpr int UNIFIED_MIN_EVALS_PER_ACTOR = 20;
     inline constexpr int UNIFIED_SEARCH_HARD_MAX_EVALS =
         UNIFIED_SEARCH_BASE_EVALS + UNIFIED_DIMINISHING_ACTOR_PIVOT * UNIFIED_EVALS_PER_ACTOR;
     inline constexpr int UNIFIED_SEARCH_MAX_EVALS = UNIFIED_SEARCH_BASE_EVALS;
@@ -48,12 +49,12 @@ namespace Coordinator
     inline constexpr std::size_t UNIFIED_ALT_FRONT_CANDIDATES = 2;
     inline constexpr std::size_t UNIFIED_EXPOSED_STAGING_SLOTS = 2;
 
-    // Generous eval budget up to 50 own actors; sharp cliff past 50 so massive maps stay fast.
+    // Generous eval budget up to 50 own actors; cliff past 50 with a per-actor floor so huge armies never starve.
     inline constexpr int unifiedDynamicEvalBudget(int actorCount)
     {
         const int clamped = std::max(0, actorCount);
         if (clamped > UNIFIED_DIMINISHING_ACTOR_PIVOT)
-            return UNIFIED_LARGE_ARMY_MAX_EVALS;
+            return std::max(UNIFIED_LARGE_ARMY_MAX_EVALS, clamped * UNIFIED_MIN_EVALS_PER_ACTOR);
         const int scaled = UNIFIED_SEARCH_BASE_EVALS + clamped * UNIFIED_EVALS_PER_ACTOR;
         return std::min(UNIFIED_SEARCH_HARD_MAX_EVALS, scaled);
     }

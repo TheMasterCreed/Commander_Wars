@@ -194,7 +194,40 @@ namespace Coordinator
         std::int32_t maxRange{1};
         bool canMoveAndFire{true};
         bool canCapture{false};
+        bool bypassesGroundDefense{false};
+        std::int32_t unitType{0};
         MilliFunds liveCapital{0};
+    };
+
+    struct ProjectedProductionSpawn
+    {
+        int siteIdx{-1};
+        TilePoint tile{INVALID_TILE};
+        int ownerPlayerId{-1};
+        int templateIdx{-1};
+        QString unitId;
+        MilliFunds cost{0};
+        double hp{UNIFIED_PROD_FULL_HP};
+        int gridId{-1};
+        std::int32_t movementPoints{0};
+        std::int32_t minRange{1};
+        std::int32_t maxRange{1};
+        bool canMoveAndFire{true};
+        bool canCounterOnRangeAttacks{false};
+        bool isStealthCapable{false};
+        bool canCapture{false};
+        std::int32_t captureRate{0};
+        bool hasWeapons{false};
+        bool bypassesGroundScreen{false};
+        std::int32_t unitType{0};
+        bool padOccupiedNow{false};
+        // First active move/attack turn (2: newly spawned unit cannot move on its spawn turn).
+        std::int32_t spawnMoveTurn{2};
+        // Indexed by knowledgeUnitIndex for zero-JS O(1) queries inside UnifiedTeamEvaluator.
+        std::vector<double> baseDamageVsUnitKi;
+        std::vector<double> counterFromUnitKi;
+        std::vector<std::uint8_t> canAttackStealthedUnitKi;
+        std::vector<std::uint8_t> unitCanAttackStealthedMeKi;
     };
 
     struct ProductionModelInput
@@ -237,6 +270,8 @@ namespace Coordinator
         std::vector<ProductionFuelEndangeredUnit> fuelEndangeredUnits;
         std::vector<ProductionOwnProperty> ownProperties;
         std::vector<ProductionFriendlyCombatUnit> friendlyCombatUnits;
+        std::vector<ProjectedProductionSpawn> projectedEnemySpawns;
+        std::vector<ProjectedProductionSpawn> projectedOwnSpawns;
         // Keyed by (enemySite.x, enemySite.y, friendlyKnowledgeUnitIndex) for exact enemy-spawn box-in checks.
         std::map<std::tuple<std::int32_t, std::int32_t, int>, EnemySiteCounterThreat> enemySiteCounters;
         // Exact per-turn denial value (MilliFunds) when a surviving friendly unit blocks an enemy production site.
@@ -295,6 +330,10 @@ namespace Coordinator
         bool valid() const;
 
         const ProductionModelInput & input() const { return m_input; }
+
+        const std::vector<ProjectedProductionSpawn> & projectedEnemySpawns() const { return m_input.projectedEnemySpawns; }
+        const std::vector<ProjectedProductionSpawn> & projectedOwnSpawns() const { return m_input.projectedOwnSpawns; }
+        void setProjectedOwnSpawns(std::vector<ProjectedProductionSpawn> spawns) { m_input.projectedOwnSpawns = std::move(spawns); }
 
         MilliFunds currentFunds() const { return m_input.currentFunds; }
         MilliFunds nextTurnIncome() const { return m_input.nextTurnIncome; }
