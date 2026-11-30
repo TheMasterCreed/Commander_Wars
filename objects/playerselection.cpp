@@ -317,7 +317,9 @@ bool PlayerSelection::hasNetworkInterface() const
 
 bool PlayerSelection::getIsServerNetworkInterface() const
 {
-    return m_pNetworkInterface.get() != nullptr && m_pNetworkInterface->getIsServer() || m_isServerGame;
+    const bool isManagedAutoMatch = getIsAutoMatch();
+    return (m_pNetworkInterface.get() != nullptr && m_pNetworkInterface->getIsServer()) ||
+           (m_isServerGame && !isManagedAutoMatch);
 }
 
 bool PlayerSelection::getIsObserverNetworkInterface() const
@@ -358,6 +360,78 @@ QColor PlayerSelection::tableColorToDisplayColor(QColor tableColor)
 QColor PlayerSelection::displayColorToTableColor(QColor displayColor)
 {
     return Player::displayColorToTableColor(displayColor);
+}
+
+bool PlayerSelection::canModifyPlayer(qint32 player) const
+{
+    if (m_pMap == nullptr ||
+        player < 0 ||
+        player >= m_pMap->getPlayerCount())
+    {
+        return false;
+    }
+
+    if (m_pNetworkInterface.get() == nullptr ||
+        getIsServerNetworkInterface())
+    {
+        return true;
+    }
+    const quint64 socketID = m_pNetworkInterface->getSocketID();
+    bool canModify = socketID != 0 &&
+                     player < m_playerSockets.size() &&
+                     m_playerSockets[player] == socketID;
+    if (!canModify)
+    {
+       CONSOLE_PRINT("Ignoring unauthorized modification of " + QString::number(player) + " from socket " + QString::number(socketID), GameConsole::eERROR);
+    }
+    return canModify;
+}
+
+bool PlayerSelection::getIsAutoMatch() const
+{
+    return m_pMap != nullptr && m_pMap->getGameRules()->getAutoMatch();
+}
+
+bool PlayerSelection::senderOwnsPlayer(quint64 socketID, qint32 player) const
+{
+    if (m_pMap != nullptr &&
+           player >= 0 &&
+           player < m_pMap->getPlayerCount() &&
+           socketID != 0)
+    {
+        auto playerSocket = m_pMap->getPlayer(player)->getSocketId();
+        if (playerSocket == socketID)
+        {
+            return true;
+        }
+        else
+        {
+            CONSOLE_PRINT("Owner check for player " + QString::number(player) + " failed got socket " + QString::number(socketID) + " expected socket " + QString::number(playerSocket), GameConsole::eERROR);
+        }
+    }
+    return false;
+}
+
+void PlayerSelection::sendPlayerState(quint64 socketID, qint32 player)
+{
+    if (m_pNetworkInterface.get() != nullptr &&
+        player >= 0 &&
+        player < m_pMap->getPlayerCount())
+    {
+        Player *pPlayer = m_pMap->getPlayer(player);
+        const quint64 playerSocketID = pPlayer->getSocketId();
+        const bool recipientOwnsPlayer = playerSocketID == socketID;
+        GameEnums::AiTypes aiType = pPlayer->getControlType();
+        if (!recipientOwnsPlayer &&
+            aiType != GameEnums::AiTypes_Open &&
+            aiType != GameEnums::AiTypes_Closed)
+        {
+            aiType = GameEnums::AiTypes_ProxyAi;
+        }
+        QByteArray data;
+        createPlayerChangedData(data, playerSocketID, pPlayer->getPlayerNameId(), aiType, player, recipientOwnsPlayer, true);
+        emit m_pNetworkInterface->sig_sendData(socketID, data, NetworkInterface::NetworkSerives::Multiplayer, false);
+    }
 }
 
 QString PlayerSelection::getStartColorName(qint32 player)
@@ -542,7 +616,7 @@ void PlayerSelection::updateInitialState(bool relaunchedLobby)
             }
         }
     }
-    else
+    else if (m_pNetworkInterface.get() == nullptr || getIsServerNetworkInterface())
     {
         for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
         {
@@ -754,6 +828,10 @@ QStringList PlayerSelection::getSelectableArmies() const
 
 void PlayerSelection::selectedArmyChanged(qint32 player, QString army)
 {
+    if (!canModifyPlayer(player))
+    {
+        return;
+    }
     Player *pPlayer = m_pMap->getPlayer(player);
     if (army == Player::CO_ARMY)
     {
@@ -774,12 +852,25 @@ void PlayerSelection::selectedArmyChanged(qint32 player, QString army)
         sendStream << command;
         sendStream << player;
         sendStream << army;
-        emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
+        if (m_pNetworkInterface->getIsServer())
+        {
+            emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
+        }
+        else
+        {
+            emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, false);
+        }
     }
 }
 
 void PlayerSelection::allPlayerIncomeChanged(float value)
 {
+    if (m_pNetworkInterface.get() != nullptr &&
+        !getIsServerNetworkInterface())
+    {
+        CONSOLE_PRINT("Ignoring modification of allPlayerIncomeChanged", GameConsole::eERROR);
+        return;
+    }
     for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
     {
         m_pMap->getPlayer(i)->setFundsModifier(value);
@@ -789,6 +880,12 @@ void PlayerSelection::allPlayerIncomeChanged(float value)
 
 void PlayerSelection::allPlayerStartFundsChanged(float value)
 {
+    if (m_pNetworkInterface.get() != nullptr &&
+        !getIsServerNetworkInterface())
+    {
+        CONSOLE_PRINT("Ignoring modification of allPlayerStartFundsChanged", GameConsole::eERROR);
+        return;
+    }
     for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
     {
         m_pMap->getPlayer(i)->setFunds(static_cast<qint32>(value));
@@ -798,6 +895,10 @@ void PlayerSelection::allPlayerStartFundsChanged(float value)
 
 void PlayerSelection::playerIncomeChanged(float value, qint32 playerIdx)
 {
+    if (!canModifyPlayer(playerIdx))
+    {
+        return;
+    }
     m_pMap->getPlayer(playerIdx)->setFundsModifier(value);
     playerDataChanged();
 }
@@ -819,6 +920,12 @@ void PlayerSelection::slotShowPlayerBuildList(qint32 player)
 
 void PlayerSelection::slotChangeAllBuildList(qint32, QStringList buildList)
 {
+    if (m_pNetworkInterface.get() != nullptr &&
+        !getIsServerNetworkInterface())
+    {
+        CONSOLE_PRINT("Ignoring modification of slotChangeAllBuildList", GameConsole::eERROR);
+        return;
+    }
     for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
     {
         m_pMap->getPlayer(i)->setBuildList(buildList);
@@ -828,7 +935,7 @@ void PlayerSelection::slotChangeAllBuildList(qint32, QStringList buildList)
 
 void PlayerSelection::slotChangePlayerBuildList(qint32 player, QStringList buildList)
 {
-    if (player >= 0 && player < m_pMap->getPlayerCount())
+    if (canModifyPlayer(player))    
     {
         m_pMap->getPlayer(player)->setBuildList(buildList);
     }
@@ -837,12 +944,20 @@ void PlayerSelection::slotChangePlayerBuildList(qint32 player, QStringList build
 
 void PlayerSelection::playerStartFundsChanged(float value, qint32 playerIdx)
 {
+    if (!canModifyPlayer(playerIdx))
+    {
+        return;
+    }
     m_pMap->getPlayer(playerIdx)->setFunds(static_cast<qint32>(value));
     playerDataChanged();
 }
 
 void PlayerSelection::playerTeamChanged(qint32 value, qint32 playerIdx)
 {
+    if (!canModifyPlayer(playerIdx))
+    {
+        return;
+    }
     m_pMap->getPlayer(playerIdx)->setTeam(value);
     playerDataChanged();
 }
@@ -878,6 +993,10 @@ void PlayerSelection::playerDataChanged()
 
 void PlayerSelection::playerColorChanged(QColor displayColor, qint32 playerIdx, qint32 item)
 {
+    if (!canModifyPlayer(playerIdx))
+    {
+        return;
+    }
     QColor tableColor = displayColorToTableColor(displayColor);
     m_pMap->getPlayer(playerIdx)->setColor(tableColor, item);
     if (m_pNetworkInterface.get() != nullptr)
@@ -890,12 +1009,23 @@ void PlayerSelection::playerColorChanged(QColor displayColor, qint32 playerIdx, 
         sendStream << command;
         sendStream << playerIdx;
         sendStream << displayColor;
-        emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
+        if (m_pNetworkInterface->getIsServer())
+        {
+            emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
+        }
+        else
+        {
+            emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, false);
+        }
     }
 }
 
 void PlayerSelection::playerCO1Changed(QString coid, qint32 playerIdx)
 {
+    if (!canModifyPlayer(playerIdx))
+    {
+        return;
+    }
     if (!m_saveGame)
     {
         CO *pCO = m_pMap->getPlayer(playerIdx)->getCO(1);
@@ -1028,6 +1158,10 @@ void PlayerSelection::updateCO1Sprite(QString coid, qint32 playerIdx)
 
 void PlayerSelection::playerCO2Changed(QString coid, qint32 playerIdx)
 {
+    if (!canModifyPlayer(playerIdx))
+    {
+        return;
+    }
     if (!m_saveGame)
     {
         CO *pCO = m_pMap->getPlayer(playerIdx)->getCO(0);
@@ -1087,6 +1221,10 @@ void PlayerSelection::updateCO2Sprite(QString coid, qint32 playerIdx)
 
 void PlayerSelection::updateCOData(qint32 playerIdx)
 {
+    if (!canModifyPlayer(playerIdx))
+    {
+        return;
+    }
     if (m_pNetworkInterface.get() != nullptr)
     {
         QString command = QString(NetworkCommands::CODATA);
@@ -1126,7 +1264,14 @@ void PlayerSelection::updateCOData(qint32 playerIdx)
         {
             pCO->writeCoStyleToStream(sendStream);
         }
-        emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
+        if (m_pNetworkInterface->getIsServer())
+        {
+            emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
+        }
+        else
+        {
+            emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, false);
+        }
     }
 }
 
@@ -1477,46 +1622,92 @@ void PlayerSelection::recieveData(quint64 socketID, QByteArray data, NetworkInte
             CONSOLE_PRINT("Ignoring " + messageType + " received before a map was attached", GameConsole::eDEBUG);
             return;
         }
-        if (messageType == NetworkCommands::REQUESTPLAYER)
+        bool validMessage = true;
+        if (!m_isServerGame || getIsAutoMatch())
         {
-            requestPlayer(socketID, stream);
+            if ((m_pNetworkInterface->getIsServer()) &&
+                (messageType == NetworkCommands::CODATA ||
+                 messageType == NetworkCommands::COLORDATA ||
+                 messageType == NetworkCommands::PLAYERARMY))
+            {
+                const qint64 playerPosition = stream.device()->pos();
+                qint32 player = -1;
+                stream >> player;
+                if (!senderOwnsPlayer(socketID, player))
+                {
+                    CONSOLE_PRINT("Ignoring unauthorized " + messageType + " update for player " + QString::number(player) + " from socket " + 
+                                  QString::number(socketID) + " is server game:" + QString::number(m_isServerGame), GameConsole::eERROR);
+                    if (player >= 0 && player < m_pMap->getPlayerCount())
+                    {
+                        sendPlayerState(socketID, player);
+                    }
+                    validMessage = false;
+                }
+                stream.device()->seek(playerPosition);
+            }
+            else if (getIsAutoMatch() && m_pNetworkInterface->getIsServer() &&
+                     messageType == NetworkCommands::PLAYERDATA)
+            {
+                CONSOLE_PRINT("Ignoring player-wide settings update in an automatically managed match.",
+                              GameConsole::eWARNING);
+                validMessage = false;
+            }
         }
-        else if (messageType == NetworkCommands::PLAYERCHANGED)
+        if (validMessage)
         {
-            changePlayer(socketID, stream);
-            sendOpenPlayerCount();
-        }
-        else if (messageType == NetworkCommands::PLAYERDATA)
-        {
-            recievedPlayerData(socketID, stream);
-        }
-        else if (messageType == NetworkCommands::CODATA)
-        {
-            recievedCOData(socketID, stream);
-        }
-        else if (messageType == NetworkCommands::COLORDATA)
-        {
-            recievedColorData(socketID, stream);
-        }
-        else if (messageType == NetworkCommands::PLAYERARMY)
-        {
-            recievePlayerArmy(socketID, stream);
-        }
-        else if (messageType == NetworkCommands::PLAYERACCESSDENIED)
-        {
-            playerAccessDenied();
-        }
-        else if (messageType == NetworkCommands::JOINASOBSERVER)
-        {
-            joinObserver(socketID);
-        }
-        else if (messageType == NetworkCommands::SERVERREADY)
-        {
-            recievePlayerServerReady(socketID, stream);
-        }
-        else
-        {
-            CONSOLE_PRINT("Command not handled in playerselection", GameConsole::eDEBUG);
+            if (messageType == NetworkCommands::REQUESTPLAYER)
+            {
+                requestPlayer(socketID, stream);
+            }
+            else if (messageType == NetworkCommands::PLAYERCHANGED)
+            {
+                changePlayer(socketID, stream);
+                sendOpenPlayerCount();
+            }
+            else if (messageType == NetworkCommands::PLAYERDATA)
+            {
+                recievedPlayerData(socketID, stream);
+            }
+            else if (messageType == NetworkCommands::CODATA)
+            {
+                recievedCOData(socketID, stream);
+                if (m_pNetworkInterface->getIsServer())
+                {
+                    emit m_pNetworkInterface->sigForwardData(socketID, data, NetworkInterface::NetworkSerives::Multiplayer);
+                }
+            }
+            else if (messageType == NetworkCommands::COLORDATA)
+            {
+                recievedColorData(socketID, stream);
+                if (m_pNetworkInterface->getIsServer() || m_isServerGame)
+                {
+                    emit m_pNetworkInterface->sigForwardData(socketID, data, NetworkInterface::NetworkSerives::Multiplayer);
+                }
+            }
+            else if (messageType == NetworkCommands::PLAYERARMY)
+            {
+                recievePlayerArmy(socketID, stream);
+                if (m_pNetworkInterface->getIsServer() || m_isServerGame)
+                {
+                    emit m_pNetworkInterface->sigForwardData(socketID, data, NetworkInterface::NetworkSerives::Multiplayer);
+                }
+            }
+            else if (messageType == NetworkCommands::PLAYERACCESSDENIED)
+            {
+                playerAccessDenied();
+            }
+            else if (messageType == NetworkCommands::JOINASOBSERVER)
+            {
+                joinObserver(socketID);
+            }
+            else if (messageType == NetworkCommands::SERVERREADY)
+            {
+                recievePlayerServerReady(socketID, stream);
+            }
+            else
+            {
+                CONSOLE_PRINT("Command not handled in playerselection", GameConsole::eDEBUG);
+            }
         }
     }
     else if (service == NetworkInterface::NetworkSerives::ServerHostingJson)
@@ -1812,6 +2003,17 @@ void PlayerSelection::requestPlayer(quint64 socketID, QDataStream &stream)
             CONSOLE_PRINT("Rejected invalid requested AI type " + QString::number(aiType), GameConsole::eERROR);
             return;
         }
+        const bool isAutoMatch = getIsAutoMatch();
+        if (isAutoMatch && eAiType != GameEnums::AiTypes_Human)
+        {
+            QByteArray accessDenied;
+            QDataStream sendStream(&accessDenied, QIODevice::WriteOnly);
+            sendStream.setVersion(QDataStream::Version::Qt_6_5);
+            sendStream << QString(NetworkCommands::PLAYERACCESSDENIED);
+            emit m_pNetworkInterface->sig_sendData(socketID, accessDenied,
+                                                    NetworkInterface::NetworkSerives::Multiplayer, false);
+            return;
+        }
         CONSOLE_PRINT("Requesting player " + QString::number(player) + " for username " + username + " as ai " + QString::number(eAiType) + " for socket " + QString::number(socketID), GameConsole::eDEBUG);
         bool rejoin = false;
         if (player < 0)
@@ -1828,7 +2030,7 @@ void PlayerSelection::requestPlayer(quint64 socketID, QDataStream &stream)
                     remoteChangePlayerOwner(socketID, username, i, eAiType);
                     rejoin = true;
                 }
-                else if (Mainapp::getSlave() &&
+                else if (!isAutoMatch && Mainapp::getSlave() &&
                          pPlayer->getSocketId() == 0 &&
                          pPlayer->getBaseGameInput() != nullptr &&
                          isComputerAiType(pPlayer->getControlType()))
@@ -1875,7 +2077,7 @@ void PlayerSelection::requestPlayer(quint64 socketID, QDataStream &stream)
             if (!alreadyInGame && player >= 0 && player < m_pMap->getPlayerCount())
             {
                 auto *pPlayer = m_pMap->getPlayer(player);
-                bool allowed = serverRequest || joinAllowed(socketID, username, eAiType);
+                bool allowed = !isAutoMatch && (serverRequest || joinAllowed(socketID, username, eAiType));
                 bool isOpen = isOpenPlayer(player);
                 // opening a player is always valid changing to an human with an open player is also valid
                 if (allowed &&
@@ -2070,6 +2272,17 @@ void PlayerSelection::changePlayer(quint64 socketId, QDataStream &stream)
             return;
         }
         CONSOLE_PRINT("Remote change of Player " + QString::number(player) + " with name " + name + " for socket " + QString::number(socket) + " and ai " + QString::number(aiType) + " in setup " + QString::number(setup), GameConsole::eDEBUG);
+        if (getIsAutoMatch() && m_pNetworkInterface->getIsServer() && clientRequest &&
+            (aiType != GameEnums::AiTypes_Human || !senderOwnsPlayer(socketId, player)))
+        {
+            CONSOLE_PRINT("Ignoring player control change in an automatically managed match.",
+                          GameConsole::eWARNING);
+            if (player >= 0 && player < m_playerSockets.size())
+            {
+                sendPlayerState(socketId, player);
+            }
+            return;
+        }
         if (socket != m_pNetworkInterface->getSocketID() ||
             aiType != GameEnums::AiTypes::AiTypes_ProxyAi)
         {
@@ -2661,6 +2874,23 @@ void PlayerSelection::setPlayerReady(bool value)
             }
         }
     }
+}
+
+bool PlayerSelection::assignPlayerToUser(qint32 playerIdx, const QString &username, qint32 team)
+{
+    if (m_pMap == nullptr || username.isEmpty() || team < 0)
+    {
+        return false;
+    }
+    Player *player = m_pMap->getPlayer(playerIdx);
+    if (player == nullptr)
+    {
+        return false;
+    }
+    player->setControlType(GameEnums::AiTypes_Human);
+    player->setPlayerNameId(username);
+    player->setTeam(team);
+    return true;
 }
 
 bool PlayerSelection::getPlayerReady()

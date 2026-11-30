@@ -197,11 +197,11 @@ namespace oxygine
         {
             if (m_syncEvents)
             {
-                emit MemoryManagement::getInstance().sigSetColorTable(getSharedPtr<Sprite>(), pAnim, matrix);
+                emit GameWindow::getWindow()->getRenderer().sigSetColorTable(getSharedPtr<Sprite>(), pAnim, matrix);
             }
             else
             {
-                QMutexLocker lock(&m_updateActionMutex);
+                std::lock_guard<std::mutex> updateLocker(m_updateActionMutex);
                 UpdateInfo info;
                 info.parent = getSharedPtr<Actor>();
                 info.action = Actor::UpdateAction::SetColorTable;
@@ -270,11 +270,11 @@ namespace oxygine
         {
             if (m_syncEvents)
             {
-                emit MemoryManagement::getInstance().sigChangeAnimFrame(getSharedPtr<Sprite>(), frame);
+                emit GameWindow::getWindow()->getRenderer().sigChangeAnimFrame(getSharedPtr<Sprite>(), frame);
             }
             else
             {
-                QMutexLocker lock(&m_updateActionMutex);
+                std::lock_guard<std::mutex> updateLocker(m_updateActionMutex);
                 UpdateInfo info;
                 info.parent = getSharedPtr<Actor>();
                 info.action = Actor::UpdateAction::ChangeAnimFrame;

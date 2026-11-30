@@ -16,7 +16,6 @@
 #include "coreengine/mainapp.h"
 #include "coreengine/interpreter.h"
 #include "coreengine/audiomanager.h"
-#include "coreengine/workerthread.h"
 #include "coreengine/globalutils.h"
 #include "coreengine/gameversion.h"
 
@@ -27,31 +26,6 @@
 #include "network/tcpclient.h"
 #include "network/mainserver.h"
 
-#include "menue/basegamemenu.h"
-
-#include "game/gamerecording/gamemapimagesaver.h"
-
-#include "objects/minimap.h"
-
-#include "resource_management/backgroundmanager.h"
-#include "resource_management/buildingspritemanager.h"
-#include "resource_management/cospritemanager.h"
-#include "resource_management/fontmanager.h"
-#include "resource_management/gameanimationmanager.h"
-#include "resource_management/gamemanager.h"
-#include "resource_management/gamerulemanager.h"
-#include "resource_management/objectmanager.h"
-#include "resource_management/terrainmanager.h"
-#include "resource_management/unitspritemanager.h"
-#include "resource_management/battleanimationmanager.h"
-#include "resource_management/coperkmanager.h"
-#include "resource_management/achievementmanager.h"
-#include "resource_management/shoploader.h"
-#include "resource_management/movementtablemanager.h"
-#include "resource_management/weaponmanager.h"
-#include "resource_management/movementplanneraddinmanager.h"
-#include "resource_management/uimanager.h"
-
 #include "wiki/wikidatabase.h"
 
 #include "coreengine/crashreporter.h"
@@ -60,7 +34,7 @@ Mainapp* Mainapp::m_pMainapp{nullptr};
 
 bool Mainapp::m_slave{false};
 bool Mainapp::m_trainingSession{false};
-bool Mainapp::m_useAudioThread{false};
+bool Mainapp::m_useAudioThread{true};
 QStringList Mainapp::m_restartArgv;
 QString Mainapp::m_rejoinPassword;
 const char* const Mainapp::GAME_CONTEXT = "GAME";
@@ -75,9 +49,7 @@ Mainapp::Mainapp()
     m_pMainapp = this;
     QThread::currentThread()->setObjectName("Renderthread");
     MemoryManagement::getInstance().moveToThread(QThread::currentThread());
-    m_Workerthread = MemoryManagement::createNamedQObject<QThread>("QThread");
-    m_Networkthread = MemoryManagement::createNamedQObject<QThread>("QThread");
-    m_aiSubProcess = MemoryManagement::createNamedQObject<QProcess>("QProcess");
+    m_networkThread = MemoryManagement::createNamedQObject<QThread>("QThread");
 #ifdef AUDIOSUPPORT
     if (m_useAudioThread)
     {
@@ -87,18 +59,14 @@ Mainapp::Mainapp()
 
 #endif
 #ifdef GRAPHICSUPPORT
-    m_Workerthread->setObjectName("Workerthread");
-    m_Networkthread->setObjectName("Networkthread");
+    m_networkThread->setObjectName("Networkthread");
 #endif
-    m_Worker = MemoryManagement::create<WorkerThread>();
     connect(this, &Mainapp::sigShowCrashReport, this, &Mainapp::showCrashReport, Qt::QueuedConnection);
     connect(this, &Mainapp::sigChangePosition, this, &Mainapp::changePosition, Qt::QueuedConnection);
     connect(this, &Mainapp::activeChanged, this, &Mainapp::onActiveChanged, Qt::QueuedConnection);
     connect(this, &Mainapp::sigNextStartUpStep, this, &Mainapp::nextStartUpStep, Qt::QueuedConnection);
-    connect(this, &Mainapp::sigCreateLineEdit, this, &Mainapp::createLineEdit, Qt::BlockingQueuedConnection);
-    connect(this, &Mainapp::sigDoMapshot, this, &Mainapp::doMapshot, Qt::BlockingQueuedConnection);
-    connect(this, &Mainapp::sigSaveMapAsImage, this, &Mainapp::saveMapAsImage, Qt::BlockingQueuedConnection);
     CrashReporter::setSignalHandler(&Mainapp::showCrashReport);
+    m_workerObject = MemoryManagement::create<WorkerObject>();
 }
 
 Mainapp::~Mainapp()
@@ -106,28 +74,11 @@ Mainapp::~Mainapp()
     CrashReporter::setSignalHandler(nullptr);
 }
 
-void Mainapp::createLineEdit()
-{
-#ifdef GRAPHICSUPPORT
-    if (GameConsole::hasInstance())
-    {
-        CONSOLE_PRINT("Mainapp::createLineEdit", GameConsole::eDEBUG);
-    }
-    m_pLineEdit = MemoryManagement::create<EventTextEdit>();
-    m_pLineEdit->setVisible(false);
-#endif
-}
-
-void Mainapp::resetLineEdit()
-{
-#ifdef GRAPHICSUPPORT
-    m_pLineEdit.reset();
-#endif
-}
-
 void Mainapp::shutdown()
 {
-    m_aiSubProcess->kill();
+    pauseRendering();
+    m_aiProcessPipe.reset();
+    emit m_renderer.sigQuit();
     if (BuildingSpriteManager::created())
     {
         BuildingSpriteManager::getInstance()->free();
@@ -193,34 +144,38 @@ void Mainapp::shutdown()
     {
         ShopLoader::getInstance()->free();
     }
+#ifdef GRAPHICSUPPORT
+    if (m_renderThread)
+    {
+        m_renderThread->exit();
+        m_renderThread->wait();
+    }
+#endif
     GameWindow::shutdown();
-}
-
-bool Mainapp::isWorker()
-{
-    return QThread::currentThread() == m_Workerthread.get() ||
-            ((QThread::currentThread() == m_pMainThread || m_pMainThread == nullptr) &&
-             (m_shuttingDown || !m_Worker->getStarted()));
-}
-
-bool Mainapp::isWorkerRunning()
-{
-    return m_Worker->getStarted();
+    m_workerObject.reset();
+    for (qint32 i = 0; i < 20; ++i)
+    {
+        QCoreApplication::processEvents(QEventLoop::ProcessEventsFlag::AllEvents, 5);
+    }
+    continueRendering();
 }
 
 void Mainapp::loadRessources()
 {
     redrawUi();
-    emit sigNextStartUpStep(StartupPhase::Start);
+    emit sigNextStartUpStep(GameEnums::StartupPhase::StartupPhase_Start);
 }
 
-void Mainapp::nextStartUpStep(StartupPhase step)
+void Mainapp::nextStartUpStep(GameEnums::StartupPhase step)
 {
     if (m_pMainThread == nullptr)
     {
         m_pMainThread = QThread::currentThread();
+        setupRendering();
 #ifdef GRAPHICSUPPORT
         m_pMainThread->setObjectName("Mainthread");
+        // refresh timer cycle before using it.
+        Settings::getInstance()->setFramesPerSecond(Settings::getInstance()->getFramesPerSecond());        
 #endif
     }
 #ifdef GRAPHICSUPPORT
@@ -233,10 +188,10 @@ void Mainapp::nextStartUpStep(StartupPhase step)
 #endif
     GameConsole::print("Loading startup phase: " + QString::number(step), GameConsole::eDEBUG);
     m_startUpStep = step;
-    bool automaticNextStep = true;
+    bool automaticNextStep = false;
     switch (step)
     {
-        case StartupPhase::General:
+        case GameEnums::StartupPhase::StartupPhase_General:
         {
             CONSOLE_PRINT("Launching game with version: " + GameVersion().toString(), GameConsole::eDEBUG);
             QStringList mods = Settings::getInstance()->getMods();
@@ -244,14 +199,11 @@ void Mainapp::nextStartUpStep(StartupPhase step)
             {
                 CONSOLE_PRINT("Launching game with mods: " + mod, GameConsole::eDEBUG);
             }
-            m_aiProcessPipe->moveToThread(m_Workerthread.get());
             emit m_aiProcessPipe->sigStartPipe();
-            LoadingScreen::getInstance()->moveToThread(m_Workerthread.get());
             m_AudioManager = MemoryManagement::create<AudioManager>(m_noAudio, m_useAudioThread);
             // start after ressource loading
 #ifdef GRAPHICSUPPORT
-            m_Networkthread->setObjectName("NetworkThread");
-            m_Workerthread->setObjectName("WorkerThread");
+            m_networkThread->setObjectName("NetworkThread");
 #endif
 #ifdef AUDIOSUPPORT
             if (m_useAudioThread)
@@ -262,19 +214,38 @@ void Mainapp::nextStartUpStep(StartupPhase step)
             m_AudioManager->initAudio();
             m_AudioManager->clearPlayList();
             m_AudioManager->loadFolder("resources/music/hauptmenue");
+            m_AudioManager->playRandom();
 #endif
-            FontManager::getInstance();
-            // load ressources by creating the singletons
-            BackgroundManager::getInstance();
+            automaticNextStep = true;
+            emit m_renderer.sigSyncLoadResources(step);
             spLoadingScreen pLoadingScreen = LoadingScreen::getInstance();
             pLoadingScreen->show();
+            pLoadingScreen->setProgress(tr("Loading backgrounds..."), 2);
+            redrawUi();
+            break;
+        }
+        case GameEnums::StartupPhase::StartupPhase_ObjectManager:
+        {
+            automaticNextStep = true;
+            emit m_renderer.sigSyncLoadResources(step);
+            spLoadingScreen pLoadingScreen = LoadingScreen::getInstance();
+            pLoadingScreen->hide();
+            pLoadingScreen = LoadingScreen::getInstance();
+            pLoadingScreen->show();
+            spConsole pConsole = GameConsole::getSpInstance();
+            pConsole->init();
+            // create the initial menue no need to store the object
+            // it will add itself to the current stage
+            oxygine::Stage::getStage()->addChild(pConsole);
 
             pLoadingScreen->setProgress(tr("Checking for new version..."), step  * stepProgress);
             redrawUi();
             break;
         }
-        case UpdateManager:
+        case GameEnums::StartupPhase::StartupPhase_UpdateManager:
         {
+            automaticNextStep = true;
+            LoadingScreen::getInstance()->setProgress(tr("Loading Building Textures ..."), step  * stepProgress);
 #ifdef UPDATESUPPORT
             GameUpdater::cleanUpOldArtifacts();
             QString updateStep = Settings::getInstance()->getUpdateStep();
@@ -284,166 +255,142 @@ void Mainapp::nextStartUpStep(StartupPhase step)
                     updateStep == GameUpdater::MODE_FORCE ||
                     updateStep == GameUpdater::MODE_INSTALL)
                 {
-                    automaticNextStep = false;
                     m_gameUpdater = MemoryManagement::create<GameUpdater>();
                 }
             }
-            break;
 #endif
+            redrawUi();
+            break;
         }
-        case StartupPhase::ObjectManager:
+        case GameEnums::StartupPhase::StartupPhase_Building:
         {
 #ifdef UPDATESUPPORT
             m_gameUpdater.reset();
 #endif
-            ObjectManager::getInstance();
-            LoadingScreen::getInstance()->setProgress(tr("Loading Building Textures ..."), step  * stepProgress);
-            redrawUi();
-            break;
-        }
-        case StartupPhase::Building:
-        {
-            if (m_AudioManager.get() != nullptr)
-            {
-                m_AudioManager->playRandom();
-            }
-            redrawUi();
-            BuildingSpriteManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading CO Textures..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::COSprites:
+        case GameEnums::StartupPhase::StartupPhase_COSprites:
         {
-            redrawUi();
-            COSpriteManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Animation Textures..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::GameAnimations:
+        case GameEnums::StartupPhase::StartupPhase_GameAnimations:
         {
-            redrawUi();
-            GameAnimationManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Game Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::GameManager:
+        case GameEnums::StartupPhase::StartupPhase_GameManager:
         {
-            redrawUi();
-            GameManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Rule Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::GameRuleManager:
+        case GameEnums::StartupPhase::StartupPhase_GameRuleManager:
         {
-            redrawUi();
-            GameRuleManager::getInstance();
-            WeaponManager::getInstance();
-            MovementTableManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Terrain Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::TerrainManager:
+        case GameEnums::StartupPhase::StartupPhase_TerrainManager:
         {
-            redrawUi();
-            TerrainManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Units Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::UnitSpriteManager:
+        case GameEnums::StartupPhase::StartupPhase_UnitSpriteManager:
         {
-            redrawUi();
-            UnitSpriteManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Battleanimation Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::BattleAnimationManager:
+        case GameEnums::StartupPhase::StartupPhase_BattleAnimationManager:
         {
-
-            BattleAnimationManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading CO-Perk Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::COPerkManager:
+        case GameEnums::StartupPhase::StartupPhase_COPerkManager:
         {
-            redrawUi();
-            COPerkManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Wiki Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::WikiDatabase:
+        case GameEnums::StartupPhase::StartupPhase_WikiDatabase:
         {
-            redrawUi();
-            WikiDatabase::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Userdata ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::Userdata:
+        case GameEnums::StartupPhase::StartupPhase_Userdata:
         {
-            redrawUi();
-            Userdata::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Achievement Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::Achievementmanager:
+        case GameEnums::StartupPhase::StartupPhase_Achievementmanager:
         {
-            redrawUi();
-            AchievementManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Shop Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case MovementPlannerAddInManager:
+        case GameEnums::StartupPhase::StartupPhase_MovementPlannerAddInManager:
         {
-            redrawUi();
-            MovementPlannerAddInManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Movement planner addin Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case UiManager:
+        case GameEnums::StartupPhase::StartupPhase_UiManager:
         {
-            redrawUi();
-            UiManager::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading Ui Textures ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::ShopLoader:
+        case GameEnums::StartupPhase::StartupPhase_ShopLoader:
         {
-            redrawUi();
-            ShopLoader::getInstance();
+            emit m_renderer.sigLoadResources(step);
             LoadingScreen::getInstance()->setProgress(tr("Loading sounds ..."), step  * stepProgress);
+            redrawUi();
             break;
         }
-        case StartupPhase::Sound:
+        case GameEnums::StartupPhase::StartupPhase_Sound:
         {
-            redrawUi();
+            automaticNextStep = true;
             if (!m_noAudio && m_AudioManager.get() != nullptr)
             {
                 m_AudioManager->createSoundCache();
             }
             LoadingScreen::getInstance()->setProgress(tr("Loading Scripts ..."), SCRIPT_PROCESS);
-            break;
-        }
-        case StartupPhase::LoadingScripts:
-        {
-            m_Networkthread->start(QThread::Priority::NormalPriority);
             redrawUi();
-            if (!m_noUi)
-            {
-                // refresh timer cycle before using it.
-                Settings::getInstance()->setFramesPerSecond(Settings::getInstance()->getFramesPerSecond());
-                m_timer.setInterval(m_timerCycle);
-                m_timer.start();
-            }
-            GameConsole::getInstance()->moveToThread(Mainapp::getWorkerthread());
-            m_workerLaunched = true;
-            m_Workerthread->start(QThread::Priority::NormalPriority);
-            if (m_Worker != nullptr)
-            {
-                emit m_Worker->sigStart();
-            }
             break;
         }
-        case StartupPhase::Finalizing:
+        case GameEnums::StartupPhase::StartupPhase_LoadingScripts:
         {
+            m_networkThread->start(QThread::Priority::NormalPriority);
+            m_workerLaunched = true;
+            emit m_workerObject->sigStart();
+            break;
+        }
+        case GameEnums::StartupPhase::StartupPhase_Finalizing:
+        {
+            automaticNextStep = true;
             CONSOLE_PRINT("Finalizing boot", GameConsole::eDEBUG);
             if (Settings::getInstance()->getAiSlave())
             {
@@ -455,38 +402,24 @@ void Mainapp::nextStartUpStep(StartupPhase step)
             {
                 if (!m_slave)
                 {
-                    m_gamepad.init();
+                    m_gamepad.updateState();
                 }
-                if (Settings::getInstance()->getSpawnAiProcess())
-                {
-                    const char* const prefix = "--";
-                    const QString program = QCoreApplication::applicationFilePath();
-                    QStringList args({QString(prefix) + CommandLineParser::ARG_NOUI, // comment out for debugging
-                                      QString(prefix) + CommandLineParser::ARG_NOAUDIO,
-                                      QString(prefix) + CommandLineParser::ARG_MODS,
-                                      Settings::getInstance()->getConfigString(Settings::getInstance()->getActiveMods()),
-                                      QString(prefix) + CommandLineParser::ARG_SPAWNAIPROCESS,
-                                      "0",
-                                      QString(prefix) + CommandLineParser::ARG_AISLAVE});
-                    CONSOLE_PRINT("Launching ai subprocess: " + program + " " +  args.join(" "), GameConsole::eDEBUG);
-                    m_aiSubProcess->setObjectName("AiSubprocess");
-                    m_aiSubProcess->start(program, args);
-                }               
+                m_aiProcessPipe->spawnSubProcess();     
                 if (m_slave && m_initScript.isEmpty())
                 {
-                    emit m_Worker->sigStartSlaveGame();
+                    emit m_workerObject->sigStartSlaveGame();
                 }
                 else
                 {
-                    emit m_Worker->sigShowMainwindow();
+                    emit m_workerObject->sigShowMainwindow();
                 }
             }
             break;
         }
     }
-    if (step < StartupPhase::LoadingScripts && automaticNextStep)
+    if (step < GameEnums::StartupPhase::StartupPhase_LoadingScripts && automaticNextStep)
     {
-        emit sigNextStartUpStep(static_cast<StartupPhase>(static_cast<qint8>(step) + 1));
+        emit sigNextStartUpStep(static_cast<GameEnums::StartupPhase>(static_cast<qint8>(step) + 1));
     }
 }
 
@@ -539,6 +472,7 @@ void Mainapp::changeScreenMode(Settings::ScreenModes mode)
     {
         return;
     }
+    pauseRendering();
     changeScreen(Settings::getInstance()->getScreen());
     CONSOLE_PRINT("Changing screen mode to " + QString::number(static_cast<qint32>(mode)), GameConsole::eDEBUG);
     hide();
@@ -565,12 +499,6 @@ void Mainapp::changeScreenMode(Settings::ScreenModes mode)
         {
             Settings::getInstance()->setFullscreen(true);
             Settings::getInstance()->setBorderless(false);
-#ifdef ANDROID
-            showMaximized();
-            // set window info
-            Settings::getInstance()->setWidth(width());
-            Settings::getInstance()->setHeight(height());
-#else
             QScreen* screen = screens[Settings::getInstance()->getScreen()];
             QRect screenSize = screen->geometry();
             // set window info
@@ -579,7 +507,6 @@ void Mainapp::changeScreenMode(Settings::ScreenModes mode)
             setPosition(screenSize.x(), screenSize.y());
             setGeometry(screenSize);
             showFullScreen();
-#endif
             break;
         }
         default:
@@ -605,6 +532,7 @@ void Mainapp::changeScreenMode(Settings::ScreenModes mode)
     }
     // change screen size after changing the border flags
     changeScreenSize(Settings::getInstance()->getWidth(), Settings::getInstance()->getHeight());
+    continueRendering();
 #endif
 }
 
@@ -615,6 +543,7 @@ void Mainapp::changeScreenSize(qint32 width, qint32 heigth)
     {
         return;
     }
+    pauseRendering();
     CONSOLE_PRINT("Changing screen size to width: " + QString::number(width) + " height: " + QString::number(heigth), GameConsole::eDEBUG);
     resize(width, heigth);
     setMinimumSize(QSize(width, heigth));
@@ -626,6 +555,7 @@ void Mainapp::changeScreenSize(qint32 width, qint32 heigth)
     initStage();
     emit sigWindowLayoutChanged();
     emit sigChangePosition(QPoint(-1, -1), true);
+    continueRendering();
 #endif
 }
 
@@ -668,29 +598,43 @@ Settings::ScreenModes Mainapp::getScreenMode()
     }
 }
 
+QObject* Mainapp::focusObject() const
+{
+    FocusableObject* pObj(FocusableObject::getFocusedObject());
+    if (pObj != nullptr)
+    {
+        return pObj->getInputMethodFocusObject();
+    }
+    return oxygine::GameWindow::focusObject();
+}
+
 void Mainapp::keyPressEvent(QKeyEvent *event)
 {
-    if (m_startUpStep >= StartupPhase::Finalizing)
+   
+    Qt::Key cur = static_cast<Qt::Key>(event->key());
+    if (cur == Settings::getInstance()->getKeyConsole())
     {
-        Qt::Key cur = static_cast<Qt::Key>(event->key());
-        if (cur == Settings::getInstance()->getKeyConsole())
+        if (m_startUpStep >= GameEnums::StartupPhase::StartupPhase_UpdateManager)
         {
             emit GameConsole::getInstance()->sigToggleView();
         }
-        else if (cur == Settings::getInstance()->getKey_screenshot())
+    }
+    else if (cur == Settings::getInstance()->getKey_screenshot())
+    {
+        if (m_startUpStep >= GameEnums::StartupPhase::StartupPhase_Finalizing)
         {
             doScreenshot();
         }
-        else
-        {
-            emit sigKeyDown(oxygine::KeyEvent(event));
-        }
+    }
+    else if (m_startUpStep >= GameEnums::StartupPhase::StartupPhase_Finalizing)
+    {
+        emit sigKeyDown(oxygine::KeyEvent(event));
     }
 }
 
 void Mainapp::keyReleaseEvent(QKeyEvent *event)
 {
-    if (m_startUpStep >= StartupPhase::Finalizing)
+    if (m_startUpStep >= GameEnums::StartupPhase::StartupPhase_Finalizing)
     {
         if (!event->isAutoRepeat())
         {
@@ -704,6 +648,7 @@ bool Mainapp::event(QEvent *event)
     bool handled = false;
     if (!m_shuttingDown)
     {
+        auto eventType = event->type();
         FocusableObject* pObj(FocusableObject::getFocusedObject());
         if (pObj != nullptr)
         {
@@ -711,11 +656,23 @@ bool Mainapp::event(QEvent *event)
         }
         if (!handled)
         {
-            if (event->type() == QEvent::InputMethod)
+            if (eventType == QEvent::UpdateRequest ||
+                eventType == QEvent::Paint)
+            {
+                redrawUi();
+            }
+            else if (eventType == QEvent::InputMethodQuery)
+            {
+                QInputMethodQueryEvent* inputEvent = static_cast<QInputMethodQueryEvent*>(event);
+                FocusableObject::handleInputMethodQuery(inputEvent);
+                handled = true;
+            }
+            else if (eventType == QEvent::InputMethod)
             {
 #ifdef GRAPHICSUPPORT
                 QInputMethodEvent* inputEvent = static_cast<QInputMethodEvent*>(event);
-                handled = keyInputMethodEvent(inputEvent);
+                FocusableObject::handleInputMethodEvent(inputEvent);
+                handled = true;
 #else
                     handled = oxygine::GameWindow::event(event);
 #endif
@@ -821,22 +778,10 @@ void Mainapp::showCrashReport(const QString & log)
 #endif
 }
 
-void Mainapp::setRendering(bool render)
-{
-    if (render)
-    {
-        m_timer.start();
-    }
-    else
-    {
-        m_timer.stop();
-    }
-}
-
 void Mainapp::setNoUi()
 {
     m_noUi = true;
-    m_timer.stop();
+    emit m_renderer.sigSetRendering(false);
 }
 
 void Mainapp::setNoAudio()
@@ -850,6 +795,7 @@ void Mainapp::actAsSlave()
     Settings::getInstance()->setServer(false);
     Settings::getInstance()->setUsername("Server");
     m_slaveClient = MemoryManagement::create<TCPClient>(nullptr);
+    connect(m_slaveClient.get(), &TCPClient::sigDisconnected, this, &Mainapp::quit);
     m_slaveClient->moveToThread(getInstance()->getNetworkThread());
     CONSOLE_PRINT("Running as slave with name : " + Settings::getInstance()->getSlaveServerName(), GameConsole::eDEBUG);
 }
@@ -930,23 +876,6 @@ void Mainapp::onQuit()
 {
     const qint64 waitTime = 120;
     QCoreApplication::processEvents(QEventLoop::ProcessEventsFlag::AllEvents, 5);
-    if (m_Worker != nullptr)
-    {
-
-        m_Worker = nullptr;
-    }
-    if (m_Workerthread->isRunning())
-    {
-        auto curTimte = QDateTime::currentSecsSinceEpoch();
-        m_Workerthread->quit();
-        while (!m_Workerthread->wait(1) &&
-               QDateTime::currentSecsSinceEpoch() - curTimte < waitTime)
-        {
-            QCoreApplication::processEvents(QEventLoop::ProcessEventsFlag::AllEvents, 5);
-        }
-    }
-    QCoreApplication::processEvents(QEventLoop::ProcessEventsFlag::AllEvents, 5);
-    m_aiProcessPipe.reset();
 #ifdef AUDIOSUPPORT
     if (m_AudioManager.get() != nullptr)
     {
@@ -965,11 +894,11 @@ void Mainapp::onQuit()
     }
 #endif
     QCoreApplication::processEvents(QEventLoop::ProcessEventsFlag::AllEvents, 5);
-    if (m_Networkthread->isRunning())
+    if (m_networkThread->isRunning())
     {
-        m_Networkthread->quit();
+        m_networkThread->quit();
         auto curTimte = QDateTime::currentSecsSinceEpoch();
-        while (!m_Networkthread->wait(1) &&
+        while (!m_networkThread->wait(1) &&
                QDateTime::currentSecsSinceEpoch() - curTimte < waitTime)
         {
             QCoreApplication::processEvents(QEventLoop::ProcessEventsFlag::AllEvents, 5);
@@ -1003,7 +932,12 @@ AiProcessPipe & Mainapp::getAiProcessPipe()
     return *(getInstance()->m_aiProcessPipe.get());
 }
 
-Mainapp::StartupPhase Mainapp::getStartUpStep() const
+bool Mainapp::existsAiProcessPipe()
+{
+    return getInstance()->m_aiProcessPipe.get() != nullptr;
+}
+
+GameEnums::StartupPhase Mainapp::getStartUpStep() const
 {
     return m_startUpStep;
 }
@@ -1031,44 +965,4 @@ bool Mainapp::getCreateSlaveLogs() const
 void Mainapp::setCreateSlaveLogs(bool create)
 {
     m_createSlaveLogs = create;
-}
-
-void Mainapp::inputMethodQuery(Qt::InputMethodQuery query, QVariant arg)
-{
-    FocusableObject::handleInputMethodQuery(query, arg);
-}
-
-void Mainapp::doMapshot(BaseGamemenu* pMenu)
-{
-    if (beginRendering())
-    {
-        qint32 i = 0;
-        QDir dir("screenshots/");
-        dir.mkpath(".");
-        while (i < std::numeric_limits<qint32>::max())
-        {
-            QString filename = "screenshots/mapshot+" + QString::number(i) + ".png";
-            if (!QFile::exists(filename))
-            {
-                GamemapImageSaver::saveMapAsImage(filename, *pMenu);
-                break;
-            }
-            ++i;
-        }
-    }
-}
-
-void Mainapp::saveMapAsImage(Minimap* pMinimap, QImage * img)
-{
-    if (!m_shuttingDown && !m_noUi)
-    {
-        if (isMainThread())
-        {
-            GamemapImageSaver::saveMapAsImage(pMinimap, *img);
-        }
-        else
-        {
-            emit sigSaveMapAsImage(pMinimap, img);
-        }
-    }
 }

@@ -7,6 +7,33 @@ class GameEnums : public QObject
 {
     Q_OBJECT
 public:
+    enum StartupPhase
+    {
+        StartupPhase_Start,
+        StartupPhase_General = StartupPhase_Start,
+        StartupPhase_ObjectManager,
+        StartupPhase_UpdateManager,
+        StartupPhase_Building,
+        StartupPhase_COSprites,
+        StartupPhase_GameAnimations,
+        StartupPhase_GameManager,
+        StartupPhase_GameRuleManager,
+        StartupPhase_TerrainManager,
+        StartupPhase_UnitSpriteManager,
+        StartupPhase_BattleAnimationManager,
+        StartupPhase_COPerkManager,
+        StartupPhase_WikiDatabase,
+        StartupPhase_Userdata,
+        StartupPhase_Achievementmanager,
+        StartupPhase_MovementPlannerAddInManager,
+        StartupPhase_UiManager,
+        StartupPhase_ShopLoader,
+        StartupPhase_Sound,
+        StartupPhase_LoadingScripts,
+        StartupPhase_Finalizing,
+    };
+    Q_ENUM(StartupPhase)
+
     enum Alliance
     {
         Alliance_Friend,
@@ -384,6 +411,15 @@ public:
         LoginError_DatabaseNotAccesible,
         LoginError_SendingMailFailed,
         LoginError_WrongEmailAdress,
+        LoginError_No2faConfigured,
+        LoginError_Invalid2faCode,
+        LoginError_2faResetTimeout,
+        LoginError_TooMany2faAttempts,
+        LoginError_2faAlreadyConfigured,
+        LoginError_2faSetupExpired,
+        LoginError_LoginLockedDueToTooManyFailedAttempts,
+        LoginError_2faLockedDueToTooManyFailedAttempts,
+        LoginError_InvalidEmailAdress,
     };
     Q_ENUM(LoginError)
 
@@ -441,6 +477,14 @@ public:
         EditorPlacementSize_Fill
     };
     Q_ENUM(EditorPlacementSize)
+
+    enum GameViewMode
+    {
+        GameViewMode_OpenGames,
+        GameViewMode_OwnGames,
+        GameViewMode_ObserveGames,
+    };
+    Q_ENUM(GameViewMode)
 
     static void registerEnums();
     static const GameEnums & nativeInstance()

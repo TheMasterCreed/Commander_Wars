@@ -8,6 +8,7 @@
 #endif
 
 #include "3rd_party/oxygine-framework/oxygine/actor/Stage.h"
+#include "3rd_party/oxygine-framework/oxygine/actor/Button.h"
 
 #include "menue/mainwindow.h"
 #include "menue/campaignmenu.h"
@@ -40,6 +41,7 @@
 #include "multiplayer/lobbymenu.h"
 
 #include "objects/dialogs/filedialog.h"
+#include "objects/dialogs/mapfiledialog.h"
 #include "objects/dialogs/dialogtextinput.h"
 #include "objects/dialogs/folderdialog.h"
 #include "objects/dialogs/dialogmessagebox.h"
@@ -48,8 +50,11 @@
 
 #include "ui_reader/uifactory.h"
 
+#include "objects/qrcodeactor.h"
+
 Mainwindow::Mainwindow(const QString & initialView)
-    : m_cheatTimeout(this)
+    : m_cheatTimeout(this),
+    m_newsDownloader(this)
 {
 #ifdef GRAPHICSUPPORT
     setObjectName("Mainwindow");
@@ -58,6 +63,7 @@ Mainwindow::Mainwindow(const QString & initialView)
     pApp->pauseRendering();
     Interpreter::setCppOwnerShip(this);
     CONSOLE_PRINT("Entering Main Menue", GameConsole::eDEBUG);
+
 
     // load background
     changeBackground("mainmenu");
@@ -106,21 +112,14 @@ Mainwindow::Mainwindow(const QString & initialView)
     connect(this, &Mainwindow::sigVersionClicked, this, &Mainwindow::versionClicked, Qt::QueuedConnection);
     addChild(pTextfield);
 
-    if (!Settings::getInstance()->getSmallScreenDevice())
-    {
-        // import
-        oxygine::spButton pImport = ObjectManager::createButton(tr("Import"), 170, tr("Imports all data from an other Commander Wars release to the current release."));
-        addChild(pImport);
-        pImport->setPosition(10, oxygine::Stage::getStage()->getHeight() - 10 - pImport->getScaledHeight());
-        pImport->addEventListener(oxygine::TouchEvent::CLICK, [this](oxygine::Event * )->void
-        {
-            emit sigImport();
-        });
-        connect(this, &Mainwindow::sigImport, this, &Mainwindow::import, Qt::QueuedConnection);
-    }
-
     m_cheatTimeout.setSingleShot(true);
     connect(&m_cheatTimeout, &QTimer::timeout, this, &Mainwindow::cheatTimeout, Qt::QueuedConnection);
+
+    connect(&m_newsDownloader, &NewsDownloader::sigNewsDownloaded, this, &Mainwindow::onNewsDownloaded, Qt::QueuedConnection);
+    if (Settings::getInstance()->getNewsEnabled())
+    {
+        m_newsDownloader.startDownloadNews();
+    }
 
     pApp->continueRendering();
 }
@@ -270,7 +269,7 @@ void Mainwindow::enterLoadGame()
     QStringList wildcards;
     wildcards.append("*.sav");
     QString path = Settings::getInstance()->getUserPath() + "savegames";
-    spFileDialog saveDialog = MemoryManagement::create<FileDialog>(path, wildcards, false, "", false, tr("Load"));
+    spMapFileDialog saveDialog = MemoryManagement::create<MapFileDialog>(path, wildcards, false, "", tr("Load"));
     addChild(saveDialog);
     connect(saveDialog.get(), &FileDialog::sigFileSelected, this, &Mainwindow::loadGame, Qt::QueuedConnection);
 }
@@ -295,11 +294,17 @@ void Mainwindow::loadCampaign(QString filename)
             spCampaign pCampaign = MemoryManagement::create<Campaign>();
             QDataStream stream(&file);
             stream.setVersion(QDataStream::Version::Qt_6_5);
-            file.open(QIODevice::ReadOnly);
-            pCampaign->deserializeObject(stream);
-            spCampaignMenu pMenu = MemoryManagement::create<CampaignMenu>(pCampaign, false);
-            oxygine::Stage::getStage()->addChild(pMenu);
-            leaveMenue();
+            if (file.open(QIODevice::ReadOnly))
+            {
+                pCampaign->deserializeObject(stream);
+                spCampaignMenu pMenu = MemoryManagement::create<CampaignMenu>(pCampaign, false);
+                oxygine::Stage::getStage()->addChild(pMenu);
+                leaveMenue();
+            }
+            else
+            {
+                CONSOLE_PRINT("Failed to open campaign file: " + filename, GameConsole::eERROR);
+            }
         }
         else
         {
@@ -514,5 +519,41 @@ void Mainwindow::createRandomInis(GameEnums::AiTypes ai, QString baseName, qint3
     for (qint32 i = 0; i < amount; ++i)
     {
         dynamic_cast<CoreAI*>(aiClass.get())->randomizeIni(baseName + QString::number(i) + ".ini", 1.0f, -1.0f);
+    }
+}
+
+void Mainwindow::onNewsDownloaded(bool newNews)
+{
+    CONSOLE_PRINT("Mainwindow::onNewsDownloaded newNews=" + QString::number(newNews), GameConsole::eDEBUG);
+    auto* pButton = getCastedObject<oxygine::Button>("NewsButton");
+    if (pButton)
+    {
+        pButton->setEnabled(true);
+    }
+    if (newNews)
+    {
+        showNews();
+    }
+}
+
+void Mainwindow::showNews()
+{
+    CONSOLE_PRINT("Mainwindow::showNews", GameConsole::eDEBUG);
+    auto newsContent = Settings::getInstance()->getLastNews();
+    QJsonDocument jsonDoc = QJsonDocument::fromJson(newsContent.toUtf8());
+    QJsonObject jsonObj = jsonDoc.object();
+    QJsonArray contentArray = jsonObj["content"].toArray();
+    QString newsText;
+    for (const QJsonValue& value : std::as_const(contentArray))
+    {
+        if (value.isString())
+        {
+            newsText += value.toString() + "\n";
+        }
+    }
+    if (!newsText.isEmpty())
+    {
+        spCustomDialog pNewsBox = MemoryManagement::create<CustomDialog>("", newsText, this, tr("Ok"), true);
+        addChild(pNewsBox);
     }
 }

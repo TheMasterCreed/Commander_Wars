@@ -13,112 +13,39 @@ var Constructor = function()
 
     this.activatePower = function(co, map)
     {
-        var dialogAnimation = co.createPowerSentence();
-        var powerNameAnimation = co.createPowerScreen(GameEnums.PowerMode_Power);
-        dialogAnimation.queueAnimation(powerNameAnimation);
+        var dialogBuilder = new DIALOG_ANIMATION_BUILDER(co, GameEnums.PowerMode_Power, map);
 
-        var units = co.getOwner().getUnits();
-        var animations = [];
-        var counter = 0;
-        units.randomize();
-        for (var i = 0; i < units.size(); i++)
-        {
-            var unit = units.at(i);
-            var animation = GameAnimationFactory.createAnimation(map, unit.getX(), unit.getY());
-            var delay = globals.randInt(135, 265);
-            if (animations.length < 5)
-            {
-                delay *= i;
-            }
-            if (i % 2 === 0)
-            {
-                animation.setSound("power8_1.wav", 1, delay);
-            }
-            else
-            {
-                animation.setSound("power8_2.wav", 1, delay);
-            }
-            if (animations.length < 5)
-            {
-                animation.addSprite("power8", -map.getImageSize() * 1.27, -map.getImageSize() * 1.27, 0, 2, delay);
-                powerNameAnimation.queueAnimation(animation);
-                animations.push(animation);
-            }
-            else
-            {
-                animation.addSprite("power8", -map.getImageSize() * 1.27, -map.getImageSize() * 1.27, 0, 2, delay);
-                animations[counter].queueAnimation(animation);
-                animations[counter] = animation;
-                counter++;
-                if (counter >= animations.length)
-                {
-                    counter = 0;
-                }
-            }
-        }
+        var ownUnitsBuilder = new OWN_UNITS_ANIMATION_BUILDER(co, map);
+        ownUnitsBuilder.setSounds(["power8_1.wav", "power8_2.wav"]);
+        ownUnitsBuilder.setSprite("power8");
+        dialogBuilder.queueAnimationBuilder(ownUnitsBuilder);
+
+        dialogBuilder.displayAnimation();
     };
 
     this.activateSuperpower = function(co, powerMode, map)
     {
-        var dialogAnimation = co.createPowerSentence();
-        var powerNameAnimation = co.createPowerScreen(powerMode);
-        powerNameAnimation.queueAnimationBefore(dialogAnimation);
+        var dialogBuilder = new DIALOG_ANIMATION_BUILDER(co, powerMode, map);
 
-        CO_CASSIDY.cassidyDamage(co, CO_CASSIDY.superPowerDamage, dialogAnimation, map);
+        CO_CASSIDY.cassidyDamage(co, CO_CASSIDY.superPowerDamage, dialogBuilder, map);
+
+        dialogBuilder.displayAnimation();
     };
 
-    this.cassidyDamage = function(co, value, animation2, map)
+    this.cassidyDamage = function(co, value, parentBuilder, map)
     {
-        var player = co.getOwner();
-        var counter = 0;
-        var playerCounter = map.getPlayerCount();
-        var animation = null;
-        var animations = [];
-
-        for (var i2 = 0; i2 < playerCounter; i2++)
-        {
-            var enemyPlayer = map.getPlayer(i2);
-            if ((enemyPlayer !== player) &&
-                    (player.checkAlliance(enemyPlayer) === GameEnums.Alliance_Enemy))
+        var enemyUnitsBuilder = new ENEMY_UNITS_ANIMATION_BUILDER(co, map);
+        enemyUnitsBuilder.setSound("power4.wav");
+        enemyUnitsBuilder.setSprite("power4");
+        enemyUnitsBuilder.setPerAnimationFunction((unit, animation, map) => 
             {
-
-                var units = enemyPlayer.getUnits();
-                units.randomize();
-                for (i = 0; i < units.size(); i++)
-                {
-                    var unit = units.at(i);
-
-                    animation = GameAnimationFactory.createAnimation(map, unit.getX(), unit.getY());
-                    var delay = globals.randInt(135, 265);
-                    if (animations.length < 5)
-                    {
-                        delay *= i;
-                    }
-                    animation.setSound("power4.wav", 1, delay);
-                    if (animations.length < 5)
-                    {
-                        animation.addSprite("power4", -map.getImageSize() * 1.27, -map.getImageSize() * 1.27, 0, 2, delay);
-                        animation2.queueAnimation(animation);
-                        animations.push(animation);
-                    }
-                    else
-                    {
-                        animation.addSprite("power4", -map.getImageSize() * 1.27, -map.getImageSize() * 1.27, 0, 2, delay);
-                        animations[counter].queueAnimation(animation);
-                        animations[counter] = animation;
-                        counter++;
-                        if (counter >= animations.length)
-                        {
-                            counter = 0;
-                        }
-                    }
-                    animation.writeDataInt32(unit.getX());
-                    animation.writeDataInt32(unit.getY());
-                    animation.writeDataInt32(value);
-                    animation.setEndOfAnimationCall("ANIMATION", "postAnimationDamage");
-                }
+                animation.writeDataInt32(unit.getX());
+                animation.writeDataInt32(unit.getY());
+                animation.writeDataInt32(value);
+                animation.setEndOfAnimationCall("ANIMATION", "postAnimationDamage");
             }
-        }
+        );
+        parentBuilder.queueAnimationBuilder(enemyUnitsBuilder);
     };
 
     this.loadCOMusic = function(co, map)
@@ -156,14 +83,14 @@ var Constructor = function()
     this.superPowerBonus = 80;
 
     this.powerBonus = 60;
-    this.powerOffBonus = 10;
+    this.powerOffBonus = 30;
     this.powerDefBonus = 10;
 
-    this.d2dOffBonus = 30;
+    this.d2dOffBonus = 10;
 
     this.d2dCoZoneOffBonus = 10;
     this.d2dCoZoneDefBonus = 10;
-    this.d2dCoZoneBonus = 50;
+    this.d2dCoZoneBonus = 40;
 
     this.getOffensiveBonus = function(co, attacker, atkPosX, atkPosY,
                                       defender, defPosX, defPosY, isDefender, action, luckmode, map)
@@ -173,7 +100,7 @@ var Constructor = function()
             var getsBonus = false;
             if (defender !== null)
             {
-                getsBonus = attacker.getHp() >= defender.getHp();
+                getsBonus = globals.roundUp(attacker.getVirtualHp()) >= globals.roundUp(defender.getVirtualHp());
             }
             switch (co.getPowerMode())
             {
@@ -250,7 +177,7 @@ var Constructor = function()
     };
     this.getCODescription = function(co)
     {
-        return qsTr("Cassidy's ruthlessness rubs off on her troops. Units show no mercy to enemy units equal to or below their own strength.");
+        return qsTr("Cassidy's ruthlessness rubs off on her troops. Units show no mercy to enemy units with equal or lower displayed HP.");
     };
     this.getLongCODescription = function(co, map)
     {
@@ -261,15 +188,15 @@ var Constructor = function()
             values = [CO_CASSIDY.d2dOffBonus];
         }
 
-        var text = qsTr("\nGlobal Effect: \nCassidy's units gain +%0% firepower when attacking units with equal or less health.") +
-                qsTr("\n\nCO Zone Effect: \nCassidy's units gain +%1% firepower when attacking units with equal or less health and +%2% firepower otherwise. Her units gain +%3% defence.");
+        var text = qsTr("\nGlobal Effect: \nCassidy's units gain +%0% firepower when attacking units with equal or lower displayed HP.") +
+                qsTr("\n\nCO Zone Effect: \nCassidy's units gain +%1% firepower when attacking units with equal or lower displayed HP and +%2% firepower otherwise. Her units gain +%3% defence.");
         text = replaceTextArgs(text, [values[0], CO_CASSIDY.d2dCoZoneBonus, CO_CASSIDY.d2dCoZoneOffBonus, CO_CASSIDY.d2dCoZoneDefBonus]);
         return text;
 
     };
     this.getPowerDescription = function(co)
     {
-        var text = qsTr("Cassidy's units gain +%0% firepower when attacking units with equal or less health and +%1% firepower otherwise. Her units gain +%2% defence.");
+        var text = qsTr("Cassidy's units gain +%0% firepower when attacking units with equal or lower displayed HP and +%1% firepower otherwise. Her units gain +%2% defence.");
         text = replaceTextArgs(text, [CO_CASSIDY.powerBonus, CO_CASSIDY.powerOffBonus, CO_CASSIDY.powerDefBonus]);
         return text;
     };
@@ -279,7 +206,7 @@ var Constructor = function()
     };
     this.getSuperPowerDescription = function(co)
     {
-        var text = qsTr("All enemy units suffer -%0 HP of damage. Cassidy's units gain +%1% firepower when attacking units with equal or less health and +%2% firepower otherwise. Her units gain +%3% defence.");
+        var text = qsTr("All enemy units suffer -%0 HP of damage. Cassidy's units gain +%1% firepower when attacking units with equal or lower displayed HP and +%2% firepower otherwise. Her units gain +%3% defence.");
         text = replaceTextArgs(text, [CO_CASSIDY.superPowerDamage, CO_CASSIDY.superPowerBonus, CO_CASSIDY.powerOffBonus, CO_CASSIDY.powerDefBonus]);
         return text;
     };

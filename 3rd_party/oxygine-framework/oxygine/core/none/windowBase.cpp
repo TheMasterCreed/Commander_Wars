@@ -2,6 +2,11 @@
 
 namespace oxygine
 {
+    WindowBase::WindowBase()
+        : m_renderer(*this)
+    {
+    }
+
     QSize WindowBase::size() const
     {
         return QSize();
@@ -63,6 +68,11 @@ namespace oxygine
     QPoint WindowBase::mapToGlobal(QPoint pos) const
     {
         return pos;
+    }
+
+    void WindowBase::setupRendering()
+    {
+        m_renderer.connectSignals();
     }
 
     bool WindowBase::beginRendering()

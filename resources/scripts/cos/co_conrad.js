@@ -13,61 +13,25 @@ var Constructor = function()
 
     this.activatePower = function(co, map)
     {
-        var dialogAnimation = co.createPowerSentence();
-        var powerNameAnimation = co.createPowerScreen(GameEnums.PowerMode_Power);
-        dialogAnimation.queueAnimation(powerNameAnimation);
+        var dialogBuilder = new DIALOG_ANIMATION_BUILDER(co, GameEnums.PowerMode_Power, map);
 
-        var animation2 = GameAnimationFactory.createAnimation(map, 0, 0);
-        animation2.addSprite2("white_pixel", 0, 0, 3200, map.getMapWidth(), map.getMapHeight());
-        animation2.addTweenColor(0, "#00FFFFFF", "#FFFFFFFF", 3000, true);
-        powerNameAnimation.queueAnimation(animation2);
+        var flashBuilder = new FLASH_ANIMATION_BUILDER(map);
+        dialogBuilder.queueAnimationBuilder(flashBuilder);
+
+        dialogBuilder.displayAnimation();
     };
     this.activateSuperpower = function(co, powerMode, map)
     {
-        var dialogAnimation = co.createPowerSentence();
-        var powerNameAnimation = co.createPowerScreen(powerMode);
-        powerNameAnimation.queueAnimationBefore(dialogAnimation);
+        var dialogBuilder = new DIALOG_ANIMATION_BUILDER(co, powerMode, map);
 
-        var units = co.getOwner().getUnits();
-        var animations = [];
-        var counter = 0;
-        units.randomize();
-        var size = units.size();
-        for (var i = 0; i < size; i++)
-        {
-            var unit = units.at(i);
-            var animation = GameAnimationFactory.createAnimation(map, unit.getX(), unit.getY());
-            var delay = globals.randInt(135, 265);
-            if (animations.length < 7)
-            {
-                delay *= i;
-            }
-            if (i % 2 === 0)
-            {
-                animation.setSound("power12_1.wav", 1, delay);
-            }
-            else
-            {
-                animation.setSound("power12_2.wav", 1, delay);
-            }
-            if (animations.length < 7)
-            {
-                animation.addSprite("power12", -map.getImageSize() * 2, -map.getImageSize() * 2, 0, 2, delay);
-                powerNameAnimation.queueAnimation(animation);
-                animations.push(animation);
-            }
-            else
-            {
-                animation.addSprite("power12", -map.getImageSize() * 2, -map.getImageSize() * 2, 0, 2, delay);
-                animations[counter].queueAnimation(animation);
-                animations[counter] = animation;
-                counter++;
-                if (counter >= animations.length)
-                {
-                    counter = 0;
-                }
-            }
-        }
+        var ownUnitsBuilder = new OWN_UNITS_ANIMATION_BUILDER(co, map);
+        ownUnitsBuilder.setSounds(["power12_1.wav", "power12_2.wav"]);
+        ownUnitsBuilder.setSprite("power12");
+        ownUnitsBuilder.setAnimationAmount(7);
+        dialogBuilder.queueAnimationBuilder(ownUnitsBuilder);
+
+        dialogBuilder.displayAnimation();
+        
         var variables = co.getVariables();
         var dmgModVar = variables.createVariable("CONRAD_DMG_MOD");
         dmgModVar.writeDataFloat(CO_CONRAD.superPowerBonusLuckDamage);
@@ -201,7 +165,7 @@ var Constructor = function()
             if (map === null ||
                 (map !== null && map.getGameRules().getCoGlobalD2D()) ||
                  co.getPowerMode() > GameEnums.PowerMode_Off ||
-                 co.inCORange(Qt.point(defPosX, defPosY), defender))
+                 co.inCORange(Qt.point(posX, posY), unit))
             {
                 return -ACTION_FIRE.getDefaultLuck(unit);
             }
@@ -210,7 +174,7 @@ var Constructor = function()
     };
 
     this.getTrueDamage = function(co, damage, attacker, atkPosX, atkPosY, attackerBaseHp,
-                                  defender, defPosX, defPosY, isDefender, action, luckmode, map)
+                                  defender, defPosX, defPosY, isDefender, action, luckmode, map, damageContext = null)
     {
         if (CO.isActive(co))
         {
@@ -223,7 +187,7 @@ var Constructor = function()
                     var variables = co.getVariables();
                     var dmgModVar = variables.createVariable("CONRAD_DMG_MOD");
                     var bonusDamage = dmgModVar.readDataFloat();
-                    return bonusDamage + attackerBaseHp / 2;
+                    return bonusDamage + CO_CONRAD.getAverageLuckDamage(damage, attacker, attackerBaseHp, damageContext, map);
                 case GameEnums.PowerMode_Power:
                 default:
                     break;
@@ -232,12 +196,23 @@ var Constructor = function()
             if (map === null ||
                 (map !== null && map.getGameRules().getCoGlobalD2D()) ||
                  co.getPowerMode() > GameEnums.PowerMode_Off ||
-                 co.inCORange(Qt.point(defPosX, defPosY), defender))
+                 co.inCORange(Qt.point(atkPosX, atkPosY), attacker))
             {
-                return attackerBaseHp / 2;
+                return CO_CONRAD.getAverageLuckDamage(damage, attacker, attackerBaseHp, damageContext, map);
             }
         }
         return 0;
+    };
+
+    this.getAverageLuckDamage = function(damage, attacker, attackerBaseHp, damageContext, map)
+    {
+        if (damageContext === null)
+        {
+            // Preserve calls from action overrides that do not supply weapon context.
+            return attackerBaseHp / 2;
+        }
+        var luckDamage = damageContext.luckDamage + ACTION_FIRE.getDefaultLuck(attacker) / 2;
+        return ACTION_FIRE.calcDamageWithLuck(damageContext, luckDamage, map) - damage;
     };
 
     this.postBattleActions = function(co, attacker, atkDamage, defender, gotAttacked, weapon, action, map)
@@ -332,7 +307,7 @@ var Constructor = function()
         }
 
         var text = qsTr("\nSpecial Unit:\nIntel truck\n") +
-               qsTr("\nGlobal Effect: \nConrad's units gain +%0% firepower when attacking an enemy unit for each of his own units that can see it, which includes enhanced vision from terrain. His units always deal average luck damage and their counterattacks are %1% weaker.") +
+               qsTr("\nGlobal Effect: \nConrad's units gain +%0% firepower when attacking an enemy unit for each of his own units that can see it, which includes enhanced vision from terrain. His units always deal average base luck damage. Luck modifiers from skills or other COs still apply. Their counterattacks are %1% weaker.") +
                qsTr("\n\nCO Zone Effect: \nConrad's units gain +%3% firepower and +%4% defence. They also gain an additional +%2% firepower when attacking an enemy unit for each of his own units that can see it, which includes enhanced vision from terrain.");
         text = replaceTextArgs(text, [values[0], values[1], CO_CONRAD.d2dCoZoneVisionMultiplier, CO_CONRAD.d2dCoZoneOffBonus, CO_CONRAD.d2dCoZoneDefBonus]);
         return text;

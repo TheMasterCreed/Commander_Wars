@@ -206,6 +206,15 @@ void GameEnums::registerEnums()
     value.setProperty("LoginError_DatabaseNotAccesible", LoginError_DatabaseNotAccesible);
     value.setProperty("LoginError_SendingMailFailed", LoginError_SendingMailFailed);
     value.setProperty("LoginError_WrongEmailAdress", LoginError_WrongEmailAdress);
+    value.setProperty("LoginError_No2faConfigured", LoginError_No2faConfigured);
+    value.setProperty("LoginError_Invalid2faCode", LoginError_Invalid2faCode);
+    value.setProperty("LoginError_2faResetTimeout", LoginError_2faResetTimeout);
+    value.setProperty("LoginError_TooMany2faAttempts", LoginError_TooMany2faAttempts);
+    value.setProperty("LoginError_2faAlreadyConfigured", LoginError_2faAlreadyConfigured);
+    value.setProperty("LoginError_2faSetupExpired", LoginError_2faSetupExpired);
+    value.setProperty("LoginError_LoginLockedDueToTooManyFailedAttempts", LoginError_LoginLockedDueToTooManyFailedAttempts);
+    value.setProperty("LoginError_2faLockedDueToTooManyFailedAttempts", LoginError_2faLockedDueToTooManyFailedAttempts);
+    value.setProperty("LoginError_InvalidEmailAdress", LoginError_InvalidEmailAdress);
 
     value.setProperty("QEasingCurve_Linear", QEasingCurve::Linear);
     value.setProperty("QEasingCurve_InQuad", QEasingCurve::InQuad);
@@ -283,6 +292,9 @@ void GameEnums::registerEnums()
     value.setProperty("EditorPlacementSize_Big", EditorPlacementSize_Big);
     value.setProperty("EditorPlacementSize_Fill", EditorPlacementSize_Fill);
 
+    value.setProperty("GameViewMode_OpenGames", GameViewMode_OpenGames);
+    value.setProperty("GameViewMode_OwnGames", GameViewMode_OwnGames);
+    value.setProperty("GameViewMode_ObserveGames", GameViewMode_ObserveGames);
 
     pInterpreter->setGlobal("GameEnums", value);
 }

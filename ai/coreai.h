@@ -162,6 +162,7 @@ public:
     static const char* const ACTION_FIRE;
     static const char* const ACTION_JOIN;
     static const char* const ACTION_UNLOAD;
+    static const char* const ACTION_UNLOAD_LAUNCH;
     static const char* const ACTION_LOAD;
     static const char* const ACTION_NEXT_PLAYER;
     static const char* const ACTION_SWAP_COS;
@@ -367,7 +368,7 @@ public:
      * @param targets
      * @return
      */
-    TargetedUnitPathFindingSystem* createTargetedPfs(Unit* pUnit, const QVector<QVector3D> & targets);
+    Q_INVOKABLE TargetedUnitPathFindingSystem* createTargetedPfs(Unit* pUnit, const QVector<QVector3D> & targets);
 
 signals:
     /**
@@ -801,6 +802,10 @@ protected:
      * @return
      */
     bool buildCOUnit(spQmlVectorUnit & pUnits);
+    /**
+     * 
+     */
+    QString getUnloadAction(Unit *pUnit) const;
     /**
      * @brief canTransportToEnemy
      * @param pUnit

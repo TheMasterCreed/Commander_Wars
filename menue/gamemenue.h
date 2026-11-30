@@ -473,10 +473,10 @@ protected slots:
      * @param socketID
      */
     void removeSyncSocket(quint64 socketID);
-    /**
-     * @brief playerJoinedFinished
-     */
-    void playerJoinedFinished();
+    void playerReceivedGameState(quint64 socketID);
+    // a player that drops during a join sync can no longer acknowledge it
+    void skipSyncForOfflinePlayers();
+    void playerJoinedFinished(QDataStream & stream);
     /**
      * @brief updateTimer
      */
@@ -497,6 +497,7 @@ protected:
     void startDespawnTimer();
     void loadUIButtons();
     void loadGameMenue();
+    void restoreLocalHumanControl();
     void connectMap();
     void keyInputAll(Qt::Key cur);
     QString getSaveFileEnding();
@@ -517,6 +518,8 @@ protected:
      */
     void loadingAiPipe();
     void sendDrawVoteResult(bool result);
+    QVector<quint64> getClientSockets();
+    void startGameIfClientsReady();
 protected:
     spPlayerInfo m_pPlayerinfo;
     spIngameInfoBar m_IngameInfoBar;
@@ -533,6 +536,7 @@ protected:
     // multiplayer data
     QVector<quint64> m_PlayerSockets;
     QVector<quint64> m_ReadySockets;
+    bool m_waitingForClientInit{false};
     spNetworkInterface m_pNetworkInterface;
     bool m_Multiplayer{false};
     QElapsedTimer m_slaveDespawnElapseTimer;

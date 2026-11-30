@@ -7,6 +7,9 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QDateTime>
+#include <QTextStream>
+#include <QUrl>
+#include <QRegularExpression>
 
 #include "network/mainserver.h"
 #include "network/JsonKeys.h"
@@ -29,6 +32,11 @@ const char *const MainServer::SQL_PASSWORD = "password";
 const char *const MainServer::SQL_MAILADRESS = "mailAdress";
 const char *const MainServer::SQL_VALIDPASSWORD = "validPassword";
 const char *const MainServer::SQL_LASTLOGIN = "lastLogin";
+const char *const MainServer::SQL_TOTPSECRET = "totpSecret";
+const char *const MainServer::SQL_TOTPSECRETFAILCOUNT = "totpSecretFailCount";
+const char *const MainServer::SQL_TOTPSECRETFIRSTFAILTIME = "totpSecretFirstFailTime";
+const char *const MainServer::SQL_LOGINFAILCOUNT = "loginFailCount";
+const char *const MainServer::SQL_LOGINFIRSTFAILTIME = "loginFirstFailTime";
 
 const char *const MainServer::SQL_TABLE_PLAYERDATA = "playerData";
 const char *const MainServer::SQL_COID = "coid";
@@ -120,6 +128,7 @@ MainServer::MainServer()
     m_matchMakingCoordinator(this),
     m_mapFileServer(this),
     m_replayRecordFileserver(this),
+    m_twoFactorAuthenticatorServer(*this),
     m_mailSenderThread(this)
 {
     CONSOLE_PRINT("Game server launched", GameConsole::eDEBUG);
@@ -158,7 +167,6 @@ MainServer::MainServer()
         emit m_pGameServer->sig_connect(Settings::getInstance()->getServerListenAdress(), Settings::getInstance()->getServerPort(), Settings::getInstance()->getServerSecondaryListenAdress());
         emit m_pSlaveServer->sig_connect(Settings::getInstance()->getSlaveListenAdress(), Settings::getInstance()->getSlaveServerPort(), "");
     }
-    moveToThread(Mainapp::getWorkerthread());
 }
 
 MainServer::~MainServer()
@@ -183,19 +191,122 @@ MainServer::~MainServer()
 
 void MainServer::startDatabase()
 {
-    // create primary table for user data
     QSqlQuery query(*m_serverData);
+    if (!query.exec("CREATE TABLE IF NOT EXISTS autoMatchSchemaVersion ("
+                    "version INTEGER NOT NULL)") || sqlQueryFailed(query))
+    {
+        CONSOLE_PRINT("Unable to create auto match schema version table: " +
+                      query.lastError().text(), GameConsole::eERROR);
+    }
+    else
+    {
+        QSqlQuery versionQuery(*m_serverData);
+        if (!versionQuery.exec("SELECT version FROM autoMatchSchemaVersion LIMIT 1") ||
+            sqlQueryFailed(versionQuery))
+        {
+            CONSOLE_PRINT("Unable to read auto match schema version: " +
+                          versionQuery.lastError().text(), GameConsole::eERROR);
+        }
+        else
+        {
+            qint32 version = 0;
+            const bool hasVersion = versionQuery.next();
+            if (hasVersion)
+            {
+                version = versionQuery.value(0).toInt();
+            }
+            else
+            {
+                QSqlQuery insertVersion(*m_serverData);
+                if (!insertVersion.exec("INSERT INTO autoMatchSchemaVersion(version) VALUES(0)") ||
+                    sqlQueryFailed(insertVersion))
+                {
+                    CONSOLE_PRINT("Unable to initialize auto match schema version: " +
+                                  insertVersion.lastError().text(), GameConsole::eERROR);
+                    version = -1;
+                }
+            }
+            while (version >= 0 && version < 2)
+            {
+                const qint32 targetVersion = version + 1;
+                if (!m_serverData->transaction())
+                {
+                    CONSOLE_PRINT("Unable to begin auto match schema migration: " +
+                                  m_serverData->lastError().text(), GameConsole::eERROR);
+                    break;
+                }
+                QStringList migration;
+                if (targetVersion == 1)
+                {
+                    migration << "CREATE TABLE IF NOT EXISTS autoMatchResults ("
+                                 "resultId INTEGER PRIMARY KEY AUTOINCREMENT, "
+                                 "matchId TEXT NOT NULL, gameId TEXT, createdAt TEXT NOT NULL, "
+                                 "resultJson TEXT NOT NULL)"
+                              << "CREATE TABLE IF NOT EXISTS autoMatchPairHistory ("
+                                 "matchId TEXT NOT NULL, playerA TEXT NOT NULL, playerB TEXT NOT NULL, "
+                                 "lastPlayed TEXT NOT NULL, playCount INTEGER NOT NULL DEFAULT 1, "
+                                 "PRIMARY KEY(matchId, playerA, playerB))";
+                }
+                else
+                {
+                    migration << "CREATE TABLE IF NOT EXISTS tournaments ("
+                                 "tournamentId TEXT PRIMARY KEY, matchId TEXT NOT NULL, state TEXT NOT NULL, "
+                                 "bracketJson TEXT NOT NULL, createdAt TEXT NOT NULL, finishedAt TEXT)"
+                              << "CREATE TABLE IF NOT EXISTS tournamentResults ("
+                                 "tournamentId TEXT NOT NULL, username TEXT NOT NULL, placement INTEGER NOT NULL, "
+                                 "PRIMARY KEY(tournamentId, username))"
+                              << "CREATE TABLE IF NOT EXISTS tournamentWins ("
+                                 "matchId TEXT NOT NULL, username TEXT NOT NULL, wins INTEGER NOT NULL DEFAULT 0, "
+                                 "PRIMARY KEY(matchId, username))";
+                }
+                bool migrationSucceeded = true;
+                for (const QString &statement : std::as_const(migration))
+                {
+                    QSqlQuery migrationQuery(*m_serverData);
+                    if (!migrationQuery.exec(statement) || sqlQueryFailed(migrationQuery))
+                    {
+                        CONSOLE_PRINT("Auto match schema migration " + QString::number(targetVersion) +
+                                      " failed: " + migrationQuery.lastError().text(), GameConsole::eERROR);
+                        migrationSucceeded = false;
+                        break;
+                    }
+                }
+                if (migrationSucceeded)
+                {
+                    QSqlQuery updateVersion(*m_serverData);
+                    updateVersion.prepare("UPDATE autoMatchSchemaVersion SET version = ?");
+                    updateVersion.addBindValue(targetVersion);
+                    migrationSucceeded = updateVersion.exec() && !sqlQueryFailed(updateVersion);
+                }
+                if (!migrationSucceeded || !m_serverData->commit())
+                {
+                    m_serverData->rollback();
+                    if (migrationSucceeded)
+                    {
+                        CONSOLE_PRINT("Unable to commit auto match schema migration " +
+                                      QString::number(targetVersion) + ": " +
+                                      m_serverData->lastError().text(), GameConsole::eERROR);
+                    }
+                    break;
+                }
+                version = targetVersion;
+            }
+        }
+    }
+    // create primary table for user data
     query.exec(QString("CREATE TABLE if not exists ") + SQL_TABLE_PLAYERS + " (" +
                SQL_USERNAME + " TEXT PRIMARY KEY, " +
                SQL_PASSWORD + " TEXT, " +
                SQL_MAILADRESS + " TEXT, " +
                SQL_MMR + " INTEGER, " +
                SQL_VALIDPASSWORD + " INTEGER, " +
+               SQL_TOTPSECRET + " TEXT, " +
                SQL_LASTLOGIN + " TEXT)");
     if (sqlQueryFailed(query))
     {
         CONSOLE_PRINT("Unable to create player table error: " + m_serverData->lastError().nativeErrorCode(), GameConsole::eERROR);
     }
+    m_twoFactorAuthenticatorServer.migrateAddTotpDatabase(*m_serverData);
     // create table for map file server
     query.exec(QString("CREATE TABLE if not exists ") + SQL_TABLE_DOWNLOADMAPINFO + " (" +
                SQL_MAPPATH + " TEXT PRIMARY KEY, " +
@@ -340,7 +451,27 @@ void MainServer::recieveData(quint64 socketID, QByteArray data, NetworkInterface
         }
         else if (messageType == NetworkCommands::RESETPASSWORD)
         {
-            resetAccountPassword(socketID, objData);
+            // resetAccountPassword(socketID, objData);
+        }
+        else if (messageType == NetworkCommands::START2FACTORRESETPASSWORD)
+        {
+            m_twoFactorAuthenticatorServer.startPasswordReset(socketID, objData);
+        }
+        else if (messageType == NetworkCommands::SUBMITPASSWORDRESET2FACODE)
+        {
+            m_twoFactorAuthenticatorServer.submitPasswordReset2faCode(socketID, objData);
+        }
+        else if (messageType == NetworkCommands::SETUP2FA)
+        {
+            m_twoFactorAuthenticatorServer.start2faSetup(socketID, objData);
+        }
+        else if (messageType == NetworkCommands::CONFIRM2FA)
+        {
+            m_twoFactorAuthenticatorServer.confirm2faSetup(socketID, objData);
+        }
+        else if (messageType == NetworkCommands::CANCEL2FA)
+        {
+            m_twoFactorAuthenticatorServer.cancel2fa(socketID, objData);
         }
         else if (messageType == NetworkCommands::CHANGEPASSWORD)
         {
@@ -369,6 +500,14 @@ void MainServer::recieveData(quint64 socketID, QByteArray data, NetworkInterface
         else if (messageType == NetworkCommands::SERVERREQUESTAUTOMATCHINFO)
         {
             onRequestServerAutoMatchInfo(socketID, objData);
+        }
+        else if (messageType == NetworkCommands::REQUESTAUTOMATCHSIGNUP)
+        {
+            onRequestAutoMatchSignUp(socketID, objData);
+        }
+        else if (messageType == NetworkCommands::REQUESTAUTOMATCHWITHDRAW)
+        {
+            onRequestAutoMatchWithdraw(socketID, objData);
         }
         else if (messageType == NetworkCommands::SERVERREQUESTUSERNAMES)
         {
@@ -632,6 +771,15 @@ void MainServer::onSlaveInfoDespawning(quint64 socketID, const QJsonObject &objD
         SuspendedSlaveInfo slaveInfo;
         slaveInfo.savefile = objData.value(JsonKeys::JSONKEY_SAVEFILE).toString();
         slaveInfo.game.fromJson(objData);
+        slaveInfo.autoMatchId = objData.value(JsonKeys::JSONKEY_AUTOMATCHID).toString();
+        const QJsonArray autoMatchPlayers = objData.value(JsonKeys::JSONKEY_AUTOMATCHPLAYERS).toArray();
+        for (const auto &player : autoMatchPlayers)
+        {
+            if (player.isString() && !player.toString().isEmpty())
+            {
+                slaveInfo.autoMatchPlayers.append(player.toString());
+            }
+        }
         slaveInfo.runningGame = runningGame;
         slaveInfo.despawnTime.start();
         setUuidForGame(slaveInfo.game);
@@ -642,6 +790,15 @@ void MainServer::onSlaveInfoDespawning(quint64 socketID, const QJsonObject &objD
         SuspendedSlaveInfo slaveInfo;
         slaveInfo.savefile = objData.value(JsonKeys::JSONKEY_SAVEFILE).toString();
         slaveInfo.game.fromJson(objData);
+        slaveInfo.autoMatchId = objData.value(JsonKeys::JSONKEY_AUTOMATCHID).toString();
+        const QJsonArray autoMatchPlayers = objData.value(JsonKeys::JSONKEY_AUTOMATCHPLAYERS).toArray();
+        for (const auto &player : autoMatchPlayers)
+        {
+            if (player.isString() && !player.toString().isEmpty())
+            {
+                slaveInfo.autoMatchPlayers.append(player.toString());
+            }
+        }
         slaveInfo.runningGame = runningGame;
         slaveInfo.despawnTime.start();
         setUuidForGame(slaveInfo.game);
@@ -656,9 +813,76 @@ void MainServer::onRequestServerAutoMatchInfo(quint64 socketId, const QJsonObjec
     CONSOLE_PRINT("Sending command " + command, GameConsole::eDEBUG);
     QJsonObject data;
     data.insert(JsonKeys::JSONKEY_COMMAND, command);
-    m_matchMakingCoordinator.getMatchMakingData(objData.value(JsonKeys::JSONKEY_PLAYERID).toString(), data);
+    Q_UNUSED(objData);
+    m_matchMakingCoordinator.getMatchMakingData(getAuthenticatedUsername(socketId), data);
     QJsonDocument doc(data);
     emit m_pGameServer->sig_sendData(socketId, doc.toJson(QJsonDocument::Compact), NetworkInterface::NetworkSerives::ServerHostingJson, false);
+}
+
+void MainServer::onRequestAutoMatchSignUp(quint64 socketId, const QJsonObject &objData)
+{
+    QString matchId = objData.value(JsonKeys::JSONKEY_AUTOMATCHID).toString().toUpper();
+    QString username = getAuthenticatedUsername(socketId);
+    AutoMatchMaker *matchMaker = m_matchMakingCoordinator.getAutoMatchMaker(matchId);
+    bool success = false;
+    QString message;
+    if (username.isEmpty())
+    {
+        message = "You must be logged in to sign up.";
+    }
+    else if (matchMaker == nullptr)
+    {
+        message = "The selected matchmaker is unavailable.";
+    }
+    else
+    {
+        QJsonObject signupData;
+        signupData.insert(JsonKeys::JSONKEY_USERNAME, username);
+        signupData.insert(JsonKeys::JSONKEY_MINMATCHGAMES,
+                          objData.value(JsonKeys::JSONKEY_MINMATCHGAMES));
+        signupData.insert(JsonKeys::JSONKEY_MAXMATCHGAMES,
+                          objData.value(JsonKeys::JSONKEY_MAXMATCHGAMES));
+        success = matchMaker->onNewPlayerData(signupData);
+        message = success ? "Successfully signed up." : "Sign-up was rejected; check the matchmaker state and game limits.";
+    }
+    sendAutoMatchActionResult(socketId, matchId, success, message);
+}
+
+void MainServer::onRequestAutoMatchWithdraw(quint64 socketID, const QJsonObject &objData)
+{
+    QString matchId = objData.value(JsonKeys::JSONKEY_AUTOMATCHID).toString().toUpper();
+    QString username = getAuthenticatedUsername(socketID);
+    AutoMatchMaker *matchMaker = m_matchMakingCoordinator.getAutoMatchMaker(matchId);
+    bool success = false;
+    QString message;
+    if (username.isEmpty())
+    {
+        message = "You must be logged in to withdraw.";
+    }
+    else if (matchMaker == nullptr)
+    {
+        message = "The selected matchmaker is unavailable.";
+    }
+    else
+    {
+        success = matchMaker->withdrawPlayer(username);
+        message = success ? "Successfully withdrew." :
+                             "Withdrawal was rejected; a running game may need to finish first.";
+    }
+    sendAutoMatchActionResult(socketID, matchId, success, message);
+}
+
+void MainServer::sendAutoMatchActionResult(quint64 socketID, const QString &matchId, bool success,
+                                           const QString &message)
+{
+    QJsonObject response;
+    response.insert(JsonKeys::JSONKEY_COMMAND, NetworkCommands::SERVERAUTOMATCHACTIONRESULT);
+    response.insert(JsonKeys::JSONKEY_AUTOMATCHID, matchId);
+    response.insert(JsonKeys::JSONKEY_RESULT, success);
+    response.insert(JsonKeys::JSONKEY_DESCRIPTION, message);
+    QJsonDocument document(response);
+    emit m_pGameServer->sig_sendData(socketID, document.toJson(QJsonDocument::Compact),
+                                     NetworkInterface::NetworkSerives::ServerHostingJson, false);
 }
 
 void MainServer::despawnSlave(quint64 socketID)
@@ -783,7 +1007,11 @@ void MainServer::onRequestServerVersion(quint64 socketId, const QJsonObject &obj
 
 void MainServer::onRequestUsergames(quint64 socketId, const QJsonObject &objData)
 {
-    QString username = objData.value(JsonKeys::JSONKEY_USERNAME).toString();
+    QString username = getAuthenticatedUsername(socketId);
+    if (username.isEmpty())
+    {
+        username = objData.value(JsonKeys::JSONKEY_USERNAME).toString();
+    }
     QString command = QString(NetworkCommands::SERVERUSERGAMEDATA);
     CONSOLE_PRINT("Sending command " + command, GameConsole::eDEBUG);
     QJsonObject data;
@@ -799,7 +1027,7 @@ void MainServer::onRequestUsergames(quint64 socketId, const QJsonObject &objData
         if (game->game.get() != nullptr)
         {
             auto &data = game->game->getData();
-            if (data.getPlayerNames().contains(username))
+            if (data.getPlayerNames().contains(username) && isAutoMatchVisibleToUser(data, socketId))
             {
                 if (i < count)
                 {
@@ -814,7 +1042,7 @@ void MainServer::onRequestUsergames(quint64 socketId, const QJsonObject &objData
     for (qint32 index = start; index < m_runningSlaves.size(); ++index)
     {
         auto &game = m_runningSlaves[index];
-        if (game.game.getPlayerNames().contains(username))
+        if (game.game.getPlayerNames().contains(username) && isAutoMatchVisibleToUser(game.game, socketId))
         {
             if (i < count)
             {
@@ -828,7 +1056,7 @@ void MainServer::onRequestUsergames(quint64 socketId, const QJsonObject &objData
     for (qint32 index = start; index < m_runningLobbies.size(); ++index)
     {
         auto &game = m_runningLobbies[index];
-        if (game.game.getPlayerNames().contains(username))
+        if (game.game.getPlayerNames().contains(username) && isAutoMatchVisibleToUser(game.game, socketId))
         {
             if (i < count)
             {
@@ -863,6 +1091,10 @@ void MainServer::onRequestObservegames(quint64 socketId, const QJsonObject &objD
         if (game->game.get() != nullptr &&
             game->game->getData().getObservers() < game->game->getData().getMaxObservers())
         {
+            if (!isAutoMatchVisibleToUser(game->game->getData(), socketId))
+            {
+                continue;
+            }
             if (i < count)
             {
                 QJsonObject obj = game->game->getData().toJson();
@@ -875,7 +1107,8 @@ void MainServer::onRequestObservegames(quint64 socketId, const QJsonObject &objD
     for (qint32 index = start; index < m_runningLobbies.size(); ++index)
     {
         auto &game = m_runningLobbies[index];
-        if (game.game.getObservers() < game.game.getMaxObservers())
+        if (game.game.getObservers() < game.game.getMaxObservers() &&
+            isAutoMatchVisibleToUser(game.game, socketId))
         {
             if (i < count)
             {
@@ -909,7 +1142,8 @@ void MainServer::onRequestGameData(quint64 socketId, const QJsonObject &objData)
         auto &game = m_games[index];
         if (game->game.get() != nullptr &&
             game->game->getSlaveRunning() &&
-            !game->game->getData().getLaunched())
+            !game->game->getData().getLaunched() &&
+            isAutoMatchVisibleToUser(game->game->getData(), socketId))
         {
             if (i < count)
             {
@@ -922,14 +1156,17 @@ void MainServer::onRequestGameData(quint64 socketId, const QJsonObject &objData)
     }
     for (qint32 index = start; index < m_runningLobbies.size(); ++index)
     {
-        if (i < count)
+        const auto &game = m_runningLobbies[index];
+        if (isAutoMatchVisibleToUser(game.game, socketId))
         {
-            auto &game = m_runningLobbies[index];
-            QJsonObject obj = game.game.toJson();
-            games.insert(JsonKeys::JSONKEY_GAMEDATA + QString::number(i), obj);
-            ++i;
+            if (i < count)
+            {
+                QJsonObject obj = game.game.toJson();
+                games.insert(JsonKeys::JSONKEY_GAMEDATA + QString::number(i), obj);
+                ++i;
+            }
+            ++totalCount;
         }
-        ++totalCount;
     }
     data.insert(JsonKeys::JSONKEY_GAMES, games);
     data.insert(JsonKeys::JSONKEY_MATCHCOUNT, totalCount);
@@ -989,7 +1226,8 @@ void MainServer::joinSlaveGame(quint64 socketID, const QJsonObject &objData)
         // only send valid game data to clients
         if (internGame->game.get() != nullptr &&
             internGame->game->getServerName() == slaveName &&
-            internGame->game->getSlaveRunning())
+            internGame->game->getSlaveRunning() &&
+            isAutoMatchVisibleToUser(internGame->game->getData(), socketID))
         {
             // send data
             QString command = QString(NetworkCommands::SLAVEADDRESSINFO);
@@ -1031,6 +1269,12 @@ bool MainServer::tryJoinSuspendedGame(quint64 socketID, const QString &slave, QV
     {
         if (game.game.getSlaveName() == slave)
         {
+            const QString username = getAuthenticatedUsername(socketID);
+            if (!game.autoMatchId.isEmpty() &&
+                (username.isEmpty() || !game.autoMatchPlayers.contains(username)))
+            {
+                return false;
+            }
             game.pendingSockets.append(socketID);
             if (!game.relaunched)
             {
@@ -1041,6 +1285,16 @@ bool MainServer::tryJoinSuspendedGame(quint64 socketID, const QString &slave, QV
         }
     }
     return found;
+}
+
+bool MainServer::isAutoMatchVisibleToUser(const NetworkGameData &game, quint64 socketID) const
+{
+    if (game.getAutoMatchId().isEmpty())
+    {
+        return true;
+    }
+    const QString username = getAuthenticatedUsername(socketID);
+    return !username.isEmpty() && game.getAutoMatchPlayers().contains(username);
 }
 
 void MainServer::startRemoteGame(const QString initScript, const QString id)
@@ -1057,14 +1311,22 @@ void MainServer::slotStartRemoteGame(QString initScript, QString id)
 
 void MainServer::disconnected(qint64 socketId)
 {
-    // nothing to do.
+    m_authenticatedUsers.remove(static_cast<quint64>(socketId));
+    m_twoFactorAuthenticatorServer.disconnectClient(socketId);
+}
+
+QString MainServer::getAuthenticatedUsername(quint64 socketId) const
+{
+    return m_authenticatedUsers.value(socketId);
 }
 
 void MainServer::spawnSlaveGame(QDataStream &stream, quint64 socketID, QByteArray &data, QString initScript, QString id)
 {
     QStringList mods;
     mods = Filesupport::readVectorList<QString, QList>(stream);
-    if (validHostRequest(mods))
+    QStringList unsupportedMods;
+    QJsonArray modInfos;
+    if (validHostRequest(mods, unsupportedMods, modInfos))
     {
         QByteArray minimapData = Filesupport::readByteArray(stream);
         spawnSlave(initScript, mods, id, socketID, data, minimapData);
@@ -1076,6 +1338,8 @@ void MainServer::spawnSlaveGame(QDataStream &stream, quint64 socketID, QByteArra
         CONSOLE_PRINT("Sending command " + command, GameConsole::eDEBUG);
         QJsonObject data;
         data.insert(JsonKeys::JSONKEY_COMMAND, command);
+        data.insert(JsonKeys::JSONKEY_UNSUPPORTEDMODS, QJsonArray::fromStringList(unsupportedMods));
+        data.insert(JsonKeys::JSONKEY_MODINFOS, modInfos);
         QJsonDocument doc(data);
         emit m_pGameServer->sig_sendData(socketID, doc.toJson(QJsonDocument::Compact), NetworkInterface::NetworkSerives::ServerHostingJson, false);
     }
@@ -1148,6 +1412,7 @@ void MainServer::spawnSlave(quint64 socketID, SuspendedSlaveInfo &slaveInfo)
         connect(game->game.get(), &NetworkGame::sigClose, this, &MainServer::closeGame, Qt::QueuedConnection);
         CONSOLE_PRINT("Starting suspended slave process: " + program + " " + args.join(" "), GameConsole::eDEBUG);
         game->process->start(program, args);
+        game->game->startLaunchTimer();
         game->slaveName = slaveName;
         m_games.append(game);
         slaveInfo.game.setSlaveName(slaveName);
@@ -1234,6 +1499,11 @@ void MainServer::spawnSlave(const QString &initScript, const QStringList &mods, 
         game->game->setId(id);
         CONSOLE_PRINT("Starting slave process: " + program + " " + args.join(" "), GameConsole::eDEBUG);
         game->process->start(program, args);
+        // games without a hosting client never report ready
+        if (socketID != 0)
+        {
+            game->game->startLaunchTimer();
+        }
         game->slaveName = slaveName;
         m_games.append(game);
     }
@@ -1249,19 +1519,35 @@ void MainServer::spawnSlave(const QString &initScript, const QStringList &mods, 
     }
 }
 
-bool MainServer::validHostRequest(QStringList mods)
+bool MainServer::validHostRequest(const QStringList & mods, QStringList & unsupportedMods, QJsonArray & modInfos)
 {
-    // make sure the server has the requested mods installed.
-    for (auto &mod : mods)
+    QStringList supportedMods;
+    for (const auto & mod : mods)
     {
         if (!QFile::exists(mod + "/mod.txt") &&
             !QFile::exists(Settings::getInstance()->getUserPath() + mod + "/mod.txt") &&
             !QFile::exists(oxygine::Resource::RCC_PREFIX_PATH + mod + "/mod.txt"))
         {
-            return false;
+            unsupportedMods.append(mod);
+        }
+        else
+        {
+            supportedMods.append(mod);
         }
     }
-    return true;
+    if (!unsupportedMods.isEmpty())
+    {
+        const auto hashes = Filesupport::getPerModHashes(supportedMods);
+        for (const auto & mod : std::as_const(supportedMods))
+        {
+            QJsonObject modInfo;
+            modInfo.insert(JsonKeys::JSONKEY_MODPATH, mod);
+            modInfo.insert(JsonKeys::JSONKEY_MODVERSION, Settings::getInstance()->getModVersion(mod));
+            modInfo.insert(JsonKeys::JSONKEY_MODHASH, QString::fromLatin1(hashes.value(mod).toHex()));
+            modInfos.append(modInfo);
+        }
+    }
+    return unsupportedMods.isEmpty();
 }
 
 void MainServer::playerJoined(qint64 socketId)
@@ -1272,9 +1558,10 @@ void MainServer::playerJoined(qint64 socketId)
 
 void MainServer::periodicTasks()
 {
-    // CONSOLE_PRINT("MainServer::periodicTasks", GameConsole::eDEBUG);
+    CONSOLE_PRINT("MainServer::periodicTasks", GameConsole::eDEBUG);
     cleanUpSuspendedGames(m_runningSlaves);
     cleanUpSuspendedGames(m_runningLobbies);
+    m_twoFactorAuthenticatorServer.cleanUpExpired2faSessions();
     executeScript();
     m_matchMakingCoordinator.periodicTasks();
 }
@@ -1289,6 +1576,11 @@ void MainServer::cleanUpSuspendedGames(QVector<SuspendedSlaveInfo> &games)
         if (game.despawnTime.hasExpired(ms.count()))
         {
             CONSOLE_PRINT("Removing game with savefile " + game.savefile + " from suspended game list.", GameConsole::eDEBUG);
+            if (!game.autoMatchId.isEmpty())
+            {
+                m_matchMakingCoordinator.releaseExpiredAutoMatchPlayers(game.autoMatchId,
+                                                                        game.autoMatchPlayers);
+            }
             QFile::remove(game.savefile);
             games.removeAt(i);
         }
@@ -1323,6 +1615,10 @@ void MainServer::closeGame(NetworkGame *pGame)
     auto *game = getInternGame(slaveName, &index);
     if (game != nullptr)
     {
+        if (game->game->getLaunchPending())
+        {
+            informHostAboutFailedLaunch(*game->game);
+        }
         SlaveAddress freeAddress;
         freeAddress.address = game->game->getData().getSlaveAddress();
         freeAddress.secondaryAddress = game->game->getData().getSlaveSecondaryAddress();
@@ -1338,6 +1634,43 @@ void MainServer::closeGame(NetworkGame *pGame)
             game->game.reset();
         }
         m_games.removeAt(index);
+    }
+}
+
+void MainServer::informHostAboutFailedLaunch(const NetworkGame &game)
+{
+    CONSOLE_PRINT("Slave game " + game.getServerName() + " was closed before it was ready.", GameConsole::eERROR);
+    QVector<quint64> waitingSockets({game.getHostingSocket()});
+    resetFailedRelaunch(m_runningSlaves, game.getServerName(), waitingSockets);
+    resetFailedRelaunch(m_runningLobbies, game.getServerName(), waitingSockets);
+    QString command = QString(NetworkCommands::SERVERGAMELAUNCHFAILED);
+    CONSOLE_PRINT("Sending command " + command, GameConsole::eDEBUG);
+    QJsonObject data;
+    data.insert(JsonKeys::JSONKEY_COMMAND, command);
+    QJsonDocument doc(data);
+    for (const auto socket : std::as_const(waitingSockets))
+    {
+        emit m_pGameServer->sig_sendData(socket, doc.toJson(QJsonDocument::Compact), NetworkInterface::NetworkSerives::ServerHostingJson, false);
+    }
+}
+
+void MainServer::resetFailedRelaunch(QVector<SuspendedSlaveInfo> &games, const QString &slaveName, QVector<quint64> &waitingSockets)
+{
+    for (auto &game : games)
+    {
+        if (game.relaunched && game.game.getSlaveName() == slaveName)
+        {
+            for (const auto socket : std::as_const(game.pendingSockets))
+            {
+                if (!waitingSockets.contains(socket))
+                {
+                    waitingSockets.append(socket);
+                }
+            }
+            game.pendingSockets.clear();
+            // lets the next join request try the relaunch again
+            game.relaunched = false;
+        }
     }
 }
 
@@ -1394,16 +1727,71 @@ bool MainServer::getNextFreeSlaveAddress(QString &address, quint16 &port, QStrin
     return success;
 }
 
+bool MainServer::isValidEmailAdress(const QString emailAdress)
+{
+    // practical RFC 5321/5322 subset: dot-atom local part and a DNS host name (no quoted strings, comments or IP literals)
+    static const QRegularExpression localPartRegex(QRegularExpression::anchoredPattern(
+        "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"));
+    static const QRegularExpression labelRegex(QRegularExpression::anchoredPattern(
+        "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"));
+    static const QRegularExpression topLevelRegex(QRegularExpression::anchoredPattern(
+        "[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59}"));
+    constexpr qint32 MAX_ADDRESS_LENGTH = 254;
+    constexpr qint32 MAX_LOCAL_PART_LENGTH = 64;
+    constexpr qint32 MAX_DOMAIN_LENGTH = 253;
+
+    const qint32 atPos = emailAdress.lastIndexOf(QLatin1Char('@'));
+    if (atPos <= 0 || atPos == emailAdress.length() - 1)
+    {
+        return false;
+    }
+    const QString localPart = emailAdress.left(atPos);
+    // internationalized domains are converted to punycode, invalid ones yield an empty string
+    const QString domain = QString::fromLatin1(QUrl::toAce(emailAdress.mid(atPos + 1)));
+    if (localPart.length() > MAX_LOCAL_PART_LENGTH ||
+        domain.isEmpty() ||
+        domain.length() > MAX_DOMAIN_LENGTH ||
+        localPart.length() + 1 + domain.length() > MAX_ADDRESS_LENGTH ||
+        !localPartRegex.match(localPart).hasMatch())
+    {
+        return false;
+    }
+    const QStringList labels = domain.split(QLatin1Char('.'));
+    if (labels.size() < 2 || !topLevelRegex.match(labels.constLast()).hasMatch())
+    {
+        return false;
+    }
+    for (const auto & label : labels)
+    {
+        if (!labelRegex.match(label).hasMatch())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool MainServer::isValidPassword(const QString password)
+{
+    static const QRegularExpression regex("^(?=.*?[A-Z])(?=.*?[a-z])(?=.*?[0-9])(?=.*?[#?!@$%^&*-]).{8,}$");
+    auto match = regex.match(password);
+    return match.hasMatch();
+}
+
 void MainServer::createAccount(qint64 socketId, const QJsonObject &objData)
 {
     QByteArray password = GlobalUtils::toByteArray(objData.value(JsonKeys::JSONKEY_PASSWORD).toArray());
     QString mailAdress = objData.value(JsonKeys::JSONKEY_EMAILADRESS).toString();
     QString username = objData.value(JsonKeys::JSONKEY_USERNAME).toString();
-    CONSOLE_PRINT("Creating account with username " + username + " and email adress " + mailAdress, GameConsole::eDEBUG);
+    CONSOLE_PRINT("Creating account with username " + username, GameConsole::eDEBUG);
     bool success = false;
     QSqlQuery query = getAccountInfo(*m_serverData, username, success);
     GameEnums::LoginError result = GameEnums::LoginError_None;
-    if (!query.first() && success)
+    if (!isValidEmailAdress(mailAdress))
+    {
+        result = GameEnums::LoginError_InvalidEmailAdress;
+    }
+    else if (!query.first() && success)
     {
         auto hexPassword = password.toHex();
         QString dateTime = QDateTime::currentDateTimeUtc().toString();
@@ -1414,14 +1802,25 @@ void MainServer::createAccount(qint64 socketId, const QJsonObject &objData)
                           SQL_MAILADRESS + ", " +
                           SQL_MMR + ", " +
                           SQL_VALIDPASSWORD + ", " +
-                          SQL_LASTLOGIN +
-                          ") VALUES(?, ?, ?, ?, ?, ?);");
+                          SQL_LASTLOGIN + ", " +
+                          SQL_TOTPSECRET + ", " +
+                          SQL_TOTPSECRETFAILCOUNT + ", " +
+                          SQL_TOTPSECRETFIRSTFAILTIME + ", " +
+                          SQL_LOGINFAILCOUNT + ", " +
+                          SQL_LOGINFIRSTFAILTIME +
+                          ") VALUES(?, ?, ?, ?, ?," + 
+                                   "?, ?, ?, ?, ?, ?);");
         insertQuery.addBindValue(username);
         insertQuery.addBindValue(hexPassword);
         insertQuery.addBindValue(mailAdress);
         insertQuery.addBindValue(750);
         insertQuery.addBindValue(1);
         insertQuery.addBindValue(dateTime);
+        insertQuery.addBindValue(""); // SQL_TOTPSECRET
+        insertQuery.addBindValue(0); // SQL_TOTPSECRETFAILCOUNT
+        insertQuery.addBindValue(0); // SQL_TOTPSECRETFIRSTFAILTIME
+        insertQuery.addBindValue(0); // SQL_LOGINFAILCOUNT
+        insertQuery.addBindValue(0); // SQL_LOGINFIRSTFAILTIME
         insertQuery.exec();
         createUserTable(username);
         if (sqlQueryFailed(insertQuery))
@@ -1448,7 +1847,7 @@ void MainServer::deleteAccount(qint64 socketId, const QJsonObject &objData)
     QByteArray password = GlobalUtils::toByteArray(objData.value(JsonKeys::JSONKEY_PASSWORD).toArray());
     QString mailAdress = objData.value(JsonKeys::JSONKEY_EMAILADRESS).toString();
     QString username = objData.value(JsonKeys::JSONKEY_USERNAME).toString();
-    CONSOLE_PRINT("Deleting account with username " + username + " and email adress " + mailAdress, GameConsole::eDEBUG);
+    CONSOLE_PRINT("Deleting account with username " + username, GameConsole::eDEBUG);
     bool success = false;
     GameEnums::LoginError result = GameEnums::LoginError_None;
     QSqlQuery query = getAccountInfo(*m_serverData, username, success);
@@ -1499,6 +1898,7 @@ void MainServer::loginToAccount(qint64 socketId, const QJsonObject &objData)
     if (result == GameEnums::LoginError_None)
     {
         // mark client as logged in
+        m_authenticatedUsers.insert(static_cast<quint64>(socketId), username);
         emit m_pGameServer->sigSetIsActive(socketId, true);
     }
     QString command = QString(NetworkCommands::SERVERRESPONSLOGINACCOUNT);
@@ -1506,6 +1906,7 @@ void MainServer::loginToAccount(qint64 socketId, const QJsonObject &objData)
     QJsonObject outData;
     outData.insert(JsonKeys::JSONKEY_COMMAND, command);
     outData.insert(JsonKeys::JSONKEY_ACCOUNT_ERROR, result);
+    outData.insert(JsonKeys::JSONKEY_HAS2FA, m_twoFactorAuthenticatorServer.hasTotpSecret(*m_serverData, username));
     QJsonDocument outDoc(outData);
     emit m_pGameServer->sig_sendData(socketId, outDoc.toJson(QJsonDocument::Compact), NetworkInterface::NetworkSerives::ServerHostingJson, false);
 }
@@ -1554,16 +1955,30 @@ GameEnums::LoginError MainServer::checkPassword(QSqlDatabase &database, const QS
     if (query.first() && success)
     {
         CONSOLE_PRINT("Checking password for : " + username, GameConsole::eDEBUG);
-        auto dbPassword = query.value(SQL_PASSWORD);
-        auto outdatedPassword = query.value(SQL_VALIDPASSWORD).toInt();
-        if (dbPassword.toByteArray() != password.toHex())
+        if (!isLoginAllowed(database, query))
         {
-            result = GameEnums::LoginError_WrongPassword;
+            CONSOLE_PRINT("Account info for : " + username + " is locked due to too many failed login attempts.", GameConsole::eDEBUG);
+            result = GameEnums::LoginError_LoginLockedDueToTooManyFailedAttempts;
         }
-        if (outdatedPassword == 0)
+        else
         {
-            CONSOLE_PRINT("Account info for : " + username + " is out dated.", GameConsole::eDEBUG);
-            result = GameEnums::LoginError_PasswordOutdated;
+            auto dbPassword = query.value(SQL_PASSWORD);
+            auto outdatedPassword = query.value(SQL_VALIDPASSWORD).toInt();
+            if (dbPassword.toByteArray() != password.toHex())
+            {
+                result = GameEnums::LoginError_WrongPassword;
+                handleLoginFailed(database, query);
+            }
+            else if (outdatedPassword == 0)
+            {
+                CONSOLE_PRINT("Account info for : " + username + " is out dated.", GameConsole::eDEBUG);
+                result = GameEnums::LoginError_PasswordOutdated;
+                resetLoginAttempts(database, query);
+            }
+            else
+            {
+                resetLoginAttempts(database, query);
+            }
         }
     }
     else
@@ -1572,6 +1987,63 @@ GameEnums::LoginError MainServer::checkPassword(QSqlDatabase &database, const QS
         result = GameEnums::LoginError_AccountDoesntExist;
     }
     return result;
+}
+
+bool MainServer::isLoginAllowed(QSqlDatabase &database, QSqlQuery &accountInfo)
+{
+    bool allowed = false;
+    auto loginFailCount = accountInfo.value(SQL_LOGINFAILCOUNT).toInt();
+    if (loginFailCount < Settings::getInstance()->getLoginPasswordMaxAttempts())
+    {
+        allowed = true;
+    }
+    else
+    {
+        auto firstFailTime = accountInfo.value(SQL_LOGINFIRSTFAILTIME).toLongLong();
+        qint64 currentTime = QDateTime::currentSecsSinceEpoch();
+        if (currentTime - firstFailTime > Settings::getInstance()->getLoginPasswordFailTimeoutS())
+        {
+            resetLoginAttempts(database, accountInfo);
+            allowed = true;
+        }
+    }
+    return allowed;
+}
+
+void MainServer::resetLoginAttempts(QSqlDatabase &database, QSqlQuery &accountInfo)
+{
+    // reset login fail count and first fail time
+    QSqlQuery resetQuery(database);
+    resetQuery.prepare(QString("UPDATE ") + SQL_TABLE_PLAYERS + " SET " +
+                       SQL_LOGINFAILCOUNT + " = 0, " +
+                       SQL_LOGINFIRSTFAILTIME + " = 0 WHERE " +
+                       SQL_USERNAME + " = ?;");
+    resetQuery.addBindValue(accountInfo.value(SQL_USERNAME).toString());
+    resetQuery.exec();
+}
+
+void MainServer::handleLoginFailed(QSqlDatabase &database, QSqlQuery &accountInfo)
+{
+    auto loginFailCount = accountInfo.value(SQL_LOGINFAILCOUNT).toInt();
+    loginFailCount++;
+    qint64 firstFailTime = 0;
+    const QString username = accountInfo.value(SQL_USERNAME).toString();
+    CONSOLE_PRINT("Failed login attempt " + QString::number(loginFailCount) + " for username " + username, GameConsole::eDEBUG);
+    if (loginFailCount >= Settings::getInstance()->getLoginPasswordMaxAttempts())
+    {
+        firstFailTime = QDateTime::currentSecsSinceEpoch();
+        CONSOLE_PRINT("Account " + username + " locked due to too many failed login attempts.", GameConsole::eWARNING);
+    }    
+    // lock account
+    QSqlQuery lockQuery(database);
+    lockQuery.prepare(QString("UPDATE ") + SQL_TABLE_PLAYERS + " SET " +
+                      SQL_LOGINFAILCOUNT + " = ?, " +
+                      SQL_LOGINFIRSTFAILTIME + " = ? WHERE " +
+                      SQL_USERNAME + " = ?;");
+    lockQuery.addBindValue(loginFailCount);
+    lockQuery.addBindValue(firstFailTime);
+    lockQuery.addBindValue(accountInfo.value(SQL_USERNAME).toString());
+    lockQuery.exec();
 }
 
 GameEnums::LoginError MainServer::verifyLoginData(const QString &username, const QByteArray &password)
@@ -1588,7 +2060,7 @@ void MainServer::resetAccountPassword(qint64 socketId, const QJsonObject &objDat
 {
     QString mailAdress = objData.value(JsonKeys::JSONKEY_EMAILADRESS).toString();
     QString username = objData.value(JsonKeys::JSONKEY_USERNAME).toString();
-    CONSOLE_PRINT("Resetting account with username " + username + " and email adress " + mailAdress, GameConsole::eDEBUG);
+    CONSOLE_PRINT("Resetting account with username " + username, GameConsole::eDEBUG);
     bool success = false;
     QSqlQuery query = getAccountInfo(*m_serverData, username, success);
     GameEnums::LoginError result = GameEnums::LoginError_None;
@@ -1611,7 +2083,8 @@ void MainServer::resetAccountPassword(qint64 socketId, const QJsonObject &objDat
                              SQL_PASSWORD + " = ?, " +
                              SQL_VALIDPASSWORD + " = 0 WHERE " +
                              SQL_USERNAME + " = ?;");
-            changeQuery.addBindValue(password.getHash().toHex());
+            auto hash = password.getHash().toHex();
+            changeQuery.addBindValue(hash);
             changeQuery.addBindValue(username);
             changeQuery.exec();
             if (!sqlQueryFailed(changeQuery))
@@ -1646,8 +2119,7 @@ void MainServer::resetAccountPassword(qint64 socketId, const QJsonObject &objDat
 }
 
 void MainServer::onMailSendResult(quint64 socketId, const QString receiverAddress, const QString username, bool result)
-{
-    QString command = QString(NetworkCommands::SERVERRESPONSRESETPASSWORD);
+{    QString command = QString(NetworkCommands::SERVERRESPONSRESETPASSWORD);
     GameEnums::LoginError mailSendResult = GameEnums::LoginError_None;
     if (!result)
     {
@@ -1661,53 +2133,62 @@ void MainServer::onMailSendResult(quint64 socketId, const QString receiverAddres
     emit m_pGameServer->sig_sendData(socketId, outDoc.toJson(QJsonDocument::Compact), NetworkInterface::NetworkSerives::ServerHostingJson, false);
 }
 
-QString MainServer::createRandomPassword() const
+// words are 4-9 letter, lowercase only dictionary entries; loaded once and cached for the process lifetime.
+static const QStringList& getPasswordWords()
 {
-    QString password;
-    QVector<char> specialChars = {'#', '?', '!', '@', '$', '%', '^', '&', '*', '-'};
-    auto specialCharPos = GlobalUtils::randInt(0, 7);
-    auto numberCharPos = GlobalUtils::randInt(0, 7);
-    while (numberCharPos == specialCharPos)
+    static QStringList words;
+    if (words.isEmpty())
     {
-        numberCharPos = GlobalUtils::randInt(0, 7);
-    }
-    bool smallLetter = false;
-    bool capitalLetter = false;
-    for (qint32 i = 0; i < 8; ++i)
-    {
-        if (i == specialCharPos)
+        QFile inputFile(":/system/password_words.txt");
+        if (inputFile.open(QIODevice::ReadOnly))
         {
-            password += specialChars[GlobalUtils::randInt(0, specialChars.length() - 1)];
-        }
-        else if (i == numberCharPos)
-        {
-            password += static_cast<char>(GlobalUtils::randInt('0', '9'));
-        }
-        else if (GlobalUtils::randInt(0, 1) == 1)
-        {
-            password += static_cast<char>(GlobalUtils::randInt('A', 'Z'));
-            capitalLetter = true;
-        }
-        else
-        {
-            password += static_cast<char>(GlobalUtils::randInt('a', 'z'));
-            smallLetter = true;
+            QTextStream in(&inputFile);
+            while (!in.atEnd())
+            {
+                QString line = in.readLine();
+                if (!line.isEmpty())
+                {
+                    words.append(line);
+                }
+            }
+            inputFile.close();
         }
     }
-    if (!smallLetter)
-    {
-        password += static_cast<char>(GlobalUtils::randInt('a', 'z'));
-    }
-    if (!capitalLetter)
-    {
-        password += static_cast<char>(GlobalUtils::randInt('A', 'Z'));
-    }
-    return password;
+    return words;
 }
 
-QSqlDatabase &MainServer::getDatabase()
+QString MainServer::createRandomPassword() const
 {
-    return *m_serverData;
+    // build a memorable passphrase out of random dictionary words instead of a random character soup.
+    const QStringList& words = getPasswordWords();
+    QString password;
+    if (words.size() < 8000)
+    {
+        CONSOLE_PRINT("Unable to load password word list. Falling back to an empty password.", GameConsole::eERROR);
+        Q_ASSERT(false);
+    }
+    else
+    {
+        qint32 wordCount = GlobalUtils::randInt(3, 4);
+        QStringList passwordWords;
+        for (qint32 i = 0; i < wordCount; ++i)
+        {
+            passwordWords.append(words[GlobalUtils::randInt(0, words.size() - 1)]);
+        }
+        password = passwordWords.join("-");
+        // replace one of the separating dashes with a random digit to add extra entropy
+        QVector<qint32> dashPositions;
+        for (qint32 i = 0; i < password.length(); ++i)
+        {
+            if (password[i] == QLatin1Char('-'))
+            {
+                dashPositions.append(i);
+            }
+        }
+        qint32 dashToReplace = dashPositions[GlobalUtils::randInt(0, dashPositions.size() - 1)];
+        password[dashToReplace] = static_cast<char>(GlobalUtils::randInt('0', '9'));
+    }
+    return password;
 }
 
 void MainServer::changeAccountPassword(qint64 socketId, const QJsonObject &objData)
@@ -1773,7 +2254,12 @@ QSqlQuery MainServer::getAccountInfo(QSqlDatabase &database, const QString &user
                SQL_MAILADRESS + ", " +
                SQL_MMR + ", " +
                SQL_VALIDPASSWORD + ", " +
-               SQL_LASTLOGIN +
+               SQL_LASTLOGIN + ", " +
+               SQL_TOTPSECRET + ", " +
+               SQL_TOTPSECRETFAILCOUNT + ", " +
+               SQL_TOTPSECRETFIRSTFAILTIME + ", " +
+               SQL_LOGINFAILCOUNT + ", " +
+               SQL_LOGINFIRSTFAILTIME +
                " from " + SQL_TABLE_PLAYERS +
                " WHERE " + SQL_USERNAME + " = ?;");
     query.addBindValue(username);
@@ -1875,6 +2361,8 @@ void MainServer::SuspendedSlaveInfo::serializeObject(QDataStream &stream) const
     auto obj = game.toJson();
     QJsonDocument doc(obj);
     Filesupport::writeByteArray(stream, doc.toJson(QJsonDocument::Compact));
+    stream << autoMatchId;
+    stream << autoMatchPlayers;
 }
 
 void MainServer::SuspendedSlaveInfo::deserializeObject(QDataStream &stream)
@@ -1889,4 +2377,14 @@ void MainServer::SuspendedSlaveInfo::deserializeObject(QDataStream &stream)
     QJsonDocument doc = QJsonDocument::fromJson(data);
     QJsonObject objData = doc.object();
     game.fromJson(objData);
+    if (version >= 2)
+    {
+        stream >> autoMatchId;
+        stream >> autoMatchPlayers;
+    }
+    else
+    {
+        autoMatchId = game.getAutoMatchId();
+        autoMatchPlayers = game.getAutoMatchPlayers();
+    }
 }

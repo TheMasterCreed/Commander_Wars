@@ -43,11 +43,11 @@ namespace oxygine
         {
             if (m_syncEvents)
             {
-                emit MemoryManagement::getInstance().sigSetAddColor(getSharedPtr<VStyleActor>(), color);
+                emit GameWindow::getWindow()->getRenderer().sigSetAddColor(getSharedPtr<VStyleActor>(), color);
             }
             else
             {
-                QMutexLocker lock(&m_updateActionMutex);
+                std::lock_guard<std::mutex> updateLocker(m_updateActionMutex);
                 UpdateInfo info;
                 info.parent = getSharedPtr<Actor>();
                 info.action = Actor::UpdateAction::SetAddColor;

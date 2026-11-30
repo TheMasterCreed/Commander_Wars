@@ -1,6 +1,7 @@
 #include "ui_reader/uifactory.h"
 
 #include <QtGlobal>
+#include <QTextStream>
 
 #include "resource_management/fontmanager.h"
 #include "resource_management/objectmanager.h"
@@ -33,7 +34,9 @@
 #include "objects/base/topbar.h"
 #include "objects/base/box9object.h"
 #include "objects/base/coloredbar.h"
+#include "objects/tableView/complextableview.h"
 #include "objects/minimap.h"
+#include "objects/qrcodeactor.h"
 #include "objects/boxterrainpalettepreview.h"
 
 #include "game/gamemap.h"
@@ -68,7 +71,9 @@ static const char* const itemIf = "if";
 static const char* const itemTopbar = "Topbar";
 static const char* const itemTabbedBox = "TabbedBox";
 static const char* const itemTab = "Tab";
+static const char* const itemComplexTableView = "ComplexTableView";
 static const char* const itemMinimap = "Minimap";
+static const char* const itemQrCode = "QrCode";
 static const char* const itemSlidingBox = "SlidingBox";
 static const char* const itemColoredBar = "ColoredBar";
 static const char* const itemBoxTerrainPalette = "BoxTerrainPalette";
@@ -77,6 +82,8 @@ static const char* const attrX = "x";
 static const char* const attrY = "y";
 static const char* const attrWidth = "width";
 static const char* const attrHeight = "height";
+static const char* const attrWidths = "widths";
+static const char* const attrHeader = "header";
 static const char* const attrSize = "size";
 static const char* const attrLabelWidth = "labelWidth";
 static const char* const attrTooltip = "tooltip";
@@ -133,8 +140,12 @@ static const char* const attrActiveResAnim = "activeResAnim";
 static const char* const attrTabs = "tabs";
 static const char* const attrTerrain = "terrain";
 static const char* const attrColorPicker = "colorPicker";
-static const char* const attrSliderWidth = "sliderwWdth";
+static const char* const attrSliderWidth = "sliderWidth";
 static const char* const attrSliderHeight = "sliderHeight";
+static const char* const attrPixelPerModule = "pixelPerModule";
+static const char* const attrQuietZoneModules = "quietZoneModules";
+static const char* const attrReadOnly = "readonly";
+static const char* const attrMultiline = "multiline";
 
 // normally i'm not a big fan of this but else the function table gets unreadable
 using namespace std::placeholders;
@@ -172,7 +183,9 @@ UiFactory::UiFactory()
     m_factoryItems.append({QString(itemColoredRect), std::bind(&UiFactory::createColoredRect, this, _1, _2, _3, _4, _5)});
     m_factoryItems.push_back({QString(itemTopbar), std::bind(&UiFactory::createTopbar, this, _1, _2, _3, _4, _5)});
     m_factoryItems.push_back({QString(itemTabbedBox), std::bind(&UiFactory::createTabbedBox, this, _1, _2, _3, _4, _5)});
+    m_factoryItems.push_back({QString(itemComplexTableView), std::bind(&UiFactory::createComplexTableView, this, _1, _2, _3, _4, _5)});
     m_factoryItems.push_back({QString(itemMinimap), std::bind(&UiFactory::createMinimap, this, _1, _2, _3, _4, _5)});
+    m_factoryItems.push_back({QString(itemQrCode), std::bind(&UiFactory::createQrCode, this, _1, _2, _3, _4, _5)});
     m_factoryItems.push_back({QString(itemSlidingBox), std::bind(&UiFactory::createSlidingBox, this, _1, _2, _3, _4, _5)});
     m_factoryItems.push_back({QString(itemColoredBar), std::bind(&UiFactory::createColoredBar, this, _1, _2, _3, _4, _5)});
     m_factoryItems.push_back({QString(itemBoxTerrainPalette), std::bind(&UiFactory::createBoxTerrainPalette, this, _1, _2, _3, _4, _5)});
@@ -208,11 +221,11 @@ void UiFactory::createUi(QString uiXml, CreatedGui* pMenu, oxygine::spActor root
         {
             if (QFile::exists(uiFile))
             {
-                QDomDocument document;
                 QFile file(uiFile);
                 if (file.open(QIODevice::ReadOnly))
                 {
                     bool success = false;
+                    QDomDocument document;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
                     auto result = document.setContent(&file);
                     bool loaded = static_cast<bool>(result);
@@ -227,78 +240,25 @@ void UiFactory::createUi(QString uiXml, CreatedGui* pMenu, oxygine::spActor root
 #endif
                     if (loaded)
                     {
-                        bool predefinedRoot = (root != nullptr);
-                        success = true;
-                        if (!predefinedRoot)
-                        {
-                            root = MemoryManagement::create<oxygine::Actor>();
-                        }
-                        auto rootElement = document.documentElement();
-
                         bool overwrite = false;
-                        QVariant value = QVariant(rootElement.attribute("overwrite"));
-                        if (value.typeId() == QMetaType::QString &&
-                            !value.isNull() &&
-                            rootElement.hasAttribute("overwrite"))
-                        {
-                            overwrite = value.toBool();
-                        }
-
-                        auto node = rootElement.firstChild();
-                        while (!node.isNull())
-                        {
-                            while (node.isComment())
-                            {
-                                node = node.nextSibling();
-                            }
-                            if (!node.isNull())
-                            {
-                                spPanel pPanel = std::dynamic_pointer_cast<Panel>(root);
-                                if (pPanel.get())
-                                {
-                                    success = loadPanelContent(node, pPanel, pMenu, 0);
-                                }
-                                else
-                                {
-                                    oxygine::spActor item;
-                                    success = createItem(root, node.toElement(), item, pMenu);
-                                }
-                                if (!success)
-                                {
-                                    CONSOLE_PRINT("Unknown item: " + node.toElement().nodeName() + " found. UI creation failed.", GameConsole::eERROR);
-                                }
-                                else
-                                {
-                                }
-                            }
-                            node = node.nextSibling();
-                        }
+                        success = createUiFromDocument(document, pMenu, root, overwrite);
                         if (success)
                         {
-                            if (!predefinedRoot)
+                            if (overwrite)
                             {
-                                pMenu->addFactoryUiItem(root);
-                                pMenu->addChild(root);
+                                break;
                             }
                         }
                         else
                         {
-                            CONSOLE_PRINT("Unable to load: " + uiFile, GameConsole::eERROR);
-                        }
-                        if (overwrite)
-                        {
-                            break;
+                            CONSOLE_PRINT("Unable to use: " + uiFile, GameConsole::eERROR);
                         }
                     }
                     else
                     {
-                        CONSOLE_PRINT("Unable to load: " + uiFile, GameConsole::eERROR);
+                        CONSOLE_PRINT("Failed to load: " + uiFile, GameConsole::eERROR);
                         CONSOLE_PRINT("Error: " + errorMessage + " at line " + QString::number(errorLine) + " at column " + QString::number(errorColumn), GameConsole::eERROR);
-                    }
-                    if (success)
-                    {
-                        break;
-                    }
+                    }                    
                 }
                 else
                 {
@@ -310,6 +270,92 @@ void UiFactory::createUi(QString uiXml, CreatedGui* pMenu, oxygine::spActor root
     }
 }
 
+void UiFactory::createUiFromString(const QString& uiXml, CreatedGui* pMenu, oxygine::spActor root)
+{
+    bool overwrite = false;
+    QDomDocument document;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    auto result = document.setContent(uiXml);
+    bool loaded = static_cast<bool>(result);
+    QString errorMessage = result.errorMessage;
+    qsizetype errorLine = result.errorLine;
+    qsizetype errorColumn = result.errorColumn;
+#else
+    QString errorMessage;
+    int errorLine = 0;
+    int errorColumn = 0;
+    bool loaded = document.setContent(uiXml, &errorMessage, &errorLine, &errorColumn);
+#endif
+    if (loaded)
+    {
+        createUiFromDocument(document, pMenu, root, overwrite);
+    }
+    else
+    {
+        CONSOLE_PRINT("Error: " + errorMessage + " at line " + QString::number(errorLine) + " at column " + QString::number(errorColumn), GameConsole::eERROR);
+    }
+}
+
+bool UiFactory::createUiFromDocument(QDomDocument & document, CreatedGui* pMenu, oxygine::spActor root, bool & overwrite)
+{
+    bool predefinedRoot = (root != nullptr);
+    bool success = true;
+    if (!predefinedRoot)
+    {
+        root = MemoryManagement::create<oxygine::Actor>();
+    }
+    auto rootElement = document.documentElement();
+
+    QVariant value = QVariant(rootElement.attribute("overwrite"));
+    if (value.typeId() == QMetaType::QString &&
+        !value.isNull() &&
+        rootElement.hasAttribute("overwrite"))
+    {
+        overwrite = value.toBool();
+    }
+    auto node = rootElement.firstChild();
+    while (!node.isNull())
+        {
+            while (node.isComment())
+            {
+                node = node.nextSibling();
+            }
+            if (!node.isNull())
+            {
+                spPanel pPanel = std::dynamic_pointer_cast<Panel>(root);
+                if (pPanel.get())
+                {
+                    success = loadPanelContent(node, pPanel, pMenu, 0);
+                }
+                else
+                {
+                    oxygine::spActor item;
+                    success = createItem(root, node.toElement(), item, pMenu);
+                }
+                if (!success)
+                {
+                    CONSOLE_PRINT("Unknown item: " + node.toElement().nodeName() + " found. UI creation failed.", GameConsole::eERROR);
+                }
+                else
+                {
+                }
+            }
+            node = node.nextSibling();
+        }
+    if (success)
+    {
+        if (!predefinedRoot)
+        {
+            pMenu->addFactoryUiItem(root);
+            pMenu->addChild(root);
+        }
+    }
+    else
+    {
+        CONSOLE_PRINT("Unable to load content. Xml is invalid", GameConsole::eERROR);
+    }
+    return success;
+}
 
 
 bool UiFactory::loop(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx)
@@ -333,6 +379,7 @@ bool UiFactory::loop(oxygine::spActor parent, QDomElement element, oxygine::spAc
                 if (loopItem.get() != nullptr && pPanel != nullptr)
                 {
                     pPanel->addItem(loopItem);
+                    updateMaxSizes();
                 }
             }
             node = node.nextSibling();
@@ -363,6 +410,7 @@ bool UiFactory::ifCondition(oxygine::spActor parent, QDomElement element, oxygin
                 if (loopItem.get() != nullptr && pPanel != nullptr)
                 {
                     pPanel->addItem(loopItem);
+                    updateMaxSizes();
                 }
             }
             node = node.nextSibling();
@@ -447,10 +495,12 @@ bool UiFactory::createLabel(oxygine::spActor parent, QDomElement element, oxygin
         QString tooltip = translate(getStringValue(getAttribute(childs, attrTooltip), id, loopIdx, pMenu));
         QString fontColor = getStringValue(getAttribute(childs, attrFontColor), id, loopIdx, pMenu);
         auto hAlign = getHAlignment(getAttribute(childs, attrHAlign), id, loopIdx, pMenu);
+        bool multiline = getBoolValue(getAttribute(childs, attrMultiline), id, loopIdx, pMenu, false);
         auto style = getStyle(getStringValue(getAttribute(childs, attrFont), id, loopIdx, pMenu),
                               fontColor,
                               getIntValue(getAttribute(childs, attrFontSize), id, loopIdx, pMenu, 24),
                               hAlign);
+        style.multiline = multiline;
         bool showBorder = getBoolValue(getAttribute(childs, attrShowBorder), id, loopIdx, pMenu, false);                              
         spLabel pLabel = MemoryManagement::create<Label>(width, showBorder);
         bool enabled = getBoolValue(getAttribute(childs, attrEnabled), id, loopIdx, pMenu, true);
@@ -754,6 +804,48 @@ bool UiFactory::createSprite(oxygine::spActor parent, QDomElement element, oxygi
     return success;
 }
 
+bool UiFactory::createComplexTableView(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx)
+{
+    auto childs = element.childNodes();
+    bool success = checkElements(childs, {attrX, attrY, attrWidths, attrHeader, attrHeight});
+    if (success)
+    {
+        QString id = getId(getStringValue(getAttribute(childs, attrId), "", loopIdx, pMenu));
+        qint32 x = getIntValue(getAttribute(childs, attrX), id, loopIdx, pMenu);
+        qint32 y = getIntValue(getAttribute(childs, attrY), id, loopIdx, pMenu);
+        qint32 height = getIntValue(getAttribute(childs, attrHeight), id, loopIdx, pMenu);
+        QVector<qint32> widths = getInt32ListValue(getAttribute(childs, attrWidths), id, loopIdx, pMenu);
+        QStringList header = getStringListValue(getAttribute(childs, attrHeader), id, loopIdx, pMenu);
+        bool enabled = getBoolValue(getAttribute(childs, attrEnabled), id, loopIdx, pMenu, true);
+        bool visible = getBoolValue(getAttribute(childs, attrVisible), id, loopIdx, pMenu, true);
+        QString onEventLine = getAttribute(childs, attrOnEvent);
+        if (widths.size() != header.size())
+        {
+            CONSOLE_PRINT("ComplexTableView widths and header must contain the same number of items.", GameConsole::eERROR);
+            return false;
+        }
+
+        spComplexTableView pTableView = MemoryManagement::create<ComplexTableView>(widths, header, height);
+        pTableView->setPosition(x, y);
+        pTableView->setObjectName(id);
+        pTableView->setEnabled(enabled);
+        pTableView->setVisible(visible);
+        if (!onEventLine.isEmpty())
+        {
+            ComplexTableView* pTableViewPtr = pTableView.get();
+            connect(pTableView.get(), &ComplexTableView::sigItemClicked, pMenu, [this, onEventLine, pTableViewPtr, id, loopIdx, pMenu]()
+            {
+                onEvent(onEventLine, pTableViewPtr->getCurrentItem(), id, loopIdx, pMenu);
+            }, Qt::QueuedConnection);
+        }
+        parent->addChild(pTableView);
+        item = pTableView;
+        m_lastCoordinates = QRect(x, y, pTableView->getScaledWidth(), pTableView->getScaledHeight());
+        updateMenuSize(pMenu);
+    }
+    return success;
+}
+
 bool UiFactory::createMinimap(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx)
 {
     auto childs = element.childNodes();
@@ -784,6 +876,39 @@ bool UiFactory::createMinimap(oxygine::spActor parent, QDomElement element, oxyg
         parent->addChild(pMinimap);
         item = pMinimap;
         m_lastCoordinates = QRect(x, y, 10, 10);
+        updateMenuSize(pMenu);
+    }
+    return success;
+}
+
+bool UiFactory::createQrCode(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx)
+{
+    auto childs = element.childNodes();
+    bool success = checkElements(childs, {attrX, attrY});
+    if (success)
+    {
+        QString id = getId(getStringValue(getAttribute(childs, attrId), "", loopIdx, pMenu));
+        QString content = getStringValue(getAttribute(childs, attrContent), id, loopIdx, pMenu);
+        qint32 x = getIntValue(getAttribute(childs, attrX), id, loopIdx, pMenu);
+        qint32 y = getIntValue(getAttribute(childs, attrY), id, loopIdx, pMenu);
+        qint32 pixelPerModule = getIntValue(getAttribute(childs, attrPixelPerModule), id, loopIdx, pMenu, 4);
+        qint32 quietZoneModules = getIntValue(getAttribute(childs, attrQuietZoneModules), id, loopIdx, pMenu, 4);
+        bool enabled = getBoolValue(getAttribute(childs, attrEnabled), id, loopIdx, pMenu, true);
+        bool visible = getBoolValue(getAttribute(childs, attrVisible), id, loopIdx, pMenu, true);
+        spQrCodeActor pQrCode = MemoryManagement::create<QrCodeActor>();
+        pQrCode->setPosition(x, y);
+        pQrCode->setVisible(visible);
+        pQrCode->setEnabled(enabled);
+        pQrCode->setPixelPerModule(pixelPerModule);
+        pQrCode->setQuietZoneModules(quietZoneModules);
+        pQrCode->setQrData(content);
+        if (!id.isEmpty())
+        {
+            pQrCode->setObjectName(id);
+        }
+        parent->addChild(pQrCode);
+        item = pQrCode;
+        m_lastCoordinates = QRect(x, y, pQrCode->getScaledWidth(), pQrCode->getScaledHeight());
         updateMenuSize(pMenu);
     }
     return success;
@@ -970,6 +1095,7 @@ QDomNode UiFactory::addItemNode(QDomNode & itemNode, spTopbar & pTopbar, qint32 
         if (!itemText.isEmpty() && !itemID.isEmpty())
         {
             pTopbar->addItem(itemText, itemID, groupId, itemTooltip);
+            updateMaxSizes();
         }
         itemNode = itemNode.nextSibling();
     }
@@ -1078,8 +1204,8 @@ QDomNode UiFactory::addTabNode(QDomNode & tabNode, spTabbedBox & pTabbedBox, Cre
 
             // Add child elements to the tab panel
             auto childNode = tabElement.firstChild();
-            qint32 maxWidth = 0;
-            qint32 maxHeight = 0;
+            m_maxWidth = 0;
+            m_maxHeight = 0;
             while (!childNode.isNull())
             {
                 while (childNode.isComment())
@@ -1100,30 +1226,23 @@ QDomNode UiFactory::addTabNode(QDomNode & tabNode, spTabbedBox & pTabbedBox, Cre
                         if (tabItem.get() != nullptr)
                         {
                             tabPanel->addItem(tabItem);
-                        }
-                        if (maxHeight < m_lastCoordinates.y() + m_lastCoordinates.height())
-                        {
-                            maxHeight = m_lastCoordinates.y() + m_lastCoordinates.height();
-                        }
-                        if (maxWidth < m_lastCoordinates.x() + m_lastCoordinates.width())
-                        {
-                            maxWidth = m_lastCoordinates.x() + m_lastCoordinates.width();
+                            updateMaxSizes();
                         }
                     }
                 }
                 childNode = childNode.nextSibling();
             }
-            if (maxHeight >= tabPanel->getScaledHeight() - 80)
+            if (m_maxHeight >= tabPanel->getScaledHeight() - 80)
             {
-                tabPanel->setContentHeigth(maxHeight + 40);
+                tabPanel->setContentHeigth(m_maxHeight + 80);
             }
             else
             {
                 tabPanel->setContentHeigth(tabPanel->getScaledHeight() - 80);
             }
-            if (maxWidth >= tabPanel->getScaledWidth() - 80)
+            if (m_maxWidth >= tabPanel->getScaledWidth() - 80)
             {
-                tabPanel->setContentWidth(maxWidth + 80);
+                tabPanel->setContentWidth(m_maxWidth + 80);
             }
             else
             {
@@ -1359,6 +1478,7 @@ bool UiFactory::createTextbox(oxygine::spActor parent, QDomElement element, oxyg
         QString value = getStringValue(getAttribute(childs, attrStartValue), id, loopIdx, pMenu);
         bool enabled = getBoolValue(getAttribute(childs, attrEnabled), id, loopIdx, pMenu, true);
         bool visible = getBoolValue(getAttribute(childs, attrVisible), id, loopIdx, pMenu, true);
+        bool readOnly = getBoolValue(getAttribute(childs, attrReadOnly), id, loopIdx, pMenu, false);
         spTextbox pTextbox = MemoryManagement::create<Textbox>(width, height);
         pTextbox->setPosition(x, y);
         pTextbox->setTooltipText(tooltip);
@@ -1369,6 +1489,7 @@ bool UiFactory::createTextbox(oxygine::spActor parent, QDomElement element, oxyg
         }
         pTextbox->setEnabled(enabled);
         pTextbox->setVisible(visible);
+        pTextbox->setReadonly(readOnly);
         connect(pTextbox.get(), &Textbox::sigTextChanged, pMenu, [this, onEventLine, id, loopIdx, pMenu](QString value)
         {
             onEvent(onEventLine, value, id, loopIdx, pMenu);
@@ -1568,8 +1689,8 @@ bool UiFactory::createPanel(oxygine::spActor parent, QDomElement element, oxygin
 bool UiFactory::loadPanelContent(QDomNode node, spPanel & pPanel, CreatedGui* pMenu, qint32 loopIdx, qint32 sliderWidth, qint32 sliderHeight)
 {
     bool success = true;
-    qint32 maxWidth = 0;
-    qint32 maxHeight = 0;
+    m_maxWidth = 0;
+    m_maxHeight = 0;
     while (!node.isNull())
     {
         while (node.isComment())
@@ -1583,30 +1704,23 @@ bool UiFactory::loadPanelContent(QDomNode node, spPanel & pPanel, CreatedGui* pM
             if (panelItem.get() != nullptr)
             {
                 pPanel->addItem(panelItem);
-            }
-            if (maxHeight < m_lastCoordinates.y() + m_lastCoordinates.height())
-            {
-                maxHeight = m_lastCoordinates.y() + m_lastCoordinates.height();
-            }
-            if (maxWidth < m_lastCoordinates.x() + m_lastCoordinates.width())
-            {
-                maxWidth = m_lastCoordinates.x() + m_lastCoordinates.width();
+                updateMaxSizes();
             }
         }
         node = node.nextSibling();
     }
     // restore last coordinates after iterating over child elements
-    if (maxHeight >= pPanel->getScaledHeight() - sliderHeight)
+    if (m_maxHeight >= pPanel->getScaledHeight() - sliderHeight)
     {
-        pPanel->setContentHeigth(maxHeight + sliderHeight);
+        pPanel->setContentHeigth(m_maxHeight + sliderHeight);
     }
     else
     {
         pPanel->setContentHeigth(pPanel->getScaledHeight() - sliderHeight);
     }
-    if (maxWidth >= pPanel->getScaledWidth() - sliderWidth)
+    if (m_maxWidth >= pPanel->getScaledWidth() - sliderWidth)
     {
-        pPanel->setContentWidth(maxWidth + sliderWidth);
+        pPanel->setContentWidth(m_maxWidth + sliderWidth);
     }
     else
     {
@@ -1744,6 +1858,7 @@ bool UiFactory::createDropDownMenuSprite(oxygine::spActor parent, QDomElement el
         qint32 x = getIntValue(getAttribute(childs, attrX), id, loopIdx, pMenu);
         qint32 y = getIntValue(getAttribute(childs, attrY), id, loopIdx, pMenu);
         qint32 width = getIntValue(getAttribute(childs, attrWidth), id, loopIdx, pMenu);
+        qint32 height = getIntValue(getAttribute(childs, attrHeight), id, loopIdx, pMenu, DropDownmenuBase::DEFAULT_HEIGHT);
         qint32 spriteSize = getIntValue(getAttribute(childs, attrSpriteSize), id, loopIdx, pMenu);
         QString tooltip = translate(getStringValue(getAttribute(childs, attrTooltip), id, loopIdx, pMenu));
         QString onEventLine = getAttribute(childs, attrOnEvent);
@@ -1796,7 +1911,7 @@ bool UiFactory::createDropDownMenuSprite(oxygine::spActor parent, QDomElement el
                 return ret;
             };
         }
-        else
+        else if (spriteCreator == "building")
         {
             BuildingSpriteManager* pBuildingSpriteManager = BuildingSpriteManager::getInstance();
             QStringList buildingIds = pBuildingSpriteManager->getLoadedBuildings();
@@ -1823,7 +1938,17 @@ bool UiFactory::createDropDownMenuSprite(oxygine::spActor parent, QDomElement el
                 return pRet;
             };
         }
-        spDropDownmenuSprite pDropDownmenu = MemoryManagement::create<DropDownmenuSprite>(width, items, creator, spriteSize);
+        else
+        {
+            creator = [this](QString id)
+            {
+                auto* pAnim = WikiDatabase::getInstance()->getGlobalResAnim(id);
+                auto pSprite = MemoryManagement::create<oxygine::Sprite>();
+                pSprite->setResAnim(pAnim);
+                return pSprite;
+            };
+        }
+        spDropDownmenuSprite pDropDownmenu = MemoryManagement::create<DropDownmenuSprite>(width, items, creator, spriteSize, true, height);
         pDropDownmenu->setPosition(x, y);
         pDropDownmenu->setTooltipText(tooltip);
         pDropDownmenu->setVisible(visible);
@@ -2530,5 +2655,17 @@ void UiFactory::updateMenuSize(CreatedGui* pMenu)
     if (pMenu->getHeight() < height)
     {
         pMenu->setHeight(height);
+    }
+}
+
+void UiFactory::updateMaxSizes()
+{
+    if (m_maxHeight < m_lastCoordinates.y() + m_lastCoordinates.height())
+    {
+        m_maxHeight = m_lastCoordinates.y() + m_lastCoordinates.height();
+    }
+    if (m_maxWidth < m_lastCoordinates.x() + m_lastCoordinates.width())
+    {
+        m_maxWidth = m_lastCoordinates.x() + m_lastCoordinates.width();
     }
 }

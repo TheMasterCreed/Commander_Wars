@@ -1186,6 +1186,16 @@ void GameRules::setMatchType(const QString & newMatchType)
     m_matchType = newMatchType;
 }
 
+bool GameRules::getAutoMatch() const
+{
+    return m_autoMatch;
+}
+
+void GameRules::setAutoMatch(bool value)
+{
+    m_autoMatch = value;
+}
+
 qint32 GameRules::getMaxPerkCount() const
 {
     return m_maxPerkCount;
@@ -1592,15 +1602,17 @@ void GameRules::serializeObject(QDataStream& pStream, bool forHash) const
     {
         pStream << m_multiplayerObserver;
         pStream << m_maxPerkCount;
-        if (Mainapp::getSlave())
+        if (Mainapp::getSlave() || m_autoMatch)
         {
             pStream << m_matchType;
+            pStream << m_autoMatch;
         }
         else
         {
             // don't save match type on clients
             QString dummy;
             pStream << dummy; 
+            pStream << false;
         }
         pStream << m_mapPalette;
     }
@@ -1621,6 +1633,7 @@ void GameRules::serializeObject(QDataStream& pStream, bool forHash) const
     pStream << m_gatewayHosting;
     pStream << m_coGlobalD2D;
     pStream << static_cast<qint32>(m_aiBehaviorMode);
+    m_Variables.serializeObject(pStream);
 }
 
 void GameRules::deserializeObject(QDataStream& pStream)
@@ -1953,6 +1966,10 @@ void GameRules::deserializer(QDataStream& pStream, bool)
     {
         pStream >> m_matchType;
     }
+    if (version > 34)
+    {
+        pStream >> m_autoMatch;
+    }
     if (version > 25)
     {
         pStream >> m_mapPalette;
@@ -1994,6 +2011,10 @@ void GameRules::deserializer(QDataStream& pStream, bool)
         qint32 aiBehaviorMode = static_cast<qint32>(GameEnums::AiBehavior_Standard);
         pStream >> aiBehaviorMode;
         setAiBehaviorMode(static_cast<GameEnums::AiBehavior>(aiBehaviorMode));
+    }
+    if (version > AI_BEHAVIOR_SERIALIZATION_VERSION)
+    {
+        m_Variables.deserializeObject(pStream);
     }
     CONSOLE_PRINT("Weather prediction for days after restoring " + QString::number(m_WeatherDays.size()), GameConsole::eDEBUG);
 }

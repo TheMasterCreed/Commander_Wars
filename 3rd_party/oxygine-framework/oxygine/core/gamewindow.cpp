@@ -12,7 +12,6 @@
 
 #include <QMouseEvent>
 #include <QTimerEvent>
-#include <QMutexLocker>
 #ifdef GRAPHICSUPPORT
 #include <QApplication>
 #include <QColorSpace>
@@ -28,7 +27,6 @@ namespace oxygine
     GameWindow* GameWindow::m_window(nullptr);
 
     GameWindow::GameWindow()
-        : m_timer(this)
     {
 #ifdef GRAPHICSUPPORT
         setObjectName("GameWindow");
@@ -55,12 +53,17 @@ namespace oxygine
         setFormat(newFormat);
 #endif
         m_window = this;
-        QObject::connect(this, &GameWindow::sigLoadSingleResAnim, this, &GameWindow::loadSingleResAnim, Qt::BlockingQueuedConnection);
+        QObject::connect(this, &GameWindow::sigLoadSingleResAnim, &m_renderer, &Renderer::loadSingleResAnim, Qt::BlockingQueuedConnection);
         QObject::connect(this, &GameWindow::sigLoadRessources, this, &GameWindow::loadRessources, Qt::QueuedConnection);
         QObject::connect(this, &GameWindow::sigQuit, this, &GameWindow::quit, Qt::QueuedConnection);
         QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &GameWindow::quitApp);
         QObject::connect(this, &GameWindow::sigShowKeyboard, this, &GameWindow::showKeyboard, Qt::QueuedConnection);
-        QObject::connect(&m_timer, &QTimer::timeout, this, qOverload<>(&GameWindow::update));
+        // event loop handling
+        connect(this, &GameWindow::sigMouseMoveEvent, &m_renderer, &Renderer::mouseMoveEvent, Qt::QueuedConnection);
+        connect(this, &GameWindow::sigWheelEvent, &m_renderer, &Renderer::wheelEvent, Qt::QueuedConnection);
+        connect(this, &GameWindow::sigMousePressEvent, &m_renderer, &Renderer::mousePressEvent, Qt::QueuedConnection);
+        connect(this, &GameWindow::sigMouseReleaseEvent, &m_renderer, &Renderer::mouseReleaseEvent, Qt::QueuedConnection);
+        
         // start debounce timer
         m_debounceTimer.leftDown.start();
         m_debounceTimer.rightDown.start();
@@ -73,8 +76,6 @@ namespace oxygine
     void GameWindow::shutdown()
     {
         QCoreApplication::processEvents(QEventLoop::ProcessEventsFlag::AllEvents, 5);
-        m_timerCycle = -1;
-        m_timer.stop();
         rsCache().reset();
         rsCache().setDriver(nullptr);
         MaterialCache::mc().release();
@@ -167,26 +168,18 @@ namespace oxygine
         }
     }
 
-    void GameWindow::loadResAnim(oxygine::spResAnim pAnim, QImage & image, qint32 columns, qint32 rows, float scaleFactor)
+    void GameWindow::loadResAnim(oxygine::spResAnim pAnim, QImage & image, qint32 columns, qint32 rows, float scaleFactor, bool clamp2Edge, quint32 linearFilter)
     {
         if (!m_shuttingDown && !m_noUi)
         {
-            if (isMainThread())
+            if (isRenderThread())
             {
-                loadSingleResAnim(pAnim, image, columns, rows, scaleFactor);
+                m_renderer.loadSingleResAnim(pAnim, image, columns, rows, scaleFactor, clamp2Edge, linearFilter);
             }
             else
             {
-                emit sigLoadSingleResAnim(pAnim, image, columns, rows, scaleFactor);
+                emit sigLoadSingleResAnim(pAnim, image, columns, rows, scaleFactor, clamp2Edge, linearFilter);
             }
-        }
-    }
-
-    void GameWindow::loadSingleResAnim(oxygine::spResAnim pAnim, QImage image, qint32 columns, qint32 rows, float scaleFactor)
-    {
-        if (pAnim.get() != nullptr && !m_noUi)
-        {
-            pAnim->init(image, columns, rows, scaleFactor);
         }
     }
 
@@ -239,13 +232,6 @@ namespace oxygine
             {
                 // do nothing
             }
-        }
-
-        if (!m_workerLaunched)
-        {
-            oxygine::Input* input = &oxygine::Input::getInstance();
-            input->sendPointerButtonEvent(oxygine::Stage::getStage(), b, event->position().x(), event->position().y(), 1.0f,
-                                          oxygine::TouchEvent::TOUCH_DOWN, input->getPointerMouse());
         }
         emit sigMousePressEvent(b, event->position().x(), event->position().y());
     }
@@ -300,33 +286,31 @@ namespace oxygine
                 // do nothing
             }
         }
-        if (!m_workerLaunched)
-        {
-            oxygine::Input* input = &oxygine::Input::getInstance();
-            input->sendPointerButtonEvent(oxygine::Stage::getStage(), b, event->position().x(), event->position().y(), 1.0f,
-                                          oxygine::TouchEvent::TOUCH_UP, input->getPointerMouse());
-        }
         emit sigMouseReleaseEvent(b, event->position().x(), event->position().y());
     }
 
     void GameWindow::wheelEvent(QWheelEvent *event)
     {
-        if (!m_workerLaunched)
-        {
-            oxygine::Input* input = &oxygine::Input::getInstance();
-            input->sendPointerWheelEvent(oxygine::Stage::getStage(), QPoint(event->angleDelta().x(), event->angleDelta().y()), input->getPointerMouse());
-        }
         emit sigWheelEvent(event->angleDelta().x(), event->angleDelta().y());
     }
 
     void GameWindow::mouseMoveEvent(QMouseEvent *event)
     {
-        if (!m_workerLaunched)
-        {
-            oxygine::Input* input = &oxygine::Input::getInstance();
-            input->sendPointerMotionEvent(oxygine::Stage::getStage(), event->position().x(), event->position().y(), 1.0f, input->getPointerMouse());
-        }
         emit sigMouseMoveEvent(event->position().x(), event->position().y());
+    }
+
+    bool GameWindow::isConsoleTouchEvent(QList<QTouchEvent::TouchPoint> & touchPoints)
+    {
+        constexpr qint32 RECT_SIZE = 150;
+        const QTouchEvent::TouchPoint &touchPoint0 = touchPoints.first();
+        const QTouchEvent::TouchPoint &touchPoint1 = touchPoints.last();
+        auto & stage = oxygine::Stage::getStage();
+        if (touchPoint0.position().x() < RECT_SIZE && touchPoint0.position().y() < RECT_SIZE &&
+            touchPoint1.position().x() > stage->getWidth() - RECT_SIZE && touchPoint1.position().y() > stage->getHeight() - RECT_SIZE)
+        {
+            return true;
+        }
+        return false;
     }
 
     void GameWindow::touchEvent(QTouchEvent *event)
@@ -336,18 +320,17 @@ namespace oxygine
         {
         case QEvent::TouchBegin:
         {
+            m_longPress = true;
             if (touchPoints.count() == 1)
             {
                 const QTouchEvent::TouchPoint &touchPoint0 = touchPoints.first();
-                if (!m_workerLaunched)
-                {
-                    oxygine::Input* input = &oxygine::Input::getInstance();
-                    input->sendPointerButtonEvent(oxygine::Stage::getStage(), MouseButton_Left, touchPoint0.position().x(), touchPoint0.position().y(), 1.0f,
-                                                  oxygine::TouchEvent::TOUCH_DOWN, input->getPointerMouse());
-                }
                 emit sigMousePressEvent(MouseButton_Left, touchPoint0.position().x(), touchPoint0.position().y());
                 m_longPressSent = false;
                 m_touchMousePressSent = true;
+            }
+            else if (isConsoleTouchEvent(touchPoints))
+            {
+                m_consolePress = true;
             }
         }
         case QEvent::TouchUpdate:
@@ -359,31 +342,25 @@ namespace oxygine
                 if (sameTouchpoint(touchPoint0.pressPosition(), touchPoint0.position()) &&
                     touchPoint0.timeHeld() >= 0.5)
                 {
-                    if (!m_workerLaunched)
-                    {
-                        oxygine::Input* input = &oxygine::Input::getInstance();
-                        input->sendPointerButtonEvent(oxygine::Stage::getStage(), MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y(), 1.0f,
-                                                      oxygine::TouchEvent::TOUCH_DOWN, input->getPointerMouse());
-                    }
                     emit sigMousePressEvent(MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y());
-                    if (!m_workerLaunched)
-                    {
-                        oxygine::Input* input = &oxygine::Input::getInstance();
-                        input->sendPointerButtonEvent(oxygine::Stage::getStage(), MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y(), 1.0f,
-                                                      oxygine::TouchEvent::TOUCH_UP, input->getPointerMouse());
-                    }
                     emit sigMouseReleaseEvent(MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y());
                     m_longPressSent = true;
                 }
                 else
                 {
-                    if (!m_workerLaunched)
-                    {
-                        oxygine::Input* input = &oxygine::Input::getInstance();
-                        input->sendPointerMotionEvent(oxygine::Stage::getStage(), touchPoint0.position().x(), touchPoint0.position().y(), 1.0f, input->getPointerMouse());
-                    }
                     emit sigMouseMoveEvent(touchPoint0.position().x(), touchPoint0.position().y());
                 }
+            }
+            else if (isConsoleTouchEvent(touchPoints))
+            {
+                const QTouchEvent::TouchPoint &touchPoint0 = touchPoints.first();
+                const QTouchEvent::TouchPoint &touchPoint1 = touchPoints.last();
+                if (sameTouchpoint(touchPoint0.pressPosition(), touchPoint0.position()) &&
+                    touchPoint0.timeHeld() >= 0.5 && sameTouchpoint(touchPoint1.pressPosition(), touchPoint1.position()) &&
+                    touchPoint1.timeHeld() >= 0.5)
+                {
+                    m_longPress = true;
+                }                
             }
             break;
         }
@@ -396,35 +373,23 @@ namespace oxygine
                 {
                     if (touchPoint0.timeHeld() >= 0.5)
                     {
-                        if (!m_workerLaunched)
-                        {
-                            oxygine::Input* input = &oxygine::Input::getInstance();
-                            input->sendPointerButtonEvent(oxygine::Stage::getStage(), MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y(), 1.0f,
-                                                          oxygine::TouchEvent::TOUCH_UP, input->getPointerMouse());
-                        }
-                        emit sigMousePressEvent(MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y());
-                        if (!m_workerLaunched)
-                        {
-                            oxygine::Input* input = &oxygine::Input::getInstance();
-                            input->sendPointerButtonEvent(oxygine::Stage::getStage(), MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y(), 1.0f,
-                                                          oxygine::TouchEvent::TOUCH_UP, input->getPointerMouse());
-                        }
+                        emit sigMousePressEvent(MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y());                        
                         emit sigMouseReleaseEvent(MouseButton_Right, touchPoint0.position().x(), touchPoint0.position().y());
                         m_longPressSent = true;
                     }
                 }
             }
+            else if (m_consolePress && m_longPress && isConsoleTouchEvent(touchPoints))
+            {
+                emit GameConsole::getInstance()->sigToggleView();            
+            }
             if (m_touchMousePressSent && !m_longPressSent)
             {
                 const QTouchEvent::TouchPoint &touchPoint0 = touchPoints.first();
-                if (!m_workerLaunched)
-                {
-                    oxygine::Input* input = &oxygine::Input::getInstance();
-                    input->sendPointerButtonEvent(oxygine::Stage::getStage(), MouseButton_Left, touchPoint0.position().x(), touchPoint0.position().y(), 1.0f,
-                                                  oxygine::TouchEvent::TOUCH_UP, input->getPointerMouse());
-                }
                 emit sigMouseReleaseEvent(MouseButton_Left, touchPoint0.position().x(), touchPoint0.position().y());
             }
+            m_longPress = false;
+            m_consolePress = false;
             m_touchMousePressSent = false;
             m_longPressSent = false;
             m_lastZoomValue = 1.0f;
@@ -442,11 +407,6 @@ namespace oxygine
     QThread * GameWindow::getMainThread() const
     {
         return m_pMainThread;
-    }
-
-    void GameWindow::setTimerCycle(qint32 newTimerCycle)
-    {
-        m_timerCycle = newTimerCycle;
     }
 
     void GameWindow::handleZoomGesture(QList<QTouchEvent::TouchPoint> & touchPoints)
@@ -481,16 +441,6 @@ namespace oxygine
     bool GameWindow::getShuttingDown() const
     {
         return m_shuttingDown;
-    }
-
-    qint32 GameWindow::getTimerCycle() const
-    {
-        return m_timerCycle;
-    }
-
-    GameWindow* GameWindow::getWindow()
-    {
-        return m_window;
     }
 
     bool GameWindow::isEvenScale(qint32 width1, qint32 width2)

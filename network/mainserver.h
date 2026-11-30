@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QSqlDatabase>
 #include <QProcess>
+#include <QJsonArray>
+#include <QHash>
 
 #include "network/tcpserver.h"
 #include "network/networkgamedata.h"
@@ -13,6 +15,7 @@
 #include "network/mapfileserver.h"
 #include "network/replayrecordfileserver.h"
 #include "network/gatewayserver.h"
+#include "network/twoFactorAuthenticatorServer.h"
 
 #include "coreengine/fileserializable.h"
 
@@ -48,6 +51,8 @@ class MainServer final : public QObject, public FileSerializable
         bool relaunched{false};
         bool runningGame{false};
         QString currentPlayer;
+        QString autoMatchId;
+        QStringList autoMatchPlayers;
         QVector<quint64> pendingSockets;
         QString savefile;
         NetworkGameData game;
@@ -68,7 +73,7 @@ class MainServer final : public QObject, public FileSerializable
          */
         virtual qint32 getVersion() const override
         {
-            return 1;
+            return 2;
         }
     };
 
@@ -79,6 +84,11 @@ public:
     static const char* const SQL_MAILADRESS;
     static const char* const SQL_VALIDPASSWORD;
     static const char* const SQL_LASTLOGIN;
+    static const char* const SQL_TOTPSECRET;
+    static const char* const SQL_TOTPSECRETFAILCOUNT;
+    static const char* const SQL_TOTPSECRETFIRSTFAILTIME;
+    static const char* const SQL_LOGINFAILCOUNT;
+    static const char* const SQL_LOGINFIRSTFAILTIME;
     static const char* const SQL_TABLE_PLAYERDATA;
     static const char* const SQL_COID;
     static const char* const SQL_GAMESMADE;
@@ -125,7 +135,7 @@ public:
         spNetworkGame game;
         QString slaveName;
     };
-
+   
     static MainServer* getInstance();
     static bool exists();
     static void initDatabase();
@@ -141,7 +151,12 @@ public:
      * @brief getDatabase
      * @return
      */
-    QSqlDatabase & getDatabase();
+    QSqlDatabase & getDatabase()
+    {
+        return *m_serverData;
+    }
+    void createMatchData(const QString &match);
+    QString getAuthenticatedUsername(quint64 socketId) const;
     /**
      * @brief sqlQueryFailed
      * @param query
@@ -223,6 +238,23 @@ public:
     void setUuidForGame(NetworkGameData & game);
     quint64 getNextSlaveGameIterator();
     void addGame(spInternNetworkGame & game);
+
+    /**
+     * @brief getAccountInfo
+     * @param username
+     * @param success
+     * @return
+     */
+    static QSqlQuery getAccountInfo(QSqlDatabase & database, const QString & username, bool & success);
+    static bool isValidEmailAdress(const QString emailAdress);
+    static bool isValidPassword(const QString password);
+    /**
+     * @brief resetAccountPassword
+     * @param socketId
+     * @param doc
+     */
+    void resetAccountPassword(qint64 socketId, const QJsonObject & objData);
+
 signals:
     void sigRemoveGame(NetworkGame* pGame);
     void sigStartRemoteGame(QString initScript, QString id);
@@ -313,12 +345,7 @@ private:
      * @param id
      */
     void spawnSlaveGame(QDataStream & stream, quint64 socketID, QByteArray& data, QString configuration = "", QString id = "");
-    /**
-     * @brief validHostRequest checks if all requested mods are installed on the server
-     * @param mods
-     * @return
-     */
-    bool validHostRequest(QStringList mods);
+    bool validHostRequest(const QStringList & mods, QStringList & unsupportedMods, QJsonArray & modInfos);
     /**
      * @brief joinSlaveGame request of a client to join a specific slave game
      * @param socketID
@@ -333,6 +360,7 @@ private:
      * @return
      */
     bool tryJoinSuspendedGame(quint64 socketID, const QString & slave, QVector<SuspendedSlaveInfo> & games);
+    bool isAutoMatchVisibleToUser(const NetworkGameData &game, quint64 socketID) const;
     /**
      * @brief spawnSlave starts a new slave game on the server
      * @param initScript
@@ -415,6 +443,10 @@ private:
      * @param objData
      */
     void onRequestServerAutoMatchInfo(quint64 socketID, const QJsonObject & objData);
+    void onRequestAutoMatchSignUp(quint64 socketID, const QJsonObject &objData);
+    void onRequestAutoMatchWithdraw(quint64 socketID, const QJsonObject &objData);
+    void sendAutoMatchActionResult(quint64 socketID, const QString &matchId, bool success,
+                                   const QString &message);
     void onRequestPlayersFromServer(quint64 socketID, const QJsonObject & objData);
     /**
      * @brief parseSlaveAddressOptions
@@ -440,11 +472,6 @@ private:
      */
     void loginToAccount(qint64 socketId, const QJsonObject & objData);
     /**
-     * @brief createMatchData
-     * @param match
-     */
-    void createMatchData(const QString & match);
-    /**
      * @brief checkPassword
      * @param database
      * @param username
@@ -453,11 +480,13 @@ private:
      */
     static GameEnums::LoginError checkPassword(QSqlDatabase & database, const QString & username, const QByteArray & password);
     /**
-     * @brief resetAccountPassword
-     * @param socketId
-     * @param doc
+     * @brief checkPassword
+     * @param database
+     * @param accountInfo
      */
-    void resetAccountPassword(qint64 socketId, const QJsonObject & objData);
+    static void handleLoginFailed(QSqlDatabase & database, QSqlQuery & accountInfo);
+    static void resetLoginAttempts(QSqlDatabase &database, QSqlQuery &accountInfo);
+    static bool isLoginAllowed(QSqlDatabase &database, QSqlQuery &accountInfo);
     /**
      * @brief changeAccountPassword
      * @param socketId
@@ -465,13 +494,6 @@ private:
      * @param action
      */
     void changeAccountPassword(qint64 socketId, const QJsonObject & objData);
-    /**
-     * @brief getAccountInfo
-     * @param username
-     * @param success
-     * @return
-     */
-    static QSqlQuery getAccountInfo(QSqlDatabase & database, const QString & username, bool & success);
     /**
      * @brief sendMail
      * @param message
@@ -491,6 +513,8 @@ private:
     explicit MainServer();
     static spMainServer m_pInstance;
     InternNetworkGame * getInternGame(const QString & slaveName, qint32 * index = nullptr);
+    void informHostAboutFailedLaunch(const NetworkGame & game);
+    void resetFailedRelaunch(QVector<SuspendedSlaveInfo> & games, const QString & slaveName, QVector<quint64> & waitingSockets);
 private:
     /**
      *  TCP-Server used for clients to connect to the server
@@ -542,10 +566,12 @@ private:
      * @brief m_freeAddresses addresses of slaves that have been used and are now free again
      */
     QVector<SlaveAddress> m_freeAddresses;
+    QHash<quint64, QString> m_authenticatedUsers;
 
     MatchMakingCoordinator m_matchMakingCoordinator;
     MapFileServer m_mapFileServer;
     ReplayRecordFileserver m_replayRecordFileserver;
+    TwoFactorAuthenticatorServer m_twoFactorAuthenticatorServer;
     /**
      * @brief m_serverData
      */

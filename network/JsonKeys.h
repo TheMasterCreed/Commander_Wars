@@ -38,6 +38,11 @@ namespace JsonKeys
     const char* const JSONKEY_USERNAME = "username";
     const char* const JSONKEY_ONLINEINFO = "onlineInfo";
     const char* const JSONKEY_ACCOUNT_ERROR = "accountError";
+    const char* const JSONKEY_TOTPCODE = "totpCode";
+    const char* const JSONKEY_TOTPSECRET = "totpSecret";
+    const char* const JSONKEY_TOTPURL = "totpUrl";
+    const char* const JSONKEY_NEWPASSWORD = "newPassword";
+    const char* const JSONKEY_HAS2FA = "has2fa";
     const char* const JSONKEY_USERNAMES = "usernames";
     const char* const JSONKEY_DISCONNECTREASON = "disconnectReason";
     const char* const JSONKEY_WINNERINFO = "winnerInfo";
@@ -71,6 +76,8 @@ namespace JsonKeys
     const char* const JSONKEY_SIGNEDUP = "signedUp";
     const char* const JSONKEY_PLAYERID = "playerId";
     const char* const JSONKEY_SIGNUPCHANGEALLOWED = "signUpChangeAllowed";
+    const char* const JSONKEY_AUTOMATCHSTATE = "autoMatchState";
+    const char* const JSONKEY_AUTOMATCHPLAYERS = "autoMatchPlayers";
     const char* const JSONKEY_MMR = "mmr";
     const char* const JSONKEY_RESULT = "result";
     const char* const JSONKEY_REPLAYFILE = "replayFile";
@@ -109,6 +116,8 @@ namespace JsonKeys
     const char* const JSONKEY_MODNAME = "modName";
     const char* const JSONKEY_MODINFOS = "modInfos";
     const char* const JSONKEY_MODVERSION = "modVersion";
+    const char* const JSONKEY_MODHASH = "modHash";
+    const char* const JSONKEY_UNSUPPORTEDMODS = "unsupportedMods";
 
     // bracket graph data
     const char* const JSONKEY_BRACKETGRAPHINFO = "bracketGraphInfo";

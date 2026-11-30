@@ -56,12 +56,12 @@ namespace oxygine
     {
         std::vector<UpdateInfo> updateActions;
         {
-            QMutexLocker updateLocker(&m_updateActionMutex);
+            std::lock_guard<std::mutex> updateLocker(m_updateActionMutex);
             updateActions.swap(m_updateActions);
         }
         for (auto & item : updateActions)
         {
-            QMutexLocker updateLocker(&m_updateActionMutex);
+            std::lock_guard<std::mutex> updateLocker(m_updateActionMutex);
             switch (item.action)
             {
                 case UpdateAction::RestartAllTweens:
@@ -188,9 +188,11 @@ namespace oxygine
     {
 #ifdef GRAPHICSUPPORT
         // Headless mode has no render pass to drain deferred updates.
-        return !GameWindow::getWindow()->isMainThread() &&
-               !GameWindow::getWindow()->renderingPaused() &&
-               !GameWindow::getWindow()->getNoUi() &&
+        auto* window = GameWindow::getWindow();
+        return window != nullptr &&
+               !window->isRenderThread() &&
+               !window->renderingPaused() &&
+               !window->getNoUi() &&
                !notInSharedUse() &&
                !isDetachedForThreading();
 #else
@@ -561,7 +563,7 @@ namespace oxygine
             {
                 if (requiresThreadChange())
                 {
-                    emit MemoryManagement::getInstance().sigSetPriority(getSharedPtr<Actor>(), zorder);
+                    emit GameWindow::getWindow()->getRenderer().sigSetPriority(getSharedPtr<Actor>(), zorder);
                 }
                 else
                 {
@@ -753,7 +755,7 @@ namespace oxygine
         {
             if (requiresThreadChange())
             {
-                emit MemoryManagement::getInstance().sigRestartAllTweens(getSharedPtr<Actor>());
+                emit GameWindow::getWindow()->getRenderer().sigRestartAllTweens(getSharedPtr<Actor>());
             }
             else
             {
@@ -796,7 +798,7 @@ namespace oxygine
         {
             if (requiresThreadChange())
             {
-                emit MemoryManagement::getInstance().sigSyncAllTweens(getSharedPtr<Actor>(), syncTime);
+                emit GameWindow::getWindow()->getRenderer().sigSyncAllTweens(getSharedPtr<Actor>(), syncTime);
             }
             else
             {
@@ -1020,7 +1022,7 @@ namespace oxygine
             {
                 if (requiresThreadChange() || actor->requiresThreadChange())
                 {
-                    emit MemoryManagement::getInstance().sigAddChild(getSharedPtr<Actor>(), actor);
+                    emit GameWindow::getWindow()->getRenderer().sigAddChild(getSharedPtr<Actor>(), actor);
                 }
                 else
                 {
@@ -1073,7 +1075,7 @@ namespace oxygine
         {
             if (requiresThreadChange() || actor->requiresThreadChange())
             {
-                emit MemoryManagement::getInstance().sigRemoveChild(getSharedPtr<Actor>(), actor);
+                emit GameWindow::getWindow()->getRenderer().sigRemoveChild(getSharedPtr<Actor>(), actor);
             }
             else
             {
@@ -1142,7 +1144,7 @@ namespace oxygine
         {
             if (requiresThreadChange())
             {
-                emit MemoryManagement::getInstance().sigRemoveChildren(getSharedPtr<Actor>());
+                emit GameWindow::getWindow()->getRenderer().sigRemoveChildren(getSharedPtr<Actor>());
             }
             else
             {
@@ -1187,7 +1189,7 @@ namespace oxygine
         {
             if (requiresThreadChange())
             {
-                emit MemoryManagement::getInstance().sigDetach(getSharedPtr<Actor>());
+                emit GameWindow::getWindow()->getRenderer().sigDetach(getSharedPtr<Actor>());
             }
             else
             {
@@ -1231,7 +1233,7 @@ namespace oxygine
         {
             if (requiresThreadChange())
             {
-                emit MemoryManagement::getInstance().sigDetachAndRemove(getSharedPtr<Actor>());
+                emit GameWindow::getWindow()->getRenderer().sigDetachAndRemove(getSharedPtr<Actor>());
             }
             else
             {
@@ -1272,7 +1274,7 @@ namespace oxygine
     {
 #ifdef GRAPHICSUPPORT
         m_internalUpdateRunning = true;
-        Q_ASSERT(oxygine::GameWindow::getWindow()->isMainThread());
+        Q_ASSERT(oxygine::GameWindow::getWindow()->isRenderThread());
         auto iter = m_tweens.begin();
         while (iter != m_tweens.end())
         {
@@ -1436,7 +1438,7 @@ namespace oxygine
             {
                 if (requiresThreadChange())
                 {
-                    emit MemoryManagement::getInstance().sigAddTween(getSharedPtr<Actor>(), tween);
+                    emit GameWindow::getWindow()->getRenderer().sigAddTween(getSharedPtr<Actor>(), tween);
                 }
                 else
                 {
@@ -1486,7 +1488,7 @@ namespace oxygine
             {
                 if (requiresThreadChange())
                 {
-                    emit MemoryManagement::getInstance().sigRemoveTween(getSharedPtr<Actor>(), pTween);
+                    emit GameWindow::getWindow()->getRenderer().sigRemoveTween(getSharedPtr<Actor>(), pTween);
                 }
                 else
                 {
@@ -1541,7 +1543,7 @@ namespace oxygine
         {
             if (requiresThreadChange())
             {
-                emit MemoryManagement::getInstance().sigRemoveTweens(getSharedPtr<Actor>());
+                emit GameWindow::getWindow()->getRenderer().sigRemoveTweens(getSharedPtr<Actor>());
             }
             else
             {

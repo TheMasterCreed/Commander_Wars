@@ -353,54 +353,54 @@
         <file>maps/advance_wars_2_campaign.camp/Toy Box.map</file>
         <file>maps/advance_wars_2_campaign.camp/two week test.js</file>
         <file>maps/advance_wars_2_campaign.camp/Two Week Test.map</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/a_single_life_isabell.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_airport.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_base.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_beach.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_bunker_closed.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_bunker_open.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_camp_night_outside.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_desert.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_desert_rock.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_dust_general.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_dust_road.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_factory.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flower_field.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flowers.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flowers2.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flowers3.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_forest_dust.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_forest_night.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_glorious_tent_inside.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_great_owl.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_great_owl_out.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_high_tech_base.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ids.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ids_clones.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ids_family.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_isabella.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_lin.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_missile_impact.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_mountain.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_general.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_night.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_road.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_ruins.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_parking_lot.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_road_night.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ruins_dust_general.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ruins_night.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_snow.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_snow_mountain.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_tech_labor.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_tent_inside.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_town.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_wasteland.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/brenners_death.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_meteors.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_ruins.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_will.png</file>
-        <file>maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_world.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/a_single_life_isabell.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_airport.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_base.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_beach.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_bunker_closed.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_bunker_open.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_camp_night_outside.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_desert.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_desert_rock.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_dust_general.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_dust_road.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_factory.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flower_field.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flowers.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flowers2.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_flowers3.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_forest_dust.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_forest_night.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_glorious_tent_inside.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_great_owl.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_great_owl_out.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_high_tech_base.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ids.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ids_clones.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ids_family.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_isabella.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_lin.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_missile_impact.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_mountain.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_general.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_night.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_road.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_normal_ruins.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_parking_lot.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_road_night.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ruins_dust_general.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_ruins_night.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_snow.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_snow_mountain.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_tech_labor.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_tent_inside.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_town.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/bg_wasteland.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/brenners_death.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_meteors.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_ruins.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_will.png</file>
+        <file compress="0">maps/advance_wars_day_of_ruin_campaign.camp/cutscenes/intro_world.png</file>
         <file>maps/advance_wars_day_of_ruin_campaign.camp/A Hero's Farewell.map</file>
         <file>maps/advance_wars_day_of_ruin_campaign.camp/A Kind of Home.map</file>
         <file>maps/advance_wars_day_of_ruin_campaign.camp/A new Threat.map</file>
@@ -463,56 +463,56 @@
         <file>maps/advance_wars_dual_strike_campaign/The New Black.map</file>
         <file>maps/advance_wars_dual_strike_campaign/The Ocean Blue.map</file>
         <file>maps/advance_wars_dual_strike_campaign/Victory or Death!.map</file>
-        <file>maps/AWBW Global League/1vs1 Ardennes.map</file>
-        <file>maps/AWBW Global League/1vs1 Feishui.map</file>
-        <file>maps/AWBW Global League/1vs1 Issus.map</file>
-        <file>maps/AWBW Global League/1vs1 Marengo.map</file>
-        <file>maps/AWBW Global League/1vs1 Normandie.map</file>
-        <file>maps/AWBW Global League/1vs1 Somme.map</file>
-        <file>maps/AWBW Global League/1vs1 Stalingard.map</file>
-        <file>maps/AWBW Global League/Bandit Revolution.map</file>
-        <file>maps/AWBW Global League/Beach Nation Vacation.map</file>
-        <file>maps/AWBW Global League/Blood on my Hands.map</file>
-        <file>maps/AWBW Global League/Bring M.map</file>
-        <file>maps/AWBW Global League/Brush With Death.map</file>
-        <file>maps/AWBW Global League/Caustic Finale.map</file>
-        <file>maps/AWBW Global League/Chaos Theory.map</file>
-        <file>maps/AWBW Global League/Crossfire-Ring of Forest.map</file>
-        <file>maps/AWBW Global League/Cycles of Gehenna.map</file>
-        <file>maps/AWBW Global League/Dancing chap.map</file>
-        <file>maps/AWBW Global League/Desert Tomb.map</file>
-        <file>maps/AWBW Global League/Donu and Deca.map</file>
-        <file>maps/AWBW Global League/First Step Into Fog.map</file>
-        <file>maps/AWBW Global League/Flow Futuristic.map</file>
-        <file>maps/AWBW Global League/From Wharf to Wilds.map</file>
-        <file>maps/AWBW Global League/Gehenna Recycled.map</file>
-        <file>maps/AWBW Global League/Heist Miser's Prized Tires.map</file>
-        <file>maps/AWBW Global League/Hephaestus.map</file>
-        <file>maps/AWBW Global League/Highway To Hell.map</file>
-        <file>maps/AWBW Global League/Icebound.map</file>
-        <file>maps/AWBW Global League/Jaw of Tyrants.map</file>
-        <file>maps/AWBW Global League/Lacrimosa.map</file>
-        <file>maps/AWBW Global League/Last Sword.map</file>
-        <file>maps/AWBW Global League/Love Supremacies.map</file>
-        <file>maps/AWBW Global League/Mists of Avelon.map</file>
-        <file>maps/AWBW Global League/Misty.map</file>
-        <file>maps/AWBW Global League/Raptus Regaliter.map</file>
-        <file>maps/AWBW Global League/Reforming.map</file>
-        <file>maps/AWBW Global League/Resourceful.map</file>
-        <file>maps/AWBW Global League/Roll For Initiative.map</file>
-        <file>maps/AWBW Global League/Sand Dream.map</file>
-        <file>maps/AWBW Global League/Scorpion Operation.map</file>
-        <file>maps/AWBW Global League/Shadow Drifter.map</file>
-        <file>maps/AWBW Global League/Shadows chase you endlessly.map</file>
-        <file>maps/AWBW Global League/Splintered.map</file>
-        <file>maps/AWBW Global League/String Theory.map</file>
-        <file>maps/AWBW Global League/Tertiary Star.map</file>
-        <file>maps/AWBW Global League/The Michigan Maneuver.map</file>
-        <file>maps/AWBW Global League/The Rd to Dark.map</file>
-        <file>maps/AWBW Global League/Titans Rise.map</file>
-        <file>maps/AWBW Global League/Truth Is.map</file>
-        <file>maps/AWBW Global League/Unstable Fusion.map</file>
-        <file>maps/commander_wars.camp/alphaLand.png</file>
+        <file>maps/AWBW_Global_League/1vs1 Ardennes.map</file>
+        <file>maps/AWBW_Global_League/1vs1 Feishui.map</file>
+        <file>maps/AWBW_Global_League/1vs1 Issus.map</file>
+        <file>maps/AWBW_Global_League/1vs1 Marengo.map</file>
+        <file>maps/AWBW_Global_League/1vs1 Normandie.map</file>
+        <file>maps/AWBW_Global_League/1vs1 Somme.map</file>
+        <file>maps/AWBW_Global_League/1vs1 Stalingard.map</file>
+        <file>maps/AWBW_Global_League/Bandit Revolution.map</file>
+        <file>maps/AWBW_Global_League/Beach Nation Vacation.map</file>
+        <file>maps/AWBW_Global_League/Blood on my Hands.map</file>
+        <file>maps/AWBW_Global_League/Bring M.map</file>
+        <file>maps/AWBW_Global_League/Brush With Death.map</file>
+        <file>maps/AWBW_Global_League/Caustic Finale.map</file>
+        <file>maps/AWBW_Global_League/Chaos Theory.map</file>
+        <file>maps/AWBW_Global_League/Crossfire-Ring of Forest.map</file>
+        <file>maps/AWBW_Global_League/Cycles of Gehenna.map</file>
+        <file>maps/AWBW_Global_League/Dancing chap.map</file>
+        <file>maps/AWBW_Global_League/Desert Tomb.map</file>
+        <file>maps/AWBW_Global_League/Donu and Deca.map</file>
+        <file>maps/AWBW_Global_League/First Step Into Fog.map</file>
+        <file>maps/AWBW_Global_League/Flow Futuristic.map</file>
+        <file>maps/AWBW_Global_League/From Wharf to Wilds.map</file>
+        <file>maps/AWBW_Global_League/Gehenna Recycled.map</file>
+        <file>maps/AWBW_Global_League/Heist Miser's Prized Tires.map</file>
+        <file>maps/AWBW_Global_League/Hephaestus.map</file>
+        <file>maps/AWBW_Global_League/Highway To Hell.map</file>
+        <file>maps/AWBW_Global_League/Icebound.map</file>
+        <file>maps/AWBW_Global_League/Jaw of Tyrants.map</file>
+        <file>maps/AWBW_Global_League/Lacrimosa.map</file>
+        <file>maps/AWBW_Global_League/Last Sword.map</file>
+        <file>maps/AWBW_Global_League/Love Supremacies.map</file>
+        <file>maps/AWBW_Global_League/Mists of Avelon.map</file>
+        <file>maps/AWBW_Global_League/Misty.map</file>
+        <file>maps/AWBW_Global_League/Raptus Regaliter.map</file>
+        <file>maps/AWBW_Global_League/Reforming.map</file>
+        <file>maps/AWBW_Global_League/Resourceful.map</file>
+        <file>maps/AWBW_Global_League/Roll For Initiative.map</file>
+        <file>maps/AWBW_Global_League/Sand Dream.map</file>
+        <file>maps/AWBW_Global_League/Scorpion Operation.map</file>
+        <file>maps/AWBW_Global_League/Shadow Drifter.map</file>
+        <file>maps/AWBW_Global_League/Shadows chase you endlessly.map</file>
+        <file>maps/AWBW_Global_League/Splintered.map</file>
+        <file>maps/AWBW_Global_League/String Theory.map</file>
+        <file>maps/AWBW_Global_League/Tertiary Star.map</file>
+        <file>maps/AWBW_Global_League/The Michigan Maneuver.map</file>
+        <file>maps/AWBW_Global_League/The Rd to Dark.map</file>
+        <file>maps/AWBW_Global_League/Titans Rise.map</file>
+        <file>maps/AWBW_Global_League/Truth Is.map</file>
+        <file>maps/AWBW_Global_League/Unstable Fusion.map</file>
+        <file compress="0">maps/commander_wars.camp/alphaLand.png</file>
         <file>maps/commander_wars.camp/oilInTheDesert.js</file>
         <file>maps/commander_wars.camp/oilInTheDesert.map</file>
         <file>maps/geographical_maps/AFRIKA 1914.map</file>
@@ -870,37 +870,37 @@
         <file>mods/aw_co/scripts/cos/co_yukio.js</file>
         <file>mods/aw_co/scripts/cos/co_zandra.js</file>
         <file>mods/aw_co/mod.txt</file>
-        <file>mods/aw_styled_icons/images/game/arrow+unit.png</file>
+        <file compress="0">mods/aw_styled_icons/images/game/arrow+unit.png</file>
         <file>mods/aw_styled_icons/images/game/res.xml</file>
-        <file>mods/aw_styled_icons/images/units/icons/1.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/2.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/3.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/4.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/5.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/6.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/7.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/8.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/9.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/ammo.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/ammo1.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/ammoA.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/capture.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/co0.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/co1.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/defensive.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/dive.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/fuel.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/general.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/hold.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/hp+hidden.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/lieutenant.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/material.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/material1.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/normal.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/offensive.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/transport+hidden.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/transport.png</file>
-        <file>mods/aw_styled_icons/images/units/icons/veteran.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/1.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/2.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/3.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/4.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/5.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/6.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/7.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/8.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/9.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/ammo.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/ammo1.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/ammoA.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/capture.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/co0.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/co1.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/defensive.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/dive.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/fuel.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/general.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/hold.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/hp+hidden.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/lieutenant.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/material.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/material1.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/normal.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/offensive.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/transport+hidden.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/transport.png</file>
+        <file compress="0">mods/aw_styled_icons/images/units/icons/veteran.png</file>
         <file>mods/aw_styled_icons/images/units/res.xml</file>
         <file>mods/aw_styled_icons/mod.txt</file>
         <file>mods/awdc_co/scripts/actions/ACTION_ACTIVATE_POWER_CO_0.js</file>
@@ -985,36 +985,36 @@
         <file>mods/awdc_co/scripts/cos/co_yukio.js</file>
         <file>mods/awdc_co/scripts/cos/co_zandra.js</file>
         <file>mods/awdc_co/mod.txt</file>
-        <file>mods/awdc_image/images/building/airport+mask.png</file>
-        <file>mods/awdc_image/images/building/airport+neutral.png</file>
-        <file>mods/awdc_image/images/building/airport.png</file>
-        <file>mods/awdc_image/images/building/factory+mask.png</file>
-        <file>mods/awdc_image/images/building/factory+neutral.png</file>
-        <file>mods/awdc_image/images/building/factory.png</file>
-        <file>mods/awdc_image/images/building/harbour+mask.png</file>
-        <file>mods/awdc_image/images/building/harbour+neutral.png</file>
-        <file>mods/awdc_image/images/building/harbour.png</file>
-        <file>mods/awdc_image/images/building/mine+mask.png</file>
-        <file>mods/awdc_image/images/building/mine+neutral.png</file>
-        <file>mods/awdc_image/images/building/mine.png</file>
-        <file>mods/awdc_image/images/building/radar+mask.png</file>
-        <file>mods/awdc_image/images/building/radar+neutral.png</file>
-        <file>mods/awdc_image/images/building/radar.png</file>
+        <file compress="0">mods/awdc_image/images/building/airport+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/airport+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/airport.png</file>
+        <file compress="0">mods/awdc_image/images/building/factory+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/factory+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/factory.png</file>
+        <file compress="0">mods/awdc_image/images/building/harbour+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/harbour+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/harbour.png</file>
+        <file compress="0">mods/awdc_image/images/building/mine+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/mine+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/mine.png</file>
+        <file compress="0">mods/awdc_image/images/building/radar+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/radar+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/radar.png</file>
         <file>mods/awdc_image/images/building/res.xml</file>
-        <file>mods/awdc_image/images/building/silo+rocket.png</file>
-        <file>mods/awdc_image/images/building/silo.png</file>
-        <file>mods/awdc_image/images/building/temporary_airport+mask.png</file>
-        <file>mods/awdc_image/images/building/temporary_airport+neutral.png</file>
-        <file>mods/awdc_image/images/building/temporary_airport.png</file>
-        <file>mods/awdc_image/images/building/temporary_harbour+mask.png</file>
-        <file>mods/awdc_image/images/building/temporary_harbour+neutral.png</file>
-        <file>mods/awdc_image/images/building/temporary_harbour.png</file>
-        <file>mods/awdc_image/images/building/tower+mask.png</file>
-        <file>mods/awdc_image/images/building/tower+neutral.png</file>
-        <file>mods/awdc_image/images/building/tower.png</file>
-        <file>mods/awdc_image/images/building/town+mask.png</file>
-        <file>mods/awdc_image/images/building/town+neutral.png</file>
-        <file>mods/awdc_image/images/building/town.png</file>
+        <file compress="0">mods/awdc_image/images/building/silo+rocket.png</file>
+        <file compress="0">mods/awdc_image/images/building/silo.png</file>
+        <file compress="0">mods/awdc_image/images/building/temporary_airport+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/temporary_airport+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/temporary_airport.png</file>
+        <file compress="0">mods/awdc_image/images/building/temporary_harbour+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/temporary_harbour+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/temporary_harbour.png</file>
+        <file compress="0">mods/awdc_image/images/building/tower+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/tower+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/tower.png</file>
+        <file compress="0">mods/awdc_image/images/building/town+mask.png</file>
+        <file compress="0">mods/awdc_image/images/building/town+neutral.png</file>
+        <file compress="0">mods/awdc_image/images/building/town.png</file>
         <file>mods/awdc_image/mod.txt</file>
         <file>mods/awdc_terrain/scripts/building/silo.js</file>
         <file>mods/awdc_terrain/scripts/building/silo_rocket.js</file>
@@ -1177,7 +1177,7 @@
         <file>mods/awds_co/scripts/cos/co_xavier.js</file>
         <file>mods/awds_co/scripts/cos/co_yukio.js</file>
         <file>mods/awds_co/scripts/cos/co_zandra.js</file>
-        <file>mods/awds_co/aw_dualstrike.png</file>
+        <file compress="0">mods/awds_co/aw_dualstrike.png</file>
         <file>mods/awds_co/mod.txt</file>
         <file>mods/awds_unit/scripts/actions/ACTION_EXPLODE.js</file>
         <file>mods/awds_unit/scripts/movementtables/move_boat.js</file>
@@ -1312,6 +1312,11 @@
         <file>mods/cow_triangle_weapons/scripts/weapons/weapon_torpedo.js</file>
         <file>mods/cow_triangle_weapons/scripts/weapons/weapon_vulcan_cannon.js</file>
         <file>mods/cow_triangle_weapons/mod.txt</file>
+        <file>mods/debug_menu/scripts/actions/ACTION_DEBUG_MENU.js</file>
+        <file>mods/debug_menu/scripts/general/debug_menu_install.js</file>
+        <file>mods/debug_menu/scripts/general/debug_menu_registry.js</file>
+        <file>mods/debug_menu/scripts/mapstart.js</file>
+        <file>mods/debug_menu/mod.txt</file>
         <file>mods/map_creator/scripts/movementtables/move_air.js</file>
         <file>mods/map_creator/scripts/movementtables/move_boat.js</file>
         <file>mods/map_creator/scripts/movementtables/move_crawler.js</file>
@@ -1342,7 +1347,7 @@
         <file>mods/map_creator/scripts/terrain/METEOR.js</file>
         <file>mods/map_creator/scripts/terrain/MOUNTAIN.js</file>
         <file>mods/map_creator/scripts/terrain/PIPELINE.js</file>
-        <file>mods/map_creator/scripts/terrain/plains.js</file>
+        <file>mods/map_creator/scripts/terrain/PLAINS.js</file>
         <file>mods/map_creator/scripts/terrain/PLAINS_DESTROYED.js</file>
         <file>mods/map_creator/scripts/terrain/PLAINS_PLASMA.js</file>
         <file>mods/map_creator/scripts/terrain/PLASMA.js</file>
@@ -1784,6 +1789,7 @@
         <file>resources/scripts/general/weapon.js</file>
         <file>resources/scripts/general/weather.js</file>
         <file>resources/scripts/general/wikipage.js</file>
+        <file>resources/scripts/general/animation_builder.js</file>
         <file>resources/scripts/movementtables/move_air.js</file>
         <file>resources/scripts/movementtables/move_boat.js</file>
         <file>resources/scripts/movementtables/move_crawler.js</file>
@@ -1834,7 +1840,7 @@
         <file>resources/scripts/terrain/METEOR.js</file>
         <file>resources/scripts/terrain/MOUNTAIN.js</file>
         <file>resources/scripts/terrain/PIPELINE.js</file>
-        <file>resources/scripts/terrain/plains.js</file>
+        <file>resources/scripts/terrain/PLAINS.js</file>
         <file>resources/scripts/terrain/PLAINS_DESTROYED.js</file>
         <file>resources/scripts/terrain/PLAINS_PLASMA.js</file>
         <file>resources/scripts/terrain/PLASMA.js</file>
@@ -2096,10 +2102,20 @@
         <file>resources/scripts/general/backgroundSelector.js</file>
         <file>resources/ui/editor/editorMenu.js</file>
         <file>resources/ui/editor/editorTopbar.xml</file>
+        <file>resources/ui/multiplayer/lobbymenu.js</file>
+        <file>resources/ui/multiplayer/lobbymenu.xml</file>
+        <file>resources/ui/multiplayer/lobbymenuSmall.xml</file>
         <file>resources/scripts/actions/ACTION_TOGGLE_AI_PAUSE.js</file>
         <file>resources/scripts/general/settingsLoader.js</file>
         <file>resources/scripts/gamerules/victory/victoryrule_firsthq.js</file>
         <file>resources/scripts/gamerules/victory/victoryrule_unitsdomination.js</file>
         <file>resources/scripts/gamerules/rules/GAMERULE_HOVERCRAFT_FACTORIES.js</file>
+        <file>resources/scripts/actions/ACTION_UNLOAD_LAUNCH.js</file>
+        <file>resources/ui/externalLinks.xml</file>
+        <file>resources/scripts/cos/animations/units_animation_builder.js</file>
+        <file>resources/scripts/cos/animations/flash_animation_builder.js</file>
+        <file>resources/scripts/cos/animations/missile_animation_builder.js</file>
+        <file>resources/scripts/cos/animations/dialog_animation_builder.js</file>
+        <file>resources/scripts/cos/animations/buildings_animation_builder.js</file>
     </qresource>
 </RCC>

@@ -7,6 +7,7 @@
 #include <QThread>
 #include <list>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include "coreengine/jsthis.h"
 
 using spQObject = std::shared_ptr<QObject>;
@@ -30,7 +31,7 @@ class Interpreter final : public QJSEngine
 public:
     static Interpreter* getInstance()
     {
-        Q_ASSERT(m_pOwner == QThread::currentThread());
+        Q_ASSERT(m_pInstance->thread() == QThread::currentThread());
         return m_pInstance.get();
     }
     static bool exists()
@@ -39,9 +40,9 @@ public:
     }
     static bool isCurrentThreadOwner()
     {
-        return m_pOwner == QThread::currentThread() && exists();
+        return exists() && m_pInstance->thread() == QThread::currentThread();
     }
-    static Interpreter* createInstance();
+    static Interpreter* createInstance(QObject* pParent);
     virtual ~Interpreter();
     static void release();
 
@@ -104,10 +105,7 @@ public slots:
         exitJsCall();
         if (ret.isError())
         {
-            QString error = ret.toString() + " in File: " +
-                            ret.property("fileName").toString() + " at Line: " +
-                            ret.property("lineNumber").toString();
-            printError(error);
+            printError(ret);
         }
         return ret;
     }
@@ -127,10 +125,7 @@ public slots:
                 exitJsCall();
                 if (ret.isError())
                 {
-                    QString error = ret.toString() + " in File: " +
-                                    ret.property("fileName").toString() + " at Line: " +
-                                    ret.property("lineNumber").toString();
-                    printError(error);
+                    printError(ret);
                 }
             }
         }
@@ -214,7 +209,7 @@ private slots:
     void networkGameFinished(qint32 value, QString id);
 private:
     friend class MemoryManagement;
-    explicit Interpreter();    
+    explicit Interpreter(QObject* pParent);    
     /**
      * @brief init
      */
@@ -232,6 +227,7 @@ private:
         }
     }
     void printError(const QString & msg);
+    void printError(const QJSValue & value);
 private:
     static spInterpreter m_pInstance;
     static QString m_runtimeData;
@@ -241,7 +237,6 @@ private:
     std::list<JsThisData> m_ownedObjects;
     qint32 m_jsCallCount{0};
     quint64 m_realmEntries{0};
-    static QThread* m_pOwner;
 };
 
 #endif // INTERPRETER_H

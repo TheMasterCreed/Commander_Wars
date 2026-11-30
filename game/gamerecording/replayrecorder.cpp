@@ -49,7 +49,7 @@ void ReplayRecorder::requestReplayStart()
 
 void ReplayRecorder::startRecording(const QString & file)
 {    
-    if (Settings::getInstance()->getRecord() && m_pMap != nullptr && !Settings::getInstance()->getAiSlave())
+    if (Settings::getInstance()->getRecord() && m_pMap != nullptr && !Settings::getInstance()->getAiSlave() && !m_recording)
     {
         QString fileName = file;
         if (fileName.isEmpty())
@@ -508,7 +508,7 @@ QByteArray ReplayRecorder::createRecordJson() const
             Minimap minimap;
             minimap.updateMinimap(m_pMap);
             QImage image;
-            Mainapp::getInstance()->saveMapAsImage(&minimap, &image);
+            emit Mainapp::getInstance()->getRenderer().sigSaveMapAsImage(&minimap, &image);
             QByteArray imageArray;
             QBuffer buffer(&imageArray);
             buffer.open(QIODevice::WriteOnly);

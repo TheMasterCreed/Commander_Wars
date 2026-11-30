@@ -3,7 +3,6 @@
 #include "coreengine/scriptfunctionsource.h"
 #include "coreengine/audiomanager.h"
 #include "coreengine/userdata.h"
-#include "coreengine/workerthread.h"
 #include "coreengine/gameconsole.h"
 
 #ifdef COW_COUNTERPOINT_TESTING
@@ -26,16 +25,14 @@
 #include <QTextStream>
 #include <QThread>
 
-QThread* Interpreter::m_pOwner{nullptr};
 spInterpreter Interpreter::m_pInstance{nullptr};
 QString Interpreter::m_runtimeData;
 
-Interpreter* Interpreter::createInstance()
+Interpreter* Interpreter::createInstance(QObject* pParent)
 {
     if (m_pInstance.get() == nullptr)
     {
-        m_pOwner = QThread::currentThread();
-        m_pInstance = MemoryManagement::create<Interpreter>();
+        m_pInstance = MemoryManagement::create<Interpreter>(pParent);
         m_pInstance->init();
     }
     else
@@ -45,8 +42,8 @@ Interpreter* Interpreter::createInstance()
     return m_pInstance.get();
 }
 
-Interpreter::Interpreter()
-    : QJSEngine(Mainapp::getInstance()->getWorker())
+Interpreter::Interpreter(QObject* pParent)
+    : QJSEngine(pParent)
 {
 #ifdef GRAPHICSUPPORT
     setObjectName("Interpreter");
@@ -58,11 +55,12 @@ Interpreter::Interpreter()
 
 bool Interpreter::reloadInterpreter(const QString runtime)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(m_pInstance->thread() == QThread::currentThread());
     CONSOLE_PRINT_MODULE("Reloading interpreter", GameConsole::eDEBUG, GameConsole::eJavaScript);
     auto reloadObjects = m_pInstance->m_ownedObjects;
+    auto* pParent = m_pInstance->parent();
     m_pInstance.reset();
-    m_pInstance = MemoryManagement::create<Interpreter>();
+    m_pInstance = MemoryManagement::create<Interpreter>(pParent);
     m_pInstance->init();
     for (auto & obj : reloadObjects)
     {
@@ -198,10 +196,7 @@ bool Interpreter::openScript(const QString & script, bool setup)
         QJSValue value = evaluate(contents, scriptName);
         if (value.isError())
         {
-            QString error = value.toString() + " in File:" + script + " in File: " +
-                            value.property("fileName").toString() + " at Line: " +
-                            value.property("lineNumber").toString();
-            CONSOLE_PRINT(error, GameConsole::eERROR);
+            printError(value);
         }
         else
         {
@@ -221,10 +216,7 @@ bool Interpreter::loadScript(const QString & content, const QString & script)
     QJSValue value = evaluate(content, scriptName);
     if (value.isError())
     {
-        QString error = value.toString() + " in script " + script + " in File: " +
-                        value.property("fileName").toString() + " at Line: " +
-                        value.property("lineNumber").toString();
-        CONSOLE_PRINT(error, GameConsole::eERROR);
+        printError(value);
     }
     else
     {
@@ -242,9 +234,19 @@ QJSValue Interpreter::doString(const QString & task)
     exitJsCall();
     if (value.isError())
     {
-        CONSOLE_PRINT(value.toString(), GameConsole::eERROR);
+        printError(value);
     }
     return value;
+}
+
+void Interpreter::printError(const QJSValue & value)
+{
+    QString error = "";
+    error += value.toString() + " in File: " +
+             value.property("fileName").toString() + " at Line: " +
+             value.property("lineNumber").toString();
+    error += "\nStack:\n" + value.property("stack").toString() + "\n";
+    printError(error);
 }
 
 void Interpreter::pushInt(const QString & name, qint32 value)

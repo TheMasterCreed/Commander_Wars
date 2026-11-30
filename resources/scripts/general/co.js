@@ -36,7 +36,6 @@ var CO =
         }
         return value;
     },
-    getCoGroupModifier : null,
 
     loadCOMusic : function(co, map)
     {
@@ -130,7 +129,7 @@ var CO =
     canCounterAttack : null,
 
     getTrueDamage : function(co, damage, attacker, atkPosX, atkPosY, attackerBaseHp,
-                             defender, defPosX, defPosY, isDefender, action, luckMode, map)
+                             defender, defPosX, defPosY, isDefender, action, luckMode, map, damageContext = null)
     {
         return 0;
     },
@@ -231,7 +230,7 @@ var CO =
     },
     activatePower : null,
 
-    activateSuperpower : function(co, map)
+    activateSuperpower : function(co, powerMode, map)
     {
     },
     activateSuperpower : null,
@@ -317,8 +316,8 @@ var CO =
         return "OS";
     },
 
-    starFundsCost = 10000,
-    starHpCost = 10.0,
+    starFundsCost : 10000,
+    starHpCost : 10.0,
     getStarGain : function(co, fundsDamage, x, y, hpDamage, defender, counterAttack, map)
     {
         var gamerules = map.getGameRules();

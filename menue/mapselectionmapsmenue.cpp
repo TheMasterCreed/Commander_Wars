@@ -19,6 +19,7 @@
 
 #include "objects/dialogs/editor/dialograndommap.h"
 #include "objects/dialogs/filedialog.h"
+#include "objects/dialogs/mapfiledialog.h"
 #include "objects/dialogs/dialogmessagebox.h"
 
 #include "multiplayer/multiplayermenu.h"
@@ -512,18 +513,24 @@ void MapSelectionMapsMenue::saveRules(QString filename)
     if (filename.endsWith(".grl"))
     {
         QFile file(filename);
-        file.open(QIODevice::WriteOnly | QIODevice::Truncate);
-        QDataStream stream(&file);
-        stream.setVersion(QDataStream::Version::Qt_6_5);
-        spGameMap pMap = m_pMapSelectionView->getCurrentMap();
-        pMap->getGameRules()->serializeObject(stream);
-        file.close();
-        spDialogMessageBox pMessageBox = MemoryManagement::create<DialogMessageBox>(tr("Do you want to make the saved ruleset the default ruleset?"), true, tr("Yes"), tr("No"));
-        addChild(pMessageBox);
-        connect(pMessageBox.get(),  &DialogMessageBox::sigOk, this, [=]()
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
         {
-            Settings::getInstance()->setDefaultRuleset(filename);
-        }, Qt::QueuedConnection);
+            QDataStream stream(&file);
+            stream.setVersion(QDataStream::Version::Qt_6_5);
+            spGameMap pMap = m_pMapSelectionView->getCurrentMap();
+            pMap->getGameRules()->serializeObject(stream);
+            file.close();
+            spDialogMessageBox pMessageBox = MemoryManagement::create<DialogMessageBox>(tr("Do you want to make the saved ruleset the default ruleset?"), true, tr("Yes"), tr("No"));
+            addChild(pMessageBox);
+            connect(pMessageBox.get(),  &DialogMessageBox::sigOk, this, [=]()
+            {
+                Settings::getInstance()->setDefaultRuleset(filename);
+            }, Qt::QueuedConnection);
+        }
+        else
+        {
+            CONSOLE_PRINT("Failed to open file " + file.fileName(), GameConsole::eERROR);
+        }
     }
 }
 
@@ -532,9 +539,9 @@ void MapSelectionMapsMenue::showSaveMap()
     QStringList wildcards;
     wildcards.append("*.map");
     QString path = Settings::getInstance()->getUserPath() + "maps/";
-    spFileDialog fileDialog = MemoryManagement::create<FileDialog>(path, wildcards, true, "", false, tr("Save"));
+    spMapFileDialog fileDialog = MemoryManagement::create<MapFileDialog>(path, wildcards, true, "", tr("Save"));
     addChild(fileDialog);
-    connect(fileDialog.get(),  &FileDialog::sigFileSelected, this, &MapSelectionMapsMenue::saveMap, Qt::QueuedConnection);
+    connect(fileDialog.get(),  &MapFileDialog::sigFileSelected, this, &MapSelectionMapsMenue::saveMap, Qt::QueuedConnection);
 }
 
 void MapSelectionMapsMenue::showMapFilter()
@@ -579,6 +586,22 @@ void MapSelectionMapsMenue::selectMap(QString folder, QString filename)
 PlayerSelection* MapSelectionMapsMenue::getPlayerSelection() const
 {
     return m_pPlayerSelection.get();
+}
+
+GameMap* MapSelectionMapsMenue::getCurrentMap() const
+{
+    return m_pMapSelectionView->getCurrentMap().get();
+}
+
+bool MapSelectionMapsMenue::assignPlayerToUser(qint32 playerIdx, const QString &username, qint32 team)
+{
+    GameMap *map = getCurrentMap();
+    if (map == nullptr)
+    {
+        return false;
+    }
+    m_pPlayerSelection->setMap(map);
+    return m_pPlayerSelection->assignPlayerToUser(playerIdx, username, team);
 }
 
 void MapSelectionMapsMenue::onEnter()

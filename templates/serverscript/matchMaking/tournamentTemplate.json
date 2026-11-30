@@ -1,0 +1,29 @@
+{
+    "name": "Tournament template",
+    "description": "Script-managed round-robin group stages and seeded knockout tournaments.",
+    "state": "SignUp",
+    "isSignUpChangeAllowed": true,
+    "startMmr": 750,
+    "maxMmrChange": 30,
+    "minimumEntrants": 8,
+    "maxEntrantsPerTournament": 16,
+    "maxConcurrentTournaments": 5,
+    "thirdPlaceMatch": false,
+    "groupStage": {
+        "enabled": false,
+        "groupSize": 4,
+        "advanceCount": 2
+    },
+    "mapPoolsByRound": [
+        [
+            {
+                "folder": "maps",
+                "filename": "configure-this.map"
+            }
+        ]
+    ],
+    "ruleFile": "",
+    "teams": [],
+    "aiType": 2,
+    "mods": []
+}

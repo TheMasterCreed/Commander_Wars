@@ -1,7 +1,10 @@
 #pragma once
 #include <QObject>
 #include <QKeyEvent>
-#include <QMutex>
+#include <mutex>
+
+#include "3rd_party/oxygine-framework/oxygine/core/renderer.h"
+#include "game/GameEnums.h"
 
 namespace oxygine
 {
@@ -9,8 +12,9 @@ namespace oxygine
     {
         Q_OBJECT
     public:
-        WindowBase() = default;
+        WindowBase();
         virtual ~WindowBase() = default;
+        void setupRendering();
 
         QSize size() const;
         qint32 x() const;
@@ -24,11 +28,19 @@ namespace oxygine
         QPoint mapFromGlobal(QPoint pos) const;
         QPoint mapToGlobal(QPoint pos) const;
         void redrawUi();
+        Renderer & getRenderer()
+        {
+            return m_renderer;
+        }
+        void focusObjectChanged(QObject *object)
+        {            
+        }
     public slots:
         virtual void launchGame() = 0;
         void update();
     signals:
         void activeChanged();
+        void sigNextStartUpStep(GameEnums::StartupPhase step);
 
     protected:
         virtual void keyPressEvent(QKeyEvent *event);
@@ -40,15 +52,20 @@ namespace oxygine
         virtual void wheelEvent(QWheelEvent *event) = 0;
         virtual void mouseMoveEvent(QMouseEvent *event) = 0;
         virtual void touchEvent(QTouchEvent *event) = 0;
+        virtual QObject* focusObject() const
+        {
+            return nullptr;
+        }
 
         bool beginRendering();
     protected:
+        friend Renderer;
+        Renderer m_renderer;
         bool m_renderEnabled{true};
         qint32 m_repeatedFramesDropped{0};
-        QMutex m_pauseMutex;
-        qint32 m_pausedCounter{0};
+        std::atomic<quint8> m_pausedCounter{0};
         bool m_quit{false};
-        bool m_noUi{false};
-        QMutex m_renderSync;
+        bool m_noUi{true};
+        std::mutex m_renderSync;
     };
 }

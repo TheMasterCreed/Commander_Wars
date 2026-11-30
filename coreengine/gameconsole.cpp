@@ -1,10 +1,10 @@
-#include <QMutex>
-#include <QMutexLocker>
+#include <mutex>
 #include <QString>
 #include <QDir>
 #include <qlogging.h>
 #include <QLoggingCategory>
 #include <QDateTime>
+#include <QFile>
 #include <QFontMetrics>
 #include <QMetaMethod>
 #include <QMetaObject>
@@ -28,18 +28,18 @@
 
 // values which differ from release to debug build
 GameConsole::eLogLevels GameConsole::m_LogLevel = static_cast<GameConsole::eLogLevels>(DEBUG_LEVEL);
-quint64 GameConsole::m_activeModules = eGeneral | eJavaScript;
+quint64 GameConsole::m_activeModules = eGeneral | eJavaScript | eGamepad;
 bool GameConsole::m_show = false;
 bool GameConsole::m_toggled = false;
 bool GameConsole::m_developerMode = false;
 bool GameConsole::m_outputChanged = false;
+std::atomic<bool> GameConsole::m_messageLogging = false;
 std::vector<QString> GameConsole::m_output;
 spConsole GameConsole::m_pConsole{nullptr};
 qint32 GameConsole::m_curlastmsgpos = 0;
 std::vector<QString> GameConsole::m_lastmsgs;
 qint32 GameConsole::m_outputSize = 100;
-QMutex GameConsole::m_datalocker;
-QMutex GameConsole::messageOutputMutex;
+std::mutex GameConsole::m_datalocker;
 // Console Libary
 const char* const GameConsole::functions[] =
 {
@@ -63,6 +63,7 @@ const char* const GameConsole::functions[] =
     "printObjectDetails",
     "resetMapsGameRules",
     "updateTerrainPaletteMasks",
+    "updateMaps",
     "loadScript",
     ""
 };
@@ -109,16 +110,6 @@ spConsole GameConsole::getSpInstance()
         qInstallMessageHandler(GameConsole::messageOutput);
     }
     return m_pConsole;
-}
-
-GameConsole* GameConsole::getInstance()
-{
-    return getSpInstance().get();
-}
-
-bool GameConsole::hasInstance()
-{
-    return m_pConsole.get() != nullptr;
 }
 
 void GameConsole::init()
@@ -245,61 +236,20 @@ void GameConsole::print(const QString & message, qint8 logLevel)
 {
     if (m_activeModules & eJavaScript)
     {
-        printDirectly(message, static_cast<eLogLevels>(logLevel));
+        CONSOLE_PRINT(message, static_cast<eLogLevels>(logLevel));
     }
 }
 
-void GameConsole::printDirectly(const QString & message, eLogLevels logLevel)
+void GameConsole::printOnIngameConsole(const QString & message)
 {
-    QMutexLocker locker(&m_datalocker);
-
-    if (logLevel >= GameConsole::m_LogLevel)
+    QString msg = message;
+    msg.replace("&", "&amp;");
+    m_output.push_back(msg);
+    if (m_output.size() > m_outputSize)
     {
-        QString msg = QDateTime::currentDateTime().toString("dd.MM.yyyy hh:mm:ss") + ": " + message;
-        QString prefix = "";
-        switch (logLevel)
-        {
-            case eDEBUG:
-            {
-                qDebug("%s", msg.toStdString().c_str());
-                prefix = "DEBUG: ";
-                break;
-            }
-            case eINFO:
-            {
-                qInfo("%s", msg.toStdString().c_str());
-                prefix = "INFO: ";
-                break;
-            }
-            case eWARNING:
-            {
-                qWarning("%s", msg.toStdString().c_str());
-                prefix = "WARNING: ";
-                break;
-            }
-            case eERROR:
-            {
-                qCritical("%s", msg.toStdString().c_str());
-                prefix = "CRITICAL: ";
-                break;
-            }
-            case eFATAL:
-            {
-                prefix = "FATAL: ";
-                qFatal("%s", msg.toStdString().c_str());
-                break;
-            }
-            default:
-                break;
-        }
-        msg.replace("&", "&amp;");
-        m_output.push_back(prefix + msg);
-        if (m_output.size() > m_outputSize)
-        {
-            m_output.erase(m_output.cbegin(), m_output.cbegin() + m_output.size() - m_outputSize);
-        }
-        m_outputChanged = true;
+        m_output.erase(m_output.cbegin(), m_output.cbegin() + m_output.size() - m_outputSize);
     }
+    m_outputChanged = true;
 }
 
 void GameConsole::printObjectDetails(QObject* obj, GameConsole::eLogLevels logLevel)
@@ -323,46 +273,54 @@ void GameConsole::update(const oxygine::UpdateState& us)
     if(m_show)
     {
 #ifdef GRAPHICSUPPORT
-        QMutexLocker locker(&m_datalocker);
-        if (m_outputChanged)
+        if (m_datalocker.try_lock())
         {
-            qint32 screenheight = oxygine::Stage::getStage()->getHeight();
-            auto font = FontManager::getFont("console16");
-            QFontMetrics metrics(font.font);
-            qint32 lineHeight = metrics.height();
-            // create output text
-            QString drawText;
-            qint32 i = m_output.size() - 1;
-            qint32 currentHeight = 0;
-            while (i >= 0 && currentHeight < screenheight - lineHeight * 3)
+            if (m_outputChanged)
             {
-                QString testDrawText = ("> " + m_output[i] + "\n") + drawText;
-                qint32 nextHeight = testDrawText.split("\n").size() * lineHeight;
-                if (nextHeight > screenheight - lineHeight * 3)
+                qint32 screenheight = oxygine::Stage::getStage()->getHeight();
+                auto font = FontManager::getFont("console16");
+                QFontMetrics metrics(font.font);
+                qint32 lineHeight = metrics.height();
+                qint32 textWidth = m_text->getWidth();
+                qint32 maxHeight = screenheight - lineHeight * 3;
+                // create output text
+                QString drawText;
+                qint32 i = m_output.size() - 1;
+                qint32 currentHeight = 0;
+                while (i >= 0 && currentHeight < maxHeight)
                 {
-                    break;
+                    QString testDrawText = ("> " + m_output[i] + "\n") + drawText;
+                    // measure the actual wrapped height instead of just counting '\n', since long lines wrap in the multiline text field
+                    QString plainText = testDrawText;
+                    plainText.replace("&amp;", "&");
+                    qint32 nextHeight = metrics.boundingRect(QRect(0, 0, textWidth, INT_MAX), Qt::TextWordWrap, plainText).height();
+                    if (nextHeight > maxHeight)
+                    {
+                        break;
+                    }
+                    else
+                    {
+                        drawText = testDrawText;
+                        currentHeight = nextHeight;
+                    }
+                    --i;
                 }
-                else
-                {
-                    drawText = testDrawText;
-                    currentHeight = nextHeight;
-                }
-                --i;
+                m_text->setHtmlText(drawText);
+                m_editTextfield->setY(currentHeight + m_text->getY());
+                m_outputChanged = false;
             }
-            m_text->setHtmlText(drawText);
-            m_editTextfield->setY(currentHeight + m_text->getY());
-            m_outputChanged = false;
-        }
-        if (m_focused)
-        {
-            // create blinking cursor position
-            QString lineText = "> </r>" +  getDrawText(getCurrentText());
-            m_editTextfield->setHtmlText("<r>" + lineText);
-        }
-        else
-        {
-            QString lineText = "> Click the console to regain focus";
-            m_editTextfield->setHtmlText(lineText);
+            if (m_focused)
+            {
+                // create blinking cursor position
+                QString lineText = "> </r>" +  getDrawText(getCurrentText());
+                m_editTextfield->setHtmlText("<r>" + lineText);
+            }
+            else
+            {
+                QString lineText = "> Click the console to regain focus";
+                m_editTextfield->setHtmlText(lineText);
+            }
+            m_datalocker.unlock();
         }
 #endif
     }
@@ -389,7 +347,7 @@ bool GameConsole::getDeveloperMode()
 {
     if (m_developerMode)
     {
-        printDirectly("Developer Mode enabled! And used for changing some data.", GameConsole::eINFO);
+        CONSOLE_PRINT("Developer Mode enabled! And used for changing some data.", GameConsole::eINFO);
     }
     return m_developerMode;
 }
@@ -399,7 +357,7 @@ void GameConsole::setDeveloperMode(bool developerMode)
     m_developerMode = developerMode;
     if (m_developerMode)
     {
-        printDirectly("Developer Mode enabled! Note this may lead to crashes or weird behaviour.", GameConsole::eWARNING);
+        CONSOLE_PRINT("Developer Mode enabled! Note this may lead to crashes or weird behaviour.", GameConsole::eWARNING);
         setLogLevel(eLogLevels::eDEBUG);
     }
 }
@@ -429,7 +387,7 @@ void GameConsole::help(qint32 start, qint32 end)
 
 void GameConsole::version()
 {
-    printDirectly(QCoreApplication::applicationVersion() + " Builddate: " + compileDate + " " + compileTime, GameConsole::eINFO);
+    CONSOLE_PRINT(QCoreApplication::applicationVersion() + " Builddate: " + compileDate + " " + compileTime, GameConsole::eINFO);
 }
 
 void GameConsole::logActions(bool log)
@@ -502,6 +460,31 @@ void GameConsole::resetMapsGameRules(const QString & folder)
     }
 }
 
+void GameConsole::updateMaps(const QString & folder)
+{
+    QStringList filters;
+    filters << "*.map";
+    QDirIterator dirIter(folder, filters, QDir::Files, QDirIterator::IteratorFlag::Subdirectories);
+    while (dirIter.hasNext())
+    {
+        dirIter.next();
+        QString filePath = dirIter.fileInfo().canonicalFilePath();
+        spGameMap pMap = MemoryManagement::create<GameMap>(filePath, true, true, false);
+        QFile file(filePath);
+        if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            QDataStream stream(&file);
+            stream.setVersion(QDataStream::Version::Qt_6_5);
+            pMap->serializeObject(stream);
+            file.close();
+        }
+        else
+        {
+            CONSOLE_PRINT("Failed to open file " + file.fileName(), GameConsole::eERROR);
+        }
+    }
+}
+
 static const QStringList& getFunnyMessages() {
     static QStringList list;
     bool finished = false;
@@ -539,7 +522,7 @@ void GameConsole::createfunnymessage(qint32 message) {
     {
         printmessage = messages[message];
     }
-    printDirectly(printmessage, GameConsole::eINFO);
+    CONSOLE_PRINT(printmessage, GameConsole::eINFO);
 }
 
 bool GameConsole::doHandleEvent(QEvent *event)
@@ -625,98 +608,178 @@ bool GameConsole::onEditFinished()
     return false;
 }
 
-void GameConsole::messageOutput(QtMsgType type, const QMessageLogContext &context, const QString &msg)
+void GameConsole::messageOutput(const QMessageLogContext &context, const QString &msg, eLogLevels logLevel)
 {
-    static QFile file;
-    static QTextStream stream(&file);
-    QMutexLocker lock(&messageOutputMutex);
-    if (!file.isOpen())
+    QtMsgType type = QtDebugMsg;
+    if (logLevel >= eDEBUG && logLevel < eFATAL)
     {
-        QString date = QDateTime::currentDateTime().toString("dd-MM-yyyy-hh-mm-ss");
-        if (Settings::getInstance()->getServer())
+        constexpr QtMsgType logLevelToQtMsgType[] = {
+            QtDebugMsg, // eDEBUG
+            QtInfoMsg,  // eINFO
+            QtWarningMsg, // eWARNING
+            QtCriticalMsg, // eERROR
+            QtFatalMsg // eFATAL
+        };
+        type = logLevelToQtMsgType[logLevel];
+    }
+    messageOutput(type, context, msg);
+}
+
+void GameConsole::autoMatchLog(const QString &matchId, const QString &message, eLogLevels logLevel)
+{
+    static std::mutex autoMatchLogMutex;
+    std::lock_guard<std::mutex> locker(autoMatchLogMutex);
+
+    QString safeMatchId = matchId;
+    for (QChar &character : safeMatchId)
+    {
+        if (!character.isLetterOrNumber() && character != '_' && character != '-')
         {
-            file.setFileName((Settings::getInstance()->getUserPath() + "console-" + date + ".log"));
-        }
-        else
-        {
-            file.setFileName((Settings::getInstance()->getUserPath() + "console" + Settings::getInstance()->getUpdateStep()+ ".log"));
-        }
-        if (Settings::getInstance()->getAiSlave())
-        {
-            file.setFileName(Settings::getInstance()->getUserPath() + "consoleAiSlave.log");
-            if (!file.open(QIODevice::WriteOnly))
-            {
-                CONSOLE_PRINT("Failed to open file " + file.fileName(), GameConsole::eERROR);
-            }
-        }
-        Mainapp* pApp = Mainapp::getInstance();
-        if (pApp->getSlave() && pApp->getCreateSlaveLogs())
-        {
-            QString slaveName = Settings::getInstance()->getSlaveServerName();
-            file.setFileName(Settings::getInstance()->getUserPath() + slaveName + "-" + date + ".log");
-            if (!file.open(QIODevice::WriteOnly))
-            {
-                CONSOLE_PRINT("Failed to open file " + file.fileName(), GameConsole::eERROR);
-            }
-        }
-        else if (!pApp->getSlave())
-        {
-            if (!file.open(QIODevice::WriteOnly))
-            {
-                CONSOLE_PRINT("Failed to open file " + file.fileName(), GameConsole::eERROR);
-            }
+            character = '_';
         }
     }
-    if (file.isOpen())
+    const QString date = QDateTime::currentDateTime().toString("yyyy-MM-dd");
+    QFile file(Settings::getInstance()->getUserPath() +
+               "automatch-" + safeMatchId + "-" + date + ".log");
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
-        // QByteArray localMsg = msg.toLocal8Bit();
+        QTextStream stream(&file);
+        stream << QDateTime::currentDateTime().toString("dd.MM.yyyy hh:mm:ss")
+               << " [" << logLevel << "] " << message << Qt::endl;
+    }
+    else
+    {
+        std::cerr << "Failed to open auto match log " << file.fileName().toStdString()
+                  << ": " << file.errorString().toStdString() << std::endl;
+    }
+    messageOutput(QMessageLogContext(), "[AutoMatch " + matchId + "] " + message, logLevel);
+}
+
+void GameConsole::messageOutput(QtMsgType type, const QMessageLogContext &context, const QString &msg)
+{
+    if (m_messageLogging)
+    {
+        std::cout << "Warning: " << msg.toStdString() << std::endl;
+    }
+    else
+    {
+        std::lock_guard<std::mutex> locker(m_datalocker);
+        m_messageLogging = true;
+        static QFile file;
+        static QTextStream stream(&file);
+        if (!file.isOpen())
+        {
+            QString date = QDateTime::currentDateTime().toString("dd-MM-yyyy-hh-mm-ss");
+            if (Settings::getInstance()->getServer())
+            {
+                file.setFileName((Settings::getInstance()->getUserPath() + "console-" + date + ".log"));
+            }
+            else
+            {
+                file.setFileName((Settings::getInstance()->getUserPath() + "console" + Settings::getInstance()->getUpdateStep()+ ".log"));
+            }
+
+            if (Settings::getInstance()->getAiSlave())
+            {
+                file.setFileName(Settings::getInstance()->getUserPath() + "consoleAiSlave.log");
+                
+                if (!file.open(QIODevice::WriteOnly))
+                {
+                    std::cerr << "Failed to open file " << file.fileName().toStdString() << std::endl;
+                }
+            }
+            Mainapp* pApp = Mainapp::getInstance();
+            if (pApp->getSlave() && pApp->getCreateSlaveLogs())
+            {
+                QString slaveName = Settings::getInstance()->getSlaveServerName();
+                file.setFileName(Settings::getInstance()->getUserPath() + slaveName + "-" + date + ".log");
+                if (!file.open(QIODevice::WriteOnly))
+                {
+                    std::cerr << "Failed to open file " << file.fileName().toStdString() << std::endl;
+                }
+            }
+            else if (!pApp->getSlave())
+            {
+                if (!file.open(QIODevice::WriteOnly))
+                {
+                    std::cerr << "Failed to open file " << file.fileName().toStdString() << std::endl;
+                }
+            }
+        }
+        QString message = QDateTime::currentDateTime().toString("dd.MM.yyyy hh:mm:ss") + ": ";
         switch (type)
         {
             case QtDebugMsg:
                 if (GameConsole::m_LogLevel <= GameConsole::eLogLevels::eDEBUG)
                 {
-                    stream << "Debug: " << msg << " File: " << context.file << " Line: " << context.line << " Function: " << context.function << "\n";
-                    // fprintf(stdout, "Debug: %s (%s:%u, %s)\n", localMsg.constData(), context.file, context.line, context.function);
-                    stream.flush();
-                    file.flush();
+                    message += "Debug: " + msg + " File: " + context.file + " Line: " + QString::number(context.line) + " Function: " + context.function;
+                    if (file.isOpen())
+                    {
+                        stream << message << "\n";
+                        stream.flush();
+                        file.flush();
+                    }
+                    std::cout << message.toStdString() << std::endl;
+                    printOnIngameConsole(message);
                 }
                 break;
             case QtInfoMsg:
                 if (GameConsole::m_LogLevel <= GameConsole::eLogLevels::eINFO)
                 {
-                    stream << "Info: " << msg << " File: " << context.file << " Line: " << context.line << " Function: " << context.function << "\n";
-                    // fprintf(stdout, "Info: %s (%s:%u, %s)\n", localMsg.constData(), context.file, context.line, context.function);
-                    stream.flush();
-                    file.flush();
+                    message += "Info: " + msg + " File: " + context.file + " Line: " + QString::number(context.line) + " Function: " + context.function;
+                    if (file.isOpen())
+                    {
+                        stream << message << "\n";
+                        stream.flush();
+                        file.flush();
+                    }
+                    std::cout << message.toStdString() << std::endl;
+                    printOnIngameConsole(message);
                 }
                 break;
             case QtWarningMsg:
                 if (GameConsole::m_LogLevel <= GameConsole::eLogLevels::eWARNING)
                 {
-                    stream << "Warning: " << msg << " File: " << context.file << " Line: " << context.line << " Function: " << context.function << "\n";
-                    // fprintf(stdout, "Warning: %s (%s:%u, %s)\n", localMsg.constData(), context.file, context.line, context.function);
-                    stream.flush();
-                    file.flush();
+                    message += "Warning: " + msg + " File: " + context.file + " Line: " + QString::number(context.line) + " Function: " + context.function;
+                    if (file.isOpen())
+                    {
+                        stream << message << "\n";
+                        stream.flush();
+                        file.flush();
+                    }
+                    std::cout << message.toStdString() << std::endl;
+                    printOnIngameConsole(message);
                 }
                 break;
             case QtCriticalMsg:
                 if (GameConsole::m_LogLevel <= GameConsole::eLogLevels::eERROR)
                 {
-                    stream << "Critical: " << msg << " File: " << context.file << " Line: " << context.line << " Function: " << context.function << "\n";
-                    // fprintf(stderr, "Critical: %s (%s:%u, %s)\n", localMsg.constData(), context.file, context.line, context.function);
-                    stream.flush();
-                    file.flush();
+                    message += "Critical: " + msg + " File: " + context.file + " Line: " + QString::number(context.line) + " Function: " + context.function;
+                    if (file.isOpen())
+                    {
+                        stream << message << "\n";
+                        stream.flush();
+                        file.flush();
+                    }
+                    std::cerr << message.toStdString() << std::endl;
+                    printOnIngameConsole(message);
                 }
                 break;
             case QtFatalMsg:
                 if (GameConsole::m_LogLevel <= GameConsole::eLogLevels::eFATAL)
                 {
-                    stream << "Fatal: " << msg << " File: " << context.file << " Line: " << context.line << " Function: " << context.function << "\n";
-                    // fprintf(stderr, "Fatal: %s (%s:%u, %s)\n", localMsg.constData(), context.file, context.line, context.function);
-                    stream.flush();
-                    file.flush();
+                    message = "Fatal: " + msg + " File: " + context.file + " Line: " + QString::number(context.line) + " Function: " + context.function;
+                    if (file.isOpen())
+                    {
+                        stream << message << "\n";
+                        stream.flush(); 
+                        file.flush();
+                    }
+                    std::cerr << message.toStdString() << std::endl;
+                    printOnIngameConsole(message);
                 }
                 break;
         }
+        m_messageLogging = false;
     }
 }

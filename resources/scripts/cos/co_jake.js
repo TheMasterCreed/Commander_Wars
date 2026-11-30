@@ -35,96 +35,27 @@ var Constructor = function()
 
     this.activatePower = function(co, map)
     {
-        var dialogAnimation = co.createPowerSentence();
-        var powerNameAnimation = co.createPowerScreen(GameEnums.PowerMode_Power);
-        dialogAnimation.queueAnimation(powerNameAnimation);
+        var dialogBuilder = new DIALOG_ANIMATION_BUILDER(co, GameEnums.PowerMode_Power, map);
 
-        var units = co.getOwner().getUnits();
-        var animations = [];
-        var counter = 0;
-        units.randomize();
-        for (var i = 0; i < units.size(); i++)
-        {
-            var unit = units.at(i);
-            var animation = GameAnimationFactory.createAnimation(map, unit.getX(), unit.getY());
-            var delay = globals.randInt(135, 265);
-            if (animations.length < 5)
-            {
-                delay *= i;
-            }
-            if (i % 2 === 0)
-            {
-                animation.setSound("power9_1.wav", 1, delay);
-            }
-            else
-            {
-                animation.setSound("power9_2.wav", 1, delay);
-            }
-            if (animations.length < 5)
-            {
-                animation.addSprite("power9", -map.getImageSize() * 1.27, -map.getImageSize() * 1.27, 0, 2, delay);
-                powerNameAnimation.queueAnimation(animation);
-                animations.push(animation);
-            }
-            else
-            {
-                animation.addSprite("power9", -map.getImageSize() * 1.27, -map.getImageSize() * 1.27, 0, 2, delay);
-                animations[counter].queueAnimation(animation);
-                animations[counter] = animation;
-                counter++;
-                if (counter >= animations.length)
-                {
-                    counter = 0;
-                }
-            }
-        }
+        var ownUnitsBuilder = new OWN_UNITS_ANIMATION_BUILDER(co, map);
+        ownUnitsBuilder.setSounds(["power9_1.wav", "power9_2.wav"]);
+        ownUnitsBuilder.setSprite("power9");
+        dialogBuilder.queueAnimationBuilder(ownUnitsBuilder);
+
+        dialogBuilder.displayAnimation();
     };
 
     this.activateSuperpower = function(co, powerMode, map)
     {
-        var dialogAnimation = co.createPowerSentence();
-        var powerNameAnimation = co.createPowerScreen(powerMode);
-        powerNameAnimation.queueAnimationBefore(dialogAnimation);
+        var dialogBuilder = new DIALOG_ANIMATION_BUILDER(co, powerMode, map);
 
-        var units = co.getOwner().getUnits();
-        var animations = [];
-        var counter = 0;
-        units.randomize();
-        for (var i = 0; i < units.size(); i++)
-        {
-            var unit = units.at(i);
-            var animation = GameAnimationFactory.createAnimation(map, unit.getX(), unit.getY());
-            var delay = globals.randInt(135, 265);
-            if (animations.length < 7)
-            {
-                delay *= i;
-            }
-            if (i % 2 === 0)
-            {
-                animation.setSound("power12_1.wav", 1, delay);
-            }
-            else
-            {
-                animation.setSound("power12_2.wav", 1, delay);
-            }
-            if (animations.length < 7)
-            {
-                animation.addSprite("power12", -map.getImageSize() * 2, -map.getImageSize() * 2, 0, 2, delay);
-                powerNameAnimation.queueAnimation(animation);
-                animations.push(animation);
-            }
-            else
-            {
-                animation.addSprite("power12", -map.getImageSize() * 2, -map.getImageSize() * 2, 0, 2, delay);
-                animations[counter].queueAnimation(animation);
-                animations[counter] = animation;
-                counter++;
-                if (counter >= animations.length)
-                {
-                    counter = 0;
-                }
-            }
-        }
+        var ownUnitsBuilder = new OWN_UNITS_ANIMATION_BUILDER(co, map);
+        ownUnitsBuilder.setSounds(["power12_1.wav", "power12_2.wav"]);
+        ownUnitsBuilder.setSprite("power12");
+        ownUnitsBuilder.setAnimationAmount(7);
+        dialogBuilder.queueAnimationBuilder(ownUnitsBuilder);
+
+        dialogBuilder.displayAnimation();
     };
 
     this.getCOUnitRange = function(co, map)
@@ -160,17 +91,21 @@ var Constructor = function()
                 if (map.onMap(atkPosX, atkPosY))
                 {
                     var terrainID = map.getTerrain(atkPosX, atkPosY).getID();
+                    var isPlains = (terrainID === "PLAINS") ||
+                                    (terrainID === "PLAINS_PLASMA") ||
+                                    (terrainID === "PLAINS_DESTROYED" ||
+                                    (terrainID === "DESTROYEDWELD"));
                     switch (co.getPowerMode())
                     {
                     case GameEnums.PowerMode_Tagpower:
                     case GameEnums.PowerMode_Superpower:
-                        if (terrainID === "PLAINS")
+                        if (isPlains)
                         {
                             return CO_JAKE.superPowerPlainsBonus;
                         }
                         return CO_JAKE.powerOffBonus;
                     case GameEnums.PowerMode_Power:
-                        if (terrainID === "PLAINS")
+                        if (isPlains)
                         {
                             return CO_JAKE.powerPlainsBonus;
                         }
@@ -178,13 +113,13 @@ var Constructor = function()
                     default:
                         if (co.inCORange(Qt.point(atkPosX, atkPosY), attacker))
                         {
-                            if (terrainID === "PLAINS")
+                            if (isPlains)
                             {
                                 return CO_JAKE.d2dCoZonePlainsBonus;
                             }
                             return CO_JAKE.d2dCoZoneOffBonus;
                         }
-                        else if (terrainID === "PLAINS")
+                        else if (isPlains)
                         {
                             if (map === null ||
                                 (map !== null && map.getGameRules().getCoGlobalD2D()))

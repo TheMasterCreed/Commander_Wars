@@ -861,22 +861,6 @@ void SpriteCreator::preProcessMask(QImage & mask, const QImage & overlay, qint32
 
 void SpriteCreator::convertToRgba(QImage & input)
 {
-    QImage output(input.size(), QImage::Format_RGBA8888);
-    for (qint32 x = 0; x < input.width(); ++x)
-    {
-        for (qint32 y = 0; y < input.height(); ++y)
-        {
-            QColor pixel = input.pixelColor(x, y);
-            quint8 alpha = pixel.alpha();
-            if (alpha == 0)
-            {
-                output.setPixelColor(x, y, Qt::transparent);
-            }
-            else
-            {
-                output.setPixelColor(x, y, pixel);
-            }
-        }
-    }
+    QImage output = input.convertToFormat(QImage::Format_RGBA8888);
     input = output;
 }

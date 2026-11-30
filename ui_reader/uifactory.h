@@ -41,6 +41,14 @@ public:
      */
     void createUi(QString uiXml, CreatedGui* pMenu, oxygine::spActor root = nullptr);
     /**
+     * 
+     */
+    void createUiFromString(const QString& uiXml, CreatedGui* pMenu, oxygine::spActor root = nullptr);
+    /**
+     * @brief createUiFromStream
+     */
+    bool createUiFromDocument(QDomDocument & document, CreatedGui* pMenu, oxygine::spActor root, bool & overwrite);
+    /**
      * @brief getFactoryItems
      * @return
      */
@@ -248,12 +256,29 @@ private:
      */
     bool ifCondition(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx = 0);
     /**
+     * Nodename: ComplexTableView
+     * supported attributes are:
+     * mandatory: x, y, widths, header, height
+     * optional: Id, enabled, visible, onEvent
+     */
+    bool createComplexTableView(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx = 0);
+    /**
      * Nodename: Minimap
      * supported attributes are:
      * mandatory: x, y
      * optional: Id, visible, onEvent
      */
     bool createMinimap(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx = 0);
+    /**
+     * @brief createQrCode creates a qr code display item, the content is set from js via QrCodeActor::setQrData
+     * @param parent
+     * @param element
+     * @param item
+     * @param pMenu
+     * @param loopIdx
+     * @return
+     */
+    bool createQrCode(oxygine::spActor parent, QDomElement element, oxygine::spActor & item, CreatedGui* pMenu, qint32 loopIdx = 0);
     /**
      * Nodename: SlidingBox
      * supported attributes are:
@@ -303,6 +328,7 @@ private:
     QString getId(QString attribute);
     oxygine::TextStyle::HorizontalAlign getHAlignment(QString line, QString objectId, qint32 loopIdx, CreatedGui* pMenu);
     void updateMenuSize(CreatedGui* pMenu);
+    void updateMaxSizes();
     QDomNode addTabNode(QDomNode & tabNode, spTabbedBox & pTabbedBox, CreatedGui* pMenu, qint32 loopIdx, bool & success);
     QDomNode addItemNode(QDomNode & itemNode, spTopbar & pTopbar, qint32 groupId, CreatedGui* pMenu, qint32 loopIdx);
     bool loadPanelContent(QDomNode node, spPanel & pPanel, CreatedGui* pMenu, qint32 loopIdx, qint32 sliderWidth = 40, qint32 sliderHeight = 40);
@@ -413,6 +439,8 @@ private:
     static spUiFactory m_pUiFactory;
     QVector<FactoryItem> m_factoryItems;
     QRect m_lastCoordinates;
+    qint32 m_maxWidth = 0;
+    qint32 m_maxHeight = 0;
     QSize m_parentSize;
     quint32 m_creationCount{0};
     spPlayer m_dropDownPlayer;

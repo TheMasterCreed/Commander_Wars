@@ -2,6 +2,7 @@
 
 #include <QTimer>
 #include "menue/basemenu.h"
+#include "coreengine/newsDownloader.h"
 
 #include "game/GameEnums.h"
 
@@ -47,12 +48,15 @@ public slots:
     void versionClicked();
     bool isValidSavegame();
     void createRandomInis(GameEnums::AiTypes ai, QString baseName, qint32 amount);
+    void showNews();
 protected slots:
     void cheatTimeout();
     void unlockAllShopItems();
+    void onNewsDownloaded(bool newNews);
 protected:
     QTimer m_cheatTimeout;
     qint32 m_cheatCounter{0};
+    NewsDownloader m_newsDownloader;
 };
 
 Q_DECLARE_INTERFACE(Mainwindow, "Mainwindow");

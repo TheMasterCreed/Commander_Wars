@@ -17,6 +17,10 @@ class LoadingScreen final : public CreatedGui
     Q_OBJECT
 public:
     static spLoadingScreen getInstance();
+    static bool exists()
+    {
+        return m_pLoadingScreen != nullptr;
+    }
     virtual ~LoadingScreen();
     /**w
      * @brief show
@@ -41,6 +45,7 @@ public:
 private:
     friend class MemoryManagement;
     explicit LoadingScreen();
+    QString backgroundSelector();
 private:
     spLabel m_workText;
     spLabel m_loadingProgress;

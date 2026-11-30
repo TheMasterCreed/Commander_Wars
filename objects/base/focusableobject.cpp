@@ -44,9 +44,9 @@ bool FocusableObject::handleEvent(QEvent *event)
     bool handled = false;
     if (pObj != nullptr)
     {
+        CONSOLE_PRINT("Handling input event for focused object " + QString::number(event->type()), GameConsole::eDEBUG);
         switch (event->type())
         {
-            case QEvent::InputMethodQuery:
             case QEvent::InputMethod:
             case QEvent::KeyPress:
             case QEvent::KeyRelease:
@@ -65,11 +65,21 @@ bool FocusableObject::handleEvent(QEvent *event)
     return handled;
 }
 
-void FocusableObject::handleInputMethodQuery(Qt::InputMethodQuery query, QVariant arg)
+void FocusableObject::handleInputMethodEvent(QInputMethodEvent* event)
 {
     if (FocusableObject::getFocusedObject() != nullptr)
-    {
-        FocusableObject::getFocusedObject()->inputMethodQuery(query, arg);
+    {    
+        CONSOLE_PRINT("Handling input method event for focused object " + QString::number(event->type()), GameConsole::eDEBUG);
+        FocusableObject::getFocusedObject()->inputMethodEvent(event);
+    }
+}
+
+void FocusableObject::handleInputMethodQuery(QInputMethodQueryEvent* event)
+{
+    if (FocusableObject::getFocusedObject() != nullptr)
+    {    
+        CONSOLE_PRINT("Handling input method query for focused object " + QString::number(event->queries()), GameConsole::eDEBUG);
+        FocusableObject::getFocusedObject()->inputMethodQueryEvent(event);
     }
 }
 
@@ -157,4 +167,9 @@ void FocusableObject::setPosY(qint32 y)
 bool FocusableObject::getFocused() const
 {
     return m_focused;
+}
+
+QObject* FocusableObject::getInputMethodFocusObject()
+{
+    return this;
 }

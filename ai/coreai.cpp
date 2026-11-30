@@ -61,6 +61,7 @@ const char* const CoreAI::ACTION_PLACE = "ACTION_PLACE";
 const char* const CoreAI::ACTION_FIRE = "ACTION_FIRE";
 const char* const CoreAI::ACTION_JOIN = "ACTION_JOIN";
 const char* const CoreAI::ACTION_UNLOAD = "ACTION_UNLOAD";
+const char* const CoreAI::ACTION_UNLOAD_LAUNCH = "ACTION_UNLOAD_LAUNCH";
 const char* const CoreAI::ACTION_LOAD = "ACTION_LOAD";
 const char* const CoreAI::ACTION_NEXT_PLAYER = "ACTION_NEXT_PLAYER";
 const char* const CoreAI::ACTION_SWAP_COS = "ACTION_SWAP_COS";
@@ -155,18 +156,12 @@ void CoreAI::init(BaseGamemenu* pMenu)
 
 void CoreAI::resetMoveMap()
 {
-    if (m_pMap != nullptr)
+    if (m_pMap != nullptr && (m_MoveCostMap.size() != static_cast<qint32>(m_pMap->getMapWidth()) ||
+        m_MoveCostMap[0].size() != static_cast<qint32>(m_pMap->getMapHeight())))
     {
         qint32 heigth = m_pMap->getMapHeight();
         qint32 width = m_pMap->getMapWidth();
-        for (qint32 x = 0; x < width; x++)
-        {
-            m_MoveCostMap.push_back(std::vector<std::tuple<qint32, bool>>());
-            for (qint32 y = 0; y < heigth; y++)
-            {
-                m_MoveCostMap[x].push_back(std::tuple<qint32, bool>(0, false));
-            }
-        }
+        m_MoveCostMap.assign(width, std::vector<std::tuple<qint32, bool>>(heigth, {0, false}));
     }
 }
 
@@ -3121,6 +3116,21 @@ bool CoreAI::buildCOUnit(spQmlVectorUnit & pUnits)
         }
     }
     return false;
+}
+
+QString CoreAI::getUnloadAction(Unit *pUnit) const
+{
+    auto actionList = pUnit->getActionList();
+    if (actionList.contains(CoreAI::ACTION_UNLOAD_LAUNCH))
+    {
+        return CoreAI::ACTION_UNLOAD_LAUNCH;
+    }
+    else if (actionList.contains(CoreAI::ACTION_UNLOAD))
+    {
+        return CoreAI::ACTION_UNLOAD;
+    }
+    return QString();
+
 }
 
 bool CoreAI::canTransportToEnemy(Unit* pUnit, Unit* pLoadedUnit, spQmlVectorUnit & pEnemyUnits, spQmlVectorBuilding & pEnemyBuildings)

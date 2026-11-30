@@ -22,20 +22,27 @@ public:
         return m_focusedObject;
     }
     static bool handleEvent(QEvent *event);
-    static void handleInputMethodQuery(Qt::InputMethodQuery query, QVariant arg);
+    static void handleInputMethodQuery(QInputMethodQueryEvent* event);
+    static void handleInputMethodEvent(QInputMethodEvent* event);
     Q_INVOKABLE bool getSubComponent() const;
     Q_INVOKABLE void setSubComponent(bool subComponent);
     Q_INVOKABLE bool getFocused() const;
     Q_INVOKABLE void setIsVisible(bool vis);
     Q_INVOKABLE void setPosX(qint32 x);
     Q_INVOKABLE void setPosY(qint32 y);
+    virtual QObject* getInputMethodFocusObject();
 signals:
     void sigFocusedLost();
     void sigFocused();
     void sigLooseFocusInternal();
 protected:
     virtual void focused(){}
-    virtual void inputMethodQuery(Qt::InputMethodQuery query, QVariant arg){}
+    virtual void inputMethodQueryEvent(QInputMethodQueryEvent* event)
+    {
+    }
+    virtual void inputMethodEvent(QInputMethodEvent* event)
+    {
+    }
     /**
      * @brief keyInputMethodQueryEvent called in case a focused object shows a virtual key board
      * @param event
@@ -46,10 +53,10 @@ protected:
     }
 protected slots:
     virtual void looseFocusInternal();
+    virtual void focusedInternal();
 public slots:
     virtual void focusedLost(){}
 private slots:
-    void focusedInternal();
 protected:
     bool m_focused{false};
 private:

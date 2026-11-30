@@ -37,6 +37,7 @@
 #include "objects/base/tableview.h"
 #include "objects/base/moveinbutton.h"
 #include "objects/dialogs/filedialog.h"
+#include "objects/dialogs/mapfiledialog.h"
 #include "objects/dialogs/ingame/coinfodialog.h"
 #include "objects/dialogs/ingame/dialogvictoryconditions.h"
 #include "objects/dialogs/dialogconnecting.h"
@@ -107,7 +108,7 @@ GameMenue::GameMenue(spGameMap pMap, bool saveGame, spNetworkInterface pNetworkI
         if (!startDirectly)
         {
             if (m_pNetworkInterface->getIsServer() &&
-                m_pNetworkInterface->getConnectedSockets().length() == 0)
+                getClientSockets().isEmpty())
             {
                 CONSOLE_PRINT("GameMenue starting game directly cause it's a relaunched game with no clients connected.", GameConsole::eDEBUG);
                connect(this, &GameMenue::sigGameStarted, this, &GameMenue::startGame, Qt::QueuedConnection);
@@ -129,6 +130,7 @@ GameMenue::GameMenue(spGameMap pMap, bool saveGame, spNetworkInterface pNetworkI
                 else
                 {
                     CONSOLE_PRINT("Closing connection dialog on start game signal", GameConsole::eDEBUG);
+                    m_waitingForClientInit = m_pNetworkInterface->getIsServer();
                     connect(this, &GameMenue::sigGameStarted, pDialogConnecting.get(), &DialogConnecting::connected, Qt::QueuedConnection);
                     connect(this, &GameMenue::sigGameStarted, this, &GameMenue::startGame, Qt::QueuedConnection);
                 }
@@ -243,40 +245,7 @@ void GameMenue::recieveData(quint64 socketID, QByteArray data, NetworkInterface:
                 stream >> socket;
                 CONSOLE_PRINT("socket game ready " + QString::number(socket), GameConsole::eDEBUG);
                 m_ReadySockets.append(socket);
-                QVector<quint64> sockets;
-                if (dynamic_cast<TCPServer*>(m_pNetworkInterface.get()))
-                {
-                    sockets = dynamic_cast<TCPServer*>(m_pNetworkInterface.get())->getConnectedSockets();
-                }
-                bool ready = true;
-                for (qint32 i = 0; i < sockets.size(); i++)
-                {
-                    if (!m_ReadySockets.contains(sockets[i]))
-                    {
-                        ready = false;
-                        CONSOLE_PRINT("Still waiting for socket game " + QString::number(sockets[i]), GameConsole::eDEBUG);
-                    }
-                    else
-                    {
-                        CONSOLE_PRINT("Socket ready: " + QString::number(sockets[i]), GameConsole::eDEBUG);
-                    }
-                }
-                if (ready)
-                {
-                    CONSOLE_PRINT("All players are ready starting game", GameConsole::eDEBUG);
-                    QString command = QString(NetworkCommands::STARTGAME);
-                    CONSOLE_PRINT("Sending command " + command, GameConsole::eDEBUG);
-                    QByteArray sendData;
-                    QDataStream sendStream(&sendData, QIODevice::WriteOnly);
-                    sendStream.setVersion(QDataStream::Version::Qt_6_5);
-                    sendStream << command;
-                    quint32 seed = QRandomGenerator::global()->bounded(std::numeric_limits<quint32>::max());
-                    GlobalUtils::seed(seed);
-                    GlobalUtils::setUseSeed(true);
-                    sendStream << seed;
-                    emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
-                    emit sigGameStarted();
-                }
+                startGameIfClientsReady();
             }
         }
         else if (messageType == NetworkCommands::STARTGAME)
@@ -308,11 +277,11 @@ void GameMenue::recieveData(quint64 socketID, QByteArray data, NetworkInterface:
         }
         else if (messageType == NetworkCommands::RECEIVEDCURRENTGAMESTATE)
         {
-            removePlayerFromSyncWaitList(socketID);
+            playerReceivedGameState(socketID);
         }
         else if (messageType == NetworkCommands::PLAYERJOINEDFINISHED)
         {
-            playerJoinedFinished();
+            playerJoinedFinished(stream);
         }
         else if (messageType == NetworkCommands::REQUESTPLAYERCONTROLLEDINFO)
         {
@@ -878,6 +847,68 @@ void GameMenue::joinAsObserver(QDataStream & stream, quint64 socketID)
     }
 }
 
+void GameMenue::startGameIfClientsReady()
+{
+    // a second STARTGAME would reseed clients mid game
+    if (!m_waitingForClientInit)
+    {
+        return;
+    }
+    QVector<quint64> sockets = getClientSockets();
+    bool ready = true;
+    for (qint32 i = 0; i < sockets.size(); i++)
+    {
+        if (!m_ReadySockets.contains(sockets[i]))
+        {
+            ready = false;
+            CONSOLE_PRINT("Still waiting for socket game " + QString::number(sockets[i]), GameConsole::eDEBUG);
+        }
+        else
+        {
+            CONSOLE_PRINT("Socket ready: " + QString::number(sockets[i]), GameConsole::eDEBUG);
+        }
+    }
+    if (ready)
+    {
+        CONSOLE_PRINT("All players are ready starting game", GameConsole::eDEBUG);
+        m_waitingForClientInit = false;
+        QString command = QString(NetworkCommands::STARTGAME);
+        CONSOLE_PRINT("Sending command " + command, GameConsole::eDEBUG);
+        QByteArray sendData;
+        QDataStream sendStream(&sendData, QIODevice::WriteOnly);
+        sendStream.setVersion(QDataStream::Version::Qt_6_5);
+        sendStream << command;
+        quint32 seed = QRandomGenerator::global()->bounded(std::numeric_limits<quint32>::max());
+        GlobalUtils::seed(seed);
+        GlobalUtils::setUseSeed(true);
+        sendStream << seed;
+        emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
+        emit sigGameStarted();
+    }
+}
+
+QVector<quint64> GameMenue::getClientSockets()
+{
+    if (!m_pMap->getGameRules()->getGatewayHosting())
+    {
+        return m_pNetworkInterface->getConnectedSockets();
+    }
+    // a gateway host's clients live on the relay, so only their player and observer slots identify them
+    QVector<quint64> sockets = m_pMap->getGameRules()->getObserverList();
+    const quint64 ownSocket = m_pNetworkInterface->getSocketID();
+    for (qint32 i = 0; i < m_pMap->getPlayerCount(); ++i)
+    {
+        const quint64 playerSocket = m_pMap->getPlayer(i)->getSocketId();
+        if (playerSocket != 0 &&
+            playerSocket != ownSocket &&
+            !sockets.contains(playerSocket))
+        {
+            sockets.append(playerSocket);
+        }
+    }
+    return sockets;
+}
+
 void GameMenue::startGameSync(quint64 socketID)
 {
     auto & multiplayerSyncData = m_actionPerformer.getSyncData();
@@ -1130,6 +1161,38 @@ void GameMenue::sendPlayerRequestControlInfo(const QString & playerNameId, quint
     sendOnlineInfo();
 }
 
+void GameMenue::playerReceivedGameState(quint64 socketID)
+{
+    auto & multiplayerSyncData = m_actionPerformer.getSyncData();
+    for (const auto & socketInfo : std::as_const(multiplayerSyncData.m_connectingSocketInfos))
+    {
+        if (socketInfo.m_socketId == socketID)
+        {
+            multiplayerSyncData.m_playerJoined = true;
+        }
+    }
+    removePlayerFromSyncWaitList(socketID);
+}
+
+void GameMenue::skipSyncForOfflinePlayers()
+{
+    auto & multiplayerSyncData = m_actionPerformer.getSyncData();
+    if (m_pNetworkInterface.get() != nullptr &&
+        m_pNetworkInterface->getIsServer() &&
+        multiplayerSyncData.m_waitingForSyncFinished &&
+        !multiplayerSyncData.m_connectingSocketInfos.isEmpty())
+    {
+        for (qint32 i = 0; i < m_pMap->getPlayerCount() && i < multiplayerSyncData.m_lockedPlayers.size(); ++i)
+        {
+            if (m_pMap->getPlayer(i)->getSocketId() == 0)
+            {
+                multiplayerSyncData.m_lockedPlayers[i] = true;
+            }
+        }
+        syncPointReached();
+    }
+}
+
 void GameMenue::removePlayerFromSyncWaitList(quint64 socketID)
 {
     if (m_pNetworkInterface.get() != nullptr &&
@@ -1157,8 +1220,9 @@ void GameMenue::removeSyncSocket(quint64 socketID)
     }
 }
 
-void GameMenue::playerJoinedFinished()
+void GameMenue::playerJoinedFinished(QDataStream & stream)
 {
+    stream >> m_actionPerformer.getSyncData().m_playerJoined;
     sendOpenPlayerCount();
     sendOnlineInfo();
     emit sigSyncFinished();
@@ -1212,8 +1276,13 @@ void GameMenue::continueAfterSyncGame()
         multiplayerSyncData.m_connectingSocketInfos.size() <= 0 &&
         multiplayerSyncData.m_waitingForSyncFinished)
     {
-        Mainapp* pApp = Mainapp::getInstance();
-        pApp->getAudioManager()->playSound("connect.wav");
+        const bool playerJoined = multiplayerSyncData.m_playerJoined;
+        multiplayerSyncData.m_playerJoined = false;
+        if (playerJoined)
+        {
+            Mainapp* pApp = Mainapp::getInstance();
+            pApp->getAudioManager()->playSound("connect.wav");
+        }
         multiplayerSyncData.m_waitingForSyncFinished = false;
         if (m_pNetworkInterface->getIsServer())
         {
@@ -1222,6 +1291,7 @@ void GameMenue::continueAfterSyncGame()
             QDataStream sendStream(&sendData, QIODevice::WriteOnly);
             sendStream.setVersion(QDataStream::Version::Qt_6_5);
             sendStream << command;
+            sendStream << playerJoined;
             CONSOLE_PRINT("Sending command " + command, GameConsole::eDEBUG);
             emit m_pNetworkInterface->sig_sendData(0, sendData, NetworkInterface::NetworkSerives::Multiplayer, true);
             // the host never receives its own broadcast, so close its waiting dialog here
@@ -1274,7 +1344,10 @@ void GameMenue::disconnected(quint64 socketID)
     if (m_pNetworkInterface.get() != nullptr)
     {
         CONSOLE_PRINT("Handling player GameMenue::disconnect()", GameConsole::eDEBUG);
-        bool showDisconnect = !m_pNetworkInterface->getIsServer();
+        // a gateway host is told about its clients and its own relay connection on the same signal
+        bool hostConnectionLost = !m_pNetworkInterface->getIsServer() ||
+                                  socketID == m_pNetworkInterface->getSocketID();
+        bool showDisconnect = hostConnectionLost;
         auto & observer = m_pMap->getGameRules()->getObserverList();
         bool observerDisconnect = observer.contains(socketID);
         if (observerDisconnect)
@@ -1286,7 +1359,7 @@ void GameMenue::disconnected(quint64 socketID)
         {
             Mainapp* pApp = Mainapp::getInstance();
             pApp->getAudioManager()->playSound("disconnect.wav");
-            if (!m_pNetworkInterface->getIsServer())
+            if (hostConnectionLost)
             {
                 for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
                 {
@@ -1334,9 +1407,15 @@ void GameMenue::disconnected(quint64 socketID)
                 }
             }
         }
+        if (!hostConnectionLost)
+        {
+            // a client lost before its CLIENTINITGAME must not block the start until the dialog times out
+            startGameIfClientsReady();
+        }
         sendOpenPlayerCount();
         sendOnlineInfo();
         removePlayerFromSyncWaitList(socketID);
+        skipSyncForOfflinePlayers();
     }
 }
 
@@ -1451,6 +1530,20 @@ bool GameMenue::doDespawnSlave()
             }
         }
         data.insert(JsonKeys::JSONKEY_USERNAMES, usernames);
+        if (m_pMap->getGameRules()->getAutoMatch())
+        {
+            data.insert(JsonKeys::JSONKEY_AUTOMATCHID, m_pMap->getGameRules()->getMatchType());
+            QJsonArray autoMatchPlayers;
+            for (qint32 i = 0; i < m_pMap->getPlayerCount(); ++i)
+            {
+                const Player *player = m_pMap->getPlayer(i);
+                if (player != nullptr && player->getControlType() == GameEnums::AiTypes_Human)
+                {
+                    autoMatchPlayers.append(player->getPlayerNameId());
+                }
+            }
+            data.insert(JsonKeys::JSONKEY_AUTOMATCHPLAYERS, autoMatchPlayers);
+        }
         QJsonDocument doc(data);
         CONSOLE_PRINT("Sending command " + command + " to server", GameConsole::eDEBUG);
         emit pSlaveMasterConnection->sig_sendData(0, doc.toJson(QJsonDocument::Compact), NetworkInterface::NetworkSerives::ServerHostingJson, false);
@@ -1495,6 +1588,30 @@ bool GameMenue::isNetworkGame()
     return false;
 }
 
+void GameMenue::restoreLocalHumanControl()
+{
+    if (m_SaveGame && !m_Multiplayer)
+    {
+        for (qint32 i = 0; i < m_pMap->getPlayerCount(); ++i)
+        {
+            auto* pPlayer = m_pMap->getPlayer(i);
+            auto* pInput = pPlayer->getBaseGameInput();
+            if (pInput != nullptr && pInput->getAiType() == GameEnums::AiTypes_ProxyAi)
+            {
+                auto controlType = pPlayer->getControlType();
+                if (controlType == GameEnums::AiTypes_ProxyAi)
+                {
+                    // Older saves do not retain the remote player's original controller.
+                    controlType = GameEnums::AiTypes_Human;
+                    pPlayer->setControlType(controlType);
+                }
+                pPlayer->setBaseGameInput(BaseGameInputIF::createAi(m_pMap.get(), controlType));
+                CONSOLE_PRINT("Restored offline controller " + QString::number(controlType) + " for player " + QString::number(i), GameConsole::eDEBUG);
+            }
+        }
+    }
+}
+
 void GameMenue::loadGameMenue()
 {
     Mainapp* pApp = Mainapp::getInstance();
@@ -1510,6 +1627,7 @@ void GameMenue::loadGameMenue()
     }
 
     CONSOLE_PRINT("initializing player inputs", GameConsole::eDEBUG);
+    restoreLocalHumanControl();
     for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
     {
         auto* input = m_pMap->getPlayer(i)->getBaseGameInput();
@@ -2256,14 +2374,14 @@ void GameMenue::saveGame()
     QStringList wildcards;
     wildcards.append("*" + getSaveFileEnding());
     QString path = Settings::getInstance()->getUserPath() + "savegames";
-    spFileDialog saveDialog = MemoryManagement::create<FileDialog>(path, wildcards, true, m_pMap->getMapName(), false, tr("Save"));
+    spMapFileDialog saveDialog = MemoryManagement::create<MapFileDialog>(path, wildcards, true, m_pMap->getMapName(), tr("Save"));
     addChild(saveDialog);
-    connect(saveDialog.get(), &FileDialog::sigFileSelected, this, [this](QString filename)
+    connect(saveDialog.get(), &MapFileDialog::sigFileSelected, this, [this](QString filename)
     {
         saveMap(filename);
     }, Qt::QueuedConnection);
     setFocused(false);
-    connect(saveDialog.get(), &FileDialog::sigCancel, this, &GameMenue::editFinishedCanceled, Qt::QueuedConnection);
+    connect(saveDialog.get(), &MapFileDialog::sigCancel, this, &GameMenue::editFinishedCanceled, Qt::QueuedConnection);
 }
 
 QString GameMenue::getSaveFileEnding()
@@ -2293,7 +2411,7 @@ void GameMenue::showSaveAndExitGame()
         wildcards.append("*.sav");
     }
     QString path = Settings::getInstance()->getUserPath() + "savegames";
-    spFileDialog saveDialog = MemoryManagement::create<FileDialog>(path, wildcards, true, m_pMap->getMapName(), false, tr("Save"));
+    spMapFileDialog saveDialog = MemoryManagement::create<MapFileDialog>(path, wildcards, true, m_pMap->getMapName(), tr("Save"));
     addChild(saveDialog);
     connect(saveDialog.get(), &FileDialog::sigFileSelected, this, &GameMenue::saveMapAndExit, Qt::QueuedConnection);
     setFocused(false);
@@ -2374,6 +2492,7 @@ void GameMenue::doSaveMap()
                         m_pMap->serializeObject(stream);
                         file.close();
                         Settings::getInstance()->setLastSaveGame(m_saveFile);
+                        Settings::getInstance()->saveSettings();
                     }
                 }
                 else
@@ -2944,7 +3063,7 @@ void GameMenue::showLoadSaveGame()
     QStringList wildcards;
     wildcards.append("*.sav");
     QString path = Settings::getInstance()->getUserPath() + "savegames";
-    spFileDialog saveDialog = MemoryManagement::create<FileDialog>(path, wildcards, false, "", false, tr("Load"));
+    spMapFileDialog saveDialog = MemoryManagement::create<MapFileDialog>(path, wildcards, false, "", tr("Load"));
     addChild(saveDialog);
     connect(saveDialog.get(), &FileDialog::sigFileSelected, this, &GameMenue::loadSaveGame, Qt::QueuedConnection);
     connect(saveDialog.get(), &FileDialog::sigCancel, this, [this]()

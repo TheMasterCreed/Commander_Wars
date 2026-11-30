@@ -12,14 +12,16 @@ bool operator<(const PathFindingSystem::Node& pNodeLhs, const PathFindingSystem:
             // same end cost but currently cheaper cost
             (pNodeLhs.currentCosts < pNodeRhs.currentCosts && pNodeLhs.totalCost == pNodeRhs.totalCost) ||
             // same
-            (pNodeLhs.distance < pNodeRhs.distance && pNodeLhs.currentCosts == pNodeRhs.currentCosts && pNodeLhs.totalCost == pNodeRhs.totalCost);
+            (pNodeLhs.distance < pNodeRhs.distance && pNodeLhs.currentCosts == pNodeRhs.currentCosts && pNodeLhs.totalCost == pNodeRhs.totalCost) ||
+            (pNodeLhs.queueOrder < pNodeRhs.queueOrder && pNodeLhs.distance == pNodeRhs.distance &&
+             pNodeLhs.currentCosts == pNodeRhs.currentCosts && pNodeLhs.totalCost == pNodeRhs.totalCost);
 }
 
 PathFindingSystem::PathFindingSystem(qint32 startX, qint32 startY,
                                      qint32 width, qint32 heigth)
     : m_StartPoint(startX, startY),
     m_width(width),
-    m_heigth(heigth),
+    m_height(heigth),
     m_costs(width * heigth, infinite),
     m_DirectionMap(width * heigth, Directions::Unknown),
     m_movecosts(width * heigth, std::array<qint32, Directions::Max>({infinite, infinite, infinite, infinite}))
@@ -45,14 +47,15 @@ void PathFindingSystem::setFinishNode(qint32 x, qint32 y)
 void PathFindingSystem::explore()
 {
     if (m_StartPoint.x() < 0 || m_StartPoint.y() < 0
-        || m_StartPoint.x() >= m_width || m_StartPoint.y() >= m_heigth)
+        || m_StartPoint.x() >= m_width || m_StartPoint.y() >= m_height)
     {
         oxygine::handleErrorPolicy(oxygine::ep_show_error, "PathFindingSystem::explore invalid start point");
         return;
     }
     qint32 neighboursIndex = getIndex(m_StartPoint.x(), m_StartPoint.y());
+    qint64 queueOrder = 0;
     m_OpenList.push_back(Node(m_StartPoint.x(), m_StartPoint.y(), neighboursIndex, 0, 0,
-                              m_StartPoint.x(), m_StartPoint.y(), 0));
+                              m_StartPoint.x(), m_StartPoint.y(), 0, queueOrder++));
     qint32 remainingCosts;
     qint32 neighboursX = -1;
     qint32 neighboursY = -1;
@@ -62,8 +65,12 @@ void PathFindingSystem::explore()
     while (!m_OpenList.empty())
     {
         // get current node and pop it
-        Node pCurrent = m_OpenList.front();
-        m_OpenList.pop_front();
+        std::pop_heap(m_OpenList.begin(), m_OpenList.end(), [](const Node& lhs, const Node& rhs)
+        {
+            return rhs < lhs;
+        });
+        Node pCurrent = m_OpenList.back();
+        m_OpenList.pop_back();
         if (pCurrent.index < 0 || m_costs[pCurrent.index] != infinite)
         {
             if (pCurrent.index < 0)
@@ -130,7 +137,7 @@ void PathFindingSystem::explore()
             else if (i == 2)
             {
                 // bottom
-                if (pCurrent.y + 1 < m_heigth)
+                if (pCurrent.y + 1 < m_height)
                 {
                     neighboursIndex = pCurrent.index + m_width;
                     fieldCost = m_costs[neighboursIndex];
@@ -181,8 +188,13 @@ void PathFindingSystem::explore()
                     // node we want to insert
                     Node workNode = Node(neighboursX, neighboursY, neighboursIndex, totalCost, newCosts,
                                          pCurrent.x, pCurrent.y,
-                                         qAbs(neighboursX - m_StartPoint.x()) + qAbs(neighboursY - m_StartPoint.y()));
-                    m_OpenList.insert(std::upper_bound(m_OpenList.cbegin(), m_OpenList.cend(), workNode), workNode);
+                                         qAbs(neighboursX - m_StartPoint.x()) + qAbs(neighboursY - m_StartPoint.y()),
+                                         queueOrder++);
+                    m_OpenList.push_back(workNode);
+                    std::push_heap(m_OpenList.begin(), m_OpenList.end(), [](const Node& lhs, const Node& rhs)
+                    {
+                        return rhs < lhs;
+                    });
                 }
             }
         }
@@ -210,7 +222,7 @@ std::vector<QPoint> PathFindingSystem::getAllNodePointsFast(qint32 maxRange)
     std::vector<QPoint> points;
     for (qint32 x = 0; x < m_width; x++)
     {
-        for (qint32 y = 0; y < m_heigth; y++)
+        for (qint32 y = 0; y < m_height; y++)
         {
             qint32 cost = m_costs[getIndex(x, y)];
             if (cost >= 0 && cost < maxRange)
@@ -227,7 +239,7 @@ QmlVectorPoint* PathFindingSystem::getAllQmlVectorPoints()
     auto* ret = MemoryManagement::createAndTrackJsObject<QmlVectorPoint>();
     for (qint32 x = 0; x < m_width; x++)
     {
-        for (qint32 y = 0; y < m_heigth; y++)
+        for (qint32 y = 0; y < m_height; y++)
         {
             qint32 cost = m_costs[getIndex(x, y)];
             if (cost >= 0 && cost < infinite)
@@ -305,7 +317,7 @@ std::vector<QPoint> PathFindingSystem::getPathFast(qint32 x, qint32 y) const
 qint32 PathFindingSystem::getTargetCosts(qint32 x, qint32 y) const
 {
     if (x >= 0 && x < m_width &&
-        y >= 0 && y < m_heigth)
+        y >= 0 && y < m_height)
     {
         const qint32 cost = m_costs[getIndex(x, y)];
         if (cost < infinite)

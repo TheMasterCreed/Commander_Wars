@@ -941,6 +941,11 @@ void HumanPlayerInput::selectUnit(qint32 x, qint32 y)
     }
     m_pUnitPathFindingSystem->explore();
     createMarkedMoveFields();
+    if (Settings::getInstance()->getAutoShowAttackableFields())
+    {
+        showSelectedUnitAttackableFields(true, false);
+    }
+
     Mainapp::getInstance()->continueRendering();
 }
 
@@ -1112,6 +1117,7 @@ void HumanPlayerInput::cursorMoved(qint32 x, qint32 y)
 
 void HumanPlayerInput::createSimpleZInformation(qint32 x, qint32 y, const MarkedFieldData::ZInformation* pData)
 {
+    Mainapp::getInstance()->pauseRendering();
     CONSOLE_PRINT("HumanPlayerInput::createSimpleZInformation " + QString::number(pData->singleValue) , GameConsole::eDEBUG);
     if (m_ZInformationLabel.get() != nullptr)
     {
@@ -1181,6 +1187,7 @@ void HumanPlayerInput::createSimpleZInformation(qint32 x, qint32 y, const Marked
         m_pMap->addChild(m_ZInformationLabel);
         zoomChanged(m_pMap->getZoom());
     }
+    Mainapp::getInstance()->continueRendering();
 }
 
 bool HumanPlayerInput::inputAllowed()
@@ -1214,6 +1221,7 @@ void HumanPlayerInput::nextTurn()
 
 void HumanPlayerInput::createComplexZInformation(qint32 x, qint32 y, const MarkedFieldData::ZInformation* pData)
 {
+    Mainapp::getInstance()->pauseRendering();
     if (m_ZInformationLabel.get() != nullptr)
     {
         m_ZInformationLabel->detachAndRemove();
@@ -1314,6 +1322,7 @@ void HumanPlayerInput::createComplexZInformation(qint32 x, qint32 y, const Marke
     m_ZInformationLabel->setPriority(static_cast<qint32>(Mainapp::ZOrder::FocusedObjects));
     m_pMap->addChild(m_ZInformationLabel);
     zoomChanged(m_pMap->getZoom());
+    Mainapp::getInstance()->continueRendering();
 }
 
 bool HumanPlayerInput::getLeftClickEnabled() const
@@ -1340,6 +1349,7 @@ void HumanPlayerInput::zoomChanged(float zoom)
 
 void HumanPlayerInput::createCursorPath(qint32 x, qint32 y)
 {
+    Mainapp::getInstance()->pauseRendering();
     CONSOLE_PRINT("HumanPlayerInput::createCursorPath", GameConsole::eDEBUG);
     auto points = m_ArrowPoints;
     QPoint lastPoint = QPoint(-1, -1);
@@ -1406,6 +1416,7 @@ void HumanPlayerInput::createCursorPath(qint32 x, qint32 y)
             createArrow(m_ArrowPoints);
         }
     }
+    Mainapp::getInstance()->continueRendering();
 }
 
 QStringList HumanPlayerInput::getEmptyActionList()
@@ -1585,12 +1596,12 @@ void HumanPlayerInput::keyDown(oxygine::KeyEvent event)
         else if (cur == Settings::getInstance()->getKey_ShowAttackFields() ||
                  cur == Settings::getInstance()->getKey_ShowAttackFields2())
         {
-            showSelectedUnitAttackableFields(true);
+            showSelectedUnitAttackableFields(true, true);
         }
         else if (cur == Settings::getInstance()->getKey_ShowIndirectAttackFields() ||
                  cur == Settings::getInstance()->getKey_ShowIndirectAttackFields2())
         {
-            showSelectedUnitAttackableFields(false);
+            showSelectedUnitAttackableFields(false, true);
         }
         else if (cur == Settings::getInstance()->getKey_QuickAction())
         {
@@ -1614,7 +1625,7 @@ void HumanPlayerInput::onFocusLost()
     m_quickAction = false;
 }
 
-void HumanPlayerInput::showSelectedUnitAttackableFields(bool all)
+void HumanPlayerInput::showSelectedUnitAttackableFields(bool all, bool hideExistingFields)
 {
     CONSOLE_PRINT("HumanPlayerInput::showSelectedUnitAttackableFields", GameConsole::eDEBUG);
     if (m_pUnitPathFindingSystem.get() != nullptr &&
@@ -1639,36 +1650,41 @@ void HumanPlayerInput::showSelectedUnitAttackableFields(bool all)
         }
         else
         {
-            Mainapp::getInstance()->getAudioManager()->playSound("selectunit.wav");
-            for (auto & fields : m_Fields)
+            if (hideExistingFields)
             {
-                fields->setVisible(false);
+                Mainapp::getInstance()->getAudioManager()->playSound("selectunit.wav");
+                for (auto & fields : m_Fields)
+                {
+                    fields->setVisible(false);
+                }
             }
             Unit* currentUnit = m_pGameAction->getTargetUnit();
-            QPoint position = currentUnit->getPosition();
-            qint32 distance = currentUnit->getMovementpoints(position);
-            distance += currentUnit->getMaxRange(position);
-
-            std::vector<QPoint> usedFields;
-            
-            for (qint32 x = 0; x < m_pMap->getMapWidth(); x++)
+            if (currentUnit != nullptr) 
             {
-                for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
+                QPoint position = currentUnit->getPosition();
+                qint32 distance = currentUnit->getMovementpoints(position);
+                distance += currentUnit->getMaxRange(position);
+                std::vector<QPoint> usedFields;
+                for (qint32 x = 0; x < m_pMap->getMapWidth(); x++)
                 {
-                    Unit* pUnit = m_pMap->getTerrain(x, y)->getUnit();
-                    if ((pUnit != nullptr) &&
-                        m_pPlayer->isEnemyUnit(pUnit) &&
-                        (!pUnit->isStealthed(m_pPlayer)))
+                    for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
                     {
-                        QPoint unitPositionpUnit(x, y);
-                        qint32 currentMaxDistance = distance;
-                        currentMaxDistance += pUnit->getMovementpoints(unitPositionpUnit);
-                        currentMaxDistance += pUnit->getMaxRange(unitPositionpUnit);
-                        if (GlobalUtils::getDistance(unitPositionpUnit, position) <= currentMaxDistance)
+                        Unit* pUnit = m_pMap->getTerrain(x, y)->getUnit();
+                        if ((pUnit != nullptr) &&
+                            m_pPlayer->isEnemyUnit(pUnit) &&
+                            (!pUnit->isStealthed(m_pPlayer)))
                         {
-                            if(all || pUnit->getBaseMaxRange() > 1)
+                            QPoint unitPositionpUnit(x, y);
+                            qint32 currentMaxDistance = distance;
+                            currentMaxDistance += pUnit->getMovementpoints(unitPositionpUnit);
+                            currentMaxDistance += pUnit->getMaxRange(unitPositionpUnit);
+                            if (GlobalUtils::getDistance(unitPositionpUnit, position) <= currentMaxDistance && 
+                                pUnit->isAttackable(currentUnit))
                             {
-                                showUnitAttackFields(pUnit, usedFields);
+                                if(all || pUnit->getBaseMaxRange() > 1)
+                                {
+                                    showUnitAttackFields(pUnit, usedFields, hideExistingFields);
+                                }
                             }
                         }
                     }
@@ -1679,7 +1695,7 @@ void HumanPlayerInput::showSelectedUnitAttackableFields(bool all)
     
 }
 
-void HumanPlayerInput::showUnitAttackFields(Unit* pUnit, std::vector<QPoint> & usedFields)
+void HumanPlayerInput::showUnitAttackFields(Unit* pUnit, std::vector<QPoint> & usedFields, bool hideExistingFields)
 {
     Mainapp::getInstance()->pauseRendering();
     UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
@@ -1711,7 +1727,14 @@ void HumanPlayerInput::showUnitAttackFields(Unit* pUnit, std::vector<QPoint> & u
                     !GlobalUtils::contains(usedFields, QPoint(target.x(), target.y())))
                 {
                     usedFields.push_back(target);
-                    m_InfoFields.push_back(createMarkedFieldActor(target, QColor(255, 0, 0)));
+                    if (hideExistingFields)
+                    {
+                        m_InfoFields.push_back(createMarkedFieldActor(target, QColor(255, 0, 0)));
+                    }
+                    else if (GlobalUtils::contains(m_FieldPoints, target))
+                    {
+                        m_InfoFields.push_back(createMarkedFieldActor(target, QColor(255, 165, 0)));
+                    }
                 }
             }
         }

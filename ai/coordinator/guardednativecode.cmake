@@ -30,7 +30,7 @@ set(guarded_code_declarations
     "BaseForest|resources/scripts/terrain/__baseforest.js|__BASEFOREST|384741870E787163123E8F60B3E3990C6EB3C9C0C6C338DC00580E3F901F4E35|9693|Terrain"
     "BaseMountain|resources/scripts/terrain/__basemountain.js|__BASEMOUNTAIN|97BF3B089273EF5BC4207C580F74EF78F9D4C3F4E380125B22D777B1AEDB92C1|7251|Terrain"
     "BaseStreet|resources/scripts/terrain/__basestreet.js|__BASESTREET|A17AFF2D74ECC424718E41D880580CFEC938E3FEF7C5FF8D845A529ACE8C7C4E|11495|Terrain"
-    "Plains|resources/scripts/terrain/plains.js|PLAINS|4A475B5F0A1CEDEBC5B44A9A8E3E7E8A9FCED970204415096B5FFA62E9D8485F|2875|Terrain"
+    "Plains|resources/scripts/terrain/PLAINS.js|PLAINS|4A475B5F0A1CEDEBC5B44A9A8E3E7E8A9FCED970204415096B5FFA62E9D8485F|2875|Terrain"
     "Forest|resources/scripts/terrain/forest.js|FOREST|FCE194CABBEFAEB445CD853E794F86DD2F2E741F461E36C46A3058A9A6DD1795|860|BaseForest"
     "Mountain|resources/scripts/terrain/mountain.js|MOUNTAIN|225E0A74EE5C3D6A5ADE894872F4BBE8FDFA765626E7F3A03850B966C85BC96E|546|BaseMountain"
     "Street|resources/scripts/terrain/street.js|STREET|A522109D3EF5D59CB7CD8010DEFC54425DD3B7B66C1E80FD7000190412B147CC|835|BaseStreet"
@@ -60,17 +60,19 @@ foreach(guarded_code_entry IN LISTS guarded_code_declarations)
     list(GET guarded_code_fields 4 guarded_code_bytes)
     list(GET guarded_code_fields 5 guarded_code_parent)
     set(guarded_code_file "${CMAKE_CURRENT_SOURCE_DIR}/${guarded_code_path}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${guarded_code_file}")
-    file(SIZE "${guarded_code_file}" guarded_code_size)
     set(guarded_code_literal "")
     set(guarded_code_available_bytes 0)
-    if(guarded_code_size EQUAL guarded_code_bytes)
-        file(SHA256 "${guarded_code_file}" guarded_code_actual_hash)
-        string(TOUPPER "${guarded_code_actual_hash}" guarded_code_actual_hash)
-        if(guarded_code_actual_hash STREQUAL guarded_code_hash)
-            file(READ "${guarded_code_file}" guarded_code_hex HEX)
-            string(REGEX REPLACE "(..)" "\\\\x\\1" guarded_code_literal "${guarded_code_hex}")
-            set(guarded_code_available_bytes "${guarded_code_bytes}")
+    if(EXISTS "${guarded_code_file}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${guarded_code_file}")
+        file(SIZE "${guarded_code_file}" guarded_code_size)
+        if(guarded_code_size EQUAL guarded_code_bytes)
+            file(SHA256 "${guarded_code_file}" guarded_code_actual_hash)
+            string(TOUPPER "${guarded_code_actual_hash}" guarded_code_actual_hash)
+            if(guarded_code_actual_hash STREQUAL guarded_code_hash)
+                file(READ "${guarded_code_file}" guarded_code_hex HEX)
+                string(REGEX REPLACE "(..)" "\\\\x\\1" guarded_code_literal "${guarded_code_hex}")
+                set(guarded_code_available_bytes "${guarded_code_bytes}")
+            endif()
         endif()
     endif()
     if(guarded_code_available_bytes EQUAL 0)

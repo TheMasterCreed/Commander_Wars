@@ -82,6 +82,7 @@ void VeryEasyAI::process()
         m_rebuildIslandMaps = false;
         // remove island maps of the last turn
         m_IslandMaps.clear();
+        rebuildIsland(pUnits);
     }
     rebuildIsland(pUnits);
     // Deferred post-animation kill callbacks inside threadProcessEvents can remove units from the map.
@@ -534,6 +535,10 @@ bool VeryEasyAI::loadUnits(spQmlVectorUnit & pUnits)
 bool VeryEasyAI::moveUnit(spGameAction & pAction, Unit* pUnit, QStringList& actions,
                           std::vector<QVector3D>& targets, std::vector<QVector3D>& transporterTargets, bool unload)
 {
+    if (targets.empty())
+    {
+        return false;
+    }
     AI_CONSOLE_PRINT("VeryEasyAI::moveUnit()", GameConsole::eDEBUG);
     TargetedUnitPathFindingSystem pfs(m_pMap, pUnit, targets, &m_MoveCostMap);
     pfs.explore();
@@ -550,7 +555,7 @@ bool VeryEasyAI::moveUnit(spGameAction & pAction, Unit* pUnit, QStringList& acti
             {
                 auto path = turnPfs.getPathFast(targetFields.x(), targetFields.y());
                 pAction->setMovepath(path, turnPfs.getCosts(path));
-                pAction->setActionID(ACTION_UNLOAD);
+                pAction->setActionID(CoreAI::getUnloadAction(pUnit));
                 // this isn't ideal since we unload the units in a random order and not the best fitting order
                 // but we're lazy here for the very easy ai
                 while (true)

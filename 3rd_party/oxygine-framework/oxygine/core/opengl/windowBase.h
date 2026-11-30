@@ -1,7 +1,13 @@
 #pragma once
 #include <QOpenGLWindow>
 #include <QOpenGLFunctions>
-#include <QMutex>
+#include <mutex>
+#include <atomic>
+
+#include "3rd_party/oxygine-framework/oxygine/core/renderer.h"
+#include "game/GameEnums.h"
+
+using spQThread = std::shared_ptr<QThread>;
 
 namespace oxygine
 {
@@ -9,27 +15,37 @@ namespace oxygine
     {
         Q_OBJECT
     public:
-        WindowBase() = default;
-        virtual ~WindowBase() = default;
-        void redrawUi();
+        WindowBase();
+        virtual ~WindowBase();
+        void setupRendering();
+        Renderer & getRenderer()
+        {
+            return m_renderer;
+        }
+    signals:
+        void sigNextStartUpStep(GameEnums::StartupPhase step);
+
     public slots:
         virtual void initializeGL() override;
         virtual void launchGame() = 0;
+        void redrawUi();
     protected:
         virtual void resizeGL(qint32 w, qint32 h) override;
         virtual void paintGL() override;
         virtual void updateData() = 0;
-        bool beginRendering();
         static QSurfaceFormat::RenderableType getRenderableType();
     private:
         void swapDisplayBuffers();
     protected:
+        friend Renderer;
         bool m_renderEnabled{true};
-        qint32 m_repeatedFramesDropped{0};
-        qint32 m_pausedCounter{0};
-        QMutex m_renderSync;
+        std::atomic<quint8> m_pausedCounter{0};
+        std::mutex m_renderSync;
         bool m_quit{false};
         bool m_terminating{false};
         bool m_noUi{false};
+        bool m_renderingInitialized{false};
+        spQThread m_renderThread;
+        Renderer m_renderer;
     };
 }

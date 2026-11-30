@@ -24,32 +24,47 @@ public:
     Q_INVOKABLE void setCurrentText(const QString text);
     Q_INVOKABLE qint32 getCursorPosition() const;
     Q_INVOKABLE void setCursorPosition(qint32 position);
+    Q_INVOKABLE bool getReadonly() const;
+    /**
+     * @brief setReadonly changes the readonly mode of this textbox.
+     * In readonly mode the shown text can't be modified by user input,
+     * but it can still be selected and copied, the texteditor can be focused
+     * and the cursor can still be moved.
+     * @param readonly
+     */
+    Q_INVOKABLE void setReadonly(bool readonly);
+    QObject* getInputMethodFocusObject() override;
 signals:
     void sigSetText(const QString text);
+    void sigSetReadonlyToEdit(const bool editable);
 public slots:
-    virtual void focusedLost() override;
+    void focusedLost() override;
+protected slots:
+    void focusedInternal() override;
 
 private slots:
     void editFinished();
 protected:
     static qint32 getClickedLinePosition(qint32 x, const QString & line, const QFont & font);
-    virtual bool doHandleEvent(QEvent *event) override;
+    bool doHandleEvent(QEvent *event) override;
     virtual bool onEditFinished() = 0;
-    virtual void focused() override;
-    virtual void looseFocusInternal() override;
+    void focused() override;
+    void looseFocusInternal() override;
     /**
      * @brief getDrawText
      * @param text
      * @return the draw text in pseudo html format
      */
     QString getDrawText(const QString & text);
-    virtual void inputMethodQuery(Qt::InputMethodQuery query, QVariant arg) override;
+    void inputMethodEvent(QInputMethodEvent* event) override;
+    void inputMethodQueryEvent(QInputMethodQueryEvent* event) override;
 protected:
-    std::shared_ptr<EventTextEdit> m_lineEdit;
+    spEventTextEdit m_lineEdit;
     bool m_LineEditFocused{false};
     QElapsedTimer m_toggle;
     qint32 m_focusPosition{-1};
     bool m_multiline{false};
+    bool m_readonly{false};
 };
 
 Q_DECLARE_INTERFACE(TextInput, "TextInput");

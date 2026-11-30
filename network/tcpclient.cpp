@@ -57,7 +57,7 @@ void TCPClient::connectTCP(QString address, quint16 port, QString secondaryAdres
     connect(this, &TCPClient::sigDisconnectClient, this, &TCPClient::disconnectTCP, Qt::QueuedConnection);
     connect(this, &TCPClient::sigDisconnectTCP, this, &TCPClient::disconnectTCP, Qt::QueuedConnection);
     connect(m_pSocket.get(), &QAbstractSocket::errorOccurred, this, &TCPClient::disconnectTCP, Qt::QueuedConnection);    
-    m_pSocket->setSslConfiguration(getSslConfiguration());
+    m_pSocket->setSslConfiguration(getClientSslConfiguration());
     m_pSocket->connectToHostEncrypted(address, port);
     
     // Start RX-Task
@@ -188,7 +188,15 @@ void TCPClient::startKeepAliveHandling()
 void TCPClient::keepAliveTimeout()
 {
     CONSOLE_PRINT_MODULE("Keep alive timeout. Disconnecting" + QString::number(m_socketID), GameConsole::eLogLevels::eDEBUG, GameConsole::eKeepAlive);
-    disconnectTCP();
+    if (m_onServer)
+    {
+        // the owning server has to drop the client so the slot is freed and everyone is told
+        emit sigDisconnectClient(m_socketID);
+    }
+    else
+    {
+        disconnectTCP();
+    }
 }
 
 void TCPClient::keepAlive()

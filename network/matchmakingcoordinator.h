@@ -4,6 +4,7 @@
 
 
 #include <QObject>
+#include <QMap>
 #include "network/automatchmaker.h"
 
 class MainServer;
@@ -62,11 +63,13 @@ public slots:
      * @param objData
      */
     void getMatchMakingData(const QString & playerId, QJsonObject & objData);
+    void releaseExpiredAutoMatchPlayers(const QString &matchId, const QStringList &players);
 private:
     /**
      * @brief removeMatches
      */
     void removeMatches();
+    bool storeMatchResult(const QString &matchId, const QJsonObject &objData);
     /**
      * 
     */
@@ -76,6 +79,8 @@ private:
      * @brief m_autoMatchMakers
      */
     QMap<QString, spAutoMatchMaker> m_autoMatchMakers;
+    QMap<QString, QString> m_scriptPaths;
+    QMap<QString, qint64> m_scriptModifiedTimes;
     MainServer* m_mainServer{nullptr};
 };
 

@@ -11,6 +11,7 @@
 
 #include "coreengine/interpreter.h"
 #include "coreengine/mainapp.h"
+#include "coreengine/settings.h"
 #include "coreengine/virtualpaths.h"
 
 
@@ -90,17 +91,19 @@ public:
     {
         m_pInstance.reset();
     }
+    void loadRessources(QString resPath);
 
 protected:
     explicit RessourceManagement(QString resPath, QString scriptPath, bool raiseErrors = true);
-   virtual ~RessourceManagement() = default;
-    void loadRessources(QString resPath);
+    virtual ~RessourceManagement() = default;
     void loadAll(QStringList& list);
     void reset(QStringList& list);
     QStringList getSearchPaths();
+    bool isExcludeFromIds(const QString & path);
 protected:
     QStringList m_loadedRessources;
     QString m_scriptPath;
+    QStringList m_excludeIdPaths;
     bool m_loaded{false};
     bool m_raiseErrors{true};
 private:
@@ -230,6 +233,19 @@ void RessourceManagement<TClass>::loadAll()
 }
 
 template<class TClass>
+bool RessourceManagement<TClass>::isExcludeFromIds(const QString & path)
+{
+    for (auto & exludePaths : m_excludeIdPaths)
+    {
+        if (path.contains(exludePaths))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+template<class TClass>
 void RessourceManagement<TClass>::loadAll(QStringList& list)
 {    
     Interpreter* pInterpreter = Interpreter::getInstance();
@@ -252,6 +268,30 @@ void RessourceManagement<TClass>::loadAll(QStringList& list)
             }
         }
     }
+    if (!m_scriptPath.isEmpty())
+    {
+        const QString resourceScriptPath = "resources/" + m_scriptPath;
+        QStringList scriptPaths = VirtualPaths::createSearchPath(resourceScriptPath, false);
+        const QStringList mods = Settings::getInstance()->getMods();
+        for (const auto & mod : mods)
+        {
+            const QStringList modPaths = VirtualPaths::createSearchPath(mod, false);
+            for (const auto & modPath : modPaths)
+            {
+                scriptPaths.append(modPath + "/" + m_scriptPath);
+                scriptPaths.append(modPath + "/" + resourceScriptPath);
+            }
+        }
+        searchPaths.clear();
+        for (const auto & path : scriptPaths)
+        {
+            const QString canonicalPath = QFileInfo(path).canonicalFilePath();
+            if (!canonicalPath.isEmpty() && !searchPaths.contains(canonicalPath))
+            {
+                searchPaths.append(canonicalPath);
+            }
+        }
+    }
     for (qint32 i = 0; i < searchPaths.size(); i++)
     {
         QString path = searchPaths[i];
@@ -262,15 +302,16 @@ void RessourceManagement<TClass>::loadAll(QStringList& list)
         {
             dirIter.next();
             QString id = dirIter.fileInfo().fileName().split(".").at(0).toUpper();
+            QString path = dirIter.fileInfo().filePath();
             if (!id.startsWith("__") &&
                 !id.startsWith("___"))
             {
-                pInterpreter->openScript(dirIter.fileInfo().filePath(), true);
-                if (!list.contains(id))
+                pInterpreter->openScript(path, true);
+                if (!list.contains(id) && !isExcludeFromIds(path))
                 {
                     if (m_raiseErrors && !pInterpreter->exists(id))
                     {
-                        CONSOLE_PRINT("File: " + dirIter.fileInfo().filePath() + " didn't add an object named " + id + " to the game", GameConsole::eERROR);
+                        CONSOLE_PRINT("File: " + path + " didn't add an object named " + id + " to the game", GameConsole::eERROR);
                     }
                     else
                     {

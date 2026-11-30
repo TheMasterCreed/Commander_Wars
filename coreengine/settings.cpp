@@ -17,6 +17,9 @@
 #include <QInputDevice>
 #include <QDirIterator>
 #include <QUuid>
+#ifdef AUDIOSUPPORT
+#include <portaudio.h>
+#endif
 
 #include "coreengine/settings.h"
 #include "coreengine/filesupport.h"
@@ -600,7 +603,7 @@ void Settings::setFramesPerSecond(qint32 newFramesPerSecond)
     Mainapp* pApp = Mainapp::getInstance();
     if (pApp != nullptr)
     {
-        pApp->setTimerCycle(msPerSec / m_framesPerSecond);
+        emit pApp->getRenderer().sigSetTimerCycle(msPerSec / m_framesPerSecond);
     }
 }
 
@@ -652,10 +655,7 @@ bool Settings::getGamepadEnabled()
 void Settings::setGamepadEnabled(bool newGamepadEnabled)
 {
     m_gamepadEnabled = newGamepadEnabled;
-    if (m_gamepadEnabled)
-    {
-        Mainapp::getInstance()->getGamepad().init();
-    }
+    Mainapp::getInstance()->getGamepad().updateState();
 }
 
 bool Settings::getUseCoMinis()
@@ -763,7 +763,22 @@ void Settings::setUserPath(const QString newUserPath)
         }
         m_userPath = folder;
     }
+    if (!m_userPath.isEmpty() && 
+        !QDir().exists(m_userPath) && 
+        !QDir().mkpath(m_userPath))
+    {
+        CONSOLE_PRINT("Failed to create directory for user path: " + m_userPath, GameConsole::eINFO);
+    }
     VirtualPaths::setSearchPath(m_userPath, m_activeMods);
+}
+
+bool Settings::isAndroidDevice() const
+{
+#ifdef Q_OS_ANDROID
+    return true;
+#else
+    return false;
+#endif // Q_OS_ANDROID
 }
 
 bool Settings::getSmallScreenDevice()
@@ -1411,12 +1426,28 @@ QString Settings::getActiveUserPath()
 {
     bool smallScreenDevice = hasSmallScreen();
     QString defaultPath = "";
-    if (smallScreenDevice)
+#ifdef Q_OS_ANDROID
+    QString publicDataPath = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    if (!publicDataPath.isEmpty() && QFileInfo(publicDataPath).isWritable())
     {
-        defaultPath = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/commander_wars/";
+        defaultPath = publicDataPath;
     }
-#ifdef USEAPPCONFIGPATH
-    defaultPath = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/";
+    else
+    {
+        publicDataPath = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        if (!publicDataPath.isEmpty() && QFileInfo(publicDataPath).isWritable())
+        {
+            defaultPath = publicDataPath;
+        }
+        else
+        {
+            defaultPath = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        }
+    }
+#elif defined(USEAPPCONFIGPATH)
+    defaultPath = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+#elif defined(Q_OS_MACOS)
+    defaultPath = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
 #endif
     Mainapp::getInstance()->getParser().getUserPath(defaultPath);
     if (!defaultPath.isEmpty())
@@ -1593,6 +1624,7 @@ void Settings::setup()
             MemoryManagement::create<Value<bool>>("Game", "CoordinatedAiStockControl", &m_coordinatedAiStockControl, false, false, true),
             MemoryManagement::create<Value<qint32>>("Game", "CoordinatedHorizon", &m_coordinatedHorizon, COORDINATED_HORIZON_AUTO, COORDINATED_HORIZON_AUTO, COORDINATED_HORIZON_MAX),
             MemoryManagement::create<Value<qint32>>("Game", "DebounceTime", &m_debounceTimeMs, 20, 0, std::numeric_limits<qint32>::max()),
+            MemoryManagement::create<Value<bool>>("Game", "AutoShowAttackableFields", &m_autoShowAttackableFields, true, false, true),
 
             // network
             MemoryManagement::create<Value<quint16>>("Network", "GamePort", &m_GamePort, 9001, 0, std::numeric_limits<quint16>::max()),
@@ -1622,6 +1654,18 @@ void Settings::setup()
             MemoryManagement::create<Value<QString>>("Mailing", "MailServerUsername", &m_mailServerUsername, "", "", ""),
             MemoryManagement::create<Value<qint32>>("Mailing", "MailServerAuthMethod", &m_mailServerAuthMethod, 1, 0, 1),
             MemoryManagement::create<Value<QString>>("Mailing", "MailServerSendAddress", &m_mailServerSendAddress, "", "", ""),
+            // 2 factor authentication
+            MemoryManagement::create<Value<qint64>>("TwoFactorAuthentication", "TotpSetupTimeoutMs", &m_totpSetupTimeoutMs, 10 * 60 * 1000, 0, std::numeric_limits<qint64>::max()),
+            MemoryManagement::create<Value<qint64>>("TwoFactorAuthentication", "PasswordResetTimeoutMs", &m_passwordResetTimeoutMs, 5 * 60 * 1000, 0, std::numeric_limits<qint64>::max()),
+            MemoryManagement::create<Value<qint32>>("TwoFactorAuthentication", "PasswordResetMaxAttempts", &m_passwordResetMaxAttempts, 5, 0, std::numeric_limits<qint32>::max()),
+            MemoryManagement::create<Value<qint64>>("TwoFactorAuthentication", "PasswordFailTimeoutS", &m_passwordFailTimeoutS, 24 * 60 * 60, 0, std::numeric_limits<qint64>::max()),
+            MemoryManagement::create<Value<qint32>>("TwoFactorAuthentication", "LoginPasswordMaxAttempts", &m_loginPasswordMaxAttempts, 5, 0, std::numeric_limits<qint32>::max()),
+            MemoryManagement::create<Value<qint64>>("TwoFactorAuthentication", "LoginPasswordFailTimeoutS", &m_loginPasswordFailTimeoutS, 24 * 60 * 60, 0, std::numeric_limits<qint64>::max()),
+
+            // news
+            MemoryManagement::create<Value<QString>>("News", "NewsUrl", &m_newsUrl, "https://raw.githubusercontent.com/Robosturm/Commander_Wars/master/news.json", "", ""),
+            MemoryManagement::create<Value<QString>>("News", "LastNewsHash", &m_lastNewsHash, "", "", ""),
+            MemoryManagement::create<Value<bool>>("News", "NewsEnabled", &m_newsEnabled, true, false, true),
 
             // auto saving
             MemoryManagement::create<Value<std::chrono::seconds>>("Autosaving", "AutoSavingTime", &m_autoSavingCylceTime, std::chrono::seconds(60 * 5), std::chrono::seconds(0), std::chrono::seconds(60 * 60 * 24)),
@@ -1634,7 +1678,7 @@ void Settings::setup()
             MemoryManagement::create<Value<bool>>("Logging", "CoordinatedDecisionLogCandidates", &m_coordinatedDecisionLogCandidates, false, false, true),
             MemoryManagement::create<Value<bool>>("Logging", "CoordinatedDecisionLogStock", &m_coordinatedDecisionLogStock, false, false, true),
             MemoryManagement::create<Value<GameConsole::eLogLevels>>("Logging", "LogLevel", &m_defaultLogLevel, static_cast<GameConsole::eLogLevels>(DEBUG_LEVEL), GameConsole::eLogLevels::eOFF, GameConsole::eLogLevels::eFATAL),
-            MemoryManagement::create<Value<quint64>>("Logging", "LogModules", &m_defaultLogModuls, GameConsole::eGeneral | GameConsole::eJavaScript, 0, std::numeric_limits<quint64>::max()),
+            MemoryManagement::create<Value<quint64>>("Logging", "LogModules", &m_defaultLogModuls, GameConsole::eGeneral | GameConsole::eJavaScript | GameConsole::eGamepad, 0, std::numeric_limits<quint64>::max()),
             MemoryManagement::create<Value<bool>>("Logging", "CreateAiTrainingData", &m_createAiTrainingData, false, false, true),
             // heavy ai training
             MemoryManagement::create<Value<QString>>("AiTraining", "HeavyAiTrainingFile", &m_heavyAiTrainingFile, "", "", ""),
@@ -2356,7 +2400,9 @@ QStringList Settings::getAvailableMods()
 
 bool Settings::hasSmallScreen()
 {
-#ifdef GRAPHICSUPPORT
+#ifdef Q_OS_ANDROID
+    return true;
+#elif GRAPHICSUPPORT
     auto screens = QApplication::screens();
     QScreen* screen = screens[Settings::getScreen()];
     QRect screenSize = screen->availableGeometry();
@@ -2373,10 +2419,14 @@ QStringList Settings::getAudioDevices()
 {
     QStringList items = {tr("Default device")};
 #ifdef AUDIOSUPPORT
-    const auto deviceInfos = QMediaDevices::audioOutputs();
-    for (qint32 i = 0; i < deviceInfos.size(); ++i)
+    qint32 numDevices = Pa_GetDeviceCount();
+    for (qint32 i = 0; i < numDevices; ++i)
     {
-        items.append(deviceInfos[i].description());
+        const PaDeviceInfo* devInfo = Pa_GetDeviceInfo(i);
+        if (devInfo && devInfo->maxOutputChannels > 0)
+        {
+            items.append(QString::fromUtf8(devInfo->name));
+        }
     }
 #endif
     return items;
@@ -2386,14 +2436,18 @@ qint32 Settings::getCurrentDevice()
 {
     qint32 currentItem = 0;
 #ifdef AUDIOSUPPORT
-    auto currentDevice = Settings::getAudioOutput().value<QAudioDevice>();
-    const auto deviceInfos = QMediaDevices::audioOutputs();
-
-    for (qint32 i = 0; i < deviceInfos.size(); ++i)
+    QString currentDeviceName = Settings::getAudioOutput().toString();
+    if (currentDeviceName == Settings::DEFAULT_AUDIODEVICE || currentDeviceName.isEmpty())
     {
-        if (deviceInfos[i] == currentDevice)
+        return 0;
+    }
+    const auto devices = getAudioDevices();
+    for (qint32 i = 1; i < devices.size(); ++i)
+    {
+        if (devices[i] == currentDeviceName)
         {
-            currentItem = i + 1;
+            currentItem = i;
+            break;
         }
     }
 #endif
@@ -2406,18 +2460,23 @@ void Settings::setAudioDevice(qint32 value)
     AudioManager* pAudio = Mainapp::getInstance()->getAudioManager();
     if (value == 0)
     {
-        auto item = QVariant::fromValue(QMediaDevices::defaultAudioOutput());
-        pAudio->changeAudioDevice(item);
         Settings::setAudioOutput(QVariant(Settings::DEFAULT_AUDIODEVICE));
+        if (pAudio)
+        {
+            pAudio->changeAudioDevice(QVariant(Settings::DEFAULT_AUDIODEVICE));
+        }
     }
     else
     {
-        const auto deviceInfos = QMediaDevices::audioOutputs();
-        if (value <= deviceInfos.size())
+        const auto devices = getAudioDevices();
+        if (value < devices.size())
         {
-            auto item = QVariant::fromValue(deviceInfos[value - 1]);
-            Settings::setAudioOutput(item);
-            pAudio->changeAudioDevice(item);
+            QString devName = devices[value];
+            Settings::setAudioOutput(QVariant(devName));
+            if (pAudio)
+            {
+                pAudio->changeAudioDevice(QVariant(devName));
+            }
         }
     }
 #endif
@@ -2652,4 +2711,129 @@ QString Settings::getSettingString(const QString & group, const QString & name) 
 bool Settings::getSettingBool(const QString & group, const QString & name) const
 {
     return getSetting(group, name).toBool();
+}
+
+bool Settings::getAutoShowAttackableFields() const
+{
+    return m_autoShowAttackableFields;
+}
+
+void Settings::setAutoShowAttackableFields(bool newAutoShowAttackableFields)
+{
+    m_autoShowAttackableFields = newAutoShowAttackableFields;
+}
+
+void Settings::setTotpSetupTimeoutMs(qint64 newTotpSetupTimeoutMs)
+{
+    m_totpSetupTimeoutMs = newTotpSetupTimeoutMs;
+}
+
+qint64 Settings::getTotpSetupTimeoutMs() const
+{
+    return m_totpSetupTimeoutMs;
+}
+
+void Settings::setPasswordResetTimeoutMs(qint64 newPasswordResetTimeoutMs)
+{
+    m_passwordResetTimeoutMs = newPasswordResetTimeoutMs;
+}
+
+qint64 Settings::getPasswordResetTimeoutMs() const
+{
+    return m_passwordResetTimeoutMs;
+}
+
+void Settings::setPasswordResetMaxAttempts(qint32 newPasswordResetMaxAttempts)
+{
+    m_passwordResetMaxAttempts = newPasswordResetMaxAttempts;
+}
+
+qint32 Settings::getPasswordResetMaxAttempts() const
+{
+    return m_passwordResetMaxAttempts;
+}
+
+void Settings::setPasswordFailTimeoutS(qint64 newPasswordFailTimeoutS)
+{
+    m_passwordFailTimeoutS = newPasswordFailTimeoutS;
+}
+
+qint64 Settings::getPasswordFailTimeoutS() const
+{
+    return m_passwordFailTimeoutS;
+}
+
+void Settings::setLoginPasswordMaxAttempts(qint32 newLoginPasswordMaxAttempts)
+{
+    m_loginPasswordMaxAttempts = newLoginPasswordMaxAttempts;
+}
+
+qint32 Settings::getLoginPasswordMaxAttempts() const
+{
+    return m_loginPasswordMaxAttempts;
+}
+
+void Settings::setLoginPasswordFailTimeoutS(qint64 newLoginPasswordFailTimeoutS)
+{
+    m_loginPasswordFailTimeoutS = newLoginPasswordFailTimeoutS;
+}
+
+qint64 Settings::getLoginPasswordFailTimeoutS() const
+{
+    return m_loginPasswordFailTimeoutS;
+}
+
+QString Settings::getNewsUrl() const
+{
+    return m_newsUrl;
+}
+
+QString Settings::getLastNewsHash() const
+{
+    return m_lastNewsHash;
+}
+
+void Settings::setLastNewsHash(const QString & newLastNewsHash)
+{
+    m_lastNewsHash = newLastNewsHash;
+}
+
+bool Settings::getNewsDownloaded() const
+{
+    return m_newsDownloaded;
+}
+
+void Settings::setNewsDownloaded(bool newNewsDownloaded)
+{
+    m_newsDownloaded = newNewsDownloaded;
+}
+
+void Settings::setLastNews(const QString & newLastNews)
+{
+    m_lastNews = newLastNews;
+}
+
+QString Settings::getLastNews() const
+{
+    return m_lastNews;
+}
+
+void Settings::setNewsEnabled(bool newNewsEnabled)
+{
+    m_newsEnabled = newNewsEnabled;
+}
+
+bool Settings::getNewsEnabled() const
+{
+    return m_newsEnabled;
+}
+
+bool Settings::getNoUi() const
+{
+    return m_noUi;
+}
+
+void Settings::setNoUi(bool newNoUi)
+{
+    m_noUi = newNoUi;
 }

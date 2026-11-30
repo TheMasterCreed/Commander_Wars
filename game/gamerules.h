@@ -5,6 +5,7 @@
 
 #include "coreengine/fileserializable.h"
 #include "coreengine/timer.h"
+#include "coreengine/scriptvariables.h"
 
 #include "game/victoryrule.h"
 #include "game/gamerule.h"
@@ -162,6 +163,8 @@ public:
      * @param newMatchType
      */
     Q_INVOKABLE void setMatchType(const QString & newMatchType);
+    Q_INVOKABLE bool getAutoMatch() const;
+    Q_INVOKABLE void setAutoMatch(bool value);
     /**
      * @brief reset
      */
@@ -677,7 +680,14 @@ public:
 
     Q_INVOKABLE bool getCoGlobalD2D() const;
     Q_INVOKABLE void setCoGlobalD2D(bool newCoGlobalD2D);
-
+    /**
+     * @brief getVariables
+     * @return
+     */
+    Q_INVOKABLE inline ScriptVariables* getVariables()
+    {
+        return &m_Variables;
+    }
 private:
     /**
      * @brief resetArrays
@@ -686,7 +696,7 @@ private:
 
 private:
     static constexpr qint32 AI_BEHAVIOR_SERIALIZATION_VERSION = 33;
-    static constexpr qint32 SERIALIZATION_VERSION = AI_BEHAVIOR_SERIALIZATION_VERSION;
+    static constexpr qint32 SERIALIZATION_VERSION = 35;
 
     QVector<spGameRule> m_GameRules;
     // victory conditions
@@ -762,12 +772,14 @@ private:
     qint32 m_multiplayerObserver{0};
     QVector<quint64> m_observerList;
     QString m_matchType;
+    bool m_autoMatch{false};
 
     struct
     {
         bool votingInProgress{false};
         QVector<GameEnums::DrawVoting> votingResults;
     } m_drawVoting;
+    ScriptVariables m_Variables;
 };
 
 Q_DECLARE_INTERFACE(GameRules, "GameRules");

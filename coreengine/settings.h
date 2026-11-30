@@ -8,8 +8,7 @@
 #include <QTranslator>
 #include <QSettings>
 #ifdef AUDIOSUPPORT
-#include <QMediaDevices>
-#include <QAudioDevice>
+#include <portaudio.h>
 #endif
 #include <QTemporaryDir>
 
@@ -254,43 +253,14 @@ private:
             {
                 CONSOLE_PRINT("Key " + QString(m_name) + " in group " + m_group + " not found using default value", GameConsole::eDEBUG);
             }
-            const QAudioDevice &defaultDeviceInfo = QMediaDevices::defaultAudioOutput();
             QString description = settings.value(m_name, m_defaultValue).toString();
-            if (description == Settings::getInstance()->DEFAULT_AUDIODEVICE)
-            {
-                *m_value = QVariant(Settings::getInstance()->DEFAULT_AUDIODEVICE);
-            }
-            else
-            {
-                const auto audioDevices = QMediaDevices::audioOutputs();
-                for (const auto & device : audioDevices)
-                {
-                    if (device.description() == description)
-                    {
-                        *m_value = QVariant::fromValue(device);
-                        break;
-                    }
-                }
-                if (m_pInstance->m_audioOutput.value<QAudioDevice>().isNull())
-                {
-                    *m_value = QVariant::fromValue(defaultDeviceInfo);
-                }
-            }
+            *m_value = QVariant(description);
             settings.endGroup();
         }
         virtual void saveValue(QSettings & settings) override
         {
             settings.beginGroup(m_group);
-            if (m_value->typeId() == QMetaType::QString &&
-                m_value->toString() == Settings::getInstance()->DEFAULT_AUDIODEVICE)
-            {
-                settings.setValue(m_name, Settings::getInstance()->DEFAULT_AUDIODEVICE);
-            }
-            else
-            {
-                auto device = (*m_value).value<QAudioDevice>();
-                settings.setValue(m_name, device.description());
-            }
+            settings.setValue(m_name, m_value->toString());
             settings.endGroup();
         }
         virtual void resetValue() override
@@ -874,7 +844,34 @@ public:
     Q_INVOKABLE QString getSettingString(const QString & group, const QString & name) const;
     Q_INVOKABLE float getSettingFloat(const QString & group, const QString & name) const;
     Q_INVOKABLE qint32 getSettingInt(const QString & group, const QString & name) const;
+    Q_INVOKABLE bool isAndroidDevice() const;
+    Q_INVOKABLE bool getAutoShowAttackableFields() const;
+    Q_INVOKABLE void setAutoShowAttackableFields(bool newAutoShowAttackableFields);
+    Q_INVOKABLE void setTotpSetupTimeoutMs(qint64 newTotpSetupTimeoutMs);
+    Q_INVOKABLE qint64 getTotpSetupTimeoutMs() const;
+    Q_INVOKABLE void setPasswordResetTimeoutMs(qint64 newPasswordResetTimeoutMs);
+    Q_INVOKABLE qint64 getPasswordResetTimeoutMs() const;
+    Q_INVOKABLE void setPasswordResetMaxAttempts(qint32 newPasswordResetMaxAttempts);
+    Q_INVOKABLE qint32 getPasswordResetMaxAttempts() const;
+    Q_INVOKABLE void setPasswordFailTimeoutS(qint64 newPasswordFailTimeoutS);
+    Q_INVOKABLE qint64 getPasswordFailTimeoutS() const;
+    Q_INVOKABLE void setLoginPasswordMaxAttempts(qint32 newLoginPasswordMaxAttempts);
+    Q_INVOKABLE qint32 getLoginPasswordMaxAttempts() const;
+    Q_INVOKABLE void setLoginPasswordFailTimeoutS(qint64 newLoginPasswordFailTimeoutS);
+    Q_INVOKABLE qint64 getLoginPasswordFailTimeoutS() const;
 
+    QString getNewsUrl() const;
+    QString getLastNewsHash() const;
+    void setLastNewsHash(const QString & newLastNewsHash);
+    Q_INVOKABLE bool getNewsDownloaded() const;
+    void setNewsDownloaded(bool newNewsDownloaded);
+    void setLastNews(const QString & newLastNews);
+    Q_INVOKABLE QString getLastNews() const;
+    Q_INVOKABLE void setNewsEnabled(bool newNewsEnabled);
+    Q_INVOKABLE bool getNewsEnabled() const;
+
+    Q_INVOKABLE bool getNoUi() const;
+    Q_INVOKABLE void setNoUi(bool newNoUi);
 private:
     friend class MemoryManagement;
     explicit Settings();
@@ -904,6 +901,7 @@ private:
 
     bool m_borderless{true};
     bool m_fullscreen{false};
+    bool m_noUi{false};
 
     Qt::Key m_key_quickAction{Qt::Key_Control};
     Qt::Key m_key_escape{Qt::Key_Escape};
@@ -1010,11 +1008,25 @@ private:
     QString m_mailServerSendAddress;
     qint32 m_mailServerAuthMethod{1};
 
+    // 2 factor authentication
+    qint64 m_totpSetupTimeoutMs{10 * 60 * 1000}; // 10 minutes
+    qint64 m_passwordResetTimeoutMs{5 * 60 * 1000}; // 5 minutes
+    qint32 m_passwordResetMaxAttempts{5};
+    qint64 m_passwordFailTimeoutS{24 * 60 * 60}; // 24 hours
+    qint32 m_loginPasswordMaxAttempts{5};
+    qint64 m_loginPasswordFailTimeoutS{24 * 60 * 60}; // 24 hours
+
     // auto saving
     std::chrono::seconds m_autoSavingCylceTime{std::chrono::minutes(0)};
     qint32 m_autoSavingCycle{0};
 
-
+    // ingame news handler
+    QString m_newsUrl;
+    QString m_lastNews;
+    QString m_lastNewsHash;
+    bool m_newsDownloaded{false};
+    bool m_newsEnabled{true};
+    
     // ingame options
     bool m_overworldAnimations{true};
     GameEnums::BattleAnimationMode m_battleAnimationsMode{GameEnums::BattleAnimationMode_All};
@@ -1051,6 +1063,7 @@ private:
     bool m_simpleDeselect{false};
     bool m_showDetailedBattleForcast{true};
     bool m_autoMoveCursor{false};
+    bool m_autoShowAttackableFields{true};
     float m_supplyWarning{0.33f};
     qint32 m_debounceTimeMs{20};
 

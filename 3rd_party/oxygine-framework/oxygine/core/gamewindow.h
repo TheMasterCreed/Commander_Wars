@@ -9,6 +9,8 @@
 
 #include "windowBase.h"
 
+using spQThread = std::shared_ptr<QThread>;
+
 namespace oxygine
 {
 class GameWindow : public WindowBase
@@ -18,7 +20,10 @@ public:
     explicit GameWindow();
     virtual ~GameWindow() = default;
 
-    static GameWindow* getWindow();
+    static GameWindow* getWindow()
+    {
+        return m_window;
+    }
     bool isReady2Render();
     bool getNoUi() const
     {
@@ -31,13 +36,7 @@ public:
     {
         m_quit = true;
     }
-    void loadResAnim(oxygine::spResAnim pAnim, QImage & image, qint32 columns, qint32  rows, float scaleFactor);
-    virtual bool isWorker() = 0;
-    /**
-         * @brief isWorkerRunning
-         * @return
-         */
-    virtual bool isWorkerRunning() = 0;
+    void loadResAnim(oxygine::spResAnim pAnim, QImage & image, qint32 columns, qint32  rows, float scaleFactor, bool clamp2Edge = true, quint32 linearFilter = 0);
     /**
          * @brief isEvenScale
          * @param width1
@@ -48,22 +47,30 @@ public:
     /**
          * @brief pauseRendering
          */
-    void pauseRendering()
+    inline void pauseRendering()
     {
-        if (!isMainThread())
+        if (!isRenderThread())
         {
-            QMutexLocker lock(&m_renderSync);
-            ++m_pausedCounter;
+            Q_ASSERT(isMainThread());
+            if (m_pausedCounter == 0)
+            {
+                std::lock_guard<std::mutex> lock(m_renderSync);
+                ++m_pausedCounter;
+            }
+            else
+            {
+                ++m_pausedCounter;
+            }
         }
     }
     /**
          * @brief continueRendering
          */
-    void continueRendering()
+    inline void continueRendering()
     {
-        if (!isMainThread())
+        if (!isRenderThread())
         {
-            QMutexLocker lock(&m_renderSync);
+            Q_ASSERT(isMainThread());
             Q_ASSERT(m_pausedCounter > 0);
             --m_pausedCounter;
         }
@@ -74,8 +81,6 @@ public:
     }
 
     virtual void shutdown();
-    void setTimerCycle(qint32 newTimerCycle);
-    qint32 getTimerCycle() const;
     bool getShuttingDown() const;
     void setShuttingDown(bool newShuttingDown);
     void initStage();
@@ -83,6 +88,14 @@ public:
     bool isMainThread() const
     {
         return QThread::currentThread() == m_pMainThread || m_pMainThread == nullptr;
+    }
+    bool isRenderThread() const
+    {
+#ifdef GRAPHICSUPPORT
+        return QThread::currentThread() == m_renderThread.get() || m_renderThread.get() == nullptr;
+#else
+        return true;
+#endif
     }
     virtual void launchGame() override;
     /**
@@ -108,7 +121,7 @@ public:
     QThread * getMainThread() const;
 
 signals:
-    void sigLoadSingleResAnim(oxygine::spResAnim pAnim, QImage image, qint32 columns, qint32 rows, float scaleFactor);
+    void sigLoadSingleResAnim(oxygine::spResAnim pAnim, QImage image, qint32 columns, qint32 rows, float scaleFactor, bool clamp2Edge = true, quint32 linearFilter = 0);
     void sigLoadRessources();
     void sigMousePressEvent(oxygine::MouseButton button, qint32 x, qint32 y);
     void sigMouseReleaseEvent(oxygine::MouseButton button, qint32 x, qint32 y);
@@ -120,12 +133,11 @@ signals:
     void sigShowKeyboard(bool visible);
 
 protected slots:
-    void loadSingleResAnim(oxygine::spResAnim pAnim, QImage image, qint32 columns, qint32 rows, float scaleFactor);
     virtual void loadRessources(){}
 
     void quitApp();
     virtual void onQuit() = 0;
-    void quit(qint32 exitCode);
+    void quit(qint32 exitCode = 0);
     void showKeyboard(bool visible);
 
 protected:
@@ -140,16 +152,19 @@ protected:
 
     void handleZoomGesture(QList<QTouchEvent::TouchPoint> & touchPoints);
     bool sameTouchpoint(const QPointF & pos1, const QPointF & pos2) const;
+    void mouseMoveEvent(int x, int y);
+    bool isConsoleTouchEvent(QList<QTouchEvent::TouchPoint> & touchPoints);
 
 protected:
-    QTimer m_timer;
-    qint32 m_timerCycle{1};
     QElapsedTimer m_pressDownTime;
     bool m_pressDownTimeRunning{false};
 
     // touch handling
     bool m_longPressSent{false};
     bool m_touchMousePressSent{false};
+    bool m_longPress{false};
+    bool m_consolePress{false};
+    
     float m_lastZoomValue{1.0f};
 
     static GameWindow* m_window;

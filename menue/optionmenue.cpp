@@ -379,6 +379,7 @@ void OptionMenue::loadModInfo(oxygine::Box9Sprite* pPtrBox,
                               QStringList compatibleMods, QStringList incompatibleMods, QStringList requiredMods,
                               bool isComsetic, QStringList modTags, QString thumbnail)
 {
+    Mainapp::getInstance()->pauseRendering();
     for (qint32 i2 = 0; i2 < m_ModBoxes.size(); i2++)
     {
         m_ModBoxes[i2]->addTween(oxygine::Sprite::TweenAddColor(QColor(0, 0, 0, 0)), oxygine::timeMS(300));
@@ -443,6 +444,7 @@ void OptionMenue::loadModInfo(oxygine::Box9Sprite* pPtrBox,
     m_ModDescriptionText->setHeight(m_ModDescriptionText->getTextRect().height());
     m_ModDescriptionText->setY(y);
     m_pModDescription->setContentHeigth(y + m_ModDescriptionText->getTextRect().height() + 40);
+    Mainapp::getInstance()->continueRendering();
 }
 
 void OptionMenue::selectMods(qint32 item)
@@ -469,6 +471,7 @@ void OptionMenue::selectMods(qint32 item)
 
 void OptionMenue::updateModCheckboxes()
 {
+    Mainapp::getInstance()->pauseRendering();
     const auto availableMods = Settings::getInstance()->getAvailableMods();
     const auto mods = Settings::getInstance()->getActiveMods();
     for (auto & checkbox : m_ModCheckboxes)
@@ -539,10 +542,12 @@ void OptionMenue::updateModCheckboxes()
         ++i;
     }
     updateModSelection();
+    Mainapp::getInstance()->continueRendering();
 }
 
 void OptionMenue::updateModFilter(QString tag)
 {
+    Mainapp::getInstance()->pauseRendering();
     const auto mods = Settings::getInstance()->getAvailableMods();
     qint32 visibleCounter = 0;
     for (qint32 i = 0; i < m_ModBoxes.size(); ++i)
@@ -573,6 +578,7 @@ void OptionMenue::updateModFilter(QString tag)
         }
     }
     m_pMods->setContentHeigth(50 + visibleCounter * 50);
+    Mainapp::getInstance()->continueRendering();
 }
 
 void OptionMenue::restart()

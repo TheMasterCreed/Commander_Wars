@@ -5,6 +5,7 @@
 TargetedUnitPathFindingSystem::TargetedUnitPathFindingSystem(GameMap* pMap, Unit* pUnit, std::vector<QVector3D>& targets, std::vector<std::vector<std::tuple<qint32, bool>>>* pMoveCostMap, qint32 maxTargets)
     : UnitPathFindingSystem(pMap, pUnit),
       m_Targets(targets),
+      m_remainingCosts(m_width * m_height, infinite),
       m_pMoveCostMap(pMoveCostMap)
 {
 #ifdef GRAPHICSUPPORT
@@ -36,23 +37,33 @@ TargetedUnitPathFindingSystem::TargetedUnitPathFindingSystem(GameMap* pMap, Unit
 
 qint32 TargetedUnitPathFindingSystem::getRemainingCost(qint32 x, qint32 y, qint32 currentCost)
 {
-    qint32 minCost = -1;
-    if (!m_abortOnCostExceed || currentCost <= m_Movepoints)
+    if (m_abortOnCostExceed && currentCost > m_Movepoints)
     {
-        for (auto & target : m_Targets)
+        return -1;
+    }
+    const qint32 index = getIndex(x, y);
+    if (x >= 0 && x < m_width && y >= 0 && y < m_height && m_remainingCosts[index] != infinite)
+    {
+        return m_remainingCosts[index];
+    }
+    qint32 minCost = -1;
+    for (auto & target : m_Targets)
+    {
+        qint32 cost = static_cast<qint32>(qAbs(static_cast<qint32>(target.x()) - x) +
+                                          qAbs(static_cast<qint32>(target.y()) - y)) * target.z() +
+                      static_cast<qint32>(m_pUnit->getBaseMovementPoints() * (target.z() - 1.0));
+        if (cost < minCost)
         {
-            qint32 cost = static_cast<qint32>(qAbs(static_cast<qint32>(target.x()) - x) +
-                                              qAbs(static_cast<qint32>(target.y()) - y)) * target.z() +
-                          static_cast<qint32>(m_pUnit->getBaseMovementPoints() * (target.z() - 1.0));
-            if (cost < minCost)
-            {
-                minCost = cost;
-            }
-            else if (minCost < 0)
-            {
-                minCost = cost;
-            }
+            minCost = cost;
         }
+        else if (minCost < 0)
+        {
+            minCost = cost;
+        }
+    }
+    if (x >= 0 && x < m_width && y >= 0 && y < m_height)
+    {
+        m_remainingCosts[index] = minCost;
     }
     return minCost;
 }
@@ -120,16 +131,19 @@ QPoint TargetedUnitPathFindingSystem::getReachableTargetField(qint32 movepoints)
     {
         auto path = getPathFast(m_FinishNodeX, m_FinishNodeY);
         qint32 cost = UnitPathFindingSystem::getCosts(path);
+        size_t pathStart = 0;
         qint32 curX = m_FinishNodeX;
         qint32 curY = m_FinishNodeY;
         while (((curX != m_StartPoint.x() || curY != m_StartPoint.y()) &&
                 (cost > movepoints)) ||
-               (path.size() > 1 && UnitPathFindingSystem::getCosts(getIndex(curX, curY), curX, curY, path[1].x(), path[1].y(), 0) == 0))
+               (path.size() - pathStart > 1 && UnitPathFindingSystem::getCosts(getIndex(curX, curY), curX, curY, path[pathStart + 1].x(), path[pathStart + 1].y(), 0) == 0))
         {
-            path.erase(path.cbegin());
-            cost = UnitPathFindingSystem::getCosts(path);
+            cost -= UnitPathFindingSystem::getCosts(getIndex(path[pathStart].x(), path[pathStart].y()),
+                                                     path[pathStart].x(), path[pathStart].y(),
+                                                     path[pathStart + 1].x(), path[pathStart + 1].y(), 0);
+            ++pathStart;
         }
-        return path[0];
+        return path[pathStart];
     }
     return QPoint(-1, -1);
 }

@@ -3,38 +3,26 @@
 #include "coreengine/gameconsole.h"
 #include "coreengine/mainapp.h"
 #include "coreengine/interpreter.h"
+#include "coreengine/memorymanagement.h"
 
 #include <QFontMetrics>
+#include <QGuiApplication>
+#include <QInputMethod>
 
 TextInput::TextInput()
 {
-    Mainapp* pApp = Mainapp::getInstance();
     Interpreter::setCppOwnerShip(this);
-
-    if (pApp->isMainThread())
-    {
-        pApp->createLineEdit();
-    }
-    else
-    {
-        emit pApp->sigCreateLineEdit();
-    }
-    m_lineEdit = pApp->getLastCreateLineEdit();
-    pApp->resetLineEdit();
-    if (m_lineEdit != nullptr)
-    {
-        connect(m_lineEdit.get(), &EventTextEdit::returnPressed, this, &TextInput::editFinished, Qt::QueuedConnection);
-        connect(this, &TextInput::sigSetText, m_lineEdit.get(), &EventTextEdit::setPlainText, Qt::BlockingQueuedConnection);
-    }
+#ifdef GRAPHICSUPPORT
+    m_lineEdit = MemoryManagement::create<EventTextEdit>();
+    connect(m_lineEdit.get(), &EventTextEdit::returnPressed, this, &TextInput::editFinished, Qt::QueuedConnection);
+    connect(this, &TextInput::sigSetText, m_lineEdit.get(), &EventTextEdit::setPlainText, Qt::QueuedConnection);
+    connect(this, &TextInput::sigSetReadonlyToEdit, m_lineEdit.get(), &EventTextEdit::setEditableKeys, Qt::QueuedConnection);
+#endif
     m_toggle.start();
 }
 
 TextInput::~TextInput()
 {
-    if (m_lineEdit != nullptr)
-    {
-        m_lineEdit = nullptr;
-    }
 }
 
 void TextInput::editFinished()
@@ -49,60 +37,89 @@ void TextInput::editFinished()
     }
 }
 
-void TextInput::inputMethodQuery(Qt::InputMethodQuery query, QVariant arg)
+
+void TextInput::inputMethodEvent(QInputMethodEvent* event)
 {
-    if (m_lineEdit != nullptr)
+    if (m_lineEdit)
     {
-        m_lineEdit->inputMethodQuery(query, arg);
+    m_lineEdit->handleTextInputEvent(event);
+    }
+}
+
+void TextInput::inputMethodQueryEvent(QInputMethodQueryEvent* event)
+{        
+    if (m_lineEdit)
+    {
+        m_lineEdit->event(event);
+    }
+    if (event->queries() & Qt::ImEnabled)
+    {
+        event->setValue(Qt::ImEnabled, !m_readonly);
     }
 }
 
 QString TextInput::getCurrentText() const
 {
-    if (m_lineEdit != nullptr)
+    if (m_lineEdit)
     {
         return m_lineEdit->toPlainText().trimmed();
     }
     else
     {
-        return "";
+        return QString();
     }
 }
 
 void TextInput::setCurrentText(const QString text)
 {
-    if (m_lineEdit != nullptr)
+    if (m_lineEdit)
     {
-        if (Mainapp::getInstance()->isMainThread())
+        if (m_lineEdit->thread() != QThread::currentThread())
         {
-            m_lineEdit->setPlainText(text);
+            emit sigSetText(text);
         }
         else
         {
-            emit sigSetText(text);
+            m_lineEdit->setPlainText(text);
         }
     }
 }
 
 qint32 TextInput::getCursorPosition() const
 {
-    if (m_lineEdit != nullptr)
+    if (m_lineEdit)
     {
-        return m_lineEdit->textCursor().position();
+    return m_lineEdit->textCursor().position();
     }
-    else
-    {
-        return 0;
-    }
+    return -1;
 }
 
 void TextInput::setCursorPosition(qint32 position)
 {
-    if (m_lineEdit != nullptr)
+    if (m_lineEdit)
     {
         auto cursor = m_lineEdit->textCursor();
         cursor.setPosition(position);
         m_lineEdit->setTextCursor(cursor);
+    }
+}
+
+bool TextInput::getReadonly() const
+{
+    return m_readonly;
+}
+
+QObject* TextInput::getInputMethodFocusObject()
+{
+    return m_lineEdit.get();
+}
+
+void TextInput::setReadonly(bool readonly)
+{
+    m_readonly = readonly;
+    if (m_lineEdit)
+    {
+        m_lineEdit->setEditableKeys(!m_readonly);
     }
 }
 
@@ -121,9 +138,9 @@ bool TextInput::doHandleEvent(QEvent *event)
             case QEvent::Shortcut:
             case QEvent::ShortcutOverride:
             {
-                if (m_lineEdit != nullptr)
+                if (m_lineEdit)
                 {
-                    ret = m_lineEdit->event(event);
+                    ret = m_lineEdit->handleTextInputEvent(event);
                 }
                 break;
             }
@@ -140,7 +157,7 @@ bool TextInput::doHandleEvent(QEvent *event)
 void TextInput::focused()
 {
     Tooltip::disableTooltip();
-    if (m_lineEdit != nullptr)
+    if (m_lineEdit)
     {
         qint32 charCount = m_lineEdit->toPlainText().size();
         auto cursor = m_lineEdit->textCursor();
@@ -153,7 +170,9 @@ void TextInput::focused()
             cursor.setPosition(m_focusPosition);
         }
         m_lineEdit->setTextCursor(cursor);
+        Mainapp::getInstance()->focusObjectChanged(m_lineEdit.get());
     }
+    QGuiApplication::inputMethod()->update(Qt::ImQueryAll);
     emit Mainapp::getInstance()->sigShowKeyboard(true);
 }
 
@@ -172,7 +191,7 @@ void TextInput::looseFocusInternal()
 QString TextInput::getDrawText(const QString & text)
 {
     QString drawText = text;
-    if(m_focused && m_lineEdit != nullptr)
+    if(m_focused && m_lineEdit)
     {
         auto cursor = m_lineEdit->textCursor();
         qint32 curmsgpos = cursor.position();
@@ -228,4 +247,13 @@ qint32 TextInput::getClickedLinePosition(qint32 x, const QString & line, const Q
         ++cursorPos;
     }
     return cursorPos;
+}
+
+void TextInput::focusedInternal()
+{
+    if (m_lineEdit)
+    {
+        m_lineEdit->setFocus();
+    }
+    FocusableObject::focusedInternal();
 }

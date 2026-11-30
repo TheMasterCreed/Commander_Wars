@@ -2,7 +2,7 @@ name: Commnader_Wars
 on: [push]
 env:
   BUILD_TYPE: Release
-  QT_Version: '6.8.3'
+  QT_Version: '6.10.3'
   workspace: 'D:/a/Commander_Wars/Commander_Wars'
   # JAVA_PATH: 'C:/hostedtoolcache/windows/Java_Temurin-Hotspot_jdk/17.0.16-8/x64/'
   ANDROID_OPEN_SSL_TAG: '57056d6dd94c235a67b1bc0e4befdba8f9e11c8d'
@@ -135,7 +135,7 @@ jobs:
             qtPath: 'android_armv7'
             qtTools: ''
             target: 'android'
-            target-api-level: '23'
+            target-api-level: '26'
             abi : "armeabi-v7a"
             COMPILER_TOOLS_VERSION: 'win64_mingw'
             qtCoreToolsPath: 'mingw_64'
@@ -152,7 +152,7 @@ jobs:
             qtPath: 'android_arm64_v8a'
             qtTools: ''
             target: 'android'
-            target-api-level: '23'
+            target-api-level: '26'
             abi : "arm64-v8a"
             COMPILER_TOOLS_VERSION: 'win64_mingw'
             qtCoreToolsPath: 'mingw_64'
@@ -173,33 +173,46 @@ jobs:
     steps:
     - name: Checkout openssl
       if: matrix.target == 'android'
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
           repository: 'KDAB/android_openssl'
           ref: ${{env.ANDROID_OPEN_SSL_TAG}}
           path: 'android_openssl'
 
     - name: Checkout source code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
           path: 'source'
           submodules: 'true'
 
     - name: Install host os qt
       if: matrix.target == 'android'
-      uses: jurplel/install-qt-action@v3
-      with:      
-          aqtversion: '==3.1.*'
+      uses: jurplel/install-qt-action@v4
+      with:
           target: 'desktop'
           version: ${{env.QT_Version}}
           arch: ${{matrix.COMPILER_TOOLS_VERSION}}
           dir: '${{github.workspace}}/qt/'
           install-deps: "true"
 
-    - name: Install Qt
-      uses: jurplel/install-qt-action@v3
-      with:     
-          aqtversion: '==3.1.*'
+    - name: Install android Qt      
+      if: matrix.target == 'android'
+      uses: jurplel/install-qt-action@v4
+      with:    
+          host: 'all_os'
+          target: ${{matrix.target}}
+          version: ${{env.QT_Version}}
+          arch: ${{matrix.COMPILER_VERSION}}
+          modules: 'qtmultimedia'
+          dir: '${{github.workspace}}/qt/'
+          install-deps: "true"
+          tools: '${{matrix.qtTools}}'
+          set-env: 'true'
+
+    - name: Install OS Qt
+      if: matrix.target != 'android'
+      uses: jurplel/install-qt-action@v4
+      with:
           target: ${{matrix.target}}
           version: ${{env.QT_Version}}
           arch: ${{matrix.COMPILER_VERSION}}
@@ -271,6 +284,24 @@ jobs:
       working-directory: '${{github.workspace}}/build'
       run: cmake --build '${{github.workspace}}/build' --target install -j4
 
+    # Safety net: install(TARGETS) re-copies the .app bundle into the install prefix after
+    # CMakeLists.txt already ad-hoc signs it in the build tree. Re-sign here too so an unsigned/
+    # invalidated signature never ends up in the artifact that gets zipped and shipped.
+    # `--deep` mishandles versioned framework bundles (Qt*.framework/Versions/A + "Current"
+    # symlink), leaving nested frameworks/plugins with a broken signature that only LaunchServices'
+    # full recursive validation (i.e. double-clicking in Finder) catches - the raw executable still
+    # launches fine directly, but the .app hangs/never finishes launching from Finder. Sign every
+    # nested framework/plugin individually first (inside-out), then sign the outer bundle.
+    - name: Codesign macOS app bundle
+      if: matrix.buildTarget == 'macos-desktop'
+      run: |
+        APP="${{github.workspace}}/install/Commander_Wars_Release/Commander_Wars.app"
+        xattr -cr "$APP"
+        find "$APP/Contents/Frameworks" -name "*.framework" -exec codesign --force --sign - {} +
+        find "$APP/Contents/PlugIns" -name "*.dylib" -exec codesign --force --sign - {} +
+        find "$APP/Contents/Frameworks" -name "*.dylib" -exec codesign --force --sign - {} +
+        codesign --force --sign - "$APP"
+
     - name: Build android
       if: matrix.target == 'android'
       working-directory: '${{github.workspace}}/build'
@@ -296,7 +327,7 @@ jobs:
         "${{github.workspace}}/qt/Qt/${{env.QT_Version}}/${{matrix.qtCoreToolsPath}}/bin/androiddeployqt.exe" \
         --input ${{env.workspace}}/build/android-Commander_Wars-deployment-settings.json \
         --output ${{env.workspace}}/build/android-build \
-        --android-platform android-34 \
+        --android-platform android-35 \
         --gradle \
         --release \
         $SIGN_FLAG
