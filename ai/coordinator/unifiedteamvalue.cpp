@@ -1,4 +1,5 @@
 #include "ai/coordinator/unifiedteamvalue.h"
+#include "ai/coordinator/townnativebindings.h"
 #include <bit>
 
 namespace Coordinator
@@ -14,6 +15,9 @@ namespace Coordinator
         constexpr std::size_t TEAM_SEQ_CACHE_INITIAL_BUCKETS = 1024;
         constexpr std::size_t TEAM_OPEN_SITE_CACHE_BUCKETS = 64;
         constexpr std::size_t TEAM_UNLOAD_DROP_CACHE_BUCKETS = 64;
+        constexpr std::size_t PREWARM_MAX_FLAT_DEFENSE_CELLS = 100'000;
+        constexpr int PREWARM_MAX_WEAPON_RANGE = 16;
+        constexpr std::size_t SHARED_PATH_CACHE_INITIAL_BUCKETS = 256;
         constexpr std::int32_t MAX_DIAL_COST = 16;
         constexpr std::size_t DIAL_BUCKET_COUNT = static_cast<std::size_t>(MAX_DIAL_COST) + 1;
         constexpr int UNIFIED_MAX_NESTED_TRANSPORT_DEPTH = 4;
@@ -506,8 +510,6 @@ namespace Coordinator
         std::size_t bitWords{0};
         OccReachCache friendlyReach;
         OccReachCache enemyReach;
-        std::vector<const std::vector<std::int32_t> *> flatTileDist;
-        std::vector<const std::vector<std::int32_t> *> flatTileAdjDist;
         std::unordered_map<SeqStockCacheKey, MilliFunds, SeqStockCacheKeyHash> seqStockCache;
         std::unordered_map<std::uint64_t, MilliFunds> openSiteValueCache;
         std::vector<std::uint8_t> nodeNearEnemyFactory;
@@ -680,6 +682,267 @@ namespace Coordinator
         };
         LocalOvermatchSummary overmatch;
         std::uint32_t curOvermatchGen{0};
+
+        std::shared_ptr<FastCache> cloneForWorker(
+            std::size_t unitCount, std::size_t cellCount, std::size_t guardedCount,
+            std::int32_t initH, std::size_t nodeCount, std::size_t ownPropCount, std::size_t fwdEnemyCount) const
+        {
+            auto out = std::make_shared<FastCache>();
+            out->bitWords = bitWords;
+            out->nodeNearEnemyFactory = nodeNearEnemyFactory;
+            out->gridMinStepCost = gridMinStepCost;
+            out->gridMaxFiniteCost = gridMaxFiniteCost;
+            out->actorStockRowByKi = actorStockRowByKi;
+            out->enemyKiByEngineId = enemyKiByEngineId;
+            out->observedExposedUnits = observedExposedUnits;
+            out->hasObservedExposedCapper = hasObservedExposedCapper;
+            out->minEnemyManhGrid = minEnemyManhGrid;
+            out->alliedCappers = alliedCappers;
+            out->enemyHasAsymmetricFriendly = enemyHasAsymmetricFriendly;
+            out->nodeIndexByCell = nodeIndexByCell;
+            out->friendlyFactoryIdxByCell = friendlyFactoryIdxByCell;
+            out->enemyFactoryIdxByCell = enemyFactoryIdxByCell;
+            out->enemyFactoryCounter = enemyFactoryCounter;
+            out->anyEnemyCapturing = anyEnemyCapturing;
+            out->capturingPropIdxByEnemyKi = capturingPropIdxByEnemyKi;
+            out->enemyCapperKis = enemyCapperKis;
+            out->neutralPropSwings = neutralPropSwings;
+            out->actorEmbodiedCap = actorEmbodiedCap;
+            out->actorOrigin = actorOrigin;
+            out->propRepairMaskByCell = propRepairMaskByCell;
+            out->hasActiveBreakableHazard = hasActiveBreakableHazard;
+            out->hazardCellAny = hazardCellAny;
+            out->ferryPropMarginalTable = ferryPropMarginalTable;
+            out->ferryPropSecondMarginalTable = ferryPropSecondMarginalTable;
+            out->ferryGuardedMarginalTable = ferryGuardedMarginalTable;
+            out->ferryPropEnemyOccKi = ferryPropEnemyOccKi;
+            out->anyFriendlyFerryPropEnemyOcc = anyFriendlyFerryPropEnemyOcc;
+            out->enemyTransportDropCells = enemyTransportDropCells;
+            out->friendlyTransportDropCells = friendlyTransportDropCells;
+            out->transportRelevantKi = transportRelevantKi;
+            out->transportRelevantKiList = transportRelevantKiList;
+            out->anyEnemyTransport = anyEnemyTransport;
+            out->anyFriendlyVirtualPass = anyFriendlyVirtualPass;
+
+            out->friendlyReach.init(unitCount);
+            out->enemyReach.init(unitCount);
+            out->seqStockCache.reserve(TEAM_SEQ_CACHE_INITIAL_BUCKETS);
+            out->openSiteValueCache.reserve(TEAM_OPEN_SITE_CACHE_BUCKETS);
+            out->unloadExactDropCache.reserve(TEAM_UNLOAD_DROP_CACHE_BUCKETS);
+            out->evalSnap.init(unitCount);
+            out->killedDmgByKi.assign(unitCount, 0);
+            out->killedDmgGen.assign(unitCount, 0);
+            out->geoLoadGen.assign(unitCount, 0);
+            out->geoUnloadGen.assign(unitCount, 0);
+            out->geoUnloadedCargoGen.assign(unitCount, 0);
+            out->geoUnloadedCargoTile.assign(unitCount, INVALID_TILE);
+            out->indSeenActor.assign(unitCount, 0);
+            out->vacFriendlyIdxGen.assign(cellCount, 0);
+            out->vacFriendlyIdx.assign(cellCount, 0);
+            out->vacEnemyIdxGen.assign(cellCount, 0);
+            out->vacEnemyIdx.assign(cellCount, 0);
+            out->stratWitnessGen.assign(cellCount, 0);
+            out->stratWitnessTurn.assign(cellCount, 0);
+            out->stratEnemyOccGen.assign(cellCount, 0);
+            out->trActorDestGen.assign(unitCount, 0);
+            out->trActorDestVal.assign(unitCount, INVALID_TILE);
+            out->trActorAliveGen.assign(unitCount, 0);
+            out->trActorAliveVal.assign(unitCount, 0);
+            out->trActorHpVal.assign(unitCount, 0.0);
+            out->trLoadingPassGen.assign(unitCount, 0);
+            out->trCapturingGen.assign(unitCount, 0);
+            out->trCapturingRemTurns.assign(unitCount, 0);
+            out->trUnloadingGen.assign(unitCount, 0);
+            out->trUnloadCargoKi.assign(unitCount, NO_UNIT);
+            out->trUnloadTile.assign(unitCount, INVALID_TILE);
+            out->trLoadingIntoGen.assign(unitCount, 0);
+            out->trLoadingIntoHead.assign(unitCount, 0);
+            out->trUsedWaitGen.assign(unitCount, 0);
+            out->trClaimedNestedGen.assign(unitCount, 0);
+            out->trUsedEnemyWaitGen.assign(unitCount, 0);
+            out->trClaimedEnemyNestedGen.assign(unitCount, 0);
+            out->trKilledEnemyGen.assign(unitCount, 0);
+            out->trFriendlyFinalGen.assign(cellCount, 0);
+            out->trEnemyFinalGen.assign(cellCount, 0);
+            out->trStandaloneCombatGen.assign(unitCount, 0);
+            out->trStandaloneCombatVal.assign(unitCount, 0);
+            out->trEnemyStandaloneCombatGen.assign(unitCount, 0);
+            out->trEnemyStandaloneCombatVal.assign(unitCount, 0);
+            out->trWinTarget.assign(unitCount, INVALID_TILE);
+            out->trWinTargetLoaded.assign(unitCount, 0);
+            out->trWinTargetGen.assign(unitCount, 0);
+            out->trLastWinGen = 0;
+            out->trUsedVirtualSiteGen.assign(cellCount, 0);
+            out->trUsedEnemyVirtualSiteGen.assign(cellCount, 0);
+            out->trGuardedSupportCache.resize(guardedCount);
+            for (auto & entry : out->trGuardedSupportCache)
+                entry.gen = 0;
+            out->overmatch.evalGen = 0;
+            out->overmatch.friendlyOvermatchLoss.assign(unitCount, 0);
+            out->overmatch.friendlyOvermatchTurn.assign(unitCount, initH);
+            out->overmatch.friendlyConcededMask.assign(unitCount, 0);
+            out->overmatch.enemyOvermatchLoss.assign(unitCount, 0);
+            out->overmatch.enemyOvermatchTurn.assign(unitCount, initH);
+            out->overmatch.enemyConcededMask.assign(unitCount, 0);
+            out->overmatch.nodeEnemyOverrunTurn.assign(nodeCount, initH);
+            out->overmatch.ownPropOverrunTurn.assign(ownPropCount, initH);
+            out->overmatch.uncoveredEnemyKis.reserve(fwdEnemyCount);
+            out->overmatch.uncoveredEnemyRemHp.reserve(fwdEnemyCount);
+            out->overmatch.uncoveredEnemyPos.reserve(fwdEnemyCount);
+            return out;
+        }
+    };
+
+    struct UnifiedTeamEvaluator::PrewarmedCombatTables
+    {
+        struct IndirectSpan
+        {
+            int minR{0};
+            int maxR{-1};
+            std::size_t offset{0};
+        };
+
+        std::size_t unitCount{0};
+        std::size_t cellCount{0};
+        int width{0};
+        int height{0};
+        std::shared_ptr<const TownDefenseGrid> defenseGrid;
+        std::vector<TerrainDefenseRule> flatDefense;
+        bool hasFlatDefense{false};
+        std::vector<std::int16_t> propIdxByCell;
+        std::size_t propCount{0};
+        std::vector<std::uint8_t> canRepairByUnitProp;
+        bool hasCanRepairTable{false};
+        std::vector<double> weaponRange1;
+        std::vector<std::uint8_t> weaponRange1Valid;
+        std::vector<std::array<double, 2>> weaponSlotsRange1;
+        std::vector<std::uint8_t> weaponSlotsRange1Valid;
+        std::vector<IndirectSpan> indirectSpans;
+        std::vector<double> weaponIndirect;
+        std::vector<std::uint8_t> weaponIndirectValid;
+        std::vector<std::array<double, 2>> weaponSlotsIndirect;
+        std::vector<std::uint8_t> weaponSlotsIndirectValid;
+
+        bool tryDefense(int ki, TilePoint at, TerrainDefenseRule & out) const
+        {
+            if (defenseGrid)
+            {
+                out = defenseGrid->lookup(ki, at);
+                return true;
+            }
+            if (!hasFlatDefense || ki < 0 || static_cast<std::size_t>(ki) >= unitCount ||
+                at.x < 0 || at.x >= width || at.y < 0 || at.y >= height)
+                return false;
+            const std::size_t cell = static_cast<std::size_t>(at.y) * static_cast<std::size_t>(width) +
+                static_cast<std::size_t>(at.x);
+            out = flatDefense[static_cast<std::size_t>(ki) * cellCount + cell];
+            return true;
+        }
+
+        bool tryCanRepair(int ki, TilePoint tile, bool & out) const
+        {
+            if (!hasCanRepairTable || ki < 0 || static_cast<std::size_t>(ki) >= unitCount ||
+                tile.x < 0 || tile.x >= width || tile.y < 0 || tile.y >= height)
+                return false;
+            const std::size_t cell = static_cast<std::size_t>(tile.y) * static_cast<std::size_t>(width) +
+                static_cast<std::size_t>(tile.x);
+            if (cell >= propIdxByCell.size())
+                return false;
+            const std::int16_t pIdx = propIdxByCell[cell];
+            if (pIdx < 0)
+                return false;
+            out = canRepairByUnitProp[static_cast<std::size_t>(ki) * propCount + static_cast<std::size_t>(pIdx)] != 0;
+            return true;
+        }
+
+        bool tryWeapon(int a, int b, int dist, double & out) const
+        {
+            if (a < 0 || b < 0 || static_cast<std::size_t>(a) >= unitCount || static_cast<std::size_t>(b) >= unitCount)
+                return false;
+            if (dist == 1)
+            {
+                const std::size_t idx = static_cast<std::size_t>(a) * unitCount + static_cast<std::size_t>(b);
+                if (idx < weaponRange1Valid.size() && weaponRange1Valid[idx] != 0)
+                {
+                    out = weaponRange1[idx];
+                    return true;
+                }
+                return false;
+            }
+            if (static_cast<std::size_t>(a) < indirectSpans.size())
+            {
+                const IndirectSpan & sp = indirectSpans[static_cast<std::size_t>(a)];
+                if (sp.minR > 0 && sp.maxR >= sp.minR && dist >= sp.minR && dist <= sp.maxR)
+                {
+                    const std::size_t slot =
+                        (sp.offset + static_cast<std::size_t>(dist - sp.minR)) * unitCount + static_cast<std::size_t>(b);
+                    if (slot < weaponIndirectValid.size() && weaponIndirectValid[slot] != 0)
+                    {
+                        out = weaponIndirect[slot];
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        bool tryWeaponSlots(int a, int b, int dist, std::array<double, 2> & out) const
+        {
+            if (a < 0 || b < 0 || static_cast<std::size_t>(a) >= unitCount || static_cast<std::size_t>(b) >= unitCount)
+                return false;
+            if (dist == 1)
+            {
+                const std::size_t idx = static_cast<std::size_t>(a) * unitCount + static_cast<std::size_t>(b);
+                if (idx < weaponSlotsRange1Valid.size() && weaponSlotsRange1Valid[idx] != 0)
+                {
+                    out = weaponSlotsRange1[idx];
+                    return true;
+                }
+                return false;
+            }
+            if (static_cast<std::size_t>(a) < indirectSpans.size())
+            {
+                const IndirectSpan & sp = indirectSpans[static_cast<std::size_t>(a)];
+                if (sp.minR > 0 && sp.maxR >= sp.minR && dist >= sp.minR && dist <= sp.maxR)
+                {
+                    const std::size_t slot =
+                        (sp.offset + static_cast<std::size_t>(dist - sp.minR)) * unitCount + static_cast<std::size_t>(b);
+                    if (slot < weaponSlotsIndirectValid.size() && weaponSlotsIndirectValid[slot] != 0)
+                    {
+                        out = weaponSlotsIndirect[slot];
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    };
+
+    struct UnifiedTeamEvaluator::SharedPathCache
+    {
+        mutable std::shared_mutex mutex;
+        std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> tileCache;
+        std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> indirectCache;
+        std::unique_ptr<std::atomic<const std::vector<std::int32_t> *>[]> flatTileDist;
+        std::unique_ptr<std::atomic<const std::vector<std::int32_t> *>[]> flatTileAdjDist;
+        std::size_t flatSize{0};
+
+        void init(std::size_t flatSlots)
+        {
+            tileCache.reserve(SHARED_PATH_CACHE_INITIAL_BUCKETS);
+            indirectCache.reserve(SHARED_PATH_CACHE_INITIAL_BUCKETS);
+            flatSize = flatSlots;
+            if (flatSlots > 0)
+            {
+                flatTileDist = std::make_unique<std::atomic<const std::vector<std::int32_t> *>[]>(flatSlots);
+                flatTileAdjDist = std::make_unique<std::atomic<const std::vector<std::int32_t> *>[]>(flatSlots);
+                for (std::size_t i = 0; i < flatSlots; ++i)
+                {
+                    flatTileDist[i].store(nullptr, std::memory_order_relaxed);
+                    flatTileAdjDist[i].store(nullptr, std::memory_order_relaxed);
+                }
+            }
+        }
     };
 
     std::vector<PlanRowAction> buildPostReplyStockActions(
@@ -882,8 +1145,8 @@ namespace Coordinator
             }
         }
         const std::size_t flatSlots = local.grids.size() * m_cellCount;
-        m_fast->flatTileDist.assign(flatSlots, nullptr);
-        m_fast->flatTileAdjDist.assign(flatSlots, nullptr);
+        m_sharedPathCache = std::make_shared<SharedPathCache>();
+        m_sharedPathCache->init(flatSlots);
         m_fast->seqStockCache.reserve(TEAM_SEQ_CACHE_INITIAL_BUCKETS);
         m_fast->openSiteValueCache.reserve(TEAM_OPEN_SITE_CACHE_BUCKETS);
         m_fast->unloadExactDropCache.reserve(TEAM_UNLOAD_DROP_CACHE_BUCKETS);
@@ -1298,6 +1561,7 @@ namespace Coordinator
             std::sort(initCapKey.begin(), initCapKey.end());
             const auto tuned = m_stockContext.tune(initCapKey, UNIFIED_STOCK_TUNE_ROUNDS);
             m_stockTuned = true;
+            ++m_stockBaselineVersion;
             if (tuned.status == ReplyStockStatus::Valid && tuned.floor.status == ReplyStockStatus::Valid)
                 m_baselineFloor = tuned.floor;
             if (m_stockContext.priceVersion() == 0)
@@ -1333,9 +1597,608 @@ namespace Coordinator
             }
         }
         precomputeTransportFerry();
+        prewarmCombatTables();
         if (m_profileEnabled)
             m_profCtorNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - ctorStart).count();
+    }
+
+    UnifiedTeamEvaluator::WorkerEvalScratch::WorkerEvalScratch() = default;
+    UnifiedTeamEvaluator::WorkerEvalScratch::~WorkerEvalScratch() = default;
+    UnifiedTeamEvaluator::WorkerEvalScratch::WorkerEvalScratch(WorkerEvalScratch &&) noexcept = default;
+    UnifiedTeamEvaluator::WorkerEvalScratch & UnifiedTeamEvaluator::WorkerEvalScratch::operator=(
+        WorkerEvalScratch &&) noexcept = default;
+
+    void UnifiedTeamEvaluator::prewarmCombatTables()
+    {
+        if (m_combatTablesPrewarmed)
+            return;
+        auto tbl = std::make_shared<PrewarmedCombatTables>();
+        tbl->unitCount = m_unitCount;
+        tbl->cellCount = m_cellCount;
+        tbl->width = m_local.width;
+        tbl->height = m_local.height;
+
+        if (m_local.defense)
+        {
+            if (const auto * tsd = m_local.defense.target<TownStockDefense>(); tsd != nullptr && tsd->grid != nullptr)
+            {
+                tbl->defenseGrid = tsd->grid;
+            }
+            else if (m_unitCount > 0 && m_cellCount > 0 &&
+                     m_unitCount * m_cellCount <= PREWARM_MAX_FLAT_DEFENSE_CELLS)
+            {
+                tbl->flatDefense.resize(m_unitCount * m_cellCount);
+                for (std::size_t u = 0; u < m_unitCount; ++u)
+                {
+                    for (int y = 0; y < m_local.height; ++y)
+                    {
+                        for (int x = 0; x < m_local.width; ++x)
+                        {
+                            const std::size_t cell =
+                                static_cast<std::size_t>(y) * static_cast<std::size_t>(m_local.width) +
+                                static_cast<std::size_t>(x);
+                            tbl->flatDefense[u * m_cellCount + cell] = m_local.defense(static_cast<int>(u), TilePoint{x, y});
+                        }
+                    }
+                }
+                tbl->hasFlatDefense = true;
+            }
+        }
+
+        if (m_local.canRepairOnTerrain && m_unitCount > 0 && m_cellCount > 0 && !m_properties.empty() &&
+            m_properties.size() <= static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max()))
+        {
+            tbl->propIdxByCell.assign(m_cellCount, -1);
+            tbl->propCount = m_properties.size();
+            for (std::size_t p = 0; p < m_properties.size(); ++p)
+            {
+                const auto & prop = m_properties[p];
+                if (prop.x >= 0 && prop.x < m_local.width && prop.y >= 0 && prop.y < m_local.height)
+                {
+                    const std::size_t cell =
+                        static_cast<std::size_t>(prop.y) * static_cast<std::size_t>(m_local.width) +
+                        static_cast<std::size_t>(prop.x);
+                    if (tbl->propIdxByCell[cell] < 0)
+                        tbl->propIdxByCell[cell] = static_cast<std::int16_t>(p);
+                }
+            }
+            tbl->canRepairByUnitProp.assign(m_unitCount * tbl->propCount, 0);
+            for (std::size_t u = 0; u < m_unitCount; ++u)
+            {
+                for (std::size_t p = 0; p < m_properties.size(); ++p)
+                {
+                    const auto & prop = m_properties[p];
+                    if (m_local.canRepairOnTerrain(static_cast<int>(u), TilePoint{prop.x, prop.y}))
+                        tbl->canRepairByUnitProp[u * tbl->propCount + p] = 1;
+                }
+            }
+            tbl->hasCanRepairTable = true;
+        }
+
+        if ((m_local.weapon || m_local.weaponSlots) && m_unitCount > 0)
+        {
+            const auto unitHasLiveHandle = [&](std::size_t ki) -> bool {
+                const auto & p = m_local.units[ki];
+                return p.present ||
+                    (p.carrierKnowledgeIndex != KnownUnit::NO_CARRIER &&
+                     (p.engineUnitId != NO_UNIT || p.realHp > 0.0));
+            };
+            const std::size_t pairCount = m_unitCount * m_unitCount;
+            if (m_local.weapon)
+            {
+                tbl->weaponRange1.assign(pairCount, 0.0);
+                tbl->weaponRange1Valid.assign(pairCount, 0);
+            }
+            if (m_local.weaponSlots)
+            {
+                tbl->weaponSlotsRange1.assign(pairCount, {0.0, 0.0});
+                tbl->weaponSlotsRange1Valid.assign(pairCount, 0);
+            }
+            tbl->indirectSpans.resize(m_unitCount);
+            std::size_t totalIndirectDists = 0;
+            for (std::size_t a = 0; a < m_unitCount; ++a)
+            {
+                if (!unitHasLiveHandle(a))
+                    continue;
+                const int minR = std::max(1, m_unitRanges[a].first);
+                const int maxR = std::min(PREWARM_MAX_WEAPON_RANGE, std::max(minR, m_unitRanges[a].second));
+                if (maxR > 1)
+                {
+                    const int spanMin = std::max(2, minR);
+                    tbl->indirectSpans[a] = {spanMin, maxR, totalIndirectDists};
+                    totalIndirectDists += static_cast<std::size_t>(maxR - spanMin + 1);
+                }
+            }
+            if (totalIndirectDists > 0)
+            {
+                if (m_local.weapon)
+                {
+                    tbl->weaponIndirect.assign(totalIndirectDists * m_unitCount, 0.0);
+                    tbl->weaponIndirectValid.assign(totalIndirectDists * m_unitCount, 0);
+                }
+                if (m_local.weaponSlots)
+                {
+                    tbl->weaponSlotsIndirect.assign(totalIndirectDists * m_unitCount, {0.0, 0.0});
+                    tbl->weaponSlotsIndirectValid.assign(totalIndirectDists * m_unitCount, 0);
+                }
+            }
+            for (std::size_t a = 0; a < m_unitCount; ++a)
+            {
+                if (!unitHasLiveHandle(a))
+                    continue;
+                const auto & pa = m_local.units[a];
+                const int minR = m_unitRanges[a].first;
+                const auto & sp = tbl->indirectSpans[a];
+                for (std::size_t b = 0; b < m_unitCount; ++b)
+                {
+                    if (!unitHasLiveHandle(b) || pa.enemy == m_local.units[b].enemy)
+                        continue;
+                    const std::size_t flat = a * m_unitCount + b;
+                    if (m_local.weapon)
+                    {
+                        tbl->weaponRange1[flat] = m_local.weapon(static_cast<int>(a), static_cast<int>(b), 1);
+                        tbl->weaponRange1Valid[flat] = 1;
+                    }
+                    if (m_local.weaponSlots)
+                    {
+                        tbl->weaponSlotsRange1[flat] = m_local.weaponSlots(static_cast<int>(a), static_cast<int>(b), 1);
+                        tbl->weaponSlotsRange1Valid[flat] = 1;
+                    }
+                    if (sp.minR > 0 && sp.maxR >= sp.minR)
+                    {
+                        for (int d = sp.minR; d <= sp.maxR; ++d)
+                        {
+                            const std::size_t slot =
+                                (sp.offset + static_cast<std::size_t>(d - sp.minR)) * m_unitCount + b;
+                            if (m_local.weapon)
+                            {
+                                tbl->weaponIndirect[slot] = m_local.weapon(static_cast<int>(a), static_cast<int>(b), d);
+                                tbl->weaponIndirectValid[slot] = 1;
+                            }
+                            if (m_local.weaponSlots)
+                            {
+                                tbl->weaponSlotsIndirect[slot] =
+                                    m_local.weaponSlots(static_cast<int>(a), static_cast<int>(b), d);
+                                tbl->weaponSlotsIndirectValid[slot] = 1;
+                            }
+                        }
+                    }
+                    if (flat < m_baseDmgRange1.size() && m_baseDmgRange1[flat] < 0.0)
+                    {
+                        const double d1 = maxWeaponBaseDamageUncached(static_cast<int>(a), static_cast<int>(b), 1);
+                        m_baseDmgRange1[flat] = d1;
+                        m_baseDmgMinRange[flat] = minR == 1
+                            ? d1
+                            : maxWeaponBaseDamageUncached(static_cast<int>(a), static_cast<int>(b), minR);
+                    }
+                }
+            }
+        }
+        m_prewarmed = std::move(tbl);
+        m_combatTablesPrewarmed = true;
+    }
+
+    bool UnifiedTeamEvaluator::supportsParallelEval() const
+    {
+        return m_combatTablesPrewarmed && m_stockTuned && m_local.orderedOpening == nullptr;
+    }
+
+    UnifiedTeamEvaluator::UnifiedTeamEvaluator(const UnifiedTeamEvaluator & master, WorkerCloneTag)
+        : m_workerOwnedLocal(std::make_shared<CombatTerrain>(master.m_local)),
+          m_workerOwnedBoard(std::make_unique<ReplyBoard>(master.m_actingBoard)),
+          m_workerOwnedWork(master.m_work),
+          m_isWorkerClone(true),
+          m_allowMainThreadCallbacks(false),
+          m_workerNeedsMainThread(false),
+          m_masterOwner(&master),
+          m_syncedBaselineVersion(master.m_stockBaselineVersion),
+          m_problem(master.m_problem),
+          m_knowledge(master.m_knowledge),
+          m_stockField(master.m_stockField),
+          m_stockContext(master.m_stockField),
+          m_stockTuned(master.m_stockTuned),
+          m_baselineFloor(master.m_baselineFloor),
+          m_properties(master.m_properties),
+          m_local(*m_workerOwnedLocal),
+          m_actingBoard(*m_workerOwnedBoard),
+          m_replayTariff(master.m_replayTariff),
+          m_work(m_workerOwnedWork),
+          m_buildSlotsFn(master.m_buildSlotsFn),
+          m_productionModel(master.m_productionModel),
+          m_strategicBonusTiles(master.m_strategicBonusTiles),
+          m_maxDist(master.m_maxDist),
+          m_unitCount(master.m_unitCount),
+          m_cellCount(master.m_cellCount),
+          m_unitRanges(master.m_unitRanges),
+          m_baseDmgRange1(master.m_baseDmgRange1),
+          m_baseDmgMinRange(master.m_baseDmgMinRange),
+          m_sampleCapperKi(master.m_sampleCapperKi),
+          m_enemyPositions(master.m_enemyPositions),
+          m_enemyUnits(master.m_enemyUnits),
+          m_unownedProperties(master.m_unownedProperties),
+          m_enemyOwnedProperties(master.m_enemyOwnedProperties),
+          m_unownedNeutralProperties(master.m_unownedNeutralProperties),
+          m_unownedFactories(master.m_unownedFactories),
+          m_deliverableNeutralProperties(master.m_deliverableNeutralProperties),
+          m_enemyFactories(master.m_enemyFactories),
+          m_enemyCapperFactories(master.m_enemyCapperFactories),
+          m_friendlyFactories(master.m_friendlyFactories),
+          m_friendlyCapperFactories(master.m_friendlyCapperFactories),
+          m_friendlyRepairSites(master.m_friendlyRepairSites),
+          m_ferryProperties(master.m_ferryProperties),
+          m_guardedFerryProperties(master.m_guardedFerryProperties),
+          m_friendlyFerryPropEnd(master.m_friendlyFerryPropEnd),
+          m_friendlyGuardedPropEnd(master.m_friendlyGuardedPropEnd),
+          m_friendlyTransports(master.m_friendlyTransports),
+          m_ferryHorizon(master.m_ferryHorizon),
+          m_zeroFactoryRepairMode(master.m_zeroFactoryRepairMode),
+          m_ownCapturableProperties(master.m_ownCapturableProperties),
+          m_forwardEnemies(master.m_forwardEnemies),
+          m_targetableEnemiesByKi(master.m_targetableEnemiesByKi),
+          m_alternateFrontAnchorsByKi(master.m_alternateFrontAnchorsByKi),
+          m_enemyClusterOverwhelmed(master.m_enemyClusterOverwhelmed),
+          m_unitOriginConceded(master.m_unitOriginConceded),
+          m_prodGridToLocalGrid(master.m_prodGridToLocalGrid),
+          m_enemyPathDistByKi(master.m_enemyPathDistByKi),
+          m_factoryPathDistByGrid(master.m_factoryPathDistByGrid),
+          m_repairPathDistByGrid(master.m_repairPathDistByGrid),
+          m_repairPathDistByKi(master.m_repairPathDistByKi),
+          m_repairSiteMaskByKi(master.m_repairSiteMaskByKi),
+          m_actorHasSafeCandidate(master.m_actorHasSafeCandidate),
+          m_actorHasSafeStayCapture(master.m_actorHasSafeStayCapture),
+          m_unownedPropPathDistByGrid(master.m_unownedPropPathDistByGrid),
+          m_enemyPropPathDistByGrid(master.m_enemyPropPathDistByGrid),
+          m_openPropPathDistByGrid(master.m_openPropPathDistByGrid),
+          m_unownedFactoryPathDistByGrid(master.m_unownedFactoryPathDistByGrid),
+          m_breakableProfiles(master.m_breakableProfiles),
+          m_valuableBreakables(master.m_valuableBreakables),
+          m_profilePath(nullptr),
+          m_profileEnabled(false),
+          m_prewarmed(master.m_prewarmed),
+          m_sharedPathCache(master.m_sharedPathCache),
+          m_combatTablesPrewarmed(master.m_combatTablesPrewarmed),
+          m_stockBaselineVersion(master.m_stockBaselineVersion)
+    {
+        m_workerOwnedBoard->combat = m_workerOwnedLocal;
+        m_workerOwnedLocal->workLeft = &m_workerOwnedWork;
+        if (master.m_local.movementCache)
+        {
+            auto wCache = std::make_shared<CombatMovementCache>();
+            for (std::size_t g = 0; g < master.m_local.grids.size() && g < m_workerOwnedLocal->grids.size(); ++g)
+            {
+                if (const auto it = master.m_local.movementCache->minimumEntryCost.find(&master.m_local.grids[g]);
+                    it != master.m_local.movementCache->minimumEntryCost.end())
+                {
+                    wCache->minimumEntryCost.emplace(&m_workerOwnedLocal->grids[g], it->second);
+                }
+            }
+            wCache->unblockedFields = master.m_local.movementCache->unblockedFields;
+            wCache->fields = master.m_local.movementCache->fields;
+            m_syncedUnblockedCount = master.m_local.movementCache->unblockedFields.size();
+            m_workerOwnedLocal->movementCache = std::move(wCache);
+        }
+        if (m_stockContext.valid())
+        {
+            const auto prices = master.m_stockContext.installedPrices();
+            if (!prices.empty())
+                m_stockContext.installPrices(prices);
+        }
+        if (master.m_hqRankFn)
+        {
+            m_hqRankFn = [this, &master](const ReplyPassEvaluation & eval) -> UnifiedHqRankFn::result_type {
+                std::lock_guard<std::mutex> lock(master.m_hqRankMutex);
+                auto * const savedWork = master.m_local.workLeft;
+                master.m_local.workLeft = &m_work;
+                const auto restoreWork = qScopeGuard([&] { master.m_local.workLeft = savedWork; });
+                return master.m_hqRankFn(eval);
+            };
+        }
+        m_bfsDist.assign(m_cellCount, std::numeric_limits<std::int32_t>::max());
+        m_bfsGen.assign(m_cellCount, 0);
+        m_occFriendlyGen.assign(m_cellCount, 0);
+        m_occFriendlyKi.assign(m_cellCount, NO_UNIT);
+        m_occEnemyGen.assign(m_cellCount, 0);
+        m_occEnemyKi.assign(m_cellCount, NO_UNIT);
+        if (master.m_fast)
+        {
+            const std::int32_t initH = m_stockField.horizonTurns() > 0
+                ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+            m_fast = master.m_fast->cloneForWorker(
+                m_unitCount, m_cellCount, m_guardedFerryProperties.size(), initH,
+                m_stockContext.valid() ? m_stockContext.nodeCount() : 0,
+                m_ownCapturableProperties.size(), m_forwardEnemies.size());
+        }
+        bindWorkerCallbacks(false);
+    }
+
+    void UnifiedTeamEvaluator::bindWorkerCallbacks(bool allowMainThreadCallbacks)
+    {
+        if (!m_isWorkerClone || m_masterOwner == nullptr || !m_workerOwnedLocal)
+            return;
+        m_allowMainThreadCallbacks = allowMainThreadCallbacks;
+        const UnifiedTeamEvaluator & master = *m_masterOwner;
+        const auto prewarmed = m_prewarmed;
+
+        if (master.m_local.weapon)
+        {
+            m_workerOwnedLocal->weapon = [this, &master, prewarmed, allowMainThreadCallbacks](int a, int b, int dist) -> double {
+                double val = 0.0;
+                if (prewarmed && prewarmed->tryWeapon(a, b, dist, val))
+                    return val;
+                if (allowMainThreadCallbacks)
+                    return master.m_local.weapon(a, b, dist);
+                m_workerNeedsMainThread = true;
+                return 0.0;
+            };
+        }
+        else
+        {
+            m_workerOwnedLocal->weapon = {};
+        }
+
+        if (master.m_local.weaponSlots)
+        {
+            m_workerOwnedLocal->weaponSlots =
+                [this, &master, prewarmed, allowMainThreadCallbacks](int a, int b, int dist) -> std::array<double, 2> {
+                std::array<double, 2> val{0.0, 0.0};
+                if (prewarmed && prewarmed->tryWeaponSlots(a, b, dist, val))
+                    return val;
+                if (allowMainThreadCallbacks)
+                    return master.m_local.weaponSlots(a, b, dist);
+                m_workerNeedsMainThread = true;
+                return {0.0, 0.0};
+            };
+        }
+        else
+        {
+            m_workerOwnedLocal->weaponSlots = {};
+        }
+
+        if (master.m_local.defense)
+        {
+            m_workerOwnedLocal->defense =
+                [this, &master, prewarmed, allowMainThreadCallbacks](int ki, TilePoint at) -> TerrainDefenseRule {
+                TerrainDefenseRule rule{};
+                if (prewarmed && prewarmed->tryDefense(ki, at, rule))
+                    return rule;
+                if (allowMainThreadCallbacks)
+                    return master.m_local.defense(ki, at);
+                m_workerNeedsMainThread = true;
+                return TerrainDefenseRule{};
+            };
+        }
+        else
+        {
+            m_workerOwnedLocal->defense = {};
+        }
+
+        if (master.m_local.canRepairOnTerrain)
+        {
+            m_workerOwnedLocal->canRepairOnTerrain =
+                [this, &master, prewarmed, allowMainThreadCallbacks](int ki, TilePoint at) -> bool {
+                bool ok = false;
+                if (prewarmed && prewarmed->tryCanRepair(ki, at, ok))
+                    return ok;
+                if (allowMainThreadCallbacks)
+                    return master.m_local.canRepairOnTerrain(ki, at);
+                m_workerNeedsMainThread = true;
+                return false;
+            };
+        }
+        else
+        {
+            m_workerOwnedLocal->canRepairOnTerrain = {};
+        }
+
+        if (master.m_local.ownFire)
+        {
+            m_workerOwnedLocal->ownFire =
+                [this, &master, allowMainThreadCallbacks](int a, TilePoint from, int b, double actorHp,
+                                                          double targetHp, std::array<int, 2> targetAmmo) -> OwnFireReport {
+                if (allowMainThreadCallbacks)
+                    return master.m_local.ownFire(a, from, b, actorHp, targetHp, targetAmmo);
+                m_workerNeedsMainThread = true;
+                OwnFireReport abortReport{};
+                abortReport.damage = -1.0;
+                return abortReport;
+            };
+        }
+        else
+        {
+            m_workerOwnedLocal->ownFire = {};
+        }
+
+        if (master.m_local.envWeapon)
+        {
+            m_workerOwnedLocal->envWeapon =
+                [this, &master, allowMainThreadCallbacks](int ki, TilePoint at) -> double {
+                if (allowMainThreadCallbacks)
+                    return master.m_local.envWeapon(ki, at);
+                m_workerNeedsMainThread = true;
+                return 0.0;
+            };
+        }
+        else
+        {
+            m_workerOwnedLocal->envWeapon = {};
+        }
+    }
+
+    UnifiedTeamEvaluator::WorkerEvalScratch UnifiedTeamEvaluator::createWorkerScratch() const
+    {
+        WorkerEvalScratch scratch;
+        scratch.owner = this;
+        scratch.worker = std::unique_ptr<UnifiedTeamEvaluator>(new UnifiedTeamEvaluator(*this, WorkerCloneTag{}));
+        return scratch;
+    }
+
+    UnifiedTeamEvaluator::WorkerEvalResult UnifiedTeamEvaluator::evaluateTeamConst(
+        std::span<const int> choices, WorkerEvalScratch & scratch, bool allowMainThreadCallbacks,
+        const UnifiedTeamScore * pruneFloor, bool captureEconomicEval,
+        std::span<const CombatFireOrder> fireOrdersOverride, bool useDefaultFireOrders,
+        std::int64_t workBudget, bool recordPolicyTrace) const
+    {
+        WorkerEvalResult res;
+        if (!allowMainThreadCallbacks &&
+            (!m_combatTablesPrewarmed || !m_stockTuned || m_local.orderedOpening != nullptr))
+        {
+            res.needsMainThreadEval = true;
+            return res;
+        }
+        if (scratch.owner != this || !scratch.worker)
+            scratch = createWorkerScratch();
+        UnifiedTeamEvaluator & w = *scratch.worker;
+        if (w.m_allowMainThreadCallbacks != allowMainThreadCallbacks)
+            w.bindWorkerCallbacks(allowMainThreadCallbacks);
+        if (w.m_syncedBaselineVersion != m_stockBaselineVersion)
+        {
+            w.m_stockTuned = m_stockTuned;
+            w.m_baselineFloor = m_baselineFloor;
+            if (w.m_stockContext.valid())
+            {
+                const auto prices = m_stockContext.installedPrices();
+                if (!prices.empty())
+                    w.m_stockContext.installPrices(prices);
+            }
+            w.m_seqStockCache.clear();
+            if (w.m_fast)
+                w.m_fast->seqStockCache.clear();
+            w.m_syncedBaselineVersion = m_stockBaselineVersion;
+        }
+        if (m_local.movementCache && w.m_workerOwnedLocal->movementCache &&
+            w.m_syncedUnblockedCount != m_local.movementCache->unblockedFields.size())
+        {
+            for (const auto & [k, v] : m_local.movementCache->unblockedFields)
+                w.m_workerOwnedLocal->movementCache->unblockedFields.try_emplace(k, v);
+            w.m_syncedUnblockedCount = m_local.movementCache->unblockedFields.size();
+        }
+        const std::int64_t startWork = workBudget >= 0 ? workBudget : m_work;
+        w.m_workerOwnedWork = startWork;
+        w.m_evals = 0;
+        w.m_pruned = 0;
+        w.m_workerNeedsMainThread = false;
+        res.policyTrace.clear();
+        ReplyPassEvaluation * econPtr = captureEconomicEval ? &res.economicEval : nullptr;
+        auto * tracePtr = recordPolicyTrace ? &res.policyTrace : nullptr;
+        res.score = w.evaluateCore(
+            choices, pruneFloor, econPtr, fireOrdersOverride, useDefaultFireOrders,
+            tracePtr, &res.hasGeodesicProgress, &res.geodesicProgress);
+        res.needsMainThreadEval = w.m_workerNeedsMainThread;
+        if (!res.needsMainThreadEval)
+        {
+            res.workUsed = std::max<std::int64_t>(0, startWork - w.m_workerOwnedWork);
+            res.evalsUsed = w.m_evals;
+            res.prunedUsed = w.m_pruned;
+        }
+        return res;
+    }
+
+    bool UnifiedTeamEvaluator::replayWorkerResultAgainstFloor(
+        const WorkerEvalResult & res, const UnifiedTeamScore * currentFloor, const UnifiedTeamScore * batchFloor,
+        UnifiedTeamScore & outScore, std::int64_t & outWorkUsed, int & outEvalsUsed, int & outPrunedUsed) const
+    {
+        if (res.needsMainThreadEval)
+            return false;
+        const bool floorUnchanged =
+            (currentFloor == nullptr && batchFloor == nullptr) ||
+            (currentFloor != nullptr && batchFloor != nullptr &&
+             currentFloor->valid == batchFloor->valid &&
+             currentFloor->worstHqRank == batchFloor->worstHqRank &&
+             currentFloor->worstEconomicValue == batchFloor->worstEconomicValue &&
+             currentFloor->abandonedCapturePoints == batchFloor->abandonedCapturePoints &&
+             currentFloor->geodesicProgress == batchFloor->geodesicProgress &&
+             currentFloor->bindingPolicy == batchFloor->bindingPolicy &&
+             currentFloor->bindingTargetUnit == batchFloor->bindingTargetUnit);
+        if (floorUnchanged)
+        {
+            outScore = res.score;
+            outWorkUsed = res.workUsed;
+            outEvalsUsed = res.evalsUsed;
+            outPrunedUsed = res.prunedUsed;
+            return true;
+        }
+        if (currentFloor == nullptr || !currentFloor->valid || batchFloor == nullptr || !batchFloor->valid)
+            return false;
+        if (res.policyTrace.empty())
+            return false;
+        if (res.policyTrace.size() > 1 &&
+            (currentFloor->bindingPolicy != batchFloor->bindingPolicy ||
+             currentFloor->bindingTargetUnit != batchFloor->bindingTargetUnit))
+        {
+            return false;
+        }
+        UnifiedTeamScore summary;
+        bool hasAny = false;
+        std::int64_t accWork = 0;
+        int accEvals = 0;
+        const auto floorPrefix = std::tuple{
+            std::get<0>(currentFloor->worstHqRank), currentFloor->worstEconomicValue,
+            -currentFloor->abandonedCapturePoints};
+        for (const auto & step : res.policyTrace)
+        {
+            accWork += step.workDelta;
+            ++accEvals;
+            const auto & pt = step.score;
+            if (!pt.valid)
+            {
+                outScore = UnifiedTeamScore{};
+                outWorkUsed = accWork;
+                outEvalsUsed = accEvals;
+                outPrunedUsed = 0;
+                return true;
+            }
+            const auto pointPrefix = std::tuple{
+                std::get<0>(pt.worstHqRank), pt.worstEconomicValue, -pt.abandonedCapturePoints};
+            if (pointPrefix < floorPrefix)
+            {
+                outScore = UnifiedTeamScore{};
+                outWorkUsed = accWork;
+                outEvalsUsed = accEvals;
+                outPrunedUsed = 1;
+                return true;
+            }
+            if (pointPrefix == floorPrefix)
+            {
+                if (!res.hasGeodesicProgress)
+                    return false;
+                if (res.geodesicProgress <= currentFloor->geodesicProgress)
+                {
+                    outScore = UnifiedTeamScore{};
+                    outWorkUsed = accWork;
+                    outEvalsUsed = accEvals;
+                    outPrunedUsed = 1;
+                    return true;
+                }
+            }
+            if (!hasAny || summary.strictlyBetterThan(pt))
+            {
+                summary = pt;
+                hasAny = true;
+            }
+        }
+        if (hasAny && res.score.valid)
+        {
+            summary.geodesicProgress = res.score.geodesicProgress;
+            outScore = summary;
+            outWorkUsed = res.workUsed;
+            outEvalsUsed = res.evalsUsed;
+            outPrunedUsed = res.prunedUsed;
+            return true;
+        }
+        outScore = res.score;
+        outWorkUsed = res.workUsed;
+        outEvalsUsed = res.evalsUsed;
+        outPrunedUsed = res.prunedUsed;
+        return true;
+    }
+
+    void UnifiedTeamEvaluator::commitWorkerMetrics(std::int64_t workUsed, int evalsUsed, int prunedUsed)
+    {
+        if (workUsed > 0)
+            m_work = std::max<std::int64_t>(0, m_work - workUsed);
+        m_evals += evalsUsed;
+        m_pruned += prunedUsed;
     }
 
     int UnifiedTeamEvaluator::pawnTravelGrid(const CombatPawn & pawn)
@@ -1410,9 +2273,36 @@ namespace Coordinator
         const std::size_t goalCell = static_cast<std::size_t>(goal.y) * static_cast<std::size_t>(m_local.width) +
             static_cast<std::size_t>(goal.x);
         const std::size_t flatSlot = static_cast<std::size_t>(effGrid) * m_cellCount + goalCell;
-        auto * flatTable = m_fast ? (allowAdjacent ? &m_fast->flatTileAdjDist : &m_fast->flatTileDist) : nullptr;
-        if (flatTable != nullptr && flatSlot < flatTable->size() && (*flatTable)[flatSlot] != nullptr)
-            return (*flatTable)[flatSlot];
+        if (m_sharedPathCache)
+        {
+            auto & flatArr = allowAdjacent ? m_sharedPathCache->flatTileAdjDist : m_sharedPathCache->flatTileDist;
+            if (flatArr && flatSlot < m_sharedPathCache->flatSize)
+            {
+                if (const auto * cached = flatArr[flatSlot].load(std::memory_order_acquire); cached != nullptr)
+                    return cached;
+            }
+            const int range = allowAdjacent ? 1 : 0;
+            const PathDistKey key{effGrid, goal.x, goal.y, range, range};
+            {
+                std::shared_lock<std::shared_mutex> readLock(m_sharedPathCache->mutex);
+                if (const auto it = m_sharedPathCache->tileCache.find(key); it != m_sharedPathCache->tileCache.end())
+                {
+                    const std::vector<std::int32_t> * distPtr = &it->second;
+                    if (flatArr && flatSlot < m_sharedPathCache->flatSize)
+                        flatArr[flatSlot].store(distPtr, std::memory_order_release);
+                    return distPtr;
+                }
+            }
+            std::vector<std::int32_t> computed =
+                buildReversePathDistances(effGrid, std::span<const TilePoint>(&goal, 1), range, range);
+            std::unique_lock<std::shared_mutex> writeLock(m_sharedPathCache->mutex);
+            auto [it, inserted] = m_sharedPathCache->tileCache.emplace(key, std::move(computed));
+            (void)inserted;
+            const std::vector<std::int32_t> * distPtr = &it->second;
+            if (flatArr && flatSlot < m_sharedPathCache->flatSize)
+                flatArr[flatSlot].store(distPtr, std::memory_order_release);
+            return distPtr;
+        }
         const int range = allowAdjacent ? 1 : 0;
         const PathDistKey key{effGrid, goal.x, goal.y, range, range};
         auto it = m_tilePathDistCache.find(key);
@@ -1421,10 +2311,7 @@ namespace Coordinator
             it = m_tilePathDistCache.emplace(
                 key, buildReversePathDistances(effGrid, std::span<const TilePoint>(&goal, 1), range, range)).first;
         }
-        const std::vector<std::int32_t> * distPtr = &it->second;
-        if (flatTable != nullptr && flatSlot < flatTable->size())
-            (*flatTable)[flatSlot] = distPtr;
-        return distPtr;
+        return &it->second;
     }
 
     const std::vector<std::int32_t> * UnifiedTeamEvaluator::reverseRingDistField(
@@ -1433,6 +2320,23 @@ namespace Coordinator
         if (effMin == 1 && effMax == 1)
             return reverseTileDistField(effGrid, target, true);
         const PathDistKey key{effGrid, target.x, target.y, effMin, effMax};
+        if (m_sharedPathCache)
+        {
+            {
+                std::shared_lock<std::shared_mutex> readLock(m_sharedPathCache->mutex);
+                if (const auto it = m_sharedPathCache->indirectCache.find(key);
+                    it != m_sharedPathCache->indirectCache.end())
+                {
+                    return &it->second;
+                }
+            }
+            std::vector<std::int32_t> computed =
+                buildReversePathDistances(effGrid, std::span<const TilePoint>(&target, 1), effMin, effMax);
+            std::unique_lock<std::shared_mutex> writeLock(m_sharedPathCache->mutex);
+            auto [it, inserted] = m_sharedPathCache->indirectCache.emplace(key, std::move(computed));
+            (void)inserted;
+            return &it->second;
+        }
         auto it = m_indirectTilePathCache.find(key);
         if (it == m_indirectTilePathCache.end())
         {
@@ -2713,7 +3617,18 @@ namespace Coordinator
                               std::span<const CombatFireOrder> fireOrdersOverride,
                               bool useDefaultFireOrders)
     {
+        return evaluateCore(choices, pruneFloor, economicOut, fireOrdersOverride, useDefaultFireOrders,
+                            nullptr, nullptr, nullptr);
+    }
+
+    UnifiedTeamScore UnifiedTeamEvaluator::evaluateCore(
+        std::span<const int> choices, const UnifiedTeamScore * pruneFloor, ReplyPassEvaluation * economicOut,
+        std::span<const CombatFireOrder> fireOrdersOverride, bool useDefaultFireOrders,
+        std::vector<WorkerEvalResult::PolicyStep> * policyTraceOut, bool * hasGeoOut, std::int64_t * geoOut)
+    {
         UnifiedTeamScore summary;
+        if (hasGeoOut != nullptr)
+            *hasGeoOut = false;
         const std::vector<CombatFireOrder> defaultOrders = (fireOrdersOverride.empty() && useDefaultFireOrders)
             ? buildDefaultFireOrders(choices) : std::vector<CombatFireOrder>{};
         const std::span<const CombatFireOrder> activeFireOrders = !fireOrdersOverride.empty()
@@ -2729,6 +3644,11 @@ namespace Coordinator
                     m_profGeoNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - gStart).count();
                 geoComputed = true;
+                if (hasGeoOut != nullptr && geoOut != nullptr)
+                {
+                    *hasGeoOut = true;
+                    *geoOut = cachedGeoProgress;
+                }
             }
             return cachedGeoProgress;
         };
@@ -2865,6 +3785,7 @@ namespace Coordinator
         for (const auto & [policy, targetId] : policies)
         {
             pumpUiEventsIfDue();
+            const std::int64_t workBeforePolicy = m_work;
             if (m_work < m_replayTariff) return UnifiedTeamScore{};
             m_work -= m_replayTariff;
             ++m_evals;
@@ -2876,11 +3797,15 @@ namespace Coordinator
                 prepared = prepareReplyPassPlan(
                     m_problem, choices, m_actingBoard, {}, activeFireOrders, economicOut != nullptr);
                 hasPrepared = true;
+                if (m_workerNeedsMainThread)
+                    return UnifiedTeamScore{};
                 if (!prepared.ready() || !prepared.replay.valid() || !prepared.replay.complete())
                 {
                     if (m_profileEnabled)
                         m_profReplyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t0).count();
+                    if (policyTraceOut != nullptr)
+                        policyTraceOut->push_back({policy, targetId, std::max<std::int64_t>(0, workBeforePolicy - m_work), UnifiedTeamScore{}});
                     return UnifiedTeamScore{};
                 }
             }
@@ -2888,8 +3813,14 @@ namespace Coordinator
                 prepared, m_problem, m_actingBoard, policy == TacticalReply::Economic && economicOut != nullptr);
             if (m_profileEnabled)
                 m_profReplyNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-            if (!eval.valued())
+            if (m_workerNeedsMainThread)
                 return UnifiedTeamScore{};
+            if (!eval.valued())
+            {
+                if (policyTraceOut != nullptr)
+                    policyTraceOut->push_back({policy, targetId, std::max<std::int64_t>(0, workBeforePolicy - m_work), UnifiedTeamScore{}});
+                return UnifiedTeamScore{};
+            }
             if (policy == TacticalReply::Economic && economicOut)
                 *economicOut = eval;
 
@@ -2924,11 +3855,23 @@ namespace Coordinator
                 auto ts = tick();
                 auto hqRank = m_hqRankFn(eval);
                 addNs(m_profHqNs, ts);
-                if (!hqRank) return UnifiedTeamScore{};
+                if (m_workerNeedsMainThread) return UnifiedTeamScore{};
+                if (!hqRank)
+                {
+                    if (policyTraceOut != nullptr)
+                        policyTraceOut->push_back({policy, targetId, std::max<std::int64_t>(0, workBeforePolicy - m_work), UnifiedTeamScore{}});
+                    return UnifiedTeamScore{};
+                }
                 ts = tick();
                 const auto baseRealized = computeUnifiedRealizedMaterial(eval);
                 addNs(m_profRealizedNs, ts);
-                if (!baseRealized) return UnifiedTeamScore{};
+                if (m_workerNeedsMainThread) return UnifiedTeamScore{};
+                if (!baseRealized)
+                {
+                    if (policyTraceOut != nullptr)
+                        policyTraceOut->push_back({policy, targetId, std::max<std::int64_t>(0, workBeforePolicy - m_work), UnifiedTeamScore{}});
+                    return UnifiedTeamScore{};
+                }
                 ts = tick();
                 const auto vacateRes = computeVacateRetaliationLoss(eval);
                 addNs(m_profVacateNs, ts);
@@ -3209,8 +4152,13 @@ namespace Coordinator
                 point.bindingTargetUnit = targetId;
                 if (m_fast)
                     m_fast->evalSnap.activeEval = nullptr;
+                if (m_workerNeedsMainThread)
+                    return UnifiedTeamScore{};
                 cachedOutcomes.push_back({std::move(eval), point});
             }
+
+            if (policyTraceOut != nullptr)
+                policyTraceOut->push_back({policy, targetId, std::max<std::int64_t>(0, workBeforePolicy - m_work), point});
 
             // Worst-case over policies is <= every individual policy; exact pruning without forcing geodesic work.
             if (pruneFloor && pruneFloor->valid)
@@ -3243,6 +4191,7 @@ namespace Coordinator
             return;
         const auto tuned = m_stockContext.tune(eval.afterReply, UNIFIED_STOCK_TUNE_ROUNDS);
         m_stockTuned = true;
+        ++m_stockBaselineVersion;
         if (tuned.status == ReplyStockStatus::Valid && tuned.floor.status == ReplyStockStatus::Valid)
         {
             m_baselineFloor = tuned.floor;
@@ -3335,16 +4284,19 @@ namespace Coordinator
             return false;
         if (occGen == 0)
             return gridTileDistance(effGrid, from, sq, false) <= moveBudget;
-        if (m_fast)
+        if (m_sharedPathCache && m_sharedPathCache->flatTileDist)
         {
             const std::size_t flatSlot = static_cast<std::size_t>(effGrid) * m_cellCount + sqIdx;
-            if (flatSlot < m_fast->flatTileDist.size() && m_fast->flatTileDist[flatSlot] != nullptr)
+            if (flatSlot < m_sharedPathCache->flatSize)
             {
-                const std::size_t fromIdx = static_cast<std::size_t>(from.y) * static_cast<std::size_t>(m_local.width) +
-                    static_cast<std::size_t>(from.x);
-                if (fromIdx < m_fast->flatTileDist[flatSlot]->size() &&
-                    (*m_fast->flatTileDist[flatSlot])[fromIdx] > moveBudget)
-                    return false;
+                if (const auto * distPtr = m_sharedPathCache->flatTileDist[flatSlot].load(std::memory_order_acquire);
+                    distPtr != nullptr)
+                {
+                    const std::size_t fromIdx = static_cast<std::size_t>(from.y) * static_cast<std::size_t>(m_local.width) +
+                        static_cast<std::size_t>(from.x);
+                    if (fromIdx < distPtr->size() && (*distPtr)[fromIdx] > moveBudget)
+                        return false;
+                }
             }
         }
         return boundedCanReachGoalOnOcc(moverKi, effGrid, from, sq, moveBudget, occGen, ignoredTile, genGrid, kiGrid);
@@ -6545,8 +7497,14 @@ namespace Coordinator
         {
             if (!m_stockTuned)
             {
+                if (m_isWorkerClone && !m_allowMainThreadCallbacks)
+                {
+                    m_workerNeedsMainThread = true;
+                    return 0;
+                }
                 const auto tuned = m_stockContext.tune(key, UNIFIED_STOCK_TUNE_ROUNDS);
                 m_stockTuned = true;
+                ++m_stockBaselineVersion;
                 if (tuned.status == ReplyStockStatus::Valid && tuned.floor.status == ReplyStockStatus::Valid)
                     m_baselineFloor = tuned.floor;
                 if (m_stockContext.priceVersion() == 0)
@@ -19596,7 +20554,7 @@ namespace Coordinator
 
     UnifiedTeamEvaluator::~UnifiedTeamEvaluator()
     {
-        if (!m_profileEnabled || m_evals <= 0)
+        if (m_isWorkerClone || !m_profileEnabled || m_evals <= 0)
             return;
         if (std::FILE * fp = std::fopen(m_profilePath, "a"))
         {

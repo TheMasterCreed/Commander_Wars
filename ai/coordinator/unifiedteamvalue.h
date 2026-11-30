@@ -6,6 +6,7 @@
 #include "ai/coordinator/unifiedproduction.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -15,9 +16,11 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <queue>
+#include <shared_mutex>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -215,6 +218,69 @@ namespace Coordinator
                                   ReplyPassEvaluation * economicOut = nullptr,
                                   std::span<const CombatFireOrder> fireOrdersOverride = {},
                                   bool useDefaultFireOrders = true);
+
+        struct WorkerEvalResult
+        {
+            struct PolicyStep
+            {
+                TacticalReply policy{TacticalReply::Economic};
+                int targetId{NO_UNIT};
+                std::int64_t workDelta{0};
+                UnifiedTeamScore score;
+            };
+
+            UnifiedTeamScore score;
+            ReplyPassEvaluation economicEval;
+            std::int64_t workUsed{0};
+            int evalsUsed{0};
+            int prunedUsed{0};
+            bool needsMainThreadEval{false};
+            bool hasGeodesicProgress{false};
+            std::int64_t geodesicProgress{0};
+            std::vector<PolicyStep> policyTrace;
+        };
+
+        struct WorkerEvalScratch
+        {
+            WorkerEvalScratch();
+            ~WorkerEvalScratch();
+            WorkerEvalScratch(WorkerEvalScratch &&) noexcept;
+            WorkerEvalScratch & operator=(WorkerEvalScratch &&) noexcept;
+            WorkerEvalScratch(const WorkerEvalScratch &) = delete;
+            WorkerEvalScratch & operator=(const WorkerEvalScratch &) = delete;
+
+        private:
+            friend class UnifiedTeamEvaluator;
+            const UnifiedTeamEvaluator * owner{nullptr};
+            std::unique_ptr<UnifiedTeamEvaluator> worker;
+        };
+
+        void prewarmCombatTables();
+
+        bool supportsParallelEval() const;
+
+        WorkerEvalScratch createWorkerScratch() const;
+
+        WorkerEvalResult evaluateTeamConst(std::span<const int> choices, WorkerEvalScratch & scratch,
+                                           bool allowMainThreadCallbacks = false,
+                                           const UnifiedTeamScore * pruneFloor = nullptr,
+                                           bool captureEconomicEval = false,
+                                           std::span<const CombatFireOrder> fireOrdersOverride = {},
+                                           bool useDefaultFireOrders = true,
+                                           std::int64_t workBudget = -1,
+                                           bool recordPolicyTrace = false) const;
+
+        bool replayWorkerResultAgainstFloor(const WorkerEvalResult & res,
+                                            const UnifiedTeamScore * currentFloor,
+                                            const UnifiedTeamScore * batchFloor,
+                                            UnifiedTeamScore & outScore,
+                                            std::int64_t & outWorkUsed,
+                                            int & outEvalsUsed,
+                                            int & outPrunedUsed) const;
+
+        void commitWorkerMetrics(std::int64_t workUsed, int evalsUsed, int prunedUsed);
+
+        std::int64_t remainingWork() const { return m_work; }
 
         int evalCount() const { return m_evals; }
         int prunedCount() const { return m_pruned; }
@@ -530,6 +596,31 @@ namespace Coordinator
                                      bool ignoresCollision, std::uint32_t occFriendlyGen,
                                      std::uint32_t occEnemyGen) const;
 
+        struct WorkerCloneTag {};
+
+        UnifiedTeamEvaluator(const UnifiedTeamEvaluator & master, WorkerCloneTag);
+
+        void bindWorkerCallbacks(bool allowMainThreadCallbacks);
+
+        UnifiedTeamScore evaluateCore(std::span<const int> choices, const UnifiedTeamScore * pruneFloor,
+                                      ReplyPassEvaluation * economicOut,
+                                      std::span<const CombatFireOrder> fireOrdersOverride,
+                                      bool useDefaultFireOrders,
+                                      std::vector<WorkerEvalResult::PolicyStep> * policyTraceOut,
+                                      bool * hasGeoOut,
+                                      std::int64_t * geoOut);
+
+        // Worker-owned backing state must precede reference members m_local, m_actingBoard, and m_work.
+        std::shared_ptr<CombatTerrain> m_workerOwnedLocal;
+        std::unique_ptr<ReplyBoard> m_workerOwnedBoard;
+        std::int64_t m_workerOwnedWork{0};
+        bool m_isWorkerClone{false};
+        bool m_allowMainThreadCallbacks{true};
+        mutable bool m_workerNeedsMainThread{false};
+        const UnifiedTeamEvaluator * m_masterOwner{nullptr};
+        std::uint64_t m_syncedBaselineVersion{0};
+        std::size_t m_syncedUnblockedCount{0};
+
         const MasterAssignmentProblem & m_problem;
         const BattlefieldKnowledge & m_knowledge;
         PropertyStockField m_stockField;
@@ -706,6 +797,13 @@ namespace Coordinator
         mutable std::int64_t m_profCtorNs{0};
         struct FastCache;
         mutable std::shared_ptr<FastCache> m_fast;
+        struct PrewarmedCombatTables;
+        std::shared_ptr<const PrewarmedCombatTables> m_prewarmed;
+        struct SharedPathCache;
+        mutable std::shared_ptr<SharedPathCache> m_sharedPathCache;
+        bool m_combatTablesPrewarmed{false};
+        std::uint64_t m_stockBaselineVersion{0};
+        mutable std::mutex m_hqRankMutex;
 
     public:
         ~UnifiedTeamEvaluator();

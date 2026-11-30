@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <span>
@@ -847,5 +848,7 @@ namespace Coordinator
         std::int32_t m_ferryHorizon{UNIFIED_PROD_DEFAULT_HORIZON};
         struct FastCache;
         mutable std::shared_ptr<FastCache> m_fast;
+        // Shared mutex preserves copy/move semantics and serializes mutable m_fast cache queries across worker threads.
+        mutable std::shared_ptr<std::mutex> m_marginalCacheMutex{std::make_shared<std::mutex>()};
     };
 }

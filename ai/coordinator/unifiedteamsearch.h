@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/coordinator/unifiedteamvalue.h"
+#include "ai/coordinator/unifiedthreadpool.h"
 #include <QString>
 #include <algorithm>
 #include <cstddef>

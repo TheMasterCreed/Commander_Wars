@@ -1671,6 +1671,9 @@ namespace Coordinator
 
     UnifiedProductionModel UnifiedProductionModel::cloneForNextWave(ProductionModelInput next) const
     {
+        std::unique_lock<std::mutex> cacheLock;
+        if (m_marginalCacheMutex)
+            cacheLock = std::unique_lock<std::mutex>(*m_marginalCacheMutex);
         if (!valid() || !m_fast || next.horizonTurns > m_input.horizonTurns)
             return UnifiedProductionModel(std::move(next));
         UnifiedProductionModel out;
@@ -1732,6 +1735,7 @@ namespace Coordinator
         fast->tileToProp = m_fast->tileToProp;
         fast->tileToNonOwnSite = m_fast->tileToNonOwnSite;
         out.m_fast = std::move(fast);
+        out.m_marginalCacheMutex = m_marginalCacheMutex;
         out.recomputeDynamicTables();
         return out;
     }
@@ -1787,6 +1791,9 @@ namespace Coordinator
                           MilliFunds spendableFunds,
                           std::span<const std::int32_t> claimedTurnOverride) const
     {
+        std::unique_lock<std::mutex> cacheLock;
+        if (m_marginalCacheMutex)
+            cacheLock = std::unique_lock<std::mutex>(*m_marginalCacheMutex);
         const bool profOn = m_fast && m_fast->prof.enabled;
         if (profOn)
             ++m_fast->prof.planCalls;
@@ -1900,6 +1907,9 @@ namespace Coordinator
 
     void UnifiedProductionModel::carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan) const
     {
+        std::unique_lock<std::mutex> cacheLock;
+        if (m_marginalCacheMutex)
+            cacheLock = std::unique_lock<std::mutex>(*m_marginalCacheMutex);
         auto state = initialProductionState(plan.remainingFunds + plan.spentFunds, buildInitialCoverage(), buildClaimedTurns({}));
         for (const auto & order : plan.orders)
         {
@@ -1956,6 +1966,9 @@ namespace Coordinator
 
     MilliFunds UnifiedProductionModel::zeroCostSpawnHorizonValue(TilePoint siteTile, int templateIndex) const
     {
+        std::unique_lock<std::mutex> cacheLock;
+        if (m_marginalCacheMutex)
+            cacheLock = std::unique_lock<std::mutex>(*m_marginalCacheMutex);
         if (!valid() || templateIndex < 0 || templateIndex >= static_cast<int>(m_input.templates.size()))
             return 0;
         const int siteIdx = findSiteIndex(siteTile, OwnerSign::Ours);

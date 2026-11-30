@@ -703,24 +703,202 @@ namespace Coordinator
             }
         }
 
-        const auto trySeed = [&](std::vector<int> candidate, const char * label) {
-            if (candidate == out.bestTeam || !allowedByPrior(candidate)) return;
-            ReplyPassEvaluation econEval;
-            const auto score = evaluator.evaluate(candidate, out.bestScore.valid ? &out.bestScore : nullptr, &econEval);
-            if (score.strictlyBetterThan(out.bestScore))
+        const int searchThreads = resolvedUnifiedThreadCount();
+        std::vector<UnifiedTeamEvaluator::WorkerEvalScratch> workerScratches;
+        std::vector<std::vector<int>> workerTrialBufs;
+        std::vector<UnifiedTeamEvaluator::WorkerEvalResult> batchResults;
+
+        const auto canParallelBatch = [&](std::size_t itemCount) -> bool {
+            return itemCount > 1 && searchThreads > 1 &&
+                   evaluator.evalCount() > 0 && evaluator.supportsParallelEval();
+        };
+
+        const auto ensureWorkerBuffers = [&](std::size_t itemCount) -> int {
+            const int active = std::min<int>(searchThreads, static_cast<int>(itemCount));
+            const int target = std::clamp(active, 1, UNIFIED_HARD_MAX_THREADS);
+            if (static_cast<int>(workerScratches.size()) < target)
             {
-                out.bestTeam = std::move(candidate);
-                out.bestScore = score;
-                bestEconEval = std::move(econEval);
-                out.winningSeed = QString::fromLatin1(label);
+                const std::size_t prev = workerScratches.size();
+                workerScratches.resize(static_cast<std::size_t>(target));
+                for (std::size_t t = prev; t < workerScratches.size(); ++t)
+                    workerScratches[t] = evaluator.createWorkerScratch();
+            }
+            if (static_cast<int>(workerTrialBufs.size()) < target)
+                workerTrialBufs.resize(static_cast<std::size_t>(target));
+            return target;
+        };
+
+        const auto evaluateBatchOnPool = [&](std::size_t itemCount,
+                                             const UnifiedTeamScore * batchFloor,
+                                             std::int64_t batchStartWork,
+                                             auto && buildTrialAt) {
+            const int activeThreads = ensureWorkerBuffers(itemCount);
+            batchResults.resize(itemCount);
+            UnifiedThreadPool::instance().parallelFor(
+                static_cast<int>(itemCount), activeThreads,
+                [&](int workerIdx, int itemIdx) {
+                    auto & wTrial = workerTrialBufs[static_cast<std::size_t>(workerIdx)];
+                    buildTrialAt(wTrial, static_cast<std::size_t>(itemIdx));
+                    batchResults[static_cast<std::size_t>(itemIdx)] = evaluator.evaluateTeamConst(
+                        wTrial, workerScratches[static_cast<std::size_t>(workerIdx)],
+                        false, batchFloor, true, {}, true, batchStartWork, true);
+                });
+        };
+
+        const auto resolveBatchItem = [&](UnifiedTeamEvaluator::WorkerEvalResult & res,
+                                          std::span<const int> trial,
+                                          const UnifiedTeamScore * currentFloor,
+                                          const UnifiedTeamScore * batchFloor,
+                                          std::int64_t batchStartWork,
+                                          ReplyPassEvaluation & econOut) -> UnifiedTeamScore {
+            const bool workSafe = work >= res.workUsed + replayTariff &&
+                                  batchStartWork - res.workUsed >= replayTariff;
+            if (workSafe)
+            {
+                UnifiedTeamScore exactScore;
+                std::int64_t exactWork = 0;
+                int exactEvals = 0;
+                int exactPruned = 0;
+                if (evaluator.replayWorkerResultAgainstFloor(
+                        res, currentFloor, batchFloor, exactScore, exactWork, exactEvals, exactPruned))
+                {
+                    evaluator.commitWorkerMetrics(exactWork, exactEvals, exactPruned);
+                    if (exactScore.valid)
+                        econOut = std::move(res.economicEval);
+                    return exactScore;
+                }
+            }
+            return evaluator.evaluate(trial, currentFloor, &econOut);
+        };
+
+        std::vector<int> trialBuf(out.bestTeam.size());
+        const auto runParallelCandidates = [&](std::size_t itemCount,
+                                               UnifiedTeamScore & floorScore,
+                                               auto && checkBudget,
+                                               auto && applyItem,
+                                               auto && onBetter) {
+            if (itemCount == 0 || !checkBudget())
+                return;
+            if (canParallelBatch(itemCount))
+            {
+                std::vector<std::size_t> validIndices;
+                validIndices.reserve(itemCount);
+                for (std::size_t i = 0; i < itemCount; ++i)
+                {
+                    trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
+                    applyItem(trialBuf, i);
+                    if (allowedByPrior(trialBuf))
+                        validIndices.push_back(i);
+                }
+                if (canParallelBatch(validIndices.size()))
+                {
+                    const UnifiedTeamScore batchFloor = floorScore;
+                    const UnifiedTeamScore * batchFloorPtr = batchFloor.valid ? &batchFloor : nullptr;
+                    const std::int64_t batchStartWork = work;
+                    const std::vector<int> baseSnapshot = out.bestTeam;
+                    evaluateBatchOnPool(validIndices.size(), batchFloorPtr, batchStartWork,
+                                        [&](std::vector<int> & wTrial, std::size_t vi) {
+                                            wTrial.assign(baseSnapshot.begin(), baseSnapshot.end());
+                                            applyItem(wTrial, validIndices[vi]);
+                                        });
+                    for (std::size_t vi = 0; vi < validIndices.size(); ++vi)
+                    {
+                        if (!checkBudget())
+                            break;
+                        trialBuf.assign(baseSnapshot.begin(), baseSnapshot.end());
+                        applyItem(trialBuf, validIndices[vi]);
+                        ReplyPassEvaluation econEval;
+                        const UnifiedTeamScore * curFloor = floorScore.valid ? &floorScore : nullptr;
+                        const auto score = resolveBatchItem(
+                            batchResults[vi], trialBuf, curFloor, batchFloorPtr, batchStartWork, econEval);
+                        if (score.strictlyBetterThan(floorScore))
+                        {
+                            if (!onBetter(validIndices[vi], trialBuf, score, std::move(econEval)))
+                                break;
+                        }
+                    }
+                    return;
+                }
+            }
+            for (std::size_t i = 0; i < itemCount; ++i)
+            {
+                if (!checkBudget())
+                    break;
+                trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
+                applyItem(trialBuf, i);
+                if (!allowedByPrior(trialBuf))
+                    continue;
+                ReplyPassEvaluation econEval;
+                const UnifiedTeamScore * curFloor = floorScore.valid ? &floorScore : nullptr;
+                const auto score = evaluator.evaluate(trialBuf, curFloor, &econEval);
+                if (score.strictlyBetterThan(floorScore))
+                {
+                    if (!onBetter(i, trialBuf, score, std::move(econEval)))
+                        break;
+                }
             }
         };
 
-        trySeed(buildSafeStockAndClearFactoriesSeed(problem, knowledge, properties, startingTeam, stockProposed, evaluator),
-                "SAFE_STOCK_AND_CLEAR_FACTORIES");
-        trySeed(buildDirectUnifiedSeed(problem, knowledge, properties, startingTeam, evaluator), "DIRECT_UNIFIED_SEED");
-        trySeed(buildCleanStockSeed(problem, startingTeam, stockProposed), "CLEAN_STOCK_AND_WAIT");
-        trySeed(buildAllWaitSeed(problem, startingTeam), "ALL_WAIT");
+        struct SeedEntry
+        {
+            std::vector<int> team;
+            const char * label;
+        };
+        static constexpr std::size_t UNIFIED_INITIAL_SEED_COUNT = 4;
+        std::vector<SeedEntry> seedEntries;
+        seedEntries.reserve(UNIFIED_INITIAL_SEED_COUNT);
+        const auto addSeedEntry = [&](std::vector<int> candidate, const char * label) {
+            if (candidate == out.bestTeam || !allowedByPrior(candidate)) return;
+            seedEntries.push_back({std::move(candidate), label});
+        };
+        addSeedEntry(buildSafeStockAndClearFactoriesSeed(problem, knowledge, properties, startingTeam, stockProposed, evaluator),
+                     "SAFE_STOCK_AND_CLEAR_FACTORIES");
+        addSeedEntry(buildDirectUnifiedSeed(problem, knowledge, properties, startingTeam, evaluator), "DIRECT_UNIFIED_SEED");
+        addSeedEntry(buildCleanStockSeed(problem, startingTeam, stockProposed), "CLEAN_STOCK_AND_WAIT");
+        addSeedEntry(buildAllWaitSeed(problem, startingTeam), "ALL_WAIT");
+
+        if (canParallelBatch(seedEntries.size()))
+        {
+            const UnifiedTeamScore batchFloor = out.bestScore;
+            const UnifiedTeamScore * batchFloorPtr = batchFloor.valid ? &batchFloor : nullptr;
+            const std::int64_t batchStartWork = work;
+            evaluateBatchOnPool(seedEntries.size(), batchFloorPtr, batchStartWork,
+                                [&](std::vector<int> & wTrial, std::size_t idx) {
+                                    wTrial = seedEntries[idx].team;
+                                });
+            for (std::size_t i = 0; i < seedEntries.size(); ++i)
+            {
+                if (seedEntries[i].team == out.bestTeam) continue;
+                ReplyPassEvaluation econEval;
+                const UnifiedTeamScore * curFloor = out.bestScore.valid ? &out.bestScore : nullptr;
+                const auto score = resolveBatchItem(
+                    batchResults[i], seedEntries[i].team, curFloor, batchFloorPtr, batchStartWork, econEval);
+                if (score.strictlyBetterThan(out.bestScore))
+                {
+                    out.bestTeam = std::move(seedEntries[i].team);
+                    out.bestScore = score;
+                    bestEconEval = std::move(econEval);
+                    out.winningSeed = QString::fromLatin1(seedEntries[i].label);
+                }
+            }
+        }
+        else
+        {
+            for (auto & se : seedEntries)
+            {
+                if (se.team == out.bestTeam) continue;
+                ReplyPassEvaluation econEval;
+                const auto score = evaluator.evaluate(
+                    se.team, out.bestScore.valid ? &out.bestScore : nullptr, &econEval);
+                if (score.strictlyBetterThan(out.bestScore))
+                {
+                    out.bestTeam = std::move(se.team);
+                    out.bestScore = score;
+                    bestEconEval = std::move(econEval);
+                    out.winningSeed = QString::fromLatin1(se.label);
+                }
+            }
+        }
         if (!out.bestScore.valid)
         {
             out.evals = evaluator.evalCount();
@@ -921,7 +1099,7 @@ namespace Coordinator
             bestEconEval = std::move(nextEval);
             ++econEvalVersion;
         };
-        std::vector<int> trialBuf(out.bestTeam.size());
+        trialBuf.resize(out.bestTeam.size());
 
         struct CachedThreatEntry
         {
@@ -1843,14 +2021,61 @@ namespace Coordinator
                 const std::vector<int> candidates = shortlistForActor(member, slot, currentOpt, maxFires, maxPos);
                 trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
                 int chosenOpt = currentOpt;
-                for (const int opt : candidates)
+                std::vector<int> validOpts;
+                std::vector<int> candBatchIdx;
+                UnifiedTeamScore batchFloor;
+                const UnifiedTeamScore * batchFloorPtr = nullptr;
+                std::int64_t batchStartWork = 0;
+                bool ranParallel = false;
+                if (canParallelBatch(candidates.size()))
+                {
+                    validOpts.reserve(candidates.size());
+                    candBatchIdx.assign(candidates.size(), -1);
+                    for (std::size_t ci = 0; ci < candidates.size(); ++ci)
+                    {
+                        trialBuf[static_cast<std::size_t>(slot)] = candidates[ci];
+                        if (allowedByPrior(trialBuf))
+                        {
+                            candBatchIdx[ci] = static_cast<int>(validOpts.size());
+                            validOpts.push_back(candidates[ci]);
+                        }
+                    }
+                    trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
+                    if (canParallelBatch(validOpts.size()))
+                    {
+                        ranParallel = true;
+                        batchFloor = out.bestScore;
+                        batchFloorPtr = batchFloor.valid ? &batchFloor : nullptr;
+                        batchStartWork = work;
+                        evaluateBatchOnPool(validOpts.size(), batchFloorPtr, batchStartWork,
+                                            [&](std::vector<int> & wTrial, std::size_t vi) {
+                                                wTrial.assign(out.bestTeam.begin(), out.bestTeam.end());
+                                                wTrial[static_cast<std::size_t>(slot)] = validOpts[vi];
+                                            });
+                    }
+                }
+                bool baseMutatedByDrop = false;
+                for (std::size_t ci = 0; ci < candidates.size(); ++ci)
                 {
                     if (work < replayTariff) break;
                     if (sweep > 0 && (evaluator.evalCount() >= sweepEvalCap || work < sweepWorkFloor)) break;
+                    const int opt = candidates[ci];
                     trialBuf[static_cast<std::size_t>(slot)] = opt;
-                    if (!allowedByPrior(trialBuf)) continue;
                     ReplyPassEvaluation econEval;
-                    const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
+                    UnifiedTeamScore score;
+                    if (ranParallel && !baseMutatedByDrop)
+                    {
+                        const int bIdx = candBatchIdx[ci];
+                        if (bIdx < 0) continue;
+                        score = resolveBatchItem(
+                            batchResults[static_cast<std::size_t>(bIdx)], trialBuf,
+                            &out.bestScore, batchFloorPtr, batchStartWork, econEval);
+                    }
+                    else
+                    {
+                        if (!allowedByPrior(trialBuf)) continue;
+                        score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
+                    }
                     if (score.strictlyBetterThan(out.bestScore))
                     {
                         out.bestScore = score;
@@ -1931,6 +2156,7 @@ namespace Coordinator
                                 trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
                                 chosenOpt = opt;
                                 sweepChanged = true;
+                                baseMutatedByDrop = true;
                                 break;
                             }
                         }
@@ -2139,28 +2365,23 @@ namespace Coordinator
                     for (std::size_t pi = 0; pi < keyedPartners.size(); ++pi)
                         partnerOpts[pi] = std::get<2>(keyedPartners[pi]);
                 }
-                std::size_t triedB = 0;
                 bool improvedPair = false;
-                for (const int optB : partnerOpts)
-                {
-                    if (triedB >= vacatePartnerLimit ||
-                        evaluator.evalCount() >= maxEvals || work < replayTariff)
-                        break;
-                    ++triedB;
-                    trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                    trialBuf[static_cast<std::size_t>(slotA)] = optA;
-                    trialBuf[static_cast<std::size_t>(slotB)] = optB;
-                    if (!allowedByPrior(trialBuf)) continue;
-                    ReplyPassEvaluation econEval;
-                    const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                    if (score.strictlyBetterThan(out.bestScore))
-                    {
-                        setBestTeam(trialBuf);
+                const std::size_t partnerCount = std::min(partnerOpts.size(), vacatePartnerLimit);
+                runParallelCandidates(
+                    partnerCount, out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t pi) {
+                        buf[static_cast<std::size_t>(slotA)] = optA;
+                        buf[static_cast<std::size_t>(slotB)] = partnerOpts[pi];
+                    },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
                         out.bestScore = score;
                         setBestEconEval(std::move(econEval));
                         improvedPair = true;
-                    }
-                }
+                        return true;
+                    });
                 if (improvedPair)
                     ++out.pairImprovements;
             }
@@ -2269,46 +2490,37 @@ namespace Coordinator
                         if (std::ranges::find(sailTryList, optTr) == sailTryList.end())
                             sailTryList.push_back(optTr);
                     }
-                    std::size_t triedCondUnload = 0;
-                    for (const auto & [uDist, optTr] : condUnloadOpts)
-                    {
-                        (void)uDist;
-                        if (triedCondUnload >= MAX_TRANSPORT_SAIL_PARTNERS ||
-                            evaluator.evalCount() >= maxEvals || work < replayTariff)
-                            break;
-                        ++triedCondUnload;
-                        trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                        trialBuf[static_cast<std::size_t>(slotP)] = loadOpt;
-                        trialBuf[static_cast<std::size_t>(slotTr)] = optTr;
-                        if (!allowedByPrior(trialBuf)) continue;
-                        ReplyPassEvaluation econEval;
-                        const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                        if (score.strictlyBetterThan(out.bestScore))
-                        {
-                            setBestTeam(trialBuf);
+                    const std::size_t condUnloadCount = std::min(condUnloadOpts.size(), MAX_TRANSPORT_SAIL_PARTNERS);
+                    runParallelCandidates(
+                        condUnloadCount, out.bestScore,
+                        [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                        [&](std::vector<int> & buf, std::size_t ci) {
+                            buf[static_cast<std::size_t>(slotP)] = loadOpt;
+                            buf[static_cast<std::size_t>(slotTr)] = condUnloadOpts[ci].second;
+                        },
+                        [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                            ReplyPassEvaluation && econEval) {
+                            setBestTeam(trial);
                             out.bestScore = score;
                             setBestEconEval(std::move(econEval));
                             ++out.pairImprovements;
-                        }
-                    }
-                    for (const int optTr : sailTryList)
-                    {
-                        if (evaluator.evalCount() >= maxEvals || work < replayTariff)
-                            break;
-                        trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                        trialBuf[static_cast<std::size_t>(slotP)] = loadOpt;
-                        trialBuf[static_cast<std::size_t>(slotTr)] = optTr;
-                        if (!allowedByPrior(trialBuf)) continue;
-                        ReplyPassEvaluation econEval;
-                        const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                        if (score.strictlyBetterThan(out.bestScore))
-                        {
-                            setBestTeam(trialBuf);
+                            return true;
+                        });
+                    runParallelCandidates(
+                        sailTryList.size(), out.bestScore,
+                        [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                        [&](std::vector<int> & buf, std::size_t si) {
+                            buf[static_cast<std::size_t>(slotP)] = loadOpt;
+                            buf[static_cast<std::size_t>(slotTr)] = sailTryList[si];
+                        },
+                        [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                            ReplyPassEvaluation && econEval) {
+                            setBestTeam(trial);
                             out.bestScore = score;
                             setBestEconEval(std::move(econEval));
                             ++out.pairImprovements;
-                        }
-                    }
+                            return true;
+                        });
                     // 3-unit nested chain: passenger -> inner transport -> outer transport -> sail.
                     for (const auto & [innerLoadOpt, outerEngineId] : nestedLoadOpts)
                     {
@@ -2337,29 +2549,23 @@ namespace Coordinator
                             return a.first < b.first;
                         });
                         static constexpr std::size_t MAX_NESTED_OUTER_SAIL = 4;
-                        std::size_t triedOuter = 0;
-                        for (const auto & [oDist, optOut] : outerSailOpts)
-                        {
-                            (void)oDist;
-                            if (triedOuter >= MAX_NESTED_OUTER_SAIL ||
-                                evaluator.evalCount() >= maxEvals || work < replayTariff)
-                                break;
-                            ++triedOuter;
-                            trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                            trialBuf[static_cast<std::size_t>(slotP)] = loadOpt;
-                            trialBuf[static_cast<std::size_t>(slotTr)] = innerLoadOpt;
-                            trialBuf[static_cast<std::size_t>(slotOuter)] = optOut;
-                            if (!allowedByPrior(trialBuf)) continue;
-                            ReplyPassEvaluation econEval;
-                            const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                            if (score.strictlyBetterThan(out.bestScore))
-                            {
-                                setBestTeam(trialBuf);
+                        const std::size_t outerCount = std::min(outerSailOpts.size(), MAX_NESTED_OUTER_SAIL);
+                        runParallelCandidates(
+                            outerCount, out.bestScore,
+                            [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                            [&](std::vector<int> & buf, std::size_t oi) {
+                                buf[static_cast<std::size_t>(slotP)] = loadOpt;
+                                buf[static_cast<std::size_t>(slotTr)] = innerLoadOpt;
+                                buf[static_cast<std::size_t>(slotOuter)] = outerSailOpts[oi].second;
+                            },
+                            [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                                ReplyPassEvaluation && econEval) {
+                                setBestTeam(trial);
                                 out.bestScore = score;
                                 setBestEconEval(std::move(econEval));
                                 ++out.pairImprovements;
-                            }
-                        }
+                                return true;
+                            });
                     }
                 }
             }
@@ -2445,31 +2651,26 @@ namespace Coordinator
                     vacateOpts.emplace_back(safeRank, facRank, distBack, optB);
                 }
                 std::stable_sort(vacateOpts.begin(), vacateOpts.end());
-                std::size_t tried = 0;
-                for (const auto & [sRank, fRank, dBack, optB] : vacateOpts)
-                {
-                    (void)sRank;
-                    (void)fRank;
-                    (void)dBack;
-                    if (tried >= MAX_EMBARK_VACATE_PARTNERS ||
-                        evaluator.evalCount() >= maxEvals || work < replayTariff)
-                        break;
-                    ++tried;
-                    trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                    trialBuf[static_cast<std::size_t>(slotTr)] = dockOpt;
-                    trialBuf[static_cast<std::size_t>(slotBlocker)] = optB;
-                    if (!allowedByPrior(trialBuf))
-                        continue;
-                    ReplyPassEvaluation econEval;
-                    const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                    if (score.strictlyBetterThan(out.bestScore))
-                    {
-                        setBestTeam(trialBuf);
+                const std::size_t vacateCount = std::min(vacateOpts.size(), MAX_EMBARK_VACATE_PARTNERS);
+                runParallelCandidates(
+                    vacateCount, out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t vi) {
+                        const auto & [sRank, fRank, dBack, optB] = vacateOpts[vi];
+                        (void)sRank;
+                        (void)fRank;
+                        (void)dBack;
+                        buf[static_cast<std::size_t>(slotTr)] = dockOpt;
+                        buf[static_cast<std::size_t>(slotBlocker)] = optB;
+                    },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
                         out.bestScore = score;
                         setBestEconEval(std::move(econEval));
                         ++out.pairImprovements;
-                    }
-                }
+                        return true;
+                    });
             }
         }
 
@@ -2530,29 +2731,23 @@ namespace Coordinator
                             const bool vacB = helper.candidates[static_cast<std::size_t>(b)].destination == curCapDest;
                             return vacA > vacB;
                         });
-                        std::size_t tried = 0;
-                        for (const int optH : helperOpts)
-                        {
-                            if (tried >= screenCandidateLimit ||
-                                evaluator.evalCount() >= maxEvals || work < replayTariff)
-                                break;
-                            ++tried;
-                            trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                            trialBuf[static_cast<std::size_t>(capSlot)] = desiredOpt;
-                            trialBuf[static_cast<std::size_t>(helperSlot)] = optH;
-                            if (!allowedByPrior(trialBuf)) continue;
-                            ReplyPassEvaluation econEval;
-                            const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                            if (score.strictlyBetterThan(out.bestScore))
-                            {
-                                setBestTeam(trialBuf);
+                        const std::size_t helperCount = std::min(helperOpts.size(), screenCandidateLimit);
+                        runParallelCandidates(
+                            helperCount, out.bestScore,
+                            [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                            [&](std::vector<int> & buf, std::size_t hi) {
+                                buf[static_cast<std::size_t>(capSlot)] = desiredOpt;
+                                buf[static_cast<std::size_t>(helperSlot)] = helperOpts[hi];
+                            },
+                            [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                                ReplyPassEvaluation && econEval) {
+                                setBestTeam(trial);
                                 out.bestScore = score;
                                 setBestEconEval(std::move(econEval));
                                 ++out.pairImprovements;
                                 capImproved = true;
-                                break;
-                            }
-                        }
+                                return false;
+                            });
                         if (capImproved) break;
                     }
                     if (capImproved) break;
@@ -2844,22 +3039,20 @@ namespace Coordinator
             const auto & member = problem.actors()[static_cast<std::size_t>(slot)];
             const int currentOpt = out.bestTeam[static_cast<std::size_t>(slot)];
             const std::vector<int> candidates = shortlistForActor(member, slot, currentOpt, fullFireCap, fullPosCap);
-            trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
             int chosenOpt = currentOpt;
-            for (const int opt : candidates)
-            {
-                if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
-                trialBuf[static_cast<std::size_t>(slot)] = opt;
-                if (!allowedByPrior(trialBuf)) continue;
-                ReplyPassEvaluation econEval;
-                const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                if (score.strictlyBetterThan(out.bestScore))
-                {
+            runParallelCandidates(
+                candidates.size(), out.bestScore,
+                [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                [&](std::vector<int> & buf, std::size_t ci) {
+                    buf[static_cast<std::size_t>(slot)] = candidates[ci];
+                },
+                [&](std::size_t ci, const std::vector<int> &, const UnifiedTeamScore & score,
+                    ReplyPassEvaluation && econEval) {
                     out.bestScore = score;
-                    chosenOpt = opt;
+                    chosenOpt = candidates[ci];
                     setBestEconEval(std::move(econEval));
-                }
-            }
+                    return true;
+                });
             if (chosenOpt != currentOpt)
             {
                 setBestTeamSlot(slot, chosenOpt);
@@ -3002,9 +3195,9 @@ namespace Coordinator
                 std::vector<int> roundBestTeam;
                 ReplyPassEvaluation roundBestEconEval;
                 bool roundImproved = false;
+                std::vector<std::vector<int>> waveTrials;
                 for (const auto & tp : targets)
                 {
-                    if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
                     const auto & list = attackersByTarget[tp.targetUnitId];
                     trialBuf.assign(baseTeam.begin(), baseTeam.end());
                     std::vector<int> waveSlots;
@@ -3054,25 +3247,25 @@ namespace Coordinator
                         waveSlots.push_back(att.slot);
                         cumulativeDmg += att.dmgSteps;
                         if (waveSlots.size() >= 2 && !targetAlreadyFocused)
-                        {
-                            if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
-                            if (allowedByPrior(trialBuf))
-                            {
-                                ReplyPassEvaluation econEval;
-                                const auto score = evaluator.evaluate(trialBuf, &roundBestScore, &econEval);
-                                if (score.strictlyBetterThan(roundBestScore))
-                                {
-                                    roundBestScore = score;
-                                    roundBestTeam = trialBuf;
-                                    roundBestEconEval = std::move(econEval);
-                                    roundImproved = true;
-                                }
-                            }
-                        }
+                            waveTrials.push_back(trialBuf);
                         if (cumulativeDmg >= tp.hpSteps)
                             break;
                     }
                 }
+                runParallelCandidates(
+                    waveTrials.size(), roundBestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t wi) {
+                        buf = waveTrials[wi];
+                    },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        roundBestScore = score;
+                        roundBestTeam = trial;
+                        roundBestEconEval = std::move(econEval);
+                        roundImproved = true;
+                        return true;
+                    });
                 if (!roundImproved)
                     break;
                 setBestTeam(roundBestTeam);
@@ -3110,23 +3303,20 @@ namespace Coordinator
                     return ca.immediateValue.economicValue > cb.immediateValue.economicValue;
                 });
                 const std::size_t cap = std::min(readyOpts.size(), UNIFIED_MAX_BREAKTHROUGH_TRIALS_PER_ACTOR);
-                for (std::size_t i = 0; i < cap; ++i)
-                {
-                    if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
-                    trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                    trialBuf[static_cast<std::size_t>(slot)] = readyOpts[i];
-                    if (!allowedByPrior(trialBuf)) continue;
-                    ReplyPassEvaluation econEval;
-                    const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                    if (score.strictlyBetterThan(out.bestScore))
-                    {
-                        setBestTeam(trialBuf);
+                runParallelCandidates(
+                    cap, out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t bi) {
+                        buf[static_cast<std::size_t>(slot)] = readyOpts[bi];
+                    },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
                         out.bestScore = score;
                         setBestEconEval(std::move(econEval));
                         ++out.pairImprovements;
-                        break;
-                    }
-                }
+                        return false;
+                    });
             }
             // Case B: pair unkilled blocking enemies with available killers to unlock single-target breakthroughs.
             std::vector<std::int32_t> pendingTargets;
@@ -3353,25 +3543,23 @@ namespace Coordinator
                         dfsKillers(dfsKillers, 0, baseDmg, kCount);
                     }
                     bool improvedThisMover = false;
-                    for (const auto & combo : lethalCombos)
-                    {
-                        if (evaluator.evalCount() >= maxEvals || work < replayTariff) break;
-                        trialBuf.assign(baseMoverTrial.begin(), baseMoverTrial.end());
-                        for (const auto & [kSlot, kOpt] : combo)
-                            trialBuf[static_cast<std::size_t>(kSlot)] = kOpt;
-                        if (!allowedByPrior(trialBuf)) continue;
-                        ReplyPassEvaluation econEval;
-                        const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                        if (score.strictlyBetterThan(out.bestScore))
-                        {
-                            setBestTeam(trialBuf);
+                    runParallelCandidates(
+                        lethalCombos.size(), out.bestScore,
+                        [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                        [&](std::vector<int> & buf, std::size_t ci) {
+                            buf.assign(baseMoverTrial.begin(), baseMoverTrial.end());
+                            for (const auto & [kSlot, kOpt] : lethalCombos[ci])
+                                buf[static_cast<std::size_t>(kSlot)] = kOpt;
+                        },
+                        [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                            ReplyPassEvaluation && econEval) {
+                            setBestTeam(trial);
                             out.bestScore = score;
                             setBestEconEval(std::move(econEval));
                             ++out.pairImprovements;
                             improvedThisMover = true;
-                            break;
-                        }
-                    }
+                            return false;
+                        });
                     if (improvedThisMover)
                         break;
                 }
@@ -3639,22 +3827,27 @@ namespace Coordinator
                 const auto & member = problem.actors()[static_cast<std::size_t>(slot)];
                 const int currentOpt = out.bestTeam[static_cast<std::size_t>(slot)];
                 const std::vector<int> candidates = shortlistForActor(member, slot, currentOpt, fullFireCap, fullPosCap);
-                trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                int chosenOpt = currentOpt;
+                std::vector<int> polishOpts;
+                polishOpts.reserve(candidates.size());
                 for (const int opt : candidates)
                 {
-                    if (opt == currentOpt || evaluator.evalCount() >= maxEvals || work < replayTariff) continue;
-                    trialBuf[static_cast<std::size_t>(slot)] = opt;
-                    if (!allowedByPrior(trialBuf)) continue;
-                    ReplyPassEvaluation econEval;
-                    const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                    if (score.strictlyBetterThan(out.bestScore))
-                    {
-                        out.bestScore = score;
-                        chosenOpt = opt;
-                        setBestEconEval(std::move(econEval));
-                    }
+                    if (opt != currentOpt)
+                        polishOpts.push_back(opt);
                 }
+                int chosenOpt = currentOpt;
+                runParallelCandidates(
+                    polishOpts.size(), out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t pi) {
+                        buf[static_cast<std::size_t>(slot)] = polishOpts[pi];
+                    },
+                    [&](std::size_t pi, const std::vector<int> &, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        out.bestScore = score;
+                        chosenOpt = polishOpts[pi];
+                        setBestEconEval(std::move(econEval));
+                        return true;
+                    });
                 if (chosenOpt != currentOpt)
                     setBestTeamSlot(slot, chosenOpt);
             }
@@ -3675,27 +3868,31 @@ namespace Coordinator
                 if (curCand.capture.has_value() ||
                     (curComp != nullptr && (curComp->kind == ComponentKind::Fire || curComp->kind == ComponentKind::Service)))
                     continue;
-                trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
-                int chosenOpt = currentOpt;
+                std::vector<int> sameTileOpts;
                 for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
                 {
-                    if (opt == currentOpt || work < replayTariff) continue;
+                    if (opt == currentOpt) continue;
                     const auto & cand = member.candidates[static_cast<std::size_t>(opt)];
                     if (cand.destination != curCand.destination) continue;
                     const auto * comp = singleComponentOf(cand.source.bundle);
                     const bool isFire = comp != nullptr && comp->kind == ComponentKind::Fire;
                     if (!isFire && !cand.capture.has_value()) continue;
-                    trialBuf[static_cast<std::size_t>(slot)] = opt;
-                    if (!allowedByPrior(trialBuf)) continue;
-                    ReplyPassEvaluation econEval;
-                    const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                    if (score.strictlyBetterThan(out.bestScore))
-                    {
-                        out.bestScore = score;
-                        chosenOpt = opt;
-                        setBestEconEval(std::move(econEval));
-                    }
+                    sameTileOpts.push_back(opt);
                 }
+                int chosenOpt = currentOpt;
+                runParallelCandidates(
+                    sameTileOpts.size(), out.bestScore,
+                    [&]() { return work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t si) {
+                        buf[static_cast<std::size_t>(slot)] = sameTileOpts[si];
+                    },
+                    [&](std::size_t si, const std::vector<int> &, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        out.bestScore = score;
+                        chosenOpt = sameTileOpts[si];
+                        setBestEconEval(std::move(econEval));
+                        return true;
+                    });
                 if (chosenOpt != currentOpt)
                     setBestTeamSlot(slot, chosenOpt);
             }
