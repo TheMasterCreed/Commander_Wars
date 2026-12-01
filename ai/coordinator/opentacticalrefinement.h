@@ -277,7 +277,18 @@ namespace Coordinator
             const auto & oc = other.candidates[static_cast<std::size_t>(idx)];
             if (isTransportLoadBundle(oc.source.bundle)) continue;
             if (oc.destination == tile) return true;
-            if (isTransportUnloadBundle(oc.source.bundle) && oc.target == tile) return true;
+            if (isTransportUnloadBundle(oc.source.bundle))
+            {
+                for (const auto & comp : oc.source.bundle.components)
+                {
+                    if (comp.kind == ComponentKind::Service &&
+                        comp.service.serviceKind == ServiceActionKind::Unload &&
+                        comp.service.unloadTile == tile)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
         return false;
     }

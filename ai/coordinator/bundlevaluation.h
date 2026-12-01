@@ -33,6 +33,7 @@ namespace Coordinator
     {
         MilliFunds replacementCost{0};
         std::int32_t hpSteps{UNIT_HP_STEPS};
+        bool hasNativeWeapon{false};
     };
 
     // best shot = book damage on the best legal next activation
@@ -67,7 +68,11 @@ namespace Coordinator
         Unload,
         SupportAll,
         SupportSingle,
+        Missile,
     };
+
+    inline constexpr std::int32_t SILO_MISSILE_RADIUS = 2;
+    inline constexpr std::int32_t SILO_MISSILE_DAMAGE_STEPS = 3;
 
     enum class SupportActionCode : std::int8_t
     {
@@ -102,6 +107,8 @@ namespace Coordinator
         MilliFunds repairFundsCost{0};
         bool refillsFuel{false};
         bool refillsAmmo{false};
+        TilePoint missileTargetTile{INVALID_TILE};
+        bool missileSpecialDestruction{false};
     };
 
     // only the payload matching kind is read
@@ -154,11 +161,16 @@ namespace Coordinator
                bundle.components.front().service.serviceKind == ServiceActionKind::Load;
     }
 
-    inline bool isTransportUnloadBundle(const ActionBundle & bundle)
+    constexpr bool isTransportUnloadBundle(const ActionBundle & bundle)
     {
-        return bundle.components.size() == 1 &&
-               bundle.components.front().kind == ComponentKind::Service &&
-               bundle.components.front().service.serviceKind == ServiceActionKind::Unload;
+        if (bundle.components.empty())
+            return false;
+        for (const BundleComponent & c : bundle.components)
+        {
+            if (c.kind != ComponentKind::Service || c.service.serviceKind != ServiceActionKind::Unload)
+                return false;
+        }
+        return true;
     }
 
     inline bool isSupportAllBundle(const ActionBundle & bundle)
@@ -178,6 +190,13 @@ namespace Coordinator
     inline bool isSupportBundle(const ActionBundle & bundle)
     {
         return isSupportAllBundle(bundle) || isSupportSingleBundle(bundle);
+    }
+
+    inline bool isMissileLaunchBundle(const ActionBundle & bundle)
+    {
+        return bundle.components.size() == 1 &&
+               bundle.components.front().kind == ComponentKind::Service &&
+               bundle.components.front().service.serviceKind == ServiceActionKind::Missile;
     }
 
     // span legality is the builder's contract
@@ -305,6 +324,10 @@ namespace Coordinator
     constexpr PlanBundleKind planBundleKindOf(const ActionBundle & bundle)
     {
         const bool moves = bundle.origin != bundle.destination;
+        if (isTransportUnloadBundle(bundle))
+        {
+            return moves ? PlanBundleKind::MoveAndService : PlanBundleKind::Service;
+        }
         if (bundle.components.size() > 1)
         {
             return PlanBundleKind::Compound;
@@ -372,6 +395,10 @@ namespace Coordinator
         {
             return facts.partnerUnitId != NO_UNIT && facts.supportTargetTile != INVALID_TILE &&
                    (facts.refillsFuel || facts.refillsAmmo || facts.repairHealSteps > 0);
+        }
+        if (facts.serviceKind == ServiceActionKind::Missile)
+        {
+            return facts.missileTargetTile != INVALID_TILE;
         }
         return facts.partnerUnitId != NO_UNIT && facts.partnerReplacementCost >= 0 && facts.repairCost >= 0 &&
                isLiveHpStepCount(facts.partnerHpStepsBefore) && isLiveHpStepCount(facts.partnerHpStepsAfter) &&

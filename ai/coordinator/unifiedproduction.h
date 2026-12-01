@@ -69,6 +69,8 @@ namespace Coordinator
         bool isStealthCapable{false};
         bool canResupplyUnits{false};
         std::int32_t loadingPlace{0};
+        // When true, empty transportableTemplateIndices means carries no buildable templates (never falls back to all ground units).
+        bool hasExplicitTransportList{false};
         std::vector<int> transportableTemplateIndices;
         // Optional per-cell engine load/unload masks (empty means all enterable tiles allowed).
         std::vector<std::uint8_t> canLoadAtCell;
@@ -164,6 +166,7 @@ namespace Coordinator
         std::int32_t defensiveBonus{0};
         std::int32_t powerChargeBonus{0};
         MilliFunds hqEliminationValue{0};
+        std::int32_t enemyCapperTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
     };
 
     struct EnemySiteCounterThreat
@@ -188,6 +191,7 @@ namespace Coordinator
         bool hasWeapons{false};
         MilliFunds liveCapital{0};
         int templateIndex{-1};
+        bool claimedOnFoot{false};
     };
 
     struct ProductionFriendlyTransport
@@ -196,6 +200,10 @@ namespace Coordinator
         int templateIndex{-1};
         std::int32_t loadingPlace{0};
         std::int32_t loadedCount{0};
+        std::int32_t loadedCapperCount{-1};
+        int loadedCapperGridId{-1};
+        std::int32_t loadedCapperMove{0};
+        std::int32_t loadedCapperRate{0};
     };
 
     struct ProductionFuelEndangeredUnit
@@ -224,6 +232,8 @@ namespace Coordinator
         bool bypassesGroundDefense{false};
         std::int32_t unitType{0};
         MilliFunds liveCapital{0};
+        MilliFunds replacementCost{0};
+        int templateIndex{-1};
     };
 
     struct ProjectedProductionSpawn
@@ -271,6 +281,7 @@ namespace Coordinator
         MilliFunds currentFunds{0};
         MilliFunds nextTurnIncome{0};
         MilliFunds nextTurnRepairBill{0};
+        MilliFunds wave2RepairBill{0};
         MilliFunds friendlyDirectCapital{0};
         MilliFunds enemyDirectCapital{0};
         MilliFunds friendlyAntiAirCapital{0};
@@ -281,6 +292,7 @@ namespace Coordinator
         std::int32_t friendlyNavalIndirectCount{0};
         std::int32_t enemyNavalDirectCount{0};
         MilliFunds friendlyAntiSubCapital{0};
+        MilliFunds friendlyStealthCapital{0};
         MilliFunds enemySubCapital{0};
         MilliFunds totalFriendlyCombatCapital{0};
         MilliFunds totalEnemyCombatCapital{0};
@@ -338,6 +350,147 @@ namespace Coordinator
         MilliFunds spentFunds{0};
         MilliFunds remainingFunds{0};
         bool choseSave{false};
+    };
+
+    struct DynamicBitMaskView
+    {
+        std::uint64_t lo{0};
+        std::span<const std::uint64_t> hi;
+    };
+
+    struct DynamicBitMask
+    {
+        static constexpr std::size_t WORD_BITS = 64;
+        static constexpr std::size_t BITMASK_HASH_MIX = 0x9e3779b97f4a7c15ULL;
+        static constexpr std::size_t BITMASK_HASH_SHIFT = 6;
+        std::uint64_t lo{0};
+        std::vector<std::uint64_t> hi;
+
+        bool empty() const noexcept
+        {
+            if (lo != 0ULL)
+                return false;
+            for (const std::uint64_t w : hi)
+            {
+                if (w != 0ULL)
+                    return false;
+            }
+            return true;
+        }
+
+        bool any() const noexcept { return !empty(); }
+
+        void clear() noexcept
+        {
+            lo = 0;
+            hi.clear();
+        }
+
+        bool test(std::size_t bit) const noexcept
+        {
+            if (bit < WORD_BITS)
+                return (lo & (std::uint64_t{1} << bit)) != 0ULL;
+            const std::size_t idx = (bit / WORD_BITS) - 1;
+            return idx < hi.size() && (hi[idx] & (std::uint64_t{1} << (bit % WORD_BITS))) != 0ULL;
+        }
+
+        void set(std::size_t bit)
+        {
+            if (bit < WORD_BITS)
+            {
+                lo |= (std::uint64_t{1} << bit);
+                return;
+            }
+            const std::size_t idx = (bit / WORD_BITS) - 1;
+            if (idx >= hi.size())
+                hi.resize(idx + 1, 0ULL);
+            hi[idx] |= (std::uint64_t{1} << (bit % WORD_BITS));
+        }
+
+        void orWith(const DynamicBitMask & other)
+        {
+            lo |= other.lo;
+            if (other.hi.size() > hi.size())
+                hi.resize(other.hi.size(), 0ULL);
+            for (std::size_t i = 0; i < other.hi.size(); ++i)
+                hi[i] |= other.hi[i];
+        }
+
+        bool intersects(const DynamicBitMask & other) const noexcept
+        {
+            if ((lo & other.lo) != 0ULL)
+                return true;
+            const std::size_t n = std::min(hi.size(), other.hi.size());
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                if ((hi[i] & other.hi[i]) != 0ULL)
+                    return true;
+            }
+            return false;
+        }
+
+        void normalize() noexcept
+        {
+            while (!hi.empty() && hi.back() == 0ULL)
+                hi.pop_back();
+        }
+
+        DynamicBitMaskView view() const noexcept
+        {
+            return DynamicBitMaskView{lo, hi};
+        }
+
+        static DynamicBitMask fromView(const DynamicBitMaskView & v)
+        {
+            DynamicBitMask out;
+            out.lo = v.lo;
+            if (!v.hi.empty())
+            {
+                out.hi.assign(v.hi.begin(), v.hi.end());
+                out.normalize();
+            }
+            return out;
+        }
+
+        static bool equalMasks(std::uint64_t aLo, std::span<const std::uint64_t> aHi,
+                               std::uint64_t bLo, std::span<const std::uint64_t> bHi) noexcept
+        {
+            if (aLo != bLo)
+                return false;
+            const std::size_t n = std::min(aHi.size(), bHi.size());
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                if (aHi[i] != bHi[i])
+                    return false;
+            }
+            for (std::size_t i = n; i < aHi.size(); ++i)
+            {
+                if (aHi[i] != 0ULL)
+                    return false;
+            }
+            for (std::size_t i = n; i < bHi.size(); ++i)
+            {
+                if (bHi[i] != 0ULL)
+                    return false;
+            }
+            return true;
+        }
+
+        static std::size_t hashMask(std::uint64_t mLo, std::span<const std::uint64_t> mHi) noexcept
+        {
+            std::size_t h = static_cast<std::size_t>(mLo);
+            std::size_t top = mHi.size();
+            while (top > 0 && mHi[top - 1] == 0ULL)
+                --top;
+            for (std::size_t i = 0; i < top; ++i)
+                h ^= static_cast<std::size_t>(mHi[i]) + BITMASK_HASH_MIX + (h << BITMASK_HASH_SHIFT) + (h >> 2);
+            return h;
+        }
+
+        bool operator==(const DynamicBitMask & other) const noexcept
+        {
+            return equalMasks(lo, hi, other.lo, other.hi);
+        }
     };
 
     class UnifiedProductionModel
@@ -496,8 +649,11 @@ namespace Coordinator
             MilliFunds resupplyGain{0};
             std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
             bool usedCombatTransport{false};
-            std::uint64_t rescuedFuelMask{0};
-            std::uint64_t absorbedE0StrikerMask{0};
+            bool usedBoughtCombatTransport{false};
+            int usedLiveCapperTrSlot{-1};
+            bool usedBoughtCapperTransport{false};
+            DynamicBitMask rescuedFuelMask;
+            DynamicBitMask absorbedE0StrikerMask;
             SmallClaimedCoverage claimedCoverage;
             std::span<const ClaimedEnemyCoverage> effectiveClaimedCoverage() const noexcept
             {
@@ -510,6 +666,7 @@ namespace Coordinator
             MilliFunds gain{0};
             std::int32_t firstFireTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
             bool usedCombatTransport{false};
+            bool usedBoughtCombatTransport{false};
             SmallClaimedCoverage claimedCoverage;
         };
 
@@ -517,6 +674,10 @@ namespace Coordinator
 
         std::vector<std::int32_t> buildReverseDistances(int gridId, std::span<const TilePoint> targets,
                                                         std::int32_t minRange, std::int32_t maxRange) const;
+
+        std::vector<std::int32_t> buildReverseTurnSteppedTurns(int gridId, std::span<const TilePoint> targets,
+                                                               std::int32_t minRange, std::int32_t maxRange,
+                                                               std::int32_t movementPoints) const;
 
         std::vector<std::int32_t> buildForwardDistances(int gridId, TilePoint origin) const;
 
@@ -529,6 +690,14 @@ namespace Coordinator
         const std::vector<std::int32_t> * getTurnSteppedTurns(int gridId, TilePoint origin, std::int32_t movementPoints) const;
 
         const std::vector<std::int32_t> * getTileForward(int gridId, TilePoint origin) const;
+
+        std::int32_t exactMoveTurns(int gridId, TilePoint origin, std::size_t destCell, std::int32_t movementPoints,
+                                    const std::vector<std::int32_t> * linearFwd = nullptr) const;
+
+        std::int32_t exactMoveTurnsToRing(int gridId, TilePoint origin, TilePoint target,
+                                          std::int32_t minRange, std::int32_t maxRange, std::int32_t movementPoints,
+                                          const ProductionUnitTemplate * optSpatialTmpl = nullptr,
+                                          const std::vector<std::int32_t> * linearFwd = nullptr) const;
 
         void ensureSiteTmplPrecomputed(int siteIdx, int tmplIdx) const;
         void ensureDynSiteTmplCombat(int siteIdx, int tmplIdx) const;
@@ -620,13 +789,17 @@ namespace Coordinator
                                       std::vector<std::int32_t> & claims,
                                       bool hasDirectArmor = true,
                                       std::span<const double> coverage = {},
-                                      std::int32_t boughtCapperTransportSlots = 0) const;
+                                      std::int32_t boughtCapperTransportSlots = 0,
+                                      const DynamicBitMask & usedLiveCapperTrSlotMask = {},
+                                      int * usedLiveTrSlotOut = nullptr,
+                                      bool * usedBoughtTrOut = nullptr) const;
 
         // Exact first-strike body absorption when screening uncovered friendly direct combat units.
         MilliFunds evaluateScreenGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                       MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
                                       std::int32_t friendlyIndirectCount,
-                                      std::int32_t friendlyScreenBodies) const;
+                                      std::int32_t friendlyScreenBodies,
+                                      std::span<const double> coverage = {}) const;
 
         // Exact Section 13 multi-modal ferry valuation for transports (island unlock, land acceleration, combat ferry).
         MilliFunds evaluateTransportGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -639,8 +812,8 @@ namespace Coordinator
 
         // Exact Section 13 conserved rescue credit for fuel-endangered friendly units reachable before crashDay.
         MilliFunds evaluateResupplyGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-                                        std::uint64_t rescuedFuelMask,
-                                        std::uint64_t * newlyRescuedOut = nullptr) const;
+                                        const DynamicBitMask & rescuedFuelMask,
+                                        DynamicBitMask * newlyRescuedOut = nullptr) const;
 
         static double enemyRemainingShare(const ProductionEnemyUnit & enemy, double cov);
 
@@ -656,6 +829,7 @@ namespace Coordinator
             std::int32_t directCount{0};
             std::int32_t indirectCount{0};
             MilliFunds antiSubCapital{0};
+            MilliFunds stealthCapital{0};
             friend bool operator==(const NavalState &, const NavalState &) = default;
             auto operator<=>(const NavalState &) const = default;
         };
@@ -666,7 +840,34 @@ namespace Coordinator
                 m_input.friendlyNavalDirectCapital,
                 m_input.friendlyNavalDirectCount,
                 m_input.friendlyNavalIndirectCount,
-                m_input.friendlyAntiSubCapital};
+                m_input.friendlyAntiSubCapital,
+                m_input.friendlyStealthCapital};
+        }
+
+        static DynamicBitMask makeCombatBoardMask(std::int32_t totalSlots, std::int32_t boughtSlots,
+                                                  const DynamicBitMask & boughtSiteMask)
+        {
+            DynamicBitMask mask;
+            if (totalSlots > boughtSlots)
+                mask.lo |= std::uint64_t{1};
+            if (boughtSlots > 0 && boughtSiteMask.any())
+            {
+                mask.lo |= (boughtSiteMask.lo << 1);
+                std::uint64_t carry = boughtSiteMask.lo >> (DynamicBitMask::WORD_BITS - 1);
+                if (carry != 0ULL || !boughtSiteMask.hi.empty())
+                {
+                    mask.hi.reserve(boughtSiteMask.hi.size() + 1);
+                    for (const std::uint64_t w : boughtSiteMask.hi)
+                    {
+                        mask.hi.push_back((w << 1) | carry);
+                        carry = w >> (DynamicBitMask::WORD_BITS - 1);
+                    }
+                    if (carry != 0ULL)
+                        mask.hi.push_back(carry);
+                    mask.normalize();
+                }
+            }
+            return mask;
         }
 
         // Sequential horizon combat trace (exact mirror of evaluateCapperGain): pure conservation, zero weights.
@@ -678,7 +879,7 @@ namespace Coordinator
             CombatEvalResult & out,
             std::span<const std::int32_t> threatStopTurns = {},
             const NavalState * navalState = nullptr,
-            bool hasCombatTransportSlot = false,
+            const DynamicBitMask & combatBoardMask = {},
             MilliFunds frontBoughtCap = 0) const;
 
         CombatEvalResult evaluateCombatGain(
@@ -688,7 +889,7 @@ namespace Coordinator
             std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
             std::span<const std::int32_t> threatStopTurns = {},
             const NavalState * navalState = nullptr,
-            bool hasCombatTransportSlot = false,
+            const DynamicBitMask & combatBoardMask = {},
             MilliFunds frontBoughtCap = 0) const;
 
         void applyClaimedCoverage(int tmplIdx, std::span<const ClaimedEnemyCoverage> claimed,
@@ -709,11 +910,14 @@ namespace Coordinator
                                          std::span<const std::int32_t> threatStopTurns = {},
                                          const NavalState * navalState = nullptr,
                                          std::int32_t combatTransportSlots = 0,
-                                         std::uint64_t rescuedFuelMask = 0,
+                                         const DynamicBitMask & rescuedFuelMask = {},
                                          MilliFunds frontBoughtCap = 0,
                                          std::int32_t boughtCapperTransportSlots = 0,
-                                         std::uint64_t absorbedE0StrikerMask = 0,
-                                         std::int32_t boughtTotalCapperTransportSlots = 0) const;
+                                         const DynamicBitMask & absorbedE0StrikerMask = {},
+                                         std::int32_t boughtTotalCapperTransportSlots = 0,
+                                         std::int32_t boughtCombatTransportSlots = 0,
+                                         const DynamicBitMask & boughtCombatTrSiteMask = {},
+                                         const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
 
         std::vector<CandidateScore> paretoScoresForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                         std::span<const double> coverage,
@@ -728,11 +932,14 @@ namespace Coordinator
                                                         std::span<const std::int32_t> threatStopTurns = {},
                                                         const NavalState * navalState = nullptr,
                                                         std::int32_t combatTransportSlots = 0,
-                                                        std::uint64_t rescuedFuelMask = 0,
+                                                        const DynamicBitMask & rescuedFuelMask = {},
                                                         MilliFunds frontBoughtCap = 0,
                                                         std::int32_t boughtCapperTransportSlots = 0,
-                                                        std::uint64_t absorbedE0StrikerMask = 0,
-                                                        std::int32_t boughtTotalCapperTransportSlots = 0) const;
+                                                        const DynamicBitMask & absorbedE0StrikerMask = {},
+                                                        std::int32_t boughtTotalCapperTransportSlots = 0,
+                                                        std::int32_t boughtCombatTransportSlots = 0,
+                                                        const DynamicBitMask & boughtCombatTrSiteMask = {},
+                                                        const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                 std::span<const double> coverage,
@@ -747,11 +954,14 @@ namespace Coordinator
                                                 std::span<const std::int32_t> threatStopTurns = {},
                                                 const NavalState * navalState = nullptr,
                                                 std::int32_t combatTransportSlots = 0,
-                                                std::uint64_t rescuedFuelMask = 0,
+                                                const DynamicBitMask & rescuedFuelMask = {},
                                                 MilliFunds frontBoughtCap = 0,
                                                 std::int32_t boughtCapperTransportSlots = 0,
-                                                std::uint64_t absorbedE0StrikerMask = 0,
-                                                std::int32_t boughtTotalCapperTransportSlots = 0) const;
+                                                const DynamicBitMask & absorbedE0StrikerMask = {},
+                                                std::int32_t boughtTotalCapperTransportSlots = 0,
+                                                std::int32_t boughtCombatTransportSlots = 0,
+                                                const DynamicBitMask & boughtCombatTrSiteMask = {},
+                                                const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
 
         struct GreedyTurnOutcome
         {
@@ -769,11 +979,14 @@ namespace Coordinator
             std::vector<std::int32_t> threatStopTurns;
             NavalState naval;
             std::int32_t combatTransportSlots{0};
-            std::uint64_t rescuedFuelMask{0};
+            DynamicBitMask rescuedFuelMask;
             std::array<MilliFunds, UNIFIED_PROD_MAX_FRONT_COMPONENTS> frontBoughtCap{};
             std::int32_t boughtCapperTransportSlots{0};
-            std::uint64_t absorbedE0StrikerMask{0};
+            DynamicBitMask absorbedE0StrikerMask;
             std::int32_t boughtTotalCapperTransportSlots{0};
+            std::int32_t boughtCombatTransportSlots{0};
+            DynamicBitMask boughtCombatTrSiteMask;
+            DynamicBitMask usedLiveCapperTrSlotMask;
         };
 
         struct GreedyScalarSnapshot
@@ -787,19 +1000,23 @@ namespace Coordinator
             MilliFunds antiAirCapital{0};
             NavalState naval;
             std::int32_t combatTransportSlots{0};
-            std::uint64_t rescuedFuelMask{0};
+            DynamicBitMask rescuedFuelMask;
             std::array<MilliFunds, UNIFIED_PROD_MAX_FRONT_COMPONENTS> frontBoughtCap{};
             std::int32_t boughtCapperTransportSlots{0};
-            std::uint64_t absorbedE0StrikerMask{0};
+            DynamicBitMask absorbedE0StrikerMask;
             std::int32_t boughtTotalCapperTransportSlots{0};
+            std::int32_t boughtCombatTransportSlots{0};
+            DynamicBitMask boughtCombatTrSiteMask;
+            DynamicBitMask usedLiveCapperTrSlotMask;
         };
 
-        static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s) noexcept
+        static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s)
         {
             return GreedyScalarSnapshot{
                 s.directCapital, s.directVehicles, s.combatCount, s.screens, s.indirectCount, s.capperCount,
                 s.antiAirCapital, s.naval, s.combatTransportSlots, s.rescuedFuelMask, s.frontBoughtCap,
-                s.boughtCapperTransportSlots, s.absorbedE0StrikerMask, s.boughtTotalCapperTransportSlots};
+                s.boughtCapperTransportSlots, s.absorbedE0StrikerMask, s.boughtTotalCapperTransportSlots,
+                s.boughtCombatTransportSlots, s.boughtCombatTrSiteMask, s.usedLiveCapperTrSlotMask};
         }
 
         void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc, int siteIdx = -1) const;
@@ -810,7 +1027,7 @@ namespace Coordinator
 
         struct IncrementalDirtyFlags
         {
-            std::uint64_t covOrStopChangedMask{0};
+            DynamicBitMask covOrStopChangedMask;
             std::uint8_t frontCapChangedMask{0};
             bool claimsChanged{false};
             bool directCapChanged{false};
@@ -826,6 +1043,7 @@ namespace Coordinator
             bool combatTransportSlotsChanged{false};
             bool rescuedFuelChanged{false};
             bool capperTransportSlotsChanged{false};
+            bool liveCapperTrSlotsChanged{false};
             bool absorbedE0Changed{false};
         };
 
@@ -835,7 +1053,7 @@ namespace Coordinator
             MilliFunds ourSpawnLoss{0};
             MilliFunds enemyCounterLoss{0};
             MilliFunds absorbedAltThreat{0};
-            std::uint64_t absorbedKillerMask{0};
+            DynamicBitMask absorbedKillerMask;
             bool anyPadEvent{false};
             bool anyCapperReaches{false};
             bool unspentCapperFree{false};
@@ -859,7 +1077,10 @@ namespace Coordinator
             MilliFunds rawResupply{0};
             std::int32_t combatArrival{UNIFIED_PROD_UNREACHABLE_TURNS};
             bool combatUsedTransport{false};
-            std::uint64_t resupplyMask{0};
+            bool combatUsedBoughtTransport{false};
+            int capperUsedLiveTrSlot{-1};
+            bool capperUsedBoughtTransport{false};
+            DynamicBitMask resupplyMask;
             SmallClaimedCoverage combatClaimed;
             SmallClaimedCoverage transportClaimed;
             CachedE0Outcome e0;
@@ -880,11 +1101,11 @@ namespace Coordinator
 
         std::uint8_t dirtyComponentMask(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                         const IncrementalDirtyFlags & dirty,
-                                        bool hasCombatTransportSlot = false) const;
+                                        const DynamicBitMask & combatBoardMask = {}) const;
 
         CachedE0Outcome computeE0PadOutcome(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                             std::span<const double> coverage,
-                                            std::uint64_t absorbedE0StrikerMask = 0) const;
+                                            const DynamicBitMask & absorbedE0StrikerMask = {}) const;
 
         void finalizeCachedTemplateScore(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                          CachedTemplateScore & slot) const;
@@ -908,7 +1129,10 @@ namespace Coordinator
                                                    std::optional<NavalState> navalState = std::nullopt,
                                                    bool projectActiveClaims = true,
                                                    std::int32_t combatTransportSlots = 0,
-                                                   std::uint64_t rescuedFuelMask = 0) const;
+                                                   const DynamicBitMask & rescuedFuelMask = {},
+                                                   std::int32_t boughtCombatTransportSlots = 0,
+                                                   const DynamicBitMask & boughtCombatTrSiteMask = {},
+                                                   const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,
@@ -930,7 +1154,10 @@ namespace Coordinator
                                         std::optional<NavalState> navalState = std::nullopt,
                                         bool projectActiveClaims = true,
                                         std::int32_t combatTransportSlots = 0,
-                                        std::uint64_t rescuedFuelMask = 0) const;
+                                        const DynamicBitMask & rescuedFuelMask = {},
+                                        std::int32_t boughtCombatTransportSlots = 0,
+                                        const DynamicBitMask & boughtCombatTrSiteMask = {},
+                                        const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;
@@ -967,4 +1194,10 @@ namespace Coordinator
         // Shared mutex preserves copy/move semantics and enables concurrent shared-read cache hits across worker threads.
         mutable std::shared_ptr<std::shared_mutex> m_marginalCacheMutex{std::make_shared<std::shared_mutex>()};
     };
+
+    std::vector<std::int32_t> buildTurnSteppedTurns(const MobilityCostGrid & grid, TilePoint origin, std::int32_t mp);
+    std::vector<std::int32_t> buildReverseTurnSteppedTurns(const MobilityCostGrid & grid,
+                                                           std::span<const TilePoint> targets,
+                                                           std::int32_t minRange, std::int32_t maxRange,
+                                                           std::int32_t mp);
 }

@@ -37,9 +37,9 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_CITY_REPAIR_STEPS = 2;
     inline constexpr std::int32_t UNIFIED_UNREACHABLE_COST = std::numeric_limits<std::int32_t>::max() / 4;
     inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_CAP = 10'000;
+    inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_MULT = 4;
     inline constexpr std::size_t UNIFIED_OPEN_SITE_MASK_BITS = 64;
     inline constexpr double UNIFIED_HP_STEPS_DOUBLE = 10.0;
-    inline constexpr std::size_t UNIFIED_MAX_FRONT_ANCHORS = 3;
 
     struct UnifiedTeamScore
     {
@@ -174,11 +174,23 @@ namespace Coordinator
 
         int transportPathDistanceToTarget(int ki, TilePoint dest, TilePoint targetTile) const;
 
-        bool hasFriendlyTransports() const { return !m_friendlyTransports.empty(); }
+        bool hasFriendlyTransports() const { return m_hasOwnFriendlyTransport; }
 
         int gridTileDistance(int gridId, TilePoint from, TilePoint goal, bool allowAdjacent = false) const;
 
         int tilePathDistance(int ki, TilePoint from, TilePoint goal, bool allowAdjacent = false) const;
+
+        int gridTurnSteppedTurns(int gridId, TilePoint from, TilePoint goal, int movePoints,
+                                 bool allowAdjacent = false) const;
+
+        int unitTurnSteppedTurns(int ki, TilePoint from, TilePoint goal, int movePoints,
+                                 bool allowAdjacent = false) const;
+
+        int gridAttackRingTurnSteppedTurns(int gridId, TilePoint from, TilePoint target, int movePoints,
+                                           int minRange, int maxRange) const;
+
+        int unitAttackRingTurnSteppedTurns(int ki, TilePoint from, TilePoint target, int movePoints,
+                                           int minRange, int maxRange) const;
 
         int gridMoveCostForUnit(int ki, TilePoint from, TilePoint to) const;
 
@@ -439,6 +451,8 @@ namespace Coordinator
 
         int gridMinStepCost(int effGrid) const;
 
+        int gridMaxFiniteCost(int effGrid) const;
+
         int mapProdGridToLocalGrid(int prodGridId) const;
 
         int projectedSpawnAttackRingCost(int localGrid, TilePoint from, TilePoint target, int minR, int maxR) const;
@@ -446,6 +460,10 @@ namespace Coordinator
         const std::vector<std::int32_t> * reverseTileDistField(int effGrid, TilePoint goal, bool allowAdjacent) const;
 
         const std::vector<std::int32_t> * reverseRingDistField(int effGrid, TilePoint target, int effMin, int effMax) const;
+
+        std::vector<std::int32_t> buildForwardTurnSteppedTurns(int effGrid, TilePoint from, int movePoints) const;
+
+        const std::vector<std::int32_t> * forwardTurnSteppedField(int effGrid, TilePoint from, int movePoints) const;
 
         int indirectScreenContactCountWithKilled(int ownKi, TilePoint ownPos, std::span<const int> choices,
                                                  std::span<const std::uint8_t> killed, bool anyKilled) const;
@@ -516,6 +534,12 @@ namespace Coordinator
                                       std::span<const int> deterredShooters = {}) const;
 
         void precomputeTransportFerry(const ContinuationKey & initCapKey = {});
+        void precomputeContestedNeutrals();
+        void precomputeUnitOperationalCosts();
+        bool unitHasNativeWeapon(int unitKi) const;
+        MilliFunds effectiveOperationalCost(int unitKi) const;
+        MilliFunds effectiveEnemyReplacementCost(int enemyKi) const;
+        MilliFunds computeMissileServiceValue(const ReplyPassEvaluation & eval) const;
 
         // Pure Section 13 multi-modal ferry continuation value (MilliFunds, gamma = 1, MobilityCostGrid).
         MilliFunds computeTransportContinuationValue(const ReplyPassEvaluation & eval,
@@ -649,8 +673,24 @@ namespace Coordinator
         std::int64_t & m_work;
         UnifiedHqRankFn m_hqRankFn;
         UnifiedBuildSlotsFn m_buildSlotsFn;
+        struct EvalStrategicProperty
+        {
+            TilePoint tile{INVALID_TILE};
+            OwnerSign owner{OwnerSign::Neutral};
+            bool isHq{false};
+            bool isSilo{false};
+            bool isFromProductionModel{false};
+            MilliFunds hqStrategicBonus{0};
+            MilliFunds enemyHqStrategicBonus{0};
+            MilliFunds siloBonus{0};
+        };
         const UnifiedProductionModel * m_productionModel{nullptr};
         std::vector<std::pair<TilePoint, OwnerSign>> m_strategicBonusTiles;
+        std::vector<EvalStrategicProperty> m_evalStrategicProps;
+        std::vector<TilePoint> m_siloRocketTiles;
+        MilliFunds m_siloLaunchValueOwn{0};
+        MilliFunds m_siloLaunchValueEnemy{0};
+        std::vector<MilliFunds> m_unitEffOperationalCost;
         mutable std::map<std::uint64_t, MilliFunds> m_openSiteValueCache;
         int m_maxDist{1};
         std::size_t m_unitCount{0};
@@ -679,6 +719,23 @@ namespace Coordinator
             int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
             int bestWalkerKi{NO_UNIT};
             int secondBestWalkTurn{UNIFIED_UNREACHABLE_COST};
+            bool isNeutral{false};
+            bool isSilo{false};
+            MilliFunds rawIncomePerTurn{0};
+            bool canProduce{false};
+            std::int32_t stockNodeIdx{-1};
+            std::vector<std::pair<int, int>> opposingStrikers;
+            std::vector<std::pair<int, int>> rivalCapFinish;
+            std::vector<std::pair<int, int>> rivalTrCapFinish;
+        };
+        struct ContestedNeutralEntry
+        {
+            TilePoint tile{INVALID_TILE};
+            std::int32_t stockNodeIdx{-1};
+            MilliFunds rawIncomePerTurn{0};
+            bool canProduce{false};
+            std::vector<std::pair<int, int>> enemyCapFinish;
+            std::vector<std::pair<int, int>> enemyTrCapFinish;
         };
         struct GuardedFerryPropertyEntry
         {
@@ -737,10 +794,12 @@ namespace Coordinator
             std::vector<VirtualFactoryPassenger> virtualPassengers;
         };
         std::vector<FerryPropertyEntry> m_ferryProperties;
+        std::vector<ContestedNeutralEntry> m_contestedNeutrals;
         std::vector<GuardedFerryPropertyEntry> m_guardedFerryProperties;
         std::size_t m_friendlyFerryPropEnd{0};
         std::size_t m_friendlyGuardedPropEnd{0};
         std::vector<FriendlyTransportPlanInfo> m_friendlyTransports;
+        bool m_hasOwnFriendlyTransport{false};
         int m_ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
         bool m_zeroFactoryRepairMode{false};
         std::vector<OwnCapturableProperty> m_ownCapturableProperties;
@@ -777,6 +836,7 @@ namespace Coordinator
         std::vector<TilePoint> m_valuableBreakables;
         mutable std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> m_tilePathDistCache;
         mutable std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> m_indirectTilePathCache;
+        mutable std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> m_turnSteppedCache;
         mutable std::vector<std::int32_t> m_bfsDist;
         mutable std::vector<std::uint32_t> m_bfsGen;
         mutable std::uint32_t m_curBfsGen{0};
@@ -805,6 +865,7 @@ namespace Coordinator
         };
         std::map<std::pair<ContinuationKey, std::vector<std::uint8_t>>, SeqStockCacheEntry> m_seqStockCache;
         mutable std::vector<CapperWitnessCommitment> m_lastStockCommitments;
+        mutable std::vector<std::int32_t> m_lastStockWitnessTurnByNode;
         mutable std::vector<std::pair<int, int>> m_lastFwdCapperReadyByRow;
         std::vector<WorkerEvalResult::TransportWinEntry> m_committedTrWinTargets;
         std::vector<WorkerEvalResult::TransportWinEntry> m_lastEconTrWinEntries;

@@ -326,7 +326,8 @@ namespace Coordinator
                 case ComponentKind::Capture:
                     break;
                 case ComponentKind::Service:
-                    if (component.service.partnerUnitId == bundle.unitId &&
+                    if (component.service.serviceKind == ServiceActionKind::Repair &&
+                        component.service.partnerUnitId == bundle.unitId &&
                         component.service.partnerHpStepsAfter != outcome.hpSteps)
                     {
                         outcome.hpSteps = component.service.partnerHpStepsAfter;

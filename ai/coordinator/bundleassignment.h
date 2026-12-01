@@ -282,7 +282,42 @@ namespace Coordinator
         action.actionId = planActionIdFor(actionIds, action.kind);
         action.path = candidate.bundle.path;
         action.destination = candidate.bundle.destination;
+        action.armedCombatUnit = candidate.actor.hasNativeWeapon;
         action.marginalValue = candidate.valuation.value();
+        if (isTransportUnloadBundle(candidate.bundle))
+        {
+            action.actionId = QStringLiteral("ACTION_UNLOAD");
+            action.unloadSteps.reserve(candidate.bundle.components.size());
+            for (const BundleComponent & comp : candidate.bundle.components)
+            {
+                std::int32_t cargoUid = NO_UNIT;
+                const std::int32_t cargoKi = comp.service.cargoKnowledgeIndex != NO_UNIT
+                    ? comp.service.cargoKnowledgeIndex
+                    : ((comp.service.partnerUnitId != NO_UNIT && comp.service.partnerUnitId != candidate.bundle.unitId)
+                           ? comp.service.partnerUnitId
+                           : NO_UNIT);
+                if (cargoKi != NO_UNIT)
+                {
+                    cargoUid = linkOf(links, cargoKi).engineUnitId;
+                }
+                action.unloadSteps.push_back(PlannedUnloadStep{
+                    .cargoSlot = comp.service.cargoSlot,
+                    .unloadTile = comp.service.unloadTile,
+                    .cargoUnitId = cargoUid,
+                });
+            }
+            if (!action.unloadSteps.empty())
+            {
+                action.target = action.unloadSteps.front().unloadTile;
+                action.cargoSlot = action.unloadSteps.front().cargoSlot;
+                if (action.unloadSteps.front().cargoUnitId != NO_UNIT &&
+                    action.unloadSteps.front().cargoUnitId != engineUnitId)
+                {
+                    action.targetUnitId = action.unloadSteps.front().cargoUnitId;
+                }
+            }
+            return action;
+        }
         const BundleComponent* pComponent = singleComponentOf(candidate.bundle);
         if (pComponent == nullptr)
         {
@@ -336,6 +371,11 @@ namespace Coordinator
                     action.targetUnitId = partner.engineUnitId;
                     action.target = pComponent->service.supportTargetTile;
                 }
+                else if (pComponent->service.serviceKind == ServiceActionKind::Missile)
+                {
+                    action.actionId = QStringLiteral("ACTION_MISSILE");
+                    action.target = pComponent->service.missileTargetTile;
+                }
                 break;
         }
         return action;
@@ -345,6 +385,25 @@ namespace Coordinator
                                      const CandidateBundle & candidate)
     {
         const PlanBundleKind kind = planBundleKindOf(candidate.bundle);
+        if (isTransportUnloadBundle(candidate.bundle))
+        {
+            for (std::size_t i = 0; i < candidate.bundle.components.size(); ++i)
+            {
+                const auto & s = candidate.bundle.components[i].service;
+                if (s.cargoSlot < 0 || s.unloadTile == INVALID_TILE)
+                {
+                    return false;
+                }
+                for (std::size_t j = 0; j < i; ++j)
+                {
+                    if (candidate.bundle.components[j].service.unloadTile == s.unloadTile)
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
         const BundleComponent* pComponent = singleComponentOf(candidate.bundle);
         if (pComponent != nullptr && pComponent->kind == ComponentKind::Service)
         {
@@ -366,6 +425,10 @@ namespace Coordinator
                 const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
                 return !supportActionIdOf(pComponent->service.supportAction).isEmpty() &&
                        partner.engineUnitId != NO_UNIT && pComponent->service.supportTargetTile != INVALID_TILE;
+            }
+            if (pComponent->service.serviceKind == ServiceActionKind::Missile)
+            {
+                return pComponent->service.missileTargetTile != INVALID_TILE;
             }
             return false;
         }
@@ -397,8 +460,7 @@ namespace Coordinator
         const BundleComponent* pComponent = singleComponentOf(candidate.bundle);
         const bool isLoad = pComponent != nullptr && pComponent->kind == ComponentKind::Service &&
             pComponent->service.serviceKind == ServiceActionKind::Load;
-        const bool isUnload = pComponent != nullptr && pComponent->kind == ComponentKind::Service &&
-            pComponent->service.serviceKind == ServiceActionKind::Unload;
+        const bool isUnload = isTransportUnloadBundle(candidate.bundle);
         if (!isLoad)
         {
             const ReservationResult destination = plan.claimDestination(actionIndex, action.destination);
@@ -406,6 +468,22 @@ namespace Coordinator
             {
                 return destination;
             }
+        }
+        if (isUnload)
+        {
+            for (const BundleComponent & comp : candidate.bundle.components)
+            {
+                if (comp.service.unloadTile == INVALID_TILE)
+                {
+                    return ReservationResult::Invalid;
+                }
+                const ReservationResult r = plan.claimDestination(actionIndex, comp.service.unloadTile);
+                if (r != ReservationResult::Granted)
+                {
+                    return r;
+                }
+            }
+            return ReservationResult::Granted;
         }
         if (pComponent == nullptr)
         {
@@ -439,7 +517,8 @@ namespace Coordinator
                     }
                     return plan.claimDestination(actionIndex, action.target);
                 }
-                if (pComponent->service.serviceKind == ServiceActionKind::SupportAll)
+                if (pComponent->service.serviceKind == ServiceActionKind::SupportAll ||
+                    pComponent->service.serviceKind == ServiceActionKind::Missile)
                 {
                     return ReservationResult::Granted;
                 }

@@ -84,34 +84,69 @@ Coordinator::EngineActionBuildResult Coordinator::buildEngineAction(
     }
     if (planned.actionId == QStringLiteral("ACTION_UNLOAD"))
     {
-        qint32 resolvedSlot = planned.cargoSlot;
-        if (planned.targetUnitId != NO_UNIT && planned.targetUnitId != pUnit->getUniqueID())
+        std::vector<PlannedUnloadStep> steps = planned.unloadSteps;
+        if (steps.empty())
         {
-            for (qint32 slot = 0; slot < pUnit->getLoadedUnitCount(); ++slot)
+            steps.push_back(PlannedUnloadStep{
+                .cargoSlot = planned.cargoSlot,
+                .unloadTile = planned.target,
+                .cargoUnitId = planned.targetUnitId,
+            });
+        }
+        std::vector<qint32> usedSlots;
+        std::vector<TilePoint> usedTiles;
+        usedSlots.reserve(steps.size());
+        usedTiles.reserve(steps.size());
+        for (const PlannedUnloadStep & step : steps)
+        {
+            qint32 resolvedSlot = step.cargoSlot;
+            if (step.cargoUnitId != NO_UNIT && step.cargoUnitId != pUnit->getUniqueID())
             {
-                if (const Unit* pCargo = pUnit->getLoadedUnit(slot);
-                    pCargo != nullptr && pCargo->getUniqueID() == planned.targetUnitId)
+                for (qint32 slot = 0; slot < pUnit->getLoadedUnitCount(); ++slot)
                 {
-                    resolvedSlot = slot;
-                    break;
+                    if (const Unit* pCargo = pUnit->getLoadedUnit(slot);
+                        pCargo != nullptr && pCargo->getUniqueID() == step.cargoUnitId)
+                    {
+                        resolvedSlot = slot;
+                        break;
+                    }
                 }
             }
+            if (resolvedSlot < 0 || resolvedSlot >= pUnit->getLoadedUnitCount() ||
+                std::ranges::find(usedSlots, resolvedSlot) != usedSlots.end() ||
+                step.unloadTile == INVALID_TILE || !map.onMap(step.unloadTile.x, step.unloadTile.y) ||
+                std::ranges::find(usedTiles, step.unloadTile) != usedTiles.end())
+            {
+                return reject(EngineActionFailure::TargetUnavailable);
+            }
+            usedSlots.push_back(resolvedSlot);
+            usedTiles.push_back(step.unloadTile);
+            pAction->writeDataString(QString::number(resolvedSlot));
+            pAction->setInputStep(pAction->getInputStep() + 1);
+            pAction->writeDataInt32(step.unloadTile.x);
+            pAction->writeDataInt32(step.unloadTile.y);
+            pAction->setInputStep(pAction->getInputStep() + 1);
         }
-        if (resolvedSlot < 0 || resolvedSlot >= pUnit->getLoadedUnitCount() ||
-            planned.target == INVALID_TILE || !map.onMap(planned.target.x, planned.target.y))
-        {
-            return reject(EngineActionFailure::TargetUnavailable);
-        }
-        pAction->writeDataString(QString::number(resolvedSlot));
-        pAction->setInputStep(pAction->getInputStep() + 1);
-        pAction->writeDataInt32(planned.target.x);
-        pAction->writeDataInt32(planned.target.y);
-        pAction->setInputStep(pAction->getInputStep() + 1);
         if (!pAction->isFinalStep())
         {
             pAction->writeDataString(QStringLiteral("ACTION_WAIT"));
             pAction->setInputStep(pAction->getInputStep() + 1);
         }
+        if (!pAction->isFinalStep() || !pAction->canBePerformed())
+        {
+            return reject(EngineActionFailure::InvalidTargetStep);
+        }
+        return EngineActionBuildResult{std::move(pAction), EngineActionFailure::None};
+    }
+    if (planned.actionId == QStringLiteral("ACTION_MISSILE"))
+    {
+        if (planned.target == INVALID_TILE || !map.onMap(planned.target.x, planned.target.y))
+        {
+            return reject(EngineActionFailure::TargetUnavailable);
+        }
+        pAction->writeDataInt32(planned.target.x);
+        pAction->writeDataInt32(planned.target.y);
+        pAction->setInputStep(pAction->getInputStep() + 1);
         if (!pAction->isFinalStep() || !pAction->canBePerformed())
         {
             return reject(EngineActionFailure::InvalidTargetStep);

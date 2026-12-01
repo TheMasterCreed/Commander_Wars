@@ -110,7 +110,9 @@ namespace Coordinator
         {
             return StockQuoteStatus::MissingActionFacts;
         }
-        if (entry.pBundle != nullptr && (entry.pBundle->components.size() > 1 || servesOtherUnit(*entry.pBundle)))
+        if (entry.pBundle != nullptr &&
+            ((entry.pBundle->components.size() > 1 && !isTransportUnloadBundle(*entry.pBundle)) ||
+             servesOtherUnit(*entry.pBundle)))
         {
             return StockQuoteStatus::UnsupportedAction;
         }

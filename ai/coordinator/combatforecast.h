@@ -1339,8 +1339,6 @@ namespace Coordinator
                 if(prefix.next())return 1;
                 if (contain)
                     return targets[victim].unitId == trap.target && trap.openerKnowledge == NO_UNIT ? 1 : 0;
-                if (terrain.policy == TacticalReply::TargetUnit)
-                    return terrain.replyTarget != NO_UNIT && targets[victim].unitId == terrain.replyTarget ? 1 : 0;
                 if (terrain.policy == TacticalReply::Economic || terrain.policy == TacticalReply::PreserveCapture ||
                     terrain.policy == TacticalReply::InfantryCapture || terrain.policy == TacticalReply::BypassUnit ||
                     terrain.policy == TacticalReply::WaitOnProperty)
@@ -1349,6 +1347,24 @@ namespace Coordinator
                 const int index=targetUnits[victim];
                 if (terrain.policy == TacticalReply::ClearGuard)
                     return at == terrain.guardedHQ ? 2 : 0;
+
+                // Never force a shooter to abandon an active capture below economic net break-even.
+                bool shooterAbandonsCapture = false;
+                for (std::size_t e = shooterOffsets[shooter]; e < shooterOffsets[shooter + 1]; ++e)
+                {
+                    if (edgeTargets[e] == victim)
+                    {
+                        const auto * f = activePairs[e].facts;
+                        shooterAbandonsCapture = (f != nullptr && f->interruption != CaptureInterruption::None &&
+                                                  f->captureCost > 0);
+                        break;
+                    }
+                }
+                if (shooterAbandonsCapture)
+                    return 0;
+
+                if (terrain.policy == TacticalReply::TargetUnit)
+                    return terrain.replyTarget != NO_UNIT && targets[victim].unitId == terrain.replyTarget ? 1 : 0;
 
                 // An infantry on a capturable property remains a target if it issued WAIT
                 // or FIRE. Only a completed transfer removes this particular capture threat.

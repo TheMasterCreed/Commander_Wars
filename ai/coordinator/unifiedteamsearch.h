@@ -13,8 +13,6 @@
 namespace Coordinator
 {
     inline constexpr int UNIFIED_DIMINISHING_ACTOR_PIVOT = 50;
-    inline constexpr int UNIFIED_SEARCH_MAX_SWEEPS = 4;
-    inline constexpr int UNIFIED_SEARCH_LARGE_ARMY_SWEEPS = 2;
     inline constexpr int UNIFIED_SEARCH_BASE_EVALS = 10000;
     inline constexpr int UNIFIED_EVALS_PER_ACTOR = 1000;
     inline constexpr int UNIFIED_LARGE_ARMY_MAX_EVALS = 4500;
@@ -34,18 +32,8 @@ namespace Coordinator
     inline constexpr std::size_t UNIFIED_LARGE_ARMY_POSITIONAL_CANDIDATES = UNIFIED_TIGHT_POSITIONAL_CANDIDATES;
     inline constexpr int UNIFIED_TIGHT_EVALS_PER_REMAINING = 14;
     inline constexpr std::int64_t UNIFIED_TIGHT_WORK_FACTOR = 4;
-    inline constexpr std::size_t UNIFIED_VACATE_PARTNER_LIMIT = 8;
-    inline constexpr std::size_t UNIFIED_LARGE_ARMY_VACATE_PARTNER_LIMIT = 4;
     inline constexpr std::size_t UNIFIED_SCREEN_CANDIDATE_LIMIT = 12;
     inline constexpr std::size_t UNIFIED_LARGE_ARMY_SCREEN_CANDIDATE_LIMIT = 6;
-    inline constexpr std::size_t UNIFIED_MAX_BLOCKED_ADVANCE_OPTS = 3;
-    inline constexpr std::size_t UNIFIED_MAX_BREAKTHROUGH_TRIALS_PER_ACTOR = 4;
-    inline constexpr std::size_t UNIFIED_MAX_JOINT_BREAKTHROUGH_TARGETS = 6;
-    inline constexpr std::size_t UNIFIED_MAX_MOVERS_PER_BREAKTHROUGH_TARGET = 3;
-    inline constexpr std::size_t UNIFIED_MAX_ADDITIONAL_WALLBREAK_KILLERS = 3;
-    inline constexpr std::size_t UNIFIED_MAX_WALLBREAK_OPTS_PER_KILLER = 4;
-    inline constexpr std::size_t UNIFIED_MAX_WALLBREAK_KILLER_POOL = 6;
-    inline constexpr std::size_t UNIFIED_MAX_WALLBREAK_COMBOS_PER_MOVER = 3;
     inline constexpr std::size_t UNIFIED_F1_BACKUP_THREAT_LIMIT = 4;
     inline constexpr std::size_t UNIFIED_ALT_FRONT_CANDIDATES = 2;
     inline constexpr std::size_t UNIFIED_EXPOSED_STAGING_SLOTS = 2;

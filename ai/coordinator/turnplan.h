@@ -58,6 +58,15 @@ namespace Coordinator
 
     constexpr std::int32_t NO_ACTION = -1;
 
+    struct PlannedUnloadStep
+    {
+        std::int32_t cargoSlot{-1};
+        TilePoint unloadTile{INVALID_TILE};
+        std::int32_t cargoUnitId{NO_UNIT};
+
+        friend bool operator==(const PlannedUnloadStep &, const PlannedUnloadStep &) = default;
+    };
+
     struct PlannedAction
     {
         std::int32_t actionIndex{NO_ACTION};
@@ -74,6 +83,8 @@ namespace Coordinator
         std::int32_t targetUnitId{NO_UNIT};
         // loaded cargo slot index for ACTION_UNLOAD (-1 otherwise)
         std::int32_t cargoSlot{-1};
+        std::vector<PlannedUnloadStep> unloadSteps;
+        bool armedCombatUnit{false};
         // section 13.1 lexicographic action value
         TerminalValue marginalValue{};
         std::int32_t plannedDamageSteps{0};
@@ -275,6 +286,7 @@ namespace Coordinator
             for (const auto & action : m_actions)
             {
                 if (!add(action.path.size(), sizeof(TilePoint)) ||
+                    !add(action.unloadSteps.size(), sizeof(PlannedUnloadStep)) ||
                     !add(static_cast<std::size_t>(action.actionId.size()), sizeof(QChar)))
                 {
                     return std::nullopt;
@@ -604,7 +616,7 @@ namespace Coordinator
                     continue;
                 }
                 const bool isUnload = (mover.kind == PlanBundleKind::Service || mover.kind == PlanBundleKind::MoveAndService) &&
-                    mover.cargoSlot >= 0;
+                    (mover.cargoSlot >= 0 || !mover.unloadSteps.empty());
                 if (isMovingBundle(mover.kind) || isUnload)
                 {
                     anyMover = true;
@@ -715,7 +727,7 @@ namespace Coordinator
                     continue;
                 }
                 const bool isUnload = (mover.kind == PlanBundleKind::Service || mover.kind == PlanBundleKind::MoveAndService) &&
-                    mover.cargoSlot >= 0;
+                    (mover.cargoSlot >= 0 || !mover.unloadSteps.empty());
                 if (!isMovingBundle(mover.kind) && !isUnload)
                 {
                     continue;
@@ -724,9 +736,22 @@ namespace Coordinator
                 {
                     checkTileVacate(index, mover, mover.destination);
                 }
-                if (isUnload && mover.target != INVALID_TILE && mover.target != mover.destination)
+                if (isUnload)
                 {
-                    checkTileVacate(index, mover, mover.target);
+                    if (!mover.unloadSteps.empty())
+                    {
+                        for (const PlannedUnloadStep & step : mover.unloadSteps)
+                        {
+                            if (step.unloadTile != INVALID_TILE && step.unloadTile != mover.destination)
+                            {
+                                checkTileVacate(index, mover, step.unloadTile);
+                            }
+                        }
+                    }
+                    else if (mover.target != INVALID_TILE && mover.target != mover.destination)
+                    {
+                        checkTileVacate(index, mover, mover.target);
+                    }
                 }
             }
             return conflicts;
@@ -735,6 +760,19 @@ namespace Coordinator
         // only Pending and Committed actions are ordered
         OrderingResult executionOrder() const
         {
+            const auto isStationaryArmedWait = [](const PlannedAction & a) noexcept -> bool {
+                return a.armedCombatUnit && a.kind == PlanBundleKind::Wait &&
+                       (a.path.empty() || a.path.front() == a.destination);
+            };
+            const auto outranksInExecution = [&](const PlannedAction & lhs, const PlannedAction & rhs) -> bool {
+                const bool lWait = isStationaryArmedWait(lhs);
+                const bool rWait = isStationaryArmedWait(rhs);
+                if (lWait != rWait)
+                {
+                    return !lWait;
+                }
+                return outranksInPlan(lhs, rhs);
+            };
             const std::size_t count = static_cast<std::size_t>(actionCount());
             OrderingResult result;
             result.order.reserve(count);
@@ -748,7 +786,7 @@ namespace Coordinator
                     }
                 }
                 std::sort(result.order.begin(), result.order.end(), [&](std::int32_t lhs, std::int32_t rhs) {
-                    return outranksInPlan(action(lhs), action(rhs));
+                    return outranksInExecution(action(lhs), action(rhs));
                 });
                 return result;
             }
@@ -784,7 +822,7 @@ namespace Coordinator
                 ++indegree[to];
             }
             const auto heapLess = [&](std::int32_t lhs, std::int32_t rhs) {
-                return outranksInPlan(action(rhs), action(lhs));
+                return outranksInExecution(action(rhs), action(lhs));
             };
             std::vector<std::int32_t> readyHeap;
             readyHeap.reserve(liveCount);

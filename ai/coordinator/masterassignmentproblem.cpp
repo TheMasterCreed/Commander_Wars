@@ -144,7 +144,8 @@ namespace
                     break;
                 case ComponentKind::Service:
                 {
-                    if (component.service.serviceKind == ServiceActionKind::SupportAll)
+                    if (component.service.serviceKind == ServiceActionKind::SupportAll ||
+                        component.service.serviceKind == ServiceActionKind::Missile)
                     {
                         break;
                     }
@@ -779,13 +780,25 @@ namespace Coordinator
                     input.unitLinks,
                     sourceActor.engineUnitId,
                     sourceCandidate);
-                if (const BundleComponent * pComp = singleComponentOf(sourceCandidate.bundle);
-                    pComp != nullptr && pComp->kind == ComponentKind::Service &&
-                    pComp->service.serviceKind == ServiceActionKind::Unload &&
-                    pComp->service.partnerUnitId != NO_UNIT &&
-                    pComp->service.partnerUnitId != sourceActor.knowledgeUnitIndex)
+                if (isTransportUnloadBundle(sourceCandidate.bundle))
                 {
-                    action.targetUnitId = linkOf(input.unitLinks, pComp->service.partnerUnitId).engineUnitId;
+                    for (std::size_t ci = 0;
+                         ci < sourceCandidate.bundle.components.size() && ci < action.unloadSteps.size(); ++ci)
+                    {
+                        const auto & sf = sourceCandidate.bundle.components[ci].service;
+                        const std::int32_t cKi = sf.cargoKnowledgeIndex != NO_UNIT
+                            ? sf.cargoKnowledgeIndex
+                            : ((sf.partnerUnitId != NO_UNIT && sf.partnerUnitId != sourceActor.knowledgeUnitIndex)
+                                   ? sf.partnerUnitId
+                                   : NO_UNIT);
+                        if (cKi != NO_UNIT)
+                        {
+                            const std::int32_t cUid = linkOf(input.unitLinks, cKi).engineUnitId;
+                            action.unloadSteps[ci].cargoUnitId = cUid;
+                            if (ci == 0 && cUid != NO_UNIT && cUid != sourceActor.engineUnitId)
+                                action.targetUnitId = cUid;
+                        }
+                    }
                 }
                 MasterCandidate candidate;
                 candidate.identity = MasterCandidateIdentity{
@@ -833,16 +846,21 @@ namespace Coordinator
                             });
                     }
                 }
-                if (isUnloadAction && action.target != INVALID_TILE && action.target != action.destination)
+                if (isUnloadAction)
                 {
-                    const std::int32_t unloadOcc = occupantAt(problem.m_occupancy, action.target);
-                    if (unloadOcc != NO_UNIT && unloadOcc != actor.engineUnitId)
+                    for (const PlannedUnloadStep & step : action.unloadSteps)
                     {
-                        candidate.dependencies.push_back(
-                            MasterVacateRequirement{
-                                .tile = action.target,
-                                .occupantUnitId = unloadOcc,
-                            });
+                        if (step.unloadTile == INVALID_TILE || step.unloadTile == action.destination)
+                            continue;
+                        const std::int32_t unloadOcc = occupantAt(problem.m_occupancy, step.unloadTile);
+                        if (unloadOcc != NO_UNIT && unloadOcc != actor.engineUnitId)
+                        {
+                            candidate.dependencies.push_back(
+                                MasterVacateRequirement{
+                                    .tile = step.unloadTile,
+                                    .occupantUnitId = unloadOcc,
+                                });
+                        }
                     }
                 }
                 for (const PendingResourceUsage & usage :
@@ -1155,6 +1173,8 @@ namespace Coordinator
             dst.target = src.target;
             dst.targetUnitId = src.targetUnitId;
             dst.cargoSlot = src.cargoSlot;
+            dst.unloadSteps = src.unloadSteps;
+            dst.armedCombatUnit = src.armedCombatUnit;
             dst.marginalValue = src.marginalValue;
             dst.plannedDamageSteps = src.plannedDamageSteps;
             dst.state = src.state;
@@ -1580,34 +1600,38 @@ namespace Coordinator
                     }
                 }
             }
-            if (const BundleComponent * pComp = singleComponentOf(cand.source.bundle);
-                pComp != nullptr && pComp->kind == ComponentKind::Service &&
-                pComp->service.serviceKind == ServiceActionKind::Unload &&
-                pComp->service.partnerUnitId != NO_UNIT &&
-                pComp->service.partnerUnitId != actor.knowledgeUnitIndex)
+            if (isTransportUnloadBundle(cand.source.bundle))
             {
-                bool loadedByPassenger = false;
-                for (const MasterActor & pAct : problem.m_actors)
+                for (const BundleComponent & comp : cand.source.bundle.components)
                 {
-                    if (pAct.knowledgeUnitIndex != pComp->service.partnerUnitId)
-                        continue;
-                    const std::int32_t pChoice = choices[static_cast<std::size_t>(pAct.canonicalSlot)];
-                    if (pChoice == NO_CANDIDATE)
-                        break;
-                    const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
-                    if (isTransportLoadBundle(pCand.source.bundle) &&
-                        pCand.targetUnitId == actor.engineUnitId)
+                    if (comp.service.partnerUnitId == NO_UNIT ||
+                        comp.service.partnerUnitId == actor.knowledgeUnitIndex)
                     {
-                        loadedByPassenger = true;
+                        continue;
                     }
-                    break;
-                }
-                if (!loadedByPassenger)
-                {
-                    result.error = MasterAssignmentReplayError::DependencyRejected;
-                    result.actorSlot = actor.canonicalSlot;
-                    result.actionIndex = actionIndex;
-                    return result;
+                    bool loadedByPassenger = false;
+                    for (const MasterActor & pAct : problem.m_actors)
+                    {
+                        if (pAct.knowledgeUnitIndex != comp.service.partnerUnitId)
+                            continue;
+                        const std::int32_t pChoice = choices[static_cast<std::size_t>(pAct.canonicalSlot)];
+                        if (pChoice == NO_CANDIDATE)
+                            break;
+                        const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
+                        if (isTransportLoadBundle(pCand.source.bundle) &&
+                            pCand.targetUnitId == actor.engineUnitId)
+                        {
+                            loadedByPassenger = true;
+                        }
+                        break;
+                    }
+                    if (!loadedByPassenger)
+                    {
+                        result.error = MasterAssignmentReplayError::DependencyRejected;
+                        result.actorSlot = actor.canonicalSlot;
+                        result.actionIndex = actionIndex;
+                        return result;
+                    }
                 }
             }
             if (const BundleComponent * pComp = singleComponentOf(cand.source.bundle);
@@ -1616,8 +1640,8 @@ namespace Coordinator
                 cand.targetUnitId != NO_UNIT && pComp->service.supportTargetTile != INVALID_TILE)
             {
                 std::int32_t partnerAction = NO_ACTION;
-                TilePoint partnerOrigin = INVALID_TILE;
                 TilePoint partnerDest = INVALID_TILE;
+                bool partnerLoads = false;
                 for (const MasterActor & pAct : problem.m_actors)
                 {
                     if (pAct.engineUnitId != cand.targetUnitId)
@@ -1627,35 +1651,93 @@ namespace Coordinator
                         break;
                     const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
                     partnerAction = pAct.actionIndex;
-                    partnerOrigin = pCand.origin;
                     partnerDest = pCand.destination;
+                    partnerLoads = isTransportLoadBundle(pCand.source.bundle);
                     break;
                 }
                 if (partnerAction != NO_ACTION && partnerAction != actionIndex &&
                     isLiveState(result.plan.action(partnerAction).state))
                 {
                     const TilePoint st = pComp->service.supportTargetTile;
-                    if (partnerOrigin == st && partnerDest != st)
+                    if (partnerLoads || partnerDest != st)
                     {
-                        if (!result.plan.hasEdge(actionIndex, partnerAction) &&
-                            !result.plan.addEdge(actionIndex, partnerAction, PlanEdgeKind::Service))
-                        {
-                            result.error = MasterAssignmentReplayError::InvalidAction;
-                            result.actorSlot = actor.canonicalSlot;
-                            result.actionIndex = actionIndex;
-                            return result;
-                        }
+                        result.error = MasterAssignmentReplayError::DependencyRejected;
+                        result.actorSlot = actor.canonicalSlot;
+                        result.actionIndex = actionIndex;
+                        return result;
                     }
-                    else if (partnerOrigin != st && partnerDest == st)
+                    // Execute SupportSingle after its partner settles on st so spent ammo/fuel are refilled.
+                    if (!result.plan.hasEdge(partnerAction, actionIndex) &&
+                        !result.plan.addEdge(partnerAction, actionIndex, PlanEdgeKind::Service))
                     {
-                        if (!result.plan.hasEdge(partnerAction, actionIndex) &&
-                            !result.plan.addEdge(partnerAction, actionIndex, PlanEdgeKind::Service))
-                        {
-                            result.error = MasterAssignmentReplayError::InvalidAction;
-                            result.actorSlot = actor.canonicalSlot;
-                            result.actionIndex = actionIndex;
-                            return result;
-                        }
+                        result.error = MasterAssignmentReplayError::InvalidAction;
+                        result.actorSlot = actor.canonicalSlot;
+                        result.actionIndex = actionIndex;
+                        return result;
+                    }
+                }
+            }
+            if (const BundleComponent * pComp = singleComponentOf(cand.source.bundle);
+                pComp != nullptr && pComp->kind == ComponentKind::Service &&
+                pComp->service.serviceKind == ServiceActionKind::SupportAll)
+            {
+                for (const MasterActor & pAct : problem.m_actors)
+                {
+                    if (pAct.actionIndex == actionIndex || pAct.actionIndex == NO_ACTION ||
+                        !isLiveState(result.plan.action(pAct.actionIndex).state))
+                    {
+                        continue;
+                    }
+                    const std::int32_t pChoice = choices[static_cast<std::size_t>(pAct.canonicalSlot)];
+                    if (pChoice == NO_CANDIDATE)
+                        continue;
+                    const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
+                    if (isTransportLoadBundle(pCand.source.bundle))
+                        continue;
+                    const int distAfter = std::abs(pCand.destination.x - cand.destination.x) +
+                                          std::abs(pCand.destination.y - cand.destination.y);
+                    if (distAfter == 1 && !result.plan.hasEdge(pAct.actionIndex, actionIndex) &&
+                        !result.plan.hasEdge(actionIndex, pAct.actionIndex))
+                    {
+                        result.plan.addEdge(pAct.actionIndex, actionIndex, PlanEdgeKind::Service);
+                    }
+                }
+            }
+            if (const BundleComponent * pComp = singleComponentOf(cand.source.bundle);
+                pComp != nullptr && pComp->kind == ComponentKind::Service &&
+                pComp->service.serviceKind == ServiceActionKind::Missile &&
+                pComp->service.missileTargetTile != INVALID_TILE)
+            {
+                const TilePoint mt = pComp->service.missileTargetTile;
+                for (const MasterActor & pAct : problem.m_actors)
+                {
+                    if (pAct.actionIndex == actionIndex || pAct.actionIndex == NO_ACTION ||
+                        !isLiveState(result.plan.action(pAct.actionIndex).state))
+                    {
+                        continue;
+                    }
+                    const std::int32_t pChoice = choices[static_cast<std::size_t>(pAct.canonicalSlot)];
+                    if (pChoice == NO_CANDIDATE)
+                        continue;
+                    const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
+                    const int distOrig = std::abs(pCand.origin.x - mt.x) + std::abs(pCand.origin.y - mt.y);
+                    const bool loadsOut = isTransportLoadBundle(pCand.source.bundle);
+                    const int distDest = loadsOut
+                        ? (SILO_MISSILE_RADIUS + 1)
+                        : (std::abs(pCand.destination.x - mt.x) + std::abs(pCand.destination.y - mt.y));
+                    if (distOrig <= SILO_MISSILE_RADIUS && distDest > SILO_MISSILE_RADIUS &&
+                        !result.plan.hasEdge(pAct.actionIndex, actionIndex) &&
+                        !result.plan.hasEdge(actionIndex, pAct.actionIndex))
+                    {
+                        // Let allies evacuating the blast diamond move before the silo launches.
+                        result.plan.addEdge(pAct.actionIndex, actionIndex, PlanEdgeKind::Service);
+                    }
+                    else if (distOrig > SILO_MISSILE_RADIUS && distDest <= SILO_MISSILE_RADIUS &&
+                             !result.plan.hasEdge(actionIndex, pAct.actionIndex) &&
+                             !result.plan.hasEdge(pAct.actionIndex, actionIndex))
+                    {
+                        // Launch the silo before an ally advances into the blast diamond.
+                        result.plan.addEdge(actionIndex, pAct.actionIndex, PlanEdgeKind::Service);
                     }
                 }
             }
