@@ -227,11 +227,6 @@ namespace Coordinator
         return m_unitIndex[tileIndex(x, y)];
     }
 
-    bool BattlefieldKnowledge::isVisible(qint32 x, qint32 y) const
-    {
-        return onMap(x, y) && m_visible[tileIndex(x, y)];
-    }
-
     GameEnums::VisionType BattlefieldKnowledge::visionType(qint32 x, qint32 y) const
     {
         return onMap(x, y) ? m_visionType[tileIndex(x, y)] : GameEnums::VisionType_Shrouded;

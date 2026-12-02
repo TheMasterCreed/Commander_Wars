@@ -223,32 +223,10 @@ namespace Coordinator
     }
 
     // Null when any shot is unknown, since the missing one could be the largest.
-    inline std::optional<double> largestShot(std::span<const ShotReport> shots)
-    {
-        double largest = 0;
-        for (const ShotReport & shot : shots)
-        {
-            const std::optional<double> contribution = shotContribution(shot);
-            if (!contribution)
-            {
-                return std::nullopt;
-            }
-            largest = std::max(largest, *contribution);
-        }
-        return largest;
-    }
+    std::optional<double> largestShot(std::span<const ShotReport> shots);
 
     // R2 fires the largest base damage first; ties keep the listed order.
-    inline std::vector<std::size_t> focusedFireOrder(std::span<const double> baseDamage)
-    {
-        std::vector<std::size_t> order(baseDamage.size());
-        std::iota(order.begin(), order.end(), std::size_t{0});
-        std::stable_sort(order.begin(), order.end(), [&](std::size_t left, std::size_t right)
-        {
-            return baseDamage[left] > baseDamage[right];
-        });
-        return order;
-    }
+    std::vector<std::size_t> focusedFireOrder(std::span<const double> baseDamage);
 
     constexpr ExactStatus exactStatusOf(std::span<const ShotReport> shots)
     {
@@ -379,15 +357,7 @@ namespace Coordinator
 
     namespace CaptureDangerDetail
     {
-        inline void applyShot(double damage, double & hp, CaptureReply & reply)
-        {
-            const double raw = std::max(damage, 0.0);
-            const double shot = engineShotDamage(raw);
-            const double remaining = hp * FastBattleEstimate::HP_SCALE;
-            reply.damage += std::min(raw, remaining);
-            reply.applied += std::min(shot, remaining);
-            hp = engineHpAfterReply(hp, shot);
-        }
+        void applyShot(double damage, double & hp, CaptureReply & reply);
 
         // Turn 1 is the first capture, and the enemy replies only between two of our turns inside the horizon.
         template <typename EnemyTurn>
@@ -429,24 +399,10 @@ namespace Coordinator
         }
     }
 
-    inline std::int32_t unrepliedDeliveredTurn(const CaptureWalkInput & input)
-    {
-        return CaptureDangerDetail::walkPoints(input, [](double &, CaptureReply &) {}).deliveredTurn;
-    }
+    std::int32_t unrepliedDeliveredTurn(const CaptureWalkInput & input);
 
     // Today's reply leaves hpAfterReply and no later reply lands.
-    inline std::int32_t deliveredTurnAfterReply(const CaptureWalkInput & input, double hpAfterReply)
-    {
-        bool replied = false;
-        return CaptureDangerDetail::walkPoints(input, [&](double & hp, CaptureReply &)
-        {
-            if (!replied)
-            {
-                hp = std::max(hpAfterReply, 0.0);
-                replied = true;
-            }
-        }).deliveredTurn;
-    }
+    std::int32_t deliveredTurnAfterReply(const CaptureWalkInput & input, double hpAfterReply);
 
     // reply(hpSteps) is one engine shot per enemy turn against the displayed hp.
     template <typename Reply>
@@ -514,21 +470,10 @@ namespace Coordinator
 
     namespace CaptureDangerDetail
     {
-        inline void fireShot(double damage, double & hp, CaptureReply & reply, std::vector<bool> & fired,
-                             std::size_t index)
-        {
-            fired[index] = engineShotDamage(damage) > 0;
-            applyShot(damage, hp, reply);
-        }
+        void fireShot(double damage, double & hp, CaptureReply & reply, std::vector<bool> & fired,
+                      std::size_t index);
 
-        inline ReplyOutcome finishReply(ReplyOutcome outcome, double hp)
-        {
-            outcome.hp = hp;
-            outcome.hpSteps = ceilHpSteps(hp);
-            outcome.reply.hpSteps = outcome.hpSteps;
-            outcome.destroyed = outcome.hpSteps <= 0;
-            return outcome;
-        }
+        ReplyOutcome finishReply(ReplyOutcome outcome, double hp);
     }
 
     // One enemy turn under R1 or R2; null when a shot is unknown, as for the walks.

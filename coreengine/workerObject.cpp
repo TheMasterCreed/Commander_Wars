@@ -48,9 +48,6 @@
 #include "tests/arena/arenatestsupport.h"
 #include "tests/arena/arenamatchrunner.h"
 #endif
-#ifdef COW_MASTER_ASSIGNMENT_PLAYABLE_TRIAL
-#include "tests/arena/playabletrialrunner.h"
-#endif
 
 WorkerObject::WorkerObject()
 {
@@ -282,13 +279,6 @@ void WorkerObject::showMainwindow()
 
     auto window = MemoryManagement::create<Mainwindow>("ui/menu/mainmenu.xml");
     oxygine::Stage::getStage()->addChild(window);
-#ifdef COW_MASTER_ASSIGNMENT_PLAYABLE_TRIAL
-    if (PlayableTrialRunner::shouldRun())
-    {
-        auto* runner = new PlayableTrialRunner(window, this);
-        runner->run();
-    }
-#endif
 }
 
 bool WorkerObject::getStarted() const

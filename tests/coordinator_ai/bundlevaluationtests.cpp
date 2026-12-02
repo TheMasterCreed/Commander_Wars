@@ -654,8 +654,8 @@ namespace
                  "a dead actor removes no further continuation", horizonTurns);
         expectAt(valuation.continuation.repositioning == -ACTOR_ORIGIN_BEST_SHOT,
                  "a dead actor gives up its origin shot and reaches no post", horizonTurns);
-        expectAt(valuation.continuation.exposure == ENEMY_ORIGIN_SHOT,
-                 "a dead actor takes the enemy's shot on it off the board", horizonTurns);
+        expectAt(valuation.continuation.exposure == 0,
+                 "a dead actor cannot book avoiding tomorrow's attack", horizonTurns);
     }
 
     void testDominatedPositionalOptionIsWorthNothing(std::int32_t horizonTurns)

@@ -26,6 +26,9 @@ using spGameMenue = std::shared_ptr<GameMenue>;
 
 class MovementPlanner;
 using spMovementPlanner = std::shared_ptr<MovementPlanner>;
+#ifdef COW_CREEDFISH_COACH
+namespace Coordinator { class CreedfishCoach; }
+#endif
 
 /**
  * @brief The GameMenue class handles the game
@@ -564,6 +567,9 @@ protected:
     ActionPerformer m_actionPerformer;
     QMetaObject::Connection m_animationCompletionConnection;
     spMovementPlanner m_pMovementPlanner;
+#ifdef COW_CREEDFISH_COACH
+    std::unique_ptr<Coordinator::CreedfishCoach> m_pCreedfishCoach;
+#endif
 
     bool m_gridVisible{false};
 private:

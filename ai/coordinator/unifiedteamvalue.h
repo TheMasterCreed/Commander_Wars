@@ -163,14 +163,13 @@ namespace Coordinator
 
         int combatObjectivePathDistance(int ki, TilePoint dest) const;
 
-        static constexpr std::size_t DEFAULT_TRANSPORT_TOP_TARGETS = 4;
-
         int transportObjectivePathDistance(int ki, TilePoint dest, bool assumeLoaded = false) const;
 
         TilePoint transportWinningTarget(int ki, bool assumeLoaded = false) const;
 
         std::vector<TilePoint> transportTopTargets(
-            int ki, bool assumeLoaded = false, std::size_t maxCount = DEFAULT_TRANSPORT_TOP_TARGETS) const;
+            int ki, bool assumeLoaded = false,
+            std::size_t maxCount = std::numeric_limits<std::size_t>::max()) const;
 
         int transportPathDistanceToTarget(int ki, TilePoint dest, TilePoint targetTile) const;
 
@@ -180,11 +179,26 @@ namespace Coordinator
 
         int tilePathDistance(int ki, TilePoint from, TilePoint goal, bool allowAdjacent = false) const;
 
+        int gridTurnSteppedState(int gridId, TilePoint from, TilePoint goal, int movePoints,
+                                 bool allowAdjacent = false) const;
+
+        int unitTurnSteppedState(int ki, TilePoint from, TilePoint goal, int movePoints,
+                                 bool allowAdjacent = false) const;
+
         int gridTurnSteppedTurns(int gridId, TilePoint from, TilePoint goal, int movePoints,
                                  bool allowAdjacent = false) const;
 
+        int exactGridWalkTurns(int gridId, TilePoint from, TilePoint goal, int movePoints,
+                               int precomputedCost) const;
+
         int unitTurnSteppedTurns(int ki, TilePoint from, TilePoint goal, int movePoints,
                                  bool allowAdjacent = false) const;
+
+        int gridAttackRingTurnSteppedState(int gridId, TilePoint from, TilePoint target, int movePoints,
+                                           int minRange, int maxRange) const;
+
+        int unitAttackRingTurnSteppedState(int ki, TilePoint from, TilePoint target, int movePoints,
+                                           int minRange, int maxRange) const;
 
         int gridAttackRingTurnSteppedTurns(int gridId, TilePoint from, TilePoint target, int movePoints,
                                            int minRange, int maxRange) const;
@@ -399,7 +413,11 @@ namespace Coordinator
         bool testIsJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR) const;
 
     private:
+        MilliFunds propertyIncomeOneTurnSwingAt(TilePoint tile) const;
         MilliFunds propertyOneTurnSwingAt(TilePoint tile) const;
+        MilliFunds ferryStrategicBonusAtTurn(TilePoint tile, bool canProduce, MilliFunds linearStratBonus,
+                                             int ownTurn, int horizon, bool isOwnProp = false,
+                                             bool forEnemy = false) const;
 
         void precomputeForwardEnemies();
 
@@ -433,7 +451,9 @@ namespace Coordinator
                                                 const ReplyStockFloor * floor = nullptr,
                                                 std::span<const int> vacateKills = {},
                                                 std::span<const int> deterredShooters = {},
-                                                std::span<const std::int32_t> cachedWitnessTurnByNode = {}) const;
+                                                std::span<const std::int32_t> cachedWitnessTurnByNode = {},
+                                                std::span<const std::int32_t> cachedWitnessRowByNode = {},
+                                                std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut = nullptr) const;
 
         // Exact marginal value of open friendly production sites plus E0 denial from blocking enemy production sites.
         MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval,
@@ -501,6 +521,22 @@ namespace Coordinator
 
         std::vector<std::int32_t> buildReversePathDistances(
             int gridId, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0) const;
+
+        std::vector<std::int32_t> buildReverseTurnSteppedStateOnGrid(
+            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0, int minStepCost = -1, int maxFiniteCost = -1) const;
+
+        std::vector<std::int32_t> buildReverseTurnSteppedTurnsOnGrid(
+            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0, int minStepCost = -1, int maxFiniteCost = -1) const;
+
+        std::vector<std::int32_t> buildReverseTurnSteppedState(
+            int gridId, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0) const;
+
+        std::vector<std::int32_t> buildReverseTurnSteppedTurns(
+            int gridId, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0) const;
 
         int cachedSetPathDistance(const std::map<int, std::vector<std::int32_t>> & table,
                                   std::span<const TilePoint> fallbackTargets, int ki, TilePoint dest) const;
@@ -628,12 +664,50 @@ namespace Coordinator
         bool boundedCanReachGoal(int moverKi, int gridId, TilePoint start, TilePoint goal, int moveBudget,
                                  std::uint32_t occFriendlyGen, TilePoint ignoredFriendly, bool allowCollision) const;
 
+        void collectEscapeTilesCore(int moverKi, int gridId, TilePoint start, int moveBudget,
+                                    bool ignoresCollision, std::uint32_t blockerGen,
+                                    const std::vector<std::uint32_t> & blockerGenGrid,
+                                    const std::vector<int> & blockerKiGrid,
+                                    bool skipSameSideOcc, std::uint32_t sameSideGen,
+                                    const std::vector<std::uint32_t> * sameSideGenGrid) const;
+
         void collectReachableEscapeTiles(int victimKi, int gridId, TilePoint start, int moveBudget,
                                          bool ignoresCollision, std::uint32_t occEnemyGen) const;
 
         void collectEnemyEscapeTiles(int enemyKi, int gridId, TilePoint start, int moveBudget,
                                      bool ignoresCollision, std::uint32_t occFriendlyGen,
                                      std::uint32_t occEnemyGen) const;
+
+        std::vector<std::uint8_t> buildActiveTransportOrServiceMask(const ReplyPassEvaluation & eval) const;
+
+        MilliFunds scaleCapitalByEffectiveCost(MilliFunds rawCap, int ki, bool protectActive,
+                                               std::span<const std::uint8_t> activeMask) const;
+
+        bool resolveSurvivingEnemyState(const ReplyPassEvaluation & eval, int eKi, bool hasSnap,
+                                        std::uint32_t snapGen, double & hpOut, bool & firedE0Out,
+                                        TilePoint & posOut) const;
+
+        struct SurvivingStealthFriendly
+        {
+            int ki{NO_UNIT};
+            TilePoint origin{INVALID_TILE};
+            TilePoint dest{INVALID_TILE};
+            double hp{0.0};
+            int move{0};
+            int minR{1};
+            int maxR{1};
+            MilliFunds cost{0};
+            MilliFunds rawCost{0};
+            MilliFunds cargoCost{0};
+            MilliFunds curActionNet{0};
+            qint32 unitType{0};
+            bool canPivotToKill{false};
+            const std::vector<TilePoint> * path{nullptr};
+        };
+
+        std::vector<SurvivingStealthFriendly> collectSurvivingStealthFriendlies(
+            const ReplyPassEvaluation & eval, std::span<const int> vacateKills,
+            std::span<const int> deterredShooters) const;
 
         struct WorkerCloneTag {};
 
@@ -683,6 +757,8 @@ namespace Coordinator
             MilliFunds hqStrategicBonus{0};
             MilliFunds enemyHqStrategicBonus{0};
             MilliFunds siloBonus{0};
+            MilliFunds enemySiloBonus{0};
+            int enemySiloTurn{UNIFIED_UNREACHABLE_COST};
         };
         const UnifiedProductionModel * m_productionModel{nullptr};
         std::vector<std::pair<TilePoint, OwnerSign>> m_strategicBonusTiles;
@@ -690,6 +766,8 @@ namespace Coordinator
         std::vector<TilePoint> m_siloRocketTiles;
         MilliFunds m_siloLaunchValueOwn{0};
         MilliFunds m_siloLaunchValueEnemy{0};
+        MilliFunds m_siloFerrySwingOwn{0};
+        MilliFunds m_siloFerrySwingEnemy{0};
         std::vector<MilliFunds> m_unitEffOperationalCost;
         mutable std::map<std::uint64_t, MilliFunds> m_openSiteValueCache;
         int m_maxDist{1};
@@ -723,6 +801,7 @@ namespace Coordinator
             bool isSilo{false};
             MilliFunds rawIncomePerTurn{0};
             bool canProduce{false};
+            bool isOwnProp{false};
             std::int32_t stockNodeIdx{-1};
             std::vector<std::pair<int, int>> opposingStrikers;
             std::vector<std::pair<int, int>> rivalCapFinish;
@@ -748,6 +827,8 @@ namespace Coordinator
             bool isOwnDefense{false};
             int threatCapTurn{UNIFIED_UNREACHABLE_COST};
             int minCapperArriveTurn{UNIFIED_UNREACHABLE_COST};
+            bool canProduce{false};
+            bool isOwnProp{false};
         };
         struct FerryDropOption
         {
@@ -814,6 +895,7 @@ namespace Coordinator
         };
 
         std::map<int, std::vector<TilePoint>> m_targetableEnemiesByKi;
+        std::map<int, std::vector<TilePoint>> m_assignedEnemyTargetsByKi;
         std::map<int, std::vector<TilePoint>> m_alternateFrontAnchorsByKi;
         std::vector<std::uint8_t> m_enemyClusterOverwhelmed;
         std::vector<std::uint8_t> m_unitOriginConceded;
@@ -860,6 +942,7 @@ namespace Coordinator
             MilliFunds spawnGain{0};
             bool hasValidFloor{false};
             std::vector<std::int32_t> witnessTurnByNode;
+            std::vector<std::int32_t> witnessRowByNode;
             std::vector<CapperWitnessCommitment> rowFirstSteps;
             std::vector<std::uint8_t> witnessCapturedNode;
         };

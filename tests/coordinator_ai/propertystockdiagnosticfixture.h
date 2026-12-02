@@ -17,6 +17,12 @@ namespace Coordinator
         static constexpr std::int32_t POINTS = 4;
         static constexpr std::int32_t RATE = 2;
 
+        static const MobilityCostGrid & rowGrid(const PropertyStockField & field, bool friendly, std::size_t row)
+        {
+            const auto & rows = friendly ? field.m_ours.rows : field.m_theirs.rows;
+            return field.m_grids.at(static_cast<std::size_t>(rows.at(row).gridIdentity));
+        }
+
         struct ReplyKeys
         {
             CanonicalPlanActionKey today;
@@ -191,6 +197,52 @@ namespace Coordinator
             const std::size_t nodes = field.m_ours.columns.size();
             field.m_ours.weights[static_cast<std::size_t>(row) * nodes + static_cast<std::size_t>(node)] = weight;
             rebuildMarginals(field);
+        }
+
+        static void addFriendlyRow(PropertyStockField & field, std::int32_t knowledgeIndex, std::int32_t x,
+                                   std::int32_t movementPoints = 1, std::int32_t rate = RATE)
+        {
+            const TilePoint tile{x, 0};
+            const PropertyStockRow row{
+                .knowledgeIndex = knowledgeIndex,
+                .gridIdentity = 0,
+                .movementPoints = movementPoints,
+                .capturePoints = 0,
+                .captureRate = rate,
+                .tile = tile,
+            };
+            field.m_ours.rows.push_back(row);
+            const auto & arrivals = field.arrivalsFrom(0, movementPoints, tile);
+            const auto weights = field.rowWeights(field.m_ours, arrivals.activations, row);
+            field.m_ours.weights.insert(field.m_ours.weights.end(), weights.begin(), weights.end());
+            rebuildMarginals(field);
+        }
+
+        static void addEnemyRow(PropertyStockField & field, std::int32_t knowledgeIndex, std::int32_t x,
+                                std::int32_t movementPoints = 1, std::int32_t rate = RATE)
+        {
+            if (field.m_theirs.columns.empty())
+            {
+                for (const PropertyStockColumn & col : field.m_ours.columns)
+                {
+                    field.m_theirs.columns.push_back(mirroredColumn(col));
+                }
+            }
+            const TilePoint tile{x, 0};
+            const PropertyStockRow row{
+                .knowledgeIndex = knowledgeIndex,
+                .gridIdentity = 0,
+                .movementPoints = movementPoints,
+                .capturePoints = 0,
+                .captureRate = rate,
+                .tile = tile,
+            };
+            field.m_theirs.rows.push_back(row);
+            const auto & arrivals = field.arrivalsFrom(0, movementPoints, tile);
+            const auto weights = field.rowWeights(field.m_theirs, arrivals.activations, row);
+            field.m_enemyArrivals.insert(field.m_enemyArrivals.end(),
+                                         arrivals.activations.begin(), arrivals.activations.end());
+            field.m_theirs.weights.insert(field.m_theirs.weights.end(), weights.begin(), weights.end());
         }
 
         static Snapshot snapshot(const PropertyStockField & field)

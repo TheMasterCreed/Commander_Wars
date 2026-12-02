@@ -34,55 +34,15 @@ namespace Coordinator
     {
     public:
         PlannedOccupancy(std::int32_t width, std::int32_t height, std::span<const OccupantAt> ours,
-                         std::span<const PlannedMove> moves)
-            : m_width(width),
-              m_height(height),
-              m_occupants(static_cast<std::size_t>(std::max(width, 0)) * static_cast<std::size_t>(std::max(height, 0)),
-                          NO_UNIT)
-        {
-            for (const OccupantAt & unit : ours)
-            {
-                set(unit.tile, unit.unitIndex);
-            }
-            for (const PlannedMove & move : moves)
-            {
-                if (at(move.origin.x, move.origin.y) == move.unitIndex)
-                {
-                    set(move.origin, NO_UNIT);
-                }
-            }
-            for (const PlannedMove & move : moves)
-            {
-                set(move.destination, move.unitIndex);
-            }
-        }
+                         std::span<const PlannedMove> moves);
 
         bool onMap(std::int32_t x, std::int32_t y) const
         {
             return x >= 0 && y >= 0 && x < m_width && y < m_height;
         }
 
-        std::int32_t at(std::int32_t x, std::int32_t y) const
-        {
-            if (!onMap(x, y))
-            {
-                return NO_UNIT;
-            }
-            return m_occupants[slot(x, y)];
-        }
-
-        PlannedOccupancy withoutUnits(std::span<const std::int32_t> units) const
-        {
-            PlannedOccupancy result = *this;
-            for (auto & occupant : result.m_occupants)
-            {
-                if (std::find(units.begin(), units.end(), occupant) != units.end())
-                {
-                    occupant = NO_UNIT;
-                }
-            }
-            return result;
-        }
+        std::int32_t at(std::int32_t x, std::int32_t y) const;
+        PlannedOccupancy withoutUnits(std::span<const std::int32_t> units) const;
 
     private:
         std::size_t slot(std::int32_t x, std::int32_t y) const
@@ -90,13 +50,7 @@ namespace Coordinator
             return static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) + static_cast<std::size_t>(x);
         }
 
-        void set(const TilePoint & tile, std::int32_t unitIndex)
-        {
-            if (onMap(tile.x, tile.y))
-            {
-                m_occupants[slot(tile.x, tile.y)] = unitIndex;
-            }
-        }
+        void set(const TilePoint & tile, std::int32_t unitIndex);
 
         std::int32_t m_width{0};
         std::int32_t m_height{0};
@@ -168,15 +122,7 @@ namespace Coordinator
         return best;
     }
 
-    inline std::int32_t distinctTileCount(std::vector<TilePoint> tiles)
-    {
-        const auto before = [](const TilePoint & left, const TilePoint & right)
-        {
-            return left.y != right.y ? left.y < right.y : left.x < right.x;
-        };
-        std::sort(tiles.begin(), tiles.end(), before);
-        return static_cast<std::int32_t>(std::unique(tiles.begin(), tiles.end()) - tiles.begin());
-    }
+    std::int32_t distinctTileCount(std::vector<TilePoint> tiles);
 
     // Allies stay where they stand and block a firing tile like our own units; cargo blocks nothing.
     constexpr bool blocksEnemyFiringTile(Relation relation, bool loaded)
@@ -268,10 +214,7 @@ namespace Coordinator
         ActionCounterSource source{ActionCounterSource::Unavailable};
     };
 
-    inline ActionCounterDamage isolatedActionCounter(const FireFacts & fire, std::int32_t, std::int32_t)
-    {
-        return {fire.counterSteps, ActionCounterSource::Isolated};
-    }
+    ActionCounterDamage isolatedActionCounter(const FireFacts & fire, std::int32_t, std::int32_t);
 
     // victimIndex is the last fire target, NO_UNIT without one; its hp after our shots is what it replies with.
     struct ActionHpOutcome
@@ -339,17 +282,10 @@ namespace Coordinator
         return outcome;
     }
 
-    inline ActionHpOutcome hpAfterActionOn(const ActionBundle & bundle, std::int32_t actorHpSteps, TargetHpChain & chain)
-    {
-        return hpAfterActionOn(bundle, actorHpSteps, chain, isolatedActionCounter);
-    }
+    ActionHpOutcome hpAfterActionOn(const ActionBundle & bundle, std::int32_t actorHpSteps, TargetHpChain & chain);
 
     // The per-candidate view the planner prices: the bundle alone, from each target's start-of-day hp.
-    inline ActionHpOutcome hpAfterAction(const ActionBundle & bundle, std::int32_t actorHpSteps)
-    {
-        TargetHpChain chain;
-        return hpAfterActionOn(bundle, actorHpSteps, chain);
-    }
+    ActionHpOutcome hpAfterAction(const ActionBundle & bundle, std::int32_t actorHpSteps);
 
     // The step value is the top of the real interval, so the record marks it approximate.
     constexpr double realHpAfterAction(double realHpBefore, const ActionHpOutcome & outcome)

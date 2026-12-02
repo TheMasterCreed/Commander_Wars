@@ -21,12 +21,16 @@
 #include "ai/coordinator/propertystockbuilder.h"
 #include "ai/coordinator/unifiedproduction.h"
 
+#ifdef COW_CREEDFISH_COACH
+#include <QJsonObject>
+class GameMenue;
+#endif
+
 class CoordinatedAi;
 using spCoordinatedAi = std::shared_ptr<CoordinatedAi>;
 
 namespace Coordinator
 {
-    struct MasterShadowConfig;
     struct RememberedStealthEnemy;
     class ReplyFactsBuilder;
 }
@@ -38,6 +42,55 @@ public:
     explicit CoordinatedAi(GameMap* pMap);
     ~CoordinatedAi() override = default;
 
+#ifdef COW_CREEDFISH_COACH
+    struct CoachScoreSummary
+    {
+        bool valid{false};
+        qint32 terminalClass{0};
+        Coordinator::MilliFunds worstEconomicValue{0};
+        Coordinator::MilliFunds realizedMaterial{0};
+        Coordinator::MilliFunds postReplyStock{0};
+        Coordinator::MilliFunds forwardCoverage{0};
+        Coordinator::MilliFunds enemyDenial{0};
+        Coordinator::MilliFunds ownCaptureRisk{0};
+        Coordinator::MilliFunds factoryValue{0};
+        Coordinator::MilliFunds transportValue{0};
+        qint64 geodesicProgress{0};
+    };
+    struct CoachOrder
+    {
+        qint32 executionRank{0};
+        qint32 actionIndex{Coordinator::NO_ACTION};
+        qint32 engineUnitId{Coordinator::NO_UNIT};
+        Coordinator::TilePoint origin{Coordinator::INVALID_TILE};
+        QString unitTypeId;
+        Coordinator::PlannedAction planned;
+        bool isNoOpWait{false};
+        double combatActorHpAfter{-1.0};
+        double combatTargetHpAfter{-1.0};
+    };
+    struct CoachPlanSnapshot
+    {
+        bool valid{false};
+        qint32 day{0};
+        qint32 playerId{Coordinator::NO_OWNER};
+        qint32 horizon{0};
+        qint32 capturePointsToCapture{0};
+        qint32 funds{0};
+        quint32 turnLuckNonce{0};
+        CoachScoreSummary baseline;
+        CoachScoreSummary selected;
+        std::vector<CoachOrder> orders;
+        Coordinator::ProductionPlan productionPlan;
+        std::vector<Coordinator::TilePoint> openProductionSites;
+        bool productionValid{false};
+        Coordinator::MilliFunds nextTurnIncome{0};
+    };
+    CoachPlanSnapshot computeCoachSnapshot(GameMenue* pMenu, Player* pPlayer, bool includeProduction);
+    spGameAction buildCoachActionForOrder(GameMenue* pMenu, Player* pPlayer, const Coordinator::PlannedAction & planned);
+    spGameAction buildCoachBuildAction(Player* pPlayer, const Coordinator::ProductionBuildOrder & order);
+#endif
+
 #ifdef COW_COORDINATED_REFINEMENT_TESTING
     std::uint64_t testPlanSequence() const
     {
@@ -46,32 +99,12 @@ public:
 
     bool testTierAuditEnabled() const
     {
-        return m_testTierAuditMode == Coordinator::SequentialTierAuditMode::Full;
-    }
-
-    void setStockControlTestHold(bool held)
-    {
-        m_testStockControlHeld = held;
-    }
-
-    void setRefinementTestControls(std::int64_t workLimit, std::shared_ptr<Coordinator::RelativeStockObserver> observer,
-                                  Coordinator::RelativeStockSchedule schedule = Coordinator::RelativeStockSchedule::Current,
-                                  qint32 scheduleDay = -1,
-                                  Coordinator::SequentialTierAuditMode tierAudit = Coordinator::SequentialTierAuditMode::Full)
-    {
-        m_testRefinementWorkLimit = workLimit < 0 ? Coordinator::DEFAULT_RELATIVE_STOCK_WORK_LIMIT : workLimit;
-        m_testRefinementObserver = std::move(observer);
-        m_testRefinementSchedule = schedule;
-        m_testRefinementScheduleDay = scheduleDay;
-        m_testTierAuditMode = tierAudit;
+        return true;
     }
 #endif
 
 public slots:
     void process() override;
-
-signals:
-    void sigStockControlStopped(const QString & reason);
 
 private:
     static constexpr qint32 UNBUILT_DAY = -1;
@@ -80,12 +113,7 @@ private:
     void buildFactLayers();
     void ensureTurnPlan();
     void buildTurnPlan();
-    void stopStockControl(const Coordinator::MasterShadowConfig & config, const QString & reason);
-    bool playStockControlAvailable() const;
     bool localSessionMenu() const;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-    void stopStockReference(const QString & reason);
-#endif
     Unit* plannableUnit(const Coordinator::KnownUnit & known, bool changesHeadquartersRoute = false) const;
     std::vector<Coordinator::KnownUnitLink> linkKnownUnits(
         const Coordinator::BattlefieldKnowledge & knowledge) const;
@@ -110,8 +138,6 @@ private:
     void failPlannedAction(qint32 actionIndex);
     bool replanFailedAction(qint32 actionIndex);
     void recordCaptureDecisions(const Coordinator::AssignmentInput & input);
-    void recordProductionBlocks(
-        const Coordinator::AssignmentInput & input);
     const Coordinator::AssignmentResult::Selection* selectionForAction(
         qint32 actionIndex) const;
     bool useBuildingActions(spQmlVectorBuilding & pBuildings, spQmlVectorUnit & pUnits) override;
@@ -210,17 +236,9 @@ private:
     std::int64_t m_factLayersNanos{0};
     std::int64_t m_propertyStockBuildNanos{0};
     std::int64_t m_coPowerCheckNanos{0};
-    // Subtracted from planningCallNanos so the measure-only audit never counts as planning time.
-    std::int64_t m_captureDangerAuditNanos{0};
-    std::int64_t m_replyPassNanos{0};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-    std::int64_t m_testRefinementWorkLimit{Coordinator::DEFAULT_RELATIVE_STOCK_WORK_LIMIT};
-    std::shared_ptr<Coordinator::RelativeStockObserver> m_testRefinementObserver;
-    Coordinator::RelativeStockSchedule m_testRefinementSchedule{Coordinator::RelativeStockSchedule::Current};
-    qint32 m_testRefinementScheduleDay{-1};
-    Coordinator::SequentialTierAuditMode m_testTierAuditMode{Coordinator::SequentialTierAuditMode::Full};
-    bool m_testStockControlHeld{false};
-    bool m_testStockReferenceStopped{false};
+#ifdef COW_CREEDFISH_COACH
+    bool m_coachQuietMode{false};
+    QJsonObject m_lastCoachEvidence;
 #endif
 };
 

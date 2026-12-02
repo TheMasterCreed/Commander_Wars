@@ -191,6 +191,19 @@ namespace
         expect(sawReachablePair, "random grid contains reachable pairs");
     }
 
+    void testCaptureRouteBlockers()
+    {
+        const auto terrain = uniformGrid(3, 2, PLAIN_COST);
+        const std::vector<TilePoint> targets{{1, 0}, {2, 0}};
+        Coordinator::ActivationField field;
+        field.build(terrain.withBlockedTiles({{1, 0}}), {0, 0}, 2, Coordinator::UNBOUNDED_ACTIVATIONS, targets);
+        expect(field.activations(1, 0) == UNREACHABLE, "enemy occupant prevents arrival");
+        expect(field.activations(2, 0) == 2, "detour requires two activations");
+        field.build(terrain.withBlockedTiles({{1, 0}, {1, 1}}), {0, 0}, 2, Coordinator::UNBOUNDED_ACTIVATIONS, targets);
+        expect(field.activations(2, 0) == UNREACHABLE, "blocked corridor prevents booking beyond it");
+        expect(terrain.withBlockedTiles({}) == terrain, "empty overlay preserves terrain");
+    }
+
     void testArrivalSpentInsideActivation()
     {
         constexpr std::int32_t LENGTH = 8;
@@ -218,6 +231,35 @@ namespace
         }
         expect(field.spent(LENGTH + 1, 0) == UNREACHABLE, "a tile without a label has no spent value");
     }
+    void testBoundedDistanceAndZeroCostTracking()
+    {
+        constexpr std::int32_t BOUNDED_WIDTH = 5;
+        constexpr std::int32_t BOUNDED_HEIGHT = 1;
+        constexpr std::int32_t DISTANCE_CAP = 2;
+        MobilityCostGrid grid = uniformGrid(BOUNDED_WIDTH, BOUNDED_HEIGHT, PLAIN_COST);
+        expect(!grid.hasZeroCost(), "positive grid reports no zero cost tiles");
+        const DistanceField unbounded = DistanceField::build(grid, {{0, 0}}, FieldExpansion::FromSources);
+        const DistanceField bounded = DistanceField::build(grid, {{0, 0}}, FieldExpansion::FromSources, DISTANCE_CAP);
+        expect(bounded.distance(0, 0) == 0 && bounded.distance(1, 0) == 1 && bounded.distance(2, 0) == DISTANCE_CAP,
+               "bounded field matches unbounded distances up to the cap");
+        expect(bounded.distance(3, 0) == UNREACHABLE && unbounded.distance(3, 0) == 3,
+               "bounded field stops expanding beyond the cap");
+        const DistanceField zeroCap = DistanceField::build(grid, {{0, 0}}, FieldExpansion::FromSources, 0);
+        expect(zeroCap.distance(0, 0) == 0 && zeroCap.distance(1, 0) == UNREACHABLE,
+               "zero cap without zero cost edges marks only sources");
+
+        grid.setTileCost(1, 0, 0);
+        expect(grid.hasZeroCost(), "setting a zero cost tile updates zero cost tracking");
+        const DistanceField zeroEdge = DistanceField::build(grid, {{0, 0}}, FieldExpansion::FromSources, 0);
+        expect(zeroEdge.distance(1, 0) == 0 && zeroEdge.distance(2, 0) == UNREACHABLE,
+               "zero cap still traverses zero cost edges");
+        const MobilityCostGrid blocked = grid.withBlockedTiles({{1, 0}});
+        expect(!blocked.hasZeroCost(), "blocking the only zero cost tile clears zero cost tracking");
+        grid.setTileCost(1, 0, PLAIN_COST);
+        expect(!grid.hasZeroCost(), "overwriting zero cost back to positive restores clean state");
+        expect(grid == uniformGrid(BOUNDED_WIDTH, BOUNDED_HEIGHT, PLAIN_COST),
+               "zero cost tracking stays consistent with grid equality");
+    }
 }
 
 int main()
@@ -230,6 +272,8 @@ int main()
     testMultiSourceAndSourceHygiene();
     testGridEquality();
     testReversalIdentity();
+    testCaptureRouteBlockers();
     testArrivalSpentInsideActivation();
+    testBoundedDistanceAndZeroCostTracking();
     return failures == 0 ? 0 : 1;
 }

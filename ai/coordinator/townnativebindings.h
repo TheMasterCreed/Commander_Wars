@@ -1,6 +1,7 @@
 #pragma once
 
-#include "ai/coordinator/productionforecast.h"
+#include "ai/coordinator/capturedanger.h"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -8,6 +9,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 namespace Coordinator
 {
@@ -28,8 +30,6 @@ namespace Coordinator
         }
     };
 
-    // The owner can inspect resident values without invoking any native rule.
-    // Ordinary function copies retain the original by-value cache semantics.
     template<class Key, class Value, class Return, class... Arguments>
     struct TownNativeMemo
     {
@@ -67,34 +67,5 @@ namespace Coordinator
     struct TownStockDefense : TownNativeMemo<TownStockKey,TerrainDefenseRule,TerrainDefenseRule,int,TilePoint>
     {
         std::shared_ptr<const TownDefenseGrid> grid;
-    };
-    using TownPaidStockKey=std::tuple<int,QString,int,int,int,int>;
-    using TownPaidPairKey=std::tuple<int,QString,QString,int,int,int>;
-    using TownPaidStock=TownNativeMemo<TownPaidStockKey,ProductionForecastBoard::StockPairPowers,
-        std::optional<ProductionForecastBoard::StockPairPowers>,const FundedCaptureGun&,int,int>;
-    using TownPaidPair=TownNativeMemo<TownPaidPairKey,std::array<double,2>,std::array<double,2>,
-        const FundedCaptureGun&,const FundedCaptureGun&,int>;
-    using TownContactKey=std::pair<NativeContactPiece,NativeContactPiece>;
-    inline constexpr int townNativeContactTariff=8;
-    struct TownContactBinding
-    {
-        using Values=NativeContactDamage;
-        using Keys=TownContactKey;
-        template<class V> using RebindMap=std::map<TownContactKey,V>;
-        using Map=std::map<TownContactKey,NativeContactDamage>;
-        std::shared_ptr<const Map> cached;
-        std::function<std::optional<NativeContactDamage>(const NativeContactPiece&,const NativeContactPiece&,std::int64_t&)> invoke;
-        std::optional<NativeContactDamage> operator()(const NativeContactPiece &a,const NativeContactPiece &b,std::int64_t &work) const
-        { return invoke(a,b,work); }
-    };
-    struct TownWalkBinding
-    {
-        std::vector<int> through;
-        bool operator()(int actor,int tick,std::int64_t &work) const
-        {
-            if(work<1)return false;
-            --work;
-            return actor>=0 && actor<int(through.size()) && tick>=0 && tick<=through[actor];
-        }
     };
 }

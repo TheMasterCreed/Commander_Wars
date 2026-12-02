@@ -2815,8 +2815,14 @@ namespace Coordinator
         }
         // Track rows committed to a partial capture on another tile so they do not double-count reaching a factory.
         std::vector<std::int32_t> partialCaptureNode(rowCount, NO_SEQUENTIAL_NODE);
+        std::vector<std::uint8_t> rowInKey(rowCount, 0);
         for (const CanonicalPlanActionKey & action : key)
         {
+            const auto rIdx = static_cast<std::size_t>(action.row());
+            if (rIdx < rowCount)
+            {
+                rowInKey[rIdx] = 1;
+            }
             if (!action.captures() || action.destroyed())
             {
                 continue;
@@ -2834,7 +2840,27 @@ namespace Coordinator
             const std::int32_t node = m_nodeOfSlot[static_cast<std::size_t>(slot)];
             if (node != NO_SEQUENTIAL_NODE)
             {
-                partialCaptureNode[static_cast<std::size_t>(action.row())] = node;
+                partialCaptureNode[rIdx] = node;
+            }
+        }
+        // Preserve already-moved mid-turn cappers' in-progress partial captures absent from key.
+        for (std::size_t r = 0; r < rowCount && r < m_field->m_ours.rows.size(); ++r)
+        {
+            if (rowInKey[r] != 0)
+            {
+                continue;
+            }
+            const PropertyStockRow & row = m_field->m_ours.rows[r];
+            const std::int32_t slot = m_field->columnSlotAt(row.tile);
+            if (slot == NO_STOCK_COLUMN || static_cast<std::size_t>(slot) >= m_nodeOfSlot.size())
+            {
+                continue;
+            }
+            const std::int32_t node = m_nodeOfSlot[static_cast<std::size_t>(slot)];
+            if (node != NO_SEQUENTIAL_NODE && !capturedNodes[static_cast<std::size_t>(node)] &&
+                m_field->carriedFor(row, slot) > 0)
+            {
+                partialCaptureNode[r] = node;
             }
         }
         std::vector<std::pair<std::int32_t, std::int32_t>> activeFactories;

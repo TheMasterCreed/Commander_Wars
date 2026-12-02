@@ -3,7 +3,6 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
-#include "ai/coordinator/masterassignmentshadow.h"
 #include "game/gameaction.h"
 #endif
 
@@ -357,7 +356,7 @@ bool pinPrivateReplaySeed(const QFileInfo & save)
     const QString active = Settings::getInstance()->getUserPath();
     QString requested;
     if (!app->getNoUi() || !app->getParser().getUserPath(requested) ||
-        !Coordinator::isolatedMasterTrialPath(QCoreApplication::applicationDirPath(), requested, active) ||
+        (QFileInfo(requested).canonicalFilePath().isEmpty() || QFileInfo(requested).canonicalFilePath() == QFileInfo(QCoreApplication::applicationDirPath()).canonicalFilePath() || QFileInfo(requested).canonicalFilePath() != QFileInfo(active).canonicalFilePath()) ||
         save.fileName() != QStringLiteral("checkpoint.sav") || save.isSymLink() ||
         save.canonicalPath() != QFileInfo(active).canonicalFilePath())
         return false;

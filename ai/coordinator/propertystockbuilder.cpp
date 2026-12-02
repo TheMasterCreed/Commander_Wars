@@ -177,6 +177,22 @@ namespace
         return tiles;
     }
 
+    // Already-moved friendly units stay fixed through the enemy reply turn, so they block enemy capper routes mid-turn.
+    std::vector<Coordinator::TilePoint> movedOwnRouteBlockers(const Coordinator::BattlefieldKnowledge & knowledge)
+    {
+        using namespace Coordinator;
+        std::vector<TilePoint> tiles;
+        for (const KnownUnit & unit : knowledge.units())
+        {
+            if (unit.carrier == KnownUnit::NO_CARRIER && unit.hpRounded > 0 && unit.hasMoved &&
+                sideOf(knowledge.relation(unit.ownerId)) == Side::Ours)
+            {
+                tiles.push_back({unit.x, unit.y});
+            }
+        }
+        return tiles;
+    }
+
     std::size_t stockGridSlot(std::vector<Coordinator::MobilityCostGrid> & grids,
                               const Coordinator::MobilityCostGrid & grid)
     {
@@ -3088,7 +3104,9 @@ namespace Coordinator
         }
         field.m_ownedBaseline = ownedBaseline(holdings, horizonTurns);
         const auto blockers = captureRouteBlockers(knowledge);
+        const auto ownMovedBlockers = movedOwnRouteBlockers(knowledge);
         std::vector<BlockedStockGrid> overlays;
+        std::vector<BlockedStockGrid> enemyOverlays;
         std::unordered_map<const MobilityCostGrid*, std::size_t> unblockedPtrCache;
         const std::vector<KnownUnit> & units = knowledge.units();
         for (std::size_t index = 0; index < units.size(); ++index)
@@ -3112,9 +3130,19 @@ namespace Coordinator
                 continue;
             }
             const MobilityCostGrid & grid = mobility.grid(map, *pOwner, known.unitId);
-            const auto gridSlot = side == Side::Ours && !known.ignoresUnitCollision && !blockers.empty()
-                ? blockedStockGridSlot(field.m_grids, overlays, grid, blockers)
-                : unblockedStockGridSlot(field.m_grids, unblockedPtrCache, grid);
+            std::size_t gridSlot = 0;
+            if (side == Side::Ours && !known.ignoresUnitCollision && !blockers.empty())
+            {
+                gridSlot = blockedStockGridSlot(field.m_grids, overlays, grid, blockers);
+            }
+            else if (side == Side::Theirs && !known.ignoresUnitCollision && !ownMovedBlockers.empty())
+            {
+                gridSlot = blockedStockGridSlot(field.m_grids, enemyOverlays, grid, ownMovedBlockers);
+            }
+            else
+            {
+                gridSlot = unblockedStockGridSlot(field.m_grids, unblockedPtrCache, grid);
+            }
             const PropertyStockRow row{
                 .knowledgeIndex = static_cast<std::int32_t>(index),
                 .gridIdentity = static_cast<std::int32_t>(gridSlot),

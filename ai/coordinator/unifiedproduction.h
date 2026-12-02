@@ -26,14 +26,11 @@ namespace Coordinator
     inline constexpr double UNIFIED_PROD_HP_PERCENT_PER_STEP = 10.0;
     inline constexpr double UNIFIED_PROD_PERCENT_SCALE = 100.0;
     inline constexpr std::int32_t UNIFIED_PROD_DEFAULT_HORIZON = 10;
-    inline constexpr std::int32_t UNIFIED_PROD_MIN_POST_CAP_TURNS = 4;
     inline constexpr std::int32_t UNIFIED_PROD_MAX_MAP_HORIZON = 18;
     inline constexpr std::int32_t UNIFIED_PROD_DEFAULT_CAP_POINTS = 20;
     inline constexpr std::size_t UNIFIED_PROD_EXACT_SITE_LIMIT = 4;
     inline constexpr std::size_t UNIFIED_PROD_EXHAUSTIVE_SITE_LIMIT = 3;
     inline constexpr std::size_t UNIFIED_PROD_EXHAUSTIVE_PLAN_LIMIT = 128;
-    inline constexpr std::size_t UNIFIED_PROD_PARETO_PER_SITE = 6;
-    inline constexpr int UNIFIED_PROD_GREEDY_SWAP_PASSES = 2;
     inline constexpr double UNIFIED_PROD_COVERAGE_CACHE_SCALE = 1000.0;
     inline constexpr std::int32_t UNIFIED_PROD_UNREACHABLE_TURNS = 1000000;
     inline constexpr std::int32_t UNIFIED_PROD_DEFAULT_SITE_DEFENSE_STARS = 3;
@@ -42,7 +39,9 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_PROD_FUTURE_WAVES = 1;
     inline constexpr std::int32_t UNIFIED_PROD_OPEN_ADJACENT_SLOTS = 4;
     inline constexpr std::int32_t UNIFIED_PROD_REPAIR_STEPS = 2;
-    inline constexpr std::size_t UNIFIED_PROD_MAX_FRONT_COMPONENTS = 8;
+    inline constexpr std::int32_t UNIFIED_PROD_SILO_RADIUS = 2;
+    inline constexpr std::int32_t UNIFIED_PROD_SILO_DAMAGE_STEPS = 3;
+    inline constexpr double UNIFIED_PROD_SILO_MIN_SURVIVE_HP = 0.1;
 
     struct ProductionUnitTemplate
     {
@@ -166,6 +165,8 @@ namespace Coordinator
         std::int32_t defensiveBonus{0};
         std::int32_t powerChargeBonus{0};
         MilliFunds hqEliminationValue{0};
+        MilliFunds oneShotStrategicSwing{0};
+        bool singleTurnStepActivate{false};
         std::int32_t enemyCapperTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
     };
 
@@ -218,6 +219,7 @@ namespace Coordinator
         TilePoint tile{INVALID_TILE};
         MilliFunds captureLoss{0};
         bool isHq{false};
+        MilliFunds income{0};
     };
 
     struct ProductionFriendlyCombatUnit
@@ -320,8 +322,13 @@ namespace Coordinator
         std::map<std::tuple<std::int32_t, std::int32_t, int>, EnemySiteCounterThreat> enemySiteCounters;
         // Exact per-turn denial value (MilliFunds) when a surviving friendly unit blocks an enemy production site.
         std::map<std::pair<std::int32_t, std::int32_t>, MilliFunds> enemySiteBlockValue;
-        // Exact per-horizon loss (MilliFunds) when an enemy captures our own Com Tower, Power Plant, or production site.
+        // Exact per-horizon loss (MilliFunds) when an enemy captures our own HQ, allied site, or victory-rule property.
         std::map<std::pair<std::int32_t, std::int32_t>, MilliFunds> ownStrategicLoss;
+        // Total offensive + defensive + powerCharge/2 aura bonus (%) on owned buildings for FutureArmy(tau) mirror valuation.
+        std::map<std::pair<std::int32_t, std::int32_t>, std::int32_t> ownStrategicAuraBonusPct;
+        // Projected deployed combat capital by turn tau = 0..H-1 (1:1 symmetric for aura/strike valuation).
+        std::vector<MilliFunds> futureCombatCapByTurn;
+        std::vector<MilliFunds> enemyFutureCombatCapByTurn;
     };
 
     struct ProductionBuildOrder
@@ -530,9 +537,15 @@ namespace Coordinator
         MilliFunds enemySiteBlockDenial(TilePoint enemySite) const;
 
         // Exact strategic loss if an enemy captures our own Com Tower, Power Plant, Factory, Airport, or Port.
+        MilliFunds ownStrategicCaptureLoss(TilePoint ownTile, std::int32_t captureTurn, std::int32_t horizon) const;
         MilliFunds ownStrategicCaptureLoss(TilePoint ownTile, std::int32_t horizon) const;
 
+        // Exact multi-wave marginal production loss from losing an owned Factory, Airport, or Port at captureTurn.
+        MilliFunds ownSiteProductionLoss(TilePoint ownTile, std::int32_t captureTurn, std::int32_t horizon) const;
+
         // Exact strategic denial credit when interrupting an enemy capper on a Com Tower, Power Plant, or production site.
+        MilliFunds enemyCaptureInterruptStrategicValue(TilePoint tile, std::int32_t baseTurn,
+                                                       std::int32_t delayTurns, std::int32_t horizon) const;
         MilliFunds enemyCaptureInterruptStrategicValue(TilePoint tile, std::int32_t delayTurns,
                                                        std::int32_t horizon) const;
 
@@ -943,7 +956,7 @@ namespace Coordinator
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                 std::span<const double> coverage,
-                                                std::vector<std::int32_t> claimedTurns,
+                                                const std::vector<std::int32_t> & claimedTurns,
                                                 MilliFunds friendlyDirectCapital,
                                                 std::int32_t friendlyDirectVehicles,
                                                 std::int32_t friendlyCombatCount,
@@ -980,7 +993,7 @@ namespace Coordinator
             NavalState naval;
             std::int32_t combatTransportSlots{0};
             DynamicBitMask rescuedFuelMask;
-            std::array<MilliFunds, UNIFIED_PROD_MAX_FRONT_COMPONENTS> frontBoughtCap{};
+            std::vector<MilliFunds> frontBoughtCap;
             std::int32_t boughtCapperTransportSlots{0};
             DynamicBitMask absorbedE0StrikerMask;
             std::int32_t boughtTotalCapperTransportSlots{0};
@@ -1001,7 +1014,7 @@ namespace Coordinator
             NavalState naval;
             std::int32_t combatTransportSlots{0};
             DynamicBitMask rescuedFuelMask;
-            std::array<MilliFunds, UNIFIED_PROD_MAX_FRONT_COMPONENTS> frontBoughtCap{};
+            std::vector<MilliFunds> frontBoughtCap;
             std::int32_t boughtCapperTransportSlots{0};
             DynamicBitMask absorbedE0StrikerMask;
             std::int32_t boughtTotalCapperTransportSlots{0};
@@ -1028,7 +1041,7 @@ namespace Coordinator
         struct IncrementalDirtyFlags
         {
             DynamicBitMask covOrStopChangedMask;
-            std::uint8_t frontCapChangedMask{0};
+            DynamicBitMask frontCapChangedMask;
             bool claimsChanged{false};
             bool directCapChanged{false};
             bool directVehChanged{false};
@@ -1088,6 +1101,23 @@ namespace Coordinator
             std::uint8_t validMask{0};
         };
 
+        MilliFunds auraCaptureSideValue(MilliFunds liveCap, const std::vector<MilliFunds> & futureByTurn,
+                                        double bonusFrac, std::int32_t startTurn, std::int32_t horizon) const;
+
+        void rebuildFerryPropStreamTable(std::int32_t ferryH) const;
+
+        std::pair<std::int32_t, TilePoint> findBestEnemyApproachSquare(
+            TilePoint origin, TilePoint enemyTile, const ProductionUnitTemplate & tmpl,
+            const std::vector<std::int32_t> & fwd, const std::vector<std::int32_t> * tsPtr,
+            bool originEnterable, std::int32_t minR, std::int32_t maxR,
+            bool hasSpatialRange, std::int32_t scanMaxR) const;
+
+        void populateScalarDirtyFlags(const GreedyScalarSnapshot & before, const GreedyTurnOutcome & after,
+                                      IncrementalDirtyFlags & d) const;
+
+        bool canStageCapperFerryBase(int siteIdx, int tmplIdx, const GreedyTurnOutcome & st,
+                                     const CandidateScore & sc, std::int32_t additionalCappers) const;
+
         IncrementalDirtyFlags computeDirtyFlags(const GreedyScalarSnapshot & before,
                                                 const GreedyTurnOutcome & after,
                                                 const CandidateScore & sc) const;
@@ -1132,7 +1162,8 @@ namespace Coordinator
                                                    const DynamicBitMask & rescuedFuelMask = {},
                                                    std::int32_t boughtCombatTransportSlots = 0,
                                                    const DynamicBitMask & boughtCombatTrSiteMask = {},
-                                                   const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
+                                                   const DynamicBitMask & usedLiveCapperTrSlotMask = {},
+                                                   bool exactIfSmall = false) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,

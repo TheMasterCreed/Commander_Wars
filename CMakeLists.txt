@@ -20,7 +20,6 @@ endif()
 
 # Find includes in corresponding build directories
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
-include(ai/coordinator/guardednativecode.cmake)
 
 # set tool chain info
 set(CMAKE_CXX_STANDARD 20)
@@ -45,7 +44,7 @@ option(ENABLE_UBSAN "Enable Undefined Behavior Sanitizer (Linux/GCC only)" OFF)
 option(ENABLE_ASAN "Enable Address Sanitizer for memory leak detection (Linux/GCC only)" OFF)
 option(ENABLE_VALGRIND "Enable Valgrind instrumentation for memory debugging (Linux/GCC only)" OFF)
 option(BUILD_TESTING "Builds the game as test variant" OFF)
-option(MASTERASSIGNMENTTRIAL "Enables explicit isolated playable stock-control trials" OFF)
+option(COW_CREEDFISH_COACH "Enable dev-only offline Creedfish Coach overlay and telemetry" OFF)
 option(SCRIPTSOURCESUPPORT "Exposes script function source text to JS. Needs the QtQml private headers and is disabled when they are missing" ON)
 
 set(UPDATE_FILE "Commander_Wars-Win10_x64"  CACHE STRING "UPDATE File")
@@ -239,11 +238,14 @@ qt_add_executable(${PROJECT_NAME} MANUAL_FINALIZATION
     ${WIN_ICON}
 )
 
-if (MASTERASSIGNMENTTRIAL)
-    if (NOT BUILD_TESTING OR NOT GRAPHICSUPPORT OR NOT AUDIOSUPPORT)
-        message(FATAL_ERROR "MASTERASSIGNMENTTRIAL requires BUILD_TESTING, GRAPHICSUPPORT and AUDIOSUPPORT")
-    endif()
-    target_compile_definitions(${PROJECT_NAME} PRIVATE COW_MASTER_ASSIGNMENT_PLAYABLE_TRIAL)
+if (COW_CREEDFISH_COACH)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE COW_CREEDFISH_COACH)
+    target_sources(${PROJECT_NAME} PRIVATE
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoach.h
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoach.cpp
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoachdiag.h
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoachdiag.cpp
+    )
 endif()
 
 if (BUILD_TESTING)
@@ -342,13 +344,43 @@ if (BUILD_TESTING)
     )
     cow_set_arena_test_path(CoordinatorAiOwnershipScheduleTests)
 
+    set(COORDINATOR_AI_TEST_CORE_SRCS
+        ai/coordinator/bundleassignmentcore.cpp
+        ai/coordinator/turnplan.cpp
+        ai/coordinator/replypassevaluation.cpp
+        ai/coordinator/ownactionmeasurement.cpp
+        ai/coordinator/capturedangerdecisions.cpp
+        ai/coordinator/capturedanger.cpp
+        ai/coordinator/combatforecast.cpp
+        ai/coordinator/mobilityfield.cpp
+        ai/coordinator/propertystocksequential.cpp
+        ai/coordinator/packingdualcertificate.cpp
+        ai/coordinator/sequentialthreshold.cpp
+        ai/coordinator/sequentialpackingcertificate.cpp
+        ai/coordinator/replypass.cpp
+        ai/coordinator/propertystockpricing.cpp
+        ai/coordinator/unifiedproduction.cpp
+        ai/coordinator/unifiedteamvalue.cpp
+        ai/coordinator/unifiedteamsearch.cpp
+        ai/coordinator/masterplanhandoff.cpp
+        ai/coordinator/masterassignmentproblem.cpp
+        ai/coordinator/masterassignmentfuture.cpp
+        ai/coordinator/masterplanpricing.cpp
+    )
+    add_library(CoordinatorAiTestCore STATIC ${COORDINATOR_AI_TEST_CORE_SRCS})
+    target_compile_definitions(CoordinatorAiTestCore PUBLIC COW_COORDINATED_REFINEMENT_TESTING)
+    target_compile_options(CoordinatorAiTestCore PUBLIC -g1)
+    target_include_directories(CoordinatorAiTestCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(CoordinatorAiTestCore PUBLIC Qt6::Core)
+    set_target_properties(CoordinatorAiTestCore PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+
     add_executable(CoordinatorAiTurnPlanTests
         tests/coordinator_ai/turnplantests.cpp
     )
     target_include_directories(CoordinatorAiTurnPlanTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
-    target_link_libraries(CoordinatorAiTurnPlanTests PRIVATE Qt6::Core)
+    target_link_libraries(CoordinatorAiTurnPlanTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiTurnPlanTests PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -366,7 +398,7 @@ if (BUILD_TESTING)
     target_include_directories(CoordinatorAiBundleValuationTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
-    target_link_libraries(CoordinatorAiBundleValuationTests PRIVATE Qt6::Core)
+    target_link_libraries(CoordinatorAiBundleValuationTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiBundleValuationTests PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -384,7 +416,7 @@ if (BUILD_TESTING)
     target_include_directories(CoordinatorAiBundleBuilderTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
-    target_link_libraries(CoordinatorAiBundleBuilderTests PRIVATE Qt6::Core)
+    target_link_libraries(CoordinatorAiBundleBuilderTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiBundleBuilderTests PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -396,337 +428,37 @@ if (BUILD_TESTING)
     )
     cow_set_arena_test_path(CoordinatorAiBundleBuilderTests)
 
-    add_executable(CoordinatorAiBundleAssignmentTests
-        tests/coordinator_ai/bundleassignmenttests.cpp
-    )
-    target_include_directories(CoordinatorAiBundleAssignmentTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(CoordinatorAiBundleAssignmentTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiBundleAssignmentTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiBundleAssignmentTests
-        COMMAND CoordinatorAiBundleAssignmentTests
-    )
-    cow_set_arena_test_path(CoordinatorAiBundleAssignmentTests)
-
-    add_executable(CoordinatorAiMasterAssignmentProblemTests
-        tests/coordinator_ai/masterassignmentproblemtests.cpp
-        ai/coordinator/masterassignmentproblem.cpp
-    )
-    target_include_directories(CoordinatorAiMasterAssignmentProblemTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiMasterAssignmentProblemTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiMasterAssignmentProblemTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiMasterAssignmentProblemTests COMMAND CoordinatorAiMasterAssignmentProblemTests)
-    cow_set_arena_test_path(CoordinatorAiMasterAssignmentProblemTests)
-
     add_executable(CoordinatorAiReplyPassTests
         tests/coordinator_ai/replypasstests.cpp
         tests/coordinator_ai/propertystockdiagnosticfixture.h
-        ai/coordinator/replypass.cpp
-        ai/coordinator/masterassignmentproblem.cpp
-        ai/coordinator/propertystockpricing.cpp
-        ai/coordinator/masterassignmentfuture.cpp
-        ai/coordinator/masterplanpricing.cpp
-        ai/coordinator/unifiedproduction.cpp
-        ai/coordinator/unifiedteamvalue.cpp
-        ai/coordinator/unifiedteamsearch.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard01.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard02.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard03.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard04.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard05.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard06.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard07.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard08.cpp
+        tests/coordinator_ai/unifiedteamvalue_shard09.cpp
+        tests/coordinator_ai/v422regression_shard01.cpp
+        tests/coordinator_ai/v422regression_shard02.cpp
+        tests/coordinator_ai/v422regression_shard03.cpp
+        tests/coordinator_ai/v422regression_shard04.cpp
+        tests/coordinator_ai/v422regression_shard05.cpp
+        tests/coordinator_ai/v422regression_shard06.cpp
+        tests/coordinator_ai/v422regression_shard07.cpp
+        tests/coordinator_ai/v422regression_shard08.cpp
+        tests/coordinator_ai/v422regression_shard09.cpp
+        tests/coordinator_ai/v422regression_shard10.cpp
+        tests/coordinator_ai/v422regression_shard11.cpp
+        tests/coordinator_ai/v422regression_shard12.cpp
     )
     target_compile_definitions(CoordinatorAiReplyPassTests PRIVATE COW_COORDINATED_REFINEMENT_TESTING)
     target_include_directories(CoordinatorAiReplyPassTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiReplyPassTests PRIVATE Qt6::Core)
+    target_link_libraries(CoordinatorAiReplyPassTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiReplyPassTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
     add_test(NAME CoordinatorAiReplyPassTests COMMAND CoordinatorAiReplyPassTests)
     cow_set_arena_test_path(CoordinatorAiReplyPassTests)
-
-    add_executable(CoordinatorAiReplyPassRecordTests
-        tests/coordinator_ai/replypassrecordtests.cpp
-        ai/coordinator/replypassrecord.cpp
-        ai/coordinator/replypass.cpp
-        ai/coordinator/masterassignmentproblem.cpp
-        ai/coordinator/propertystockpricing.cpp
-        ai/coordinator/masterassignmentfuture.cpp
-        ai/coordinator/masterplanpricing.cpp
-        ai/coordinator/unifiedproduction.cpp
-    )
-    target_compile_definitions(CoordinatorAiReplyPassRecordTests PRIVATE COW_COORDINATED_REFINEMENT_TESTING)
-    target_include_directories(CoordinatorAiReplyPassRecordTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiReplyPassRecordTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiReplyPassRecordTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiReplyPassRecordTests COMMAND CoordinatorAiReplyPassRecordTests)
-    cow_set_arena_test_path(CoordinatorAiReplyPassRecordTests)
-
-    set(MASTER_ASSIGNMENT_ORACLE_SRCS
-        tests/coordinator_ai/masterassignmentoracle.cpp
-        tests/coordinator_ai/masterassignmentreference.cpp
-        tests/coordinator_ai/masterassignmentoraclestock.cpp
-        tests/coordinator_ai/masterassignmentoraclejson.cpp
-    )
-    add_executable(CoordinatorAiMasterAssignmentOracleTests
-        tests/coordinator_ai/masterassignmentoracletests.cpp
-        ai/coordinator/masterassignmentproblem.cpp
-        ${MASTER_ASSIGNMENT_ORACLE_SRCS}
-    )
-    target_include_directories(CoordinatorAiMasterAssignmentOracleTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiMasterAssignmentOracleTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiMasterAssignmentOracleTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiMasterAssignmentOracleTests COMMAND CoordinatorAiMasterAssignmentOracleTests)
-    cow_set_arena_test_path(CoordinatorAiMasterAssignmentOracleTests)
-
-    set(MASTER_ASSIGNMENT_SEARCH_SRCS
-        ai/coordinator/guardedstockrelation.cpp
-        ai/coordinator/guardedstockfamily.cpp
-        ai/coordinator/guardednativeplan.cpp
-        ai/coordinator/guardednativecalendar.cpp
-        ai/coordinator/masterguardedstock.cpp
-        ai/coordinator/masterassignmentproblem.cpp
-        ai/coordinator/masterassignmentstate.cpp
-        ai/coordinator/masterassignmentbounds.cpp
-        ai/coordinator/masterassignmentfuture.cpp
-        ai/coordinator/masterplanpricing.cpp
-        ai/coordinator/masterplanpricingadapter.cpp
-        ai/coordinator/masterassignmentevaluator.cpp
-        ai/coordinator/masterassignmentsearch.cpp
-        ai/coordinator/masterassignmenttrace.cpp
-    )
-    add_executable(CoordinatorAiMasterAssignmentBoundsTests
-        tests/coordinator_ai/masterassignmentboundstests.cpp
-        ${MASTER_ASSIGNMENT_SEARCH_SRCS}
-        ${MASTER_ASSIGNMENT_ORACLE_SRCS}
-    )
-    target_include_directories(CoordinatorAiMasterAssignmentBoundsTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiMasterAssignmentBoundsTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiMasterAssignmentBoundsTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiMasterAssignmentBoundsTests COMMAND CoordinatorAiMasterAssignmentBoundsTests)
-    cow_set_arena_test_path(CoordinatorAiMasterAssignmentBoundsTests)
-
-    add_executable(CoordinatorAiMasterAssignmentSearchTests
-        tests/coordinator_ai/masterassignmentsearchtests.cpp
-        ${MASTER_ASSIGNMENT_SEARCH_SRCS}
-        ${MASTER_ASSIGNMENT_ORACLE_SRCS}
-    )
-    target_include_directories(CoordinatorAiMasterAssignmentSearchTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiMasterAssignmentSearchTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiMasterAssignmentSearchTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiMasterAssignmentSearchTests COMMAND CoordinatorAiMasterAssignmentSearchTests)
-    cow_set_arena_test_path(CoordinatorAiMasterAssignmentSearchTests)
-
-    add_executable(CoordinatorAiMasterAssignmentIntegrationTests
-        tests/coordinator_ai/masterintegrationtests.cpp
-        tests/coordinator_ai/masterstockreferencetests.cpp
-        tests/coordinator_ai/masterstockimport.cpp
-        tests/arena/masterstockreference.cpp
-        ai/coordinator/masterassignmentcapture.cpp
-        ai/coordinator/masterassignmentshadowconfig.cpp
-        ai/coordinator/masterassignmentinstallation.cpp
-        ai/coordinator/masterplanhandoff.cpp
-        ${MASTER_ASSIGNMENT_SEARCH_SRCS}
-        ${MASTER_ASSIGNMENT_ORACLE_SRCS}
-    )
-    target_include_directories(CoordinatorAiMasterAssignmentIntegrationTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiMasterAssignmentIntegrationTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiMasterAssignmentIntegrationTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiMasterAssignmentIntegrationTests COMMAND CoordinatorAiMasterAssignmentIntegrationTests)
-    cow_set_arena_test_path(CoordinatorAiMasterAssignmentIntegrationTests)
-
-    add_executable(CoordinatorAiAssignmentValuationTests
-        tests/coordinator_ai/assignmentvaluationtests.cpp
-    )
-    target_include_directories(CoordinatorAiAssignmentValuationTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiAssignmentValuationTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiAssignmentValuationTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiAssignmentValuationTests COMMAND CoordinatorAiAssignmentValuationTests)
-    cow_set_arena_test_path(CoordinatorAiAssignmentValuationTests)
-
-    add_executable(CoordinatorAiRelativeStockComparisonTests
-        tests/coordinator_ai/relativestockcomparisontests.cpp
-    )
-    target_include_directories(CoordinatorAiRelativeStockComparisonTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(CoordinatorAiRelativeStockComparisonTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiRelativeStockComparisonTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiRelativeStockComparisonTests
-        COMMAND CoordinatorAiRelativeStockComparisonTests
-    )
-    cow_set_arena_test_path(CoordinatorAiRelativeStockComparisonTests)
-
-    add_executable(CoordinatorAiRelativeStockRefinementTests
-        tests/coordinator_ai/relativestockrefinementtests.cpp
-        tests/coordinator_ai/relativestocktestfixture.h
-    )
-    target_include_directories(CoordinatorAiRelativeStockRefinementTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_definitions(CoordinatorAiRelativeStockRefinementTests PRIVATE COW_COORDINATED_REFINEMENT_TESTING)
-    target_link_libraries(CoordinatorAiRelativeStockRefinementTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiRelativeStockRefinementTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiRelativeStockRefinementTests COMMAND CoordinatorAiRelativeStockRefinementTests)
-    cow_set_arena_test_path(CoordinatorAiRelativeStockRefinementTests)
-
-    add_executable(CoordinatorAiRelativeStockAssignmentTests
-        tests/coordinator_ai/relativestockassignmenttests.cpp
-        tests/coordinator_ai/relativestocktestfixture.h
-    )
-    target_include_directories(CoordinatorAiRelativeStockAssignmentTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(CoordinatorAiRelativeStockAssignmentTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiRelativeStockAssignmentTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiRelativeStockAssignmentTests COMMAND CoordinatorAiRelativeStockAssignmentTests)
-    cow_set_arena_test_path(CoordinatorAiRelativeStockAssignmentTests)
-
-    add_executable(CoordinatorAiSupportAuditTests
-        tests/coordinator_ai/supportaudittests.cpp
-        tests/arena/relativestocksupportaudit.h
-    )
-    target_include_directories(CoordinatorAiSupportAuditTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_definitions(CoordinatorAiSupportAuditTests PRIVATE COW_COORDINATED_REFINEMENT_TESTING)
-    target_link_libraries(CoordinatorAiSupportAuditTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiSupportAuditTests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    add_test(NAME CoordinatorAiSupportAuditTests COMMAND CoordinatorAiSupportAuditTests)
-    cow_set_arena_test_path(CoordinatorAiSupportAuditTests)
-
-    add_executable(CoordinatorAiAssignmentBoundProof
-        tests/coordinator_ai/assignmentboundproof.cpp
-    )
-    target_include_directories(CoordinatorAiAssignmentBoundProof PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(CoordinatorAiAssignmentBoundProof PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiAssignmentBoundProof PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiAssignmentBoundProof
-        COMMAND CoordinatorAiAssignmentBoundProof
-    )
-    cow_set_arena_test_path(CoordinatorAiAssignmentBoundProof)
-
-    add_executable(CoordinatorAiPropertyStockTests
-        tests/coordinator_ai/propertystocktests.cpp
-        tests/coordinator_ai/propertystockdiagnosticfixture.h
-        ai/coordinator/propertystockpricing.cpp
-        ai/coordinator/masterassignmentfuture.cpp
-        ai/coordinator/masterplanpricing.cpp
-        ai/coordinator/unifiedproduction.cpp
-    )
-    target_compile_definitions(CoordinatorAiPropertyStockTests PRIVATE COW_COORDINATED_REFINEMENT_TESTING)
-    target_include_directories(CoordinatorAiPropertyStockTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(CoordinatorAiPropertyStockTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiPropertyStockTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiPropertyStockTests
-        COMMAND CoordinatorAiPropertyStockTests
-    )
-    cow_set_arena_test_path(CoordinatorAiPropertyStockTests)
-
-    add_executable(CoordinatorAiJointPropertyTests
-        tests/coordinator_ai/jointpropertytests.cpp
-    )
-    target_include_directories(CoordinatorAiJointPropertyTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(CoordinatorAiJointPropertyTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiJointPropertyTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiJointPropertyTests
-        COMMAND CoordinatorAiJointPropertyTests
-    )
-    cow_set_arena_test_path(CoordinatorAiJointPropertyTests)
-
-    add_executable(CoordinatorAiSequentialContinuationTests
-        tests/coordinator_ai/sequentialcontinuationtests.cpp
-    )
-    target_include_directories(CoordinatorAiSequentialContinuationTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_compile_definitions(CoordinatorAiSequentialContinuationTests PRIVATE COW_COORDINATED_REFINEMENT_TESTING)
-    target_link_libraries(CoordinatorAiSequentialContinuationTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiSequentialContinuationTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiSequentialContinuationTests
-        COMMAND CoordinatorAiSequentialContinuationTests
-    )
-    cow_set_arena_test_path(CoordinatorAiSequentialContinuationTests)
-
-    add_executable(CoordinatorAiPackingCertificateTests
-        tests/coordinator_ai/packingcertificatetests.cpp
-    )
-    target_include_directories(CoordinatorAiPackingCertificateTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_compile_definitions(CoordinatorAiPackingCertificateTests PRIVATE
-        COW_COORDINATED_REFINEMENT_TESTING
-    )
-    target_link_libraries(CoordinatorAiPackingCertificateTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiPackingCertificateTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiPackingCertificateTests
-        COMMAND CoordinatorAiPackingCertificateTests
-    )
-    cow_set_arena_test_path(CoordinatorAiPackingCertificateTests)
-
-    add_executable(CoordinatorAiPackingDualTests
-        tests/coordinator_ai/packingdualtests.cpp
-    )
-    target_include_directories(CoordinatorAiPackingDualTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(CoordinatorAiPackingDualTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiPackingDualTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiPackingDualTests
-        COMMAND CoordinatorAiPackingDualTests
-    )
-    cow_set_arena_test_path(CoordinatorAiPackingDualTests)
-
-    add_executable(CoordinatorAiContinuationIntervalTests
-        tests/coordinator_ai/continuationintervaltests.cpp
-    )
-    target_include_directories(CoordinatorAiContinuationIntervalTests PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-    )
-    target_link_libraries(CoordinatorAiContinuationIntervalTests PRIVATE Qt6::Core)
-    set_target_properties(CoordinatorAiContinuationIntervalTests PROPERTIES
-        AUTOMOC OFF
-        AUTOUIC OFF
-        AUTORCC OFF
-    )
-    add_test(
-        NAME CoordinatorAiContinuationIntervalTests
-        COMMAND CoordinatorAiContinuationIntervalTests
-    )
-    cow_set_arena_test_path(CoordinatorAiContinuationIntervalTests)
 
     add_executable(CoordinatorAiPlanningTypesTests
         tests/coordinator_ai/planningtypestests.cpp
@@ -734,7 +466,7 @@ if (BUILD_TESTING)
     target_include_directories(CoordinatorAiPlanningTypesTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
-    target_link_libraries(CoordinatorAiPlanningTypesTests PRIVATE Qt6::Core)
+    target_link_libraries(CoordinatorAiPlanningTypesTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiPlanningTypesTests PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -752,6 +484,7 @@ if (BUILD_TESTING)
     target_include_directories(CoordinatorAiMobilityFieldTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
+    target_link_libraries(CoordinatorAiMobilityFieldTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiMobilityFieldTests PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -769,6 +502,7 @@ if (BUILD_TESTING)
     target_include_directories(CoordinatorAiAttackOpportunityFieldTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
+    target_link_libraries(CoordinatorAiAttackOpportunityFieldTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiAttackOpportunityFieldTests PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -786,7 +520,7 @@ if (BUILD_TESTING)
     target_include_directories(CoordinatorAiPropertyEconomicsTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
-    target_link_libraries(CoordinatorAiPropertyEconomicsTests PRIVATE Qt6::Core)
+    target_link_libraries(CoordinatorAiPropertyEconomicsTests PRIVATE CoordinatorAiTestCore Qt6::Core)
     set_target_properties(CoordinatorAiPropertyEconomicsTests PROPERTIES
         AUTOMOC OFF
         AUTOUIC OFF
@@ -898,21 +632,6 @@ if (BUILD_TESTING)
         tests/arena/arenamatchrunner.h
         tests/arena/arenaactionprefix.cpp
         tests/arena/arenaactionprefix.h
-        tests/arena/relativestockprobe.cpp
-        tests/arena/masterassignmentprobe.h
-        tests/arena/masterassignmentprobe.cpp
-        tests/arena/masterassignmentoracleprobe.cpp
-        tests/arena/masterassignmentoracleprobe.h
-        tests/arena/mastercomparisonprobe.cpp
-        tests/arena/mastercomparisonprobe.h
-        tests/arena/masterstockreference.cpp
-        tests/arena/masterstockreference.h
-        tests/arena/masterstockadmissionprobe.cpp
-        ${MASTER_ASSIGNMENT_ORACLE_SRCS}
-        tests/arena/relativestockprobe.h
-        tests/arena/relativestockreceipts.h
-        tests/arena/relativestocksupportaudit.cpp
-        tests/arena/relativestocksupportaudit.h
         tests/arena/arenatestsupport.cpp
         tests/arena/arenatestsupport.h
         tests/arena/actionseedprobe.cpp
@@ -955,6 +674,7 @@ if (BUILD_TESTING)
         target_link_options(${PROJECT_NAME} PRIVATE
             $<$<CONFIG:Debug>:-Wl,--no-keep-memory>
             $<$<CONFIG:Debug>:-Wl,--reduce-memory-overheads>
+            $<$<CONFIG:Release>:-Wl,--strip-debug>
         )
     endif()
 
@@ -980,15 +700,6 @@ if (BUILD_TESTING)
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     )
     cow_set_arena_test_path(ArenaMatchConfigTests)
-
-    if (MASTERASSIGNMENTTRIAL)
-        target_sources(${PROJECT_NAME} PRIVATE
-            tests/arena/playabletrialconfig.cpp
-            tests/arena/playabletrialconfig.h
-            tests/arena/playabletrialrunner.cpp
-            tests/arena/playabletrialrunner.h
-        )
-    endif()
 
     add_executable(ArenaMatchResultSchemaTests
         tests/arena/arenamatchresultschematests.cpp
@@ -1284,8 +995,6 @@ if (BUILD_TESTING)
     cow_add_arena_probe_test(
         ArenaFocusFireExposure tests/arena/fixtures/focus_fire_init.js 300)
     cow_add_arena_probe_test(
-        ArenaMasterStockAdmission tests/arena/fixtures/master_stock_admission_init.js 300)
-    cow_add_arena_probe_test(
         ArenaCoordinatedActionConstruction tests/arena/fixtures/action_construction_init.js 120)
     cow_add_arena_probe_test(
         ArenaCoordinatedIntegration tests/arena/fixtures/coordinated_integration_init.js 300)
@@ -1415,6 +1124,7 @@ if (BUILD_TESTING)
         target_link_options(${PROJECT_NAME} PRIVATE
             $<$<CONFIG:Debug>:-Wl,--no-keep-memory>
             $<$<CONFIG:Debug>:-Wl,--reduce-memory-overheads>
+            $<$<CONFIG:Release>:-Wl,--strip-debug>
         )
     endif()
     enable_testing()

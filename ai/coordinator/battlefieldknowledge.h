@@ -128,7 +128,16 @@ namespace Coordinator
         // NO_UNIT off map or on an empty tile; units() index otherwise
         qint32 unitIndexAt(qint32 x, qint32 y) const;
         // Player::getFieldVisible semantics: true under mist and no fog.
-        bool isVisible(qint32 x, qint32 y) const;
+        bool isVisible(qint32 x, qint32 y) const
+        {
+            if (x < 0 || y < 0 || x >= m_width || y >= m_height)
+            {
+                return false;
+            }
+            const std::size_t idx =
+                static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) + static_cast<std::size_t>(x);
+            return idx < m_visible.size() && m_visible[idx];
+        }
         GameEnums::VisionType visionType(qint32 x, qint32 y) const;
         Relation relation(qint32 ownerId) const
         {

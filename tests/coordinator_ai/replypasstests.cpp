@@ -1,15 +1,25 @@
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O1,no-var-tracking,no-var-tracking-assignments")
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include "ai/coordinator/bundleassignment.h"
+#include "ai/coordinator/combatforecast.h"
 #include "ai/coordinator/replypass.h"
+#include "ai/coordinator/replydominance.h"
 #include "tests/coordinator_ai/propertystockdiagnosticfixture.h"
+#include "tests/coordinator_ai/unifiedteamvaluetests.h"
+
+namespace V510RegressionTests { void run(void (*expect)(bool, const char *)); }
+namespace V511RegressionTests { void run(void (*expect)(bool, const char *)); }
 
 namespace
 {
@@ -642,8 +652,281 @@ namespace
     }
 }
 
+namespace
+{
+    void testFractionalReplyCounterSelection()
+    {
+        CombatTerrain terrain;
+        terrain.width=terrain.height=3;
+        std::int64_t work=50000;
+        terrain.workLeft=&work;
+        terrain.grids.emplace_back(3,3);
+        for(int y=0;y<3;++y)for(int x=0;x<3;++x)terrain.grids.front().setTileCost(x,y,1);
+        const TilePoint gun{1,1},infantry{1,2},alternative{2,1};
+        terrain.units={{infantry,true,false,false,0,3,32},{alternative,true,false,false,0,3,99},
+                       {gun,true,true,false,0,6,23}};
+        terrain.units[2].realHp=10;
+        terrain.defense=[](int,TilePoint){return TerrainDefenseRule{};};
+        terrain.ownFire=[](int,TilePoint,int,double,double,std::array<int,2>){return OwnFireReport{};};
+        auto shooter=shooterAt(infantry,2);
+        shooter.direct=true;shooter.tile=gun;shooter.firingTiles={gun};shooter.cost=toMilliFunds(7000);
+        auto first=option(0,infantry,infantry,0,{shooter},85);
+        auto second=option(1,alternative,alternative,0,{shooter},75);
+        auto contested=std::make_shared<ReplyFacts>(*first.replyFacts);
+        contested->shots[0].counterRawBase=10;
+        first.replyFacts=contested;
+        const std::array<PlanReplyAction,2> actions{{{&first,32,0},{&second,99,1}}};
+        ResolvedPlanReply setup;
+        for(const auto &a:actions)
+        {
+            setup.targets.push_back({.target={a.engineUnitId,10,toMilliFunds(1000)}});
+            setup.entries.push_back({.pFacts=a.pCandidate->replyFacts.get(),
+                .destination=a.pCandidate->bundle.destination,.shooterSlots={0}});
+        }
+        setup.startHp={{2,10}};
+        std::vector<TilePoint> locations;std::map<int,int> hp;std::map<int,double> realAfter;
+        const auto result=combatPlanReply(setup,actions,terrain,locations,hp,nullptr,&realAfter);
+        expect(result && result->reply.shots.size()==1 && result->reply.shots[0].target==0 &&
+               result->reply.shots[0].net==toMilliFunds(780) && result->reply.shots[0].counterCost==toMilliFunds(70) &&
+               realAfter.at(2)==9.9,"the same-action 1.5-HP native counter changes the best reply from 750 to 780 funds");
+        // If the target really survives at 2 HP its full counter can change the choice back.
+        contested->shots[0].rawBase=contested->shots[0].withAmmo=80;
+        const auto peer=combatPlanReply(setup,actions,terrain,locations,hp);
+        expect(peer && peer->reply.shots.size()==1 && peer->reply.shots[0].target==1 &&
+               peer->reply.shots[0].net==toMilliFunds(750),"a stronger surviving counter restores the other legal best reply");
+    }
+
+    void testProtectedSurround()
+    {
+        constexpr TilePoint center{2, 2}, protectedTile{2, 1}, cheapTile{1, 2};
+        constexpr TilePoint flank{4, 2}, east{3, 2};
+        CombatTerrain terrain;
+        terrain.width = terrain.height = 5;
+        std::int64_t work = 100000;
+        terrain.workLeft = &work;
+        terrain.grids.emplace_back(5, 5);
+        for (int y = 0; y < 5; ++y)
+            for (int x = 0; x < 5; ++x)
+                terrain.grids[0].setTileCost(x, y, 1);
+        terrain.units = {{center, true, false, false, 0, 3, 100}, {{0,2}, true, true, false, 0, 4, 101},
+                         {{0,1}, true, true, false, 0, 2, 102, true}, {{2,4}, true, true, false, 0, 1, 103, true},
+                         {{3,3}, true, true, false, 0, 1, 104, true}, {flank, true, false, false, 0, 3, 105}};
+        terrain.defense = [protectedTile](int, TilePoint tile) {
+            return TerrainDefenseRule{.stars = tile == protectedTile ? 4 : 0, .defensePerStar = 10,
+                                      .formula = CaptureDamageFormula::AdvanceWars1To3};
+        };
+        auto lead = shooterAt(center, 1);
+        lead.direct = true;
+        lead.tile = terrain.units[1].tile;
+        lead.firingTiles = {cheapTile, protectedTile};
+        auto blocker = shooterAt(flank, 4);
+        blocker.direct = true;
+        blocker.tile = terrain.units[4].tile;
+        blocker.firingTiles = {east};
+        auto exposed = option(0, center, center, 0, {lead}, SIX_STEP_BASE);
+        auto facts = std::make_shared<ReplyFacts>(*exposed.replyFacts);
+        facts->shots[0].counterRawBase = 55;
+        exposed.replyFacts = facts;
+        auto adjacent = option(5, flank, flank, 0, {blocker}, THREE_STEP_BASE);
+        const std::array<PlanReplyAction, 2> actions{{{&exposed, 100, 0}, {&adjacent, 105, 1}}};
+        ResolvedPlanReply setup;
+        for (const auto &action : actions)
+        {
+            setup.targets.push_back({.target = {action.engineUnitId, 10, UNIT_COST}});
+            setup.entries.push_back({.pFacts = action.pCandidate->replyFacts.get(),
+                                     .destination = action.pCandidate->bundle.destination, .shooterSlots = {0}});
+        }
+        setup.startHp = {{1, 10}, {4, 10}};
+        std::vector<TilePoint> locations;
+        std::map<int,int> enemyHp;
+        const auto ordinary = combatPlanReply(setup, actions, terrain, locations, enemyHp);
+        expect(ordinary && ordinary->reply.shots[0].firingTile == cheapTile && enemyHp[1] == 8,
+               "the ordinary reply takes the cheapest square and suffers a two-step counter");
+        terrain.units[0].capper = true;
+        {
+            auto optional=exposed;
+            auto annotated=std::make_shared<ReplyFacts>(*exposed.replyFacts);
+            auto withCost=std::make_shared<ReplyTileFacts>(*annotated->tile);
+            withCost->shooters.front().captureCost=10*UNIT_COST;
+            annotated->tile=withCost;
+            optional.replyFacts=annotated;
+            auto chipActions=actions;
+            chipActions[0].pCandidate=&optional;
+            auto chipSetup=setup;
+            chipSetup.entries[0].pFacts=annotated.get();
+            CaptureChips witnesses;
+            terrain.ownFire=[](int,TilePoint,int,double,double,std::array<int,2>) {return OwnFireReport{};};
+            const auto bypass= combatPlanReply(chipSetup,chipActions,terrain,locations,enemyHp,nullptr,nullptr,nullptr,&witnesses);
+            const auto observed=std::find_if(witnesses.begin(),witnesses.end(),[](const auto &v) {return v.first.first==100;});
+            expect(bypass && std::none_of(bypass->reply.shots.begin(),bypass->reply.shots.end(),[](const auto &s){return s.target==0;}) &&
+                   observed!=witnesses.end() && observed->second.targetAfter>0 && observed->second.targetAfter<10 &&
+                   observed->second.from==cheapTile && observed->second.exchange()<0,
+                   "a reachable chip survives as evidence even when its foregone capture makes the greedy gun wait");
+            terrain.policy=TacticalReply::TargetUnit;
+            terrain.replyTarget=100;
+            const auto aimed=combatPlanReply(chipSetup,chipActions,terrain,locations,enemyHp);
+            expect(aimed && std::count_if(aimed->reply.shots.begin(),aimed->reply.shots.end(),[](const auto &s){return s.target==0;})==1,
+                   "the focused response spends the same gun once even when the immediate exchange is negative");
+            terrain.policy=TacticalReply::Economic;
+            terrain.replyTarget=NO_UNIT;
+            terrain.ownFire={};
+        }
+        setup.targets[0].target.hp = 2;
+        const auto lethalOrigins = [&] {
+            std::vector<LethalFiringThreat> threats;
+            const auto priced = combatPlanReply(setup,actions,terrain,locations,enemyHp,nullptr,nullptr,&threats);
+            expect(priced.has_value(),"measuring reachable origins preserves a complete tactical reply");
+            return threats.empty() ? std::vector<TilePoint>{} : threats.front().origins;
+        };
+        expect(lethalOrigins() == std::vector<TilePoint>{cheapTile,protectedTile},
+               "a capper killed by direct fire exposes both genuinely reachable origins");
+        terrain.units.push_back({cheapTile,true,false});
+        expect(lethalOrigins() == std::vector<TilePoint>{protectedTile},
+               "a friendly screen removes precisely the occupied origin from the lethal threat");
+        terrain.units.push_back({protectedTile,true,false});
+        expect(lethalOrigins().empty(),"covering both origins removes that lethal reply");
+        terrain.units.resize(terrain.units.size()-2);
+        terrain.units[0].capper = false;
+        setup.targets[0].target.hp = 10;
+        terrain.policy = TacticalReply::ContainUnit;
+        terrain.replyTarget = 100;
+        CombatEncirclement trap;
+        const auto surrounded = combatPlanReply(setup, actions, terrain, locations, enemyHp, &trap);
+        expect(surrounded && trap.sealed && trap.firingTile == protectedTile && enemyHp[1] == 9 &&
+                   trap.counterSteps == 1 && trap.blockOrders.size() == 3 && trap.exits.size() == 4,
+               "the protected shot costs one counter step and three spare orders seal the other exits");
+        std::set<int> held, shooters;
+        int waits = 0;
+        for (const auto &order : trap.blockOrders)
+        {
+            held.insert(order.unitIndex);
+            if (!order.fired)
+                ++waits;
+        }
+        if (surrounded)
+            for (const auto &shot : surrounded->reply.shots)
+                shooters.insert(surrounded->pool[shot.shooter]);
+        expect(held == std::set<int>{2,3,4} && shooters == std::set<int>{1,4} && waits == 2 &&
+                   surrounded && surrounded->reply.shots.size() == 2 && locations[4] == east,
+               "the eastern blocker attacks the other unit from its reserved endpoint, the other two wait");
+        // A forest and a town can both have three stars. The physical square still changes
+        // which exits the other units must fill and which ally can later return fire.
+        const auto differentDefense = terrain.defense;
+        terrain.defense = [](int, TilePoint) {
+            return TerrainDefenseRule{.stars = 3, .defensePerStar = 10,
+                                      .formula = CaptureDamageFormula::AdvanceWars1To3};
+        };
+        trap = {};
+        const auto equalCover = combatPlanReply(setup, actions, terrain, locations, enemyHp, &trap);
+        expect(equalCover && trap.firingTile == cheapTile && trap.firingOptions.size() == 2 &&
+                   trap.firingOptions[0].counterHpLoss == trap.firingOptions[1].counterHpLoss &&
+                   trap.firingOptions[0].cost != trap.firingOptions[1].cost,
+               "equal protection keeps both distinct legal firing endpoints available for a team reply");
+        terrain.containShooter = 1;
+        terrain.containFrom = protectedTile;
+        trap = {};
+        const auto otherEndpoint = combatPlanReply(setup, actions, terrain, locations, enemyHp, &trap);
+        expect(otherEndpoint && trap.sealed && trap.openerKnowledge == 1 && trap.firingTile == protectedTile &&
+                   locations[1] == protectedTile,
+               "the alternate equal-protection endpoint is actually occupied and its ring is replayed");
+        terrain.containShooter = NO_UNIT;
+        terrain.containFrom = INVALID_TILE;
+        terrain.defense = differentDefense;
+        terrain.units[2].present = false;
+        trap = {};
+        const auto shortHanded = combatPlanReply(setup, actions, terrain, locations, enemyHp, &trap);
+        expect(shortHanded && !trap.sealed && trap.blockOrders.empty(),
+               "one missing infantry prevents a full ring without assigning any unit twice");
+        terrain.units[2].present = true;
+        terrain.units.push_back({cheapTile, true, false, false, 0, 3, 106});
+        trap = {};
+        const auto occupied = combatPlanReply(setup, actions, terrain, locations, enemyHp, &trap);
+        expect(occupied && !trap.sealed && trap.blockOrders.empty() && locations.back() == cheapTile,
+               "the opponent cannot stand on a friendly unit to close a traversable exit");
+    }
+
+    void combatScreenOpensOnlyAfterDeath()
+    {
+        CombatTerrain terrain;
+        terrain.width = 4; terrain.height = 2;
+        std::int64_t work = 1000;
+        terrain.workLeft = &work;
+        MobilityCostGrid grid(4,2);
+        for (int x=0; x<4; ++x) grid.setTileCost(x,0,1);
+        terrain.grids.push_back(grid);
+        terrain.units = {{{0,0},true,true,false,0,3}, {{1,0},true,false,false,-1,0},
+                         {{3,0},true,false,false,-1,0}, {{1,1},true,true,false,-1,0}};
+        terrain.movementCache = std::make_shared<CombatMovementCache>();
+        CombatReplyPosition position(terrain,{},{});
+        ReplyShooterFacts shooter{.shooterIndex=0,.tile={0,0},.direct=true,.firingTiles={INVALID_TILE,{2,0}}};
+        expect(position.firingTile(shooter)==INVALID_TILE,"empty firing tile behind screen is unreachable");
+        position.apply(3,{1,1},true,1,true);
+        expect(position.firingTile(shooter)==INVALID_TILE,"damaged surviving screen still blocks passage");
+        expect(terrain.movementCache->hits==1 && terrain.movementCache->misses==1,
+               "unchanged transit blockers reuse the same legal movement field");
+        position.apply(3,{1,1},true,1,false);
+        expect(position.firingTile(shooter)==TilePoint{2,0},"second shooter can cross after screen dies");
+        expect(terrain.movementCache->misses==2,
+               "a dead screen opens a new physical route without reusing stale movement costs");
+    }
+    void testMatchedEnemyReplies()
+    {
+        const std::map<QString,int> prior{{"ECONOMIC",1},{"INTERRUPT_CAPTURE",1},
+                                          {"ARMOR_AND_INFANTRY",1},{"TARGET_UNIT_25",2}};
+        auto priced=prior;
+        priced.erase("TARGET_UNIT_25");
+        expect(canImproveReplyOutcomes(priced,prior,false,true),
+               "three tied replies cannot prune a fourth legal opponent response");
+        priced["TARGET_UNIT_25"]=3;
+        expect(canImproveReplyOutcomes(priced,prior,true,true),
+               "a plan with an identical menu can strictly improve a named target reply");
+        priced["ECONOMIC"]=0;
+        expect(!canImproveReplyOutcomes(priced,prior,true,true),"a stronger target reply cannot offset a worse shared response");
+        priced["ECONOMIC"]=1;
+        priced["BYPASS_UNIT_13"]=2;
+        expect(!canImproveReplyOutcomes(priced,prior,true,true),"adding a different reply cannot manufacture dominance");
+        priced["ECONOMIC"]=2;
+        expect(canImproveReplyOutcomes(priced,prior,true,true),"different menus can still improve a shared base policy");
+        expect(!canImproveReplyOutcomes(prior,prior,true,true),"equal replies provide no strict improvement");
+    }
+}
+
 int main()
 {
+    CombatTerrain lane;
+    lane.width = 2;
+    lane.height = 1;
+    std::int64_t work = 100;
+    lane.workLeft = &work;
+    lane.units = {{{0,0},true,true}, {{1,0},true,true}};
+    ResolvedPlanReply damage;
+    damage.own.chain.chain[0].after = 6;
+    damage.own.chain.chain[1].after = 0;
+    std::vector<TilePoint> locations;
+    std::map<int,int> remainingHp;
+    const auto reply = combatPlanReply(damage, {}, lane, locations, remainingHp);
+    expect(reply && reply->reply.shots.empty() && remainingHp.at(0) == 6 && locations[0] == TilePoint{0,0},
+           "a damaged non-firing enemy capper starts its next capture at reduced strength");
+    expect(reply && remainingHp.at(1) == 0 && locations[1] == INVALID_TILE,
+           "a destroyed non-firing enemy has no capture route");
+    const std::array<OneActionTarget, 2> contested{{{1, 10, 1000000}, {2, 10, 7000000}}};
+    const std::array<int, 2> attackers{0, 1};
+    const auto split = oneActionReply(
+        contested, attackers, [](auto, auto) { return true; }, [](auto, auto, int) { return 40.; },
+        [](auto, auto, int) { return MilliFunds{0}; }, [](auto, auto) { return MilliFunds{0}; }, IgnoreReplyShot{},
+        [](std::size_t shooter, std::size_t target) { return static_cast<int>(shooter == target); });
+    expect(split.shots.size() == 2 && split.chosen[0] == 0 && split.chosen[1] == 1,
+           "infantry can interrupt capture while armor hits armor, spending each action once");
+    const std::array<OneActionTarget, 1> held{{{1, 1.1, 1000000}}};
+    const auto fractional = oneActionReply(
+        held, attackers, [](auto, auto) { return true; }, [](auto, auto, int) { return 6.; },
+        [](auto, auto, int) { return MilliFunds{1000000}; }, [](auto, auto) { return MilliFunds{0}; },
+        IgnoreReplyShot{}, [](auto, auto) { return 1; });
+    expect(fractional.shots.size() == 2 && fractional.outcomes[0].destroyed,
+           "two legal costly shots can clear the HQ guard with cumulative fractional damage");
+    testFractionalReplyCounterSelection();
+    testProtectedSurround();
+    combatScreenOpensOnlyAfterDeath();
     testNoContact();
     testNotChangeable();
     testFloorProof();
@@ -660,6 +943,10 @@ int main()
     testInvalidLimits();
     testIntervalSumRefused();
     testDefaultsClaimNothing();
+    testMatchedEnemyReplies();
+    UnifiedTeamValueTests::run(expect);
+    V510RegressionTests::run(expect);
+    V511RegressionTests::run(expect);
     std::printf("Reply pass: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

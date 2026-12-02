@@ -24,19 +24,6 @@ namespace Coordinator
     inline constexpr int UNIFIED_PAIR_PASS_RESERVE_DIVISOR = 6;
     inline constexpr int UNIFIED_WORK_RESERVE_DIVISOR = 4;
     inline constexpr std::int64_t UNIFIED_PAIR_PASS_WORK_RESERVE = 60'000'000;
-    inline constexpr std::size_t UNIFIED_MAX_FIRE_CANDIDATES = 10;
-    inline constexpr std::size_t UNIFIED_MAX_POSITIONAL_CANDIDATES = 10;
-    inline constexpr std::size_t UNIFIED_TIGHT_FIRE_CANDIDATES = 5;
-    inline constexpr std::size_t UNIFIED_TIGHT_POSITIONAL_CANDIDATES = 4;
-    inline constexpr std::size_t UNIFIED_LARGE_ARMY_FIRE_CANDIDATES = UNIFIED_TIGHT_FIRE_CANDIDATES;
-    inline constexpr std::size_t UNIFIED_LARGE_ARMY_POSITIONAL_CANDIDATES = UNIFIED_TIGHT_POSITIONAL_CANDIDATES;
-    inline constexpr int UNIFIED_TIGHT_EVALS_PER_REMAINING = 14;
-    inline constexpr std::int64_t UNIFIED_TIGHT_WORK_FACTOR = 4;
-    inline constexpr std::size_t UNIFIED_SCREEN_CANDIDATE_LIMIT = 12;
-    inline constexpr std::size_t UNIFIED_LARGE_ARMY_SCREEN_CANDIDATE_LIMIT = 6;
-    inline constexpr std::size_t UNIFIED_F1_BACKUP_THREAT_LIMIT = 4;
-    inline constexpr std::size_t UNIFIED_ALT_FRONT_CANDIDATES = 2;
-    inline constexpr std::size_t UNIFIED_EXPOSED_STAGING_SLOTS = 2;
 
     // Generous eval budget up to 50 own actors; cliff past 50 with a per-actor floor so huge armies never starve.
     inline constexpr int unifiedDynamicEvalBudget(int actorCount)

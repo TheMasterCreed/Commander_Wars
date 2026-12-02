@@ -374,6 +374,24 @@ namespace
         }
         expect(identical, "repeated builds from the same inputs produce identical tile lists");
     }
+    void testZeroCostTileExtendsReachBeyondManhattan()
+    {
+        MobilityCostGrid grid = uniformGrid(FIELD_SIZE, FIELD_SIZE, PLAIN_COST);
+        grid.setTileCost(1, 0, 0);
+        grid.setTileCost(2, 0, 0);
+        const AttackOpportunityField field = buildField({AttackerSpec{
+            .unitIndex = FIRST_UNIT_INDEX,
+            .x = 0,
+            .y = 0,
+            .movementPoints = SHORT_MOVEMENT,
+            .minRange = MELEE_RANGE,
+            .maxRange = MELEE_RANGE,
+            .canMoveAndFire = true,
+            .grid = &grid,
+        }});
+        expect(field.canOriginateFrom(0, 3, 0), "zero cost corridor extends reachable origin beyond manhattan allowance");
+        expect(field.canAttack(0, 4, 0), "extended origin threatens the tile beyond it");
+    }
 }
 
 int main()
@@ -385,5 +403,6 @@ int main()
     testOffGridQueriesAndDegenerateSpecs();
     testInvertedRangeHasNoTargets();
     testRepeatedBuildsMatch();
+    testZeroCostTileExtendsReachBeyondManhattan();
     return failures == 0 ? 0 : 1;
 }

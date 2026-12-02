@@ -1513,7 +1513,7 @@ QVector<AiChoice> PlayerSelection::getDefaultAiChoices() const
         }
     }
 #endif
-    choices.append({GameEnums::AiTypes_Coordinated, tr("Coordinated")});
+    choices.append({GameEnums::AiTypes_Coordinated, tr("Creedfish")});
     choices.append({GameEnums::AiTypes_Closed, tr("Closed")});
     return choices;
 }

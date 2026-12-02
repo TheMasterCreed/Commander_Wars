@@ -262,6 +262,7 @@ namespace
         void addTransportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
                                     UnitPathFindingSystem & pfs,
                                     std::vector<Coordinator::CandidateBundle> & result);
+        const std::vector<TilePoint> & transportRendezvousTiles(std::int32_t transportKi, Unit & transport);
         std::shared_ptr<const Coordinator::SurvivorWeaponFacts> survivorWeapon(int actorIndex);
         std::shared_ptr<const Coordinator::SurvivorWeaponFacts> m_survivorWeapon;
         const Coordinator::PropertyFacts* propertyAt(const TilePoint & tile) const;
@@ -277,6 +278,7 @@ namespace
         std::map<std::tuple<std::int32_t, std::int32_t, std::int32_t, std::int32_t>, std::vector<MilliFunds>> m_destActorShotsCache;
         std::map<std::tuple<std::int32_t, std::int32_t, std::int32_t>, std::vector<MilliFunds>> m_destEnemyShotsCache;
         std::map<std::pair<std::int32_t, std::int32_t>, std::int8_t> m_directBaseDamagePositive;
+        std::map<std::int32_t, std::vector<TilePoint>> m_transportRendezvousTilesCache;
         std::int32_t m_generationIndex{0};
         std::int32_t m_actorEngineUnitId{Coordinator::NO_UNIT};
         Unit* m_pActor{nullptr};
@@ -2069,6 +2071,73 @@ namespace
         }
     }
 
+    const std::vector<TilePoint> & CandidateBuilder::transportRendezvousTiles(std::int32_t transportKi, Unit & transport)
+    {
+        auto [it, inserted] = m_transportRendezvousTilesCache.try_emplace(transportKi);
+        if (!inserted)
+        {
+            return it->second;
+        }
+        std::vector<TilePoint> & out = it->second;
+        const TilePoint trOrigin{transport.Unit::getX(), transport.Unit::getY()};
+        const qint32 trMove = transport.getMovementpoints(QPoint(trOrigin.x, trOrigin.y));
+        if (trMove <= 0)
+        {
+            return out;
+        }
+        UnitPathFindingSystem trPfs(&m_context.map, &transport, &m_context.player);
+        trPfs.explore();
+        Interpreter * pInterpreter = Interpreter::getInstance();
+        for (const QPoint & node : trPfs.getAllNodePointsFast(trMove + NODE_COST_BOUND_MARGIN))
+        {
+            const TilePoint q{node.x(), node.y()};
+            if (q == trOrigin || !m_context.map.onMap(q.x, q.y))
+            {
+                continue;
+            }
+            Terrain * pTerrain = m_context.map.getTerrain(q.x, q.y);
+            if (pTerrain == nullptr)
+            {
+                continue;
+            }
+            Unit * pOcc = pTerrain->getUnit();
+            if (pOcc != nullptr && (pOcc->getOwner() != &m_context.player || pOcc->getHasMoved()))
+            {
+                continue;
+            }
+            const std::vector<QPoint> trPath = trPfs.getPathFast(q.x, q.y);
+            if (trPath.empty())
+            {
+                continue;
+            }
+            if (pOcc == nullptr)
+            {
+                spGameAction pWaitCheck = MemoryManagement::create<GameAction>(CoreAI::ACTION_WAIT, &m_context.map);
+                pWaitCheck->setTarget(QPoint(trOrigin.x, trOrigin.y));
+                pWaitCheck->setMovepath(trPath, trPfs.getCosts(trPath));
+                if (!pWaitCheck->canBePerformed(CoreAI::ACTION_WAIT, EMPTY_FIELD_ACTION, &m_context.player))
+                {
+                    continue;
+                }
+            }
+            if (pInterpreter != nullptr)
+            {
+                QJSValueList loadArgs({
+                    JsThis::getJsThis(&transport),
+                    JsThis::getJsThis(pTerrain),
+                });
+                const QJSValue okLoad = pInterpreter->doFunction(
+                    QLatin1String(CoreAI::ACTION_LOAD), QStringLiteral("isLoadingTerrain"), loadArgs);
+                if (okLoad.isBool() && !okLoad.toBool())
+                {
+                    continue;
+                }
+            }
+            out.push_back(q);
+        }
+        return out;
+    }
+
     void CandidateBuilder::addTransportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
                                                   UnitPathFindingSystem & pfs,
                                                   std::vector<Coordinator::CandidateBundle> & result)
@@ -2080,10 +2149,11 @@ namespace
         const QStringList actionList = actor.pUnit->getActionList();
         const QString actorUnitId = actor.pUnit->getUnitID();
 
-        // 1. ACTION_LOAD onto reachable friendly transports with free slots.
+        // 1. ACTION_LOAD onto reachable friendly transports with free slots (origin and same-turn forward rendezvous).
         if (actor.pUnit->getLoadedUnitCount() == 0 && actionList.contains(QLatin1String(CoreAI::ACTION_LOAD)))
         {
             bool hasCompatibleTransport = false;
+            std::vector<std::pair<std::int32_t, Unit*>> unmovedCompatibleTransports;
             for (const std::int32_t ownIdx : m_pCache->oursUnits)
             {
                 if (ownIdx == actor.unitIndex)
@@ -2097,7 +2167,10 @@ namespace
                     pCandidateTr->getTransportUnits().contains(actorUnitId))
                 {
                     hasCompatibleTransport = true;
-                    break;
+                    if (!pCandidateTr->getHasMoved())
+                    {
+                        unmovedCompatibleTransports.emplace_back(ownIdx, pCandidateTr);
+                    }
                 }
             }
             for (const QPoint & node :
@@ -2155,6 +2228,65 @@ namespace
                 Coordinator::CandidateBundle candidate = makeCandidate(actor, opt, actor.hpSteps, VictimOverride{});
                 candidate.bundle.components.push_back(Coordinator::serviceComponent(loadFacts));
                 addCandidate(std::move(candidate), result);
+            }
+            // 1b. Same-turn forward rendezvous: transport moves via ACTION_WAIT to q first, passenger ACTION_LOADs at q second.
+            for (const auto & [transportKi, pTransport] : unmovedCompatibleTransports)
+            {
+                const TilePoint trOrigin{pTransport->Unit::getX(), pTransport->Unit::getY()};
+                const qint32 trMove = pTransport->getMovementpoints(QPoint(trOrigin.x, trOrigin.y));
+                if (trMove <= 0)
+                {
+                    continue;
+                }
+                const Coordinator::MobilityCostGrid * pTrGrid = mobilityGridFor(transportKi);
+                const Coordinator::MobilityCostGrid * pActGrid = mobilityGridFor(actor.unitIndex);
+                if (pTrGrid != nullptr && !pTrGrid->hasZeroCost() &&
+                    pActGrid != nullptr && !pActGrid->hasZeroCost() &&
+                    Coordinator::manhattanDistance(actor.tile, trOrigin) > actor.movementPoints + trMove)
+                {
+                    continue;
+                }
+                const std::int32_t trHp = std::max<std::int32_t>(1, pTransport->getHpRounded());
+                const MilliFunds trCost = replacementCost(transportKi, *pTransport);
+                const std::int32_t trSlots = std::max<std::int32_t>(
+                    1, pTransport->getLoadingPlace() - pTransport->getLoadedUnitCount());
+                for (const TilePoint q : transportRendezvousTiles(transportKi, *pTransport))
+                {
+                    if (q == actor.tile || q == trOrigin)
+                    {
+                        continue;
+                    }
+                    if (actor.pUnit->getBaseMovementCosts(q.x, q.y, q.x, q.y) <= 0)
+                    {
+                        continue;
+                    }
+                    const std::vector<QPoint> enginePath = pfs.getPathFast(q.x, q.y);
+                    if (enginePath.empty())
+                    {
+                        continue;
+                    }
+                    const qint32 costs = pfs.getCosts(enginePath);
+                    if (costs < 0 || costs > actor.movementPoints)
+                    {
+                        continue;
+                    }
+                    MoveOption opt;
+                    opt.destination = q;
+                    opt.path = Coordinator::pathFromEngineOrder(enginePath);
+                    opt.enginePath = enginePath;
+                    opt.costs = costs;
+                    const Coordinator::ServiceFacts loadFacts{
+                        .partnerUnitId = transportKi,
+                        .partnerReplacementCost = trCost,
+                        .partnerHpStepsBefore = trHp,
+                        .partnerHpStepsAfter = trHp,
+                        .serviceKind = Coordinator::ServiceActionKind::Load,
+                        .transportSlotsAvailable = trSlots,
+                    };
+                    Coordinator::CandidateBundle candidate = makeCandidate(actor, opt, actor.hpSteps, VictimOverride{});
+                    candidate.bundle.components.push_back(Coordinator::serviceComponent(loadFacts));
+                    addCandidate(std::move(candidate), result);
+                }
             }
         }
 

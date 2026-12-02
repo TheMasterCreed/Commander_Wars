@@ -178,6 +178,9 @@ void ActionPerformer::performAction(spGameAction pGameAction, bool fromAiPipe)
             {
                 baseGameInput->centerCameraOnAction(pGameAction.get());
             }
+#ifdef COW_CREEDFISH_COACH
+            emit sigPrePerformAction(pGameAction);
+#endif
             pGameAction->perform();
             // clean up the action
             m_pCurrentAction = pGameAction;

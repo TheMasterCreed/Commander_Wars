@@ -31,7 +31,6 @@
 #include "resource_management/cospritemanager.h"
 #include "resource_management/gamerulemanager.h"
 #include "tests/arena/arenatestsupport.h"
-#include "tests/arena/relativestockprobe.h"
 
 namespace
 {
@@ -111,7 +110,6 @@ void ArenaMatchRunner::run()
         failSetup(error);
         return;
     }
-    setStockControlPrefixHold(m_actionPrefix && !m_actionPrefix->complete());
     Settings::getInstance()->setAutoSavingCycle(0);
     Settings::getInstance()->setRecord(false);
     m_stopBoundary.configure(m_config);
@@ -158,19 +156,6 @@ bool ArenaMatchRunner::loadMap(QString & error)
 
 bool ArenaMatchRunner::applyPlayerSetup(QString & error)
 {
-    if (!m_config.coordinatedRefinementReceiptFile.isEmpty())
-    {
-        m_relativeStockProbe = std::make_shared<ArenaRelativeStockProbe>(
-            m_config.coordinatedFrontierReceipts, m_config.coordinatedFrontierDay);
-        if (!m_config.coordinatedValuationFile.isEmpty())
-        {
-            const auto path = QDir(Settings::getInstance()->getUserPath()).filePath(m_config.coordinatedValuationFile);
-            if (!m_relativeStockProbe->loadValuations(path, error))
-            {
-                return false;
-            }
-        }
-    }
     QStringList buildList;
     if (!m_config.buildListFile.isEmpty())
     {
@@ -203,32 +188,10 @@ bool ArenaMatchRunner::applyPlayerSetup(QString & error)
             error = "player " + QString::number(i) + " did not receive a local ai";
             return false;
         }
-        if (auto* pCoordinated = dynamic_cast<CoordinatedAi*>(pInput))
-        {
-            auto tierAudit = Coordinator::SequentialTierAuditMode::Full;
-            if (!m_config.coordinatedTierAudit)
-            {
-                tierAudit = Coordinator::SequentialTierAuditMode::CountersOnly;
-            }
-            pCoordinated->setRefinementTestControls(m_config.coordinatedRefinementWorkLimit, m_relativeStockProbe,
-                m_config.coordinatedRefinementSchedule, m_config.coordinatedScheduleDay, tierAudit);
-        }
         pPlayer->setCO(playerConfig.coId, PRIMARY_CO);
         pPlayer->setCO({}, SECONDARY_CO);
     }
     return true;
-}
-
-void ArenaMatchRunner::setStockControlPrefixHold(bool held)
-{
-    for (qint32 player = 0; player < m_pMap->getPlayerCount(); ++player)
-    {
-        auto* coordinated = dynamic_cast<CoordinatedAi*>(m_pMap->getPlayer(player)->getBaseGameInput());
-        if (coordinated != nullptr)
-        {
-            coordinated->setStockControlTestHold(held);
-        }
-    }
 }
 
 bool ArenaMatchRunner::applyGameRules(QString & error)
@@ -417,10 +380,6 @@ void ArenaMatchRunner::onAiAction(spGameAction pAction)
 void ArenaMatchRunner::onActionPerformed()
 {
     Player* pCurrent = m_pMap->getCurrentPlayer();
-    if (m_actionPrefix && !m_finished && m_actionPrefix->observeBoundary(*m_pMap))
-    {
-        setStockControlPrefixHold(false);
-    }
     if (!m_finished && pCurrent != nullptr &&
         m_stopBoundary.shouldStop(m_pMap->getCurrentDay(), pCurrent->getPlayerID()))
     {
@@ -498,9 +457,7 @@ void ArenaMatchRunner::finishMatch(Outcome outcome)
         CONSOLE_PRINT(SETUP_PREFIX + "arena support is unavailable", GameConsole::eERROR);
         return;
     }
-    if ((m_relativeStockProbe &&
-         !pSupport->writeJsonResult(m_config.coordinatedRefinementReceiptFile, m_relativeStockProbe->result())) ||
-        !pSupport->writeJsonResult(m_config.resultFileName, result))
+    if (!pSupport->writeJsonResult(m_config.resultFileName, result))
     {
         pSupport->finish(ArenaExitCode::SetupError);
         return;

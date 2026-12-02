@@ -10,8 +10,7 @@
 
 namespace Coordinator
 {
-    // One already-financed unit is a distinct E0 target despite having no F0
-    // movement order. Its purchase price and its later damage are separate.
+    // An already-financed recruit is a distinct E0 target separate from its purchase price.
     struct OpeningRecruitFight
     {
         int shooter{NO_UNIT};
@@ -51,9 +50,7 @@ namespace Coordinator
         return best;
     }
 
-    // moveCost is a live physical board query after the other charged E0
-    // orders. slots(distance) obtains the native per-weapon matchup at this range.
-    // Returning no shot simply leaves the existing stock-target alternative intact.
+    // Evaluates native per-weapon E0 shots on a freshly spawned recruit after other E0 moves.
     template<class MoveCost,class Slots,class StockDefense>
     std::vector<OpeningRecruitFight> openingRecruitShots(int stock,TilePoint origin,TilePoint factory,
         int width,int height,int minRange,int maxRange,bool mobile,double stockHp,double recruitHp,
@@ -74,7 +71,7 @@ namespace Coordinator
                 if(work<=0){complete=false;return results;}
                 --work;
                 const int cost=moveCost(from);
-                if(cost<0 || cost==UNREACHABLE)continue;
+                if(cost<0)continue;
                 const auto power=slotsFor(range);
                 if(!power){complete=false;return results;}
                 const int attack=usableOpeningWeapon((*power)[0],stockLoad);
@@ -82,9 +79,7 @@ namespace Coordinator
                 const auto rawPrimary=terrainReducedDamage(factoryDefense,(*power)[0][attack],
                     ceilHpSteps(stockHp),ceilHpSteps(recruitHp));
                 const auto capAfter=engineHpAfterReply(recruitHp,engineShotDamage(rawPrimary));
-                // Positive native matchup power makes the shot legal even
-                // when its damage rounds to zero. Movement, ammunition and
-                // return fire still change the state for later actions.
+                // Positive native matchup power makes the shot legal even when rounded damage is zero.
                 const int back=capAfter>0 ? usableOpeningWeapon((*power)[1],recruitLoad) : -1;
                 const auto after=back<0 ? stockHp : engineHpAfterReply(stockHp,engineShotDamage(sameActionCounterDamage(
                     defenseAt(from),(*power)[1][back],recruitHp,rawPrimary,ceilHpSteps(stockHp))));

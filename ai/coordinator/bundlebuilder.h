@@ -311,7 +311,7 @@ namespace Coordinator
         return tile != actorTile && std::find(followTiles.begin(), followTiles.end(), tile) != followTiles.end();
     }
 
-    inline std::vector<TilePoint> followTilesFor(bool masterControlsStock, std::vector<TilePoint> plannableTiles)
+    inline std::vector<TilePoint> followTilesFor(bool masterControlsStock, const std::vector<TilePoint> & plannableTiles)
     {
         if (!masterControlsStock)
         {

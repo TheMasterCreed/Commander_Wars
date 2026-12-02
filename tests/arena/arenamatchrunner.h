@@ -17,7 +17,6 @@
 
 class AiArenaTestSupport;
 class GameRules;
-class ArenaRelativeStockProbe;
 
 class ArenaMatchRunner final : public QObject
 {
@@ -43,7 +42,6 @@ private:
     bool loadConfig();
     bool loadMap(QString & error);
     bool applyPlayerSetup(QString & error);
-    void setStockControlPrefixHold(bool held);
     bool applyGameRules(QString & error);
     void addDefaultVictoryRules(GameRules* pRules);
     void startMenue();
@@ -71,7 +69,6 @@ private:
     QVariantList m_seedTrace;
     QVariantList m_actionTargets;
     QVariantList m_actionPlanningContexts;
-    std::shared_ptr<ArenaRelativeStockProbe> m_relativeStockProbe;
     std::unique_ptr<ArenaActionPrefix> m_actionPrefix;
     bool m_finished{false};
 };

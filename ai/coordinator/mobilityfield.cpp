@@ -1,0 +1,674 @@
+#include "ai/coordinator/mobilityfield.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <limits>
+#include <queue>
+
+namespace Coordinator
+{
+    namespace
+    {
+        template<bool Reverse>
+        void runGridDijkstra(const MobilityCostGrid & grid,
+                             std::vector<std::int32_t> & dist,
+                             std::span<const std::int32_t> seedIndices)
+        {
+            const std::int32_t w = grid.width();
+            const std::int32_t h = grid.height();
+            auto relaxNeighbors = [&](std::int32_t curIdx, std::int32_t curDist, auto && pushNext) {
+                const std::int32_t cx = curIdx % w;
+                const std::int32_t cy = curIdx / w;
+                for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                {
+                    const StepVector step = entryStep(dir);
+                    const std::int32_t nx = Reverse ? (cx - step.dx) : (cx + step.dx);
+                    const std::int32_t ny = Reverse ? (cy - step.dy) : (cy + step.dy);
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+                    {
+                        continue;
+                    }
+                    const std::size_t nextIdx =
+                        static_cast<std::size_t>(ny) * static_cast<std::size_t>(w) + static_cast<std::size_t>(nx);
+                    const std::int32_t c = Reverse
+                        ? grid.uncheckedCost(static_cast<std::size_t>(curIdx), dir)
+                        : grid.uncheckedCost(nextIdx, dir);
+                    if (c < 0)
+                    {
+                        continue;
+                    }
+                    const std::int32_t nd = curDist + c;
+                    if (nd < dist[nextIdx])
+                    {
+                        dist[nextIdx] = nd;
+                        pushNext(static_cast<std::int32_t>(nextIdx), nd, c);
+                    }
+                }
+            };
+
+            if (grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST)
+            {
+                const std::size_t numBuckets =
+                    static_cast<std::size_t>(std::max<std::int32_t>(0, grid.maxEdgeCost())) + 1;
+                std::vector<std::vector<std::int32_t>> buckets(numBuckets);
+                buckets[0].assign(seedIndices.begin(), seedIndices.end());
+                std::size_t remaining = seedIndices.size();
+                std::int32_t curDist = 0;
+                std::size_t curBucket = 0;
+                while (remaining > 0)
+                {
+                    while (buckets[curBucket].empty())
+                    {
+                        ++curDist;
+                        if (++curBucket == numBuckets)
+                        {
+                            curBucket = 0;
+                        }
+                    }
+                    auto & bucket = buckets[curBucket];
+                    for (std::size_t head = 0; head < bucket.size(); ++head)
+                    {
+                        const std::int32_t curIdx = bucket[head];
+                        --remaining;
+                        if (curDist > dist[static_cast<std::size_t>(curIdx)])
+                        {
+                            continue;
+                        }
+                        relaxNeighbors(curIdx, curDist, [&](std::int32_t nextIdx, std::int32_t, std::int32_t c) {
+                            std::size_t nb = curBucket + static_cast<std::size_t>(c);
+                            if (nb >= numBuckets)
+                            {
+                                nb -= numBuckets;
+                            }
+                            buckets[nb].push_back(nextIdx);
+                            ++remaining;
+                        });
+                    }
+                    bucket.clear();
+                }
+                return;
+            }
+
+            using Node = std::pair<std::int32_t, std::int32_t>;
+            constexpr auto cmp = [](const Node & a, const Node & b) { return a.first > b.first; };
+            std::vector<Node> heap;
+            heap.reserve(seedIndices.size());
+            for (const std::int32_t idx : seedIndices)
+            {
+                heap.push_back({0, idx});
+            }
+            std::make_heap(heap.begin(), heap.end(), cmp);
+            while (!heap.empty())
+            {
+                std::pop_heap(heap.begin(), heap.end(), cmp);
+                const auto [d, curIdx] = heap.back();
+                heap.pop_back();
+                if (d > dist[static_cast<std::size_t>(curIdx)])
+                {
+                    continue;
+                }
+                relaxNeighbors(curIdx, d, [&](std::int32_t nextIdx, std::int32_t nd, std::int32_t) {
+                    heap.push_back({nd, nextIdx});
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                });
+            }
+        }
+    }
+
+    MobilityCostGrid MobilityCostGrid::withBlockedTiles(const std::vector<TilePoint> & tiles) const
+    {
+        MobilityCostGrid grid = *this;
+        for (const TilePoint & tile : tiles)
+        {
+            grid.setTileCost(tile.x, tile.y, IMPASSABLE_COST);
+        }
+        return grid;
+    }
+
+    std::vector<std::int32_t> computeForwardDistances(const MobilityCostGrid & grid, TilePoint origin)
+    {
+        const std::int32_t w = grid.width();
+        const std::int32_t h = grid.height();
+        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
+        if (!grid.onGrid(origin.x, origin.y))
+        {
+            return dist;
+        }
+        const std::int32_t originIdx = origin.y * w + origin.x;
+        dist[static_cast<std::size_t>(originIdx)] = 0;
+        const std::array<std::int32_t, 1> seed{originIdx};
+        runGridDijkstra<false>(grid, dist, seed);
+        return dist;
+    }
+
+    std::vector<std::int32_t> computeReverseDistances(const MobilityCostGrid & grid,
+                                                      std::span<const TilePoint> targets,
+                                                      std::int32_t minRange,
+                                                      std::int32_t maxRange)
+    {
+        const std::int32_t w = grid.width();
+        const std::int32_t h = grid.height();
+        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
+        if (targets.empty() || w <= 0 || h <= 0)
+        {
+            return dist;
+        }
+        std::vector<std::int32_t> seeds;
+        seeds.reserve(targets.size());
+        const auto seedCell = [&](std::int32_t x, std::int32_t y) {
+            const std::int32_t idx = y * w + x;
+            if (dist[static_cast<std::size_t>(idx)] > 0)
+            {
+                dist[static_cast<std::size_t>(idx)] = 0;
+                seeds.push_back(idx);
+            }
+        };
+        for (const TilePoint t : targets)
+        {
+            if (!grid.onGrid(t.x, t.y))
+            {
+                continue;
+            }
+            if (minRange == 0)
+            {
+                seedCell(t.x, t.y);
+            }
+            if (maxRange >= 1)
+            {
+                const std::int32_t x0 = std::max<std::int32_t>(0, t.x - maxRange);
+                const std::int32_t x1 = std::min<std::int32_t>(w - 1, t.x + maxRange);
+                const std::int32_t y0 = std::max<std::int32_t>(0, t.y - maxRange);
+                const std::int32_t y1 = std::min<std::int32_t>(h - 1, t.y + maxRange);
+                for (std::int32_t y = y0; y <= y1; ++y)
+                {
+                    for (std::int32_t x = x0; x <= x1; ++x)
+                    {
+                        const std::int32_t d = std::abs(x - t.x) + std::abs(y - t.y);
+                        if (d < minRange || d > maxRange || !grid.tileEnterable(x, y))
+                        {
+                            continue;
+                        }
+                        seedCell(x, y);
+                    }
+                }
+            }
+        }
+        if (!seeds.empty())
+        {
+            runGridDijkstra<true>(grid, dist, seeds);
+        }
+        return dist;
+    }
+
+    DistanceField DistanceField::build(const MobilityCostGrid & grid, const std::vector<TilePoint> & sources,
+                                       FieldExpansion expansion, std::int32_t maxDistance)
+    {
+        DistanceField field(grid.width(), grid.height());
+        const bool bounded = maxDistance != UNBOUNDED_DISTANCE;
+        if (bounded && maxDistance < 0)
+        {
+            return field;
+        }
+        if (bounded && maxDistance == 0 && !grid.hasZeroCost())
+        {
+            for (const TilePoint & source : sources)
+            {
+                if (grid.onGrid(source.x, source.y))
+                {
+                    field.m_distances[field.index(source.x, source.y)] = 0;
+                }
+            }
+            return field;
+        }
+        if (grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST)
+        {
+            const std::int32_t w = grid.width();
+            const std::int32_t h = grid.height();
+            thread_local std::vector<std::vector<std::int32_t>> buckets;
+            const std::size_t numBuckets = static_cast<std::size_t>(std::max<std::int32_t>(0, grid.maxEdgeCost())) + 1;
+            if (buckets.size() < numBuckets)
+            {
+                buckets.resize(numBuckets);
+            }
+            for (std::size_t b = 0; b < numBuckets; ++b)
+            {
+                buckets[b].clear();
+            }
+            std::size_t remaining = 0;
+            for (const TilePoint & source : sources)
+            {
+                if (!grid.onGrid(source.x, source.y))
+                {
+                    continue;
+                }
+                const std::int32_t srcIdx = source.y * w + source.x;
+                if (field.m_distances[static_cast<std::size_t>(srcIdx)] != 0)
+                {
+                    field.m_distances[static_cast<std::size_t>(srcIdx)] = 0;
+                    buckets[0].push_back(srcIdx);
+                    ++remaining;
+                }
+            }
+            std::int32_t curDist = 0;
+            std::size_t curBucket = 0;
+            while (remaining > 0)
+            {
+                while (buckets[curBucket].empty())
+                {
+                    ++curDist;
+                    if (++curBucket == numBuckets)
+                    {
+                        curBucket = 0;
+                    }
+                }
+                auto & bucket = buckets[curBucket];
+                for (std::size_t head = 0; head < bucket.size(); ++head)
+                {
+                    const std::int32_t curIdx = bucket[head];
+                    --remaining;
+                    if (curDist > field.m_distances[static_cast<std::size_t>(curIdx)])
+                    {
+                        continue;
+                    }
+                    const std::int32_t cx = curIdx % w;
+                    const std::int32_t cy = curIdx / w;
+                    for (const EntryDirection direction : EXPANSION_ORDER)
+                    {
+                        const StepVector step = entryStep(direction);
+                        const std::int32_t neighbourX = cx + step.dx;
+                        const std::int32_t neighbourY = cy + step.dy;
+                        if (neighbourX < 0 || neighbourY < 0 || neighbourX >= w || neighbourY >= h)
+                        {
+                            continue;
+                        }
+                        const std::size_t neighbourIndex = static_cast<std::size_t>(neighbourY * w + neighbourX);
+                        const std::int32_t cost = expansion == FieldExpansion::FromSources
+                            ? grid.uncheckedCost(neighbourIndex, direction)
+                            : grid.uncheckedCost(static_cast<std::size_t>(curIdx), oppositeDirection(direction));
+                        if (cost < 0)
+                        {
+                            continue;
+                        }
+                        const std::int32_t candidate = curDist + cost;
+                        if (bounded && candidate > maxDistance)
+                        {
+                            continue;
+                        }
+                        const std::int32_t known = field.m_distances[neighbourIndex];
+                        if (known == UNREACHABLE || candidate < known)
+                        {
+                            field.m_distances[neighbourIndex] = candidate;
+                            std::size_t nb = curBucket + static_cast<std::size_t>(cost);
+                            if (nb >= numBuckets)
+                            {
+                                nb -= numBuckets;
+                            }
+                            buckets[nb].push_back(static_cast<std::int32_t>(neighbourIndex));
+                            ++remaining;
+                        }
+                    }
+                }
+                bucket.clear();
+            }
+            return field;
+        }
+        std::vector<bool> settledTiles(field.m_distances.size(), false);
+        std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapOrder> open;
+        std::int64_t sequence = 0;
+        for (const TilePoint & source : sources)
+        {
+            if (!grid.onGrid(source.x, source.y))
+            {
+                continue;
+            }
+            // A mover already stands on a source, so its entry cost never applies.
+            field.m_distances[field.index(source.x, source.y)] = 0;
+            ++sequence;
+            open.push(HeapEntry{0, sequence, source.x, source.y});
+        }
+        while (!open.empty())
+        {
+            const HeapEntry current = open.top();
+            open.pop();
+            const std::size_t currentIndex = field.index(current.x, current.y);
+            if (settledTiles[currentIndex])
+            {
+                continue;
+            }
+            settledTiles[currentIndex] = true;
+            for (const EntryDirection direction : EXPANSION_ORDER)
+            {
+                const StepVector step = entryStep(direction);
+                const std::int32_t neighbourX = current.x + step.dx;
+                const std::int32_t neighbourY = current.y + step.dy;
+                if (!grid.onGrid(neighbourX, neighbourY))
+                {
+                    continue;
+                }
+                const std::size_t neighbourIndex = field.index(neighbourX, neighbourY);
+                if (settledTiles[neighbourIndex])
+                {
+                    continue;
+                }
+                const std::int32_t cost = stepCost(grid, expansion, TilePoint{current.x, current.y},
+                                                   TilePoint{neighbourX, neighbourY});
+                if (cost < 0)
+                {
+                    continue;
+                }
+                const std::int32_t candidate = current.distance + cost;
+                if (bounded && candidate > maxDistance)
+                {
+                    continue;
+                }
+                const std::int32_t known = field.m_distances[neighbourIndex];
+                if (known == UNREACHABLE || candidate < known)
+                {
+                    field.m_distances[neighbourIndex] = candidate;
+                    ++sequence;
+                    open.push(HeapEntry{candidate, sequence, neighbourX, neighbourY});
+                }
+            }
+        }
+        return field;
+    }
+
+    std::int32_t DistanceField::stepCost(const MobilityCostGrid & grid, FieldExpansion expansion,
+                                         const TilePoint & settled, const TilePoint & neighbour)
+    {
+        if (expansion == FieldExpansion::FromSources)
+        {
+            return grid.cost(neighbour.x, neighbour.y, entryDirection(settled.x, settled.y, neighbour.x, neighbour.y));
+        }
+        return grid.cost(settled.x, settled.y, entryDirection(neighbour.x, neighbour.y, settled.x, settled.y));
+    }
+
+    void ActivationField::build(const MobilityCostGrid & grid, const TilePoint & origin, std::int32_t movementPoints,
+                                std::int32_t activationLimit, const std::vector<TilePoint> & readTiles)
+    {
+        resize(grid.width(), grid.height());
+        ++m_generation;
+        m_heap.clear();
+        m_origin = origin;
+        if (!grid.onGrid(origin.x, origin.y))
+        {
+            return;
+        }
+        std::int32_t unsettledReadTiles = 0;
+        for (const TilePoint & tile : readTiles)
+        {
+            if (!grid.onGrid(tile.x, tile.y))
+            {
+                continue;
+            }
+            TileState & state = freshState(index(tile.x, tile.y));
+            if (state.read)
+            {
+                continue;
+            }
+            state.read = true;
+            ++unsettledReadTiles;
+        }
+        freshState(index(origin.x, origin.y)).label = ActivationLabel{0, 0, 0};
+        if (movementPoints > 0 && movementPoints <= ACTIVATION_DIAL_MAX_MP)
+        {
+            const std::int32_t stride = movementPoints + 1;
+            const std::size_t numBuckets = static_cast<std::size_t>(movementPoints) * 2 + 1;
+            if (m_dialBuckets.size() < numBuckets)
+            {
+                m_dialBuckets.resize(numBuckets);
+            }
+            for (std::size_t b = 0; b < numBuckets; ++b)
+            {
+                m_dialBuckets[b].clear();
+            }
+            m_dialBuckets[0].push_back(DialEntry{0, origin.x, origin.y});
+            std::size_t remaining = 1;
+            std::int64_t curL = 0;
+            std::size_t curBucket = 0;
+            while (remaining > 0 && unsettledReadTiles > 0)
+            {
+                while (m_dialBuckets[curBucket].empty())
+                {
+                    ++curL;
+                    if (++curBucket == numBuckets)
+                    {
+                        curBucket = 0;
+                    }
+                }
+                const std::int32_t curBoundaries = static_cast<std::int32_t>(curL / stride);
+                const std::int32_t curSpent = static_cast<std::int32_t>(curL % stride);
+                auto & bucket = m_dialBuckets[curBucket];
+                // Value-copy by index cursor so cost == 0 pushes into the active bucket stay valid.
+                for (std::size_t head = 0; head < bucket.size() && unsettledReadTiles > 0; ++head)
+                {
+                    const DialEntry current = bucket[head];
+                    --remaining;
+                    TileState & settled = freshState(index(current.x, current.y));
+                    if (settled.settled)
+                    {
+                        continue;
+                    }
+                    settled.settled = true;
+                    if (settled.read)
+                    {
+                        --unsettledReadTiles;
+                    }
+                    for (const EntryDirection direction : EXPANSION_ORDER)
+                    {
+                        const StepVector step = entryStep(direction);
+                        const std::int32_t neighbourX = current.x + step.dx;
+                        const std::int32_t neighbourY = current.y + step.dy;
+                        if (!grid.onGrid(neighbourX, neighbourY))
+                        {
+                            continue;
+                        }
+                        const std::size_t neighbourIdx = index(neighbourX, neighbourY);
+                        const std::int32_t cost = grid.uncheckedCost(neighbourIdx, direction);
+                        if (cost < 0 || cost > movementPoints)
+                        {
+                            continue;
+                        }
+                        TileState & neighbour = freshState(neighbourIdx);
+                        if (neighbour.settled)
+                        {
+                            continue;
+                        }
+                        const ActivationLabel candidate =
+                            enteredLabel(ActivationLabel{curBoundaries, curSpent, current.cost}, cost,
+                                         movementPoints);
+                        if (beyondActivationLimit(arrivalActivationsOf(candidate.boundaries), activationLimit))
+                        {
+                            continue;
+                        }
+                        if (neighbour.label.boundaries != UNREACHABLE && !isEarlier(candidate, neighbour.label))
+                        {
+                            continue;
+                        }
+                        neighbour.label = candidate;
+                        const std::int64_t nextL =
+                            static_cast<std::int64_t>(candidate.boundaries) * stride + candidate.spent;
+                        std::size_t nextBucket = curBucket + static_cast<std::size_t>(nextL - curL);
+                        if (nextBucket >= numBuckets)
+                        {
+                            nextBucket -= numBuckets;
+                        }
+                        m_dialBuckets[nextBucket].push_back(DialEntry{candidate.cost, neighbourX, neighbourY});
+                        ++remaining;
+                    }
+                }
+                bucket.clear();
+            }
+            return;
+        }
+        std::int64_t sequence = 0;
+        push(HeapEntry{0, 0, 0, sequence, origin.x, origin.y});
+        while (!m_heap.empty() && unsettledReadTiles > 0)
+        {
+            const HeapEntry current = pop();
+            TileState & settled = freshState(index(current.x, current.y));
+            if (settled.settled)
+            {
+                continue;
+            }
+            settled.settled = true;
+            if (settled.read)
+            {
+                --unsettledReadTiles;
+            }
+            for (const EntryDirection direction : EXPANSION_ORDER)
+            {
+                const StepVector step = entryStep(direction);
+                const std::int32_t neighbourX = current.x + step.dx;
+                const std::int32_t neighbourY = current.y + step.dy;
+                if (!grid.onGrid(neighbourX, neighbourY))
+                {
+                    continue;
+                }
+                const std::int32_t cost = grid.cost(neighbourX, neighbourY, direction);
+                // A tile costing more than a whole allowance is never enterable, at any turn count.
+                if (cost < 0 || cost > movementPoints)
+                {
+                    continue;
+                }
+                TileState & neighbour = freshState(index(neighbourX, neighbourY));
+                if (neighbour.settled)
+                {
+                    continue;
+                }
+                const ActivationLabel candidate =
+                    enteredLabel(ActivationLabel{current.boundaries, current.spent, current.cost}, cost,
+                                 movementPoints);
+                if (beyondActivationLimit(arrivalActivationsOf(candidate.boundaries), activationLimit))
+                {
+                    continue;
+                }
+                if (neighbour.label.boundaries != UNREACHABLE && !isEarlier(candidate, neighbour.label))
+                {
+                    continue;
+                }
+                neighbour.label = candidate;
+                ++sequence;
+                push(HeapEntry{candidate.boundaries, candidate.spent, candidate.cost, sequence, neighbourX,
+                               neighbourY});
+            }
+        }
+    }
+
+    std::int32_t ActivationField::activations(std::int32_t x, std::int32_t y, std::int32_t readLimit) const
+    {
+        const ActivationLabel* pLabel = reachedLabel(x, y, readLimit);
+        return pLabel == nullptr ? UNREACHABLE : arrivalActivationsOf(pLabel->boundaries);
+    }
+
+    std::int32_t ActivationField::spent(std::int32_t x, std::int32_t y, std::int32_t readLimit) const
+    {
+        const ActivationLabel* pLabel = reachedLabel(x, y, readLimit);
+        return pLabel == nullptr ? UNREACHABLE : pLabel->spent;
+    }
+
+    std::int32_t ActivationField::routeCost(std::int32_t x, std::int32_t y) const
+    {
+        const ActivationLabel* pLabel = reachedLabel(x, y, UNBOUNDED_ACTIVATIONS);
+        return pLabel == nullptr ? UNREACHABLE : pLabel->cost;
+    }
+
+#ifdef COW_COORDINATED_REFINEMENT_TESTING
+    std::int64_t ActivationField::settledTiles(std::int32_t activationLimit) const
+    {
+        std::int64_t settled = 0;
+        for (std::size_t slot = 0; slot < m_states.size(); ++slot)
+        {
+            const TileState & state = m_states[slot];
+            if (state.generation == m_generation && state.settled &&
+                !clippedAway(slot, state.label, activationLimit))
+            {
+                ++settled;
+            }
+        }
+        return settled;
+    }
+#endif
+
+    ActivationField::ActivationLabel ActivationField::enteredLabel(const ActivationLabel & from, std::int32_t cost,
+                                                                     std::int32_t movementPoints)
+    {
+        const std::int32_t routeCost = static_cast<std::int32_t>(std::min<std::int64_t>(
+            static_cast<std::int64_t>(from.cost) + cost, std::numeric_limits<std::int32_t>::max()));
+        if (static_cast<std::int64_t>(from.spent) + cost <= movementPoints)
+        {
+            return ActivationLabel{from.boundaries, from.spent + cost, routeCost};
+        }
+        return ActivationLabel{from.boundaries + 1, cost, routeCost};
+    }
+
+    void ActivationField::resize(std::int32_t width, std::int32_t height)
+    {
+        if (width == m_width && height == m_height)
+        {
+            return;
+        }
+        m_width = std::max(width, 0);
+        m_height = std::max(height, 0);
+        m_states.assign(static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height), TileState{});
+    }
+
+    ActivationField::TileState & ActivationField::freshState(std::size_t slot)
+    {
+        TileState & state = m_states[slot];
+        if (state.generation != m_generation)
+        {
+            state = TileState{m_generation, ActivationLabel{UNREACHABLE, 0, 0}, false, false};
+        }
+        return state;
+    }
+
+    bool ActivationField::clippedAway(std::size_t slot, const ActivationLabel & label, std::int32_t readLimit) const
+    {
+        return slot != index(m_origin.x, m_origin.y) &&
+            beyondActivationLimit(arrivalActivationsOf(label.boundaries), readLimit);
+    }
+
+    const ActivationField::ActivationLabel* ActivationField::reachedLabel(std::int32_t x, std::int32_t y,
+                                                                          std::int32_t readLimit) const
+    {
+        const TileState* pState = readTileState(x, y);
+        if (pState == nullptr || pState->label.boundaries == UNREACHABLE ||
+            clippedAway(index(x, y), pState->label, readLimit))
+        {
+            return nullptr;
+        }
+        return &pState->label;
+    }
+
+    const ActivationField::TileState* ActivationField::readTileState(std::int32_t x, std::int32_t y) const
+    {
+        if (x < 0 || y < 0 || x >= m_width || y >= m_height)
+        {
+            return nullptr;
+        }
+        const TileState & state = m_states[index(x, y)];
+        if (state.generation != m_generation || !state.read)
+        {
+            return nullptr;
+        }
+        return &state;
+    }
+
+    void ActivationField::push(const HeapEntry & entry)
+    {
+        m_heap.push_back(entry);
+        std::push_heap(m_heap.begin(), m_heap.end(), HeapOrder{});
+    }
+
+    ActivationField::HeapEntry ActivationField::pop()
+    {
+        std::pop_heap(m_heap.begin(), m_heap.end(), HeapOrder{});
+        const HeapEntry entry = m_heap.back();
+        m_heap.pop_back();
+        return entry;
+    }
+}

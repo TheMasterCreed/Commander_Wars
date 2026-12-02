@@ -1587,11 +1587,76 @@ namespace Coordinator
                         break;
                     }
                 }
-                if (transportAction != NO_ACTION && transportAction != actionIndex &&
-                    isLiveState(result.plan.action(transportAction).state) &&
-                    !result.plan.hasEdge(actionIndex, transportAction))
+                const MasterActor * transportActor = nullptr;
+                for (const MasterActor & candidateTr : problem.m_actors)
                 {
-                    if (!result.plan.addEdge(actionIndex, transportAction, PlanEdgeKind::Service))
+                    if (candidateTr.engineUnitId == transportUnitId)
+                    {
+                        transportActor = &candidateTr;
+                        break;
+                    }
+                }
+                TilePoint transportOrigin =
+                    (transportActor != nullptr && !transportActor->candidates.empty())
+                        ? transportActor->candidates.front().origin
+                        : INVALID_TILE;
+                if (transportOrigin == INVALID_TILE)
+                {
+                    for (const OccupancyEntry & entry : problem.m_occupancy)
+                    {
+                        if (entry.unitId == transportUnitId)
+                        {
+                            transportOrigin = entry.tile;
+                            break;
+                        }
+                    }
+                }
+                const bool forwardRendezvous =
+                    transportOrigin == INVALID_TILE || cand.destination != transportOrigin;
+                if (!forwardRendezvous)
+                {
+                    if (transportAction != NO_ACTION && transportAction != actionIndex &&
+                        isLiveState(result.plan.action(transportAction).state) &&
+                        !result.plan.hasEdge(actionIndex, transportAction))
+                    {
+                        if (!result.plan.addEdge(actionIndex, transportAction, PlanEdgeKind::Service))
+                        {
+                            result.error = MasterAssignmentReplayError::InvalidAction;
+                            result.actorSlot = actor.canonicalSlot;
+                            result.actionIndex = actionIndex;
+                            return result;
+                        }
+                    }
+                }
+                else
+                {
+                    bool rendezvousValid = false;
+                    if (transportActor != nullptr && transportAction != NO_ACTION &&
+                        transportAction != actionIndex &&
+                        isLiveState(result.plan.action(transportAction).state) &&
+                        cand.destination != cand.origin)
+                    {
+                        const std::int32_t trChoice = choices[static_cast<std::size_t>(transportActor->canonicalSlot)];
+                        if (trChoice != NO_CANDIDATE &&
+                            trChoice < static_cast<std::int32_t>(transportActor->candidates.size()))
+                        {
+                            const MasterCandidate & trCand =
+                                transportActor->candidates[static_cast<std::size_t>(trChoice)];
+                            rendezvousValid = trCand.source.bundle.components.empty() &&
+                                trCand.destination == cand.destination &&
+                                !result.plan.hasEdge(actionIndex, transportAction);
+                        }
+                    }
+                    if (!rendezvousValid)
+                    {
+                        result.error = MasterAssignmentReplayError::DependencyRejected;
+                        result.actorSlot = actor.canonicalSlot;
+                        result.actionIndex = actionIndex;
+                        return result;
+                    }
+                    // Execute transport ACTION_WAIT to rendezvous tile before passenger ACTION_LOAD boards it.
+                    if (!result.plan.hasEdge(transportAction, actionIndex) &&
+                        !result.plan.addEdge(transportAction, actionIndex, PlanEdgeKind::Service))
                     {
                         result.error = MasterAssignmentReplayError::InvalidAction;
                         result.actorSlot = actor.canonicalSlot;
@@ -1619,7 +1684,8 @@ namespace Coordinator
                             break;
                         const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
                         if (isTransportLoadBundle(pCand.source.bundle) &&
-                            pCand.targetUnitId == actor.engineUnitId)
+                            pCand.targetUnitId == actor.engineUnitId &&
+                            pCand.destination == cand.origin)
                         {
                             loadedByPassenger = true;
                         }

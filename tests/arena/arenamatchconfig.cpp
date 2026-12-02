@@ -74,6 +74,7 @@ bool resolveAiType(const QString & name, const QStringList & heavyAiIds,
         {"NormalOffensive", GameEnums::AiTypes_NormalOffensive},
         {"NormalDefensive", GameEnums::AiTypes_NormalDefensive},
         {"Coordinated", GameEnums::AiTypes_Coordinated},
+        {"Creedfish", GameEnums::AiTypes_Coordinated},
     };
     const auto entry = types.constFind(name);
     if (entry != types.constEnd())
