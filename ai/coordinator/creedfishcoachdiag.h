@@ -7,16 +7,26 @@
 #include <QString>
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include "ai/coordinatedai.h"
 
+class Building;
 class GameMap;
 class Player;
 class Unit;
 
 namespace Coordinator
 {
+    enum class UnitDomain : std::uint8_t
+    {
+        Ground = 0,
+        Air = 1,
+        Naval = 2,
+    };
+
     struct CoachUnitLedgerEntry
     {
         qint32 uniqueId{NO_UNIT};
@@ -24,7 +34,10 @@ namespace Coordinator
         QString unitId;
         TilePoint tile{INVALID_TILE};
         double hp{0.0};
+        qint32 hpSteps{0};
         MilliFunds cost{0};
+        bool inTransport{false};
+        qint32 carrierUnitId{NO_UNIT};
     };
 
     struct CoachBuildingLedgerEntry
@@ -43,12 +56,14 @@ namespace Coordinator
         qint32 day{0};
         qint32 playerId{NO_OWNER};
         qint32 funds{0};
+        bool rivalEconomyHidden{false};
         MilliFunds ownFundsMilli{0};
         MilliFunds enemyFundsMilli{0};
         std::vector<CoachUnitLedgerEntry> units;
         std::vector<CoachBuildingLedgerEntry> buildings;
         MilliFunds ownUnitCapital{0};
         MilliFunds enemyUnitCapital{0};
+        MilliFunds netVisibleUnitCapital{0};
         MilliFunds netBalanceSheetE{0};
         qint32 ownUnitCount{0};
         qint32 enemyUnitCount{0};
@@ -80,9 +95,9 @@ namespace Coordinator
     {
         qint32 transportId{NO_UNIT};
         qint32 passengerId{NO_UNIT};
-        qint32 targetFrontId{-1};
-        qint32 walkEta{-1};
-        qint32 ferryDropEta{-1};
+        qint32 targetFrontId{0};
+        std::optional<qint32> walkEta;
+        std::optional<qint32> ferryDropEta;
         qint32 ferryTurnsSaved{0};
     };
 
@@ -92,8 +107,8 @@ namespace Coordinator
         qint32 totalProperties{0};
         qint32 unownedProperties{0};
         qint32 unownedProductionSites{0};
-        qint32 earliestCaptureDay{-1};
-        qint32 fullControlDay{-1};
+        std::optional<qint32> earliestCaptureDay;
+        std::optional<qint32> fullControlDay;
         std::vector<FerryAssignmentDiag> ferryAssignments;
     };
 
@@ -101,7 +116,7 @@ namespace Coordinator
     {
         bool valid{false};
         QString unitType;
-        QString unitDomain;
+        UnitDomain unitDomain{UnitDomain::Ground};
         TilePoint dest{INVALID_TILE};
 
         // Direct & indirect threat, screening, chokepoint, exposure
@@ -131,8 +146,8 @@ namespace Coordinator
         bool destIsStrategicStructure{false};
         qint32 destRemainingCapPoints{0};
         qint32 abandonedPartialCapPoints{0};
-        qint32 nearestUnownedFactoryTurnSteppedEta{-1};
-        qint32 nearestUnownedPropTurnSteppedEta{-1};
+        std::optional<qint32> nearestUnownedFactoryTurnSteppedEta;
+        std::optional<qint32> nearestUnownedPropTurnSteppedEta;
 
         // Transport, cargo, resupply, staging & drops
         bool isTransporter{false};
@@ -144,15 +159,15 @@ namespace Coordinator
         qint32 adjacentCompatibleCappersOrCargo{0};
         qint32 adjacentResuppliedAlliesCount{0};
         MilliFunds resuppliedAlliesCapitalMilli{0};
-        qint32 minTurnSteppedEtaToUnownedFront{-1};
-        qint32 passengerWalkEtaToNearestUnownedProp{-1};
-        qint32 transportDropEtaToNearestUnownedProp{-1};
+        std::optional<qint32> minTurnSteppedEtaToUnownedFront;
+        std::optional<qint32> passengerWalkEtaToNearestUnownedProp;
+        std::optional<qint32> transportDropEtaToNearestUnownedProp;
         qint32 ferryTurnsSaved{0};
         std::vector<TilePoint> dropTilesSelected;
-        qint32 droppedPassengerTurnSteppedEtaToTargetProp{-1};
+        std::optional<qint32> droppedPassengerTurnSteppedEtaToTargetProp;
         qint32 dropTileEnemyStrikersCount{0};
-        qint32 turnSteppedEtaFromDestToNearestFriendlyCapper{-1};
-        qint32 turnSteppedEtaFromDestToNearestOpenFactory{-1};
+        std::optional<qint32> turnSteppedEtaFromDestToNearestFriendlyCapper;
+        std::optional<qint32> turnSteppedEtaFromDestToNearestOpenFactory;
         bool onChokepointOrExposedCoast{false};
     };
 
@@ -172,7 +187,7 @@ namespace Coordinator
         DomainWaveSummary navalWave;
         qint32 maxSynchronizedWaveUnitsOnTargetCluster{0};
         MilliFunds synchronizedWaveCapitalMilli{0};
-        qint32 topTargetFrontId{-1};
+        std::optional<qint32> topTargetFrontId;
 
         qint32 transportsInThreatTotal{0};
         qint32 transportsEscortedCount{0};
@@ -184,16 +199,17 @@ namespace Coordinator
         MilliFunds highValueStrikeUnescortedCapitalMilli{0};
     };
 
-    std::vector<qint32> computeTurnSteppedEtaGrid(GameMap* pMap, Unit* pUnit, TilePoint start);
+    bool isStrategicBuilding(Building* pBuilding);
 
     FrontClusterPartition buildFrontClusterPartition(GameMap* pMap, Player* pPlayer,
-                                                     const CoachBoardLedger & ledger);
+                                                     const CoachBoardLedger & ledger,
+                                                     bool forEnemy = false);
 
     FootprintDiagnostics computeFootprintDiagnostics(
         GameMap* pMap, Player* pPlayer, Unit* pUnit, TilePoint dest,
         const QString & actionId, qint32 capturePointsLimit,
-        const std::vector<TilePoint> & plannedDropTiles,
-        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts);
+        std::span<const PlannedUnloadStep> plannedUnloadSteps,
+        const CoachBoardLedger & ledger);
 
     void enrichUnloadDropDiagnostics(GameMap* pMap, Player* pPlayer,
                                      const std::vector<qint32> & droppedUnitIds,
@@ -203,12 +219,14 @@ namespace Coordinator
     std::vector<FrontCaptureScheduleEntry> computeFrontCaptureSchedule(
         GameMap* pMap, Player* pPlayer, qint32 currentDay, qint32 capturePointsLimit,
         const std::map<qint32, TilePoint> & unitPosOverrides,
-        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts);
+        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts,
+        bool forEnemy = false);
 
     TeamPhaseSummary computeTeamPhaseSummary(
         GameMap* pMap, Player* pPlayer,
         const std::map<qint32, TilePoint> & unitPosOverrides,
-        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts);
+        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts,
+        bool forEnemy = false);
 
     QJsonArray coPowerStatusToJson(Player* pPlayer);
     QJsonObject footprintDiagToJson(const FootprintDiagnostics & diag);

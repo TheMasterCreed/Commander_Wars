@@ -28,13 +28,6 @@ namespace Coordinator
     class CreedfishCoach final
     {
     public:
-        enum class OverlayMode : std::uint8_t
-        {
-            Full = 0,
-            TopAndFactories = 1,
-            Hidden = 2,
-        };
-
         explicit CreedfishCoach(GameMenue* pMenu, GameMap* pMap);
         ~CreedfishCoach();
 
@@ -46,6 +39,14 @@ namespace Coordinator
         void detachVisuals();
 
     private:
+        enum class SeatCoachMode : std::uint8_t
+        {
+            SeatOff = 0,
+            Full = 1,
+            TopAndFactories = 2,
+            BlindLog = 3,
+        };
+
         using BoardLedger = CoachBoardLedger;
 
         struct TrajectorySample
@@ -67,6 +68,10 @@ namespace Coordinator
             MilliFunds startLedgerE{0};
             MilliFunds expectedGainCf{0};
             MilliFunds expectedGainHuman{0};
+            TerminalClass expectedTerminalClassCf{TerminalClass::Unresolved};
+            TerminalClass expectedTerminalClassHuman{TerminalClass::Unresolved};
+            MilliFunds accumulatedNetIncomeMilli{0};
+            MilliFunds accumulatedCapitalAttritionMilli{0};
             std::vector<TrajectorySample> trajectorySamples;
             FrontClusterPartition frontClusters;
             std::vector<FrontCaptureScheduleEntry> cfFrontEta;
@@ -82,10 +87,11 @@ namespace Coordinator
             QString actionId;
             TilePoint origin{INVALID_TILE};
             TilePoint dest{INVALID_TILE};
+            TilePoint fireOrServiceTarget{INVALID_TILE};
+            std::vector<PlannedUnloadStep> unloadSteps;
             qint32 actorUnitId{NO_UNIT};
             QString actorUnitType;
             bool wasStepExecuted{false};
-            bool matchedRecommendation{false};
             BoardLedger beforeLedger;
             CoordinatedAi::CoachPlanSnapshot prePlan;
             FrontClusterPartition frontClusters;
@@ -102,21 +108,21 @@ namespace Coordinator
             qint32 playerId{NO_OWNER};
             qint32 humanOverrideCount{0};
             BoardLedger endOfTurnLedger;
-            CoordinatedAi::CoachScoreSummary endOfTurnForecast;
-            MilliFunds endOfTurnProdValue{0};
+            UnifiedTeamScore endOfTurnForecast;
+            MilliFunds expectedNetIncomeNextTurn{0};
         };
 
         bool isAllowed() const;
         bool isCurrentHumanTurn() const;
+        SeatCoachMode seatModeFor(qint32 playerId) const;
+        static const char* seatModeLabel(SeatCoachMode mode);
         CoordinatedAi* advisorFor(qint32 playerId);
         BoardLedger captureBoardLedger(Player* pPlayer) const;
         bool matchesCurrentPlan(const PendingHumanAction & act,
-                                const QString & builtUnitIdAfter,
-                                TilePoint firedTargetAfter) const;
+                                const QString & builtUnitIdAfter) const;
         void emitCorrectionRecord(const PendingHumanAction & pending,
                                   const BoardLedger & afterLedger,
                                   const QString & builtUnitIdAfter,
-                                  TilePoint firedTargetAfter,
                                   const CoordinatedAi::CoachPlanSnapshot * pPostPlan);
         void maybeEmitHindsightRecord(Player* pPlayer,
                                       const BoardLedger & curLedger,
@@ -127,7 +133,7 @@ namespace Coordinator
         void pushOpenHorizonAnchor(Player* pPlayer, qint32 day, qint32 horizonTurns,
                                    qint32 capturePointsLimit,
                                    const BoardLedger & endLedger,
-                                   const CoordinatedAi::CoachScoreSummary & endForecast);
+                                   const UnifiedTeamScore & endForecast);
         void updateAnchorRealizedFrontProgress(OpenHorizonAnchor & anchor, Player* pPlayer,
                                                qint32 currentDay, const BoardLedger & curLedger) const;
         void advanceOpenHorizonAnchors(Player* pPlayer,
@@ -138,20 +144,23 @@ namespace Coordinator
                                        qint32 winningTeam,
                                        qint32 elapsedTurns,
                                        MilliFunds finalHardLedgerDelta);
+        static QJsonArray buildFrontTakeoverSummaryJson(const OpenHorizonAnchor & anchor);
         void ensureOverlayRoot();
         void ensureHud();
         void clearOverlay();
         void rebuildVisuals();
         void updateHudText();
         void appendCoachJsonl(const QJsonObject & record) const;
-        static QJsonObject scoreToJson(const CoordinatedAi::CoachScoreSummary & s);
+        static QJsonObject scoreToJson(const UnifiedTeamScore & s);
         static QJsonObject orderToJson(const CoordinatedAi::CoachOrder & ord);
         static QJsonObject prodPlanToJson(const CoordinatedAi::CoachPlanSnapshot & snap);
 
         GameMenue* m_pMenu{nullptr};
         GameMap* m_pMap{nullptr};
-        OverlayMode m_overlayMode{OverlayMode::Full};
         bool m_stepExecuting{false};
+        std::shared_ptr<bool> m_aliveFlag{std::make_shared<bool>(true)};
+        std::map<qint32, SeatCoachMode> m_seatModes;
+        std::uint64_t m_offBannerGeneration{0};
         std::map<qint32, spCoordinatedAi> m_advisors;
         std::map<qint32, PendingHindsight> m_pendingHindsight;
         std::map<qint32, qint32> m_turnOverrideCount;

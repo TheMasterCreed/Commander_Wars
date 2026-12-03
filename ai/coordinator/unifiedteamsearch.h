@@ -1,14 +1,16 @@
 #pragma once
 
-#include "ai/coordinator/unifiedteamvalue.h"
-#include "ai/coordinator/unifiedthreadpool.h"
-#include <QString>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <set>
 #include <span>
 #include <vector>
+
+#include <QString>
+
+#include "ai/coordinator/unifiedteamvalue.h"
+#include "ai/coordinator/unifiedthreadpool.h"
 
 namespace Coordinator
 {
@@ -25,7 +27,7 @@ namespace Coordinator
     inline constexpr int UNIFIED_WORK_RESERVE_DIVISOR = 4;
     inline constexpr std::int64_t UNIFIED_PAIR_PASS_WORK_RESERVE = 60'000'000;
 
-    // Generous eval budget up to 50 own actors; cliff past 50 with a per-actor floor so huge armies never starve.
+    // WAVE1-TEST-SHIM: retained for combatmilestone.cpp and legacy budget tests until Wave 2 removal.
     inline constexpr int unifiedDynamicEvalBudget(int actorCount)
     {
         const int clamped = std::max(0, actorCount);
@@ -36,6 +38,19 @@ namespace Coordinator
     }
 
     using UnifiedAllowedFn = std::function<bool(const std::vector<int> &)>;
+
+    enum class SeedKind : std::uint8_t
+    {
+        StartingTeam = 0,
+        StartingTeamSanitized,
+        SafeStockClearFactories,
+        DirectUnified,
+        FactoryPriority,
+        CleanStockAndWait,
+        AllWait,
+    };
+
+    QString seedKindName(SeedKind kind);
 
     struct UnifiedTeamSearchResult
     {
@@ -48,67 +63,53 @@ namespace Coordinator
         int evals{0};
         int pruned{0};
         int pairImprovements{0};
+        SeedKind winningSeedKind{SeedKind::StartingTeam};
+        // WAVE1-SHIM: kept for combatmilestone.cpp until Wave 2 consumes winningSeedKind directly.
         QString winningSeed;
     };
 
-    inline int findInPlaceWaitCandidate(const MasterActor & member)
-    {
-        for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
-        {
-            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-            if (c.plannable && c.actionKind == PlanBundleKind::Wait && c.destination == c.origin)
-                return opt;
-        }
-        return NO_CANDIDATE;
-    }
+    int findInPlaceWaitCandidate(const MasterActor & member);
+    int findInPlaceHoldOrCaptureCandidate(const MasterActor & member);
+    bool unifiedCanChangeSlot(const MasterAssignmentProblem & problem, const MasterActor & member);
 
-    inline int findInPlaceHoldOrCaptureCandidate(const MasterActor & member)
-    {
-        for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
-        {
-            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-            if (c.plannable && c.capture.has_value() && c.destination == c.origin)
-                return opt;
-        }
-        return findInPlaceWaitCandidate(member);
-    }
-
-    inline bool unifiedCanChangeSlot(const MasterAssignmentProblem & problem, const MasterActor & member)
-    {
-        return problem.canChangeActor(member.canonicalSlot) || problem.canChangeCombatHelper(member);
-    }
-
-    // Builds a clean seed: stock-proposed cappers + in-place Wait for combat units (no Greedy panic).
     std::vector<int> buildCleanStockSeed(
-        const MasterAssignmentProblem & problem, std::span<const int> baseline,
+        const MasterAssignmentProblem & problem,
+        std::span<const int> baseline,
         std::span<const int> stockProposed);
 
-
     std::vector<int> buildAllWaitSeed(
-        const MasterAssignmentProblem & problem, std::span<const int> baseline);
-
+        const MasterAssignmentProblem & problem,
+        std::span<const int> baseline);
 
     std::vector<int> buildSafeStockAndClearFactoriesSeed(
-        const MasterAssignmentProblem & problem, const BattlefieldKnowledge & knowledge,
-        std::span<const PropertyFacts> properties, std::span<const int> baseline,
+        const MasterAssignmentProblem & problem,
+        const BattlefieldKnowledge & knowledge,
+        std::span<const PropertyFacts> properties,
+        std::span<const int> baseline,
         std::span<const int> stockProposed,
         const UnifiedTeamEvaluator & evaluator);
 
-
     std::vector<int> buildDirectUnifiedSeed(
-        const MasterAssignmentProblem & problem, const BattlefieldKnowledge & knowledge,
-        std::span<const PropertyFacts> properties, std::span<const int> baseline,
+        const MasterAssignmentProblem & problem,
+        const BattlefieldKnowledge & knowledge,
+        std::span<const PropertyFacts> properties,
+        std::span<const int> baseline,
         const UnifiedTeamEvaluator & evaluator);
 
-
     UnifiedTeamSearchResult optimizeUnifiedTeam(
-        const MasterAssignmentProblem & problem, const BattlefieldKnowledge & knowledge,
-        const PropertyStockField & field, std::span<const PropertyFacts> properties,
-        CombatTerrain & local, const ReplyBoard & actingBoard,
-        std::span<const int> startingTeam, std::span<const int> stockProposed,
-        std::int64_t replayTariff, std::int64_t & work,
-        UnifiedHqRankFn hqRankFn, UnifiedBuildSlotsFn buildSlotsFn, UnifiedAllowedFn allowedByPrior,
+        const MasterAssignmentProblem & problem,
+        const BattlefieldKnowledge & knowledge,
+        const PropertyStockField & field,
+        std::span<const PropertyFacts> properties,
+        CombatTerrain & local,
+        const ReplyBoard & actingBoard,
+        std::span<const int> startingTeam,
+        std::span<const int> stockProposed,
+        std::int64_t replayTariff,
+        std::int64_t & work,
+        UnifiedHqRankFn hqRankFn,
+        UnifiedBuildSlotsFn buildSlotsFn,
+        UnifiedAllowedFn allowedByPrior,
         const UnifiedProductionModel * productionModel = nullptr,
         UnifiedHqRankWorkerFactory hqRankWorkerFactory = {});
-
 }

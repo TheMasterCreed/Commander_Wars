@@ -4,19 +4,22 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
-#include <cstdlib>
+#include <cmath>
 #include <optional>
 #include <tuple>
 #include <utility>
 
-#include <QCoreApplication>
+#include <QDataStream>
+#include <QDebug>
+#include <QFile>
+#include <QIODevice>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 
 #include "ai/coordinator/attackopportunitybuilder.h"
 #include "ai/coordinator/bundlebuilder.h"
 #include "ai/coordinator/decisiontrace.h"
-#include "ai/coordinator/headquarterstransit.h"
 #include "game/building.h"
 #include "game/unitpathfindingsystem.h"
 #include "ai/coordinator/engineactionbuilder.h"
@@ -52,6 +55,8 @@ namespace
 {
 constexpr std::chrono::milliseconds COORDINATED_UI_PUMP_INTERVAL{8};
 constexpr std::uint32_t PUMP_CHECK_MASK = 7;
+constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
+constexpr qint32 CO_BONUS_PCT_DENOM = 100;
 std::atomic<QThread *> g_uiPumpMainThread{nullptr};
 
 // Keeps Qt/Oxygine responsive while CoordinatedAi thinks in-process, matching NormalAi.
@@ -91,54 +96,96 @@ std::int64_t planningNanosSince(std::chrono::steady_clock::time_point start, boo
         std::chrono::steady_clock::now() - start).count();
 }
 
-bool sameExecutionIntent(
-    const Coordinator::PlannedAction & left,
-    const Coordinator::PlannedAction & right)
+QString unifiedProfilePath()
 {
-    return left.kind == right.kind &&
-           left.actionId == right.actionId &&
-           left.path == right.path &&
-           left.destination == right.destination &&
-           left.target == right.target &&
-           left.targetUnitId == right.targetUnitId;
+    return qEnvironmentVariable("COW_UNIFIED_PROFILE");
 }
 
-std::int64_t combatShare(std::int64_t total, const Coordinator::AssignmentInput &input,
-                         const Coordinator::BattlefieldKnowledge &knowledge)
+void appendProfileLine(const QString & profilePath, const QString & line)
 {
-    const auto ordinary = total / 4;
-    const auto maximum = total / 2;
-    bool contact = false;
-    std::int64_t candidates = 0;
-    for (const auto &actor : input.actors)
+    if (profilePath.isEmpty())
     {
-        candidates += static_cast<std::int64_t>(actor.candidates.size());
-        if (contact) continue;
-        for (const auto &choice : actor.candidates)
-        {
-            const auto *part = Coordinator::singleComponentOf(choice.bundle);
-            if ((part && part->kind == Coordinator::ComponentKind::Fire) ||
-                (choice.replyFacts && choice.replyFacts->tile && !choice.replyFacts->tile->shooters.empty()))
-            {
-                contact = true;
-                break;
-            }
-        }
+        return;
     }
-    if (!contact || candidates == 0 || maximum <= 0) return ordinary;
-    // Allow for both sides' movement on the incumbent and a complete challenger.
-    // A crowded turn can shift work from stock search, but cannot exceed the
-    // configured total or take more than half away from the stock solver.
-    std::int64_t estimate = 4;
-    const std::array<std::int64_t,3> factors{static_cast<std::int64_t>(knowledge.width())*knowledge.height(),
-        static_cast<std::int64_t>(input.actors.size()),candidates};
-    for (const auto factor : factors)
+    QFile file(profilePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
-        if (factor<=0) return ordinary;
-        if (estimate > maximum / factor) return maximum;
-        estimate *= factor;
+        qWarning() << "CoordinatedAi failed to open profile file:" << profilePath << file.errorString();
+        return;
     }
-    return std::clamp(estimate,ordinary,maximum);
+    const QByteArray bytes = (line + QLatin1Char('\n')).toUtf8();
+    if (file.write(bytes) != bytes.size())
+    {
+        qWarning() << "CoordinatedAi failed writing profile file:" << profilePath << file.errorString();
+    }
+}
+
+bool isDecisionTraceActive()
+{
+#ifdef GAMEDEBUG
+    Settings * pSettings = Settings::getInstance();
+    return pSettings != nullptr && pSettings->getCoordinatedDecisionLog();
+#else
+    return false;
+#endif
+}
+
+bool isCombatJsonlEnabled()
+{
+    return isDecisionTraceActive() ||
+           qEnvironmentVariable("COW_COORDINATED_COMBAT") == QLatin1StringView("1") ||
+           qEnvironmentVariable("COW_COORDINATED_COMBAT_LOG") == QLatin1StringView("1");
+}
+
+QString combatJsonlPath()
+{
+    Settings * pSettings = Settings::getInstance();
+    return pSettings != nullptr
+        ? (pSettings->getUserPath() + QStringLiteral("coordinated-ai-combat.jsonl"))
+        : QStringLiteral("coordinated-ai-combat.jsonl");
+}
+
+std::unique_ptr<Coordinator::DecisionTrace> openDecisionTraceFor(
+    const Coordinator::DecisionTraceIdentity & identity)
+{
+#ifdef GAMEDEBUG
+    Settings * pSettings = Settings::getInstance();
+    if (pSettings == nullptr || !pSettings->getCoordinatedDecisionLog())
+    {
+        return nullptr;
+    }
+    return Coordinator::openDecisionTrace(
+        identity,
+        pSettings->getUserPath() + QStringLiteral("coordinated-ai.log"),
+        pSettings->getCoordinatedDecisionLogCandidates(),
+        pSettings->getCoordinatedDecisionLogStock());
+#else
+    static_cast<void>(identity);
+    return nullptr;
+#endif
+}
+
+void writePlanningTimingAuditFor(
+    const Coordinator::DecisionTraceIdentity & identity,
+    const QString & fields,
+    Coordinator::PlanningTimingKind kind)
+{
+#if defined(GAMEDEBUG) || defined(COW_COORDINATED_REFINEMENT_TESTING)
+    Settings * pSettings = Settings::getInstance();
+    if (!Coordinator::planningTimingAuditEnabled() || pSettings == nullptr)
+    {
+        return;
+    }
+    Coordinator::writePlanningTimingAudit(
+        identity,
+        pSettings->getUserPath() + QStringLiteral("coordinated-ai-timing.log"),
+        fields,
+        kind);
+#else
+    static_cast<void>(identity);
+    static_cast<void>(fields);
+    static_cast<void>(kind);
+#endif
 }
 
 QString relationName(Coordinator::Relation relation)
@@ -220,143 +267,169 @@ QString selectionDecisionBasis(
     return QStringLiteral("UNKNOWN");
 }
 
+struct ScopedUnpoweredCos
+{
+    CO * co0{nullptr};
+    CO * co1{nullptr};
+    GameEnums::PowerMode prev0{GameEnums::PowerMode_Off};
+    GameEnums::PowerMode prev1{GameEnums::PowerMode_Off};
+
+    explicit ScopedUnpoweredCos(Player & player)
+    {
+        if (CO * c0 = player.getCO(0); c0 != nullptr && c0->getPowerMode() != GameEnums::PowerMode_Off)
+        {
+            co0 = c0;
+            prev0 = c0->getPowerMode();
+            c0->setPowerMode(GameEnums::PowerMode_Off);
+        }
+        if (CO * c1 = player.getCO(1); c1 != nullptr && c1->getPowerMode() != GameEnums::PowerMode_Off)
+        {
+            co1 = c1;
+            prev1 = c1->getPowerMode();
+            c1->setPowerMode(GameEnums::PowerMode_Off);
+        }
+    }
+
+    ~ScopedUnpoweredCos()
+    {
+        if (co0 != nullptr)
+        {
+            co0->setPowerMode(prev0);
+        }
+        if (co1 != nullptr)
+        {
+            co1->setPowerMode(prev1);
+        }
+    }
+};
+
+struct SiloRuleParameters
+{
+    std::int32_t damageSteps{Coordinator::UNIFIED_SILO_DAMAGE_STEPS};
+    std::int32_t blastRadius{Coordinator::UNIFIED_SILO_BLAST_RADIUS};
+};
+
+SiloRuleParameters probeSiloParameters(Interpreter* pInterp)
+{
+    SiloRuleParameters params;
+    if (pInterp == nullptr)
+    {
+        return params;
+    }
+    const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
+    const QJSValue dmgFnVal = pInterp->doFunction(actionId, QStringLiteral("getDamage"));
+    if (dmgFnVal.isNumber() && dmgFnVal.toNumber() > 0.0)
+    {
+        params.damageSteps = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(dmgFnVal.toNumber())));
+    }
+    else
+    {
+        const QJSValue obj = pInterp->getGlobal(actionId);
+        if (obj.isObject())
+        {
+            const QJSValue prop = obj.property(QStringLiteral("missileDamage"));
+            if (prop.isNumber() && prop.toNumber() > 0.0)
+            {
+                params.damageSteps = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(prop.toNumber())));
+            }
+        }
+    }
+    const QJSValue radFnVal = pInterp->doFunction(actionId, QStringLiteral("getRadius"));
+    const QJSValue rngFnVal = radFnVal.isNumber() ? radFnVal : pInterp->doFunction(actionId, QStringLiteral("getRange"));
+    if (rngFnVal.isNumber() && rngFnVal.toNumber() >= 0.0)
+    {
+        params.blastRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(rngFnVal.toNumber())));
+    }
+    else
+    {
+        const QJSValue obj = pInterp->getGlobal(actionId);
+        if (obj.isObject())
+        {
+            const QJSValue prop = obj.property(QStringLiteral("missileRadius"));
+            if (prop.isNumber() && prop.toNumber() >= 0.0)
+            {
+                params.blastRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(prop.toNumber())));
+            }
+        }
+    }
+    return params;
 }
 
-namespace
+std::vector<Coordinator::TilePoint> collectOpenProductionSites(GameMap * pMap, Player * pPlayer)
 {
-    qint32 gridMinStepCostLocal(const Coordinator::MobilityCostGrid & grid)
+    std::vector<Coordinator::TilePoint> openSites;
+    if (pMap == nullptr || pPlayer == nullptr)
     {
-        qint32 minC = std::numeric_limits<qint32>::max();
-        const qint32 w = grid.width();
-        const qint32 h = grid.height();
-        for (qint32 y = 0; y < h; ++y)
+        return openSites;
+    }
+    spQmlVectorBuilding pBuildings = pPlayer->getSpBuildings();
+    if (pBuildings.get() == nullptr)
+    {
+        return openSites;
+    }
+    spGameAction probeAction = MemoryManagement::create<GameAction>(CoreAI::ACTION_BUILD_UNITS, pMap);
+    for (qint32 i = 0; i < pBuildings->size(); ++i)
+    {
+        Building * pBuilding = pBuildings->at(i);
+        if (pBuilding == nullptr || !pBuilding->isProductionBuilding() ||
+            pBuilding->getTerrain() == nullptr || pBuilding->getTerrain()->getUnit() != nullptr)
         {
-            for (qint32 x = 0; x < w; ++x)
+            continue;
+        }
+        const qint32 bx = pBuilding->Building::getX();
+        const qint32 by = pBuilding->Building::getY();
+        probeAction->setTarget(QPoint(bx, by));
+        if (probeAction->canBePerformed())
+        {
+            openSites.push_back(Coordinator::TilePoint{bx, by});
+        }
+    }
+    return openSites;
+}
+
+template <typename AttachFn>
+spGameAction createBuildUnitGameAction(
+    GameMap * pMap,
+    const Coordinator::ProductionBuildOrder & order,
+    AttachFn && attachMenuItem,
+    qint32 * pOutCost = nullptr)
+{
+    if (pMap == nullptr)
+    {
+        return spGameAction{};
+    }
+    spGameAction pAction = MemoryManagement::create<GameAction>(CoreAI::ACTION_BUILD_UNITS, pMap);
+    pAction->setTarget(QPoint(order.tile.x, order.tile.y));
+    if (!pAction->canBePerformed())
+    {
+        return spGameAction{};
+    }
+    spMenuData pData = pAction->getMenuStepData();
+    if (pData.get() == nullptr || !pData->validData())
+    {
+        return spGameAction{};
+    }
+    const auto actionIds = pData->getActionIDs();
+    const auto enableList = pData->getEnabledList();
+    const auto costList = pData->getCostList();
+    for (qint32 i = 0; i < actionIds.size(); ++i)
+    {
+        if (enableList[i] && actionIds[i] == order.unitId)
+        {
+            attachMenuItem(pAction, order.unitId, costList[i]);
+            if (pAction->isFinalStep() && pAction->canBePerformed())
             {
-                for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                if (pOutCost != nullptr)
                 {
-                    const qint32 c = grid.cost(x, y, dir);
-                    if (c > 0 && c < minC)
-                    {
-                        minC = c;
-                        if (minC == 1)
-                            return 1;
-                    }
+                    *pOutCost = costList[i];
                 }
+                return pAction;
             }
+            return spGameAction{};
         }
-        return minC < std::numeric_limits<qint32>::max() ? minC : 0;
     }
-
-    std::vector<qint32> buildTurnSteppedTurnsField(
-        const Coordinator::MobilityCostGrid & grid, Coordinator::TilePoint from, qint32 movePoints)
-    {
-        const qint32 w = grid.width();
-        const qint32 h = grid.height();
-        const std::size_t n = static_cast<std::size_t>(std::max<qint32>(0, w)) *
-                              static_cast<std::size_t>(std::max<qint32>(0, h));
-        std::vector<qint32> turnsOut(n, Coordinator::UNREACHABLE);
-        if (w <= 0 || h <= 0 || movePoints <= 0 || !grid.onGrid(from.x, from.y))
-            return turnsOut;
-        const qint32 mp = std::max<qint32>(1, movePoints);
-        std::vector<qint32> bestState(n, std::numeric_limits<qint32>::max());
-        using Node = std::pair<qint32, qint32>;
-        std::vector<Node> heap;
-        heap.reserve(n);
-        const auto cmp = [](const Node & a, const Node & b) { return a.first > b.first; };
-        const qint32 sIdx = from.y * w + from.x;
-        bestState[static_cast<std::size_t>(sIdx)] = 0;
-        heap.emplace_back(0, sIdx);
-        while (!heap.empty())
-        {
-            std::pop_heap(heap.begin(), heap.end(), cmp);
-            const auto [curState, curIdx] = heap.back();
-            heap.pop_back();
-            if (curState > bestState[static_cast<std::size_t>(curIdx)])
-                continue;
-            const qint32 cx = curIdx % w;
-            const qint32 cy = curIdx / w;
-            const qint32 curTurns = curState / mp;
-            const qint32 curUsed = curState % mp;
-            for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
-            {
-                const Coordinator::StepVector step = Coordinator::entryStep(dir);
-                const qint32 nx = cx + step.dx;
-                const qint32 ny = cy + step.dy;
-                if (!grid.onGrid(nx, ny))
-                    continue;
-                const qint32 edgeCost = grid.cost(nx, ny, dir);
-                if (edgeCost <= 0 || edgeCost > mp)
-                    continue;
-                const qint32 nextState = (curUsed + edgeCost <= mp)
-                    ? (curTurns * mp + curUsed + edgeCost)
-                    : ((curTurns + 1) * mp + edgeCost);
-                const qint32 nIdx = ny * w + nx;
-                if (nextState < bestState[static_cast<std::size_t>(nIdx)])
-                {
-                    bestState[static_cast<std::size_t>(nIdx)] = nextState;
-                    heap.emplace_back(nextState, nIdx);
-                    std::push_heap(heap.begin(), heap.end(), cmp);
-                }
-            }
-        }
-        for (std::size_t i = 0; i < n; ++i)
-        {
-            if (bestState[i] < std::numeric_limits<qint32>::max())
-                turnsOut[i] = bestState[i] == 0 ? 0 : (bestState[i] + mp - 1) / mp;
-        }
-        return turnsOut;
-    }
-
-    Coordinator::HeadquartersTransitTiles nearbyHeadquartersTransit(GameMap &map,
-        const Coordinator::BattlefieldKnowledge &knowledge, Coordinator::MobilityFieldCache &mobility)
-    {
-        Coordinator::HeadquartersTransitTiles posts;
-        if (!map.getGameRules()->hasVictoryRule("VICTORYRULE_NOHQ")) return posts;
-        Coordinator::TilePoint home = Coordinator::INVALID_TILE;
-        for (const auto &b : knowledge.buildings())
-        {
-            if (knowledge.relation(b.ownerId) != Coordinator::Relation::Own) continue;
-            auto *site = map.getTerrain(b.x,b.y)->getBuilding();
-            if (!site || !site->isHq()) continue;
-            if (home != Coordinator::INVALID_TILE) return posts;
-            home = {b.x,b.y};
-        }
-        if (home == Coordinator::INVALID_TILE) return posts;
-        for (const auto &u : knowledge.units())
-        {
-            const Coordinator::TilePoint from{u.x,u.y};
-            if (u.carrier != Coordinator::KnownUnit::NO_CARRIER || !u.canCapture || u.ignoresUnitCollision ||
-                knowledge.relation(u.ownerId) != Coordinator::Relation::Enemy) continue;
-            const auto &grid = mobility.grid(map,*map.getPlayer(u.ownerId),u.unitId);
-            const qint32 minStep = gridMinStepCostLocal(grid);
-            if (minStep >= 1 &&
-                static_cast<std::int64_t>(Coordinator::manhattanDistance(from, home)) * minStep >
-                    2LL * static_cast<std::int64_t>(u.movementPoints))
-                continue;
-            Coordinator::addHeadquartersTransitTiles(posts,grid,from,home,u.movementPoints);
-        }
-        return posts;
-    }
-
-    bool canChangeHeadquartersPost(GameMap &map, const Coordinator::BattlefieldKnowledge &knowledge,
-        const Coordinator::KnownUnit &known, const Coordinator::HeadquartersTransitTiles &posts)
-    {
-        if (posts.empty() || known.hasMoved || known.canFire || known.canCapture ||
-            known.carrier != Coordinator::KnownUnit::NO_CARRIER || knowledge.relation(known.ownerId) != Coordinator::Relation::Own)
-            return false;
-        auto *unit = Coordinator::liveUnitFor(map,known);
-        if (!unit || unit->getHasMoved() || unit->getAiMode() != GameEnums::GameAi_Normal) return false;
-        const bool onPost = posts.contains({known.x,known.y});
-        UnitPathFindingSystem paths(&map,unit,unit->getOwner());
-        paths.explore();
-        for (const QPoint &to : paths.getAllNodePointsFast())
-        {
-            if ((to.x()==known.x && to.y()==known.y) || map.getTerrain(to.x(),to.y())->getUnit()) continue;
-            if (onPost || posts.contains({to.x(),to.y()})) return true;
-        }
-        return false;
-    }
+    return spGameAction{};
+}
 }
 
 CoordinatedAi::CoordinatedAi(GameMap* pMap)
@@ -380,6 +453,146 @@ CoordinatedAi::CoordinatedAi(GameMap* pMap)
     setupJsThis(this);
 }
 
+qint32 CoordinatedAi::getVersion() const
+{
+    return COORDINATED_SERIALIZE_VERSION;
+}
+
+void CoordinatedAi::serializeObject(QDataStream & pStream) const
+{
+    CoreAI::serializeObject(pStream);
+    pStream << m_nextSyntheticStealthId;
+    pStream << m_prevEndOfTurnDay;
+    pStream << m_turnLuckDay;
+    pStream << m_turnLuckNonce;
+    pStream << static_cast<qint32>(m_prevEndOfTurnFriendlies.size());
+    for (const auto & f : m_prevEndOfTurnFriendlies)
+    {
+        pStream << f.engineUnitId << f.unitId << f.tile.x << f.tile.y << f.hpRounded << f.lowFuel;
+    }
+    pStream << static_cast<qint32>(m_prevEndOfTurnVisibleEnemies.size());
+    for (const auto & e : m_prevEndOfTurnVisibleEnemies)
+    {
+        pStream << e.engineUnitId << e.unitId << e.ownerId << e.tile.x << e.tile.y
+                << e.hpRounded << e.movementPoints << e.lowFuel;
+    }
+    pStream << static_cast<qint32>(m_stealthMemory.size());
+    for (const auto & [uid, mem] : m_stealthMemory)
+    {
+        pStream << uid << mem.engineUnitId << mem.unitId << mem.ownerId
+                << mem.lastSeenTile.x << mem.lastSeenTile.y << mem.lastSeenDay
+                << mem.lastSeenHp << mem.lastSeenFuel << mem.movementPoints
+                << mem.unitType << static_cast<qint64>(mem.cost) << mem.stealthDailyFuel
+                << static_cast<qint32>(mem.beliefTiles.size());
+        for (const auto & bt : mem.beliefTiles)
+        {
+            pStream << bt.x << bt.y;
+        }
+    }
+    pStream << static_cast<qint32>(m_visibleEnemyUnitIdsAtPlanStart.size());
+    for (const qint32 vid : m_visibleEnemyUnitIdsAtPlanStart)
+    {
+        pStream << vid;
+    }
+}
+
+void CoordinatedAi::deserializeObject(QDataStream & pStream)
+{
+    qint32 version = 0;
+    pStream >> version;
+    CoreAI::deserializeObjectVersion(pStream, version);
+    m_stealthMemory.clear();
+    m_prevEndOfTurnFriendlies.clear();
+    m_prevEndOfTurnVisibleEnemies.clear();
+    m_visibleEnemyUnitIdsAtPlanStart.clear();
+    m_prevEndOfTurnDay = UNBUILT_DAY;
+    m_nextSyntheticStealthId = SYNTHETIC_STEALTH_UNIT_ID_START;
+    m_turnLuckDay = UNBUILT_DAY;
+    m_turnLuckNonce = 0;
+    if (version >= COORDINATED_SERIALIZE_VERSION)
+    {
+        pStream >> m_nextSyntheticStealthId;
+        pStream >> m_prevEndOfTurnDay;
+        pStream >> m_turnLuckDay;
+        pStream >> m_turnLuckNonce;
+        qint32 fCount = 0;
+        pStream >> fCount;
+        m_prevEndOfTurnFriendlies.reserve(static_cast<std::size_t>(std::max<qint32>(0, fCount)));
+        for (qint32 i = 0; i < fCount; ++i)
+        {
+            PreviousFriendlyUnitSnapshot f;
+            pStream >> f.engineUnitId >> f.unitId >> f.tile.x >> f.tile.y >> f.hpRounded >> f.lowFuel;
+            m_prevEndOfTurnFriendlies.push_back(std::move(f));
+        }
+        qint32 eCount = 0;
+        pStream >> eCount;
+        m_prevEndOfTurnVisibleEnemies.reserve(static_cast<std::size_t>(std::max<qint32>(0, eCount)));
+        for (qint32 i = 0; i < eCount; ++i)
+        {
+            PreviousEnemyUnitSnapshot e;
+            pStream >> e.engineUnitId >> e.unitId >> e.ownerId >> e.tile.x >> e.tile.y
+                    >> e.hpRounded >> e.movementPoints >> e.lowFuel;
+            m_prevEndOfTurnVisibleEnemies.push_back(std::move(e));
+        }
+        qint32 mCount = 0;
+        pStream >> mCount;
+        for (qint32 i = 0; i < mCount; ++i)
+        {
+            qint32 uid = 0;
+            StealthMemoryEntry mem;
+            qint64 costVal = 0;
+            qint32 btCount = 0;
+            pStream >> uid >> mem.engineUnitId >> mem.unitId >> mem.ownerId
+                    >> mem.lastSeenTile.x >> mem.lastSeenTile.y >> mem.lastSeenDay
+                    >> mem.lastSeenHp >> mem.lastSeenFuel >> mem.movementPoints
+                    >> mem.unitType >> costVal >> mem.stealthDailyFuel >> btCount;
+            mem.cost = costVal;
+            mem.beliefTiles.reserve(static_cast<std::size_t>(std::max<qint32>(0, btCount)));
+            for (qint32 b = 0; b < btCount; ++b)
+            {
+                Coordinator::TilePoint bt;
+                pStream >> bt.x >> bt.y;
+                mem.beliefTiles.push_back(bt);
+            }
+            m_stealthMemory.emplace(uid, std::move(mem));
+        }
+        qint32 vCount = 0;
+        pStream >> vCount;
+        for (qint32 i = 0; i < vCount; ++i)
+        {
+            qint32 vid = 0;
+            pStream >> vid;
+            m_visibleEnemyUnitIdsAtPlanStart.insert(vid);
+        }
+    }
+    resetTurnPlanState();
+    m_factLayersDay = UNBUILT_DAY;
+    m_planDay = UNBUILT_DAY;
+    m_coPowerDay = UNBUILT_DAY;
+    m_coBoardCheckedDay = UNBUILT_DAY;
+    m_unifiedProductionDay = UNBUILT_DAY;
+    m_unifiedProductionFunds = 0;
+    m_unifiedOpenSites.clear();
+    m_unifiedBuildQueue.clear();
+    m_unifiedBuildCursor = 0;
+}
+
+void CoordinatedAi::resetTurnPlanState()
+{
+    m_executionCursor = 0;
+    m_teamSelection = TurnPlanState::Unbuilt;
+    m_planHasOmniscientPostKill = false;
+    m_expectedFireResults.clear();
+    m_pendingExpectedFire.reset();
+    m_pendingTerrainFire.reset();
+    m_pendingUnload = false;
+    m_assignment = Coordinator::AssignmentResult{};
+#ifdef COW_CREEDFISH_COACH
+    m_lastCoachBaselineScore = Coordinator::UnifiedTeamScore{};
+    m_lastCoachSelectedScore = Coordinator::UnifiedTeamScore{};
+#endif
+}
+
 void CoordinatedAi::process()
 {
     if (holdForPause())
@@ -399,7 +612,7 @@ void CoordinatedAi::process()
         {
             m_coPowerDay = m_pMap->getCurrentDay();
             const bool timed =
-                Coordinator::decisionTraceEnabled() ||
+                isDecisionTraceActive() ||
                 Coordinator::planningTimingAuditEnabled();
             std::chrono::steady_clock::time_point coPowerStart;
             if (timed)
@@ -496,11 +709,10 @@ bool CoordinatedAi::ensureFactLayers()
 void CoordinatedAi::buildFactLayers()
 {
     using Clock = std::chrono::steady_clock;
-    static constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
-    const char * profilePath = std::getenv("COW_UNIFIED_PROFILE");
-    const bool profileEnabled = profilePath != nullptr && profilePath[0] != '\0';
+    const QString profilePath = unifiedProfilePath();
+    const bool profileEnabled = !profilePath.isEmpty();
     const bool timed =
-        Coordinator::decisionTraceEnabled() ||
+        isDecisionTraceActive() ||
         Coordinator::planningTimingAuditEnabled();
     Clock::time_point factStart;
     Clock::time_point profStart;
@@ -561,12 +773,13 @@ void CoordinatedAi::buildFactLayers()
     {
         profStockMs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - profStart).count() /
             PROFILE_NS_TO_MS;
-        if (std::FILE * f = std::fopen(profilePath, "a"))
-        {
-            std::fprintf(f, "ai_facts_capture=%.1f ai_facts_attack=%.1f ai_facts_props=%.1f ai_facts_stock=%.1f\n",
-                         profCaptureMs, profAttackMs, profPropsMs, profStockMs);
-            std::fclose(f);
-        }
+        appendProfileLine(
+            profilePath,
+            QStringLiteral("ai_facts_capture=%1 ai_facts_attack=%2 ai_facts_props=%3 ai_facts_stock=%4")
+                .arg(profCaptureMs, 0, 'f', 1)
+                .arg(profAttackMs, 0, 'f', 1)
+                .arg(profPropsMs, 0, 'f', 1)
+                .arg(profStockMs, 0, 'f', 1));
     }
     if (timed)
     {
@@ -593,7 +806,7 @@ void CoordinatedAi::ensureTurnPlan()
     {
         return;
     }
-    const bool timed = Coordinator::planningTimingAuditEnabled() || Coordinator::decisionTraceEnabled();
+    const bool timed = Coordinator::planningTimingAuditEnabled() || isDecisionTraceActive();
     const auto started = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto preparationNanos = m_factLayersNanos + m_coPowerCheckNanos;
     buildTurnPlan();
@@ -611,7 +824,7 @@ void CoordinatedAi::ensureTurnPlan()
             m_decisionTrace->record(QStringLiteral("PLANNING_CALL"), fields);
             m_decisionTrace->flush();
         }
-        Coordinator::writePlanningTimingAudit(identity, fields, Coordinator::PlanningTimingKind::Call);
+        writePlanningTimingAuditFor(identity, fields, Coordinator::PlanningTimingKind::Call);
     }
 }
 
@@ -622,24 +835,546 @@ bool CoordinatedAi::localSessionMenu() const
 }
 
 
-void CoordinatedAi::buildTurnPlan()
+#ifdef COW_CREEDFISH_COACH
+namespace
+{
+    Coordinator::UnifiedTeamScore parseCoachScoreObject(const QJsonObject & obj)
+    {
+        Coordinator::UnifiedTeamScore s;
+        if (obj.isEmpty())
+            return s;
+        s.valid = obj.value(QStringLiteral("valid")).toBool(true);
+        std::get<0>(s.worstHqRank) =
+            static_cast<Coordinator::TerminalClass>(obj.value(QStringLiteral("terminalClass")).toInteger(0));
+        s.worstEconomicValue =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("worstEconomicValue")).toInteger(0));
+        s.realizedMaterial =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("realizedMaterial")).toInteger(0));
+        s.postReplyStock =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("postReplyStock")).toInteger(0));
+        s.forwardCoverage =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("forwardCoverage")).toInteger(0));
+        s.enemyDenial =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("enemyDenial")).toInteger(0));
+        s.ownCaptureRisk =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("ownCaptureRisk")).toInteger(0));
+        s.factoryValue =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("factoryValue")).toInteger(0));
+        s.transportValue =
+            static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("transportValue")).toInteger(0));
+        s.geodesicProgress = static_cast<std::int64_t>(obj.value(QStringLiteral("geodesicProgress")).toInteger(0));
+        return s;
+    }
+}
+#endif
+
+struct CoordinatedAi::TurnPlanWorkspace
 {
     using Clock = std::chrono::steady_clock;
-    struct ActorTiming
-    {
-        qint32 knowledgeUnitIndex{Coordinator::NO_UNIT};
-        qint32 engineUnitId{Coordinator::NO_UNIT};
-        std::int32_t generatedCandidateCount{0};
-        std::int32_t validCandidateCount{0};
-        std::int64_t nanos{0};
-    };
 
-    Clock::time_point planningStart;
-    m_executionCursor = 0;
-    m_teamSelection = TeamSelection::Ordinary;
-    m_planHasOmniscientPostKill = false;
-    m_expectedFireResults.clear();
-    m_pendingExpectedFire.reset();
+    explicit TurnPlanWorkspace(GameMap & mapRef, const Coordinator::BattlefieldKnowledge & know,
+                               const Coordinator::AttackOpportunityField & reach,
+                               std::span<const Coordinator::PropertyFacts> props,
+                               const Coordinator::PropertyStockField & stock)
+        : oracle(mapRef)
+        , replyOracle(mapRef)
+        , replyFacts(mapRef, know, reach, props, stock, replyOracle)
+    {
+        oracle.clear();
+        replyOracle.clear();
+    }
+
+    Coordinator::DecisionTraceIdentity traceIdentity;
+    bool timed{false};
+    bool profileEnabled{false};
+    QString profilePath;
+    bool directUnifiedActing{false};
+    Coordinator::AssignmentInput input;
+    std::optional<Coordinator::JointPlanStockValuer> stockValuer;
+    Coordinator::DamageOracle oracle;
+    Coordinator::DamageOracle replyOracle;
+    Coordinator::ReplyFactsBuilder replyFacts;
+    std::shared_ptr<const Coordinator::ReplyBoard> replyBoard;
+    Coordinator::BundleBuildStats buildStats;
+    Coordinator::BundleBuildCache buildCache;
+    std::vector<Coordinator::TilePoint> followTiles;
+    std::int64_t candidateBuildNanos{0};
+    std::int32_t maxCandidatesPerActor{0};
+    std::int32_t stockCoupledActors{0};
+    double profCandGenMs{0.0};
+    double profBreakthroughMs{0.0};
+    bool hasUnresolvedBreakableTerrainKill{false};
+    std::int64_t combatCompareNanos{0};
+};
+
+void CoordinatedAi::recordPropertyDecisionTrace() const
+{
+    if (m_decisionTrace == nullptr)
+    {
+        return;
+    }
+    for (std::size_t propertyIndex = 0; propertyIndex < m_properties.size(); ++propertyIndex)
+    {
+        const Coordinator::PropertyFacts & facts = m_properties[propertyIndex];
+        const Coordinator::TilePoint tile{facts.x, facts.y};
+        m_decisionTrace->record(
+            QStringLiteral("PROPERTY"),
+            QStringLiteral(
+                "property=%1 stockColumn=%2 coordinate=%3 ownerId=%4 ownerSign=%5 capturable=%6 income=%7 currentCapturePoints=%8 currentCapturerKnowledge=%9 captureRate=%10 captureTurnsRemaining=%11")
+                .arg(propertyIndex)
+                .arg(m_propertyStock.columnSlotAt(tile))
+                .arg(Coordinator::traceTile(tile))
+                .arg(facts.ownerId)
+                .arg(relationName(m_dayStartKnowledge.relation(facts.ownerId)))
+                .arg(Coordinator::traceBool(facts.capturable))
+                .arg(facts.incomePerTurn)
+                .arg(facts.capturePoints)
+                .arg(facts.capturerIndex)
+                .arg(facts.captureRate)
+                .arg(facts.captureTurnsRemaining));
+    }
+}
+
+void CoordinatedAi::ensureTurnLuckNonce()
+{
+    if (m_turnLuckDay == m_pMap->getCurrentDay())
+    {
+        return;
+    }
+    m_turnLuckDay = m_pMap->getCurrentDay();
+    if (GlobalUtils::getUseSeed())
+    {
+        m_turnLuckNonce = Coordinator::computePeekedShotSeed(
+            GlobalUtils::getSeed(), m_pPlayer->getPlayerID(),
+            Coordinator::TilePoint{m_turnLuckDay, m_pMap->getMapWidth()},
+            Coordinator::TilePoint{m_pMap->getMapHeight(), static_cast<qint32>(m_properties.size())},
+            0.0, 0.0);
+    }
+    else
+    {
+        m_turnLuckNonce = QRandomGenerator::global()->bounded(1u, std::numeric_limits<quint32>::max());
+    }
+}
+
+void CoordinatedAi::buildAssignmentActors(TurnPlanWorkspace & ws)
+{
+    using Clock = std::chrono::steady_clock;
+    const std::vector<Coordinator::KnownUnit> & units = m_dayStartKnowledge.units();
+    std::vector<Unit*> plannableUnits;
+    std::vector<Coordinator::TilePoint> plannableTiles;
+    plannableUnits.reserve(units.size());
+    for (const Coordinator::KnownUnit & known : units)
+    {
+        Unit* pUnit = plannableUnit(known, true);
+        plannableUnits.push_back(pUnit);
+        if (pUnit != nullptr)
+        {
+            plannableTiles.push_back(Coordinator::TilePoint{known.x, known.y});
+        }
+    }
+    ws.followTiles = Coordinator::followTilesFor(true, std::move(plannableTiles));
+    const Clock::time_point profCandStart = ws.profileEnabled ? Clock::now() : Clock::time_point{};
+    for (std::size_t slot = 0; slot < units.size(); ++slot)
+    {
+        Coordinator::pumpUiEventsIfDue();
+        Unit* pUnit = plannableUnits[slot];
+        if (m_decisionTrace != nullptr &&
+            m_dayStartKnowledge.relation(units[slot].ownerId) == Coordinator::Relation::Own)
+        {
+            Unit* pLive = pUnit != nullptr ? pUnit : Coordinator::liveUnitFor(*m_pMap, units[slot]);
+            m_decisionTrace->record(
+                QStringLiteral("ACTOR"),
+                QStringLiteral(
+                    "actorKnowledge=%1 actor=%2 type=%3 origin=%4 hpSteps=%5 movementPoints=%6 canCapture=%7 captureRate=%8 hasMoved=%9 aiMode=%10 plannable=%11")
+                    .arg(slot)
+                    .arg(pLive == nullptr ? Coordinator::NO_UNIT : pLive->getUniqueID())
+                    .arg(units[slot].unitId)
+                    .arg(Coordinator::traceTile(Coordinator::TilePoint{units[slot].x, units[slot].y}))
+                    .arg(units[slot].hpRounded)
+                    .arg(units[slot].movementPoints)
+                    .arg(Coordinator::traceBool(units[slot].canCapture))
+                    .arg(units[slot].captureRate)
+                    .arg(Coordinator::traceBool(units[slot].hasMoved))
+                    .arg(pLive == nullptr ? -1 : static_cast<qint32>(pLive->getAiMode()))
+                    .arg(Coordinator::traceBool(pUnit != nullptr)));
+        }
+        if (pUnit == nullptr)
+        {
+            continue;
+        }
+        Coordinator::AssignmentActor actor;
+        actor.knowledgeUnitIndex = static_cast<qint32>(slot);
+        actor.engineUnitId = pUnit->getUniqueID();
+        const Clock::time_point candidateStart = ws.timed ? Clock::now() : Clock::time_point{};
+        const std::int32_t generatedBefore = ws.buildStats.candidateCount;
+        actor.candidates = candidatesFor(
+            m_dayStartKnowledge, m_attackOpportunities, m_properties, m_propertyStock,
+            ws.oracle, actor.knowledgeUnitIndex, ws.buildStats, &ws.replyFacts,
+            ws.followTiles, &actor.todayCandidates, &ws.buildCache);
+        if (ws.timed)
+        {
+            const std::int32_t generatedCandidateCount = ws.buildStats.candidateCount - generatedBefore;
+            ws.candidateBuildNanos += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now() - candidateStart).count();
+            ws.maxCandidatesPerActor = std::max(ws.maxCandidatesPerActor, generatedCandidateCount);
+        }
+        ws.input.actors.push_back(std::move(actor));
+    }
+    if (ws.profileEnabled)
+    {
+        ws.profCandGenMs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now() - profCandStart).count() / PROFILE_NS_TO_MS;
+    }
+}
+
+bool CoordinatedAi::runBreakthroughCandidatePasses(TurnPlanWorkspace & ws)
+{
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point profBtStart = ws.profileEnabled ? Clock::now() : Clock::time_point{};
+    bool hasUnresolvedTerrainKill = false;
+    const std::vector<Coordinator::KnownUnit> & units = m_dayStartKnowledge.units();
+    if (ws.directUnifiedActing && !ws.input.actors.empty())
+    {
+        const Coordinator::BundleBuildContext breakthroughCtx{
+            .map = *m_pMap,
+            .player = *m_pPlayer,
+            .knowledge = m_dayStartKnowledge,
+            .enemyReach = m_attackOpportunities,
+            .properties = m_properties,
+            .mobility = m_mobilityFields,
+            .propertyStock = m_propertyStock,
+            .oracle = ws.oracle,
+            .valuation = Coordinator::makeValuationContext(*m_pMap),
+            .pTrace = m_decisionTrace.get(),
+            .pReplyFacts = &ws.replyFacts,
+            .followTiles = ws.followTiles,
+            .pCache = &ws.buildCache,
+        };
+        std::vector<std::uint8_t> knownKillableMask(units.size(), 0);
+        for (;;)
+        {
+            std::vector<std::int32_t> maxDmgByEnemyKi(units.size(), 0);
+            std::map<std::pair<qint32, qint32>, std::int32_t> maxDmgByTerrain;
+            for (const Coordinator::AssignmentActor & actor : ws.input.actors)
+            {
+                std::map<std::int32_t, std::int32_t> actorBestByEnemy;
+                std::map<std::pair<qint32, qint32>, std::int32_t> actorBestByTerrain;
+                for (const Coordinator::CandidateBundle & cand : actor.candidates)
+                {
+                    if (!cand.valuation.valid)
+                    {
+                        continue;
+                    }
+                    for (const auto & comp : cand.bundle.components)
+                    {
+                        if (comp.kind != Coordinator::ComponentKind::Fire)
+                        {
+                            continue;
+                        }
+                        if (Coordinator::isTerrainTargetId(comp.fire.targetUnitId))
+                        {
+                            if (comp.fire.targetTile != Coordinator::INVALID_TILE)
+                            {
+                                auto & bestT = actorBestByTerrain[{comp.fire.targetTile.x, comp.fire.targetTile.y}];
+                                bestT = std::max(bestT, comp.fire.damageSteps);
+                            }
+                            continue;
+                        }
+                        const std::int32_t eKi = comp.fire.targetUnitId;
+                        if (eKi >= 0 && eKi < static_cast<std::int32_t>(units.size()))
+                        {
+                            auto & best = actorBestByEnemy[eKi];
+                            best = std::max(best, comp.fire.damageSteps);
+                        }
+                    }
+                }
+                for (const auto & [eKi, dmg] : actorBestByEnemy)
+                {
+                    maxDmgByEnemyKi[static_cast<std::size_t>(eKi)] += dmg;
+                }
+                for (const auto & [tPt, dmg] : actorBestByTerrain)
+                {
+                    maxDmgByTerrain[tPt] += dmg;
+                }
+            }
+            for (const auto & [tPt, dmg] : maxDmgByTerrain)
+            {
+                if (m_pMap->onMap(tPt.first, tPt.second))
+                {
+                    Terrain * pTerrain = m_pMap->getTerrain(tPt.first, tPt.second);
+                    const qint32 hp = pTerrain != nullptr ? pTerrain->getHp() : 0;
+                    if (hp > 0 && dmg >= hp)
+                    {
+                        hasUnresolvedTerrainKill = true;
+                    }
+                }
+            }
+            std::vector<Coordinator::KillableEnemyTarget> killableEnemies;
+            bool discoveredNewTarget = false;
+            for (std::size_t eKi = 0; eKi < units.size(); ++eKi)
+            {
+                if (maxDmgByEnemyKi[eKi] < units[eKi].hpRounded || eKi >= ws.input.unitLinks.size())
+                {
+                    continue;
+                }
+                const auto & link = ws.input.unitLinks[eKi];
+                if (link.engineUnitId == Coordinator::NO_UNIT || link.tile == Coordinator::INVALID_TILE)
+                {
+                    continue;
+                }
+                if (knownKillableMask[eKi] == 0)
+                {
+                    knownKillableMask[eKi] = 1;
+                    discoveredNewTarget = true;
+                }
+                killableEnemies.push_back({static_cast<std::int32_t>(eKi), link.engineUnitId, link.tile});
+            }
+            if (killableEnemies.empty() || !discoveredNewTarget)
+            {
+                break;
+            }
+            std::size_t addedCandidates = 0;
+            for (Coordinator::AssignmentActor & actor : ws.input.actors)
+            {
+                const Clock::time_point btStart = ws.timed ? Clock::now() : Clock::time_point{};
+                const std::size_t countBefore = actor.candidates.size();
+                const std::int32_t btBefore = ws.buildStats.candidateCount;
+                Coordinator::appendKillBreakthroughCandidates(
+                    breakthroughCtx, killableEnemies, actor.knowledgeUnitIndex,
+                    actor.candidates, &actor.todayCandidates, ws.buildStats);
+                addedCandidates += (actor.candidates.size() > countBefore) ? (actor.candidates.size() - countBefore) : 0U;
+                if (ws.timed)
+                {
+                    ws.candidateBuildNanos += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        Clock::now() - btStart).count();
+                    ws.maxCandidatesPerActor = std::max<std::int32_t>(
+                        ws.maxCandidatesPerActor, ws.buildStats.candidateCount - btBefore);
+                }
+            }
+            if (addedCandidates == 0)
+            {
+                break;
+            }
+        }
+    }
+    if (ws.profileEnabled)
+    {
+        ws.profBreakthroughMs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now() - profBtStart).count() / PROFILE_NS_TO_MS;
+        appendProfileLine(
+            ws.profilePath,
+            QStringLiteral("ai_candgen=%1 ai_breakthrough=%2")
+                .arg(ws.profCandGenMs, 0, 'f', 1)
+                .arg(ws.profBreakthroughMs, 0, 'f', 1));
+    }
+    return hasUnresolvedTerrainKill;
+}
+
+void CoordinatedAi::seedAndSolveUnifiedAssignment(TurnPlanWorkspace & ws)
+{
+    using Clock = std::chrono::steady_clock;
+    m_directUnifiedTurnActive = true;
+    m_assignment = Coordinator::AssignmentResult{};
+#ifdef COW_CREEDFISH_COACH
+    if (ws.input.actors.empty() && !m_coachQuietMode)
+#else
+    if (ws.input.actors.empty())
+#endif
+    {
+        m_teamSelection = TurnPlanState::UnifiedReady;
+        recordCaptureDecisions(ws.input);
+        return;
+    }
+    std::vector<Coordinator::MasterActorSelection> selections;
+    selections.reserve(ws.input.actors.size());
+    m_assignment.selections.reserve(ws.input.actors.size());
+    bool seedValid = true;
+    for (const Coordinator::AssignmentActor & actor : ws.input.actors)
+    {
+        int waitOpt = Coordinator::NO_CANDIDATE;
+        for (int opt = 0; opt < static_cast<int>(actor.candidates.size()); ++opt)
+        {
+            const auto & cand = actor.candidates[static_cast<std::size_t>(opt)];
+            if (!Coordinator::isPlannableCandidate(ws.input.actionIds, ws.input.unitLinks, cand) ||
+                Coordinator::isFollowCandidate(actor, static_cast<std::size_t>(opt)))
+                continue;
+            if (Coordinator::planBundleKindOf(cand.bundle) == Coordinator::PlanBundleKind::Wait &&
+                cand.bundle.destination == cand.bundle.origin &&
+                cand.bundle.components.empty())
+            {
+                waitOpt = opt;
+                break;
+            }
+            if (waitOpt == Coordinator::NO_CANDIDATE)
+                waitOpt = opt;
+        }
+        if (waitOpt == Coordinator::NO_CANDIDATE)
+        {
+            seedValid = false;
+            break;
+        }
+        const auto & cand = actor.candidates[static_cast<std::size_t>(waitOpt)];
+        const Coordinator::PlannedAction action = Coordinator::plannedActionFrom(
+            ws.input.actionIds, ws.input.unitLinks, actor.engineUnitId, cand);
+        const std::int32_t actionIndex = m_assignment.plan.addAction(action);
+        if (Coordinator::claimFor(m_assignment.plan, actionIndex, cand) !=
+            Coordinator::ReservationResult::Granted)
+        {
+            seedValid = false;
+            break;
+        }
+        const Coordinator::MilliFunds seated = Coordinator::checkedSeatedCandidateValue(
+            cand, m_assignment.plan.action(actionIndex).plannedDamageSteps).value_or(0);
+        m_assignment.selections.push_back(Coordinator::AssignmentResult::Selection{
+            .knowledgeUnitIndex = actor.knowledgeUnitIndex,
+            .engineUnitId = actor.engineUnitId,
+            .actionIndex = actionIndex,
+            .candidateIndex = waitOpt,
+            .greedyCandidateIndex = waitOpt,
+            .seatedValue = seated,
+            .stockCoupled = ws.stockValuer->affectsStock(actor.engineUnitId),
+            .phase = Coordinator::AssignmentResult::SelectionPhase::Master,
+        });
+        selections.push_back(Coordinator::MasterActorSelection{
+            .engineUnitId = actor.engineUnitId,
+            .actionIndex = actionIndex,
+            .candidateIndex = waitOpt,
+            .role = Coordinator::MasterActorRole::Mutable,
+            .stockRow = ws.stockValuer->stockRow(actor.engineUnitId),
+            .seatedValue = std::nullopt,
+        });
+    }
+    if (seedValid)
+    {
+        static_cast<void>(m_assignment.plan.rebuildVacateEdges(Coordinator::planOccupancy(m_assignment.plan)));
+        m_assignment.executionOrder = m_assignment.plan.executionOrder().order;
+        static std::atomic<std::uint64_t> s_unifiedSessionId{1};
+        const std::uint64_t sid = s_unifiedSessionId.fetch_add(1, std::memory_order_relaxed);
+        const auto built = Coordinator::buildMasterAssignmentProblem(
+            ws.input,
+            Coordinator::MasterAssignmentBuildRequest{
+                .sessionIdentity = sid,
+                .selections = selections,
+                .pIncumbentPlan = &m_assignment.plan,
+                .incumbentExecutionOrder = m_assignment.executionOrder,
+            });
+        const auto handoff = Coordinator::handOffMasterPlan(
+            built.valid() && built.problem ? &*built.problem : nullptr, m_assignment);
+        if (handoff.status == Coordinator::MasterPlanHandoffStatus::Ready && handoff.handoff && ws.replyBoard)
+        {
+            static constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
+            const std::int64_t combatAllowance = UNIFIED_FULL_SEARCH_WORK_BUDGET;
+            const auto rememberedStealth = rememberedStealthEnemies();
+            const bool logCombat = isCombatJsonlEnabled();
+            const bool timeCombat = ws.timed || logCombat || ws.profileEnabled;
+            const auto combatStart = timeCombat ? Clock::now() : Clock::time_point{};
+            auto evidence = Coordinator::planUnifiedTurn(
+                ws.traceIdentity, *m_pMap, m_dayStartKnowledge, m_mobilityFields, *handoff.handoff,
+                *ws.replyBoard, m_propertyStock, m_assignment, m_properties, combatAllowance,
+                &ws.replyFacts, m_turnLuckNonce, rememberedStealth);
+            ws.combatCompareNanos = planningNanosSince(combatStart, timeCombat);
+            if (timeCombat)
+            {
+                evidence["elapsedNanos"] = static_cast<qint64>(ws.combatCompareNanos);
+            }
+            evidence["allocatedCombatWork"] = static_cast<qint64>(combatAllowance);
+#ifdef COW_CREEDFISH_COACH
+            if (m_coachQuietMode)
+            {
+                const QJsonObject hearing = evidence.value(QStringLiteral("openTacticalHearing")).toObject();
+                if (!hearing.isEmpty())
+                {
+                    m_lastCoachBaselineScore = parseCoachScoreObject(hearing.value(QStringLiteral("baseline")).toObject());
+                    m_lastCoachSelectedScore = parseCoachScoreObject(hearing.value(QStringLiteral("selected")).toObject());
+                }
+            }
+            else
+#endif
+            if (logCombat)
+            {
+                const QString combatPath = combatJsonlPath();
+                if (!Coordinator::appendTraceRecords(
+                        combatPath, {QString::fromUtf8(QJsonDocument(evidence).toJson(QJsonDocument::Compact))}))
+                {
+                    qWarning() << "Combat comparison record write failed:" << combatPath;
+                }
+            }
+            if (evidence.value("installed").toBool())
+            {
+                m_teamSelection = TurnPlanState::UnifiedReady;
+                m_planHasOmniscientPostKill = ws.directUnifiedActing && !ws.hasUnresolvedBreakableTerrainKill;
+                const auto selectedTeam =
+                    evidence.value("openTacticalHearing").toObject().value("selectedPhysicalTeam").toObject();
+                for (const auto & entry : selectedTeam.value("orders").toArray())
+                {
+                    const auto order = entry.toObject();
+                    const auto after = order.value("combatAfter").toObject();
+                    if (!after.isEmpty())
+                    {
+                        m_expectedFireResults.emplace(order["actionIndex"].toInt(), ExpectedFireResult{
+                            order["unit"].toInt(), order["targetUnit"].toInt(),
+                            after["actorHp"].toDouble(), after["targetHp"].toDouble()});
+                    }
+                }
+                recordCaptureDecisions(ws.input);
+                if (m_decisionTrace != nullptr)
+                {
+                    m_decisionTrace->record(
+                        QStringLiteral("BUILD_STATS"),
+                        QStringLiteral(
+                            "actors=%1 totalCandidates=%2 validCandidates=%3 invalidCandidates=%4 missingUnits=%5 damageOracleCalls=%6 damageOracleHits=%7 maxCandidatesPerActor=%8 stockCoupledActors=%9")
+                            .arg(ws.input.actors.size())
+                            .arg(ws.buildStats.candidateCount)
+                            .arg(ws.buildStats.candidateCount - ws.buildStats.invalidCount)
+                            .arg(ws.buildStats.invalidCount)
+                            .arg(ws.buildStats.missingUnits)
+                            .arg(ws.buildStats.oracleCalls)
+                            .arg(ws.buildStats.oracleHits)
+                            .arg(ws.maxCandidatesPerActor)
+                            .arg(ws.stockCoupledActors));
+                    m_decisionTrace->flush();
+                }
+                return;
+            }
+        }
+    }
+#ifdef COW_CREEDFISH_COACH
+    if (m_coachQuietMode)
+    {
+        m_teamSelection = TurnPlanState::UnifiedReady;
+        m_assignment = Coordinator::AssignmentResult{};
+        Coordinator::dropFollowCandidates(ws.input);
+        return;
+    }
+#endif
+    const QString errMsg = QStringLiteral("[COORD][ERROR] Direct unified planning failed on day %1 player %2 (actors=%3)")
+        .arg(m_pMap->getCurrentDay())
+        .arg(m_pPlayer->getPlayerID())
+        .arg(ws.input.actors.size());
+    CONSOLE_PRINT(errMsg, GameConsole::eERROR);
+    if (isCombatJsonlEnabled())
+    {
+        const QString errPath = combatJsonlPath();
+        const QJsonObject errObj{
+            {"status", "DIRECT_UNIFIED_PLAN_FAILED"},
+            {"day", m_pMap->getCurrentDay()},
+            {"player", m_pPlayer->getPlayerID()},
+            {"actors", static_cast<qint64>(ws.input.actors.size())},
+            {"strict", strictCoordinatedFailureMode()},
+        };
+        if (!Coordinator::appendTraceRecords(errPath, {QString::fromUtf8(QJsonDocument(errObj).toJson(QJsonDocument::Compact))}))
+        {
+            qWarning() << "Combat error record write failed:" << errPath;
+        }
+    }
+    m_teamSelection = TurnPlanState::UnifiedReady;
+    m_assignment = Coordinator::AssignmentResult{};
+    Coordinator::dropFollowCandidates(ws.input);
+}
+
+void CoordinatedAi::buildTurnPlan()
+{
+    resetTurnPlanState();
     ++m_planSequence;
     const Coordinator::DecisionTraceIdentity traceIdentity{
         .day = m_pMap->getCurrentDay(),
@@ -651,13 +1386,12 @@ void CoordinatedAi::buildTurnPlan()
 #ifdef COW_CREEDFISH_COACH
         m_coachQuietMode ? nullptr :
 #endif
-        Coordinator::openDecisionTrace(traceIdentity);
+        openDecisionTraceFor(traceIdentity);
     if (m_decisionTrace != nullptr)
     {
         m_decisionTrace->record(
             QStringLiteral("PLAN_BEGIN"),
-            QStringLiteral(
-                "mapWidth=%1 mapHeight=%2 properties=%3")
+            QStringLiteral("mapWidth=%1 mapHeight=%2 properties=%3")
                 .arg(m_dayStartKnowledge.width())
                 .arg(m_dayStartKnowledge.height())
                 .arg(m_properties.size()));
@@ -666,48 +1400,14 @@ void CoordinatedAi::buildTurnPlan()
             m_decisionTrace.reset();
         }
     }
-    const bool timed =
-        m_decisionTrace != nullptr ||
-        Coordinator::planningTimingAuditEnabled();
-    if (timed)
-    {
-        planningStart = Clock::now();
-    }
+    const bool timed = m_decisionTrace != nullptr || Coordinator::planningTimingAuditEnabled();
     m_factLayersNanos = 0;
     m_propertyStockBuildNanos = 0;
     m_coPowerCheckNanos = 0;
-    if (m_decisionTrace != nullptr)
-    {
-        for (std::size_t propertyIndex = 0;
-             propertyIndex < m_properties.size();
-             ++propertyIndex)
-        {
-            const Coordinator::PropertyFacts & facts =
-                m_properties[propertyIndex];
-            const Coordinator::TilePoint tile{
-                facts.x, facts.y};
-            m_decisionTrace->record(
-                QStringLiteral("PROPERTY"),
-                QStringLiteral(
-                    "property=%1 stockColumn=%2 coordinate=%3 ownerId=%4 ownerSign=%5 capturable=%6 income=%7 currentCapturePoints=%8 currentCapturerKnowledge=%9 captureRate=%10 captureTurnsRemaining=%11")
-                    .arg(propertyIndex)
-                    .arg(m_propertyStock.columnSlotAt(tile))
-                    .arg(Coordinator::traceTile(tile))
-                    .arg(facts.ownerId)
-                    .arg(relationName(
-                        m_dayStartKnowledge.relation(
-                            facts.ownerId)))
-                    .arg(Coordinator::traceBool(
-                        facts.capturable))
-                    .arg(facts.incomePerTurn)
-                    .arg(facts.capturePoints)
-                    .arg(facts.capturerIndex)
-                    .arg(facts.captureRate)
-                    .arg(facts.captureTurnsRemaining));
-        }
-    }
+    recordPropertyDecisionTrace();
+
     const auto combat = Coordinator::combatMode();
-    bool legacyHarnessRequested =
+    const bool legacyHarnessRequested =
         qgetenv("COW_AI_ARENA_TEST") == "1" ||
         qgetenv("COW_COMBAT_EXECUTE_FIXED_ORDERS") == "1" ||
         qgetenv("COW_COORDINATED_LEGACY_TRIALS") == "1" ||
@@ -718,487 +1418,50 @@ void CoordinatedAi::buildTurnPlan()
 #endif
         ((combat == Coordinator::CombatMode::Acting) && !legacyHarnessRequested);
     m_directUnifiedTurnActive = directUnifiedActing;
-
     if (!directUnifiedActing)
     {
         m_assignment = Coordinator::AssignmentResult{};
         return;
     }
-    Coordinator::AssignmentInput input;
-    input.actionIds = Coordinator::engineActionIds();
-    input.unitLinks = linkKnownUnits(m_dayStartKnowledge);
-    std::optional<Coordinator::JointPlanStockValuer> stockValuer;
-    stockValuer.emplace(m_propertyStock, input.unitLinks, Coordinator::SequentialTierAuditMode::Full);
-    input.pStockValuer = &*stockValuer;
-    input.pTrace = m_decisionTrace.get();
-    input.measureTimings = timed;
-    Coordinator::DamageOracle oracle(*m_pMap);
-    oracle.clear();
-    if (m_turnLuckDay != m_pMap->getCurrentDay())
+
+    TurnPlanWorkspace ws(*m_pMap, m_dayStartKnowledge, m_attackOpportunities, m_properties, m_propertyStock);
+    ws.traceIdentity = traceIdentity;
+    ws.timed = timed;
+    ws.profilePath = unifiedProfilePath();
+    ws.profileEnabled = !ws.profilePath.isEmpty();
+    ws.directUnifiedActing = directUnifiedActing;
+    ws.input.actionIds = Coordinator::engineActionIds();
+    ws.input.unitLinks = linkKnownUnits(m_dayStartKnowledge);
+    ws.stockValuer.emplace(m_propertyStock, ws.input.unitLinks, Coordinator::SequentialTierAuditMode::Full);
+    ws.input.pStockValuer = &*ws.stockValuer;
+    ws.input.pTrace = m_decisionTrace.get();
+    ws.input.measureTimings = timed;
+
+    ensureTurnLuckNonce();
+    ws.oracle.setLuckPeek(m_turnLuckNonce, m_pPlayer->getPlayerID());
+    ws.replyBoard = std::make_shared<const Coordinator::ReplyBoard>(Coordinator::replyBoardOf(m_dayStartKnowledge));
+    if (localSessionMenu())
     {
-        m_turnLuckDay = m_pMap->getCurrentDay();
-        if (GlobalUtils::getUseSeed())
-        {
-            m_turnLuckNonce = Coordinator::computePeekedShotSeed(
-                GlobalUtils::getSeed(), m_pPlayer->getPlayerID(),
-                Coordinator::TilePoint{m_turnLuckDay, m_pMap->getMapWidth()},
-                Coordinator::TilePoint{m_pMap->getMapHeight(), static_cast<qint32>(m_properties.size())},
-                0.0, 0.0);
-        }
-        else
-        {
-            m_turnLuckNonce = QRandomGenerator::global()->bounded(1u, std::numeric_limits<quint32>::max());
-        }
-    }
-    oracle.setLuckPeek(m_turnLuckNonce, m_pPlayer->getPlayerID());
-    std::optional<Coordinator::DamageOracle> replyOracle;
-    std::optional<Coordinator::ReplyFactsBuilder> replyFacts;
-    std::shared_ptr<const Coordinator::ReplyBoard> replyBoard;
-    const bool replyRecorded = localSessionMenu();
-    if (true)
-    {
-        replyOracle.emplace(*m_pMap);
-        replyOracle->clear();
-        replyFacts.emplace(*m_pMap, m_dayStartKnowledge, m_attackOpportunities, m_properties, m_propertyStock,
-                           *replyOracle);
-        replyBoard = std::make_shared<const Coordinator::ReplyBoard>(Coordinator::replyBoardOf(m_dayStartKnowledge));
-    }
-    if (replyRecorded)
-    {
-        input.replyPrediction = {
+        ws.input.replyPrediction = {
             .mode = Coordinator::ReplyPrediction::Recorded,
-            .board = replyBoard,
+            .board = ws.replyBoard,
             .tally = std::make_shared<Coordinator::ReplyPredictionTally>(),
         };
     }
-    Coordinator::BundleBuildStats buildStats;
-    Coordinator::BundleBuildCache buildCache;
-    std::vector<ActorTiming> actorTimings;
-    std::int64_t candidateBuildNanos = 0;
-    std::int32_t maxCandidatesPerActor = 0;
-    const std::vector<Coordinator::KnownUnit> & units =
-        m_dayStartKnowledge.units();
-    const bool buildFollowTiles = true;
-    std::vector<Unit*> plannableUnits;
-    std::vector<Coordinator::TilePoint> plannableTiles;
-    if (buildFollowTiles)
-    {
-        plannableUnits.reserve(units.size());
-        for (const Coordinator::KnownUnit & known : units)
-        {
-            const bool allowHqChange = true;
-            Unit* pUnit = plannableUnit(known, allowHqChange);
-            plannableUnits.push_back(pUnit);
-            if (pUnit != nullptr)
-            {
-                plannableTiles.push_back(Coordinator::TilePoint{known.x, known.y});
-            }
-        }
-    }
-    const std::vector<Coordinator::TilePoint> followTiles =
-        Coordinator::followTilesFor(buildFollowTiles, std::move(plannableTiles));
-    static constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
-    const char * profilePath = std::getenv("COW_UNIFIED_PROFILE");
-    const bool profileEnabled = profilePath != nullptr && profilePath[0] != '\0';
-    Clock::time_point profCandStart;
-    if (profileEnabled)
-    {
-        profCandStart = Clock::now();
-    }
-    for (std::size_t slot = 0; slot < units.size(); ++slot)
-    {
-        Coordinator::pumpUiEventsIfDue();
-        Unit* pUnit = buildFollowTiles ? plannableUnits[slot] : plannableUnit(units[slot], directUnifiedActing);
-        if (m_decisionTrace != nullptr &&
-            m_dayStartKnowledge.relation(
-                units[slot].ownerId) ==
-                Coordinator::Relation::Own)
-        {
-            Unit* pLive = pUnit;
-            if (pLive == nullptr)
-            {
-                pLive = Coordinator::liveUnitFor(
-                    *m_pMap, units[slot]);
-            }
-            m_decisionTrace->record(
-                QStringLiteral("ACTOR"),
-                QStringLiteral(
-                    "actorKnowledge=%1 actor=%2 type=%3 origin=%4 hpSteps=%5 movementPoints=%6 canCapture=%7 captureRate=%8 hasMoved=%9 aiMode=%10 plannable=%11")
-                    .arg(slot)
-                    .arg(
-                        pLive == nullptr
-                            ? Coordinator::NO_UNIT
-                            : pLive->getUniqueID())
-                    .arg(units[slot].unitId)
-                    .arg(Coordinator::traceTile(
-                        Coordinator::TilePoint{
-                            units[slot].x,
-                            units[slot].y}))
-                    .arg(units[slot].hpRounded)
-                    .arg(units[slot].movementPoints)
-                    .arg(Coordinator::traceBool(
-                        units[slot].canCapture))
-                    .arg(units[slot].captureRate)
-                    .arg(Coordinator::traceBool(
-                        units[slot].hasMoved))
-                    .arg(
-                        pLive == nullptr
-                            ? -1
-                            : static_cast<qint32>(
-                                  pLive->getAiMode()))
-                    .arg(Coordinator::traceBool(
-                        pUnit != nullptr)));
-        }
-        if (pUnit == nullptr)
-        {
-            continue;
-        }
-        Coordinator::AssignmentActor actor;
-        actor.knowledgeUnitIndex = static_cast<qint32>(slot);
-        actor.engineUnitId = pUnit->getUniqueID();
-        Clock::time_point candidateStart;
-        if (timed)
-        {
-            candidateStart = Clock::now();
-        }
-        const std::int32_t generatedBefore =
-            buildStats.candidateCount;
-        actor.candidates = candidatesFor(
-            m_dayStartKnowledge,
-            m_attackOpportunities,
-            m_properties,
-            m_propertyStock,
-            oracle,
-            actor.knowledgeUnitIndex,
-            buildStats,
-            replyFacts ? &*replyFacts : nullptr,
-            followTiles,
-            &actor.todayCandidates,
-            &buildCache);
-        if (timed)
-        {
-            const std::int32_t generatedCandidateCount =
-                buildStats.candidateCount - generatedBefore;
-            const std::int64_t actorCandidateNanos =
-                std::chrono::duration_cast<
-                    std::chrono::nanoseconds>(
-                    Clock::now() - candidateStart)
-                    .count();
-            candidateBuildNanos += actorCandidateNanos;
-            maxCandidatesPerActor = std::max(
-                maxCandidatesPerActor,
-                generatedCandidateCount);
-            if (m_decisionTrace != nullptr)
-            {
-                actorTimings.push_back(ActorTiming{
-                    .knowledgeUnitIndex =
-                        actor.knowledgeUnitIndex,
-                    .engineUnitId = actor.engineUnitId,
-                    .generatedCandidateCount =
-                        generatedCandidateCount,
-                    .validCandidateCount =
-                        static_cast<std::int32_t>(
-                            actor.candidates.size()),
-                    .nanos = actorCandidateNanos,
-                });
-            }
-        }
-        input.actors.push_back(std::move(actor));
-    }
 
-    // Stage 2: append 1-pass breakthrough candidates across enemies killable this turn.
-    double profCandGenMs = 0.0;
-    double profBreakthroughMs = 0.0;
-    if (profileEnabled)
+    buildAssignmentActors(ws);
+    ws.hasUnresolvedBreakableTerrainKill = runBreakthroughCandidatePasses(ws);
+    if (ws.timed)
     {
-        const auto now = Clock::now();
-        profCandGenMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profCandStart).count() / PROFILE_NS_TO_MS;
-        profCandStart = now;
-    }
-    if (directUnifiedActing && !input.actors.empty())
-    {
-        std::vector<std::int32_t> maxDmgByEnemyKi(units.size(), 0);
-        for (const Coordinator::AssignmentActor & actor : input.actors)
+        for (const Coordinator::AssignmentActor & actor : ws.input.actors)
         {
-            std::map<std::int32_t, std::int32_t> actorBestByEnemy;
-            for (const Coordinator::CandidateBundle & cand : actor.candidates)
+            if (ws.stockValuer->affectsStock(actor.engineUnitId))
             {
-                if (!cand.valuation.valid || cand.bundle.components.size() != 1) continue;
-                const auto & comp = cand.bundle.components.front();
-                if (comp.kind != Coordinator::ComponentKind::Fire ||
-                    Coordinator::isTerrainTargetId(comp.fire.targetUnitId))
-                    continue;
-                const std::int32_t eKi = comp.fire.targetUnitId;
-                if (eKi < 0 || eKi >= static_cast<std::int32_t>(units.size())) continue;
-                auto & best = actorBestByEnemy[eKi];
-                best = std::max(best, comp.fire.damageSteps);
-            }
-            for (const auto & [eKi, dmg] : actorBestByEnemy)
-                maxDmgByEnemyKi[static_cast<std::size_t>(eKi)] += dmg;
-        }
-        std::vector<Coordinator::KillableEnemyTarget> killableEnemies;
-        for (std::size_t eKi = 0; eKi < units.size(); ++eKi)
-        {
-            if (maxDmgByEnemyKi[eKi] < units[eKi].hpRounded) continue;
-            if (eKi >= input.unitLinks.size()) continue;
-            const auto & link = input.unitLinks[eKi];
-            if (link.engineUnitId == Coordinator::NO_UNIT || link.tile == Coordinator::INVALID_TILE) continue;
-            killableEnemies.push_back({static_cast<std::int32_t>(eKi), link.engineUnitId, link.tile});
-        }
-        if (!killableEnemies.empty())
-        {
-            const Coordinator::BundleBuildContext breakthroughCtx{
-                .map = *m_pMap,
-                .player = *m_pPlayer,
-                .knowledge = m_dayStartKnowledge,
-                .enemyReach = m_attackOpportunities,
-                .properties = m_properties,
-                .mobility = m_mobilityFields,
-                .propertyStock = m_propertyStock,
-                .oracle = oracle,
-                .valuation = Coordinator::makeValuationContext(*m_pMap),
-                .pTrace = m_decisionTrace.get(),
-                .pReplyFacts = replyFacts ? &*replyFacts : nullptr,
-                .followTiles = followTiles,
-                .pCache = &buildCache,
-            };
-            for (Coordinator::AssignmentActor & actor : input.actors)
-            {
-                Clock::time_point btStart;
-                if (timed) btStart = Clock::now();
-                const std::int32_t btBefore = buildStats.candidateCount;
-                Coordinator::appendKillBreakthroughCandidates(
-                    breakthroughCtx, killableEnemies, actor.knowledgeUnitIndex,
-                    actor.candidates, &actor.todayCandidates, buildStats);
-                if (timed)
-                {
-                    candidateBuildNanos += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        Clock::now() - btStart).count();
-                    maxCandidatesPerActor = std::max<std::int32_t>(
-                        maxCandidatesPerActor, buildStats.candidateCount - btBefore);
-                }
+                ++ws.stockCoupledActors;
             }
         }
     }
-
-    if (profileEnabled)
-    {
-        profBreakthroughMs = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - profCandStart).count() /
-            PROFILE_NS_TO_MS;
-        if (std::FILE * f = std::fopen(profilePath, "a"))
-        {
-            std::fprintf(f, "ai_candgen=%.1f ai_breakthrough=%.1f\n", profCandGenMs, profBreakthroughMs);
-            std::fclose(f);
-        }
-    }
-
-    std::int32_t stockCoupledActors = 0;
-    if (timed)
-    {
-        for (const Coordinator::AssignmentActor & actor :
-             input.actors)
-        {
-            if (stockValuer->affectsStock(
-                    actor.engineUnitId))
-            {
-                ++stockCoupledActors;
-            }
-        }
-    }
-    std::int64_t combatCompareNanos = 0;
-    if (directUnifiedActing)
-    {
-        m_directUnifiedTurnActive = true;
-        m_assignment = Coordinator::AssignmentResult{};
-#ifdef COW_CREEDFISH_COACH
-        if (input.actors.empty() && !m_coachQuietMode)
-#else
-        if (input.actors.empty())
-#endif
-        {
-            m_teamSelection = TeamSelection::OpenTactical;
-            recordCaptureDecisions(input);
-            return;
-        }
-        std::vector<Coordinator::MasterActorSelection> selections;
-        selections.reserve(input.actors.size());
-        m_assignment.selections.reserve(input.actors.size());
-        bool seedValid = true;
-        for (const Coordinator::AssignmentActor & actor : input.actors)
-        {
-            int waitOpt = Coordinator::NO_CANDIDATE;
-            for (int opt = 0; opt < static_cast<int>(actor.candidates.size()); ++opt)
-            {
-                const auto & cand = actor.candidates[static_cast<std::size_t>(opt)];
-                if (!Coordinator::isPlannableCandidate(input.actionIds, input.unitLinks, cand) ||
-                    Coordinator::isFollowCandidate(actor, static_cast<std::size_t>(opt)))
-                    continue;
-                if (Coordinator::planBundleKindOf(cand.bundle) == Coordinator::PlanBundleKind::Wait &&
-                    cand.bundle.destination == cand.bundle.origin &&
-                    cand.bundle.components.empty())
-                {
-                    waitOpt = opt;
-                    break;
-                }
-                if (waitOpt == Coordinator::NO_CANDIDATE)
-                    waitOpt = opt;
-            }
-            if (waitOpt == Coordinator::NO_CANDIDATE)
-            {
-                seedValid = false;
-                break;
-            }
-            const auto & cand = actor.candidates[static_cast<std::size_t>(waitOpt)];
-            const Coordinator::PlannedAction action = Coordinator::plannedActionFrom(
-                input.actionIds, input.unitLinks, actor.engineUnitId, cand);
-            const std::int32_t actionIndex = m_assignment.plan.addAction(action);
-            if (Coordinator::claimFor(m_assignment.plan, actionIndex, cand) !=
-                Coordinator::ReservationResult::Granted)
-            {
-                seedValid = false;
-                break;
-            }
-            const Coordinator::MilliFunds seated = Coordinator::checkedSeatedCandidateValue(
-                cand, m_assignment.plan.action(actionIndex).plannedDamageSteps).value_or(0);
-            m_assignment.selections.push_back(Coordinator::AssignmentResult::Selection{
-                .knowledgeUnitIndex = actor.knowledgeUnitIndex,
-                .engineUnitId = actor.engineUnitId,
-                .actionIndex = actionIndex,
-                .candidateIndex = waitOpt,
-                .greedyCandidateIndex = waitOpt,
-                .seatedValue = seated,
-                .stockCoupled = stockValuer->affectsStock(actor.engineUnitId),
-                .phase = Coordinator::AssignmentResult::SelectionPhase::Master,
-            });
-            selections.push_back(Coordinator::MasterActorSelection{
-                .engineUnitId = actor.engineUnitId,
-                .actionIndex = actionIndex,
-                .candidateIndex = waitOpt,
-                .role = Coordinator::MasterActorRole::Mutable,
-                .stockRow = stockValuer->stockRow(actor.engineUnitId),
-                .seatedValue = std::nullopt,
-            });
-        }
-        if (seedValid)
-        {
-            static_cast<void>(m_assignment.plan.rebuildVacateEdges(Coordinator::planOccupancy(m_assignment.plan)));
-            m_assignment.executionOrder = m_assignment.plan.executionOrder().order;
-            static std::atomic<std::uint64_t> s_unifiedSessionId{1};
-            const std::uint64_t sid = s_unifiedSessionId.fetch_add(1, std::memory_order_relaxed);
-            const auto built = Coordinator::buildMasterAssignmentProblem(
-                input,
-                Coordinator::MasterAssignmentBuildRequest{
-                    .sessionIdentity = sid,
-                    .selections = selections,
-                    .pIncumbentPlan = &m_assignment.plan,
-                    .incumbentExecutionOrder = m_assignment.executionOrder,
-                });
-            const auto handoff = Coordinator::handOffMasterPlan(
-                built.valid() && built.problem ? &*built.problem : nullptr, m_assignment);
-            if (handoff.status == Coordinator::MasterPlanHandoffStatus::Ready && handoff.handoff && replyBoard)
-            {
-                static constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
-                static constexpr std::int64_t PLAY_BASE_ALLOWANCE = 60'000'000;
-                static constexpr std::int64_t PLAY_ALLOWANCE_PER_ACTOR = 2'000'000;
-                const std::int64_t turnAllowance = PLAY_BASE_ALLOWANCE +
-                    PLAY_ALLOWANCE_PER_ACTOR * static_cast<std::int64_t>(input.actors.size());
-                const std::int64_t combatAllowance = std::max<std::int64_t>(
-                    combatShare(turnAllowance, input, m_dayStartKnowledge), UNIFIED_FULL_SEARCH_WORK_BUDGET);
-                const auto rememberedStealth = rememberedStealthEnemies();
-                const auto combatStart = Clock::now();
-                auto evidence = Coordinator::planUnifiedTurn(
-                    traceIdentity, *m_pMap, m_dayStartKnowledge, m_mobilityFields, *handoff.handoff,
-                    *replyBoard, m_propertyStock, m_assignment, m_properties, combatAllowance,
-                    replyFacts ? &*replyFacts : nullptr, m_turnLuckNonce, rememberedStealth);
-                combatCompareNanos = planningNanosSince(combatStart, true);
-                evidence["elapsedNanos"] = static_cast<qint64>(combatCompareNanos);
-                evidence["allocatedCombatWork"] = static_cast<qint64>(combatAllowance);
-#ifdef COW_CREEDFISH_COACH
-                if (m_coachQuietMode)
-                {
-                    m_lastCoachEvidence = evidence;
-                }
-                else
-#endif
-                {
-                    const auto combatPath =
-                        Settings::getInstance()->getUserPath() + QStringLiteral("coordinated-ai-combat.jsonl");
-                    if (!Coordinator::appendTraceRecords(
-                            combatPath, {QString::fromUtf8(QJsonDocument(evidence).toJson(QJsonDocument::Compact))}))
-                        qWarning() << "Combat comparison record write failed:" << combatPath;
-                }
-                if (evidence.value("installed").toBool())
-                {
-                    m_teamSelection = TeamSelection::OpenTactical;
-                    m_planHasOmniscientPostKill = directUnifiedActing;
-                    const auto selectedTeam =
-                        evidence.value("openTacticalHearing").toObject().value("selectedPhysicalTeam").toObject();
-                    for (const auto & entry : selectedTeam.value("orders").toArray())
-                    {
-                        const auto order = entry.toObject();
-                        const auto after = order.value("combatAfter").toObject();
-                        if (!after.isEmpty())
-                        {
-                            m_expectedFireResults.emplace(order["actionIndex"].toInt(), ExpectedFireResult{
-                                order["unit"].toInt(), order["targetUnit"].toInt(),
-                                after["actorHp"].toDouble(), after["targetHp"].toDouble()});
-                        }
-                    }
-                    recordCaptureDecisions(input);
-                    if (m_decisionTrace != nullptr)
-                    {
-                        m_decisionTrace->record(
-                            QStringLiteral("BUILD_STATS"),
-                            QStringLiteral(
-                                "actors=%1 totalCandidates=%2 validCandidates=%3 invalidCandidates=%4 missingUnits=%5 damageOracleCalls=%6 damageOracleHits=%7 maxCandidatesPerActor=%8 stockCoupledActors=%9")
-                                .arg(input.actors.size())
-                                .arg(buildStats.candidateCount)
-                                .arg(buildStats.candidateCount - buildStats.invalidCount)
-                                .arg(buildStats.invalidCount)
-                                .arg(buildStats.missingUnits)
-                                .arg(buildStats.oracleCalls)
-                                .arg(buildStats.oracleHits)
-                                .arg(maxCandidatesPerActor)
-                                .arg(stockCoupledActors));
-                        m_decisionTrace->flush();
-                    }
-                    return;
-                }
-            }
-        }
-#ifdef COW_CREEDFISH_COACH
-        if (m_coachQuietMode)
-        {
-            m_teamSelection = TeamSelection::OpenTactical;
-            m_assignment = Coordinator::AssignmentResult{};
-            Coordinator::dropFollowCandidates(input);
-            return;
-        }
-#endif
-        const QString errMsg = QStringLiteral("[COORD][ERROR] Direct unified planning failed on day %1 player %2 (actors=%3)")
-            .arg(m_pMap->getCurrentDay())
-            .arg(m_pPlayer->getPlayerID())
-            .arg(input.actors.size());
-        CONSOLE_PRINT(errMsg, GameConsole::eERROR);
-        const QString errPath = Settings::getInstance()->getUserPath() + QStringLiteral("coordinated-ai-combat.jsonl");
-        const QJsonObject errObj{
-            {"status", "DIRECT_UNIFIED_PLAN_FAILED"},
-            {"day", m_pMap->getCurrentDay()},
-            {"player", m_pPlayer->getPlayerID()},
-            {"actors", static_cast<qint64>(input.actors.size())},
-            {"strict", strictCoordinatedFailureMode()},
-        };
-        Coordinator::appendTraceRecords(errPath, {QString::fromUtf8(QJsonDocument(errObj).toJson(QJsonDocument::Compact))});
-        m_teamSelection = TeamSelection::OpenTactical;
-        m_assignment = Coordinator::AssignmentResult{};
-        Coordinator::dropFollowCandidates(input);
-        if (strictCoordinatedFailureMode())
-        {
-            constexpr int STRICT_COORD_FAILURE_EXIT_CODE = 4;
-            QCoreApplication::exit(STRICT_COORD_FAILURE_EXIT_CODE);
-        }
-        return;
-    }
+    seedAndSolveUnifiedAssignment(ws);
 }
 
 Unit* CoordinatedAi::plannableUnit(
@@ -1609,32 +1872,33 @@ bool CoordinatedAi::useStartOfDayCoPower()
 
 void CoordinatedAi::invalidateSelectedTeam(qint32 actionIndex,qint32 unit,const QString &reason,bool &replanAllowed)
 {
-    const auto status = m_teamSelection == TeamSelection::FundedClear
-        ? QStringLiteral("FUNDED_CLEAR_TEAM_INVALIDATED") : m_teamSelection == TeamSelection::StockProgress
-        ? QStringLiteral("STOCK_PROGRESS_TEAM_INVALIDATED") : m_teamSelection == TeamSelection::OpenTactical
-        ? QStringLiteral("OPEN_TACTICAL_TEAM_INVALIDATED") : m_teamSelection == TeamSelection::FactoryProgram
-        ? QStringLiteral("FACTORY_PROGRAM_TEAM_INVALIDATED") : QStringLiteral("RANKED_TEAM_INVALIDATED");
-    const QJsonObject invalidation{{"status", status},
-        {"day", m_pMap->getCurrentDay()}, {"player", m_pPlayer->getPlayerID()},
-        {"planSequence", static_cast<qint64>(m_planSequence)}, {"unit", unit},
-        {"actionIndex", actionIndex}, {"reason", reason}};
-    const auto path = Settings::getInstance()->getUserPath() + QStringLiteral("coordinated-ai-combat.jsonl");
-    if (!Coordinator::appendTraceRecords(path, {QString::fromUtf8(QJsonDocument(invalidation).toJson(QJsonDocument::Compact))}))
-        qWarning() << "Selected team invalidation record write failed:" << path;
+    if (isCombatJsonlEnabled())
+    {
+        const QString status = m_teamSelection == TurnPlanState::UnifiedReady
+            ? QStringLiteral("OPEN_TACTICAL_TEAM_INVALIDATED")
+            : QStringLiteral("UNIFIED_PLAN_UNBUILT_INVALIDATED");
+        const QJsonObject invalidation{{"status", status},
+            {"day", m_pMap->getCurrentDay()}, {"player", m_pPlayer->getPlayerID()},
+            {"planSequence", static_cast<qint64>(m_planSequence)}, {"unit", unit},
+            {"actionIndex", actionIndex}, {"reason", reason}};
+        const QString path = combatJsonlPath();
+        if (!Coordinator::appendTraceRecords(path, {QString::fromUtf8(QJsonDocument(invalidation).toJson(QJsonDocument::Compact))}))
+        {
+            qWarning() << "Selected team invalidation record write failed:" << path;
+        }
+    }
     const bool directActive = m_directUnifiedTurnActive;
-    m_teamSelection = directActive ? TeamSelection::OpenTactical : TeamSelection::Ordinary;
-    m_pendingExpectedFire.reset();
-    m_pendingTerrainFire.reset();
-    m_pendingUnload = false;
-    m_expectedFireResults.clear();
-    m_assignment = Coordinator::AssignmentResult{};
-    m_executionCursor = 0;
+    resetTurnPlanState();
+    m_teamSelection = directActive ? TurnPlanState::UnifiedReady : TurnPlanState::Unbuilt;
     if (replanAllowed)
     {
         replanAllowed = false;
         m_factLayersDay = UNBUILT_DAY;
         m_planDay = UNBUILT_DAY;
-        if (ensureFactLayers()) ensureTurnPlan();
+        if (ensureFactLayers())
+        {
+            ensureTurnPlan();
+        }
     }
     else if (directActive)
     {
@@ -1644,11 +1908,6 @@ void CoordinatedAi::invalidateSelectedTeam(qint32 actionIndex,qint32 unit,const 
             .arg(unit)
             .arg(reason);
         CONSOLE_PRINT(errMsg, GameConsole::eERROR);
-        if (strictCoordinatedFailureMode())
-        {
-            constexpr int STRICT_COORD_FAILURE_EXIT_CODE = 4;
-            QCoreApplication::exit(STRICT_COORD_FAILURE_EXIT_CODE);
-        }
     }
 }
 
@@ -1740,17 +1999,26 @@ bool CoordinatedAi::executeNextPlannedAction()
     if (m_executionCursor < m_assignment.executionOrder.size())
     {
         bool newlyRevealedEnemy = false;
-        const qint32 mapW = m_pMap->getMapWidth();
-        const qint32 mapH = m_pMap->getMapHeight();
-        for (qint32 y = 0; y < mapH && !newlyRevealedEnemy; ++y)
+        const qint32 playerCount = m_pMap->getPlayerCount();
+        for (qint32 pid = 0; pid < playerCount && !newlyRevealedEnemy; ++pid)
         {
-            for (qint32 x = 0; x < mapW; ++x)
+            Player * pOther = m_pMap->getPlayer(pid);
+            if (pOther == nullptr || pOther->getIsDefeated() || m_pPlayer->checkAlliance(pOther) != GameEnums::Alliance_Enemy)
             {
-                Terrain * pT = m_pMap->getTerrain(x, y);
-                Unit * pU = pT != nullptr ? pT->getUnit() : nullptr;
-                if (pU == nullptr || pU->getOwner() == nullptr ||
-                    m_pPlayer->checkAlliance(pU->getOwner()) != GameEnums::Alliance_Enemy)
+                continue;
+            }
+            spQmlVectorUnit pEnemyUnits = pOther->getSpUnits();
+            if (pEnemyUnits.get() == nullptr)
+            {
+                continue;
+            }
+            for (qint32 ui = 0; ui < pEnemyUnits->size(); ++ui)
+            {
+                Unit * pU = pEnemyUnits->at(ui);
+                if (pU == nullptr || pU->getHpRounded() <= 0)
+                {
                     continue;
+                }
                 if (!pU->isStealthed(m_pPlayer) && !m_visibleEnemyUnitIdsAtPlanStart.contains(pU->getUniqueID()))
                 {
                     newlyRevealedEnemy = true;
@@ -1868,7 +2136,7 @@ bool CoordinatedAi::performPlannedAction(
                 .arg(original.targetUnitId));
     }
     const std::optional<quint32> luckPeekNonce =
-        (m_teamSelection == TeamSelection::OpenTactical && m_turnLuckDay == m_pMap->getCurrentDay())
+        (m_teamSelection == TurnPlanState::UnifiedReady && m_turnLuckDay == m_pMap->getCurrentDay())
             ? std::optional<quint32>(m_turnLuckNonce)
             : std::nullopt;
     Coordinator::EngineActionBuildResult result =
@@ -1892,74 +2160,8 @@ bool CoordinatedAi::performPlannedAction(
     }
     if (!result)
     {
-        if (m_teamSelection != TeamSelection::Ordinary || m_directUnifiedTurnActive)
-        {
-            invalidateSelectedTeam(actionIndex,original.unitId,engineActionFailureName(result.failure),replanAllowed);
-            return false;
-        }
-        if (!replanAllowed)
-        {
-            failPlannedAction(actionIndex);
-            if (m_decisionTrace != nullptr)
-            {
-                m_decisionTrace->record(
-                    QStringLiteral("EXECUTION_RESULT"),
-                    QStringLiteral(
-                        "actor=%1 actionIndex=%2 success=false reason=REPLAN_ALREADY_USED")
-                        .arg(original.unitId)
-                        .arg(actionIndex));
-                m_decisionTrace->flush();
-            }
-            return false;
-        }
-        replanAllowed = false;
-        if (!replanFailedAction(actionIndex))
-        {
-            failPlannedAction(actionIndex);
-            if (m_decisionTrace != nullptr)
-            {
-                m_decisionTrace->record(
-                    QStringLiteral("EXECUTION_RESULT"),
-                    QStringLiteral(
-                        "actor=%1 actionIndex=%2 success=false reason=REPLAN_FAILED")
-                        .arg(original.unitId)
-                        .arg(actionIndex));
-                m_decisionTrace->flush();
-            }
-            return false;
-        }
-        result = Coordinator::buildEngineAction(
-            *m_pMap,
-            *m_pPlayer,
-            m_assignment.plan.action(actionIndex));
-        if (m_decisionTrace != nullptr)
-        {
-            m_decisionTrace->record(
-                QStringLiteral("EXECUTION_BUILD"),
-                QStringLiteral(
-                    "actor=%1 actionIndex=%2 attempt=REPLAN success=%3 failure=%4")
-                    .arg(original.unitId)
-                    .arg(actionIndex)
-                    .arg(Coordinator::traceBool(
-                        static_cast<bool>(result)))
-                    .arg(engineActionFailureName(
-                        result.failure)));
-        }
-        if (!result)
-        {
-            failPlannedAction(actionIndex);
-            if (m_decisionTrace != nullptr)
-            {
-                m_decisionTrace->record(
-                    QStringLiteral("EXECUTION_RESULT"),
-                    QStringLiteral(
-                        "actor=%1 actionIndex=%2 success=false reason=REPLAN_BUILD_FAILED")
-                        .arg(original.unitId)
-                        .arg(actionIndex));
-                m_decisionTrace->flush();
-            }
-            return false;
-        }
+        invalidateSelectedTeam(actionIndex, original.unitId, engineActionFailureName(result.failure), replanAllowed);
+        return false;
     }
     const bool committed =
         m_assignment.plan.commit(actionIndex);
@@ -1975,22 +2177,7 @@ bool CoordinatedAi::performPlannedAction(
     }
     if (!committed)
     {
-        if(m_teamSelection != TeamSelection::Ordinary || m_directUnifiedTurnActive)
-        {
-            invalidateSelectedTeam(actionIndex,original.unitId,QStringLiteral("COMMIT_FAILED"),replanAllowed);
-            return false;
-        }
-        failPlannedAction(actionIndex);
-        if (m_decisionTrace != nullptr)
-        {
-            m_decisionTrace->record(
-                QStringLiteral("EXECUTION_RESULT"),
-                QStringLiteral(
-                    "actor=%1 actionIndex=%2 success=false reason=COMMIT_FAILED")
-                    .arg(original.unitId)
-                    .arg(actionIndex));
-            m_decisionTrace->flush();
-        }
+        invalidateSelectedTeam(actionIndex, original.unitId, QStringLiteral("COMMIT_FAILED"), replanAllowed);
         return false;
     }
     if (m_decisionTrace != nullptr)
@@ -2014,266 +2201,29 @@ bool CoordinatedAi::performPlannedAction(
     }
     const Coordinator::PlannedAction & finalActionRef = m_assignment.plan.action(actionIndex);
     spGameAction actionToEmit = result.action;
-    if (unifiedSpecialActionsActive())
-    {
-        if (spGameAction upgraded = maybeUpgradeMoveToJoinOrStealth(finalActionRef, result.action);
-            upgraded.get() != nullptr)
-        {
-            actionToEmit = std::move(upgraded);
-        }
-    }
-    if (m_teamSelection != TeamSelection::Ordinary)
+    if (m_teamSelection == TurnPlanState::UnifiedReady)
     {
         if (m_expectedFireResults.contains(actionIndex))
+        {
             m_pendingExpectedFire = actionIndex;
+        }
         else if (Coordinator::isTerrainTargetId(finalActionRef.targetUnitId))
+        {
             m_pendingTerrainFire = ExpectedTerrainFire{finalActionRef.target, finalActionRef.unitId};
+        }
     }
     if (actionToEmit.get() != nullptr && actionToEmit->getActionID() == QLatin1String(ACTION_UNLOAD))
+    {
         m_pendingUnload = true;
+    }
     emit sigPerformAction(actionToEmit);
     return true;
-}
-
-void CoordinatedAi::failPlannedAction(qint32 actionIndex)
-{
-    static_cast<void>(
-        m_assignment.plan.markFailed(actionIndex));
-}
-
-bool CoordinatedAi::replanFailedAction(qint32 actionIndex)
-{
-    const Coordinator::PlannedAction previous =
-        m_assignment.plan.action(actionIndex);
-    if (m_decisionTrace != nullptr)
-    {
-        m_decisionTrace->record(
-            QStringLiteral("REPLAN_BEGIN"),
-            QStringLiteral(
-                "actor=%1 actionIndex=%2 originalKind=%3 originalActionId=%4 originalPath=%5 originalDestination=%6 originalTarget=%7")
-                .arg(previous.unitId)
-                .arg(actionIndex)
-                .arg(Coordinator::traceBundleKind(
-                    previous.kind))
-                .arg(previous.actionId)
-                .arg(Coordinator::tracePath(
-                    previous.path))
-                .arg(Coordinator::traceTile(
-                    previous.destination))
-                .arg(Coordinator::traceTile(
-                    previous.target)));
-    }
-    const qint32 engineUnitId =
-        previous.unitId;
-    Unit* pUnit = m_pMap->getUnit(engineUnitId);
-    if (pUnit == nullptr ||
-        pUnit->getOwner() != m_pPlayer ||
-        pUnit->getHasMoved())
-    {
-        if (m_decisionTrace != nullptr)
-        {
-            m_decisionTrace->record(
-                QStringLiteral("REPLAN_RESULT"),
-                QStringLiteral(
-                    "actor=%1 actionIndex=%2 success=false reason=ACTOR_UNAVAILABLE")
-                    .arg(engineUnitId)
-                    .arg(actionIndex));
-        }
-        return false;
-    }
-    const Coordinator::BattlefieldKnowledge knowledge =
-        Coordinator::BattlefieldKnowledge::capture(
-            *m_pMap, *m_pPlayer);
-    const qint32 actorUnitIndex = knowledge.unitIndexAt(
-        pUnit->Unit::getX(), pUnit->Unit::getY());
-    if (actorUnitIndex == Coordinator::NO_UNIT)
-    {
-        if (m_decisionTrace != nullptr)
-        {
-            m_decisionTrace->record(
-                QStringLiteral("REPLAN_RESULT"),
-                QStringLiteral(
-                    "actor=%1 actionIndex=%2 success=false reason=ACTOR_NOT_IN_FRESH_KNOWLEDGE")
-                    .arg(engineUnitId)
-                    .arg(actionIndex));
-        }
-        return false;
-    }
-    const Coordinator::AttackOpportunityField enemyReach =
-        Coordinator::buildAttackOpportunityField(
-            *m_pMap, knowledge, m_mobilityFields);
-    const std::vector<Coordinator::PropertyFacts> properties =
-        Coordinator::buildPropertyEconomics(*m_pMap, knowledge);
-    Coordinator::PropertyStockField propertyStock =
-        Coordinator::buildPropertyStockField(
-            *m_pMap,
-            knowledge,
-            properties,
-            m_mobilityFields,
-            Coordinator::makeValuationContext(*m_pMap).horizonTurns);
-    Coordinator::DamageOracle oracle(*m_pMap);
-    oracle.clear();
-    if (m_teamSelection == TeamSelection::OpenTactical && m_turnLuckDay == m_pMap->getCurrentDay())
-    {
-        oracle.setLuckPeek(m_turnLuckNonce, m_pPlayer->getPlayerID());
-    }
-    Coordinator::BundleBuildStats buildStats;
-    const std::vector<Coordinator::CandidateBundle> candidates =
-        candidatesFor(
-            knowledge,
-            enemyReach,
-            properties,
-            propertyStock,
-            oracle,
-            actorUnitIndex,
-            buildStats,
-            nullptr);
-    if (m_decisionTrace != nullptr)
-    {
-        m_decisionTrace->record(
-            QStringLiteral("REPLAN_CANDIDATE_SET"),
-            QStringLiteral(
-                "actor=%1 actionIndex=%2 actorKnowledge=%3 candidates=%4 generated=%5 invalid=%6")
-                .arg(engineUnitId)
-                .arg(actionIndex)
-                .arg(actorUnitIndex)
-                .arg(candidates.size())
-                .arg(buildStats.candidateCount)
-                .arg(buildStats.invalidCount));
-    }
-    const Coordinator::PlanActionIds actionIds =
-        Coordinator::engineActionIds();
-    const std::vector<Coordinator::KnownUnitLink> unitLinks =
-        linkKnownUnits(knowledge);
-    for (std::size_t candidateIndex = 0;
-         candidateIndex < candidates.size();
-         ++candidateIndex)
-    {
-        const Coordinator::CandidateBundle & candidate =
-            candidates[candidateIndex];
-        if (!Coordinator::isPlannableCandidate(
-                actionIds, unitLinks, candidate))
-        {
-            if (m_decisionTrace != nullptr &&
-                m_decisionTrace
-                    ->candidateDetailsEnabled())
-            {
-                m_decisionTrace->record(
-                    QStringLiteral("REPLAN_SAME_INTENT"),
-                    QStringLiteral(
-                        "actor=%1 actionIndex=%2 candidate=%3 plannable=false sameIntent=false claim=NOT_ATTEMPTED selected=false")
-                        .arg(engineUnitId)
-                        .arg(actionIndex)
-                        .arg(candidateIndex));
-            }
-            continue;
-        }
-        const Coordinator::PlannedAction fresh =
-            Coordinator::plannedActionFrom(
-                actionIds,
-                unitLinks,
-                engineUnitId,
-                candidate);
-        const bool sameIntent =
-            sameExecutionIntent(previous, fresh);
-        if (m_decisionTrace != nullptr &&
-            m_decisionTrace
-                ->candidateDetailsEnabled() &&
-            !sameIntent)
-        {
-            m_decisionTrace->record(
-                QStringLiteral("REPLAN_SAME_INTENT"),
-                QStringLiteral(
-                    "actor=%1 actionIndex=%2 candidate=%3 plannable=true sameIntent=false claim=NOT_ATTEMPTED selected=false")
-                    .arg(engineUnitId)
-                    .arg(actionIndex)
-                    .arg(candidateIndex));
-        }
-        if (sameIntent)
-        {
-            const Coordinator::ReservationResult claim =
-                Coordinator::installCandidate(
-                    m_assignment.plan,
-                    actionIndex,
-                    fresh,
-                    candidate);
-            if (m_decisionTrace != nullptr)
-            {
-                m_decisionTrace->record(
-                    QStringLiteral("REPLAN_SAME_INTENT"),
-                    QStringLiteral(
-                        "actor=%1 actionIndex=%2 candidate=%3 generated=%4 plannable=true sameIntent=true claim=%5 selected=%6")
-                        .arg(engineUnitId)
-                        .arg(actionIndex)
-                        .arg(candidateIndex)
-                        .arg(candidate.generationIndex)
-                        .arg(Coordinator::
-                                 traceReservationResult(
-                                     claim))
-                        .arg(Coordinator::traceBool(
-                            claim ==
-                            Coordinator::
-                                ReservationResult::
-                                    Granted)));
-            }
-            if (claim ==
-                Coordinator::ReservationResult::Granted)
-            {
-                if (m_decisionTrace != nullptr)
-                {
-                    m_decisionTrace->record(
-                        QStringLiteral("REPLAN_RESULT"),
-                        QStringLiteral(
-                            "actor=%1 actionIndex=%2 success=true mode=SAME_INTENT candidate=%3 finalKind=%4 finalDestination=%5")
-                            .arg(engineUnitId)
-                            .arg(actionIndex)
-                            .arg(candidateIndex)
-                            .arg(Coordinator::traceBundleKind(
-                                fresh.kind))
-                            .arg(Coordinator::traceTile(
-                                fresh.destination)));
-                }
-                return true;
-            }
-            break;
-        }
-    }
-    Coordinator::AssignmentStats assignmentStats;
-    std::int32_t selectedCandidate =
-        Coordinator::NO_CANDIDATE;
-    const bool replanned = Coordinator::replanAction(
-        m_assignment.plan,
-        actionIndex,
-        actionIds,
-        unitLinks,
-        candidates,
-        assignmentStats,
-        m_decisionTrace.get(),
-        &selectedCandidate);
-    if (m_decisionTrace != nullptr)
-    {
-        const Coordinator::PlannedAction & replacement =
-            m_assignment.plan.action(actionIndex);
-        m_decisionTrace->record(
-            QStringLiteral("REPLAN_RESULT"),
-            QStringLiteral(
-                "actor=%1 actionIndex=%2 success=%3 mode=GENERIC candidate=%4 finalKind=%5 finalActionId=%6 finalDestination=%7")
-                .arg(engineUnitId)
-                .arg(actionIndex)
-                .arg(Coordinator::traceBool(replanned))
-                .arg(selectedCandidate)
-                .arg(Coordinator::traceBundleKind(
-                    replacement.kind))
-                .arg(replacement.actionId)
-                .arg(Coordinator::traceTile(
-                    replacement.destination)));
-    }
-    return replanned;
 }
 
 bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit & pUnits,
                                spQmlVectorUnit & pEnemyUnits, spQmlVectorBuilding & pEnemyBuildings)
 {
+    Q_UNUSED(pBuildings)
     Q_UNUSED(pUnits)
     Q_UNUSED(pEnemyUnits)
     Q_UNUSED(pEnemyBuildings)
@@ -2284,39 +2234,21 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
     m_aiStep = AISteps::buildUnits;
     const qint32 currentDay = m_pMap->getCurrentDay();
     const qint32 currentFunds = m_pPlayer->getFunds();
-    std::vector<Coordinator::TilePoint> openSites;
-    spGameAction probeAction = MemoryManagement::create<GameAction>(ACTION_BUILD_UNITS, m_pMap);
-    for (qint32 i = 0; i < pBuildings->size(); ++i)
-    {
-        Building * pBuilding = pBuildings->at(i);
-        if (pBuilding == nullptr || !pBuilding->isProductionBuilding() ||
-            pBuilding->getTerrain()->getUnit() != nullptr)
-        {
-            continue;
-        }
-        const qint32 bx = pBuilding->Building::getX();
-        const qint32 by = pBuilding->Building::getY();
-        probeAction->setTarget(QPoint(bx, by));
-        if (probeAction->canBePerformed())
-        {
-            openSites.push_back({bx, by});
-        }
-    }
-    // Plan once per day, or replan if mid-day funds or newly vacated/captured production sites open up.
-    if (m_unifiedProductionDay != currentDay || currentFunds > m_unifiedProductionFunds ||
-        openSites.size() > m_unifiedOpenSiteCount)
+    const std::vector<Coordinator::TilePoint> openSites = collectOpenProductionSites(m_pMap, m_pPlayer);
+    // Plan once per day, or replan whenever mid-day funds or the open production site set changes.
+    if (m_unifiedProductionDay != currentDay || currentFunds != m_unifiedProductionFunds ||
+        openSites != m_unifiedOpenSites)
     {
         m_unifiedBuildQueue.clear();
         m_unifiedBuildCursor = 0;
         m_unifiedProductionDay = currentDay;
         m_unifiedProductionFunds = currentFunds;
-        m_unifiedOpenSiteCount = openSites.size();
+        m_unifiedOpenSites = openSites;
         if (!openSites.empty() && currentFunds > 0)
         {
             using ProfileClock = std::chrono::steady_clock;
-            static constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
-            const char * profilePath = std::getenv("COW_UNIFIED_PROFILE");
-            const bool profileEnabled = profilePath != nullptr && profilePath[0] != '\0';
+            const QString profilePath = unifiedProfilePath();
+            const bool profileEnabled = !profilePath.isEmpty();
             ProfileClock::time_point profStart;
             double profPrepMs = 0.0;
             double profModelMs = 0.0;
@@ -2350,142 +2282,124 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
             {
                 profPlanMs = std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - profStart).count() /
                     PROFILE_NS_TO_MS;
-                if (std::FILE * f = std::fopen(profilePath, "a"))
-                {
-                    std::fprintf(f, "ai_build_prep=%.1f ai_build_model=%.1f ai_build_plan=%.1f\n",
-                                 profPrepMs, profModelMs, profPlanMs);
-                    std::fclose(f);
-                }
+                appendProfileLine(
+                    profilePath,
+                    QStringLiteral("ai_build_prep=%1 ai_build_model=%2 ai_build_plan=%3")
+                        .arg(profPrepMs, 0, 'f', 1)
+                        .arg(profModelMs, 0, 'f', 1)
+                        .arg(profPlanMs, 0, 'f', 1));
             }
             m_unifiedBuildQueue = plan.orders;
 
-            QJsonArray orderArr;
-            for (const auto & ord : plan.orders)
+            if (isCombatJsonlEnabled())
             {
-                orderArr.append(QJsonObject{
-                    {"tile", QJsonArray{ord.tile.x, ord.tile.y}},
-                    {"unitId", ord.unitId},
-                    {"cost", qint64(ord.cost)},
-                    {"utility", qint64(ord.utility)},
-                    {"capperGain", qint64(ord.capperGain)},
-                    {"combatGain", qint64(ord.combatGain)},
-                    {"arrivalTurns", ord.arrivalTurns},
-                });
-            }
-            QJsonArray openSiteArr;
-            for (const auto & st : openSites)
-            {
-                const bool builtThisSite = std::ranges::any_of(plan.orders, [&](const Coordinator::ProductionBuildOrder & o) {
-                    return o.tile == st;
-                });
-                QString bldgId;
-                Coordinator::MilliFunds minSiteCost = 0;
-                Coordinator::MilliFunds maxAffordUtil = 0;
-                for (const auto & s : model.input().sites)
+                QJsonArray orderArr;
+                for (const auto & ord : plan.orders)
                 {
-                    if (s.owner != Coordinator::OwnerSign::Ours || s.tile != st)
-                    {
-                        continue;
-                    }
-                    bldgId = s.buildingId;
-                    const bool siteBuildsCapper = std::ranges::any_of(s.buildableTemplateIndices, [&](int ti) {
-                        return ti >= 0 && static_cast<std::size_t>(ti) < model.input().templates.size() &&
-                            model.input().templates[static_cast<std::size_t>(ti)].canCapture;
+                    orderArr.append(QJsonObject{
+                        {"tile", QJsonArray{ord.tile.x, ord.tile.y}},
+                        {"unitId", ord.unitId},
+                        {"cost", qint64(ord.cost)},
+                        {"utility", qint64(ord.utility)},
+                        {"capperGain", qint64(ord.capperGain)},
+                        {"combatGain", qint64(ord.combatGain)},
+                        {"arrivalTurns", ord.arrivalTurns},
                     });
-                    const bool probeUtil = !builtThisSite && !siteBuildsCapper;
-                    for (std::size_t k = 0; k < s.buildableTemplateIndices.size(); ++k)
+                }
+                QJsonArray openSiteArr;
+                for (const auto & st : openSites)
+                {
+                    const bool builtThisSite = std::ranges::any_of(plan.orders, [&](const Coordinator::ProductionBuildOrder & o) {
+                        return o.tile == st;
+                    });
+                    QString bldgId;
+                    Coordinator::MilliFunds minSiteCost = 0;
+                    Coordinator::MilliFunds maxAffordUtil = 0;
+                    for (const auto & s : model.input().sites)
                     {
-                        const int ti = s.buildableTemplateIndices[k];
-                        if (ti < 0 || static_cast<std::size_t>(ti) >= model.input().templates.size())
+                        if (s.owner != Coordinator::OwnerSign::Ours || s.tile != st)
                         {
                             continue;
                         }
-                        const Coordinator::MilliFunds c = k < s.buildableTemplateCosts.size()
-                            ? s.buildableTemplateCosts[k]
-                            : model.input().templates[static_cast<std::size_t>(ti)].cost;
-                        if (c <= 0)
+                        bldgId = s.buildingId;
+                        const bool siteBuildsCapper = std::ranges::any_of(s.buildableTemplateIndices, [&](int ti) {
+                            return ti >= 0 && static_cast<std::size_t>(ti) < model.input().templates.size() &&
+                                model.input().templates[static_cast<std::size_t>(ti)].canCapture;
+                        });
+                        const bool probeUtil = !builtThisSite && !siteBuildsCapper;
+                        for (std::size_t k = 0; k < s.buildableTemplateIndices.size(); ++k)
                         {
-                            continue;
-                        }
-                        if (minSiteCost == 0 || c < minSiteCost)
-                        {
-                            minSiteCost = c;
-                        }
-                        if (probeUtil && c <= plan.remainingFunds)
-                        {
-                            const Coordinator::MilliFunds u = model.zeroCostSpawnHorizonValue(st, ti) - c;
-                            if (u > maxAffordUtil)
+                            const int ti = s.buildableTemplateIndices[k];
+                            if (ti < 0 || static_cast<std::size_t>(ti) >= model.input().templates.size())
                             {
-                                maxAffordUtil = u;
+                                continue;
+                            }
+                            const Coordinator::MilliFunds c = k < s.buildableTemplateCosts.size()
+                                ? s.buildableTemplateCosts[k]
+                                : model.input().templates[static_cast<std::size_t>(ti)].cost;
+                            if (c <= 0)
+                            {
+                                continue;
+                            }
+                            if (minSiteCost == 0 || c < minSiteCost)
+                            {
+                                minSiteCost = c;
+                            }
+                            if (probeUtil && c <= plan.remainingFunds)
+                            {
+                                const Coordinator::MilliFunds u = model.zeroCostSpawnHorizonValue(st, ti) - c;
+                                if (u > maxAffordUtil)
+                                {
+                                    maxAffordUtil = u;
+                                }
                             }
                         }
+                        break;
                     }
-                    break;
+                    openSiteArr.append(QJsonObject{
+                        {"tile", QJsonArray{st.x, st.y}},
+                        {"buildingId", bldgId},
+                        {"minCost", qint64(minSiteCost)},
+                        {"maxAffordableUtility", qint64(maxAffordUtil)},
+                    });
                 }
-                openSiteArr.append(QJsonObject{
-                    {"tile", QJsonArray{st.x, st.y}},
-                    {"buildingId", bldgId},
-                    {"minCost", qint64(minSiteCost)},
-                    {"maxAffordableUtility", qint64(maxAffordUtil)},
-                });
+                const QJsonObject prodRecord{
+                    {"mode", "UNIFIED_PRODUCTION"},
+                    {"day", currentDay},
+                    {"player", m_pPlayer->getPlayerID()},
+                    {"funds", currentFunds},
+                    {"nextTurnIncome", qint64(model.nextTurnIncome())},
+                    {"openSites", static_cast<qint32>(openSites.size())},
+                    {"openSiteDetails", openSiteArr},
+                    {"choseSave", plan.choseSave},
+                    {"todayUtility", qint64(plan.todayUtility)},
+                    {"tomorrowUtility", qint64(plan.tomorrowUtility)},
+                    {"totalValue", qint64(plan.totalValue)},
+                    {"saveOnlyValue", qint64(plan.saveOnlyValue)},
+                    {"spentFunds", qint64(plan.spentFunds)},
+                    {"orders", orderArr},
+                };
+                const QString prodPath = combatJsonlPath();
+                if (!Coordinator::appendTraceRecords(
+                        prodPath, {QString::fromUtf8(QJsonDocument(prodRecord).toJson(QJsonDocument::Compact))}))
+                {
+                    qWarning() << "Production comparison record write failed:" << prodPath;
+                }
             }
-            const QJsonObject prodRecord{
-                {"mode", "UNIFIED_PRODUCTION"},
-                {"day", currentDay},
-                {"player", m_pPlayer->getPlayerID()},
-                {"funds", currentFunds},
-                {"nextTurnIncome", qint64(model.nextTurnIncome())},
-                {"openSites", static_cast<qint32>(openSites.size())},
-                {"openSiteDetails", openSiteArr},
-                {"choseSave", plan.choseSave},
-                {"todayUtility", qint64(plan.todayUtility)},
-                {"tomorrowUtility", qint64(plan.tomorrowUtility)},
-                {"totalValue", qint64(plan.totalValue)},
-                {"saveOnlyValue", qint64(plan.saveOnlyValue)},
-                {"spentFunds", qint64(plan.spentFunds)},
-                {"orders", orderArr},
-            };
-            const QString prodPath =
-                Settings::getInstance()->getUserPath() + QStringLiteral("coordinated-ai-combat.jsonl");
-            Coordinator::appendTraceRecords(
-                prodPath, {QString::fromUtf8(QJsonDocument(prodRecord).toJson(QJsonDocument::Compact))});
         }
     }
 
     while (m_unifiedBuildCursor < m_unifiedBuildQueue.size())
     {
         const Coordinator::ProductionBuildOrder & order = m_unifiedBuildQueue[m_unifiedBuildCursor++];
-        spGameAction pAction = MemoryManagement::create<GameAction>(ACTION_BUILD_UNITS, m_pMap);
-        pAction->setTarget(QPoint(order.tile.x, order.tile.y));
-        if (!pAction->canBePerformed())
+        qint32 matchedCost = 0;
+        spGameAction pAction = createBuildUnitGameAction(
+            m_pMap, order,
+            [this](spGameAction & act, const QString & id, qint32 cost) { addMenuItemData(act, id, cost); },
+            &matchedCost);
+        if (pAction.get() != nullptr)
         {
-            continue;
-        }
-        spMenuData pData = pAction->getMenuStepData();
-        if (!pData->validData())
-        {
-            continue;
-        }
-        const auto actionIds = pData->getActionIDs();
-        const auto enableList = pData->getEnabledList();
-        const auto costList = pData->getCostList();
-        qint32 matched = -1;
-        for (qint32 i = 0; i < actionIds.size(); ++i)
-        {
-            if (enableList[i] && actionIds[i] == order.unitId)
-            {
-                matched = i;
-                break;
-            }
-        }
-        if (matched < 0)
-        {
-            continue;
-        }
-        CoreAI::addMenuItemData(pAction, order.unitId, costList[matched]);
-        if (pAction->isFinalStep() && pAction->canBePerformed())
-        {
-            m_unifiedProductionFunds = std::max<qint32>(0, m_pPlayer->getFunds() - costList[matched]);
+            m_unifiedProductionFunds = std::max<qint32>(0, m_pPlayer->getFunds() - matchedCost);
             emit sigPerformAction(pAction);
             return true;
         }
@@ -2496,11 +2410,15 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
 
 bool CoordinatedAi::strictCoordinatedFailureMode() const
 {
-    const QByteArray envStrict = qgetenv("COW_COORDINATED_STRICT");
-    if (envStrict == "1")
+    const QString envStrict = qEnvironmentVariable("COW_COORDINATED_STRICT");
+    if (envStrict == QLatin1StringView("1"))
+    {
         return true;
-    if (envStrict == "0")
+    }
+    if (envStrict == QLatin1StringView("0"))
+    {
         return false;
+    }
     Mainapp * pApp = Mainapp::getInstance();
     return pApp != nullptr && pApp->getNoUi();
 }
@@ -2515,9 +2433,9 @@ bool CoordinatedAi::unifiedSpecialActionsActive() const
     {
         return false;
     }
-    if (qgetenv("COW_AI_ARENA_TEST") == "1" ||
-        qgetenv("COW_COMBAT_EXECUTE_FIXED_ORDERS") == "1" ||
-        qgetenv("COW_COORDINATED_LEGACY_TRIALS") == "1" ||
+    if (qEnvironmentVariable("COW_AI_ARENA_TEST") == QLatin1StringView("1") ||
+        qEnvironmentVariable("COW_COMBAT_EXECUTE_FIXED_ORDERS") == QLatin1StringView("1") ||
+        qEnvironmentVariable("COW_COORDINATED_LEGACY_TRIALS") == QLatin1StringView("1") ||
         !localSessionMenu())
     {
         return false;
@@ -2583,74 +2501,8 @@ namespace
         {
             return std::max<qint32>(0, pUnit->getMovementpoints(pos));
         }
-        std::array<GameEnums::PowerMode, 2> savedModes{GameEnums::PowerMode_Off, GameEnums::PowerMode_Off};
-        std::array<CO*, 2> cos{pOwner->getCO(0), pOwner->getCO(1)};
-        for (std::size_t i = 0; i < cos.size(); ++i)
-        {
-            if (cos[i] != nullptr)
-            {
-                savedModes[i] = cos[i]->getPowerMode();
-                if (savedModes[i] != GameEnums::PowerMode_Off)
-                {
-                    cos[i]->setPowerMode(GameEnums::PowerMode_Off);
-                }
-            }
-        }
-        const qint32 mp = std::max<qint32>(0, pUnit->getMovementpoints(pos));
-        for (std::size_t i = 0; i < cos.size(); ++i)
-        {
-            if (cos[i] != nullptr && savedModes[i] != GameEnums::PowerMode_Off)
-            {
-                cos[i]->setPowerMode(savedModes[i]);
-            }
-        }
-        return mp;
-    }
-
-    void probeSiloParameters(Interpreter* pInterp, std::int32_t & outDamage, std::int32_t & outRadius)
-    {
-        outDamage = Coordinator::UNIFIED_SILO_DAMAGE_STEPS;
-        outRadius = Coordinator::UNIFIED_SILO_BLAST_RADIUS;
-        if (pInterp == nullptr)
-        {
-            return;
-        }
-        const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
-        const QJSValue dmgFnVal = pInterp->doFunction(actionId, QStringLiteral("getDamage"));
-        if (dmgFnVal.isNumber() && dmgFnVal.toNumber() > 0.0)
-        {
-            outDamage = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(dmgFnVal.toNumber())));
-        }
-        else
-        {
-            const QJSValue obj = pInterp->getGlobal(actionId);
-            if (obj.isObject())
-            {
-                const QJSValue prop = obj.property(QStringLiteral("missileDamage"));
-                if (prop.isNumber() && prop.toNumber() > 0.0)
-                {
-                    outDamage = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(prop.toNumber())));
-                }
-            }
-        }
-        const QJSValue radFnVal = pInterp->doFunction(actionId, QStringLiteral("getRadius"));
-        const QJSValue rngFnVal = radFnVal.isNumber() ? radFnVal : pInterp->doFunction(actionId, QStringLiteral("getRange"));
-        if (rngFnVal.isNumber() && rngFnVal.toNumber() >= 0.0)
-        {
-            outRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(rngFnVal.toNumber())));
-        }
-        else
-        {
-            const QJSValue obj = pInterp->getGlobal(actionId);
-            if (obj.isObject())
-            {
-                const QJSValue prop = obj.property(QStringLiteral("missileRadius"));
-                if (prop.isNumber() && prop.toNumber() >= 0.0)
-                {
-                    outRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(prop.toNumber())));
-                }
-            }
-        }
+        const ScopedUnpoweredCos guard(*pOwner);
+        return std::max<qint32>(0, pUnit->getMovementpoints(pos));
     }
 
     Coordinator::MilliFunds visibleLoadedCargoCapital(Unit* pUnit, Player* pViewer)
@@ -2678,6 +2530,100 @@ namespace
         }
         return total;
     }
+
+    template <typename NeedsRefuelFn>
+    std::vector<Coordinator::SpecialActionUnit> collectSpecialActionBoardUnits(
+        GameMap* pMap, Player* pViewer, Unit*& pSampleFriendly, NeedsRefuelFn && needsRefuelFn)
+    {
+        std::vector<Coordinator::SpecialActionUnit> boardUnits;
+        if (pMap == nullptr || pViewer == nullptr)
+        {
+            return boardUnits;
+        }
+        const qint32 playerCount = pMap->getPlayerCount();
+        for (qint32 pid = 0; pid < playerCount; ++pid)
+        {
+            Player* pOwner = pMap->getPlayer(pid);
+            if (pOwner == nullptr || pOwner->getIsDefeated())
+            {
+                continue;
+            }
+            const bool isEnemy = pViewer->isEnemy(pOwner);
+            spQmlVectorUnit pUnits = pOwner->getSpUnits();
+            if (pUnits.get() == nullptr)
+            {
+                continue;
+            }
+            for (qint32 ui = 0; ui < pUnits->size(); ++ui)
+            {
+                Unit* pUnit = pUnits->at(ui);
+                if (pUnit == nullptr || pUnit->getHpRounded() <= 0 || pUnit->isStealthed(pViewer))
+                {
+                    continue;
+                }
+                const qint32 x = pUnit->Unit::getX();
+                const qint32 y = pUnit->Unit::getY();
+                if (!pMap->onMap(x, y))
+                {
+                    continue;
+                }
+                Terrain* pTerrain = pMap->getTerrain(x, y);
+                if (pTerrain == nullptr || pTerrain->getUnit() != pUnit)
+                {
+                    continue;
+                }
+                if (isEnemy && !pViewer->getFieldVisible(x, y))
+                {
+                    continue;
+                }
+                if (!isEnemy && pSampleFriendly == nullptr)
+                {
+                    pSampleFriendly = pUnit;
+                }
+                boardUnits.push_back(Coordinator::SpecialActionUnit{
+                    .tile = Coordinator::TilePoint{x, y},
+                    .replacementCost = Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts())),
+                    .hpSteps = pUnit->getHpRounded(),
+                    .isEnemy = isEnemy,
+                    .hasMoved = pUnit->getHasMoved(),
+                    .needsSupplyRefill = needsRefuelFn(pUnit),
+                    .engineUnitId = pUnit->getUniqueID(),
+                    .realHp = pUnit->getHp(),
+                    .loadedCargoCapital = visibleLoadedCargoCapital(pUnit, pViewer),
+                    .isExactOwner = (pUnit->getOwner() == pViewer),
+                });
+            }
+        }
+        return boardUnits;
+    }
+
+    class ScopedTemporaryCoUnit
+    {
+    public:
+        ScopedTemporaryCoUnit(CO* pCo, Unit* pUnit)
+            : m_pCo(pCo)
+        {
+            if (m_pCo != nullptr)
+            {
+                m_pCo->setCOUnit(pUnit, true);
+            }
+        }
+
+        ~ScopedTemporaryCoUnit()
+        {
+            if (m_pCo != nullptr)
+            {
+                // swap=true skips onCOUnitLost side effects during hypothetical aura probes.
+                m_pCo->setCOUnit(nullptr, true);
+            }
+        }
+
+        ScopedTemporaryCoUnit(const ScopedTemporaryCoUnit &) = delete;
+        ScopedTemporaryCoUnit & operator=(const ScopedTemporaryCoUnit &) = delete;
+
+    private:
+        CO* m_pCo{nullptr};
+    };
 } // namespace
 
 bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
@@ -2687,48 +2633,28 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
         return false;
     }
 
+    spQmlVectorBuilding pBuildings = m_pPlayer->getSpBuildings();
+    if (pBuildings.get() == nullptr || pBuildings->size() <= 0)
+    {
+        return false;
+    }
+
     const qint32 width = m_pMap->getMapWidth();
     const qint32 height = m_pMap->getMapHeight();
-    std::vector<Coordinator::SpecialActionUnit> boardUnits;
     Unit* pSampleFriendly = nullptr;
-    for (qint32 y = 0; y < height; ++y)
-    {
-        for (qint32 x = 0; x < width; ++x)
+    std::optional<std::vector<Coordinator::SpecialActionUnit>> cachedBoardUnits;
+    const auto ensureBoardUnits = [&]() -> const std::vector<Coordinator::SpecialActionUnit> & {
+        if (!cachedBoardUnits.has_value())
         {
-            Terrain* pTerrain = m_pMap->getTerrain(x, y);
-            Unit* pUnit = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
-            if (pUnit == nullptr || pUnit->getHpRounded() <= 0 || pUnit->isStealthed(m_pPlayer))
-            {
-                continue;
-            }
-            const bool isEnemy = m_pPlayer->isEnemyUnit(pUnit);
-            if (isEnemy && !m_pPlayer->getFieldVisible(x, y))
-            {
-                continue;
-            }
-            if (!isEnemy && pSampleFriendly == nullptr)
-            {
-                pSampleFriendly = pUnit;
-            }
-            boardUnits.push_back(Coordinator::SpecialActionUnit{
-                .tile = Coordinator::TilePoint{x, y},
-                .replacementCost = Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts())),
-                .hpSteps = pUnit->getHpRounded(),
-                .isEnemy = isEnemy,
-                .hasMoved = pUnit->getHasMoved(),
-                .needsSupplyRefill = needsRefuel(pUnit),
-                .engineUnitId = pUnit->getUniqueID(),
-                .realHp = pUnit->getHp(),
-                .loadedCargoCapital = visibleLoadedCargoCapital(pUnit, m_pPlayer),
-                .isExactOwner = (pUnit->getOwner() == m_pPlayer),
-            });
+            cachedBoardUnits = collectSpecialActionBoardUnits(
+                m_pMap, m_pPlayer, pSampleFriendly, [this](Unit* pU) { return needsRefuel(pU); });
         }
-    }
+        return *cachedBoardUnits;
+    };
 
     const GameRules* pRules = m_pMap->getGameRules();
     const bool specialDestruction = pRules != nullptr && pRules->getSpecialDestruction();
     Interpreter* pInterpreter = Interpreter::getInstance();
-    spQmlVectorBuilding pBuildings = m_pPlayer->getSpBuildings();
     std::optional<Coordinator::UnifiedProductionModel> cachedProdModel;
     const auto ensureProdModel = [&]() -> const Coordinator::UnifiedProductionModel & {
         if (!cachedProdModel.has_value())
@@ -2800,21 +2726,30 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                     continue;
                 }
                 Coordinator::TilePoint spawnTile{bx, by};
-                if (isBhDoor1)
+                const QPoint offset = pBuilding->getActionTargetOffset();
+                if (isBhDoor1 || isBhDoor2 || isBhDoor3)
                 {
-                    spawnTile = Coordinator::TilePoint{bx + Coordinator::UNIFIED_BLACKHOLE_DOOR1_DX, by + 1};
-                }
-                else if (isBhDoor2)
-                {
-                    spawnTile = Coordinator::TilePoint{bx + Coordinator::UNIFIED_BLACKHOLE_DOOR2_DX, by + 1};
-                }
-                else if (isBhDoor3)
-                {
-                    spawnTile = Coordinator::TilePoint{bx + Coordinator::UNIFIED_BLACKHOLE_DOOR3_DX, by + 1};
+                    if (offset != QPoint(0, 0))
+                    {
+                        spawnTile = Coordinator::TilePoint{bx + offset.x(), by + offset.y()};
+                    }
+                    else
+                    {
+                        const qint32 bw = std::max<qint32>(1, pBuilding->getBuildingWidth());
+                        qint32 doorOrdinal = 2;
+                        if (isBhDoor1)
+                        {
+                            doorOrdinal = 0;
+                        }
+                        else if (isBhDoor2)
+                        {
+                            doorOrdinal = 1;
+                        }
+                        spawnTile = Coordinator::TilePoint{bx + (doorOrdinal - (bw - 1)), by + 1};
+                    }
                 }
                 else if (isFreeOozium || isNestDoor)
                 {
-                    const QPoint offset = pBuilding->getActionTargetOffset();
                     spawnTile = Coordinator::TilePoint{bx + offset.x(), by + offset.y()};
                 }
                 const QString bestId = Coordinator::selectZeroCostDoorUnit(
@@ -2865,7 +2800,9 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                             Coordinator::toMilliFunds(std::max<qint32>(0, pTarget->getUnitCosts())),
                             pTarget->getHpRounded(),
                             dmgSteps,
-                            specialDestruction);
+                            specialDestruction,
+                            pTarget->getHp(),
+                            visibleLoadedCargoCapital(pTarget, m_pPlayer));
                         if (gain > bestGain)
                         {
                             bestGain = gain;
@@ -2912,6 +2849,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
             {
                 continue;
             }
+            const std::vector<Coordinator::SpecialActionUnit> & boardUnits = ensureBoardUnits();
             std::int32_t dmgSteps = static_cast<std::int32_t>(std::llround(pBuilding->getDamage(nullptr)));
             if (dmgSteps == 0 && pSampleFriendly != nullptr)
             {
@@ -2946,7 +2884,8 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                             continue;
                         }
                         const Coordinator::MilliFunds delta = Coordinator::specialDamageCapitalDelta(
-                            unit.replacementCost, unit.hpSteps, dmgSteps, specialDestruction);
+                            unit.replacementCost, unit.hpSteps, dmgSteps, specialDestruction,
+                            unit.realHp, unit.loadedCargoCapital);
                         if (unit.isEnemy)
                         {
                             enemyLoss += delta;
@@ -2994,12 +2933,84 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
     return false;
 }
 
+namespace
+{
+    Coordinator::MilliFunds estimateTileCounterExposure(
+        GameMap & map,
+        Player & ownPlayer,
+        const Coordinator::BattlefieldKnowledge & knowledge,
+        const Coordinator::AttackOpportunityField & attackOpp,
+        Coordinator::DamageOracle & oracle,
+        Unit * pUnit,
+        qint32 actorKi,
+        Coordinator::TilePoint tile)
+    {
+        if (pUnit == nullptr || actorKi < 0 || !map.onMap(tile.x, tile.y))
+        {
+            return 0;
+        }
+        const Coordinator::MilliFunds unitCost =
+            Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
+        Coordinator::MilliFunds worstLoss = 0;
+        for (const std::int32_t slot : attackOpp.attackerSlotsAt(tile.x, tile.y))
+        {
+            const auto & spec = attackOpp.attacker(slot);
+            if (spec.unitIndex < 0 || spec.unitIndex >= static_cast<std::int32_t>(knowledge.units().size()))
+            {
+                continue;
+            }
+            const auto & kEnemy = knowledge.units()[static_cast<std::size_t>(spec.unitIndex)];
+            Terrain * pEnemyTerrain = map.getTerrain(kEnemy.x, kEnemy.y);
+            Unit * pEnemy = pEnemyTerrain != nullptr ? pEnemyTerrain->getUnit() : nullptr;
+            if (pEnemy == nullptr || pEnemy->getHpRounded() <= 0 || !ownPlayer.isEnemyUnit(pEnemy))
+            {
+                continue;
+            }
+            const auto est = oracle.estimate(spec.unitIndex, *pEnemy, {kEnemy.x, kEnemy.y}, actorKi, *pUnit, tile);
+            if (est.possible && est.damageSteps > 0)
+            {
+                const Coordinator::MilliFunds loss = Coordinator::bookDamage(
+                    unitCost, std::min(pUnit->getHpRounded(), est.damageSteps));
+                worstLoss = std::max(worstLoss, loss);
+            }
+        }
+        return worstLoss;
+    }
+}
+
 bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
 {
     if (m_pMap == nullptr || m_pPlayer == nullptr)
     {
         return false;
     }
+    std::vector<Unit*> ownSiloActors;
+    spQmlVectorUnit pOwnUnits = m_pPlayer->getSpUnits();
+    if (pOwnUnits.get() != nullptr)
+    {
+        for (qint32 ui = 0; ui < pOwnUnits->size(); ++ui)
+        {
+            Unit* pUnit = pOwnUnits->at(ui);
+            if (pUnit == nullptr || pUnit->getHpRounded() <= 0 || pUnit->getHasMoved() ||
+                pUnit->getAiMode() != GameEnums::GameAi_Normal || !pUnit->canCapture() ||
+                !pUnit->getActionList().contains(QLatin1String(ACTION_MISSILE)))
+            {
+                continue;
+            }
+            const qint32 ux = pUnit->Unit::getX();
+            const qint32 uy = pUnit->Unit::getY();
+            if (!m_pMap->onMap(ux, uy) || m_pMap->getTerrain(ux, uy)->getUnit() != pUnit)
+            {
+                continue;
+            }
+            ownSiloActors.push_back(pUnit);
+        }
+    }
+    if (ownSiloActors.empty())
+    {
+        return false;
+    }
+
     std::vector<Coordinator::TilePoint> openSilos;
     const qint32 width = m_pMap->getMapWidth();
     const qint32 height = m_pMap->getMapHeight();
@@ -3025,88 +3036,18 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
         return false;
     }
 
-    std::vector<Coordinator::SpecialActionUnit> boardUnits;
-    std::vector<Unit*> ownSiloActors;
-    for (qint32 y = 0; y < height; ++y)
-    {
-        for (qint32 x = 0; x < width; ++x)
-        {
-            Terrain* pTerrain = m_pMap->getTerrain(x, y);
-            Unit* pUnit = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
-            if (pUnit == nullptr || pUnit->getHpRounded() <= 0 || pUnit->isStealthed(m_pPlayer))
-            {
-                continue;
-            }
-            const bool isEnemy = m_pPlayer->isEnemyUnit(pUnit);
-            boardUnits.push_back(Coordinator::SpecialActionUnit{
-                .tile = Coordinator::TilePoint{x, y},
-                .replacementCost = Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts())),
-                .hpSteps = pUnit->getHpRounded(),
-                .isEnemy = isEnemy,
-                .hasMoved = pUnit->getHasMoved(),
-                .needsSupplyRefill = needsRefuel(pUnit),
-                .engineUnitId = pUnit->getUniqueID(),
-                .realHp = pUnit->getHp(),
-                .loadedCargoCapital = visibleLoadedCargoCapital(pUnit, m_pPlayer),
-                .isExactOwner = (pUnit->getOwner() == m_pPlayer),
-            });
-            if (!isEnemy && pUnit->getOwner() == m_pPlayer && !pUnit->getHasMoved() &&
-                pUnit->getAiMode() == GameEnums::GameAi_Normal && pUnit->canCapture() &&
-                pUnit->getActionList().contains(QLatin1String(ACTION_MISSILE)))
-            {
-                ownSiloActors.push_back(pUnit);
-            }
-        }
-    }
-    if (ownSiloActors.empty())
-    {
-        return false;
-    }
+    Unit* pIgnoredSample = nullptr;
+    const std::vector<Coordinator::SpecialActionUnit> boardUnits = collectSpecialActionBoardUnits(
+        m_pMap, m_pPlayer, pIgnoredSample, [this](Unit* pU) { return needsRefuel(pU); });
 
     const GameRules* pRules = m_pMap->getGameRules();
     const bool specialDestruction = pRules != nullptr && pRules->getSpecialDestruction();
-    const std::int32_t horizon = std::max<std::int32_t>(
-        1, m_propertyStock.horizonTurns() > 0 ? m_propertyStock.horizonTurns() : Coordinator::DEFAULT_ECONOMIC_RELEVANCE_HORIZON);
+    const std::int32_t horizon = std::max<std::int32_t>(0, m_propertyStock.horizonTurns());
     const std::int32_t capPts = m_propertyStock.capturePointsToCapture() > 0
         ? m_propertyStock.capturePointsToCapture() : Unit::MAX_CAPTURE_POINTS;
     Coordinator::DamageOracle oracle(*m_pMap);
 
-    const auto estimateExposureAt = [&](Unit* pUnit, qint32 actorKi, Coordinator::TilePoint tile) -> Coordinator::MilliFunds {
-        if (actorKi < 0 || !m_pMap->onMap(tile.x, tile.y))
-        {
-            return 0;
-        }
-        const Coordinator::MilliFunds unitCost =
-            Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
-        Coordinator::MilliFunds worstLoss = 0;
-        for (const std::int32_t slot : m_attackOpportunities.attackerSlotsAt(tile.x, tile.y))
-        {
-            const auto & spec = m_attackOpportunities.attacker(slot);
-            if (spec.unitIndex < 0 || spec.unitIndex >= static_cast<std::int32_t>(m_dayStartKnowledge.units().size()))
-            {
-                continue;
-            }
-            const auto & kEnemy = m_dayStartKnowledge.units()[static_cast<std::size_t>(spec.unitIndex)];
-            Unit* pEnemy = m_pMap->getTerrain(kEnemy.x, kEnemy.y) != nullptr
-                ? m_pMap->getTerrain(kEnemy.x, kEnemy.y)->getUnit() : nullptr;
-            if (pEnemy == nullptr || pEnemy->getHpRounded() <= 0 || !m_pPlayer->isEnemyUnit(pEnemy))
-            {
-                continue;
-            }
-            const auto est = oracle.estimate(spec.unitIndex, *pEnemy, {kEnemy.x, kEnemy.y}, actorKi, *pUnit, tile);
-            if (est.possible && est.damageSteps > 0)
-            {
-                const Coordinator::MilliFunds loss = Coordinator::bookDamage(
-                    unitCost, std::min(pUnit->getHpRounded(), est.damageSteps));
-                worstLoss = std::max(worstLoss, loss);
-            }
-        }
-        return worstLoss;
-    };
-
-    std::int32_t siloDamageSteps = Coordinator::UNIFIED_SILO_DAMAGE_STEPS;
-    std::int32_t siloBlastRadius = Coordinator::UNIFIED_SILO_BLAST_RADIUS;
-    probeSiloParameters(Interpreter::getInstance(), siloDamageSteps, siloBlastRadius);
+    const SiloRuleParameters siloRules = probeSiloParameters(Interpreter::getInstance());
 
     spGameAction bestAction;
     Coordinator::TilePoint bestTargetCenter = Coordinator::INVALID_TILE;
@@ -3143,11 +3084,14 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                     break;
                 }
                 const std::int32_t remOwnedTurns = std::max<std::int32_t>(
-                    1, horizon - std::max<std::int32_t>(0, prop.captureTurnsRemaining));
-                const Coordinator::MilliFunds rawForfeit = std::max<Coordinator::MilliFunds>(
-                    0, Coordinator::incomeSwing(Coordinator::captureIncome(prop), remOwnedTurns, beforeSign,
-                                                Coordinator::OwnerSign::Ours));
-                origForfeit = Coordinator::scalePaybackToRelevanceHorizon(rawForfeit, horizon);
+                    0, horizon - std::max<std::int32_t>(0, prop.captureTurnsRemaining));
+                if (remOwnedTurns > 0)
+                {
+                    const Coordinator::MilliFunds rawForfeit = std::max<Coordinator::MilliFunds>(
+                        0, Coordinator::incomeSwing(Coordinator::captureIncome(prop), remOwnedTurns, beforeSign,
+                                                    Coordinator::OwnerSign::Ours));
+                    origForfeit = Coordinator::scalePaybackToRelevanceHorizon(rawForfeit, horizon);
+                }
                 continue;
             }
             if (QPoint(prop.x, prop.y) != pUnit->getPosition() && !pfs.isReachable(prop.x, prop.y))
@@ -3166,7 +3110,7 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                 forfeitsEnemyHq = true;
                 break;
             }
-            if (turns < horizon)
+            if (turns >= 0 && turns < horizon)
             {
                 const Coordinator::MilliFunds rawCap = std::max<Coordinator::MilliFunds>(
                     0, Coordinator::incomeSwing(Coordinator::captureIncome(prop), horizon - turns, beforeSign,
@@ -3211,6 +3155,8 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                     Unit* pEnemy = m_pMap->getTerrain(bu.tile.x, bu.tile.y)->getUnit();
                     if (enemyKi < 0 || pEnemy == nullptr)
                         continue;
+                    if (oracle.baseDamageAgainst(*pUnit, *pEnemy, md, fMinR, fMaxR) <= 0.0)
+                        continue;
                     const auto est = oracle.estimate(actorKi, *pUnit, {fPt.x(), fPt.y()}, enemyKi, *pEnemy, bu.tile);
                     if (est.possible && est.damageSteps > 0)
                     {
@@ -3227,7 +3173,8 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                 }
             }
         }
-        const Coordinator::MilliFunds originExposure = estimateExposureAt(pUnit, actorKi, origin);
+        const Coordinator::MilliFunds originExposure = estimateTileCounterExposure(
+            *m_pMap, *m_pPlayer, m_dayStartKnowledge, m_attackOpportunities, oracle, pUnit, actorKi, origin);
         const Coordinator::MilliFunds baseOpportunity = std::max({origForfeit, bestAltCapture, bestAltFire});
 
         for (const Coordinator::TilePoint siloTile : openSilos)
@@ -3263,13 +3210,14 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
             }
             const Coordinator::SiloStrikeQuote quote = Coordinator::evaluateBestSiloStrike(
                 width, height, origin, siloTile, unitCost, pUnit->getHpRounded(), boardUnits, specialDestruction,
-                siloDamageSteps, siloBlastRadius);
+                siloRules.damageSteps, siloRules.blastRadius);
             if (quote.netValue <= 0 || (!allowUnmovedFriendlySplash && quote.hitsUnmovedFriendly) ||
                 quote.targetCenter == Coordinator::INVALID_TILE)
             {
                 continue;
             }
-            const Coordinator::MilliFunds siloExposure = estimateExposureAt(pUnit, actorKi, siloTile);
+            const Coordinator::MilliFunds siloExposure = estimateTileCounterExposure(
+                *m_pMap, *m_pPlayer, m_dayStartKnowledge, m_attackOpportunities, oracle, pUnit, actorKi, siloTile);
             const Coordinator::MilliFunds exposureDelta = std::max<Coordinator::MilliFunds>(0, siloExposure - originExposure);
             const Coordinator::MilliFunds surplus = quote.netValue - (baseOpportunity + exposureDelta);
             if (surplus > bestSurplus)
@@ -3304,6 +3252,75 @@ bool CoordinatedAi::tryExecuteUnifiedCoBoarding()
     {
         return false;
     }
+
+    const qint32 horizon = std::max<qint32>(0, m_propertyStock.horizonTurns());
+    if (horizon <= 0)
+    {
+        m_coBoardCheckedDay = currentDay;
+        return false;
+    }
+
+    const qint32 width = m_pMap->getMapWidth();
+    const qint32 height = m_pMap->getMapHeight();
+    std::vector<Unit*> ownMapUnits;
+    spQmlVectorUnit pOwnUnits = m_pPlayer->getSpUnits();
+    if (pOwnUnits.get() != nullptr)
+    {
+        ownMapUnits.reserve(static_cast<std::size_t>(pOwnUnits->size()));
+        for (qint32 ui = 0; ui < pOwnUnits->size(); ++ui)
+        {
+            Unit* pU = pOwnUnits->at(ui);
+            if (pU == nullptr || pU->getHpRounded() <= 0)
+            {
+                continue;
+            }
+            const qint32 ux = pU->Unit::getX();
+            const qint32 uy = pU->Unit::getY();
+            if (!m_pMap->onMap(ux, uy) || m_pMap->getTerrain(ux, uy)->getUnit() != pU)
+            {
+                continue;
+            }
+            ownMapUnits.push_back(pU);
+        }
+    }
+    if (ownMapUnits.empty())
+    {
+        m_coBoardCheckedDay = currentDay;
+        return false;
+    }
+
+    std::vector<Coordinator::TilePoint> enemyTiles;
+    const qint32 playerCount = m_pMap->getPlayerCount();
+    for (qint32 pid = 0; pid < playerCount; ++pid)
+    {
+        Player* pOther = m_pMap->getPlayer(pid);
+        if (pOther == nullptr || pOther->getIsDefeated() || !m_pPlayer->isEnemy(pOther))
+        {
+            continue;
+        }
+        spQmlVectorUnit pEnemies = pOther->getSpUnits();
+        if (pEnemies.get() == nullptr)
+        {
+            continue;
+        }
+        for (qint32 ei = 0; ei < pEnemies->size(); ++ei)
+        {
+            Unit* pE = pEnemies->at(ei);
+            if (pE == nullptr || pE->getHpRounded() <= 0 || pE->isStealthed(m_pPlayer))
+            {
+                continue;
+            }
+            const qint32 ex = pE->Unit::getX();
+            const qint32 ey = pE->Unit::getY();
+            if (m_pMap->onMap(ex, ey) && m_pPlayer->getFieldVisible(ex, ey) &&
+                m_pMap->getTerrain(ex, ey)->getUnit() == pE)
+            {
+                enemyTiles.push_back(Coordinator::TilePoint{ex, ey});
+            }
+        }
+    }
+
+    static constexpr qint32 CO_BONUS_PCT_DENOM = 100;
     for (quint8 slot = 0; slot < Coordinator::MobilityEpoch::CO_SLOT_COUNT; ++slot)
     {
         CO* pCO = m_pPlayer->getCO(slot);
@@ -3313,80 +3330,150 @@ bool CoordinatedAi::tryExecuteUnifiedCoBoarding()
         }
         const QString actionId = QString::fromLatin1(slot == 0 ? ACTION_CO_UNIT_0 : ACTION_CO_UNIT_1);
         const qint32 coRange = std::max<qint32>(0, pCO->getCORange());
-        const qint32 width = m_pMap->getMapWidth();
-        const qint32 height = m_pMap->getMapHeight();
+
+        // Cache un-zoned baseline at real map positions while pCO->getCOUnit() == nullptr.
+        struct AllyBaseline
+        {
+            Unit* pAlly{nullptr};
+            Coordinator::TilePoint pos{Coordinator::INVALID_TILE};
+            qint32 offOut{0};
+            qint32 defOut{0};
+            Coordinator::MilliFunds cap{0};
+        };
+        std::vector<AllyBaseline> baselines;
+        baselines.reserve(ownMapUnits.size());
+        for (Unit* pAlly : ownMapUnits)
+        {
+            const QPoint allyPos = pAlly->getPosition();
+            const qint32 offOut = pCO->getOffensiveBonus(
+                nullptr, pAlly, allyPos, nullptr, allyPos, false, GameEnums::LuckDamageMode_Off);
+            const qint32 defOut = pCO->getDeffensiveBonus(
+                nullptr, nullptr, allyPos, pAlly, allyPos, false, GameEnums::LuckDamageMode_Off);
+            const Coordinator::MilliFunds cap = Coordinator::DEFAULT_CAPITAL_POLICY.bookValue(
+                Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts())), pAlly->getHpRounded());
+            baselines.push_back(AllyBaseline{
+                .pAlly = pAlly,
+                .pos = Coordinator::TilePoint{allyPos.x(), allyPos.y()},
+                .offOut = offOut,
+                .defOut = defOut,
+                .cap = cap,
+            });
+        }
 
         Unit* bestUnit = nullptr;
         Coordinator::MilliFunds bestScore = 0;
-        for (qint32 y = 0; y < height; ++y)
+        for (std::size_t ui = 0; ui < ownMapUnits.size(); ++ui)
         {
-            for (qint32 x = 0; x < width; ++x)
+            Unit* pUnit = ownMapUnits[ui];
+            if (pUnit->getHasMoved() || pUnit->getAiMode() != GameEnums::GameAi_Normal)
             {
-                Terrain* pTerrain = m_pMap->getTerrain(x, y);
-                Unit* pUnit = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
-                if (pUnit == nullptr || pUnit->getOwner() != m_pPlayer || pUnit->getHasMoved() ||
-                    pUnit->getAiMode() != GameEnums::GameAi_Normal || !pUnit->hasWeapons() ||
-                    pUnit->getHpRounded() <= 0)
+                continue;
+            }
+            const QPoint originQ = pUnit->getPosition();
+            const Coordinator::TilePoint origin{originQ.x(), originQ.y()};
+            spGameAction probe = MemoryManagement::create<GameAction>(actionId, m_pMap);
+            probe->setTarget(originQ);
+            if (!probe->canBePerformed() || !probe->isFinalStep())
+            {
+                continue;
+            }
+            const Coordinator::MilliFunds unitCost =
+                Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
+            const Coordinator::MilliFunds boardCost = unitCost / 2;
+
+            const qint32 movePts = std::max<qint32>(0, pUnit->getMovementpoints(originQ));
+            const auto & baseGrid = m_mobilityFields.grid(*m_pMap, *m_pPlayer, pUnit->getUnitID());
+            const auto travelGrid = baseGrid.withBlockedTiles(enemyTiles);
+            const auto field = Coordinator::DistanceField::build(
+                travelGrid, std::vector<Coordinator::TilePoint>{origin},
+                Coordinator::FieldExpansion::FromSources, movePts);
+
+            std::vector<Coordinator::TilePoint> reachableDests;
+            reachableDests.push_back(origin);
+            for (qint32 y = 0; y < height; ++y)
+            {
+                for (qint32 x = 0; x < width; ++x)
                 {
-                    continue;
-                }
-                spGameAction probe = MemoryManagement::create<GameAction>(actionId, m_pMap);
-                probe->setTarget(QPoint(x, y));
-                if (!probe->canBePerformed() || !probe->isFinalStep())
-                {
-                    continue;
-                }
-                const Coordinator::MilliFunds unitCost =
-                    Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
-                // ACTION_CO_UNIT_* deducts floor(unitCosts / 2) upon boarding.
-                const Coordinator::MilliFunds boardCost = unitCost / 2;
-                UnitPathFindingSystem coPfs(m_pMap, pUnit, m_pPlayer);
-                coPfs.explore();
-                const auto reachablePts = coPfs.getAllNodePointsFast();
-                static constexpr qint32 CO_BONUS_PCT_DENOM = 100;
-                const QPoint inZonePos(-1, -1);
-                const QPoint outZonePos(-2, -2);
-                const auto marginalCoZoneAura = [&](Unit * pTarget) -> Coordinator::MilliFunds {
-                    const qint32 offIn = pCO->getOffensiveBonus(
-                        nullptr, pTarget, inZonePos, nullptr, outZonePos, false, GameEnums::LuckDamageMode_Off);
-                    const qint32 offOut = pCO->getOffensiveBonus(
-                        nullptr, pTarget, outZonePos, nullptr, outZonePos, false, GameEnums::LuckDamageMode_Off);
-                    const qint32 defIn = pCO->getDeffensiveBonus(
-                        nullptr, nullptr, outZonePos, pTarget, inZonePos, false, GameEnums::LuckDamageMode_Off);
-                    const qint32 defOut = pCO->getDeffensiveBonus(
-                        nullptr, nullptr, outZonePos, pTarget, outZonePos, false, GameEnums::LuckDamageMode_Off);
-                    const qint32 bonusPct =
-                        std::max<qint32>(0, offIn - offOut) + std::max<qint32>(0, defIn - defOut);
-                    if (bonusPct <= 0)
-                        return 0;
-                    const Coordinator::MilliFunds cap =
-                        (Coordinator::toMilliFunds(std::max<qint32>(0, pTarget->getUnitCosts())) *
-                         pTarget->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
-                    return (cap * bonusPct) / CO_BONUS_PCT_DENOM;
-                };
-                Coordinator::MilliFunds auraGain = marginalCoZoneAura(pUnit);
-                for (qint32 oy = 0; oy < height; ++oy)
-                {
-                    for (qint32 ox = 0; ox < width; ++ox)
+                    const Coordinator::TilePoint pt{x, y};
+                    if (pt == origin || !field.reachable(x, y, movePts))
                     {
-                        if (ox == x && oy == y)
-                        {
-                            continue;
-                        }
-                        Unit* pAlly = m_pMap->getTerrain(ox, oy) != nullptr
-                            ? m_pMap->getTerrain(ox, oy)->getUnit() : nullptr;
-                        if (pAlly == nullptr || pAlly->getOwner() != m_pPlayer || !pAlly->hasWeapons())
-                            continue;
-                        const bool inReachableCoZone = std::ranges::any_of(reachablePts, [&](const QPoint & rpt) {
-                            return Coordinator::manhattanDistance({rpt.x(), rpt.y()}, {ox, oy}) <= coRange;
-                        });
-                        if (inReachableCoZone)
-                        {
-                            auraGain += marginalCoZoneAura(pAlly);
-                        }
+                        continue;
+                    }
+                    Terrain* pT = m_pMap->getTerrain(x, y);
+                    if (pT != nullptr && pT->getUnit() == nullptr)
+                    {
+                        reachableDests.push_back(pt);
                     }
                 }
-                const Coordinator::MilliFunds netScore = auraGain - boardCost;
+            }
+
+            // Cache un-zoned baseline at origin while pCO->getCOUnit() == nullptr for allies reachable only after moving.
+            std::vector<qint32> offOutOrigin(baselines.size(), 0);
+            std::vector<qint32> defOutOrigin(baselines.size(), 0);
+            for (std::size_t ai = 0; ai < baselines.size(); ++ai)
+            {
+                if (ai != ui && Coordinator::manhattanDistance(origin, baselines[ai].pos) > coRange)
+                {
+                    offOutOrigin[ai] = pCO->getOffensiveBonus(
+                        nullptr, baselines[ai].pAlly, originQ, nullptr, originQ, false, GameEnums::LuckDamageMode_Off);
+                    defOutOrigin[ai] = pCO->getDeffensiveBonus(
+                        nullptr, nullptr, originQ, baselines[ai].pAlly, originQ, false, GameEnums::LuckDamageMode_Off);
+                }
+            }
+
+            std::vector<Coordinator::MilliFunds> allyAuraDelta(baselines.size(), 0);
+            {
+                const ScopedTemporaryCoUnit tempCoGuard(pCO, pUnit);
+                for (std::size_t ai = 0; ai < baselines.size(); ++ai)
+                {
+                    if (ai == ui)
+                    {
+                        continue;
+                    }
+                    const AllyBaseline & ab = baselines[ai];
+                    const bool nearOrigin = Coordinator::manhattanDistance(origin, ab.pos) <= coRange;
+                    const QPoint queryPos = nearOrigin ? QPoint(ab.pos.x, ab.pos.y) : originQ;
+                    const qint32 offIn = pCO->getOffensiveBonus(
+                        nullptr, ab.pAlly, queryPos, nullptr, queryPos, false, GameEnums::LuckDamageMode_Off);
+                    const qint32 defIn = pCO->getDeffensiveBonus(
+                        nullptr, nullptr, queryPos, ab.pAlly, queryPos, false, GameEnums::LuckDamageMode_Off);
+                    const qint32 refOffOut = nearOrigin ? ab.offOut : offOutOrigin[ai];
+                    const qint32 refDefOut = nearOrigin ? ab.defOut : defOutOrigin[ai];
+                    const qint32 bonusPct =
+                        std::max<qint32>(0, offIn - refOffOut) + std::max<qint32>(0, defIn - refDefOut);
+                    allyAuraDelta[ai] = (ab.cap * bonusPct) / CO_BONUS_PCT_DENOM;
+                }
+
+                Coordinator::MilliFunds bestDestPerTurnAura = 0;
+                const AllyBaseline & selfBase = baselines[ui];
+                for (const Coordinator::TilePoint dest : reachableDests)
+                {
+                    const QPoint qDest(dest.x, dest.y);
+                    const qint32 selfOffIn = pCO->getOffensiveBonus(
+                        nullptr, pUnit, qDest, nullptr, qDest, false, GameEnums::LuckDamageMode_Off);
+                    const qint32 selfDefIn = pCO->getDeffensiveBonus(
+                        nullptr, nullptr, qDest, pUnit, qDest, false, GameEnums::LuckDamageMode_Off);
+                    const qint32 selfPct =
+                        std::max<qint32>(0, selfOffIn - selfBase.offOut) +
+                        std::max<qint32>(0, selfDefIn - selfBase.defOut);
+                    Coordinator::MilliFunds destAura = (selfBase.cap * selfPct) / CO_BONUS_PCT_DENOM;
+                    for (std::size_t ai = 0; ai < baselines.size(); ++ai)
+                    {
+                        if (ai == ui || allyAuraDelta[ai] <= 0)
+                        {
+                            continue;
+                        }
+                        if (Coordinator::manhattanDistance(dest, baselines[ai].pos) <= coRange)
+                        {
+                            destAura += allyAuraDelta[ai];
+                        }
+                    }
+                    bestDestPerTurnAura = std::max(bestDestPerTurnAura, destAura);
+                }
+
+                const Coordinator::MilliFunds scaledAuraGain =
+                    Coordinator::scalePaybackToRelevanceHorizon(bestDestPerTurnAura * horizon, horizon);
+                const Coordinator::MilliFunds netScore = scaledAuraGain - boardCost;
                 if (netScore > bestScore)
                 {
                     bestScore = netScore;
@@ -3415,300 +3502,220 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
     {
         return false;
     }
+    spQmlVectorUnit pOwnUnits = m_pPlayer->getSpUnits();
+    if (pOwnUnits.get() == nullptr || pOwnUnits->size() <= 0)
+    {
+        return false;
+    }
     const qint32 width = m_pMap->getMapWidth();
     const qint32 height = m_pMap->getMapHeight();
     const GameRules* pRules = m_pMap->getGameRules();
     const bool specialDestruction = pRules != nullptr && pRules->getSpecialDestruction();
-    const Coordinator::MilliFunds playerFunds = Coordinator::toMilliFunds(std::max<qint32>(0, m_pPlayer->getFunds()));
+    Unit* pIgnoredSample = nullptr;
+    std::optional<std::vector<Coordinator::SpecialActionUnit>> cachedBoardUnits;
+    const auto ensureBoardUnits = [&]() -> const std::vector<Coordinator::SpecialActionUnit> & {
+        if (!cachedBoardUnits.has_value())
+        {
+            cachedBoardUnits = collectSpecialActionBoardUnits(
+                m_pMap, m_pPlayer, pIgnoredSample, [this](Unit* pU) { return needsRefuel(pU); });
+        }
+        return *cachedBoardUnits;
+    };
 
     Coordinator::MilliFunds bestNet = 0;
     spGameAction bestAction;
 
-    for (qint32 y = 0; y < height; ++y)
+    for (qint32 ui = 0; ui < pOwnUnits->size(); ++ui)
     {
-        for (qint32 x = 0; x < width; ++x)
+        Unit* pUnit = pOwnUnits->at(ui);
+        if (pUnit == nullptr || pUnit->getHpRounded() <= 0 || pUnit->getHasMoved() ||
+            pUnit->getAiMode() != GameEnums::GameAi_Normal)
         {
-            Terrain* pOriginTerrain = m_pMap->getTerrain(x, y);
-            Unit* pUnit = pOriginTerrain != nullptr ? pOriginTerrain->getUnit() : nullptr;
-            if (pUnit == nullptr || pUnit->getOwner() != m_pPlayer || pUnit->getHasMoved() ||
-                pUnit->getAiMode() != GameEnums::GameAi_Normal || pUnit->getHpRounded() <= 0)
-            {
-                continue;
-            }
-            const QStringList actions = pUnit->getActionList();
-            const QPoint origin(x, y);
-            const Coordinator::MilliFunds actorCost =
-                Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
-            const Coordinator::MilliFunds actorCap =
-                (actorCost * pUnit->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
+            continue;
+        }
+        const qint32 x = pUnit->Unit::getX();
+        const qint32 y = pUnit->Unit::getY();
+        if (!m_pMap->onMap(x, y) || m_pMap->getTerrain(x, y)->getUnit() != pUnit)
+        {
+            continue;
+        }
+        const QStringList actions = pUnit->getActionList();
+        const QPoint origin(x, y);
+        const Coordinator::MilliFunds actorCost =
+            Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
+        const Coordinator::MilliFunds actorCap =
+            Coordinator::DEFAULT_CAPITAL_POLICY.bookValue(actorCost, pUnit->getHpRounded());
 
-            if (actions.contains(QLatin1String(ACTION_EXPLODE)))
+        if (actions.contains(QLatin1String(ACTION_EXPLODE)))
+        {
+            Interpreter* pInterpreter = Interpreter::getInstance();
+            const QJSValue dmgVal = pInterpreter != nullptr
+                ? pInterpreter->doFunction(QLatin1String(ACTION_EXPLODE), QStringLiteral("getDamage")) : QJSValue();
+            const QJSValue rngVal = pInterpreter != nullptr
+                ? pInterpreter->doFunction(QLatin1String(ACTION_EXPLODE), QStringLiteral("getRange")) : QJSValue();
+            const std::int32_t explodeDmg = std::max<std::int32_t>(
+                1, static_cast<std::int32_t>(std::llround(dmgVal.isNumber() ? dmgVal.toNumber() : 0.0)));
+            const std::int32_t explodeRange = std::max<std::int32_t>(
+                1, static_cast<std::int32_t>(std::llround(rngVal.isNumber() ? rngVal.toNumber() : 1.0)));
+            UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
+            pfs.explore();
+            for (const QPoint & pt : pfs.getAllNodePointsFast())
             {
-                Interpreter* pInterpreter = Interpreter::getInstance();
-                const QJSValue dmgVal = pInterpreter != nullptr
-                    ? pInterpreter->doFunction(QLatin1String(ACTION_EXPLODE), QStringLiteral("getDamage")) : QJSValue();
-                const QJSValue rngVal = pInterpreter != nullptr
-                    ? pInterpreter->doFunction(QLatin1String(ACTION_EXPLODE), QStringLiteral("getRange")) : QJSValue();
-                const std::int32_t explodeDmg = std::max<std::int32_t>(
-                    1, static_cast<std::int32_t>(std::llround(dmgVal.isNumber() ? dmgVal.toNumber() : 0.0)));
-                const std::int32_t explodeRange = std::max<std::int32_t>(
-                    1, static_cast<std::int32_t>(std::llround(rngVal.isNumber() ? rngVal.toNumber() : 1.0)));
-                UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
-                pfs.explore();
-                for (const QPoint & pt : pfs.getAllNodePointsFast())
+                if (!m_pMap->onMap(pt.x(), pt.y()))
+                    continue;
+                const std::vector<QPoint> path = (pt == origin) ? std::vector<QPoint>{origin} : pfs.getPathFast(pt.x(), pt.y());
+                if (path.empty())
+                    continue;
+                spGameAction probe = MemoryManagement::create<GameAction>(ACTION_EXPLODE, m_pMap);
+                probe->setTarget(origin);
+                probe->setMovepath(path, pfs.getCosts(path));
+                addSelectedFieldData(probe, pt);
+                if (!probe->canBePerformed() || !probe->isFinalStep())
+                    continue;
+
+                Coordinator::MilliFunds enemyLoss = 0;
+                Coordinator::MilliFunds allyLoss = actorCap + visibleLoadedCargoCapital(pUnit, m_pPlayer);
+                const qint32 y0 = std::max<qint32>(0, pt.y() - explodeRange);
+                const qint32 y1 = std::min<qint32>(height - 1, pt.y() + explodeRange);
+                const qint32 x0 = std::max<qint32>(0, pt.x() - explodeRange);
+                const qint32 x1 = std::min<qint32>(width - 1, pt.x() + explodeRange);
+                for (qint32 ty = y0; ty <= y1; ++ty)
                 {
-                    if (!m_pMap->onMap(pt.x(), pt.y()))
-                        continue;
-                    const std::vector<QPoint> path = (pt == origin) ? std::vector<QPoint>{origin} : pfs.getPathFast(pt.x(), pt.y());
-                    if (path.empty())
-                        continue;
-                    spGameAction probe = MemoryManagement::create<GameAction>(ACTION_EXPLODE, m_pMap);
-                    probe->setTarget(origin);
-                    probe->setMovepath(path, pfs.getCosts(path));
-                    addSelectedFieldData(probe, pt);
-                    if (!probe->canBePerformed() || !probe->isFinalStep())
-                        continue;
-
-                    Coordinator::MilliFunds enemyLoss = 0;
-                    Coordinator::MilliFunds allyLoss = actorCap + visibleLoadedCargoCapital(pUnit, m_pPlayer);
-                    const qint32 y0 = std::max<qint32>(0, pt.y() - explodeRange);
-                    const qint32 y1 = std::min<qint32>(height - 1, pt.y() + explodeRange);
-                    const qint32 x0 = std::max<qint32>(0, pt.x() - explodeRange);
-                    const qint32 x1 = std::min<qint32>(width - 1, pt.x() + explodeRange);
-                    for (qint32 ty = y0; ty <= y1; ++ty)
+                    for (qint32 tx = x0; tx <= x1; ++tx)
                     {
-                        for (qint32 tx = x0; tx <= x1; ++tx)
-                        {
-                            const qint32 md = std::abs(tx - pt.x()) + std::abs(ty - pt.y());
-                            if (md < 1 || md > explodeRange)
-                                continue;
-                            Unit* pVictim = m_pMap->getTerrain(tx, ty)->getUnit();
-                            if (pVictim == nullptr || pVictim == pUnit || pVictim->getHpRounded() <= 0 ||
-                                pVictim->isStealthed(m_pPlayer))
-                                continue;
-                            const Coordinator::MilliFunds vCost =
-                                Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
-                            const Coordinator::MilliFunds delta = Coordinator::specialDamageCapitalDelta(
-                                vCost, pVictim->getHpRounded(), explodeDmg, specialDestruction,
-                                pVictim->getHp(), visibleLoadedCargoCapital(pVictim, m_pPlayer));
-                            if (m_pPlayer->isEnemyUnit(pVictim))
-                                enemyLoss += delta;
-                            else
-                                allyLoss += delta;
-                        }
-                    }
-                    const Coordinator::MilliFunds net = enemyLoss - allyLoss;
-                    if (net > bestNet)
-                    {
-                        bestNet = net;
-                        bestAction = probe;
+                        const qint32 md = std::abs(tx - pt.x()) + std::abs(ty - pt.y());
+                        if (md < 1 || md > explodeRange)
+                            continue;
+                        Unit* pVictim = m_pMap->getTerrain(tx, ty)->getUnit();
+                        if (pVictim == nullptr || pVictim == pUnit || pVictim->getHpRounded() <= 0 ||
+                            pVictim->isStealthed(m_pPlayer))
+                            continue;
+                        if (m_pPlayer->isEnemyUnit(pVictim) && !m_pPlayer->getFieldVisible(tx, ty))
+                            continue;
+                        const Coordinator::MilliFunds vCost =
+                            Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
+                        const Coordinator::MilliFunds delta = Coordinator::specialDamageCapitalDelta(
+                            vCost, pVictim->getHpRounded(), explodeDmg, specialDestruction,
+                            pVictim->getHp(), visibleLoadedCargoCapital(pVictim, m_pPlayer));
+                        if (m_pPlayer->isEnemyUnit(pVictim))
+                            enemyLoss += delta;
+                        else
+                            allyLoss += delta;
                     }
                 }
-            }
-
-            if (actions.contains(QLatin1String(ACTION_HOELLIUM_WAIT)))
-            {
-                std::vector<QVector3D> enemyFields;
-                for (qint32 ey = 0; ey < height; ++ey)
+                const Coordinator::MilliFunds net = enemyLoss - allyLoss;
+                if (net > bestNet)
                 {
-                    for (qint32 ex = 0; ex < width; ++ex)
-                    {
-                        Unit* pEnemy = m_pMap->getTerrain(ex, ey)->getUnit();
-                        if (pEnemy != nullptr && !pEnemy->isStealthed(m_pPlayer) &&
-                            m_pPlayer->isEnemyUnit(pEnemy) && pEnemy->getHpRounded() > 0)
-                            enemyFields.emplace_back(ex, ey, 1.0f);
-                    }
+                    bestNet = net;
+                    bestAction = probe;
                 }
-                if (!enemyFields.empty())
+            }
+        }
+
+        if (actions.contains(QLatin1String(ACTION_HOELLIUM_WAIT)))
+        {
+            const auto & boardUnits = ensureBoardUnits();
+            std::vector<QVector3D> enemyFields;
+            for (const auto & bu : boardUnits)
+            {
+                if (bu.isEnemy)
                 {
-                    TargetedUnitPathFindingSystem tgtPfs(m_pMap, pUnit, enemyFields, &m_MoveCostMap);
-                    tgtPfs.explore();
-                    const qint32 movePts = pUnit->getMovementpoints(origin);
-                    const QPoint crushTile = tgtPfs.getReachableTargetField(movePts);
-                    if (m_pMap->onMap(crushTile.x(), crushTile.y()))
+                    enemyFields.emplace_back(bu.tile.x, bu.tile.y, 1.0f);
+                }
+            }
+            if (!enemyFields.empty())
+            {
+                TargetedUnitPathFindingSystem tgtPfs(m_pMap, pUnit, enemyFields, &m_MoveCostMap);
+                tgtPfs.explore();
+                const qint32 movePts = pUnit->getMovementpoints(origin);
+                const QPoint crushTile = tgtPfs.getReachableTargetField(movePts);
+                if (m_pMap->onMap(crushTile.x(), crushTile.y()))
+                {
+                    Unit* pVictim = m_pMap->getTerrain(crushTile.x(), crushTile.y())->getUnit();
+                    if (pVictim != nullptr && !pVictim->isStealthed(m_pPlayer) &&
+                        m_pPlayer->isEnemyUnit(pVictim) && pVictim->getHpRounded() > 0)
                     {
-                        Unit* pVictim = m_pMap->getTerrain(crushTile.x(), crushTile.y())->getUnit();
-                        if (pVictim != nullptr && !pVictim->isStealthed(m_pPlayer) &&
-                            m_pPlayer->isEnemyUnit(pVictim) && pVictim->getHpRounded() > 0)
+                        UnitPathFindingSystem turnPfs(m_pMap, pUnit, m_pPlayer);
+                        turnPfs.explore();
+                        const auto path = turnPfs.getClosestReachableMovePath(crushTile, movePts);
+                        if (!path.empty())
                         {
-                            UnitPathFindingSystem turnPfs(m_pMap, pUnit, m_pPlayer);
-                            turnPfs.explore();
-                            const auto path = turnPfs.getClosestReachableMovePath(crushTile, movePts);
-                            if (!path.empty())
+                            spGameAction probe = MemoryManagement::create<GameAction>(ACTION_HOELLIUM_WAIT, m_pMap);
+                            probe->setTarget(origin);
+                            probe->setMovepath(path, turnPfs.getCosts(path));
+                            if (probe->canBePerformed() && probe->isFinalStep())
                             {
-                                spGameAction probe = MemoryManagement::create<GameAction>(ACTION_HOELLIUM_WAIT, m_pMap);
-                                probe->setTarget(origin);
-                                probe->setMovepath(path, turnPfs.getCosts(path));
-                                if (probe->canBePerformed() && probe->isFinalStep())
+                                const Coordinator::MilliFunds vCost =
+                                    Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
+                                const Coordinator::MilliFunds net =
+                                    Coordinator::DEFAULT_CAPITAL_POLICY.bookValue(vCost, pVictim->getHpRounded()) +
+                                    visibleLoadedCargoCapital(pVictim, m_pPlayer);
+                                if (net > bestNet)
                                 {
-                                    const Coordinator::MilliFunds vCost =
-                                        Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
-                                    const Coordinator::MilliFunds net =
-                                        (vCost * pVictim->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
-                                    if (net > bestNet)
-                                    {
-                                        bestNet = net;
-                                        bestAction = probe;
-                                    }
+                                    bestNet = net;
+                                    bestAction = probe;
                                 }
                             }
                         }
                     }
                 }
             }
+        }
 
-            const qint32 refillHorizon = std::max<qint32>(1, m_propertyStock.horizonTurns());
-            const auto estimateRefillValue = [&](Unit* pAlly, bool includeMoneyRationCash) -> Coordinator::MilliFunds {
-                static constexpr qint32 MONEY_RATION_FUEL_RATE = 20;
-                static constexpr qint32 MONEY_RATION_AMMO_RATE = 100;
-                if (pAlly == nullptr)
-                    return 0;
-                const qint32 maxFuel = pAlly->getMaxFuel();
-                const qint32 curFuel = std::max<qint32>(0, pAlly->getFuel());
-                const qint32 missingFuel = maxFuel > 0 ? std::max<qint32>(0, maxFuel - curFuel) : 0;
-                const qint32 maxA1 = pAlly->getMaxAmmo1();
-                const qint32 curA1 = std::max<qint32>(0, pAlly->getAmmo1());
-                const qint32 missingA1 = maxA1 > 0 ? std::max<qint32>(0, maxA1 - curA1) : 0;
-                const qint32 maxA2 = pAlly->getMaxAmmo2();
-                const qint32 curA2 = std::max<qint32>(0, pAlly->getAmmo2());
-                const qint32 missingA2 = maxA2 > 0 ? std::max<qint32>(0, maxA2 - curA2) : 0;
-                const qint32 suppliedAmmo = missingA1 + missingA2;
-                qint32 savedTurns = 0;
-                if (maxFuel > 0 && missingFuel > 0)
+        if (actions.contains(QLatin1String(ACTION_SUPPORTSINGLE_FREEREPAIR)))
+        {
+            UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
+            pfs.explore();
+            for (const QPoint & pt : pfs.getAllNodePointsFast())
+            {
+                if (!m_pMap->onMap(pt.x(), pt.y()))
+                    continue;
+                std::vector<QPoint> adjAllies;
+                for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
                 {
-                    const bool allyStealthCap = pAlly->getActionList().contains(QLatin1String(ACTION_STEALTH));
-                    const auto allyUpkeep = Coordinator::probeUnitDailyFuelUpkeep(
-                        *m_pMap, *m_pPlayer, pAlly->getUnitID(), allyStealthCap);
-                    const qint32 burnPerTurn = std::max<qint32>(
-                        1, allyUpkeep.baseDaily + (pAlly->getHidden() ? allyUpkeep.stealthExtra : 0) +
-                               std::max<qint32>(0, effectiveUnpoweredMovement(pAlly, QPoint(pAlly->getX(), pAlly->getY()))));
-                    const qint32 curTurns = std::min(refillHorizon, curFuel / burnPerTurn);
-                    const qint32 fullTurns = std::min(refillHorizon, maxFuel / burnPerTurn);
-                    savedTurns = std::max(savedTurns, std::max<qint32>(0, fullTurns - curTurns));
-                }
-                if (maxA1 > 0 && missingA1 > 0)
-                    savedTurns = std::max(savedTurns, std::max<qint32>(0, std::min(refillHorizon, maxA1) - curA1));
-                if (maxA2 > 0 && missingA2 > 0)
-                    savedTurns = std::max(savedTurns, std::max<qint32>(0, std::min(refillHorizon, maxA2) - curA2));
-                const Coordinator::MilliFunds allyCost =
-                    Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
-                const Coordinator::MilliFunds allyLiveCap =
-                    (allyCost * pAlly->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
-                Coordinator::MilliFunds opVal =
-                    (allyLiveCap * static_cast<Coordinator::MilliFunds>(savedTurns)) /
-                    static_cast<Coordinator::MilliFunds>(refillHorizon);
-                if (includeMoneyRationCash && (missingFuel > 0 || suppliedAmmo > 0))
-                {
-                    const double cashFunds =
-                        static_cast<double>(MONEY_RATION_FUEL_RATE * missingFuel +
-                                            MONEY_RATION_AMMO_RATE * suppliedAmmo) *
-                        static_cast<double>(m_pPlayer->getFundsModifier());
-                    opVal += static_cast<Coordinator::MilliFunds>(std::llround(
-                        cashFunds * static_cast<double>(Coordinator::MILLI_FUNDS_PER_FUND)));
-                }
-                return opVal;
-            };
-
-            const auto evalSupportId = [&](const QString & supportId, bool singleTarget, bool freeHeal, bool rationAll) {
-                if (!actions.contains(supportId))
-                    return;
-                const bool isMoneyRation = supportId == QLatin1String(ACTION_SUPPORTALL_RATION_MONEY);
-                UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
-                pfs.explore();
-                for (const QPoint & pt : pfs.getAllNodePointsFast())
-                {
-                    if (!m_pMap->onMap(pt.x(), pt.y()))
+                    const Coordinator::StepVector step = Coordinator::entryStep(dir);
+                    const QPoint adj(pt.x() + step.dx, pt.y() + step.dy);
+                    if (!m_pMap->onMap(adj.x(), adj.y()))
                         continue;
-                    const std::vector<QPoint> path = (pt == origin) ? std::vector<QPoint>{origin} : pfs.getPathFast(pt.x(), pt.y());
-                    if (path.empty())
-                        continue;
-                    const qint32 moveCost = pfs.getCosts(path);
-                    if (!singleTarget)
+                    Unit* pAlly = m_pMap->getTerrain(adj.x(), adj.y())->getUnit();
+                    if (pAlly != nullptr && pAlly != pUnit && pAlly->getOwner() == m_pPlayer &&
+                        pAlly->getHpRounded() > 0 &&
+                        pAlly->getHp() < static_cast<double>(Coordinator::UNIT_HP_STEPS))
                     {
-                        spGameAction probe = MemoryManagement::create<GameAction>(supportId, m_pMap);
-                        probe->setTarget(origin);
-                        probe->setMovepath(path, moveCost);
-                        if (!probe->canBePerformed() || !probe->isFinalStep())
-                            continue;
-                        // Native area ration refills all adjacent eligible allies; sum order-independently.
-                        Coordinator::MilliFunds totalGain = 0;
-                        for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
-                        {
-                            const Coordinator::StepVector step = Coordinator::entryStep(dir);
-                            const QPoint adj(pt.x() + step.dx, pt.y() + step.dy);
-                            if (!m_pMap->onMap(adj.x(), adj.y()))
-                                continue;
-                            Unit* pAlly = m_pMap->getTerrain(adj.x(), adj.y())->getUnit();
-                            if (pAlly == nullptr || pAlly == pUnit || pAlly->getOwner() != m_pPlayer || pAlly->getHpRounded() <= 0)
-                                continue;
-                            if (needsRefuel(pAlly) || isMoneyRation)
-                                totalGain += estimateRefillValue(pAlly, isMoneyRation);
-                        }
-                        if (totalGain > bestNet)
-                        {
-                            bestNet = totalGain;
-                            bestAction = probe;
-                        }
-                        continue;
-                    }
-                    for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
-                    {
-                        const Coordinator::StepVector step = Coordinator::entryStep(dir);
-                        const QPoint adj(pt.x() + step.dx, pt.y() + step.dy);
-                        if (!m_pMap->onMap(adj.x(), adj.y()))
-                            continue;
-                        Unit* pAlly = m_pMap->getTerrain(adj.x(), adj.y())->getUnit();
-                        if (pAlly == nullptr || pAlly == pUnit || pAlly->getOwner() != m_pPlayer || pAlly->getHpRounded() <= 0)
-                            continue;
-                        spGameAction probe = MemoryManagement::create<GameAction>(supportId, m_pMap);
-                        probe->setTarget(origin);
-                        probe->setMovepath(path, moveCost);
-                        addSelectedFieldData(probe, adj);
-                        if (!probe->canBePerformed() || !probe->isFinalStep())
-                            continue;
-
-                        const Coordinator::MilliFunds allyCost =
-                            Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
-                        Coordinator::MilliFunds gain = 0;
-                        if (supportId == QLatin1String(ACTION_SUPPORTSINGLE_FREEREPAIR))
-                        {
-                            // Native free repair adds +1.0 to real HP (clamped to 10.0) and refills fuel/ammo.
-                            const double missingRealHp = std::max(
-                                0.0, static_cast<double>(Coordinator::UNIT_HP_STEPS) - pAlly->getHp());
-                            const double healRealHp = std::min(1.0, missingRealHp);
-                            gain = static_cast<Coordinator::MilliFunds>(std::llround(
-                                static_cast<double>(allyCost) * healRealHp /
-                                static_cast<double>(Coordinator::UNIT_HP_STEPS)));
-                            if (needsRefuel(pAlly))
-                                gain += estimateRefillValue(pAlly, false);
-                        }
-                        else if (supportId == QLatin1String(ACTION_SUPPORTSINGLE_REPAIR))
-                        {
-                            const std::int32_t healSteps = std::min<std::int32_t>(
-                                1, std::max<std::int32_t>(0, Coordinator::UNIT_HP_STEPS - pAlly->getHpRounded()));
-                            const Coordinator::MilliFunds repairCost = (allyCost * healSteps) / Coordinator::UNIT_HP_STEPS;
-                            // Native paid repair refills ammo/fuel even at full HP ($0 repair cost).
-                            if ((healSteps == 0 || playerFunds >= repairCost) && needsRefuel(pAlly))
-                                gain = estimateRefillValue(pAlly, false);
-                        }
-                        else if (freeHeal || rationAll || supportId == QLatin1String(ACTION_SUPPORTSINGLE_SUPPLY))
-                        {
-                            if (needsRefuel(pAlly))
-                                gain = estimateRefillValue(pAlly, false);
-                        }
-                        if (gain > bestNet)
-                        {
-                            bestNet = gain;
-                            bestAction = probe;
-                        }
+                        adjAllies.push_back(adj);
                     }
                 }
-            };
-            evalSupportId(QLatin1String(ACTION_SUPPORTSINGLE_FREEREPAIR), true, true, false);
-            evalSupportId(QLatin1String(ACTION_SUPPORTSINGLE_REPAIR), true, false, false);
-            evalSupportId(QLatin1String(ACTION_SUPPORTSINGLE_SUPPLY), true, false, false);
-            evalSupportId(QLatin1String(ACTION_SUPPORTALL_RATION), false, false, true);
-            evalSupportId(QLatin1String(ACTION_SUPPORTALL_RATION_MONEY), false, false, true);
+                if (adjAllies.empty())
+                    continue;
+                const std::vector<QPoint> path =
+                    (pt == origin) ? std::vector<QPoint>{origin} : pfs.getPathFast(pt.x(), pt.y());
+                if (path.empty())
+                    continue;
+                const qint32 moveCost = pfs.getCosts(path);
+                for (const QPoint & adj : adjAllies)
+                {
+                    Unit* pAlly = m_pMap->getTerrain(adj.x(), adj.y())->getUnit();
+                    spGameAction probe = MemoryManagement::create<GameAction>(ACTION_SUPPORTSINGLE_FREEREPAIR, m_pMap);
+                    probe->setTarget(origin);
+                    probe->setMovepath(path, moveCost);
+                    addSelectedFieldData(probe, adj);
+                    if (!probe->canBePerformed() || !probe->isFinalStep())
+                        continue;
+                    const Coordinator::MilliFunds allyCost =
+                        Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
+                    const double missingRealHp = std::max(
+                        0.0, static_cast<double>(Coordinator::UNIT_HP_STEPS) - pAlly->getHp());
+                    const double healRealHp = std::min(1.0, missingRealHp);
+                    const Coordinator::MilliFunds gain = static_cast<Coordinator::MilliFunds>(std::llround(
+                        static_cast<double>(allyCost) * healRealHp /
+                        static_cast<double>(Coordinator::UNIT_HP_STEPS)));
+                    if (gain > bestNet)
+                    {
+                        bestNet = gain;
+                        bestAction = probe;
+                    }
+                }
+            }
         }
     }
 
@@ -3720,429 +3727,29 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
     return false;
 }
 
-spGameAction CoordinatedAi::maybeUpgradeMoveToJoinOrStealth(
-    const Coordinator::PlannedAction & planned, const spGameAction & baseAction) const
+namespace
 {
-    if (m_pMap == nullptr || m_pPlayer == nullptr || baseAction.get() == nullptr)
+    bool isUnitLowOnDailyFuel(
+        GameMap & map,
+        Player & owner,
+        Unit & unit,
+        std::map<std::tuple<qint32, QString, bool>, qint32> & dailyFuelCache)
     {
-        return spGameAction();
+        const qint32 fuel = unit.getFuel();
+        const qint32 maxFuel = unit.getMaxFuel();
+        if (maxFuel <= 0)
+            return false;
+        const auto key = std::tuple{owner.getPlayerID(), unit.getUnitID(), unit.getHidden()};
+        auto it = dailyFuelCache.find(key);
+        if (it == dailyFuelCache.end())
+        {
+            const auto probed = Coordinator::probeUnitDailyFuelUpkeep(map, owner, unit.getUnitID(), unit.getHidden());
+            const qint32 totalDaily = std::max<qint32>(
+                0, probed.baseDaily + (unit.getHidden() ? probed.stealthExtra : 0));
+            it = dailyFuelCache.emplace(key, totalDaily).first;
+        }
+        return it->second > 0 && fuel <= it->second;
     }
-    if (planned.kind != Coordinator::PlanBundleKind::Wait &&
-        planned.kind != Coordinator::PlanBundleKind::Move)
-    {
-        return spGameAction();
-    }
-    Unit* pActor = m_pMap->getUnit(planned.unitId);
-    if (pActor == nullptr || pActor->getOwner() != m_pPlayer || pActor->getHasMoved())
-    {
-        return spGameAction();
-    }
-    const QStringList actorActions = pActor->getActionList();
-
-    if (pActor->getHpRounded() < Coordinator::UNIT_HP_STEPS &&
-        pActor->getCapturePoints() == 0 &&
-        pActor->getLoadedUnitCount() == 0 &&
-        actorActions.contains(QLatin1String(ACTION_JOIN)))
-    {
-        UnitPathFindingSystem pfs(m_pMap, pActor, m_pPlayer);
-        pfs.explore();
-        const QPoint origin(pActor->Unit::getX(), pActor->Unit::getY());
-        spGameAction bestJoin;
-        Coordinator::MilliFunds bestJoinGain = std::max<Coordinator::MilliFunds>(0, planned.marginalValue.economicValue);
-
-        for (const QPoint & pt : pfs.getAllNodePointsFast())
-        {
-            if (pt == origin || !m_pMap->onMap(pt.x(), pt.y()))
-            {
-                continue;
-            }
-            Unit* pPartner = m_pMap->getTerrain(pt.x(), pt.y())->getUnit();
-            if (pPartner == nullptr || pPartner == pActor || pPartner->getOwner() != m_pPlayer ||
-                !pPartner->getHasMoved() || pPartner->getUnitID() != pActor->getUnitID() ||
-                pPartner->getHpRounded() >= Coordinator::UNIT_HP_STEPS ||
-                pPartner->getLoadedUnitCount() > 0)
-            {
-                continue;
-            }
-            const Coordinator::TilePoint partnerTile{pt.x(), pt.y()};
-            if (m_assignment.plan.destinationClaimant(partnerTile) != Coordinator::NO_ACTION)
-            {
-                continue;
-            }
-            const std::vector<QPoint> joinPath = pfs.getPathFast(pt.x(), pt.y());
-            if (joinPath.empty())
-            {
-                continue;
-            }
-            spGameAction joinProbe = MemoryManagement::create<GameAction>(ACTION_JOIN, m_pMap);
-            joinProbe->setTarget(origin);
-            joinProbe->setMovepath(joinPath, pfs.getCosts(joinPath));
-            if (!joinProbe->isFinalStep() || !joinProbe->canBePerformed())
-            {
-                continue;
-            }
-
-            Coordinator::MilliFunds gain = 0;
-            const std::int32_t sumHp = pActor->getHpRounded() + pPartner->getHpRounded();
-
-            if (pPartner->getCapturePoints() > 0)
-            {
-                const std::int32_t horizon = std::max<std::int32_t>(1, m_propertyStock.horizonTurns());
-                for (const auto & prop : m_properties)
-                {
-                    if (prop.x == pt.x() && prop.y == pt.y() && prop.capturable)
-                    {
-                        const std::int32_t oldRate = std::max<std::int32_t>(1, pPartner->getCaptureRate(pt));
-                        const std::int32_t combinedHp = std::min<std::int32_t>(Coordinator::UNIT_HP_STEPS, sumHp);
-                        const std::int32_t newRate = std::max<std::int32_t>(
-                            oldRate, (oldRate * combinedHp) / std::max<std::int32_t>(1, pPartner->getHpRounded()));
-                        const std::int32_t beforeT = Coordinator::captureTurnsFor(
-                            pPartner->getCapturePoints(), oldRate, Unit::MAX_CAPTURE_POINTS);
-                        const std::int32_t afterT = Coordinator::captureTurnsFor(
-                            pPartner->getCapturePoints(), newRate, Unit::MAX_CAPTURE_POINTS);
-                        const std::int32_t beforeOwned = std::max<std::int32_t>(0, horizon - beforeT);
-                        const std::int32_t afterOwned = std::max<std::int32_t>(0, horizon - afterT);
-                        const std::int32_t accelTurns = std::max<std::int32_t>(0, afterOwned - beforeOwned);
-                        if (accelTurns > 0)
-                        {
-                            const Coordinator::MilliFunds rawAccel = std::max<Coordinator::MilliFunds>(
-                                0, Coordinator::incomeSwing(
-                                    Coordinator::captureIncome(prop), accelTurns,
-                                    Coordinator::captureOwnerBefore(
-                                        prop.ownerId, m_dayStartKnowledge.relation(prop.ownerId)),
-                                    Coordinator::OwnerSign::Ours));
-                            gain += Coordinator::scalePaybackToRelevanceHorizon(rawAccel, horizon);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if (gain > bestJoinGain)
-            {
-                bestJoinGain = gain;
-                bestJoin = joinProbe;
-            }
-        }
-        if (bestJoin.get() != nullptr)
-        {
-            return bestJoin;
-        }
-    }
-
-    if (!planned.path.empty())
-    {
-        const Coordinator::TilePoint dest = planned.destination;
-        const Coordinator::TilePoint origin = planned.path.front();
-        const qint32 moveFuel = baseAction->getCosts();
-        static const QString ACTION_RATION_ID = QStringLiteral("ACTION_SUPPORTALL_RATION");
-        static const QString ACTION_REPAIR_ID = QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR");
-        const qint32 supplyHorizon = std::max<qint32>(1, m_propertyStock.horizonTurns());
-        const auto allySavedSupplyTurns = [&](Unit * pAlly) -> qint32 {
-            if (pAlly == nullptr)
-                return 0;
-            qint32 savedTurns = 0;
-            const qint32 maxFuel = pAlly->getMaxFuel();
-            const qint32 curFuel = std::max<qint32>(0, pAlly->getFuel());
-            if (maxFuel > 0 && curFuel < maxFuel)
-            {
-                const bool allyStealthCap = pAlly->getActionList().contains(QLatin1String(ACTION_STEALTH));
-                const auto allyUpkeep = Coordinator::probeUnitDailyFuelUpkeep(
-                    *m_pMap, *m_pPlayer, pAlly->getUnitID(), allyStealthCap);
-                const qint32 burnPerTurn = std::max<qint32>(
-                    1, allyUpkeep.baseDaily + (pAlly->getHidden() ? allyUpkeep.stealthExtra : 0) +
-                           std::max<qint32>(0, effectiveUnpoweredMovement(pAlly, QPoint(pAlly->getX(), pAlly->getY()))));
-                const qint32 curTurns = std::min(supplyHorizon, curFuel / burnPerTurn);
-                const qint32 fullTurns = std::min(supplyHorizon, maxFuel / burnPerTurn);
-                savedTurns = std::max(savedTurns, std::max<qint32>(0, fullTurns - curTurns));
-            }
-            if (pAlly->getMaxAmmo1() > 0 && pAlly->getAmmo1() < pAlly->getMaxAmmo1())
-                savedTurns = std::max(savedTurns, std::max<qint32>(0, std::min(supplyHorizon, pAlly->getMaxAmmo1()) - std::max<qint32>(0, pAlly->getAmmo1())));
-            if (pAlly->getMaxAmmo2() > 0 && pAlly->getAmmo2() < pAlly->getMaxAmmo2())
-                savedTurns = std::max(savedTurns, std::max<qint32>(0, std::min(supplyHorizon, pAlly->getMaxAmmo2()) - std::max<qint32>(0, pAlly->getAmmo2())));
-            return savedTurns;
-        };
-        if (actorActions.contains(ACTION_RATION_ID))
-        {
-            bool allyNeedsSupply = false;
-            for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
-            {
-                const Coordinator::StepVector step = Coordinator::entryStep(dir);
-                const qint32 ax = dest.x + step.dx;
-                const qint32 ay = dest.y + step.dy;
-                if (!m_pMap->onMap(ax, ay))
-                    continue;
-                Unit * pAlly = m_pMap->getTerrain(ax, ay)->getUnit();
-                if (pAlly == nullptr || pAlly == pActor || pAlly->getOwner() != m_pPlayer)
-                    continue;
-                if (allySavedSupplyTurns(pAlly) > 0)
-                {
-                    allyNeedsSupply = true;
-                    break;
-                }
-            }
-            if (allyNeedsSupply)
-            {
-                spGameAction rationAction = MemoryManagement::create<GameAction>(ACTION_RATION_ID, m_pMap);
-                rationAction->setTarget(QPoint(origin.x, origin.y));
-                rationAction->setMovepath(Coordinator::pathToEngineOrder(planned.path), moveFuel);
-                if (rationAction->isFinalStep() && rationAction->canBePerformed())
-                    return rationAction;
-            }
-        }
-        if (actorActions.contains(ACTION_REPAIR_ID))
-        {
-            QPoint bestRepairPt(-1, -1);
-            Coordinator::MilliFunds bestRepairBenefit = 0;
-            const qint32 funds = m_pPlayer->getFunds();
-            for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
-            {
-                const Coordinator::StepVector step = Coordinator::entryStep(dir);
-                const qint32 ax = dest.x + step.dx;
-                const qint32 ay = dest.y + step.dy;
-                if (!m_pMap->onMap(ax, ay))
-                    continue;
-                Unit * pAlly = m_pMap->getTerrain(ax, ay)->getUnit();
-                if (pAlly == nullptr || pAlly == pActor || pAlly->getOwner() != m_pPlayer)
-                    continue;
-                const qint32 missingHp = std::max<qint32>(0, Coordinator::UNIT_HP_STEPS - pAlly->getHpRounded());
-                const qint32 savedTurns = allySavedSupplyTurns(pAlly);
-                const qint32 repairStepCost = (std::max<qint32>(0, pAlly->getUnitCosts()) * 1) / Coordinator::UNIT_HP_STEPS;
-                const bool canPayHeal = missingHp > 0 && repairStepCost <= funds;
-                if (!canPayHeal && savedTurns <= 0)
-                    continue;
-                const Coordinator::MilliFunds allyCost = Coordinator::toMilliFunds(std::max<qint32>(0, pAlly->getUnitCosts()));
-                const Coordinator::MilliFunds allyLiveCap = (allyCost * pAlly->getHpRounded()) / Coordinator::UNIT_HP_STEPS;
-                const Coordinator::MilliFunds benefit =
-                    (canPayHeal ? (allyCost / Coordinator::UNIT_HP_STEPS) : 0) +
-                    ((allyLiveCap * static_cast<Coordinator::MilliFunds>(savedTurns)) /
-                     static_cast<Coordinator::MilliFunds>(supplyHorizon));
-                if (benefit > bestRepairBenefit)
-                {
-                    bestRepairBenefit = benefit;
-                    bestRepairPt = QPoint(ax, ay);
-                }
-            }
-            if (bestRepairPt.x() >= 0)
-            {
-                spGameAction repairAction = MemoryManagement::create<GameAction>(ACTION_REPAIR_ID, m_pMap);
-                repairAction->setTarget(QPoint(origin.x, origin.y));
-                repairAction->setMovepath(Coordinator::pathToEngineOrder(planned.path), moveFuel);
-                if (repairAction->canBePerformed(ACTION_REPAIR_ID, false, m_pPlayer))
-                {
-                    repairAction->writeDataInt32(bestRepairPt.x());
-                    repairAction->writeDataInt32(bestRepairPt.y());
-                    repairAction->setInputStep(repairAction->getInputStep() + 1);
-                    if (repairAction->isFinalStep() && repairAction->canBePerformed())
-                        return repairAction;
-                }
-            }
-        }
-        const QStringList actorActions = pActor->getActionList();
-        const bool canStealthAct = actorActions.contains(QLatin1String(ACTION_STEALTH));
-        const bool canUnstealthAct = actorActions.contains(QLatin1String(ACTION_UNSTEALTH));
-        if ((!pActor->getHidden() && !canStealthAct) || (pActor->getHidden() && !canUnstealthAct))
-            return spGameAction();
-        const Coordinator::DailyFuelUpkeep upkeep =
-            Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *m_pPlayer, pActor->getUnitID(), canStealthAct);
-        const qint32 surfDaily = std::max<qint32>(0, upkeep.baseDaily);
-        const qint32 hideDaily = std::max<qint32>(0, upkeep.baseDaily + upkeep.stealthExtra);
-        const qint32 movePts = std::max<qint32>(1, effectiveUnpoweredMovement(pActor, QPoint(dest.x, dest.y)));
-        const qint32 fuelAfterMove = pActor->getFuel() - moveFuel;
-        qint32 minPadFuelNeed = std::numeric_limits<qint32>::max();
-        if (pActor->getMaxFuel() > 0 && hideDaily > 0)
-        {
-            const auto & grid = m_mobilityFields.grid(*m_pMap, *m_pPlayer, pActor->getUnitID());
-            const auto distField = Coordinator::DistanceField::build(
-                grid, std::vector<Coordinator::TilePoint>{dest}, Coordinator::FieldExpansion::FromSources);
-            const auto turnsField = buildTurnSteppedTurnsField(grid, dest, movePts);
-            for (const auto & prop : m_properties)
-            {
-                if (m_dayStartKnowledge.relation(prop.ownerId) != Coordinator::Relation::Own)
-                    continue;
-                Terrain* pT = m_pMap->getTerrain(prop.x, prop.y);
-                Building* pB = pT != nullptr ? pT->getBuilding() : nullptr;
-                if (pB == nullptr || !pB->canRepair(pActor, true))
-                    continue;
-                const qint32 c = distField.distance(prop.x, prop.y);
-                const std::size_t pIdx = static_cast<std::size_t>(prop.y) * static_cast<std::size_t>(grid.width()) +
-                    static_cast<std::size_t>(prop.x);
-                const qint32 tHome = pIdx < turnsField.size() ? turnsField[pIdx] : Coordinator::UNREACHABLE;
-                if (c != Coordinator::UNREACHABLE && tHome != Coordinator::UNREACHABLE)
-                {
-                    const qint32 turnsHome = std::max<qint32>(1, tHome);
-                    const qint32 need = hideDaily + c + std::max<qint32>(0, turnsHome - 1) * surfDaily;
-                    if (need < minPadFuelNeed)
-                        minPadFuelNeed = need;
-                }
-            }
-            // Include reachable friendly mobile ration/supply units (e.g. APC / Black Boat) adjacent rendezvous tiles.
-            static constexpr std::array ORTHO_STEPS{
-                Coordinator::TilePoint{1, 0}, Coordinator::TilePoint{-1, 0},
-                Coordinator::TilePoint{0, 1}, Coordinator::TilePoint{0, -1}};
-            for (const auto & ku : m_dayStartKnowledge.units())
-            {
-                if (ku.carrier != Coordinator::KnownUnit::NO_CARRIER || ku.hpRounded <= 0 ||
-                    m_dayStartKnowledge.relation(ku.ownerId) != Coordinator::Relation::Own ||
-                    !m_pMap->onMap(ku.x, ku.y))
-                    continue;
-                Unit* pSup = m_pMap->getTerrain(ku.x, ku.y)->getUnit();
-                if (pSup == nullptr || pSup == pActor || pSup->getHp() <= 0.0f)
-                    continue;
-                const QStringList supActs = pSup->getActionList();
-                const bool canRation =
-                    supActs.contains(QStringLiteral("ACTION_SUPPORTALL_RATION")) ||
-                    supActs.contains(QStringLiteral("ACTION_SUPPORTALL_RATION_MONEY")) ||
-                    supActs.contains(QStringLiteral("ACTION_SUPPORTSINGLE_SUPPLY")) ||
-                    supActs.contains(QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR")) ||
-                    supActs.contains(QStringLiteral("ACTION_SUPPORTSINGLE_FREEREPAIR"));
-                if (!canRation)
-                    continue;
-                for (const Coordinator::TilePoint step : ORTHO_STEPS)
-                {
-                    const qint32 ax = ku.x + step.x;
-                    const qint32 ay = ku.y + step.y;
-                    if (!m_pMap->onMap(ax, ay))
-                        continue;
-                    const qint32 c = distField.distance(ax, ay);
-                    const std::size_t aIdx = static_cast<std::size_t>(ay) * static_cast<std::size_t>(grid.width()) +
-                        static_cast<std::size_t>(ax);
-                    const qint32 tHome = aIdx < turnsField.size() ? turnsField[aIdx] : Coordinator::UNREACHABLE;
-                    if (c != Coordinator::UNREACHABLE && tHome != Coordinator::UNREACHABLE)
-                    {
-                        const qint32 turnsHome = std::max<qint32>(1, tHome);
-                        const qint32 need = hideDaily + c + std::max<qint32>(0, turnsHome - 1) * surfDaily;
-                        if (need < minPadFuelNeed)
-                            minPadFuelNeed = need;
-                    }
-                }
-            }
-        }
-        const bool hasRefuelSource = minPadFuelNeed < std::numeric_limits<qint32>::max();
-        bool enemyWeaponThreatInE0E1 = !m_attackOpportunities.attackerSlotsAt(dest.x, dest.y).empty();
-        bool enemyThreatOrSpotInE0E1 = enemyWeaponThreatInE0E1;
-        if ((!enemyThreatOrSpotInE0E1 || (!hasRefuelSource && !enemyWeaponThreatInE0E1)) &&
-            (actorActions.contains(QLatin1String(ACTION_STEALTH)) ||
-             actorActions.contains(QLatin1String(ACTION_UNSTEALTH))))
-        {
-            const bool fogEnabled = m_pMap->getGameRules()->getFogMode() != GameEnums::Fog_Off;
-            Coordinator::DamageOracle stealthOracle(*m_pMap);
-            for (const auto & ku : m_dayStartKnowledge.units())
-            {
-                if (ku.carrier != Coordinator::KnownUnit::NO_CARRIER || ku.hpRounded <= 0 ||
-                    m_dayStartKnowledge.relation(ku.ownerId) != Coordinator::Relation::Enemy)
-                    continue;
-                if (!m_pMap->onMap(ku.x, ku.y))
-                    continue;
-                Unit* pEnemy = m_pMap->getTerrain(ku.x, ku.y)->getUnit();
-                if (pEnemy == nullptr || pEnemy->getHp() <= 0.0f || pEnemy->getOwner() == nullptr)
-                    continue;
-                const qint32 eMinR = std::max<qint32>(1, ku.minRange);
-                const qint32 eMaxR = std::max<qint32>(eMinR, ku.maxRange);
-                const bool canHitActor = ku.hasWeapons &&
-                    stealthOracle.baseDamageAgainst(*pEnemy, *pActor, eMinR, eMinR, eMaxR) > 0.0;
-                if (!canHitActor && (!fogEnabled || enemyThreatOrSpotInE0E1))
-                    continue;
-                const qint32 eMove = std::max<qint32>(0, ku.movementPoints);
-                const qint32 eRange = canHitActor ? eMaxR : 0;
-                const qint32 eVision = fogEnabled ? std::max<qint32>(1, pEnemy->getVision(QPoint(ku.x, ku.y))) : 0;
-                const qint32 checkR = std::max(eRange, eVision);
-                const auto & eGrid = m_mobilityFields.grid(*m_pMap, *pEnemy->getOwner(), pEnemy->getUnitID());
-                const qint32 eMinStep = gridMinStepCostLocal(eGrid);
-                if (eMinStep >= 1 &&
-                    static_cast<std::int64_t>(Coordinator::manhattanDistance(Coordinator::TilePoint{ku.x, ku.y}, dest) - checkR) *
-                        eMinStep > 2LL * static_cast<std::int64_t>(eMove))
-                    continue;
-                const auto eTurns = buildTurnSteppedTurnsField(eGrid, Coordinator::TilePoint{ku.x, ku.y}, eMove);
-                const qint32 minY = std::max<qint32>(0, dest.y - checkR);
-                const qint32 maxY = std::min<qint32>(m_pMap->getMapHeight() - 1, dest.y + checkR);
-                for (qint32 y = minY; y <= maxY; ++y)
-                {
-                    const qint32 rem = checkR - std::abs(y - dest.y);
-                    const qint32 minX = std::max<qint32>(0, dest.x - rem);
-                    const qint32 maxX = std::min<qint32>(m_pMap->getMapWidth() - 1, dest.x + rem);
-                    for (qint32 x = minX; x <= maxX; ++x)
-                    {
-                        const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(eGrid.width()) +
-                            static_cast<std::size_t>(x);
-                        const qint32 tTile = idx < eTurns.size() ? eTurns[idx] : Coordinator::UNREACHABLE;
-                        if (tTile != Coordinator::UNREACHABLE && tTile <= 2)
-                        {
-                            const qint32 dToDest = Coordinator::manhattanDistance(Coordinator::TilePoint{x, y}, dest);
-                            if (canHitActor && dToDest >= eMinR && dToDest <= eMaxR)
-                            {
-                                enemyWeaponThreatInE0E1 = true;
-                                enemyThreatOrSpotInE0E1 = true;
-                                break;
-                            }
-                            if (fogEnabled && dToDest <= eVision)
-                            {
-                                enemyThreatOrSpotInE0E1 = true;
-                            }
-                        }
-                    }
-                    if (enemyWeaponThreatInE0E1 || (hasRefuelSource && enemyThreatOrSpotInE0E1))
-                        break;
-                }
-                if (enemyWeaponThreatInE0E1 || (hasRefuelSource && enemyThreatOrSpotInE0E1))
-                    break;
-            }
-        }
-        qint32 returnFuelNeed = hideDaily * 2;
-        if (hasRefuelSource)
-        {
-            returnFuelNeed = minPadFuelNeed;
-        }
-        else if (!enemyWeaponThreatInE0E1)
-        {
-            const qint32 activeHorizon = std::clamp<qint32>(
-                m_propertyStock.horizonTurns(), 2, Coordinator::DEFAULT_ECONOMIC_RELEVANCE_HORIZON);
-            returnFuelNeed = hideDaily * activeHorizon;
-        }
-        const bool hasFuelBuffer = pActor->getMaxFuel() <= 0 || fuelAfterMove >= returnFuelNeed;
-        if (!pActor->getHidden() && actorActions.contains(QLatin1String(ACTION_STEALTH)))
-        {
-            Terrain* pDestTerrain = m_pMap->onMap(dest.x, dest.y) ? m_pMap->getTerrain(dest.x, dest.y) : nullptr;
-            Building* pDestBuilding = pDestTerrain != nullptr ? pDestTerrain->getBuilding() : nullptr;
-            const bool repairingAtDest =
-                pDestBuilding != nullptr && pDestBuilding->canRepair(pActor, true) &&
-                pActor->canBeRepaired(QPoint(dest.x, dest.y));
-            const bool meetsDiveFloor = pActor->getMaxFuel() <= 0 || fuelAfterMove >= hideDaily * 2;
-            if (!repairingAtDest && hasFuelBuffer && meetsDiveFloor && enemyThreatOrSpotInE0E1)
-            {
-                spGameAction stealthAction = MemoryManagement::create<GameAction>(ACTION_STEALTH, m_pMap);
-                stealthAction->setTarget(QPoint(origin.x, origin.y));
-                stealthAction->setMovepath(Coordinator::pathToEngineOrder(planned.path), moveFuel);
-                if (stealthAction->isFinalStep() && stealthAction->canBePerformed())
-                {
-                    return stealthAction;
-                }
-            }
-        }
-        else if (pActor->getHidden() && actorActions.contains(QLatin1String(ACTION_UNSTEALTH)))
-        {
-            // Unstealth whenever staying hidden crosses the fuel point-of-no-return while surfacing stays return-feasible.
-            const bool guaranteedStarveIfHidden =
-                pActor->getMaxFuel() > 0 && hideDaily > 0 &&
-                ((fuelAfterMove < hideDaily && fuelAfterMove >= surfDaily) ||
-                 (hasRefuelSource && (fuelAfterMove - hideDaily) < minPadFuelNeed &&
-                  (fuelAfterMove - surfDaily) >= minPadFuelNeed));
-            const bool normalUnstealth =
-                (!hasFuelBuffer || !enemyThreatOrSpotInE0E1) &&
-                m_attackOpportunities.attackerSlotsAt(dest.x, dest.y).empty();
-            if (guaranteedStarveIfHidden || normalUnstealth)
-            {
-                spGameAction unstealthAction = MemoryManagement::create<GameAction>(ACTION_UNSTEALTH, m_pMap);
-                unstealthAction->setTarget(QPoint(origin.x, origin.y));
-                unstealthAction->setMovepath(Coordinator::pathToEngineOrder(planned.path), moveFuel);
-                if (unstealthAction->isFinalStep() && unstealthAction->canBePerformed())
-                {
-                    return unstealthAction;
-                }
-            }
-        }
-    }
-    return spGameAction();
 }
 
 void CoordinatedAi::recordEndOfTurnFriendlies()
@@ -4154,23 +3761,6 @@ void CoordinatedAi::recordEndOfTurnFriendlies()
         return;
     m_prevEndOfTurnDay = m_pMap->getCurrentDay();
     std::map<std::tuple<qint32, QString, bool>, qint32> dailyFuelCache;
-    const auto computeLowFuel = [&](Player & owner, Unit & unit) -> bool {
-        const qint32 fuel = unit.getFuel();
-        const qint32 maxFuel = unit.getMaxFuel();
-        if (maxFuel <= 0)
-            return false;
-        const auto key = std::tuple{owner.getPlayerID(), unit.getUnitID(), unit.getHidden()};
-        auto it = dailyFuelCache.find(key);
-        if (it == dailyFuelCache.end())
-        {
-            const auto probed = Coordinator::probeUnitDailyFuelUpkeep(
-                *m_pMap, owner, unit.getUnitID(), unit.getHidden());
-            const qint32 totalDaily = std::max<qint32>(
-                0, probed.baseDaily + (unit.getHidden() ? probed.stealthExtra : 0));
-            it = dailyFuelCache.emplace(key, totalDaily).first;
-        }
-        return it->second > 0 && fuel <= it->second;
-    };
     spQmlVectorUnit pUnits = m_pPlayer->getSpUnits();
     if (pUnits.get() != nullptr)
     {
@@ -4188,7 +3778,7 @@ void CoordinatedAi::recordEndOfTurnFriendlies()
                 .unitId = pUnit->getUnitID(),
                 .tile = {ux, uy},
                 .hpRounded = pUnit->getHpRounded(),
-                .lowFuel = computeLowFuel(*m_pPlayer, *pUnit),
+                .lowFuel = isUnitLowOnDailyFuel(*m_pMap, *m_pPlayer, *pUnit, dailyFuelCache),
             });
         }
     }
@@ -4216,21 +3806,15 @@ void CoordinatedAi::recordEndOfTurnFriendlies()
                 .tile = {ux, uy},
                 .hpRounded = pUnit->getHpRounded(),
                 .movementPoints = effectiveUnpoweredMovement(pUnit, QPoint(ux, uy)),
-                .lowFuel = computeLowFuel(*pOther, *pUnit),
+                .lowFuel = isUnitLowOnDailyFuel(*m_pMap, *pOther, *pUnit, dailyFuelCache),
             });
         }
     }
 }
 
-void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge & knowledge)
+struct CoordinatedAi::StealthUpdateWorkspace
 {
-    if (m_pMap == nullptr || m_pPlayer == nullptr)
-        return;
-    const qint32 currentDay = m_pMap->getCurrentDay();
-    const qint32 horizon = std::max<qint32>(1, Coordinator::makeValuationContext(*m_pMap).horizonTurns);
-    m_visibleEnemyUnitIdsAtPlanStart.clear();
-
-    struct VisibleEnemyRef
+    struct VisibleUnitRef
     {
         Unit * pUnit{nullptr};
         qint32 ownerId{Coordinator::NO_OWNER};
@@ -4241,31 +3825,144 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         qint32 loadingPlace{0};
         QString unitId;
     };
+
+    explicit StealthUpdateWorkspace(const Coordinator::BattlefieldKnowledge & know,
+                                    qint32 day,
+                                    qint32 hor,
+                                    GameMap & mapRef)
+        : knowledge(know)
+        , currentDay(day)
+        , horizon(hor)
+        , ambushOracle(mapRef)
+    {
+    }
+
+    const Coordinator::BattlefieldKnowledge & knowledge;
+    qint32 currentDay{0};
+    qint32 horizon{0};
+    Coordinator::DamageOracle ambushOracle;
     std::vector<Coordinator::TilePoint> friendlyAndAlliedTiles;
-    std::vector<VisibleEnemyRef> visibleEnemies;
-    std::vector<VisibleEnemyRef> allVisibleUnits;
+    std::vector<VisibleUnitRef> visibleEnemies;
+    std::vector<VisibleUnitRef> allVisibleUnits;
     std::map<qint32, qint32> currentOwnHpByUid;
     std::map<qint32, std::pair<Coordinator::TilePoint, qint32>> currentVisibleEnemyByUid;
     std::set<qint32> visibleIds;
     std::map<std::pair<qint32, QString>, Coordinator::DailyFuelUpkeep> upkeepCache;
+    std::vector<qint32> matchedMemoryIds;
+};
 
-    for (const auto & known : knowledge.units())
+namespace
+{
+    std::vector<Coordinator::TilePoint> collectLegalAmbushAdjacentTiles(
+        const Coordinator::BattlefieldKnowledge & knowledge,
+        std::span<const Coordinator::TilePoint> friendlyAndAlliedTiles,
+        Coordinator::TilePoint center)
+    {
+        const qint32 mapW = knowledge.width();
+        const qint32 mapH = knowledge.height();
+        std::vector<Coordinator::TilePoint> legalAdj;
+        for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+        {
+            const Coordinator::StepVector sv = Coordinator::entryStep(dir);
+            const Coordinator::TilePoint adj{center.x + sv.dx, center.y + sv.dy};
+            if (adj.x < 0 || adj.x >= mapW || adj.y < 0 || adj.y >= mapH)
+                continue;
+            if (knowledge.unitIndexAt(adj.x, adj.y) != Coordinator::NO_UNIT)
+                continue;
+            const bool adjToFriendly = std::ranges::any_of(friendlyAndAlliedTiles, [&](Coordinator::TilePoint fp) {
+                return Coordinator::manhattanDistance(fp, adj) <= 1;
+            });
+            if (!adjToFriendly)
+                legalAdj.push_back(adj);
+        }
+        return legalAdj;
+    }
+
+    bool isStealthTileVisibleWithAdj(
+        GameMap & map,
+        Player & viewer,
+        bool fogOff,
+        Coordinator::TilePoint center)
+    {
+        if (fogOff)
+            return true;
+        if (!map.onMap(center.x, center.y) || !viewer.getFieldVisible(center.x, center.y))
+            return false;
+        for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+        {
+            const Coordinator::StepVector sv = Coordinator::entryStep(dir);
+            const qint32 ax = center.x + sv.dx;
+            const qint32 ay = center.y + sv.dy;
+            if (map.onMap(ax, ay) && !viewer.getFieldVisible(ax, ay))
+                return false;
+        }
+        return true;
+    }
+
+    bool hasThirdPartyEnemyFor(
+        GameMap & map,
+        const Coordinator::BattlefieldKnowledge & knowledge,
+        Player & ownPlayer,
+        Player & victimOwner)
+    {
+        for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
+        {
+            if (pid == victimOwner.getPlayerID() || pid == ownPlayer.getPlayerID())
+                continue;
+            if (knowledge.relation(pid) != Coordinator::Relation::Enemy)
+                continue;
+            Player * pThird = map.getPlayer(pid);
+            if (pThird != nullptr && !pThird->getIsDefeated() && victimOwner.isEnemy(pThird))
+                return true;
+        }
+        return false;
+    }
+
+    template <typename VisibleList>
+    bool isAttackExplainedByHostileAt(
+        GameMap & map,
+        Coordinator::DamageOracle & ambushOracle,
+        const VisibleList & allVisibleUnits,
+        Player & victimOwner,
+        Unit & victimProbe,
+        Coordinator::TilePoint atTile)
+    {
+        for (const auto & vu : allVisibleUnits)
+        {
+            if (vu.pUnit == nullptr || vu.ownerId < 0 || vu.ownerId >= map.getPlayerCount())
+                continue;
+            Player * pOther = map.getPlayer(vu.ownerId);
+            if (pOther == nullptr || !victimOwner.isEnemy(pOther))
+                continue;
+            const qint32 d = Coordinator::manhattanDistance(vu.tile, atTile);
+            if (d < vu.minR || d > vu.maxR)
+                continue;
+            if (ambushOracle.baseDamageAgainst(*vu.pUnit, victimProbe, d, vu.minR, vu.maxR) > 0.0)
+                return true;
+        }
+        return false;
+    }
+}
+
+void CoordinatedAi::collectStealthSnapshotUnits(StealthUpdateWorkspace & ws)
+{
+    for (const auto & known : ws.knowledge.units())
     {
         if (known.carrier != Coordinator::KnownUnit::NO_CARRIER || known.hpRounded <= 0)
             continue;
-        const Coordinator::Relation rel = knowledge.relation(known.ownerId);
+        const Coordinator::Relation rel = ws.knowledge.relation(known.ownerId);
         if (rel == Coordinator::Relation::Own || rel == Coordinator::Relation::Allied)
         {
-            friendlyAndAlliedTiles.push_back({known.x, known.y});
+            ws.friendlyAndAlliedTiles.push_back({known.x, known.y});
             if (m_pMap->onMap(known.x, known.y))
             {
                 if (Unit * pOwn = m_pMap->getTerrain(known.x, known.y)->getUnit())
                 {
                     if (rel == Coordinator::Relation::Own)
-                        currentOwnHpByUid[pOwn->getUniqueID()] = known.hpRounded;
+                        ws.currentOwnHpByUid[pOwn->getUniqueID()] = known.hpRounded;
                     const qint32 vMinR = std::max<qint32>(1, pOwn->getMinRange(QPoint(known.x, known.y)));
                     const qint32 vMaxR = std::max<qint32>(vMinR, pOwn->getMaxRange(QPoint(known.x, known.y)));
-                    allVisibleUnits.push_back(VisibleEnemyRef{
+                    ws.allVisibleUnits.push_back(StealthUpdateWorkspace::VisibleUnitRef{
                         .pUnit = pOwn,
                         .ownerId = known.ownerId,
                         .tile = {known.x, known.y},
@@ -4287,11 +3984,11 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
             continue;
         const qint32 uid = pUnit->getUniqueID();
         m_visibleEnemyUnitIdsAtPlanStart.insert(uid);
-        visibleIds.insert(uid);
-        currentVisibleEnemyByUid[uid] = {{known.x, known.y}, known.hpRounded};
+        ws.visibleIds.insert(uid);
+        ws.currentVisibleEnemyByUid[uid] = {{known.x, known.y}, known.hpRounded};
         const qint32 vMinR = std::max<qint32>(1, pUnit->getMinRange(QPoint(known.x, known.y)));
         const qint32 vMaxR = std::max<qint32>(vMinR, pUnit->getMaxRange(QPoint(known.x, known.y)));
-        const VisibleEnemyRef vRef{
+        const StealthUpdateWorkspace::VisibleUnitRef vRef{
             .pUnit = pUnit,
             .ownerId = known.ownerId,
             .tile = {known.x, known.y},
@@ -4301,21 +3998,21 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
             .loadingPlace = std::max<qint32>(0, pUnit->getLoadingPlace()),
             .unitId = known.unitId,
         };
-        visibleEnemies.push_back(vRef);
-        allVisibleUnits.push_back(vRef);
+        ws.visibleEnemies.push_back(vRef);
+        ws.allVisibleUnits.push_back(vRef);
         if (!pUnit->getActionList().contains(QLatin1String(ACTION_STEALTH)))
             continue;
         const qint32 uType = pUnit->getUnitType();
         const auto uKey = std::pair{known.ownerId, known.unitId};
-        auto uIt = upkeepCache.find(uKey);
-        if (uIt == upkeepCache.end())
+        auto uIt = ws.upkeepCache.find(uKey);
+        if (uIt == ws.upkeepCache.end())
         {
             Player * pOwner = (known.ownerId >= 0 && known.ownerId < m_pMap->getPlayerCount())
                 ? m_pMap->getPlayer(known.ownerId) : m_pPlayer;
             const Coordinator::DailyFuelUpkeep probed = pOwner != nullptr
                 ? Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pOwner, known.unitId, true)
                 : Coordinator::DailyFuelUpkeep{};
-            uIt = upkeepCache.emplace(uKey, probed).first;
+            uIt = ws.upkeepCache.emplace(uKey, probed).first;
         }
         const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
         m_stealthMemory[uid] = StealthMemoryEntry{
@@ -4323,7 +4020,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
             .unitId = known.unitId,
             .ownerId = known.ownerId,
             .lastSeenTile = {known.x, known.y},
-            .lastSeenDay = currentDay,
+            .lastSeenDay = ws.currentDay,
             .lastSeenHp = known.hpRounded,
             .lastSeenFuel = std::max<qint32>(0, known.fuel),
             .movementPoints = effectiveUnpoweredMovement(pUnit, QPoint(known.x, known.y)),
@@ -4333,18 +4030,22 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
             .beliefTiles = {{known.x, known.y}},
         };
     }
+}
 
+void CoordinatedAi::propagateHiddenStealthMemories(StealthUpdateWorkspace & ws)
+{
     for (auto it = m_stealthMemory.begin(); it != m_stealthMemory.end();)
     {
-        if (visibleIds.contains(it->first))
+        if (ws.visibleIds.contains(it->first))
         {
             ++it;
             continue;
         }
         auto & mem = it->second;
-        const qint32 daysMissing = currentDay - mem.lastSeenDay;
+        const qint32 daysMissing = ws.currentDay - mem.lastSeenDay;
         const qint32 maxStealthDays = (mem.lastSeenFuel / std::max<qint32>(1, mem.stealthDailyFuel)) + 1;
-        if (daysMissing <= 0 || daysMissing > std::min<qint32>(maxStealthDays, horizon))
+        const qint32 expiryDays = ws.horizon > 0 ? std::min<qint32>(maxStealthDays, ws.horizon) : maxStealthDays;
+        if (daysMissing <= 0 || daysMissing > expiryDays)
         {
             it = m_stealthMemory.erase(it);
             continue;
@@ -4367,30 +4068,36 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                         firstDayMp, mpProbe->getMovementpoints(QPoint(mem.lastSeenTile.x, mem.lastSeenTile.y)));
                 }
             }
-            const qint32 totalMoveBudget = firstDayMp + std::max<qint32>(0, daysMissing - 1) * mem.movementPoints;
-            const qint32 maxBudget = std::min<qint32>(
-                totalMoveBudget,
-                std::max<qint32>(0, mem.lastSeenFuel - daysMissing * mem.stealthDailyFuel));
-            const auto field = Coordinator::DistanceField::build(
-                grid, std::vector<Coordinator::TilePoint>{mem.lastSeenTile},
-                Coordinator::FieldExpansion::FromSources, std::max<qint32>(0, maxBudget));
-            const qint32 w = knowledge.width();
-            const qint32 h = knowledge.height();
+            const qint32 remainingFuelAfterUpkeep =
+                std::max<qint32>(0, mem.lastSeenFuel - daysMissing * mem.stealthDailyFuel);
+            const qint32 w = ws.knowledge.width();
+            const qint32 h = ws.knowledge.height();
+            std::vector<Coordinator::TilePoint> candidateTiles;
+            candidateTiles.reserve(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
             for (qint32 y = 0; y < h; ++y)
             {
                 for (qint32 x = 0; x < w; ++x)
                 {
-                    if (!field.reachable(x, y, std::max<qint32>(0, maxBudget)))
-                        continue;
-                    if (knowledge.unitIndexAt(x, y) != Coordinator::NO_UNIT)
+                    if (ws.knowledge.unitIndexAt(x, y) != Coordinator::NO_UNIT)
                         continue;
                     const Coordinator::TilePoint candidate{x, y};
-                    const bool adjacentToFriendly = std::ranges::any_of(friendlyAndAlliedTiles, [&](Coordinator::TilePoint fp) {
+                    const bool adjacentToFriendly = std::ranges::any_of(ws.friendlyAndAlliedTiles, [&](Coordinator::TilePoint fp) {
                         return Coordinator::manhattanDistance(fp, candidate) <= 1;
                     });
                     if (!adjacentToFriendly)
-                        mem.beliefTiles.push_back(candidate);
+                        candidateTiles.push_back(candidate);
                 }
+            }
+            Coordinator::ActivationField actField;
+            actField.build(grid, mem.lastSeenTile, firstDayMp, daysMissing, candidateTiles);
+            for (const Coordinator::TilePoint candidate : candidateTiles)
+            {
+                const std::int32_t acts = actField.activations(candidate.x, candidate.y, daysMissing);
+                if (acts == Coordinator::UNREACHABLE || acts > daysMissing)
+                    continue;
+                const std::int32_t pathFuel = actField.routeCost(candidate.x, candidate.y);
+                if (pathFuel >= 0 && pathFuel <= remainingFuelAfterUpkeep)
+                    mem.beliefTiles.push_back(candidate);
             }
         }
         if (mem.beliefTiles.empty())
@@ -4398,75 +4105,114 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
         else
             ++it;
     }
+}
 
-    // Zero-cheating ambush inference: narrow or seed stealth belief from observed enemy-turn victims unexplained by visible enemies.
-    if (m_prevEndOfTurnDay >= 0 && currentDay == m_prevEndOfTurnDay + 1 &&
-        (!m_prevEndOfTurnFriendlies.empty() || !m_prevEndOfTurnVisibleEnemies.empty()))
+void CoordinatedAi::inferOwnTurnAmbushMemories(StealthUpdateWorkspace & ws)
+{
+    std::vector<PreviousFriendlyUnitSnapshot> unexplainedVictims;
+    for (const auto & prev : m_prevEndOfTurnFriendlies)
     {
-        Coordinator::DamageOracle ambushOracle(*m_pMap);
-        std::vector<PreviousFriendlyUnitSnapshot> unexplainedVictims;
-        for (const auto & prev : m_prevEndOfTurnFriendlies)
+        const auto hpIt = ws.currentOwnHpByUid.find(prev.engineUnitId);
+        const qint32 curHp = hpIt != ws.currentOwnHpByUid.end() ? hpIt->second : 0;
+        if (curHp >= prev.hpRounded)
+            continue;
+        if (curHp == 0 && prev.lowFuel)
+            continue;
+        spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, m_pPlayer, false, m_pMap);
+        if (victimProbe.get() == nullptr)
+            continue;
+        bool explainedByVisible = false;
+        for (const auto & ve : ws.visibleEnemies)
         {
-            const auto hpIt = currentOwnHpByUid.find(prev.engineUnitId);
-            const qint32 curHp = hpIt != currentOwnHpByUid.end() ? hpIt->second : 0;
-            if (curHp >= prev.hpRounded)
+            if (ve.pUnit == nullptr)
                 continue;
-            if (curHp == 0 && prev.lowFuel)
+            const qint32 d = Coordinator::manhattanDistance(ve.tile, prev.tile);
+            if (d < ve.minR || d > ve.maxR)
                 continue;
-            spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, m_pPlayer, false, m_pMap);
-            if (victimProbe.get() == nullptr)
-                continue;
-            bool explainedByVisible = false;
-            for (const auto & ve : visibleEnemies)
+            if (ws.ambushOracle.baseDamageAgainst(*ve.pUnit, *victimProbe, d, ve.minR, ve.maxR) > 0.0)
             {
-                if (ve.pUnit == nullptr)
-                    continue;
-                const qint32 d = Coordinator::manhattanDistance(ve.tile, prev.tile);
-                if (d < ve.minR || d > ve.maxR)
-                    continue;
-                if (ambushOracle.baseDamageAgainst(*ve.pUnit, *victimProbe, d, ve.minR, ve.maxR) > 0.0)
-                {
-                    explainedByVisible = true;
-                    break;
-                }
+                explainedByVisible = true;
+                break;
             }
-            if (!explainedByVisible)
-                unexplainedVictims.push_back(prev);
         }
+        if (!explainedByVisible)
+            unexplainedVictims.push_back(prev);
+    }
 
-        const qint32 mapW = knowledge.width();
-        const qint32 mapH = knowledge.height();
-        const auto collectLegalAdj = [&](Coordinator::TilePoint center) {
-            std::vector<Coordinator::TilePoint> legalAdj;
-            for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+    for (const auto & victim : unexplainedVictims)
+    {
+        spUnit victimProbe = MemoryManagement::create<Unit>(victim.unitId, m_pPlayer, false, m_pMap);
+        if (victimProbe.get() == nullptr)
+            continue;
+        const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAmbushAdjacentTiles(
+            ws.knowledge, ws.friendlyAndAlliedTiles, victim.tile);
+        if (legalAdj.empty())
+            continue;
+
+        bool matchedExisting = false;
+        for (auto & [uid, mem] : m_stealthMemory)
+        {
+            if (ws.visibleIds.contains(uid) ||
+                std::ranges::find(ws.matchedMemoryIds, uid) != ws.matchedMemoryIds.end())
+                continue;
+            Player * pOwner = (mem.ownerId >= 0 && mem.ownerId < m_pMap->getPlayerCount())
+                ? m_pMap->getPlayer(mem.ownerId) : nullptr;
+            if (pOwner == nullptr)
+                continue;
+            const auto & grid = m_mobilityFields.grid(*m_pMap, *pOwner, mem.unitId);
+            std::vector<Coordinator::TilePoint> narrowed;
+            for (const Coordinator::TilePoint adj : legalAdj)
             {
-                const Coordinator::StepVector sv = Coordinator::entryStep(dir);
-                const Coordinator::TilePoint adj{center.x + sv.dx, center.y + sv.dy};
-                if (adj.x < 0 || adj.x >= mapW || adj.y < 0 || adj.y >= mapH)
-                    continue;
-                if (knowledge.unitIndexAt(adj.x, adj.y) != Coordinator::NO_UNIT)
-                    continue;
-                const bool adjToFriendly = std::ranges::any_of(friendlyAndAlliedTiles, [&](Coordinator::TilePoint fp) {
-                    return Coordinator::manhattanDistance(fp, adj) <= 1;
-                });
-                if (!adjToFriendly)
-                    legalAdj.push_back(adj);
+                if (std::ranges::find(mem.beliefTiles, adj) != mem.beliefTiles.end() &&
+                    grid.tileEnterable(adj.x, adj.y))
+                    narrowed.push_back(adj);
             }
-            return legalAdj;
-        };
-        const auto scanStealthTemplatesForOwner = [&](qint32 pid, Player * pOwner, Unit & victimProbe,
-                                                      const std::vector<Coordinator::TilePoint> & legalAdj,
-                                                      bool & foundSynth, StealthMemoryEntry & bestSynth) {
-            for (const QString & buildId : pOwner->getBuildList())
+            if (narrowed.empty())
+                continue;
+            spUnit memProbe = MemoryManagement::create<Unit>(mem.unitId, pOwner, false, m_pMap);
+            if (memProbe.get() == nullptr)
+                continue;
+            memProbe->setHidden(true);
+            const QPoint samplePos(narrowed.front().x, narrowed.front().y);
+            const qint32 mMinR = std::max<qint32>(1, memProbe->getMinRange(samplePos));
+            const qint32 mMaxR = std::max<qint32>(mMinR, memProbe->getMaxRange(samplePos));
+            if (1 < mMinR || 1 > mMaxR ||
+                ws.ambushOracle.baseDamageAgainst(*memProbe, *victimProbe, 1, mMinR, mMaxR) <= 0.0)
+                continue;
+            mem.beliefTiles = std::move(narrowed);
+            mem.lastSeenDay = ws.currentDay;
+            mem.lastSeenTile = mem.beliefTiles.front();
+            ws.matchedMemoryIds.push_back(uid);
+            matchedExisting = true;
+            break;
+        }
+        if (matchedExisting)
+            continue;
+
+        // Synthesize a remembered stealth entry strictly from public buildable ACTION_STEALTH templates matching terrain and weapon.
+        StealthMemoryEntry bestSynth;
+        bool foundSynth = false;
+        for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
+        {
+            if (ws.knowledge.relation(pid) != Coordinator::Relation::Enemy)
+                continue;
+            Player * pEnemy = m_pMap->getPlayer(pid);
+            if (pEnemy == nullptr || pEnemy->getIsDefeated())
+                continue;
+            for (const QString & buildId : pEnemy->getBuildList())
             {
-                spUnit tmplProbe = MemoryManagement::create<Unit>(buildId, pOwner, false, m_pMap);
+                spUnit tmplProbe = MemoryManagement::create<Unit>(buildId, pEnemy, false, m_pMap);
                 if (tmplProbe.get() == nullptr ||
                     !tmplProbe->getActionList().contains(QLatin1String(ACTION_STEALTH)))
                     continue;
                 tmplProbe->setHidden(true);
-                if (ambushOracle.baseDamageAgainst(*tmplProbe, victimProbe, 1, 1, 1) <= 0.0)
+                const QPoint samplePos(legalAdj.front().x, legalAdj.front().y);
+                const qint32 sMinR = std::max<qint32>(1, tmplProbe->getMinRange(samplePos));
+                const qint32 sMaxR = std::max<qint32>(sMinR, tmplProbe->getMaxRange(samplePos));
+                if (1 < sMinR || 1 > sMaxR ||
+                    ws.ambushOracle.baseDamageAgainst(*tmplProbe, *victimProbe, 1, sMinR, sMaxR) <= 0.0)
                     continue;
-                const auto & grid = m_mobilityFields.grid(*m_pMap, *pOwner, buildId);
+                const auto & grid = m_mobilityFields.grid(*m_pMap, *pEnemy, buildId);
                 std::vector<Coordinator::TilePoint> enterableAdj;
                 for (const Coordinator::TilePoint adj : legalAdj)
                 {
@@ -4476,12 +4222,12 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                 if (enterableAdj.empty())
                     continue;
                 const auto uKey = std::pair{pid, buildId};
-                auto uIt = upkeepCache.find(uKey);
-                if (uIt == upkeepCache.end())
+                auto uIt = ws.upkeepCache.find(uKey);
+                if (uIt == ws.upkeepCache.end())
                 {
                     const Coordinator::DailyFuelUpkeep probed =
-                        Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pOwner, buildId, true);
-                    uIt = upkeepCache.emplace(uKey, probed).first;
+                        Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pEnemy, buildId, true);
+                    uIt = ws.upkeepCache.emplace(uKey, probed).first;
                 }
                 const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
                 const Coordinator::MilliFunds candCost =
@@ -4494,7 +4240,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                         .unitId = buildId,
                         .ownerId = pid,
                         .lastSeenTile = enterableAdj.front(),
-                        .lastSeenDay = currentDay,
+                        .lastSeenDay = ws.currentDay,
                         .lastSeenHp = Coordinator::UNIT_HP_STEPS,
                         .lastSeenFuel = std::max<qint32>(0, tmplProbe->getMaxFuel()),
                         .movementPoints = effectiveUnpoweredMovement(
@@ -4506,28 +4252,174 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                     };
                 }
             }
-        };
-        std::vector<qint32> matchedMemoryIds;
-        for (const auto & victim : unexplainedVictims)
+        }
+        if (foundSynth)
         {
-            spUnit victimProbe = MemoryManagement::create<Unit>(victim.unitId, m_pPlayer, false, m_pMap);
+            const qint32 synthId = m_nextSyntheticStealthId--;
+            bestSynth.engineUnitId = synthId;
+            m_stealthMemory[synthId] = std::move(bestSynth);
+        }
+    }
+}
+
+void CoordinatedAi::inferThirdPartyFfaAmbushMemories(StealthUpdateWorkspace & ws)
+{
+    if (m_prevEndOfTurnVisibleEnemies.empty())
+        return;
+
+    const bool fogOff = m_pMap->getGameRules() != nullptr &&
+        m_pMap->getGameRules()->getFogMode() == GameEnums::Fog_Off;
+    struct ThirdPartyVictim
+    {
+        PreviousEnemyUnitSnapshot prev;
+        Coordinator::TilePoint primaryTile{Coordinator::INVALID_TILE};
+        Coordinator::TilePoint fallbackTile{Coordinator::INVALID_TILE};
+    };
+    std::vector<ThirdPartyVictim> thirdPartyVictims;
+    for (const auto & prev : m_prevEndOfTurnVisibleEnemies)
+    {
+        if (prev.ownerId < 0 || prev.ownerId >= m_pMap->getPlayerCount())
+            continue;
+        Player * pVictimOwner = m_pMap->getPlayer(prev.ownerId);
+        if (pVictimOwner == nullptr || pVictimOwner->getIsDefeated() ||
+            !hasThirdPartyEnemyFor(*m_pMap, ws.knowledge, *m_pPlayer, *pVictimOwner))
+            continue;
+        const auto curIt = ws.currentVisibleEnemyByUid.find(prev.engineUnitId);
+        const bool survived = curIt != ws.currentVisibleEnemyByUid.end();
+        if (survived)
+        {
+            const auto [curPos, curHp] = curIt->second;
+            if (curHp >= prev.hpRounded ||
+                !isStealthTileVisibleWithAdj(*m_pMap, *m_pPlayer, fogOff, curPos))
+                continue;
+            spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, pVictimOwner, false, m_pMap);
             if (victimProbe.get() == nullptr)
                 continue;
-            const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAdj(victim.tile);
+            if (isAttackExplainedByHostileAt(*m_pMap, ws.ambushOracle, ws.allVisibleUnits,
+                                             *pVictimOwner, *victimProbe, curPos))
+                continue;
+            if (curPos != prev.tile &&
+                isAttackExplainedByHostileAt(*m_pMap, ws.ambushOracle, ws.allVisibleUnits,
+                                             *pVictimOwner, *victimProbe, prev.tile))
+                continue;
+            thirdPartyVictims.push_back(ThirdPartyVictim{
+                .prev = prev,
+                .primaryTile = curPos,
+                .fallbackTile = (curPos != prev.tile &&
+                                 isStealthTileVisibleWithAdj(*m_pMap, *m_pPlayer, fogOff, prev.tile))
+                    ? prev.tile : Coordinator::INVALID_TILE,
+            });
+        }
+        else if (fogOff && !prev.lowFuel)
+        {
+            bool couldLoadOrJoin = false;
+            const auto & prevGrid = m_mobilityFields.grid(*m_pMap, *pVictimOwner, prev.unitId);
+            const qint32 prevW = prevGrid.width();
+            const qint32 prevH = prevGrid.height();
+            std::vector<Coordinator::TilePoint> prevReadTiles;
+            prevReadTiles.reserve(static_cast<std::size_t>(prevW) * static_cast<std::size_t>(prevH));
+            for (qint32 py = 0; py < prevH; ++py)
+            {
+                for (qint32 px = 0; px < prevW; ++px)
+                {
+                    const Coordinator::TilePoint pt{px, py};
+                    if (Coordinator::manhattanDistance(prev.tile, pt) <= prev.movementPoints)
+                        prevReadTiles.push_back(pt);
+                }
+            }
+            Coordinator::ActivationField prevAct;
+            prevAct.build(prevGrid, prev.tile, prev.movementPoints, 1, prevReadTiles);
+            std::vector<Coordinator::TilePoint> prevReachable1;
+            for (const Coordinator::TilePoint pt : prevReadTiles)
+            {
+                if (prevAct.activations(pt.x, pt.y, 1) != Coordinator::UNREACHABLE &&
+                    prevAct.activations(pt.x, pt.y, 1) <= 1)
+                {
+                    prevReachable1.push_back(pt);
+                }
+            }
+            for (const auto & vu : ws.allVisibleUnits)
+            {
+                if (vu.pUnit == nullptr || vu.ownerId < 0 || vu.ownerId >= m_pMap->getPlayerCount())
+                    continue;
+                Player * pOther = m_pMap->getPlayer(vu.ownerId);
+                if (pOther == nullptr || pVictimOwner->isEnemy(pOther))
+                    continue;
+                const std::int32_t joinActs = prevAct.activations(vu.tile.x, vu.tile.y, 1);
+                if (vu.ownerId == prev.ownerId && vu.unitId == prev.unitId &&
+                    prev.hpRounded < Coordinator::UNIT_HP_STEPS &&
+                    joinActs != Coordinator::UNREACHABLE && joinActs <= 1)
+                {
+                    couldLoadOrJoin = true;
+                    break;
+                }
+                if (vu.loadingPlace > 0 && !prevReachable1.empty())
+                {
+                    const auto & vuGrid = m_mobilityFields.grid(*m_pMap, *pOther, vu.unitId);
+                    Coordinator::ActivationField vuAct;
+                    vuAct.build(vuGrid, vu.tile, vu.movementPoints, 1, prevReachable1);
+                    for (const Coordinator::TilePoint pt : prevReachable1)
+                    {
+                        const std::int32_t vActs = vuAct.activations(pt.x, pt.y, 1);
+                        if (vActs != Coordinator::UNREACHABLE && vActs <= 1)
+                        {
+                            couldLoadOrJoin = true;
+                            break;
+                        }
+                    }
+                    if (couldLoadOrJoin)
+                        break;
+                }
+            }
+            if (couldLoadOrJoin)
+                continue;
+            spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, pVictimOwner, false, m_pMap);
+            if (victimProbe.get() == nullptr)
+                continue;
+            // A vanished stealth-capable enemy (e.g. diving Sub) is already tracked in m_stealthMemory; never synthesize a second Sub.
+            if (victimProbe->getActionList().contains(QLatin1String(ACTION_STEALTH)) ||
+                m_stealthMemory.contains(prev.engineUnitId))
+                continue;
+            if (isAttackExplainedByHostileAt(*m_pMap, ws.ambushOracle, ws.allVisibleUnits,
+                                             *pVictimOwner, *victimProbe, prev.tile))
+                continue;
+            thirdPartyVictims.push_back(ThirdPartyVictim{
+                .prev = prev,
+                .primaryTile = prev.tile,
+                .fallbackTile = Coordinator::INVALID_TILE,
+            });
+        }
+    }
+
+    for (const auto & tv : thirdPartyVictims)
+    {
+        Player * pVictimOwner = m_pMap->getPlayer(tv.prev.ownerId);
+        if (pVictimOwner == nullptr)
+            continue;
+        spUnit victimProbe = MemoryManagement::create<Unit>(tv.prev.unitId, pVictimOwner, false, m_pMap);
+        if (victimProbe.get() == nullptr)
+            continue;
+        bool narrowedMatch = false;
+        for (const Coordinator::TilePoint center : {tv.primaryTile, tv.fallbackTile})
+        {
+            if (center == Coordinator::INVALID_TILE)
+                continue;
+            const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAmbushAdjacentTiles(
+                ws.knowledge, ws.friendlyAndAlliedTiles, center);
             if (legalAdj.empty())
                 continue;
-
-            bool matchedExisting = false;
             for (auto & [uid, mem] : m_stealthMemory)
             {
-                if (visibleIds.contains(uid) ||
-                    std::ranges::find(matchedMemoryIds, uid) != matchedMemoryIds.end())
+                if (ws.visibleIds.contains(uid) ||
+                    std::ranges::find(ws.matchedMemoryIds, uid) != ws.matchedMemoryIds.end() ||
+                    mem.ownerId == m_pPlayer->getPlayerID() ||
+                    ws.knowledge.relation(mem.ownerId) != Coordinator::Relation::Enemy)
                     continue;
-                Player * pOwner = (mem.ownerId >= 0 && mem.ownerId < m_pMap->getPlayerCount())
+                Player * pMemOwner = (mem.ownerId >= 0 && mem.ownerId < m_pMap->getPlayerCount())
                     ? m_pMap->getPlayer(mem.ownerId) : nullptr;
-                if (pOwner == nullptr)
+                if (pMemOwner == nullptr || !pVictimOwner->isEnemy(pMemOwner))
                     continue;
-                const auto & grid = m_mobilityFields.grid(*m_pMap, *pOwner, mem.unitId);
+                const auto & grid = m_mobilityFields.grid(*m_pMap, *pMemOwner, mem.unitId);
                 std::vector<Coordinator::TilePoint> narrowed;
                 for (const Coordinator::TilePoint adj : legalAdj)
                 {
@@ -4537,268 +4429,124 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                 }
                 if (narrowed.empty())
                     continue;
-                spUnit memProbe = MemoryManagement::create<Unit>(mem.unitId, pOwner, false, m_pMap);
+                spUnit memProbe = MemoryManagement::create<Unit>(mem.unitId, pMemOwner, false, m_pMap);
                 if (memProbe.get() == nullptr)
                     continue;
                 memProbe->setHidden(true);
-                if (ambushOracle.baseDamageAgainst(*memProbe, *victimProbe, 1, 1, 1) <= 0.0)
+                const QPoint samplePos(narrowed.front().x, narrowed.front().y);
+                const qint32 mMinR = std::max<qint32>(1, memProbe->getMinRange(samplePos));
+                const qint32 mMaxR = std::max<qint32>(mMinR, memProbe->getMaxRange(samplePos));
+                if (1 < mMinR || 1 > mMaxR ||
+                    ws.ambushOracle.baseDamageAgainst(*memProbe, *victimProbe, 1, mMinR, mMaxR) <= 0.0)
                     continue;
                 mem.beliefTiles = std::move(narrowed);
-                mem.lastSeenDay = currentDay;
+                mem.lastSeenDay = ws.currentDay;
                 mem.lastSeenTile = mem.beliefTiles.front();
-                matchedMemoryIds.push_back(uid);
-                matchedExisting = true;
+                ws.matchedMemoryIds.push_back(uid);
+                narrowedMatch = true;
                 break;
             }
-            if (matchedExisting)
-                continue;
-
-            // Synthesize a remembered stealth entry strictly from public buildable ACTION_STEALTH templates matching terrain and weapon.
-            StealthMemoryEntry bestSynth;
-            bool foundSynth = false;
-            for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
-            {
-                if (knowledge.relation(pid) != Coordinator::Relation::Enemy)
-                    continue;
-                Player * pEnemy = m_pMap->getPlayer(pid);
-                if (pEnemy == nullptr || pEnemy->getIsDefeated())
-                    continue;
-                scanStealthTemplatesForOwner(pid, pEnemy, *victimProbe, legalAdj, foundSynth, bestSynth);
-            }
-            if (foundSynth)
-            {
-                const qint32 synthId = m_nextSyntheticStealthId--;
-                bestSynth.engineUnitId = synthId;
-                m_stealthMemory[synthId] = std::move(bestSynth);
-            }
+            if (narrowedMatch)
+                break;
         }
+        if (narrowedMatch)
+            continue;
 
-        // Fog-safe FFA third-party ambush inference: narrow or seed hostile stealth belief when a visible enemy suffers an unexplained strike.
-        if (!m_prevEndOfTurnVisibleEnemies.empty())
+        const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAmbushAdjacentTiles(
+            ws.knowledge, ws.friendlyAndAlliedTiles, tv.primaryTile);
+        if (legalAdj.empty())
+            continue;
+        StealthMemoryEntry bestSynth;
+        bool foundSynth = false;
+        for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
         {
-            const bool fogOff = m_pMap->getGameRules() != nullptr &&
-                m_pMap->getGameRules()->getFogMode() == GameEnums::Fog_Off;
-            const auto hasThirdPartyEnemy = [&](Player & victimOwner) -> bool {
-                for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
-                {
-                    if (pid == victimOwner.getPlayerID() || pid == m_pPlayer->getPlayerID())
-                        continue;
-                    if (knowledge.relation(pid) != Coordinator::Relation::Enemy)
-                        continue;
-                    Player * pThird = m_pMap->getPlayer(pid);
-                    if (pThird != nullptr && !pThird->getIsDefeated() && victimOwner.isEnemy(pThird))
-                        return true;
-                }
-                return false;
-            };
-            const auto tileVisibleWithAdj = [&](Coordinator::TilePoint center) -> bool {
-                if (fogOff)
-                    return true;
-                if (!m_pMap->onMap(center.x, center.y) || !m_pPlayer->getFieldVisible(center.x, center.y))
-                    return false;
-                for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
-                {
-                    const Coordinator::StepVector sv = Coordinator::entryStep(dir);
-                    const qint32 ax = center.x + sv.dx;
-                    const qint32 ay = center.y + sv.dy;
-                    if (m_pMap->onMap(ax, ay) && !m_pPlayer->getFieldVisible(ax, ay))
-                        return false;
-                }
-                return true;
-            };
-            const auto explainedByHostileAt = [&](Player & victimOwner, Unit & victimProbe,
-                                                  Coordinator::TilePoint atTile) -> bool {
-                for (const auto & vu : allVisibleUnits)
-                {
-                    if (vu.pUnit == nullptr || vu.ownerId < 0 || vu.ownerId >= m_pMap->getPlayerCount())
-                        continue;
-                    Player * pOther = m_pMap->getPlayer(vu.ownerId);
-                    if (pOther == nullptr || !victimOwner.isEnemy(pOther))
-                        continue;
-                    const qint32 d = Coordinator::manhattanDistance(vu.tile, atTile);
-                    if (d < vu.minR || d > vu.maxR)
-                        continue;
-                    if (ambushOracle.baseDamageAgainst(*vu.pUnit, victimProbe, d, vu.minR, vu.maxR) > 0.0)
-                        return true;
-                }
-                return false;
-            };
-
-            struct ThirdPartyVictim
+            if (pid == m_pPlayer->getPlayerID() || pid == tv.prev.ownerId ||
+                ws.knowledge.relation(pid) != Coordinator::Relation::Enemy)
+                continue;
+            Player * pThird = m_pMap->getPlayer(pid);
+            if (pThird == nullptr || pThird->getIsDefeated() || !pVictimOwner->isEnemy(pThird))
+                continue;
+            for (const QString & buildId : pThird->getBuildList())
             {
-                PreviousEnemyUnitSnapshot prev;
-                Coordinator::TilePoint primaryTile{Coordinator::INVALID_TILE};
-                Coordinator::TilePoint fallbackTile{Coordinator::INVALID_TILE};
-            };
-            std::vector<ThirdPartyVictim> thirdPartyVictims;
-            for (const auto & prev : m_prevEndOfTurnVisibleEnemies)
-            {
-                if (prev.ownerId < 0 || prev.ownerId >= m_pMap->getPlayerCount())
+                spUnit tmplProbe = MemoryManagement::create<Unit>(buildId, pThird, false, m_pMap);
+                if (tmplProbe.get() == nullptr ||
+                    !tmplProbe->getActionList().contains(QLatin1String(ACTION_STEALTH)))
                     continue;
-                Player * pVictimOwner = m_pMap->getPlayer(prev.ownerId);
-                if (pVictimOwner == nullptr || pVictimOwner->getIsDefeated() || !hasThirdPartyEnemy(*pVictimOwner))
+                tmplProbe->setHidden(true);
+                const QPoint samplePos(legalAdj.front().x, legalAdj.front().y);
+                const qint32 sMinR = std::max<qint32>(1, tmplProbe->getMinRange(samplePos));
+                const qint32 sMaxR = std::max<qint32>(sMinR, tmplProbe->getMaxRange(samplePos));
+                if (1 < sMinR || 1 > sMaxR ||
+                    ws.ambushOracle.baseDamageAgainst(*tmplProbe, *victimProbe, 1, sMinR, sMaxR) <= 0.0)
                     continue;
-                const auto curIt = currentVisibleEnemyByUid.find(prev.engineUnitId);
-                const bool survived = curIt != currentVisibleEnemyByUid.end();
-                if (survived)
+                const auto & grid = m_mobilityFields.grid(*m_pMap, *pThird, buildId);
+                std::vector<Coordinator::TilePoint> enterableAdj;
+                for (const Coordinator::TilePoint adj : legalAdj)
                 {
-                    const auto [curPos, curHp] = curIt->second;
-                    if (curHp >= prev.hpRounded)
-                        continue;
-                    if (!tileVisibleWithAdj(curPos))
-                        continue;
-                    spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, pVictimOwner, false, m_pMap);
-                    if (victimProbe.get() == nullptr)
-                        continue;
-                    if (explainedByHostileAt(*pVictimOwner, *victimProbe, curPos))
-                        continue;
-                    if (curPos != prev.tile && explainedByHostileAt(*pVictimOwner, *victimProbe, prev.tile))
-                        continue;
-                    thirdPartyVictims.push_back(ThirdPartyVictim{
-                        .prev = prev,
-                        .primaryTile = curPos,
-                        .fallbackTile = (curPos != prev.tile && tileVisibleWithAdj(prev.tile))
-                            ? prev.tile : Coordinator::INVALID_TILE,
-                    });
+                    if (grid.tileEnterable(adj.x, adj.y))
+                        enterableAdj.push_back(adj);
                 }
-                else if (fogOff && !prev.lowFuel)
+                if (enterableAdj.empty())
+                    continue;
+                const auto uKey = std::pair{pid, buildId};
+                auto uIt = ws.upkeepCache.find(uKey);
+                if (uIt == ws.upkeepCache.end())
                 {
-                    bool couldLoadOrJoin = false;
-                    const auto & prevGrid = m_mobilityFields.grid(*m_pMap, *pVictimOwner, prev.unitId);
-                    const auto prevTurns = buildTurnSteppedTurnsField(prevGrid, prev.tile, prev.movementPoints);
-                    const qint32 prevW = prevGrid.width();
-                    for (const auto & vu : allVisibleUnits)
-                    {
-                        if (vu.pUnit == nullptr || vu.ownerId < 0 || vu.ownerId >= m_pMap->getPlayerCount())
-                            continue;
-                        Player * pOther = m_pMap->getPlayer(vu.ownerId);
-                        if (pOther == nullptr || pVictimOwner->isEnemy(pOther))
-                            continue;
-                        const std::size_t vuIdx =
-                            static_cast<std::size_t>(vu.tile.y) * static_cast<std::size_t>(prevW) +
-                            static_cast<std::size_t>(vu.tile.x);
-                        if (vu.ownerId == prev.ownerId && vu.unitId == prev.unitId &&
-                            prev.hpRounded < Coordinator::UNIT_HP_STEPS &&
-                            vuIdx < prevTurns.size() && prevTurns[vuIdx] != Coordinator::UNREACHABLE &&
-                            prevTurns[vuIdx] <= 1)
-                        {
-                            couldLoadOrJoin = true;
-                            break;
-                        }
-                        if (vu.loadingPlace > 0)
-                        {
-                            const auto & vuGrid = m_mobilityFields.grid(*m_pMap, *pOther, vu.unitId);
-                            const auto vuTurns = buildTurnSteppedTurnsField(vuGrid, vu.tile, vu.movementPoints);
-                            const std::size_t nCells = std::min(prevTurns.size(), vuTurns.size());
-                            for (std::size_t ci = 0; ci < nCells; ++ci)
-                            {
-                                if (prevTurns[ci] != Coordinator::UNREACHABLE && prevTurns[ci] <= 1 &&
-                                    vuTurns[ci] != Coordinator::UNREACHABLE && vuTurns[ci] <= 1)
-                                {
-                                    couldLoadOrJoin = true;
-                                    break;
-                                }
-                            }
-                            if (couldLoadOrJoin)
-                                break;
-                        }
-                    }
-                    if (couldLoadOrJoin)
-                        continue;
-                    spUnit victimProbe = MemoryManagement::create<Unit>(prev.unitId, pVictimOwner, false, m_pMap);
-                    if (victimProbe.get() == nullptr)
-                        continue;
-                    // A vanished stealth-capable enemy (e.g. diving Sub) is already tracked in m_stealthMemory; never synthesize a second Sub.
-                    if (victimProbe->getActionList().contains(QLatin1String(ACTION_STEALTH)) ||
-                        m_stealthMemory.contains(prev.engineUnitId))
-                        continue;
-                    if (explainedByHostileAt(*pVictimOwner, *victimProbe, prev.tile))
-                        continue;
-                    thirdPartyVictims.push_back(ThirdPartyVictim{
-                        .prev = prev,
-                        .primaryTile = prev.tile,
-                        .fallbackTile = Coordinator::INVALID_TILE,
-                    });
+                    const Coordinator::DailyFuelUpkeep probed =
+                        Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pThird, buildId, true);
+                    uIt = ws.upkeepCache.emplace(uKey, probed).first;
                 }
-            }
-
-            for (const auto & tv : thirdPartyVictims)
-            {
-                Player * pVictimOwner = m_pMap->getPlayer(tv.prev.ownerId);
-                if (pVictimOwner == nullptr)
-                    continue;
-                spUnit victimProbe = MemoryManagement::create<Unit>(tv.prev.unitId, pVictimOwner, false, m_pMap);
-                if (victimProbe.get() == nullptr)
-                    continue;
-                const auto tryNarrowAt = [&](Coordinator::TilePoint center) -> bool {
-                    if (center == Coordinator::INVALID_TILE)
-                        return false;
-                    const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAdj(center);
-                    if (legalAdj.empty())
-                        return false;
-                    for (auto & [uid, mem] : m_stealthMemory)
-                    {
-                        if (visibleIds.contains(uid) ||
-                            std::ranges::find(matchedMemoryIds, uid) != matchedMemoryIds.end())
-                            continue;
-                        if (mem.ownerId == m_pPlayer->getPlayerID() ||
-                            knowledge.relation(mem.ownerId) != Coordinator::Relation::Enemy)
-                            continue;
-                        Player * pMemOwner = (mem.ownerId >= 0 && mem.ownerId < m_pMap->getPlayerCount())
-                            ? m_pMap->getPlayer(mem.ownerId) : nullptr;
-                        if (pMemOwner == nullptr || !pVictimOwner->isEnemy(pMemOwner))
-                            continue;
-                        const auto & grid = m_mobilityFields.grid(*m_pMap, *pMemOwner, mem.unitId);
-                        std::vector<Coordinator::TilePoint> narrowed;
-                        for (const Coordinator::TilePoint adj : legalAdj)
-                        {
-                            if (std::ranges::find(mem.beliefTiles, adj) != mem.beliefTiles.end() &&
-                                grid.tileEnterable(adj.x, adj.y))
-                                narrowed.push_back(adj);
-                        }
-                        if (narrowed.empty())
-                            continue;
-                        spUnit memProbe = MemoryManagement::create<Unit>(mem.unitId, pMemOwner, false, m_pMap);
-                        if (memProbe.get() == nullptr)
-                            continue;
-                        memProbe->setHidden(true);
-                        if (ambushOracle.baseDamageAgainst(*memProbe, *victimProbe, 1, 1, 1) <= 0.0)
-                            continue;
-                        mem.beliefTiles = std::move(narrowed);
-                        mem.lastSeenDay = currentDay;
-                        mem.lastSeenTile = mem.beliefTiles.front();
-                        matchedMemoryIds.push_back(uid);
-                        return true;
-                    }
-                    return false;
-                };
-                if (tryNarrowAt(tv.primaryTile) || tryNarrowAt(tv.fallbackTile))
-                    continue;
-
-                const std::vector<Coordinator::TilePoint> legalAdj = collectLegalAdj(tv.primaryTile);
-                if (legalAdj.empty())
-                    continue;
-                StealthMemoryEntry bestSynth;
-                bool foundSynth = false;
-                for (qint32 pid = 0; pid < m_pMap->getPlayerCount(); ++pid)
+                const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
+                const Coordinator::MilliFunds candCost =
+                    Coordinator::toMilliFunds(std::max<qint32>(0, tmplProbe->getUnitCosts()));
+                if (!foundSynth || candCost > bestSynth.cost)
                 {
-                    if (pid == m_pPlayer->getPlayerID() || pid == tv.prev.ownerId ||
-                        knowledge.relation(pid) != Coordinator::Relation::Enemy)
-                        continue;
-                    Player * pThird = m_pMap->getPlayer(pid);
-                    if (pThird == nullptr || pThird->getIsDefeated() || !pVictimOwner->isEnemy(pThird))
-                        continue;
-                    scanStealthTemplatesForOwner(pid, pThird, *victimProbe, legalAdj, foundSynth, bestSynth);
-                }
-                if (foundSynth)
-                {
-                    const qint32 synthId = m_nextSyntheticStealthId--;
-                    bestSynth.engineUnitId = synthId;
-                    m_stealthMemory[synthId] = std::move(bestSynth);
+                    foundSynth = true;
+                    bestSynth = StealthMemoryEntry{
+                        .engineUnitId = Coordinator::NO_UNIT,
+                        .unitId = buildId,
+                        .ownerId = pid,
+                        .lastSeenTile = enterableAdj.front(),
+                        .lastSeenDay = ws.currentDay,
+                        .lastSeenHp = Coordinator::UNIT_HP_STEPS,
+                        .lastSeenFuel = std::max<qint32>(0, tmplProbe->getMaxFuel()),
+                        .movementPoints = effectiveUnpoweredMovement(
+                            tmplProbe.get(), QPoint(enterableAdj.front().x, enterableAdj.front().y)),
+                        .unitType = tmplProbe->getUnitType(),
+                        .cost = candCost,
+                        .stealthDailyFuel = daily,
+                        .beliefTiles = std::move(enterableAdj),
+                    };
                 }
             }
         }
+        if (foundSynth)
+        {
+            const qint32 synthId = m_nextSyntheticStealthId--;
+            bestSynth.engineUnitId = synthId;
+            m_stealthMemory[synthId] = std::move(bestSynth);
+        }
+    }
+}
 
+void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge & knowledge)
+{
+    if (m_pMap == nullptr || m_pPlayer == nullptr)
+        return;
+    const qint32 currentDay = m_pMap->getCurrentDay();
+    const qint32 horizon = std::max<qint32>(0, Coordinator::makeValuationContext(*m_pMap).horizonTurns);
+    m_visibleEnemyUnitIdsAtPlanStart.clear();
+
+    StealthUpdateWorkspace ws(knowledge, currentDay, horizon, *m_pMap);
+    collectStealthSnapshotUnits(ws);
+    propagateHiddenStealthMemories(ws);
+
+    // Zero-cheating ambush inference: narrow or seed stealth belief from observed enemy-turn victims unexplained by visible enemies.
+    if (m_prevEndOfTurnDay >= 0 && currentDay == m_prevEndOfTurnDay + 1 &&
+        (!m_prevEndOfTurnFriendlies.empty() || !m_prevEndOfTurnVisibleEnemies.empty()))
+    {
+        inferOwnTurnAmbushMemories(ws);
+        inferThirdPartyFfaAmbushMemories(ws);
         m_prevEndOfTurnFriendlies.clear();
         m_prevEndOfTurnVisibleEnemies.clear();
         m_prevEndOfTurnDay = -1;
@@ -4837,28 +4585,6 @@ std::vector<Coordinator::RememberedStealthEnemy> CoordinatedAi::rememberedStealt
 }
 
 #ifdef COW_CREEDFISH_COACH
-namespace
-{
-    CoordinatedAi::CoachScoreSummary parseCoachScoreObject(const QJsonObject & obj)
-    {
-        CoordinatedAi::CoachScoreSummary s;
-        if (obj.isEmpty())
-            return s;
-        s.valid = obj.value(QStringLiteral("valid")).toBool(true);
-        s.terminalClass = obj.value(QStringLiteral("terminalClass")).toInt(0);
-        s.worstEconomicValue = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("worstEconomicValue")).toDouble(0.0));
-        s.realizedMaterial = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("realizedMaterial")).toDouble(0.0));
-        s.postReplyStock = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("postReplyStock")).toDouble(0.0));
-        s.forwardCoverage = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("forwardCoverage")).toDouble(0.0));
-        s.enemyDenial = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("enemyDenial")).toDouble(0.0));
-        s.ownCaptureRisk = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("ownCaptureRisk")).toDouble(0.0));
-        s.factoryValue = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("factoryValue")).toDouble(0.0));
-        s.transportValue = static_cast<Coordinator::MilliFunds>(obj.value(QStringLiteral("transportValue")).toDouble(0.0));
-        s.geodesicProgress = static_cast<qint64>(obj.value(QStringLiteral("geodesicProgress")).toDouble(0.0));
-        return s;
-    }
-}
-
 CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
     GameMenue* pMenu, Player* pPlayer, bool includeProduction)
 {
@@ -4872,7 +4598,6 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
     m_pMenu = pMenu;
     m_pPlayer = pPlayer;
     m_coachQuietMode = true;
-    m_lastCoachEvidence = QJsonObject{};
 
     const auto restore = qScopeGuard([&]() {
         m_pMenu = savedMenu;
@@ -4881,7 +4606,7 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
     });
 
     m_factLayersDay = UNBUILT_DAY;
-    m_planDay = UNBUILT_DAY;
+    resetTurnPlanState();
     buildFactLayers();
     buildTurnPlan();
 
@@ -4892,13 +4617,8 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
     snap.capturePointsToCapture = m_propertyStock.capturePointsToCapture();
     snap.funds = pPlayer->getFunds();
     snap.turnLuckNonce = (m_turnLuckDay == snap.day) ? m_turnLuckNonce : 0;
-
-    const QJsonObject hearing = m_lastCoachEvidence.value(QStringLiteral("openTacticalHearing")).toObject();
-    if (!hearing.isEmpty())
-    {
-        snap.baseline = parseCoachScoreObject(hearing.value(QStringLiteral("baseline")).toObject());
-        snap.selected = parseCoachScoreObject(hearing.value(QStringLiteral("selected")).toObject());
-    }
+    snap.baseline = m_lastCoachBaselineScore;
+    snap.selected = m_lastCoachSelectedScore;
 
     qint32 rank = 0;
     for (const qint32 actionIdx : m_assignment.executionOrder)
@@ -4933,20 +4653,7 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
 
     if (includeProduction)
     {
-        spQmlVectorBuilding pBuildings = pPlayer->getSpBuildings();
-        spGameAction probeAction = MemoryManagement::create<GameAction>(ACTION_BUILD_UNITS, m_pMap);
-        for (qint32 i = 0; i < pBuildings->size(); ++i)
-        {
-            Building* pBuilding = pBuildings->at(i);
-            if (pBuilding == nullptr || !pBuilding->isProductionBuilding() ||
-                pBuilding->getTerrain()->getUnit() != nullptr)
-                continue;
-            const qint32 bx = pBuilding->Building::getX();
-            const qint32 by = pBuilding->Building::getY();
-            probeAction->setTarget(QPoint(bx, by));
-            if (probeAction->canBePerformed())
-                snap.openProductionSites.push_back({bx, by});
-        }
+        snap.openProductionSites = collectOpenProductionSites(m_pMap, pPlayer);
         if (!snap.openProductionSites.empty() && snap.funds > 0)
         {
             const auto liveKnowledge = Coordinator::BattlefieldKnowledge::capture(*m_pMap, *pPlayer);
@@ -4983,14 +4690,7 @@ spGameAction CoordinatedAi::buildCoachActionForOrder(
         Coordinator::buildEngineAction(*m_pMap, *pPlayer, planned, luckPeekNonce);
     if (!result || result.action.get() == nullptr)
         return spGameAction{};
-    spGameAction out = result.action;
-    if (unifiedSpecialActionsActive())
-    {
-        if (spGameAction upgraded = maybeUpgradeMoveToJoinOrStealth(planned, result.action);
-            upgraded.get() != nullptr)
-            out = std::move(upgraded);
-    }
-    return out;
+    return result.action;
 }
 
 spGameAction CoordinatedAi::buildCoachBuildAction(
@@ -4998,26 +4698,7 @@ spGameAction CoordinatedAi::buildCoachBuildAction(
 {
     if (m_pMap == nullptr || pPlayer == nullptr)
         return spGameAction{};
-    spGameAction pAction = MemoryManagement::create<GameAction>(ACTION_BUILD_UNITS, m_pMap);
-    pAction->setTarget(QPoint(order.tile.x, order.tile.y));
-    if (!pAction->canBePerformed())
-        return spGameAction{};
-    spMenuData pData = pAction->getMenuStepData();
-    if (!pData->validData())
-        return spGameAction{};
-    const auto actionIds = pData->getActionIDs();
-    const auto enableList = pData->getEnabledList();
-    const auto costList = pData->getCostList();
-    for (qint32 i = 0; i < actionIds.size(); ++i)
-    {
-        if (enableList[i] && actionIds[i] == order.unitId)
-        {
-            CoreAI::addMenuItemData(pAction, order.unitId, costList[i]);
-            if (pAction->isFinalStep() && pAction->canBePerformed())
-                return pAction;
-            return spGameAction{};
-        }
-    }
-    return spGameAction{};
+    return createBuildUnitGameAction(
+        m_pMap, order, [this](spGameAction & act, const QString & id, qint32 cost) { addMenuItemData(act, id, cost); });
 }
 #endif

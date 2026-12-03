@@ -1,0 +1,2562 @@
+#include "ai/coordinator/unifiedteamsearch_internal.h"
+
+namespace Coordinator
+{
+    namespace
+    {
+        constexpr int RANK_DIRECT_SPECIAL_TIER = 2;
+        constexpr int RANK_DIRECT_SWAP_TIER = 1;
+        constexpr std::size_t COUPLED_PAIR_MIN_SIZE = 2U;
+
+        void collectBestTermExtensions(
+            UnifiedSearchContext & ctx,
+            const std::vector<int> & chainTeam,
+            int slotA,
+            int slotB,
+            int termSlot,
+            const std::function<void(std::vector<int> &&)> & addTrial)
+        {
+            const auto & tAct = ctx.problem.actors()[static_cast<std::size_t>(termSlot)];
+            const int baseTermOpt = chainTeam[static_cast<std::size_t>(termSlot)];
+            const int origTermOpt = ctx.out.bestTeam[static_cast<std::size_t>(termSlot)];
+            const std::vector<TilePoint> enemiesT =
+                ctx.evaluator.liveEnemyPositionsFor(tAct.knowledgeUnitIndex, ctx.out.bestTeam);
+            const std::size_t mapCells = ctx.gridCells;
+            std::vector<std::uint8_t> chainOccupied(mapCells, 0);
+            for (std::size_t s = 0; s < ctx.problem.actors().size(); ++s)
+            {
+                if (static_cast<int>(s) == termSlot)
+                {
+                    continue;
+                }
+                const auto & sCand = ctx.problem.actors()[s].candidates[static_cast<std::size_t>(chainTeam[s])];
+                if (!isTransportLoadBundle(sCand.source.bundle) && ctx.onSearchGrid(sCand.destination))
+                {
+                    chainOccupied[ctx.gridCell(sCand.destination)] = 1;
+                }
+            }
+            (void)slotA;
+            (void)slotB;
+            std::unordered_map<DirectRegimeKey, std::pair<VacateRankKey, int>, DirectRegimeKeyHash> bestTermByKey;
+            for (int tOpt = 0; tOpt < static_cast<int>(tAct.candidates.size()); ++tOpt)
+            {
+                if (tOpt == baseTermOpt || tOpt == origTermOpt)
+                {
+                    continue;
+                }
+                const auto & cT = tAct.candidates[static_cast<std::size_t>(tOpt)];
+                if (!cT.plannable || isTransportLoadBundle(cT.source.bundle) ||
+                    isMultiOrSingleUnloadBundle(cT.source.bundle) ||
+                    ctx.isDisallowedNoopCondUnload(tAct, cT) ||
+                    ctx.isDisallowedPartialCapAbandonAt(tAct, cT) ||
+                    !ctx.breakthroughDepsMetBest(termSlot, cT))
+                {
+                    continue;
+                }
+                if (ctx.onSearchGrid(cT.destination) && chainOccupied[ctx.gridCell(cT.destination)] != 0)
+                {
+                    continue;
+                }
+                const auto tKey = ctx.rankVacateCandidateWithEnemies(termSlot, cT, enemiesT);
+                const auto [rCap, rFire, rSafe, rOffProp, rOffFac, rInRing, rStars, rNegDist] = tKey;
+                (void)rCap;
+                (void)rFire;
+                (void)rNegDist;
+                const DirectRegimeKey dk{
+                    cT.targetUnitId,
+                    static_cast<std::uint8_t>(cT.capture.has_value() ? 1 : 0),
+                    0,
+                    0,
+                    static_cast<std::uint8_t>(rSafe),
+                    static_cast<std::uint8_t>(rOffProp),
+                    static_cast<std::uint8_t>(rOffFac),
+                    static_cast<std::uint8_t>(rInRing),
+                    static_cast<std::uint8_t>(cT.destination == cT.origin ? 1 : 0),
+                    static_cast<std::int8_t>(rStars),
+                };
+                auto dIt = bestTermByKey.find(dk);
+                if (dIt == bestTermByKey.end() || tKey > dIt->second.first ||
+                    (tKey == dIt->second.first && tOpt < dIt->second.second))
+                {
+                    bestTermByKey[dk] = {tKey, tOpt};
+                }
+            }
+            std::vector<std::pair<VacateRankKey, int>> sortedTerms;
+            sortedTerms.reserve(bestTermByKey.size());
+            for (const auto & [_, entry] : bestTermByKey)
+            {
+                sortedTerms.push_back(entry);
+            }
+            std::stable_sort(sortedTerms.begin(), sortedTerms.end(), [](const auto & a, const auto & b) {
+                if (a.first != b.first)
+                {
+                    return a.first > b.first;
+                }
+                return a.second < b.second;
+            });
+            for (const auto & [_, tOpt] : sortedTerms)
+            {
+                std::vector<int> altChain = chainTeam;
+                altChain[static_cast<std::size_t>(termSlot)] = tOpt;
+                if (ctx.allowedByPrior(altChain))
+                {
+                    addTrial(std::move(altChain));
+                }
+            }
+        }
+
+        void inspectDisplacementTileOcc(
+            UnifiedSearchContext & ctx,
+            const std::vector<int> & outTeam,
+            const std::vector<std::uint8_t> & locked,
+            std::span<const TilePoint> ancestorVacated,
+            int skipSlot,
+            TilePoint checkT,
+            int & nextV,
+            TilePoint & vTile,
+            bool & multiOccConflict)
+        {
+            const int occ = ctx.occupantSlotInTeam(outTeam, checkT, skipSlot, locked);
+            if (occ < 0 || tileInVec(ancestorVacated, checkT))
+            {
+                return;
+            }
+            if (nextV < 0)
+            {
+                nextV = occ;
+                vTile = checkT;
+            }
+            else if (nextV != occ)
+            {
+                multiOccConflict = true;
+            }
+        }
+
+        void collectBackwardFactoryRefills(
+            UnifiedSearchContext & ctx,
+            TilePoint efTile,
+            int holderSlot,
+            TilePoint tileToRefill,
+            std::vector<std::uint8_t> & inRefill,
+            std::vector<std::pair<int, int>> & curRefill,
+            std::vector<std::vector<std::pair<int, int>>> & refillChains)
+        {
+            for (const int relSlot : ctx.order)
+            {
+                if (inRefill[static_cast<std::size_t>(relSlot)] != 0)
+                {
+                    continue;
+                }
+                const auto & relActor = ctx.problem.actors()[static_cast<std::size_t>(relSlot)];
+                std::vector<std::pair<VacateRankKey, int>> candRefills;
+                for (int optR = 0; optR < static_cast<int>(relActor.candidates.size()); ++optR)
+                {
+                    const auto & cR = relActor.candidates[static_cast<std::size_t>(optR)];
+                    if (!cR.plannable || cR.destination != tileToRefill ||
+                        isTransportLoadBundle(cR.source.bundle) ||
+                        ctx.isDisallowedNoopCondUnload(relActor, cR) ||
+                        ctx.isDisallowedPartialCapAbandonAt(relActor, cR) ||
+                        !ctx.breakthroughDepsMetBest(relSlot, cR))
+                    {
+                        continue;
+                    }
+                    if (hasAnyConditionalUnload(relActor, cR))
+                    {
+                        continue;
+                    }
+                    candRefills.emplace_back(ctx.rankVacateCandidate(relSlot, cR), optR);
+                }
+                if (candRefills.empty())
+                {
+                    continue;
+                }
+                std::stable_sort(candRefills.begin(), candRefills.end(),
+                                 [](const auto & a, const auto & b) {
+                                     if (a.first != b.first)
+                                     {
+                                         return a.first > b.first;
+                                     }
+                                     return a.second < b.second;
+                                 });
+                const TilePoint vacatedByRel =
+                    relActor.candidates[static_cast<std::size_t>(ctx.out.bestTeam[static_cast<std::size_t>(relSlot)])].destination;
+                for (const auto & [_, optR] : candRefills)
+                {
+                    if (relSlot == holderSlot)
+                    {
+                        continue;
+                    }
+                    curRefill.emplace_back(relSlot, optR);
+                    inRefill[static_cast<std::size_t>(relSlot)] = 1;
+                    refillChains.push_back(curRefill);
+                    if (ctx.isEnemyFactoryTile(vacatedByRel) && vacatedByRel != efTile)
+                    {
+                        collectBackwardFactoryRefills(ctx, efTile, holderSlot, vacatedByRel,
+                                                      inRefill, curRefill, refillChains);
+                    }
+                    inRefill[static_cast<std::size_t>(relSlot)] = 0;
+                    curRefill.pop_back();
+                }
+            }
+        }
+
+        std::vector<int> collectSafeRetreatOptsFor(UnifiedSearchContext & ctx, int slot)
+        {
+            using RetreatKey = std::tuple<int, int, int, int>;
+            struct SafeRec
+            {
+                RetreatKey key;
+                int opt;
+                int off;
+                int ring;
+                int negDist;
+                int stars;
+            };
+            std::vector<SafeRec> allSafe;
+            const auto & actor = ctx.problem.actors()[static_cast<std::size_t>(slot)];
+            const int ki = actor.knowledgeUnitIndex;
+            const auto [uMinR, uMaxR] = ctx.evaluator.unitRangePublic(ki);
+            const auto & enemiesForKi = ctx.evaluator.enemyPositionsFor(ki);
+            for (int opt = 0; opt < static_cast<int>(actor.candidates.size()); ++opt)
+            {
+                const auto & c = actor.candidates[static_cast<std::size_t>(opt)];
+                if (!c.plannable || !ctx.isSafeForBestTeam(c, slot) ||
+                    ctx.isDisallowedNoopCondUnload(actor, c) ||
+                    ctx.isDisallowedPartialCapAbandonAt(actor, c))
+                {
+                    continue;
+                }
+                if (ctx.teamIndex.destinationTaken(ctx.out.bestTeam, slot, c.destination))
+                {
+                    continue;
+                }
+                const int off = ctx.isFriendlyFactoryTile(c.destination) ? 0 : 1;
+                const int stars = ctx.actorDefenseStars(ki, c.destination);
+                int ring = 0;
+                if (uMinR > 1 && !enemiesForKi.empty())
+                {
+                    ring = std::ranges::any_of(enemiesForKi, [&](TilePoint e) {
+                        const int d = manhattanDistance(c.destination, e);
+                        return d >= uMinR && d <= uMaxR;
+                    }) ? 1 : 0;
+                }
+                const int dist = !enemiesForKi.empty() ? ctx.evaluator.enemyPathDistance(ki, c.destination) : 0;
+                allSafe.push_back({RetreatKey{off, ring, -dist, stars}, opt, off, ring, -dist, stars});
+            }
+            std::stable_sort(allSafe.begin(), allSafe.end(), [](const SafeRec & a, const SafeRec & b) {
+                if (a.key != b.key)
+                {
+                    return a.key > b.key;
+                }
+                return a.opt < b.opt;
+            });
+            std::vector<int> safeOpts;
+            for (const auto & rec : allSafe)
+            {
+                bool dominated = false;
+                for (const auto & other : allSafe)
+                {
+                    if (other.opt == rec.opt)
+                    {
+                        continue;
+                    }
+                    if (other.off >= rec.off && other.ring >= rec.ring &&
+                        other.negDist >= rec.negDist && other.stars >= rec.stars &&
+                        (other.off > rec.off || other.ring > rec.ring ||
+                         other.negDist > rec.negDist || other.stars > rec.stars))
+                    {
+                        dominated = true;
+                        break;
+                    }
+                }
+                if (!dominated)
+                {
+                    safeOpts.push_back(rec.opt);
+                }
+            }
+            if (safeOpts.size() == 1 && allSafe.size() >= COUPLED_PAIR_MIN_SIZE)
+            {
+                const TilePoint firstDest = actor.candidates[static_cast<std::size_t>(safeOpts[0])].destination;
+                for (const auto & rec : allSafe)
+                {
+                    if (rec.opt != safeOpts[0] &&
+                        actor.candidates[static_cast<std::size_t>(rec.opt)].destination != firstDest)
+                    {
+                        safeOpts.push_back(rec.opt);
+                        break;
+                    }
+                }
+            }
+            return safeOpts;
+        }
+
+        bool areSlotsCoupledForEscape(
+            const UnifiedSearchContext & ctx,
+            const std::vector<std::vector<TilePoint>> & reachTiles,
+            const std::vector<std::vector<std::int32_t>> & bindingE0Shooters,
+            const std::vector<std::vector<std::int32_t>> & fireTargets,
+            const std::vector<std::vector<TilePoint>> & capTiles,
+            int slotA,
+            int slotB)
+        {
+            const auto & actA = ctx.problem.actors()[static_cast<std::size_t>(slotA)];
+            const auto & actB = ctx.problem.actors()[static_cast<std::size_t>(slotB)];
+            const TilePoint curDestA =
+                actA.candidates[static_cast<std::size_t>(ctx.out.bestTeam[static_cast<std::size_t>(slotA)])].destination;
+            const TilePoint curDestB =
+                actB.candidates[static_cast<std::size_t>(ctx.out.bestTeam[static_cast<std::size_t>(slotB)])].destination;
+            if (tileInVec(reachTiles[static_cast<std::size_t>(slotA)], curDestB) ||
+                tileInVec(reachTiles[static_cast<std::size_t>(slotB)], curDestA))
+            {
+                return true;
+            }
+            for (const std::int32_t e0 : bindingE0Shooters[static_cast<std::size_t>(slotA)])
+            {
+                if (std::ranges::find(bindingE0Shooters[static_cast<std::size_t>(slotB)], e0) !=
+                    bindingE0Shooters[static_cast<std::size_t>(slotB)].end())
+                {
+                    return true;
+                }
+            }
+            for (const std::int32_t tgt : fireTargets[static_cast<std::size_t>(slotA)])
+            {
+                if (std::ranges::find(fireTargets[static_cast<std::size_t>(slotB)], tgt) !=
+                    fireTargets[static_cast<std::size_t>(slotB)].end())
+                {
+                    return true;
+                }
+            }
+            for (const TilePoint ct : capTiles[static_cast<std::size_t>(slotA)])
+            {
+                if (tileInVec(capTiles[static_cast<std::size_t>(slotB)], ct))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void searchCoupledComponentTrials(
+            UnifiedSearchContext & ctx,
+            const std::vector<int> & component,
+            const std::vector<std::vector<int>> & regimeOpts,
+            std::size_t idx,
+            std::vector<TilePoint> & usedCompDests,
+            std::vector<std::pair<int, int>> & lockedComp,
+            std::unordered_set<std::vector<int>, TeamVectorHash> & seenComp,
+            std::vector<std::vector<int>> & batchTrials,
+            bool & compWon)
+        {
+            if (compWon || ctx.work < ctx.replayTariff)
+            {
+                return;
+            }
+            if (idx == component.size())
+            {
+                if (lockedComp.size() <= COUPLED_PAIR_MIN_SIZE)
+                {
+                    return;
+                }
+                std::vector<int> resolvedTeam;
+                if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, lockedComp, resolvedTeam) &&
+                    (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(resolvedTeam)) &&
+                    seenComp.insert(resolvedTeam).second)
+                {
+                    batchTrials.push_back(std::move(resolvedTeam));
+                    if (batchTrials.size() >= UNIFIED_PARALLEL_CHUNK_SIZE &&
+                        ctx.runBatchFirstImprovement(batchTrials))
+                    {
+                        compWon = true;
+                    }
+                }
+                return;
+            }
+            const int s = component[idx];
+            searchCoupledComponentTrials(ctx, component, regimeOpts, idx + 1, usedCompDests,
+                                         lockedComp, seenComp, batchTrials, compWon);
+            if (compWon || ctx.work < ctx.replayTariff)
+            {
+                return;
+            }
+            const auto & act = ctx.problem.actors()[static_cast<std::size_t>(s)];
+            for (const int opt : regimeOpts[static_cast<std::size_t>(s)])
+            {
+                const TilePoint d = act.candidates[static_cast<std::size_t>(opt)].destination;
+                if (tileInVec(usedCompDests, d))
+                {
+                    continue;
+                }
+                usedCompDests.push_back(d);
+                lockedComp.emplace_back(s, opt);
+                searchCoupledComponentTrials(ctx, component, regimeOpts, idx + 1, usedCompDests,
+                                             lockedComp, seenComp, batchTrials, compWon);
+                lockedComp.pop_back();
+                usedCompDests.pop_back();
+                if (compWon || ctx.work < ctx.replayTariff)
+                {
+                    return;
+                }
+            }
+        }
+
+        bool tryReleaseHandoffShooterSet(
+            UnifiedSearchContext & ctx,
+            int slotA,
+            int optA,
+            const MasterCandidate & candA,
+            std::span<const int> releaseSlots)
+        {
+            ctx.trialBuf.assign(ctx.out.bestTeam.begin(), ctx.out.bestTeam.end());
+            ctx.trialBuf[static_cast<std::size_t>(slotA)] = optA;
+            for (const int s : releaseSlots)
+            {
+                const auto & actorB = ctx.problem.actors()[static_cast<std::size_t>(s)];
+                const int waitB = findInPlaceHoldOrCaptureCandidate(actorB);
+                if (waitB == NO_CANDIDATE)
+                {
+                    return false;
+                }
+                ctx.trialBuf[static_cast<std::size_t>(s)] = waitB;
+            }
+            for (const int s : releaseSlots)
+            {
+                const auto & actorB = ctx.problem.actors()[static_cast<std::size_t>(s)];
+                const TilePoint dB =
+                    actorB.candidates[static_cast<std::size_t>(ctx.trialBuf[static_cast<std::size_t>(s)])].destination;
+                if (openRefinementDestinationTaken(ctx.problem, ctx.trialBuf, s, dB))
+                {
+                    return false;
+                }
+            }
+            if (openRefinementDestinationTaken(ctx.problem, ctx.trialBuf, slotA, candA.destination))
+            {
+                return false;
+            }
+            if (!ctx.allowedByPrior(ctx.trialBuf))
+            {
+                return false;
+            }
+            ReplyPassEvaluation econEval;
+            const auto score = ctx.evaluator.evaluate(ctx.trialBuf, &ctx.out.bestScore, &econEval);
+            if (score.strictlyBetterThan(ctx.out.bestScore))
+            {
+                ctx.evaluator.commitLastEvalTransportTargets();
+                ctx.setBestTeam(ctx.trialBuf);
+                ctx.out.bestScore = score;
+                ctx.out.bestFireOrders.clear();
+                ctx.setBestEconEval(std::move(econEval));
+                ++ctx.out.pairImprovements;
+                for (const int s : releaseSlots)
+                {
+                    if (std::ranges::find(ctx.releasedByHandoff, s) == ctx.releasedByHandoff.end())
+                    {
+                        ctx.releasedByHandoff.push_back(s);
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        void inspectUnloadDropConflictB(
+            const UnifiedSearchContext & ctx,
+            const MasterCandidate & candA,
+            std::span<const TilePoint> unloadTilesA,
+            const MasterCandidate & cB,
+            int slotB,
+            TilePoint uTileB,
+            bool & dropCollidesA,
+            bool & allDropsFreeB)
+        {
+            if (uTileB == cB.destination)
+            {
+                return;
+            }
+            if (uTileB == candA.destination ||
+                (!unloadTilesA.empty() && tileInVec(std::vector<TilePoint>(unloadTilesA.begin(), unloadTilesA.end()), uTileB)))
+            {
+                dropCollidesA = true;
+            }
+            if (ctx.teamIndex.destinationTaken(ctx.out.bestTeam, slotB, uTileB))
+            {
+                allDropsFreeB = false;
+            }
+        }
+
+        void collectUnloadTileAndBlocker(
+            const UnifiedSearchContext & ctx,
+            const MasterCandidate & candA,
+            int slotA,
+            TilePoint uTile,
+            std::vector<TilePoint> & unloadTilesA,
+            int & slotB,
+            bool & multiDistinctOcc)
+        {
+            unloadTilesA.push_back(uTile);
+            if (uTile == candA.destination)
+            {
+                return;
+            }
+            const int occD = ctx.occupantSlotAt(uTile, slotA);
+            if (occD >= 0)
+            {
+                if (slotB < 0)
+                {
+                    slotB = occD;
+                }
+                else if (slotB != occD)
+                {
+                    multiDistinctOcc = true;
+                }
+            }
+        }
+
+        void tryAddDesiredOpenCaptureOpt(
+            const UnifiedSearchContext & ctx,
+            const MasterActor & capper,
+            int capSlot,
+            int opt,
+            std::vector<int> & desiredOpts)
+        {
+            if (opt < 0 || opt >= static_cast<int>(capper.candidates.size()) ||
+                opt == ctx.out.bestTeam[static_cast<std::size_t>(capSlot)])
+            {
+                return;
+            }
+            const auto & c = capper.candidates[static_cast<std::size_t>(opt)];
+            if (!c.plannable || !c.capture.has_value() ||
+                ctx.isDisallowedPartialCapAbandonAt(capper, c))
+            {
+                return;
+            }
+            if (std::ranges::find(desiredOpts, opt) == desiredOpts.end())
+            {
+                desiredOpts.push_back(opt);
+            }
+        }
+    }
+
+    VacateRankKey UnifiedSearchContext::rankVacateCandidateWithEnemies(
+        int uSlot, const MasterCandidate & c, std::span<const TilePoint> enemiesForSlot) const
+    {
+        const auto & uActor = problem.actors()[static_cast<std::size_t>(uSlot)];
+        const int kiU = uActor.knowledgeUnitIndex;
+        const auto [minRU, maxRU] = evaluator.unitRangePublic(kiU);
+        const int isCap = c.capture.has_value() ? 1 : 0;
+        const int isFire = (c.targetUnitId != NO_UNIT || isMissileLaunchBundle(c.source.bundle)) ? 1 : 0;
+        const int safe = isSafeForBestTeam(c, uSlot) ? 1 : 0;
+        const int offFac = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+        const int offProp = isUnownedPropTile(c.destination) ? 0 : 1;
+        int inRing = 0;
+        if (minRU > 1 && !enemiesForSlot.empty())
+        {
+            const bool ring = std::ranges::any_of(enemiesForSlot, [&](TilePoint e) {
+                const int d = manhattanDistance(c.destination, e);
+                return d >= minRU && d <= maxRU;
+            });
+            const bool jammed = evaluator.isJammedInReachableBlindSpot(kiU, c.destination, minRU, out.bestTeam);
+            inRing = (ring && !jammed) ? 1 : 0;
+        }
+        const int defStars = (local.defense && kiU >= 0 && kiU < static_cast<int>(local.units.size()))
+            ? local.defense(kiU, c.destination).stars : 0;
+        int objDist = 0;
+        if (uActor.stockRow == NO_STOCK_ROW && !enemiesForSlot.empty())
+        {
+            int bestEnemyState = UNIFIED_UNREACHABLE_COST;
+            for (const TilePoint e : enemiesForSlot)
+            {
+                bestEnemyState = std::min(bestEnemyState, turnSteppedState(kiU, c.destination, e, false));
+            }
+            objDist = bestEnemyState < UNIFIED_UNREACHABLE_COST ? bestEnemyState : UNIFIED_UNREACHABLE_COST;
+        }
+        else if (!unownedStrategicProps.empty() || !unownedProps.empty())
+        {
+            int bestPropState = UNIFIED_UNREACHABLE_COST;
+            for (const TilePoint sp : unownedStrategicProps)
+            {
+                bestPropState = std::min(bestPropState, turnSteppedState(kiU, c.destination, sp, false));
+            }
+            if (bestPropState >= UNIFIED_UNREACHABLE_COST)
+            {
+                for (const TilePoint up : unownedProps)
+                {
+                    bestPropState = std::min(bestPropState, turnSteppedState(kiU, c.destination, up, false));
+                }
+            }
+            objDist = bestPropState < UNIFIED_UNREACHABLE_COST ? bestPropState : 0;
+        }
+        return VacateRankKey{isCap, isFire, safe, offProp, offFac, inRing, defStars, -objDist};
+    }
+
+    VacateRankKey UnifiedSearchContext::rankVacateCandidate(int uSlot, const MasterCandidate & c) const
+    {
+        const auto & uActor = problem.actors()[static_cast<std::size_t>(uSlot)];
+        const std::vector<TilePoint> enemiesU = evaluator.liveEnemyPositionsFor(uActor.knowledgeUnitIndex, out.bestTeam);
+        return rankVacateCandidateWithEnemies(uSlot, c, enemiesU);
+    }
+
+    bool UnifiedSearchContext::resolveDisplacementsForLockedTeam(
+        const std::vector<int> & baseTeam,
+        std::span<const std::pair<int, int>> lockedMoves,
+        std::vector<int> & outTeam) const
+    {
+        const std::size_t nActors = problem.actors().size();
+        outTeam = baseTeam;
+        std::vector<std::uint8_t> locked(nActors, 0);
+        std::vector<TilePoint> claimedTiles;
+        claimedTiles.reserve(nActors);
+        bool lockedHasHqCap = false;
+        for (const auto & [s, opt] : lockedMoves)
+        {
+            if (s < 0 || static_cast<std::size_t>(s) >= nActors)
+            {
+                return false;
+            }
+            const auto & act = problem.actors()[static_cast<std::size_t>(s)];
+            if (opt < 0 || opt >= static_cast<int>(act.candidates.size()) || locked[static_cast<std::size_t>(s)] != 0)
+            {
+                return false;
+            }
+            const auto & c = act.candidates[static_cast<std::size_t>(opt)];
+            if (!c.plannable ||
+                const_cast<UnifiedSearchContext *>(this)->isDisallowedNoopCondUnload(act, c) ||
+                isDisallowedPartialCapAbandonAt(act, c))
+            {
+                return false;
+            }
+            if (c.capture.has_value() && isEnemyHqTile(c.destination))
+            {
+                lockedHasHqCap = true;
+            }
+            outTeam[static_cast<std::size_t>(s)] = opt;
+            locked[static_cast<std::size_t>(s)] = 1;
+            if (!isTransportLoadBundle(c.source.bundle))
+            {
+                if (tileInVec(claimedTiles, c.destination))
+                {
+                    return false;
+                }
+                claimedTiles.push_back(c.destination);
+                if (isMultiOrSingleUnloadBundle(c.source.bundle))
+                {
+                    bool dropConflict = false;
+                    forEachUnloadTile(c, [&](TilePoint uTile) {
+                        if (dropConflict || uTile == c.destination)
+                        {
+                            return;
+                        }
+                        if (tileInVec(claimedTiles, uTile))
+                        {
+                            dropConflict = true;
+                            return;
+                        }
+                        claimedTiles.push_back(uTile);
+                    });
+                    if (dropConflict)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        std::vector<int> displacedSlots;
+        for (std::size_t s = 0; s < nActors; ++s)
+        {
+            if (locked[s] != 0)
+            {
+                continue;
+            }
+            const auto & act = problem.actors()[s];
+            const int ch = outTeam[s];
+            if (ch < 0 || ch >= static_cast<int>(act.candidates.size()))
+            {
+                continue;
+            }
+            const auto & c = act.candidates[static_cast<std::size_t>(ch)];
+            if (isTransportLoadBundle(c.source.bundle))
+            {
+                continue;
+            }
+            bool displaced = tileInVec(claimedTiles, c.destination);
+            if (!displaced && isMultiOrSingleUnloadBundle(c.source.bundle))
+            {
+                forEachUnloadTile(c, [&](TilePoint uTile) {
+                    if (tileInVec(claimedTiles, uTile))
+                    {
+                        displaced = true;
+                    }
+                });
+            }
+            if (displaced)
+            {
+                displacedSlots.push_back(static_cast<int>(s));
+            }
+        }
+
+        for (const int startSlot : displacedSlots)
+        {
+            if (locked[static_cast<std::size_t>(startSlot)] != 0)
+            {
+                continue;
+            }
+            const auto & startAct = problem.actors()[static_cast<std::size_t>(startSlot)];
+            if (!unifiedCanChangeSlot(problem, startAct))
+            {
+                return false;
+            }
+            const int startCh = outTeam[static_cast<std::size_t>(startSlot)];
+            if (!lockedHasHqCap && startCh >= 0 && startCh < static_cast<int>(startAct.candidates.size()) &&
+                isProtectedPartialCapperAt(startAct, startAct.candidates[static_cast<std::size_t>(startCh)].destination))
+            {
+                return false;
+            }
+            std::vector<std::uint8_t> visited(nActors, 0);
+            std::vector<int> parentSlot(nActors, -1);
+            std::vector<int> parentOpt(nActors, NO_CANDIDATE);
+            std::queue<int> bfs;
+            visited[static_cast<std::size_t>(startSlot)] = 1;
+            bfs.push(startSlot);
+            int termSlot = -1;
+            int termOpt = NO_CANDIDATE;
+            VacateRankKey bestTermKey{-1, -1, -1, -1, -1, -1, -1, std::numeric_limits<int>::min()};
+
+            while (!bfs.empty() && termSlot < 0)
+            {
+                const std::size_t layerSize = bfs.size();
+                for (std::size_t li = 0; li < layerSize; ++li)
+                {
+                    const int u = bfs.front();
+                    bfs.pop();
+                    const auto & uAct = problem.actors()[static_cast<std::size_t>(u)];
+                    const int curUOpt = outTeam[static_cast<std::size_t>(u)];
+                    std::vector<TilePoint> ancestorVacated;
+                    for (int anc = parentSlot[static_cast<std::size_t>(u)]; anc >= 0;
+                         anc = parentSlot[static_cast<std::size_t>(anc)])
+                    {
+                        const auto & ancAct = problem.actors()[static_cast<std::size_t>(anc)];
+                        const int ancCh = outTeam[static_cast<std::size_t>(anc)];
+                        if (ancCh >= 0 && ancCh < static_cast<int>(ancAct.candidates.size()))
+                        {
+                            ancestorVacated.push_back(ancAct.candidates[static_cast<std::size_t>(ancCh)].destination);
+                        }
+                    }
+                    std::unordered_map<int, std::pair<VacateRankKey, int>> bestEdgeToNext;
+                    for (int opt = 0; opt < static_cast<int>(uAct.candidates.size()); ++opt)
+                    {
+                        if (opt == curUOpt)
+                        {
+                            continue;
+                        }
+                        const auto & c = uAct.candidates[static_cast<std::size_t>(opt)];
+                        if (!c.plannable ||
+                            const_cast<UnifiedSearchContext *>(this)->isDisallowedNoopCondUnload(uAct, c) ||
+                            isDisallowedPartialCapAbandonAt(uAct, c) ||
+                            !breakthroughDepsMetBest(u, c))
+                        {
+                            continue;
+                        }
+                        if (hasAnyConditionalUnload(uAct, c))
+                        {
+                            continue;
+                        }
+                        const bool isLoad = isTransportLoadBundle(c.source.bundle);
+                        const bool isUnload = isMultiOrSingleUnloadBundle(c.source.bundle);
+                        if (isLoad)
+                        {
+                            if (isForwardRendezvousLoad(c) && !isForwardRendezvousTransportAt(outTeam, c.origin, c))
+                            {
+                                continue;
+                            }
+                            const auto key = rankVacateCandidate(u, c);
+                            if (termSlot < 0 || key > bestTermKey ||
+                                (key == bestTermKey && (u < termSlot || (u == termSlot && opt < termOpt))))
+                            {
+                                termSlot = u;
+                                termOpt = opt;
+                                bestTermKey = key;
+                            }
+                            continue;
+                        }
+                        if (tileInVec(claimedTiles, c.destination))
+                        {
+                            continue;
+                        }
+                        bool claimedDropConflict = false;
+                        int nextV = -1;
+                        TilePoint vTile = INVALID_TILE;
+                        bool multiOccConflict = false;
+                        inspectDisplacementTileOcc(
+                            *const_cast<UnifiedSearchContext *>(this), outTeam, locked, ancestorVacated,
+                            u, c.destination, nextV, vTile, multiOccConflict);
+                        if (isUnload)
+                        {
+                            forEachUnloadTile(c, [&](TilePoint uTile) {
+                                if (uTile == c.destination)
+                                {
+                                    return;
+                                }
+                                if (tileInVec(claimedTiles, uTile))
+                                {
+                                    claimedDropConflict = true;
+                                    return;
+                                }
+                                inspectDisplacementTileOcc(
+                                    *const_cast<UnifiedSearchContext *>(this), outTeam, locked, ancestorVacated,
+                                    u, uTile, nextV, vTile, multiOccConflict);
+                            });
+                        }
+                        if (claimedDropConflict)
+                        {
+                            continue;
+                        }
+                        if (nextV < 0 && !multiOccConflict)
+                        {
+                            const auto key = rankVacateCandidate(u, c);
+                            if (termSlot < 0 || key > bestTermKey ||
+                                (key == bestTermKey && (u < termSlot || (u == termSlot && opt < termOpt))))
+                            {
+                                termSlot = u;
+                                termOpt = opt;
+                                bestTermKey = key;
+                            }
+                            continue;
+                        }
+                        if (termSlot >= 0 || multiOccConflict)
+                        {
+                            continue;
+                        }
+                        if (nextV < 0 || visited[static_cast<std::size_t>(nextV)] != 0)
+                        {
+                            continue;
+                        }
+                        const auto & vAct = problem.actors()[static_cast<std::size_t>(nextV)];
+                        if (!unifiedCanChangeSlot(problem, vAct))
+                        {
+                            continue;
+                        }
+                        if (!lockedHasHqCap && isProtectedPartialCapperAt(vAct, vTile))
+                        {
+                            continue;
+                        }
+                        const auto key = rankVacateCandidate(u, c);
+                        auto it = bestEdgeToNext.find(nextV);
+                        if (it == bestEdgeToNext.end() || key > it->second.first ||
+                            (key == it->second.first && opt < it->second.second))
+                        {
+                            bestEdgeToNext[nextV] = {key, opt};
+                        }
+                    }
+                    if (termSlot < 0)
+                    {
+                        for (const int candV : order)
+                        {
+                            const auto it = bestEdgeToNext.find(candV);
+                            if (it == bestEdgeToNext.end() || visited[static_cast<std::size_t>(candV)] != 0)
+                            {
+                                continue;
+                            }
+                            visited[static_cast<std::size_t>(candV)] = 1;
+                            parentSlot[static_cast<std::size_t>(candV)] = u;
+                            parentOpt[static_cast<std::size_t>(candV)] = it->second.second;
+                            bfs.push(candV);
+                        }
+                    }
+                }
+            }
+            if (termSlot < 0)
+            {
+                return false;
+            }
+            std::vector<std::pair<int, int>> chainMoves;
+            chainMoves.emplace_back(termSlot, termOpt);
+            for (int cur = termSlot; cur != startSlot; cur = parentSlot[static_cast<std::size_t>(cur)])
+            {
+                chainMoves.emplace_back(parentSlot[static_cast<std::size_t>(cur)],
+                                        parentOpt[static_cast<std::size_t>(cur)]);
+            }
+            for (const auto & [cSlot, cOpt] : chainMoves)
+            {
+                outTeam[static_cast<std::size_t>(cSlot)] = cOpt;
+                locked[static_cast<std::size_t>(cSlot)] = 1;
+                const auto & c = problem.actors()[static_cast<std::size_t>(cSlot)]
+                    .candidates[static_cast<std::size_t>(cOpt)];
+                if (!isTransportLoadBundle(c.source.bundle))
+                {
+                    if (!tileInVec(claimedTiles, c.destination))
+                    {
+                        claimedTiles.push_back(c.destination);
+                    }
+                    if (isMultiOrSingleUnloadBundle(c.source.bundle))
+                    {
+                        forEachUnloadTile(c, [&](TilePoint uTile) {
+                            if (uTile != c.destination && !tileInVec(claimedTiles, uTile))
+                            {
+                                claimedTiles.push_back(uTile);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        std::vector<TilePoint> finalOccupied;
+        finalOccupied.reserve(nActors);
+        for (std::size_t s = 0; s < nActors; ++s)
+        {
+            const auto & act = problem.actors()[s];
+            const int ch = outTeam[s];
+            if (ch < 0 || ch >= static_cast<int>(act.candidates.size()))
+            {
+                return false;
+            }
+            const auto & c = act.candidates[static_cast<std::size_t>(ch)];
+            if (isTransportLoadBundle(c.source.bundle))
+            {
+                continue;
+            }
+            if (tileInVec(finalOccupied, c.destination))
+            {
+                return false;
+            }
+            finalOccupied.push_back(c.destination);
+            if (isMultiOrSingleUnloadBundle(c.source.bundle))
+            {
+                bool dropOverlap = false;
+                forEachUnloadTile(c, [&](TilePoint uTile) {
+                    if (dropOverlap || uTile == c.destination)
+                    {
+                        return;
+                    }
+                    if (tileInVec(finalOccupied, uTile))
+                    {
+                        dropOverlap = true;
+                        return;
+                    }
+                    finalOccupied.push_back(uTile);
+                });
+                if (dropOverlap)
+                {
+                    return false;
+                }
+            }
+        }
+        return allowedByPrior(outTeam);
+    }
+
+    void UnifiedSearchContext::collectAugmentingVacateTrials(
+        int slotA, int optA, int slotB, std::vector<std::vector<int>> & outTrials)
+    {
+        outTrials.clear();
+        const auto & actorA = problem.actors()[static_cast<std::size_t>(slotA)];
+        const auto & actorB = problem.actors()[static_cast<std::size_t>(slotB)];
+        const auto & candA = actorA.candidates[static_cast<std::size_t>(optA)];
+        const bool isUnloadA = isMultiOrSingleUnloadBundle(candA.source.bundle);
+        std::vector<TilePoint> unloadTilesA;
+        if (isUnloadA)
+        {
+            forEachUnloadTile(candA, [&](TilePoint uTile) { unloadTilesA.push_back(uTile); });
+        }
+        const TilePoint curDestA =
+            actorA.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotA)])].destination;
+        std::unordered_set<std::vector<int>, TeamVectorHash> seenLocal;
+        const auto addTrial = [&](std::vector<int> && trial) {
+            if (trackLosingTeams && evaluatedLosingTeams.contains(trial))
+            {
+                return;
+            }
+            if (seenLocal.insert(trial).second)
+            {
+                outTrials.push_back(std::move(trial));
+            }
+        };
+        const std::vector<TilePoint> enemiesB =
+            evaluator.liveEnemyPositionsFor(actorB.knowledgeUnitIndex, out.bestTeam);
+        std::unordered_map<DirectRegimeKey, std::pair<VacateRankKey, int>, DirectRegimeKeyHash> bestDirectByKey;
+        std::unordered_map<int, std::pair<VacateRankKey, int>> bestPushPerOcc;
+        std::vector<int> directSpecialOpts;
+        int bestSwapOpt = NO_CANDIDATE;
+        VacateRankKey bestSwapKey{};
+
+        for (int optB = 0; optB < static_cast<int>(actorB.candidates.size()); ++optB)
+        {
+            if (optB == out.bestTeam[static_cast<std::size_t>(slotB)])
+            {
+                continue;
+            }
+            const auto & cB = actorB.candidates[static_cast<std::size_t>(optB)];
+            if (!cB.plannable || cB.destination == candA.destination ||
+                isDisallowedNoopCondUnload(actorB, cB) ||
+                isDisallowedPartialCapAbandonAt(actorB, cB) ||
+                !breakthroughDepsMetBest(slotB, cB))
+            {
+                continue;
+            }
+            if (hasAnyConditionalUnload(actorB, cB) &&
+                !areConditionalUnloadPassengersLoaded(actorB, cB, out.bestTeam, slotA))
+            {
+                continue;
+            }
+            if (!unloadTilesA.empty() && tileInVec(unloadTilesA, cB.destination))
+            {
+                continue;
+            }
+            const bool isLoadB = isTransportLoadBundle(cB.source.bundle);
+            if (isLoadB && isForwardRendezvousLoad(cB) && !isForwardRendezvousTransportAt(out.bestTeam, cB.origin, cB))
+            {
+                continue;
+            }
+            const bool isUnloadB = isMultiOrSingleUnloadBundle(cB.source.bundle);
+            bool dropCollidesA = false;
+            bool allDropsFreeB = true;
+            if (isUnloadB)
+            {
+                forEachUnloadTile(cB, [&](TilePoint uTileB) {
+                    inspectUnloadDropConflictB(
+                        *this, candA, unloadTilesA, cB, slotB, uTileB, dropCollidesA, allDropsFreeB);
+                });
+            }
+            if (dropCollidesA)
+            {
+                continue;
+            }
+            const auto key = rankVacateCandidateWithEnemies(slotB, cB, enemiesB);
+            const bool directFree = isLoadB ||
+                (!teamIndex.destinationTaken(out.bestTeam, slotB, cB.destination) && allDropsFreeB);
+            const bool swapsWithA = !isLoadB && cB.destination == curDestA && allDropsFreeB;
+            if (directFree || swapsWithA)
+            {
+                if (cB.capture.has_value() || isEnemyFactoryTile(cB.destination) || isLoadB ||
+                    isUnloadB || isRepairOrSupportBundle(cB.source.bundle) ||
+                    isMissileLaunchBundle(cB.source.bundle) ||
+                    tileInVec(friendlyRepairSites, cB.destination))
+                {
+                    directSpecialOpts.push_back(optB);
+                }
+                else if (swapsWithA)
+                {
+                    if (bestSwapOpt == NO_CANDIDATE || key > bestSwapKey ||
+                        (key == bestSwapKey && optB < bestSwapOpt))
+                    {
+                        bestSwapOpt = optB;
+                        bestSwapKey = key;
+                    }
+                }
+                else
+                {
+                    const auto [rCap, rFire, rSafe, rOffProp, rOffFac, rInRing, rStars, rNegDist] = key;
+                    (void)rCap;
+                    (void)rFire;
+                    (void)rNegDist;
+                    const DirectRegimeKey dk{
+                        cB.targetUnitId,
+                        static_cast<std::uint8_t>(cB.capture.has_value() ? 1 : 0),
+                        static_cast<std::uint8_t>(isLoadB ? 1 : 0),
+                        static_cast<std::uint8_t>(isUnloadB ? 1 : 0),
+                        static_cast<std::uint8_t>(rSafe),
+                        static_cast<std::uint8_t>(rOffProp),
+                        static_cast<std::uint8_t>(rOffFac),
+                        static_cast<std::uint8_t>(rInRing),
+                        static_cast<std::uint8_t>(cB.destination == cB.origin ? 1 : 0),
+                        static_cast<std::int8_t>(rStars),
+                    };
+                    auto it = bestDirectByKey.find(dk);
+                    if (it == bestDirectByKey.end() || key > it->second.first ||
+                        (key == it->second.first && optB < it->second.second))
+                    {
+                        bestDirectByKey[dk] = {key, optB};
+                    }
+                }
+            }
+            else if (!isLoadB)
+            {
+                const int occC = occupantSlotAt(cB.destination, slotB);
+                if (occC >= 0 && occC != slotA &&
+                    unifiedCanChangeSlot(problem, problem.actors()[static_cast<std::size_t>(occC)]))
+                {
+                    if (!cB.capture.has_value() && cB.targetUnitId == NO_UNIT &&
+                        isProtectedPartialCapperAt(problem.actors()[static_cast<std::size_t>(occC)], cB.destination))
+                    {
+                        continue;
+                    }
+                    auto it = bestPushPerOcc.find(occC);
+                    if (it == bestPushPerOcc.end() || key > it->second.first ||
+                        (key == it->second.first && optB < it->second.second))
+                    {
+                        bestPushPerOcc[occC] = {key, optB};
+                    }
+                }
+            }
+        }
+
+        struct RankedDirectOpt
+        {
+            VacateRankKey key{};
+            int priorityTier{0};
+            int opt{NO_CANDIDATE};
+        };
+        std::vector<RankedDirectOpt> orderedDirect;
+        orderedDirect.reserve(directSpecialOpts.size() + bestDirectByKey.size() + 1);
+        for (const int optB : directSpecialOpts)
+        {
+            orderedDirect.push_back({
+                rankVacateCandidateWithEnemies(slotB, actorB.candidates[static_cast<std::size_t>(optB)], enemiesB),
+                RANK_DIRECT_SPECIAL_TIER,
+                optB});
+        }
+        if (bestSwapOpt != NO_CANDIDATE)
+        {
+            orderedDirect.push_back({bestSwapKey, RANK_DIRECT_SWAP_TIER, bestSwapOpt});
+        }
+        for (const auto & [_, entry] : bestDirectByKey)
+        {
+            orderedDirect.push_back({entry.first, 0, entry.second});
+        }
+        std::stable_sort(orderedDirect.begin(), orderedDirect.end(), [](const RankedDirectOpt & a, const RankedDirectOpt & b) {
+            if (a.priorityTier != b.priorityTier)
+            {
+                return a.priorityTier > b.priorityTier;
+            }
+            if (a.key != b.key)
+            {
+                return a.key > b.key;
+            }
+            return a.opt < b.opt;
+        });
+        for (const RankedDirectOpt & rd : orderedDirect)
+        {
+            std::vector<int> trial = out.bestTeam;
+            trial[static_cast<std::size_t>(slotA)] = optA;
+            trial[static_cast<std::size_t>(slotB)] = rd.opt;
+            if (allowedByPrior(trial))
+            {
+                addTrial(std::move(trial));
+            }
+        }
+
+        for (const int occC : order)
+        {
+            const auto it = bestPushPerOcc.find(occC);
+            if (it == bestPushPerOcc.end())
+            {
+                continue;
+            }
+            const std::array<std::pair<int, int>, 2> lockedPair{{{slotA, optA}, {slotB, it->second.second}}};
+            std::vector<int> chainTeam;
+            if (!resolveDisplacementsForLockedTeam(out.bestTeam, lockedPair, chainTeam))
+            {
+                continue;
+            }
+            addTrial(std::vector<int>(chainTeam));
+            int termSlot = -1;
+            for (const int s : order)
+            {
+                if (s == slotA || s == slotB)
+                {
+                    continue;
+                }
+                if (chainTeam[static_cast<std::size_t>(s)] != out.bestTeam[static_cast<std::size_t>(s)])
+                {
+                    termSlot = s;
+                }
+            }
+            if (termSlot >= 0)
+            {
+                collectBestTermExtensions(*this, chainTeam, slotA, slotB, termSlot, addTrial);
+            }
+        }
+    }
+
+    void UnifiedSearchContext::runUnownedPropertyBlockerVacatePass()
+    {
+        if (work < replayTariff)
+        {
+            return;
+        }
+        std::vector<std::vector<int>> vacateTrials;
+        for (const int capSlot : order)
+        {
+            if (work < replayTariff)
+            {
+                break;
+            }
+            const auto & capActor = problem.actors()[static_cast<std::size_t>(capSlot)];
+            if (capActor.stockRow == NO_STOCK_ROW)
+            {
+                continue;
+            }
+            for (int optCap = 0; optCap < static_cast<int>(capActor.candidates.size()); ++optCap)
+            {
+                if (optCap == out.bestTeam[static_cast<std::size_t>(capSlot)])
+                {
+                    continue;
+                }
+                if (work < replayTariff)
+                {
+                    break;
+                }
+                const auto & candCap = capActor.candidates[static_cast<std::size_t>(optCap)];
+                if (!candCap.plannable || !candCap.capture.has_value() ||
+                    isDisallowedPartialCapAbandonAt(capActor, candCap))
+                {
+                    continue;
+                }
+                const int bSlot = occupantSlotAt(candCap.destination, capSlot);
+                if (bSlot < 0)
+                {
+                    continue;
+                }
+                const auto & blocker = problem.actors()[static_cast<std::size_t>(bSlot)];
+                if (!unifiedCanChangeSlot(problem, blocker))
+                {
+                    continue;
+                }
+                const auto & curBlockerCand =
+                    blocker.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(bSlot)])];
+                if (curBlockerCand.capture.has_value() ||
+                    isProtectedPartialCapperAt(blocker, candCap.destination))
+                {
+                    continue;
+                }
+                collectAugmentingVacateTrials(capSlot, optCap, bSlot, vacateTrials);
+                bool freedCap = false;
+                runParallelCandidates(
+                    vacateTrials.size(), out.bestScore,
+                    [&]() { return work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t vi) { buf = vacateTrials[vi]; },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
+                        out.bestScore = score;
+                        out.bestFireOrders.clear();
+                        setBestEconEval(std::move(econEval));
+                        freedCap = true;
+                        return true;
+                    });
+                if (freedCap)
+                {
+                    ++out.pairImprovements;
+                }
+            }
+        }
+    }
+
+    int UnifiedSearchContext::runGeneralVacateAndCyclePass()
+    {
+        if (bestTeamVersion == lastVacateVersion)
+        {
+            return 0;
+        }
+        const int beforeImp = out.pairImprovements;
+        bool hitBudgetStop = false;
+        std::vector<std::vector<int>> vacateTrials;
+        for (const int slotA : order)
+        {
+            if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+            {
+                hitBudgetStop = true;
+                break;
+            }
+            const auto & actorA = problem.actors()[static_cast<std::size_t>(slotA)];
+            const int curOptA = out.bestTeam[static_cast<std::size_t>(slotA)];
+            const auto & curCandA = actorA.candidates[static_cast<std::size_t>(curOptA)];
+            const std::vector<TilePoint> enemiesA =
+                evaluator.liveEnemyPositionsFor(actorA.knowledgeUnitIndex, out.bestTeam);
+            const auto curRankA = rankVacateCandidateWithEnemies(slotA, curCandA, enemiesA);
+            const auto [cCapA, cFireA, cSafeA, cOffPropA, cOffFacA, cInRingA, cStarsA, cNegDistA] = curRankA;
+            (void)cCapA;
+            (void)cFireA;
+            const bool curOnOwnFac = isFriendlyFactoryTile(curCandA.destination);
+            std::vector<int> pairOptsA;
+            pairOptsA.reserve(actorA.candidates.size());
+            struct BlockedTileEntry
+            {
+                TilePoint tile{INVALID_TILE};
+                VacateRankKey key{};
+                int opt{NO_CANDIDATE};
+            };
+            std::vector<BlockedTileEntry> bestBlockedByTile;
+            for (int optA = 0; optA < static_cast<int>(actorA.candidates.size()); ++optA)
+            {
+                if (optA == curOptA)
+                {
+                    continue;
+                }
+                const auto & c = actorA.candidates[static_cast<std::size_t>(optA)];
+                if (!c.plannable || isDisallowedPartialCapAbandonAt(actorA, c) ||
+                    isDisallowedNoopCondUnload(actorA, c) || !breakthroughDepsMetBest(slotA, c))
+                {
+                    continue;
+                }
+                const bool isLoadedUnload = isMultiOrSingleUnloadBundle(c.source.bundle) &&
+                    !hasAnyConditionalUnload(actorA, c);
+                const bool isEnemyFacTakeover = !isTransportLoadBundle(c.source.bundle) &&
+                    isEnemyFactoryTile(c.destination) && occupantSlotAt(c.destination, slotA) >= 0;
+                if (c.capture.has_value() || c.targetUnitId != NO_UNIT || isLoadedUnload ||
+                    isEnemyFacTakeover || isMissileLaunchBundle(c.source.bundle))
+                {
+                    pairOptsA.push_back(optA);
+                    continue;
+                }
+                if (isTransportLoadBundle(c.source.bundle))
+                {
+                    continue;
+                }
+                if (isFriendlyFactoryTile(c.destination) && !curOnOwnFac)
+                {
+                    continue;
+                }
+                const int occ = occupantSlotAt(c.destination, slotA);
+                if (occ < 0)
+                {
+                    continue;
+                }
+                const auto & occActor = problem.actors()[static_cast<std::size_t>(occ)];
+                if (!unifiedCanChangeSlot(problem, occActor))
+                {
+                    continue;
+                }
+                const auto & occCand = occActor.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(occ)])];
+                if (occCand.capture.has_value() || isProtectedPartialCapperAt(occActor, c.destination))
+                {
+                    continue;
+                }
+                const auto rk = rankVacateCandidateWithEnemies(slotA, c, enemiesA);
+                const auto [rCap, rFire, rSafe, rOffProp, rOffFac, rInRing, rStars, rNegDist] = rk;
+                (void)rCap;
+                (void)rFire;
+                if (!curOnOwnFac &&
+                    rSafe <= cSafeA && rOffProp <= cOffPropA && rOffFac <= cOffFacA &&
+                    rInRing <= cInRingA && rStars <= cStarsA && rNegDist <= cNegDistA)
+                {
+                    continue;
+                }
+                if (occCand.targetUnitId != NO_UNIT &&
+                    rSafe <= cSafeA && rInRing <= cInRingA && rStars <= cStarsA)
+                {
+                    continue;
+                }
+                auto bIt = std::ranges::find_if(bestBlockedByTile, [&](const BlockedTileEntry & e) {
+                    return e.tile == c.destination;
+                });
+                if (bIt == bestBlockedByTile.end())
+                {
+                    bestBlockedByTile.push_back({c.destination, rk, optA});
+                }
+                else if (rk > bIt->key || (rk == bIt->key && optA < bIt->opt))
+                {
+                    bIt->key = rk;
+                    bIt->opt = optA;
+                }
+            }
+            std::stable_sort(bestBlockedByTile.begin(), bestBlockedByTile.end(),
+                             [](const BlockedTileEntry & a, const BlockedTileEntry & b) {
+                                 if (a.key != b.key)
+                                 {
+                                     return a.key > b.key;
+                                 }
+                                 return a.opt < b.opt;
+                             });
+            for (const BlockedTileEntry & be : bestBlockedByTile)
+            {
+                if (std::ranges::find(pairOptsA, be.opt) == pairOptsA.end())
+                {
+                    pairOptsA.push_back(be.opt);
+                }
+            }
+            for (const int optA : pairOptsA)
+            {
+                if (optA == out.bestTeam[static_cast<std::size_t>(slotA)])
+                {
+                    continue;
+                }
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                {
+                    hitBudgetStop = true;
+                    break;
+                }
+                const auto & candA = actorA.candidates[static_cast<std::size_t>(optA)];
+                if (!candA.plannable)
+                {
+                    continue;
+                }
+                const bool isUnloadA = isMultiOrSingleUnloadBundle(candA.source.bundle);
+                int slotB = occupantSlotAt(candA.destination, slotA);
+                bool multiDistinctOcc = false;
+                std::vector<TilePoint> unloadTilesA;
+                if (isUnloadA)
+                {
+                    forEachUnloadTile(candA, [&](TilePoint uTile) {
+                        collectUnloadTileAndBlocker(
+                            *this, candA, slotA, uTile, unloadTilesA, slotB, multiDistinctOcc);
+                    });
+                }
+                if (slotB < 0)
+                {
+                    bool allFreeA = !teamIndex.destinationTaken(out.bestTeam, slotA, candA.destination);
+                    for (const TilePoint uTile : unloadTilesA)
+                    {
+                        if (uTile != candA.destination && teamIndex.destinationTaken(out.bestTeam, slotA, uTile))
+                        {
+                            allFreeA = false;
+                        }
+                    }
+                    if ((candA.capture.has_value() || candA.targetUnitId != NO_UNIT || isUnloadA ||
+                         isMissileLaunchBundle(candA.source.bundle)) && allFreeA)
+                    {
+                        trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
+                        trialBuf[static_cast<std::size_t>(slotA)] = optA;
+                        if ((!trackLosingTeams || !evaluatedLosingTeams.contains(trialBuf)) &&
+                            allowedByPrior(trialBuf))
+                        {
+                            ReplyPassEvaluation econEval;
+                            const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
+                            if (score.strictlyBetterThan(out.bestScore))
+                            {
+                                evaluator.commitLastEvalTransportTargets();
+                                setBestTeam(trialBuf);
+                                out.bestScore = score;
+                                out.bestFireOrders.clear();
+                                setBestEconEval(std::move(econEval));
+                                ++out.pairImprovements;
+                            }
+                            else if (trackLosingTeams)
+                            {
+                                evaluatedLosingTeams.insert(trialBuf);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (multiDistinctOcc)
+                {
+                    const std::array<std::pair<int, int>, 1> lockedA{{{slotA, optA}}};
+                    std::vector<int> multiTeam;
+                    if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedA, multiTeam) &&
+                        (!trackLosingTeams || !evaluatedLosingTeams.contains(multiTeam)))
+                    {
+                        ReplyPassEvaluation econEval;
+                        const auto score = evaluator.evaluate(multiTeam, &out.bestScore, &econEval);
+                        if (score.strictlyBetterThan(out.bestScore))
+                        {
+                            evaluator.commitLastEvalTransportTargets();
+                            setBestTeam(multiTeam);
+                            out.bestScore = score;
+                            out.bestFireOrders.clear();
+                            setBestEconEval(std::move(econEval));
+                            ++out.pairImprovements;
+                        }
+                        else if (trackLosingTeams)
+                        {
+                            evaluatedLosingTeams.insert(multiTeam);
+                        }
+                    }
+                    continue;
+                }
+                if (!unifiedCanChangeSlot(problem, problem.actors()[static_cast<std::size_t>(slotB)]))
+                {
+                    continue;
+                }
+                const auto & actorB = problem.actors()[static_cast<std::size_t>(slotB)];
+                bool hitsProtectedCapper = isProtectedPartialCapperAt(actorB, candA.destination);
+                if (!hitsProtectedCapper)
+                {
+                    for (const TilePoint uTile : unloadTilesA)
+                    {
+                        if (isProtectedPartialCapperAt(actorB, uTile))
+                        {
+                            hitsProtectedCapper = true;
+                            break;
+                        }
+                    }
+                }
+                if (!candA.capture.has_value() && candA.targetUnitId == NO_UNIT && hitsProtectedCapper)
+                {
+                    continue;
+                }
+                collectAugmentingVacateTrials(slotA, optA, slotB, vacateTrials);
+                bool improvedChain = false;
+                runParallelCandidates(
+                    vacateTrials.size(), out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t vi) { buf = vacateTrials[vi]; },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
+                        out.bestScore = score;
+                        out.bestFireOrders.clear();
+                        setBestEconEval(std::move(econEval));
+                        improvedChain = true;
+                        return true;
+                    });
+                if (improvedChain)
+                {
+                    ++out.pairImprovements;
+                }
+            }
+        }
+        if (out.pairImprovements == beforeImp && !hitBudgetStop)
+        {
+            lastVacateVersion = bestTeamVersion;
+        }
+        return out.pairImprovements - beforeImp;
+    }
+
+    void UnifiedSearchContext::runEnemyFactoryRefillPass()
+    {
+        if (enemyFactories.empty() || evaluator.evalCount() >= maxEvals || work < replayTariff)
+        {
+            return;
+        }
+        for (const TilePoint efTile : enemyFactories)
+        {
+            if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+            {
+                break;
+            }
+            const int holderSlot = occupantSlotAt(efTile, -1);
+            if (holderSlot >= 0)
+            {
+                const auto & holder = problem.actors()[static_cast<std::size_t>(holderSlot)];
+                if (!unifiedCanChangeSlot(problem, holder))
+                {
+                    continue;
+                }
+                std::vector<int> holderMoveOpts;
+                int bestFreeSafe = NO_CANDIDATE;
+                VacateRankKey bestFreeSafeKey{};
+                int bestFreeUnsafe = NO_CANDIDATE;
+                VacateRankKey bestFreeUnsafeKey{};
+                std::map<std::int32_t, std::pair<VacateRankKey, int>> bestFireByTgt;
+                std::unordered_map<int, std::pair<VacateRankKey, int>> bestPushByOcc;
+                for (int optH = 0; optH < static_cast<int>(holder.candidates.size()); ++optH)
+                {
+                    if (optH == out.bestTeam[static_cast<std::size_t>(holderSlot)])
+                    {
+                        continue;
+                    }
+                    const auto & cH = holder.candidates[static_cast<std::size_t>(optH)];
+                    if (!cH.plannable || cH.destination == efTile ||
+                        isDisallowedNoopCondUnload(holder, cH) ||
+                        isDisallowedPartialCapAbandonAt(holder, cH) ||
+                        !breakthroughDepsMetBest(holderSlot, cH))
+                    {
+                        continue;
+                    }
+                    if (hasAnyConditionalUnload(holder, cH))
+                    {
+                        continue;
+                    }
+                    const auto key = rankVacateCandidate(holderSlot, cH);
+                    if (cH.capture.has_value() || isEnemyFactoryTile(cH.destination))
+                    {
+                        holderMoveOpts.push_back(optH);
+                    }
+                    else if (cH.targetUnitId != NO_UNIT)
+                    {
+                        auto it = bestFireByTgt.find(cH.targetUnitId);
+                        if (it == bestFireByTgt.end() || key > it->second.first ||
+                            (key == it->second.first && optH < it->second.second))
+                        {
+                            bestFireByTgt[cH.targetUnitId] = {key, optH};
+                        }
+                    }
+                    else if (!teamIndex.destinationTaken(out.bestTeam, holderSlot, cH.destination))
+                    {
+                        if (isSafeForBestTeam(cH, holderSlot))
+                        {
+                            if (bestFreeSafe == NO_CANDIDATE || key > bestFreeSafeKey ||
+                                (key == bestFreeSafeKey && optH < bestFreeSafe))
+                            {
+                                bestFreeSafe = optH;
+                                bestFreeSafeKey = key;
+                            }
+                        }
+                        else if (bestFreeUnsafe == NO_CANDIDATE || key > bestFreeUnsafeKey ||
+                                 (key == bestFreeUnsafeKey && optH < bestFreeUnsafe))
+                        {
+                            bestFreeUnsafe = optH;
+                            bestFreeUnsafeKey = key;
+                        }
+                    }
+                    else
+                    {
+                        const int occ = occupantSlotAt(cH.destination, holderSlot);
+                        if (occ >= 0 && unifiedCanChangeSlot(problem, problem.actors()[static_cast<std::size_t>(occ)]))
+                        {
+                            auto it = bestPushByOcc.find(occ);
+                            if (it == bestPushByOcc.end() || key > it->second.first ||
+                                (key == it->second.first && optH < it->second.second))
+                            {
+                                bestPushByOcc[occ] = {key, optH};
+                            }
+                        }
+                    }
+                }
+                for (const auto & [_, entry] : bestFireByTgt)
+                {
+                    holderMoveOpts.push_back(entry.second);
+                }
+                if (bestFreeSafe != NO_CANDIDATE)
+                {
+                    holderMoveOpts.push_back(bestFreeSafe);
+                }
+                else if (bestFreeUnsafe != NO_CANDIDATE)
+                {
+                    holderMoveOpts.push_back(bestFreeUnsafe);
+                }
+                for (const int occ : order)
+                {
+                    if (const auto it = bestPushByOcc.find(occ); it != bestPushByOcc.end())
+                    {
+                        holderMoveOpts.push_back(it->second.second);
+                    }
+                }
+                if (holderMoveOpts.empty())
+                {
+                    continue;
+                }
+                std::vector<std::pair<VacateRankKey, int>> rankedHolderOpts;
+                rankedHolderOpts.reserve(holderMoveOpts.size());
+                for (const int optH : holderMoveOpts)
+                {
+                    rankedHolderOpts.emplace_back(
+                        rankVacateCandidate(holderSlot, holder.candidates[static_cast<std::size_t>(optH)]),
+                        optH);
+                }
+                std::stable_sort(rankedHolderOpts.begin(), rankedHolderOpts.end(),
+                                 [](const auto & a, const auto & b) {
+                                     if (a.first != b.first)
+                                     {
+                                         return a.first > b.first;
+                                     }
+                                     return a.second < b.second;
+                                 });
+                for (std::size_t hi = 0; hi < rankedHolderOpts.size(); ++hi)
+                {
+                    holderMoveOpts[hi] = rankedHolderOpts[hi].second;
+                }
+
+                std::vector<std::vector<std::pair<int, int>>> refillChains;
+                std::vector<std::pair<int, int>> curRefill;
+                std::vector<std::uint8_t> inRefill(problem.actors().size(), 0);
+                inRefill[static_cast<std::size_t>(holderSlot)] = 1;
+                collectBackwardFactoryRefills(*this, efTile, holderSlot, efTile, inRefill, curRefill, refillChains);
+                std::vector<std::vector<int>> handoffTrials;
+                std::unordered_set<std::vector<int>, TeamVectorHash> seenHandoffs;
+                for (const auto & rChain : refillChains)
+                {
+                    for (const int optH : holderMoveOpts)
+                    {
+                        std::vector<std::pair<int, int>> lockedAll = rChain;
+                        lockedAll.emplace_back(holderSlot, optH);
+                        std::vector<int> resolvedTeam;
+                        if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedAll, resolvedTeam) &&
+                            (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                            seenHandoffs.insert(resolvedTeam).second)
+                        {
+                            handoffTrials.push_back(std::move(resolvedTeam));
+                        }
+                    }
+                }
+                bool handedOff = false;
+                runParallelCandidates(
+                    handoffTrials.size(), out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t hi) { buf = handoffTrials[hi]; },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
+                        out.bestScore = score;
+                        out.bestFireOrders.clear();
+                        setBestEconEval(std::move(econEval));
+                        handedOff = true;
+                        return true;
+                    });
+                if (handedOff)
+                {
+                    ++out.pairImprovements;
+                }
+            }
+            else
+            {
+                std::vector<std::pair<int, int>> occupyOpts;
+                for (const int relSlot : order)
+                {
+                    const auto & relActor = problem.actors()[static_cast<std::size_t>(relSlot)];
+                    for (int optR = 0; optR < static_cast<int>(relActor.candidates.size()); ++optR)
+                    {
+                        if (optR == out.bestTeam[static_cast<std::size_t>(relSlot)])
+                        {
+                            continue;
+                        }
+                        const auto & cR = relActor.candidates[static_cast<std::size_t>(optR)];
+                        if (!cR.plannable || cR.destination != efTile ||
+                            isTransportLoadBundle(cR.source.bundle) ||
+                            isDisallowedNoopCondUnload(relActor, cR) ||
+                            isDisallowedPartialCapAbandonAt(relActor, cR) ||
+                            !breakthroughDepsMetBest(relSlot, cR))
+                        {
+                            continue;
+                        }
+                        occupyOpts.emplace_back(relSlot, optR);
+                    }
+                }
+                bool blockedOpenFac = false;
+                runParallelCandidates(
+                    occupyOpts.size(), out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t oi) {
+                        buf[static_cast<std::size_t>(occupyOpts[oi].first)] = occupyOpts[oi].second;
+                    },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
+                        out.bestScore = score;
+                        out.bestFireOrders.clear();
+                        setBestEconEval(std::move(econEval));
+                        blockedOpenFac = true;
+                        return true;
+                    });
+                if (blockedOpenFac)
+                {
+                    ++out.pairImprovements;
+                }
+            }
+        }
+    }
+
+    void UnifiedSearchContext::runOpenCaptureHelperPass()
+    {
+        if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+        {
+            return;
+        }
+        for (const int capSlot : order)
+        {
+            if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+            {
+                break;
+            }
+            const auto & capper = problem.actors()[static_cast<std::size_t>(capSlot)];
+            if (capper.stockRow == NO_STOCK_ROW)
+            {
+                continue;
+            }
+            std::vector<int> desiredOpts;
+            if (!stockProposed.empty() && capSlot < static_cast<int>(stockProposed.size()))
+            {
+                tryAddDesiredOpenCaptureOpt(
+                    *this, capper, capSlot, stockProposed[static_cast<std::size_t>(capSlot)], desiredOpts);
+            }
+            for (int opt = 0; opt < static_cast<int>(capper.candidates.size()); ++opt)
+            {
+                tryAddDesiredOpenCaptureOpt(*this, capper, capSlot, opt, desiredOpts);
+            }
+            if (desiredOpts.empty())
+            {
+                continue;
+            }
+            for (const int desiredOpt : desiredOpts)
+            {
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                {
+                    break;
+                }
+                if (desiredOpt == out.bestTeam[static_cast<std::size_t>(capSlot)])
+                {
+                    continue;
+                }
+                const TilePoint capDest = capper.candidates[static_cast<std::size_t>(desiredOpt)].destination;
+                if (teamIndex.destinationTaken(out.bestTeam, capSlot, capDest))
+                {
+                    continue;
+                }
+                const TilePoint curCapDest =
+                    capper.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(capSlot)])].destination;
+                bool capImproved = false;
+                for (const int helperSlot : order)
+                {
+                    if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                    {
+                        break;
+                    }
+                    const auto & helper = problem.actors()[static_cast<std::size_t>(helperSlot)];
+                    if (helperSlot == capSlot)
+                    {
+                        continue;
+                    }
+                    std::vector<int> helperOpts;
+                    for (int optH = 0; optH < static_cast<int>(helper.candidates.size()); ++optH)
+                    {
+                        if (optH == out.bestTeam[static_cast<std::size_t>(helperSlot)])
+                        {
+                            continue;
+                        }
+                        const auto & candH = helper.candidates[static_cast<std::size_t>(optH)];
+                        if (!candH.plannable || candH.destination == capDest ||
+                            isDisallowedNoopCondUnload(helper, candH) ||
+                            isDisallowedPartialCapAbandonAt(helper, candH))
+                        {
+                            continue;
+                        }
+                        const bool takesVacatedCapTile = candH.destination == curCapDest && curCapDest != capDest;
+                        if (!takesVacatedCapTile &&
+                            teamIndex.destinationTaken(out.bestTeam, helperSlot, candH.destination))
+                        {
+                            continue;
+                        }
+                        if (!takesVacatedCapTile && candH.targetUnitId == NO_UNIT &&
+                            !evaluator.canScreenCaptureTile(helper.knowledgeUnitIndex, candH.destination, capDest))
+                        {
+                            continue;
+                        }
+                        helperOpts.push_back(optH);
+                    }
+                    std::stable_sort(helperOpts.begin(), helperOpts.end(), [&](int a, int b) {
+                        const bool vacA = helper.candidates[static_cast<std::size_t>(a)].destination == curCapDest;
+                        const bool vacB = helper.candidates[static_cast<std::size_t>(b)].destination == curCapDest;
+                        if (vacA != vacB)
+                        {
+                            return vacA > vacB;
+                        }
+                        return a < b;
+                    });
+                    runParallelCandidates(
+                        helperOpts.size(), out.bestScore,
+                        [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                        [&](std::vector<int> & buf, std::size_t hi) {
+                            buf[static_cast<std::size_t>(capSlot)] = desiredOpt;
+                            buf[static_cast<std::size_t>(helperSlot)] = helperOpts[hi];
+                        },
+                        [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                            ReplyPassEvaluation && econEval) {
+                            setBestTeam(trial);
+                            out.bestScore = score;
+                            out.bestFireOrders.clear();
+                            setBestEconEval(std::move(econEval));
+                            ++out.pairImprovements;
+                            capImproved = true;
+                            return false;
+                        });
+                    if (capImproved)
+                    {
+                        break;
+                    }
+                }
+                if (capImproved)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    void UnifiedSearchContext::runE0RetreatAndPlugSwapPass()
+    {
+        if (evaluator.evalCount() >= maxEvals || work < replayTariff || !bestEconEval.valued())
+        {
+            return;
+        }
+        const auto actorTakesE0Damage = [&](int slot) {
+            for (const auto & ae : bestEconEval.actors)
+            {
+                if (ae.actorSlot == slot)
+                {
+                    return ae.stepsAfterReply < ae.stepsAfterOwnActions;
+                }
+            }
+            return false;
+        };
+        for (const int slotA : order)
+        {
+            if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+            {
+                break;
+            }
+            const auto & actorA = problem.actors()[static_cast<std::size_t>(slotA)];
+            const auto & curCandA = actorA.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotA)])];
+            if (curCandA.capture.has_value() || !actorTakesE0Damage(slotA))
+            {
+                continue;
+            }
+            const std::vector<int> safeOptsA = collectSafeRetreatOptsFor(*this, slotA);
+            if (safeOptsA.empty())
+            {
+                continue;
+            }
+
+            // Pass A: simultaneous retreat for E0-exposed pairs and K-unit chains via displacement resolver.
+            bool passAImproved = false;
+            for (const int slotB : order)
+            {
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                {
+                    break;
+                }
+                if (slotB == slotA)
+                {
+                    continue;
+                }
+                const auto & actorB = problem.actors()[static_cast<std::size_t>(slotB)];
+                const auto & curCandB = actorB.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotB)])];
+                if (curCandB.capture.has_value() || isSafeForBestTeam(curCandB, slotB))
+                {
+                    continue;
+                }
+                const std::vector<int> safeOptsB = collectSafeRetreatOptsFor(*this, slotB);
+                if (safeOptsB.empty())
+                {
+                    continue;
+                }
+                std::vector<std::vector<int>> retreatTrials;
+                std::unordered_set<std::vector<int>, TeamVectorHash> seenRetreat;
+                for (const int optA : safeOptsA)
+                {
+                    const TilePoint destA = actorA.candidates[static_cast<std::size_t>(optA)].destination;
+                    for (const int optB : safeOptsB)
+                    {
+                        const TilePoint destB = actorB.candidates[static_cast<std::size_t>(optB)].destination;
+                        if (destA == destB)
+                        {
+                            continue;
+                        }
+                        const std::array<std::pair<int, int>, 2> lockedPair{{{slotA, optA}, {slotB, optB}}};
+                        std::vector<int> resolvedTeam;
+                        if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedPair, resolvedTeam) &&
+                            (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                            seenRetreat.insert(resolvedTeam).second)
+                        {
+                            retreatTrials.push_back(std::move(resolvedTeam));
+                        }
+                    }
+                }
+                if (runBatchFirstImprovement(retreatTrials))
+                {
+                    passAImproved = true;
+                    break;
+                }
+            }
+
+            // Pass B: unrestricted plug-swap for any teammate into plugTile while slotA retreats (supports K-unit displacements).
+            const auto & latestCurA = actorA.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotA)])];
+            if (!latestCurA.capture.has_value() && actorTakesE0Damage(slotA))
+            {
+                const TilePoint plugTile = latestCurA.destination;
+                const std::vector<int> latestSafeA = passAImproved ? collectSafeRetreatOptsFor(*this, slotA) : safeOptsA;
+                for (const int slotB : order)
+                {
+                    if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                    {
+                        break;
+                    }
+                    if (slotB == slotA)
+                    {
+                        continue;
+                    }
+                    const auto & actorB = problem.actors()[static_cast<std::size_t>(slotB)];
+                    if (!unifiedCanChangeSlot(problem, actorB) ||
+                        isProtectedPartialCapperAt(
+                            actorB,
+                            actorB.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotB)])].destination))
+                    {
+                        continue;
+                    }
+                    std::vector<int> plugOptsB;
+                    for (int optB = 0; optB < static_cast<int>(actorB.candidates.size()); ++optB)
+                    {
+                        const auto & cB = actorB.candidates[static_cast<std::size_t>(optB)];
+                        if (cB.plannable && !cB.capture.has_value() && cB.destination == plugTile &&
+                            !isTransportLoadBundle(cB.source.bundle) &&
+                            !isDisallowedPartialCapAbandonAt(actorB, cB) &&
+                            breakthroughDepsMetBest(slotB, cB))
+                        {
+                            plugOptsB.push_back(optB);
+                        }
+                    }
+                    if (plugOptsB.empty())
+                    {
+                        continue;
+                    }
+                    std::vector<std::vector<int>> plugTrials;
+                    std::unordered_set<std::vector<int>, TeamVectorHash> seenPlug;
+                    for (const int optB : plugOptsB)
+                    {
+                        for (const int optA : latestSafeA)
+                        {
+                            const TilePoint destA = actorA.candidates[static_cast<std::size_t>(optA)].destination;
+                            if (destA == plugTile)
+                            {
+                                continue;
+                            }
+                            const std::array<std::pair<int, int>, 2> lockedPlug{{{slotA, optA}, {slotB, optB}}};
+                            std::vector<int> resolvedTeam;
+                            if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedPlug, resolvedTeam) &&
+                                (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                                seenPlug.insert(resolvedTeam).second)
+                            {
+                                plugTrials.push_back(std::move(resolvedTeam));
+                            }
+                        }
+                    }
+                    bool plugImproved = false;
+                    runParallelCandidates(
+                        plugTrials.size(), out.bestScore,
+                        [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                        [&](std::vector<int> & buf, std::size_t pi) { buf = plugTrials[pi]; },
+                        [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                            ReplyPassEvaluation && econEval) {
+                            setBestTeam(trial);
+                            out.bestScore = score;
+                            out.bestFireOrders.clear();
+                            setBestEconEval(std::move(econEval));
+                            ++out.pairImprovements;
+                            plugImproved = true;
+                            return false;
+                        });
+                    if (plugImproved)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Group K >= 2 exposed E0 actors with no pairwise win into simultaneous connected evacuation.
+        if (work >= replayTariff)
+        {
+            std::vector<int> exposedSlots;
+            std::vector<std::vector<int>> exposedSafeOpts;
+            for (const int slot : order)
+            {
+                const auto & act = problem.actors()[static_cast<std::size_t>(slot)];
+                const auto & curC = act.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slot)])];
+                if (curC.capture.has_value() || !actorTakesE0Damage(slot))
+                {
+                    continue;
+                }
+                const std::vector<int> sOpts = collectSafeRetreatOptsFor(*this, slot);
+                if (!sOpts.empty())
+                {
+                    exposedSlots.push_back(slot);
+                    exposedSafeOpts.push_back(sOpts);
+                }
+            }
+            if (exposedSlots.size() > COUPLED_PAIR_MIN_SIZE)
+            {
+                std::vector<std::pair<int, int>> lockedAll;
+                std::vector<TilePoint> usedDests;
+                bool okCluster = true;
+                for (std::size_t ei = 0; ei < exposedSlots.size(); ++ei)
+                {
+                    const auto & act = problem.actors()[static_cast<std::size_t>(exposedSlots[ei])];
+                    int chosen = NO_CANDIDATE;
+                    for (const int opt : exposedSafeOpts[ei])
+                    {
+                        const TilePoint d = act.candidates[static_cast<std::size_t>(opt)].destination;
+                        if (!tileInVec(usedDests, d))
+                        {
+                            chosen = opt;
+                            usedDests.push_back(d);
+                            break;
+                        }
+                    }
+                    if (chosen == NO_CANDIDATE)
+                    {
+                        okCluster = false;
+                        break;
+                    }
+                    lockedAll.emplace_back(exposedSlots[ei], chosen);
+                }
+                std::vector<int> clusterTeam;
+                if (okCluster && resolveDisplacementsForLockedTeam(out.bestTeam, lockedAll, clusterTeam))
+                {
+                    ReplyPassEvaluation econEval;
+                    const auto score = evaluator.evaluate(clusterTeam, &out.bestScore, &econEval);
+                    if (score.strictlyBetterThan(out.bestScore))
+                    {
+                        evaluator.commitLastEvalTransportTargets();
+                        setBestTeam(clusterTeam);
+                        out.bestScore = score;
+                        out.bestFireOrders.clear();
+                        setBestEconEval(std::move(econEval));
+                        ++out.pairImprovements;
+                    }
+                }
+            }
+        }
+    }
+
+    int UnifiedSearchContext::runCoupledComponentEscapePass()
+    {
+        if (bestTeamVersion == lastCoupledVersion)
+        {
+            return 0;
+        }
+        const int beforeImp = out.pairImprovements;
+        if (evaluator.evalCount() >= maxEvals || work < replayTariff || order.size() < COUPLED_PAIR_MIN_SIZE)
+        {
+            return 0;
+        }
+        const std::size_t nActors = problem.actors().size();
+        std::vector<std::vector<int>> regimeOpts(nActors);
+        std::vector<std::vector<std::int32_t>> fireTargets(nActors);
+        std::vector<std::vector<TilePoint>> capTiles(nActors);
+        std::vector<std::vector<TilePoint>> reachTiles(nActors);
+        std::vector<std::vector<std::int32_t>> bindingE0Shooters(nActors);
+        std::vector<std::pair<std::int32_t, TilePoint>> activeE0Shots;
+        activeE0Shots.reserve(bestEconEval.shots.size());
+        for (const auto & s : bestEconEval.shots)
+        {
+            if (s.shooterIndex >= 0)
+            {
+                activeE0Shots.emplace_back(s.shooterIndex, s.firingTile);
+            }
+        }
+
+        for (const int slot : order)
+        {
+            const auto & act = problem.actors()[static_cast<std::size_t>(slot)];
+            const int curOpt = out.bestTeam[static_cast<std::size_t>(slot)];
+            if (curOpt < 0 || curOpt >= static_cast<int>(act.candidates.size()))
+            {
+                continue;
+            }
+            const auto & curCand = act.candidates[static_cast<std::size_t>(curOpt)];
+            const int ki = act.knowledgeUnitIndex;
+            const std::vector<TilePoint> enemiesA = evaluator.liveEnemyPositionsFor(ki, out.bestTeam);
+            std::map<std::int32_t, std::pair<VacateRankKey, int>> bestFireByTgt;
+            std::vector<std::pair<TilePoint, std::pair<VacateRankKey, int>>> bestCapByTile;
+            int bestSafeOpt = NO_CANDIDATE;
+            VacateRankKey bestSafeKey{};
+            int bestCoverOpt = NO_CANDIDATE;
+            std::tuple<int, int, int> bestCoverKey{-1, -1, std::numeric_limits<int>::min()};
+            int bestRingOpt = NO_CANDIDATE;
+            VacateRankKey bestRingKey{};
+            int bestOriginOpt = NO_CANDIDATE;
+            VacateRankKey bestOriginKey{};
+            auto & fTgts = fireTargets[static_cast<std::size_t>(slot)];
+            auto & cTiles = capTiles[static_cast<std::size_t>(slot)];
+            auto & rTiles = reachTiles[static_cast<std::size_t>(slot)];
+            auto & e0Set = bindingE0Shooters[static_cast<std::size_t>(slot)];
+            for (const auto & s : bestEconEval.shots)
+            {
+                if (s.targetKnowledge == ki && s.shooterIndex >= 0 &&
+                    std::ranges::find(e0Set, s.shooterIndex) == e0Set.end())
+                {
+                    e0Set.push_back(s.shooterIndex);
+                }
+            }
+            for (int opt = 0; opt < static_cast<int>(act.candidates.size()); ++opt)
+            {
+                const auto & c = act.candidates[static_cast<std::size_t>(opt)];
+                if (!c.plannable || isTransportLoadBundle(c.source.bundle) ||
+                    isMultiOrSingleUnloadBundle(c.source.bundle) ||
+                    isDisallowedPartialCapAbandonAt(act, c) ||
+                    isDisallowedNoopCondUnload(act, c) ||
+                    !breakthroughDepsMetBest(slot, c))
+                {
+                    continue;
+                }
+                if (!tileInVec(rTiles, c.destination))
+                {
+                    rTiles.push_back(c.destination);
+                }
+                if (c.targetUnitId != NO_UNIT && std::ranges::find(fTgts, c.targetUnitId) == fTgts.end())
+                {
+                    fTgts.push_back(c.targetUnitId);
+                }
+                if (c.capture.has_value() && !tileInVec(cTiles, c.destination))
+                {
+                    cTiles.push_back(c.destination);
+                }
+                for (const auto & [eShooterIdx, eFiringTile] : activeE0Shots)
+                {
+                    const int eEngId = (eShooterIdx >= 0 && static_cast<std::size_t>(eShooterIdx) < local.units.size())
+                        ? local.units[static_cast<std::size_t>(eShooterIdx)].engineUnitId : NO_UNIT;
+                    if ((c.targetUnitId != NO_UNIT && c.targetUnitId == eEngId) || c.destination == eFiringTile)
+                    {
+                        if (std::ranges::find(e0Set, eShooterIdx) == e0Set.end())
+                        {
+                            e0Set.push_back(eShooterIdx);
+                        }
+                    }
+                }
+                if (opt == curOpt)
+                {
+                    continue;
+                }
+                const auto rk = rankVacateCandidateWithEnemies(slot, c, enemiesA);
+                const auto [rCap, rFire, rSafe, rOffProp, rOffFac, rInRing, rStars, rNegDist] = rk;
+                (void)rFire;
+                (void)rOffProp;
+                (void)rOffFac;
+                if (c.targetUnitId != NO_UNIT)
+                {
+                    auto it = bestFireByTgt.find(c.targetUnitId);
+                    if (it == bestFireByTgt.end() || rk > it->second.first ||
+                        (rk == it->second.first && opt < it->second.second))
+                    {
+                        bestFireByTgt[c.targetUnitId] = {rk, opt};
+                    }
+                }
+                else if (rCap != 0)
+                {
+                    auto it = std::ranges::find_if(bestCapByTile, [&](const auto & e) { return e.first == c.destination; });
+                    if (it == bestCapByTile.end())
+                    {
+                        bestCapByTile.push_back({c.destination, {rk, opt}});
+                    }
+                    else if (rk > it->second.first || (rk == it->second.first && opt < it->second.second))
+                    {
+                        it->second = {rk, opt};
+                    }
+                }
+                else
+                {
+                    if (rSafe != 0 && (bestSafeOpt == NO_CANDIDATE || rk > bestSafeKey ||
+                                       (rk == bestSafeKey && opt < bestSafeOpt)))
+                    {
+                        bestSafeOpt = opt;
+                        bestSafeKey = rk;
+                    }
+                    if (rSafe != 0)
+                    {
+                        const auto ck = std::tuple{rStars, rInRing, rNegDist};
+                        if (bestCoverOpt == NO_CANDIDATE || ck > bestCoverKey ||
+                            (ck == bestCoverKey && opt < bestCoverOpt))
+                        {
+                            bestCoverOpt = opt;
+                            bestCoverKey = ck;
+                        }
+                    }
+                    if (rSafe != 0 && rInRing != 0 &&
+                        (bestRingOpt == NO_CANDIDATE || rk > bestRingKey ||
+                         (rk == bestRingKey && opt < bestRingOpt)))
+                    {
+                        bestRingOpt = opt;
+                        bestRingKey = rk;
+                    }
+                    if (c.destination == c.origin && curCand.destination != curCand.origin &&
+                        (bestOriginOpt == NO_CANDIDATE || rk > bestOriginKey ||
+                         (rk == bestOriginKey && opt < bestOriginOpt)))
+                    {
+                        bestOriginOpt = opt;
+                        bestOriginKey = rk;
+                    }
+                }
+            }
+            auto & opts = regimeOpts[static_cast<std::size_t>(slot)];
+            const auto pushUnique = [&](int o) {
+                if (o != NO_CANDIDATE && o != curOpt && std::ranges::find(opts, o) == opts.end())
+                {
+                    opts.push_back(o);
+                }
+            };
+            std::vector<std::pair<VacateRankKey, int>> rankedSpecial;
+            rankedSpecial.reserve(bestFireByTgt.size() + bestCapByTile.size());
+            for (const auto & [_, entry] : bestFireByTgt)
+            {
+                rankedSpecial.push_back(entry);
+            }
+            for (const auto & [_, entry] : bestCapByTile)
+            {
+                rankedSpecial.push_back(entry);
+            }
+            std::stable_sort(rankedSpecial.begin(), rankedSpecial.end(), [](const auto & a, const auto & b) {
+                if (a.first != b.first)
+                {
+                    return a.first > b.first;
+                }
+                return a.second < b.second;
+            });
+            for (const auto & [_, o] : rankedSpecial)
+            {
+                pushUnique(o);
+            }
+            pushUnique(bestSafeOpt);
+            pushUnique(bestCoverOpt);
+            pushUnique(bestRingOpt);
+            pushUnique(bestOriginOpt);
+        }
+
+        bool hitBudgetStop = false;
+        std::vector<std::vector<int>> adj(nActors);
+        for (std::size_t ia = 0; ia < order.size(); ++ia)
+        {
+            const int slotA = order[ia];
+            const auto & optsA = regimeOpts[static_cast<std::size_t>(slotA)];
+            if (optsA.empty())
+            {
+                continue;
+            }
+            const auto & actA = problem.actors()[static_cast<std::size_t>(slotA)];
+            for (std::size_t ib = ia + 1; ib < order.size(); ++ib)
+            {
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                {
+                    hitBudgetStop = true;
+                    break;
+                }
+                const int slotB = order[ib];
+                const auto & optsB = regimeOpts[static_cast<std::size_t>(slotB)];
+                if (optsB.empty() || !areSlotsCoupledForEscape(
+                        *this, reachTiles, bindingE0Shooters, fireTargets, capTiles, slotA, slotB))
+                {
+                    continue;
+                }
+                adj[static_cast<std::size_t>(slotA)].push_back(slotB);
+                adj[static_cast<std::size_t>(slotB)].push_back(slotA);
+                const auto & actB = problem.actors()[static_cast<std::size_t>(slotB)];
+                const int curA = out.bestTeam[static_cast<std::size_t>(slotA)];
+                const int curB = out.bestTeam[static_cast<std::size_t>(slotB)];
+                std::vector<std::vector<int>> pairTrials;
+                std::unordered_set<std::vector<int>, TeamVectorHash> seenPair;
+                for (const int optA : optsA)
+                {
+                    if (optA == curA)
+                    {
+                        continue;
+                    }
+                    const TilePoint dA = actA.candidates[static_cast<std::size_t>(optA)].destination;
+                    const int occA = occupantSlotAt(dA, slotA);
+                    if (occA >= 0 && occA != slotB)
+                    {
+                        continue;
+                    }
+                    for (const int optB : optsB)
+                    {
+                        if (optB == curB)
+                        {
+                            continue;
+                        }
+                        const TilePoint dB = actB.candidates[static_cast<std::size_t>(optB)].destination;
+                        if (dA == dB)
+                        {
+                            continue;
+                        }
+                        const int occB = occupantSlotAt(dB, slotB);
+                        if (occB >= 0 && occB != slotA)
+                        {
+                            continue;
+                        }
+                        std::vector<int> trial = out.bestTeam;
+                        trial[static_cast<std::size_t>(slotA)] = optA;
+                        trial[static_cast<std::size_t>(slotB)] = optB;
+                        if (trackLosingTeams && evaluatedLosingTeams.contains(trial))
+                        {
+                            continue;
+                        }
+                        if (!allowedByPrior(trial))
+                        {
+                            continue;
+                        }
+                        if (seenPair.insert(trial).second)
+                        {
+                            pairTrials.push_back(std::move(trial));
+                        }
+                    }
+                }
+                if (pairTrials.empty())
+                {
+                    continue;
+                }
+                bool pairWon = false;
+                runParallelCandidates(
+                    pairTrials.size(), out.bestScore,
+                    [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                    [&](std::vector<int> & buf, std::size_t vi) { buf = pairTrials[vi]; },
+                    [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                        ReplyPassEvaluation && econEval) {
+                        setBestTeam(trial);
+                        out.bestScore = score;
+                        out.bestFireOrders.clear();
+                        setBestEconEval(std::move(econEval));
+                        pairWon = true;
+                        return true;
+                    });
+                if (pairWon)
+                {
+                    ++out.pairImprovements;
+                    return out.pairImprovements - beforeImp;
+                }
+            }
+            if (hitBudgetStop)
+            {
+                break;
+            }
+        }
+
+        // Generalize to K >= 3 connected coupled components bounded by live work.
+        if (!hitBudgetStop && work >= replayTariff)
+        {
+            std::vector<std::uint8_t> compVisited(nActors, 0);
+            for (const int seedSlot : order)
+            {
+                if (work < replayTariff)
+                {
+                    hitBudgetStop = true;
+                    break;
+                }
+                if (compVisited[static_cast<std::size_t>(seedSlot)] != 0 ||
+                    adj[static_cast<std::size_t>(seedSlot)].empty())
+                {
+                    continue;
+                }
+                std::vector<int> component;
+                std::queue<int> bfs;
+                compVisited[static_cast<std::size_t>(seedSlot)] = 1;
+                bfs.push(seedSlot);
+                while (!bfs.empty())
+                {
+                    const int u = bfs.front();
+                    bfs.pop();
+                    component.push_back(u);
+                    for (const int v : adj[static_cast<std::size_t>(u)])
+                    {
+                        if (compVisited[static_cast<std::size_t>(v)] == 0)
+                        {
+                            compVisited[static_cast<std::size_t>(v)] = 1;
+                            bfs.push(v);
+                        }
+                    }
+                }
+                if (component.size() <= COUPLED_PAIR_MIN_SIZE)
+                {
+                    continue;
+                }
+                std::vector<std::pair<int, int>> lockedComp;
+                std::vector<std::vector<int>> batchTrials;
+                std::unordered_set<std::vector<int>, TeamVectorHash> seenComp;
+                bool compWon = false;
+                std::vector<TilePoint> usedCompDests;
+                searchCoupledComponentTrials(*this, component, regimeOpts, 0, usedCompDests,
+                                             lockedComp, seenComp, batchTrials, compWon);
+                if (!compWon && runBatchFirstImprovement(batchTrials))
+                {
+                    compWon = true;
+                }
+                if (compWon)
+                {
+                    return out.pairImprovements - beforeImp;
+                }
+            }
+        }
+        if (out.pairImprovements == beforeImp && !hitBudgetStop)
+        {
+            lastCoupledVersion = bestTeamVersion;
+        }
+        return out.pairImprovements - beforeImp;
+    }
+
+    void UnifiedSearchContext::runFireHandoffPass()
+    {
+        releasedByHandoff.clear();
+        if (evaluator.evalCount() < maxEvals && work >= replayTariff)
+        {
+            for (const int slotA : order)
+            {
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                {
+                    break;
+                }
+                const auto & actorA = problem.actors()[static_cast<std::size_t>(slotA)];
+                const int curA = out.bestTeam[static_cast<std::size_t>(slotA)];
+                if (actorA.candidates[static_cast<std::size_t>(curA)].targetUnitId != NO_UNIT)
+                {
+                    continue;
+                }
+                for (int optA = 0; optA < static_cast<int>(actorA.candidates.size()); ++optA)
+                {
+                    if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                    {
+                        break;
+                    }
+                    const auto & candA = actorA.candidates[static_cast<std::size_t>(optA)];
+                    if (!candA.plannable || candA.targetUnitId == NO_UNIT)
+                    {
+                        continue;
+                    }
+                    const int blocker = occupantSlotAt(candA.destination, slotA);
+                    std::vector<int> sameTargetShooters;
+                    int weakestShooterSlot = -1;
+                    std::int32_t weakestDmg = std::numeric_limits<std::int32_t>::max();
+                    for (const int slotB : order)
+                    {
+                        if (slotB == slotA)
+                        {
+                            continue;
+                        }
+                        const auto & actorB = problem.actors()[static_cast<std::size_t>(slotB)];
+                        const auto & candB = actorB.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotB)])];
+                        if (candB.targetUnitId != candA.targetUnitId)
+                        {
+                            continue;
+                        }
+                        sameTargetShooters.push_back(slotB);
+                        const auto * compB = singleComponentOf(candB.source.bundle);
+                        const std::int32_t dmgB = (compB && compB->kind == ComponentKind::Fire)
+                            ? compB->fire.damageSteps : 0;
+                        if (dmgB < weakestDmg)
+                        {
+                            weakestDmg = dmgB;
+                            weakestShooterSlot = slotB;
+                        }
+                    }
+                    if (weakestShooterSlot < 0)
+                    {
+                        continue;
+                    }
+                    if (blocker >= 0 &&
+                        std::ranges::find(sameTargetShooters, blocker) == sameTargetShooters.end())
+                    {
+                        continue;
+                    }
+                    bool handedOff = false;
+                    if (sameTargetShooters.size() >= COUPLED_PAIR_MIN_SIZE &&
+                        evaluator.evalCount() < maxEvals && work >= replayTariff)
+                    {
+                        handedOff = tryReleaseHandoffShooterSet(*this, slotA, optA, candA, sameTargetShooters);
+                    }
+                    if (!handedOff && evaluator.evalCount() < maxEvals && work >= replayTariff)
+                    {
+                        const std::array<int, 1> single{blocker >= 0 ? blocker : weakestShooterSlot};
+                        handedOff = tryReleaseHandoffShooterSet(*this, slotA, optA, candA, single);
+                    }
+                    if (handedOff)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        for (const int slot : releasedByHandoff)
+        {
+            if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+            {
+                break;
+            }
+            const auto & member = problem.actors()[static_cast<std::size_t>(slot)];
+            const int currentOpt = out.bestTeam[static_cast<std::size_t>(slot)];
+            const std::vector<int> candidates = shortlistForActor(member, slot, currentOpt);
+            int chosenOpt = currentOpt;
+            runParallelCandidates(
+                candidates.size(), out.bestScore,
+                [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+                [&](std::vector<int> & buf, std::size_t ci) { buf[static_cast<std::size_t>(slot)] = candidates[ci]; },
+                [&](std::size_t ci, const std::vector<int> &, const UnifiedTeamScore & score,
+                    ReplyPassEvaluation && econEval) {
+                    out.bestScore = score;
+                    chosenOpt = candidates[ci];
+                    out.bestFireOrders.clear();
+                    setBestEconEval(std::move(econEval));
+                    return true;
+                });
+            if (chosenOpt != currentOpt)
+            {
+                setBestTeamSlot(slot, chosenOpt);
+                ++out.pairImprovements;
+            }
+        }
+    }
+}
