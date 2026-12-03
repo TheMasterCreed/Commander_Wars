@@ -959,8 +959,8 @@ namespace Coordinator
             bool applyStockCommitments = false) const;
 
         // Module 4: Post-reply property stock, strategic capture, and terminal HQ proof.
-        bool isOnlyHitByDeterred(const ReplyPassEvaluation & eval, int targetKi,
-                                 std::span<const int> deterredShooters, double & preDeterredHpOut) const;
+        std::optional<double> isOnlyHitByDeterred(const ReplyPassEvaluation & eval, int targetKi,
+                                                  std::span<const int> deterredShooters) const;
         std::vector<std::uint8_t> computeBlockedStockNodes(
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills = {},
@@ -1020,7 +1020,7 @@ namespace Coordinator
         double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const;
         double maxWeaponBaseDamage(int attackerKi, int defenderKi, int range) const;
         double queryEnvWeaponDamage(int attackerKi, TilePoint tile) const;
-        double queryEnvWeaponByTerrainIdx(int attackerKi, int terrainIdx) const;
+        std::optional<double> queryEnvWeaponByTerrainIdx(int attackerKi, int terrainIdx) const;
         std::pair<int, int> unitAttackRangeUncached(int ki) const;
         std::pair<int, int> unitAttackRange(int ki) const;
         bool unitHasNativeWeapon(int unitKi) const;

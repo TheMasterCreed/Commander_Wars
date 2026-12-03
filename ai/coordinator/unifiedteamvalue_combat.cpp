@@ -1,4 +1,5 @@
 #include "ai/coordinator/unifiedteamvalue.h"
+#include "ai/coordinator/unifiedspecialactions.h"
 #include "ai/coordinator/coordinatorcommon.h"
 #include <algorithm>
 #include <cmath>
@@ -9,7 +10,7 @@ namespace Coordinator
 {
     namespace
     {
-        constexpr double SILO_MIN_SURVIVE_HP = 0.1;
+        constexpr double UNCACHED_BASE_DAMAGE = -1.0;
         constexpr int WEAPON_SLOT_COUNT = 2;
         constexpr int TRAP_ESCAPE_DEFAULT_MOVE = 1;
 
@@ -1209,7 +1210,7 @@ namespace Coordinator
         }
     };
 
-    double UnifiedTeamEvaluator::queryEnvWeaponByTerrainIdx(int attackerKi, int terrainIdx) const
+    std::optional<double> UnifiedTeamEvaluator::queryEnvWeaponByTerrainIdx(int attackerKi, int terrainIdx) const
     {
         if (m_prewarmed && terrainIdx >= 0 &&
             static_cast<std::size_t>(terrainIdx) < m_prewarmed->breakableTerrainCount &&
@@ -1220,7 +1221,7 @@ namespace Coordinator
             if (slot < m_prewarmed->envWeaponByAttackerTerrain.size())
                 return m_prewarmed->envWeaponByAttackerTerrain[slot];
         }
-        return -1.0;
+        return std::nullopt;
     }
 
     double UnifiedTeamEvaluator::queryEnvWeaponDamage(int attackerKi, TilePoint tile) const
@@ -1235,9 +1236,9 @@ namespace Coordinator
                 const int tIdx = m_prewarmed->terrainIdxByCell[cell];
                 if (tIdx >= 0)
                 {
-                    const double cached = queryEnvWeaponByTerrainIdx(attackerKi, tIdx);
-                    if (cached >= 0.0)
-                        return cached;
+                    const std::optional<double> cached = queryEnvWeaponByTerrainIdx(attackerKi, tIdx);
+                    if (cached.has_value())
+                        return *cached;
                 }
             }
         }
@@ -1357,8 +1358,8 @@ namespace Coordinator
     {
         if ((!m_local.weapon && !m_local.weaponSlots) || m_unitCount == 0)
             return;
-        cache.baseDmgRange1.assign(m_unitCount * m_unitCount, -1.0);
-        cache.baseDmgMinRange.assign(m_unitCount * m_unitCount, -1.0);
+        cache.baseDmgRange1.assign(m_unitCount * m_unitCount, UNCACHED_BASE_DAMAGE);
+        cache.baseDmgMinRange.assign(m_unitCount * m_unitCount, UNCACHED_BASE_DAMAGE);
         for (std::size_t a = 0; a < m_unitCount; ++a)
         {
             if (!m_local.units[a].present)
@@ -1456,7 +1457,7 @@ namespace Coordinator
                     comp.service.missileTargetTile == INVALID_TILE)
                     continue;
                 const TilePoint center = comp.service.missileTargetTile;
-                const double minHp = comp.service.missileSpecialDestruction ? 0.0 : SILO_MIN_SURVIVE_HP;
+                const double minHp = comp.service.missileSpecialDestruction ? 0.0 : UNIFIED_NONLETHAL_MIN_REAL_HP;
                 for (std::size_t u = 0; u < m_local.units.size(); ++u)
                 {
                     if (curHp[u] <= 0.0 || curPos[u] == INVALID_TILE)

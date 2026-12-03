@@ -1962,6 +1962,7 @@ namespace Coordinator
         st.hpAfterReply.assign(m_unitCount, 0.0);
         st.posAfterOwn.assign(m_unitCount, INVALID_TILE);
         st.posAfterReply.assign(m_unitCount, INVALID_TILE);
+        constexpr double UNSET_REAL_HP = -1.0;
         st.isLoadBundled.assign(m_unitCount, 0);
         st.isVacateKilled.assign(m_unitCount, 0);
         st.isDeterredShooter.assign(m_unitCount, 0);
@@ -1972,7 +1973,7 @@ namespace Coordinator
         st.actorSlotForKi.assign(m_unitCount, NO_UNIT);
         st.ownTargetShotCount.assign(m_unitCount, 0);
         st.ownTargetSingleShooter.assign(m_unitCount, NO_UNIT);
-        st.ownTargetFirstRealBefore.assign(m_unitCount, -1.0);
+        st.ownTargetFirstRealBefore.assign(m_unitCount, UNSET_REAL_HP);
 
         for (const int vk : vacateKills)
         {
@@ -2028,11 +2029,11 @@ namespace Coordinator
             }
             else
             {
-                double detHp = 0.0;
-                const bool detRestored = !deterredShooters.empty() &&
-                    isOnlyHitByDeterred(eval, ki, deterredShooters, detHp);
-                double repHp = detRestored ? detHp : static_cast<double>(actor.stepsAfterReply);
-                if (!detRestored)
+                const std::optional<double> detHp = !deterredShooters.empty()
+                    ? isOnlyHitByDeterred(eval, ki, deterredShooters)
+                    : std::nullopt;
+                double repHp = detHp.value_or(static_cast<double>(actor.stepsAfterReply));
+                if (!detHp.has_value())
                 {
                     if (const auto it = eval.realAfterReply.find(ki); it != eval.realAfterReply.end())
                         repHp = it->second;
@@ -2078,10 +2079,10 @@ namespace Coordinator
             const std::size_t u = static_cast<std::size_t>(ki);
             if (st.actorSlotForKi[u] != NO_UNIT)
                 continue;
-            double detHp = 0.0;
-            const bool detRestored = !deterredShooters.empty() &&
-                isOnlyHitByDeterred(eval, ki, deterredShooters, detHp);
-            st.hpAfterReply[u] = detRestored ? detHp : hp;
+            const std::optional<double> detHp = !deterredShooters.empty()
+                ? isOnlyHitByDeterred(eval, ki, deterredShooters)
+                : std::nullopt;
+            st.hpAfterReply[u] = detHp.value_or(hp);
             st.aliveAfterReply[u] =
                 (st.hpAfterReply[u] > 0.0 && st.posAfterReply[u] != INVALID_TILE && st.isVacateKilled[u] == 0) ? 1 : 0;
         }
