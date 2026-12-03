@@ -410,6 +410,7 @@ namespace Coordinator::ProdLiveInternal
         return ownerHasPowerCache[static_cast<std::size_t>(pid)] != 0;
     }
 
+    // WAVE1-SHIM: wait for Wave 2 Building::getRepairAmount accessor in game/building.* instead of regex-scraping startOfTurn.
     qint32 LiveBoardFactCache::queryBuildingRepairBaseSteps(const QString & bId)
     {
         if (bId.isEmpty())
@@ -440,6 +441,7 @@ namespace Coordinator::ProdLiveInternal
         return baseSteps;
     }
 
+    // WAVE1-SHIM: wait for Wave 2 Unit::getDailyFuel accessor in game/unit.* instead of regex-scraping startOfTurn.
     qint32 LiveBoardFactCache::queryUnitDailyFuel(Player & ownerPlayer, const QString & unitId, bool isStealthed)
     {
         const int pid = ownerPlayer.getPlayerID();

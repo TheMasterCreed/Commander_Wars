@@ -662,7 +662,7 @@ namespace Coordinator
             {
                 int bestS = -1;
                 CandidateScore bestCand;
-                double bestEfficiency = -1.0;
+                double bestEfficiency = PROD_UNSET_EFFICIENCY;
                 const bool useInitScores = firstPick && forcedSite < 0;
                 for (int s = 0; s < static_cast<int>(nSites); ++s)
                 {
@@ -766,11 +766,11 @@ namespace Coordinator
                 ctx.used[static_cast<std::size_t>(bestS)] = 1;
                 usedMask.set(static_cast<std::size_t>(bestS));
                 ++pickCount;
-                // Seeded runs already evaluate the final state at loop exit; skip intermediate LP carryover probes on high-ROI steps.
+                // Seeded runs and Wave>=1 already evaluate final carryover at exit; skip intermediate LP probes on clear-ROI steps.
                 static constexpr MilliFunds SEED_CARRY_SKIP_ROI = 2;
-                const bool skipIntermediateCarry =
-                    forcedSite >= 0 && ctx.useCarryTail &&
-                    committedSc.utility >= SEED_CARRY_SKIP_ROI * committedSc.cost;
+                const bool skipIntermediateCarry = ctx.useCarryTail &&
+                    ((ctx.spawnTurn >= 1 && committedSc.utility >= committedSc.cost) ||
+                     (forcedSite >= 0 && committedSc.utility >= SEED_CARRY_SKIP_ROI * committedSc.cost));
                 if (!skipIntermediateCarry)
                 {
                     const MilliFunds postPickScore = scoreGreedyStateValue(ctx, out);
@@ -2154,7 +2154,7 @@ namespace Coordinator
             const auto opts = Access::paretoScoresForSite(
                 mdl, site, st.remainingFunds, 0, Access::searchStateFromOutcome(mdl, st, site));
             int bestEffTi = -1;
-            double bestEff = -1.0;
+            double bestEff = PROD_UNSET_EFFICIENCY;
             MilliFunds bestEffNet = 0;
             int bestRawTi = -1;
             MilliFunds bestRawNet = 0;
@@ -2663,7 +2663,8 @@ namespace Coordinator
         return result;
     }
 
-    void UnifiedProductionModel::carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan) const
+    void UnifiedProductionModel::carryPurchasesForward(
+        ProductionModelInput & next, const ProductionPlan & plan, bool advanceWaveHorizon) const
     {
         std::unique_lock<std::shared_mutex> cacheLock;
         if (m_marginalCacheMutex)
@@ -2718,8 +2719,66 @@ namespace Coordinator
         next.friendlyStealthCapital = state.naval.stealthCapital;
         for (std::size_t i = 0; i < state.coverage.size(); ++i)
             next.enemies[i].initialFriendlyCoverage = state.coverage[i];
+        const std::int32_t prevH = std::max<std::int32_t>(1, m_input.horizonTurns);
+        if (advanceWaveHorizon)
+            next.horizonTurns = std::max<std::int32_t>(1, std::min<std::int32_t>(next.horizonTurns, prevH - 1));
         for (std::size_t i = 0; i < state.claims.size(); ++i)
-            next.properties[i].claimedTurn = state.claims[i];
+        {
+            if (!advanceWaveHorizon)
+            {
+                next.properties[i].claimedTurn = state.claims[i];
+                continue;
+            }
+            const std::int32_t cT = state.claims[i];
+            if (cT > 0 && cT <= 1)
+            {
+                if (next.properties[i].owner != OwnerSign::Ours && next.properties[i].income > 0)
+                    next.nextTurnIncome += next.properties[i].income;
+                next.properties[i].owner = OwnerSign::Ours;
+                next.properties[i].claimedTurn = 0;
+            }
+            else if (cT >= prevH)
+            {
+                next.properties[i].claimedTurn = next.horizonTurns;
+            }
+            else
+            {
+                next.properties[i].claimedTurn = std::max<std::int32_t>(0, cT - 1);
+            }
+            const std::int32_t eT = next.properties[i].enemyCapperTurn;
+            if (eT > 0 && eT <= 1)
+            {
+                if (next.properties[i].owner == OwnerSign::Ours && next.properties[i].income > 0)
+                    next.nextTurnIncome = std::max<MilliFunds>(0, next.nextTurnIncome - next.properties[i].income);
+                next.properties[i].owner = OwnerSign::Enemy;
+                next.properties[i].enemyCapperTurn = 0;
+            }
+            else if (eT >= prevH)
+            {
+                next.properties[i].enemyCapperTurn = next.horizonTurns;
+            }
+            else
+            {
+                next.properties[i].enemyCapperTurn = std::max<std::int32_t>(0, eT - 1);
+            }
+        }
+        if (advanceWaveHorizon)
+        {
+            for (auto & e : next.enemies)
+            {
+                if (e.spawnDelayTurns > 0)
+                    --e.spawnDelayTurns;
+                e.initialThreatStopTurn = (e.initialThreatStopTurn >= prevH)
+                    ? next.horizonTurns
+                    : std::max<std::int32_t>(1, e.initialThreatStopTurn - 1);
+            }
+            if (next.futureCombatCapByTurn.size() > 1)
+                next.futureCombatCapByTurn.erase(next.futureCombatCapByTurn.begin());
+            if (next.enemyFutureCombatCapByTurn.size() > 1)
+                next.enemyFutureCombatCapByTurn.erase(next.enemyFutureCombatCapByTurn.begin());
+            next.nextTurnRepairBill = next.wave2RepairBill;
+            next.wave2RepairBill = 0;
+        }
         if (!next.fuelEndangeredUnits.empty())
         {
             std::vector<ProductionFuelEndangeredUnit> remaining;
@@ -2942,7 +3001,7 @@ namespace Coordinator
     UnifiedProductionModel::GreedyTurnOutcome UnifiedProductionModel::evaluateSingleTurnGreedy(
         std::span<const int> siteIndices, MilliFunds budget,
         std::int32_t spawnTurn, const ProductionSearchState & initState,
-        bool trySeeds, bool projectActiveClaims, bool exactIfSmall) const
+        bool trySeeds, bool projectActiveClaims, bool exactIfSmall, bool allowCarryTail) const
     {
         const bool profOn = m_fast && m_fast->prof.enabled;
         if (profOn)
@@ -3004,7 +3063,8 @@ namespace Coordinator
             }
         }
 
-        const bool useCarryTail = trySeeds && (spawnTurn + 1 < m_input.horizonTurns - 1);
+        const bool useCarryTail =
+            allowCarryTail && (trySeeds || spawnTurn >= 1) && (spawnTurn + 1 < m_input.horizonTurns - 1);
         const bool useGreedyMemo = trySeeds && m_fast != nullptr;
         const std::size_t waveBkt = static_cast<std::size_t>(
             std::clamp<std::int32_t>(spawnTurn, 0, static_cast<std::int32_t>(PROD_WAVE_BUCKETS - 1)));
@@ -3587,7 +3647,8 @@ namespace Coordinator
 
         const bool canAffordAny = waveFunds > 0 && (!m_fast || waveFunds >= m_fast->sc->minOwnBuildableCost);
         GreedyTurnOutcome out = canAffordAny
-            ? evaluateSingleTurnGreedy(allOwnSites, waveFunds, startWave, state, startWave == 1, projectActiveClaims, false)
+            ? evaluateSingleTurnGreedy(allOwnSites, waveFunds, startWave, state,
+                                       startWave == 1 && allOwnSites.size() <= 2, projectActiveClaims, false, true)
             : GreedyTurnOutcome{0, waveFunds,
                                 std::vector<double>(state.coverage.begin(), state.coverage.end()),
                                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
@@ -4148,7 +4209,7 @@ namespace Coordinator
             int topRaw = -1;
             MilliFunds topRawNet = 0;
             int topEff = -1;
-            double topEffVal = -1.0;
+            double topEffVal = PROD_UNSET_EFFICIENCY;
             MilliFunds topEffNet = 0;
             for (const auto & sc : posScores)
             {

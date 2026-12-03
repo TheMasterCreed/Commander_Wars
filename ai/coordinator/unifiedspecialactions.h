@@ -18,6 +18,7 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_SILO_DAMAGE_STEPS = 3;
     inline constexpr std::int32_t UNIFIED_NONLETHAL_MIN_HP_STEPS = 1;
     inline constexpr double UNIFIED_NONLETHAL_MIN_REAL_HP = 0.1;
+    inline constexpr double UNIFIED_UNSPECIFIED_REAL_HP = -1.0;
     // WAVE1-SHIM: deleted in Wave 2 after coordinatedai.cpp merge
     inline constexpr std::int32_t UNIFIED_BLACKHOLE_DOOR1_DX = -2;
     // WAVE1-SHIM: deleted in Wave 2 after coordinatedai.cpp merge
@@ -34,7 +35,7 @@ namespace Coordinator
         bool hasMoved{false};
         bool needsSupplyRefill{false};
         std::int32_t engineUnitId{NO_UNIT};
-        double realHp{-1.0};
+        double realHp{UNIFIED_UNSPECIFIED_REAL_HP};
         MilliFunds loadedCargoCapital{0};
         bool isExactOwner{true};
     };
@@ -63,7 +64,7 @@ namespace Coordinator
                                          std::int32_t hpStepsBefore,
                                          std::int32_t damageSteps,
                                          bool specialDestruction,
-                                         double realHpBefore = -1.0,
+                                         double realHpBefore = UNIFIED_UNSPECIFIED_REAL_HP,
                                          MilliFunds loadedCargoCapital = 0);
 
     SiloStrikeQuote evaluateBestSiloStrike(int mapWidth,

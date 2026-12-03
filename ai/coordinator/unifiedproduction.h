@@ -32,6 +32,8 @@ namespace Coordinator
     inline constexpr double UNIFIED_PROD_MIN_DEFENSE_FACTOR = 0.1;
     inline constexpr std::int32_t UNIFIED_PROD_OPEN_ADJACENT_SLOTS = 4;
     inline constexpr std::int32_t UNIFIED_PROD_REPAIR_STEPS = 2;
+    inline constexpr double UNIFIED_PROD_DEFAULT_REPAIR_STEPS_SENTINEL = -1.0;
+    inline constexpr double UNIFIED_PROD_UNCOMPUTED_DAMAGE = -1.0;
 
     enum class TeamSide : std::uint8_t
     {
@@ -123,7 +125,7 @@ namespace Coordinator
         double defenseBonusPct{0.0};
         bool repairsOnTile{false};
         // Negative sentinel falls back to repairsOnTile ? UNIFIED_PROD_REPAIR_STEPS : 0.
-        double repairStepsOnTile{-1.0};
+        double repairStepsOnTile{UNIFIED_PROD_DEFAULT_REPAIR_STEPS_SENTINEL};
         double initialFriendlyCoverage{0.0};
         std::int32_t initialThreatStopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
@@ -340,6 +342,8 @@ namespace Coordinator
         std::vector<MilliFunds> futureCombatCapByTurn;
         std::vector<MilliFunds> enemyFutureCombatCapByTurn;
         bool computeEnemySiteSurpluses{true};
+        bool computeOwnSiteSurpluses{true};
+        bool enemyRolloutPreprojected{false};
     };
 
     struct ProductionBuildOrder
@@ -460,7 +464,8 @@ namespace Coordinator
                                   std::span<const std::int32_t> claimedTurnOverride = {}) const;
 
         // Start the mirrored second wave with exactly the claims and surviving roster of the first.
-        void carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan) const;
+        void carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan,
+                                   bool advanceWaveHorizon = false) const;
 
         MilliFunds marginalOpenSitesValue(std::span<const TilePoint> openFriendlySites,
                                           MilliFunds spendableFunds,
@@ -969,7 +974,7 @@ namespace Coordinator
         GreedyTurnOutcome evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
                                                    std::int32_t spawnTurn, const ProductionSearchState & initState,
                                                    bool trySeeds = true, bool projectActiveClaims = true,
-                                                   bool exactIfSmall = false) const;
+                                                   bool exactIfSmall = false, bool allowCarryTail = true) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,
@@ -1042,6 +1047,7 @@ namespace Coordinator
         void recomputeDynPhaseFrontOverrunAndHold();
         void markLandFriendlyCombatReach(TilePoint tile, int gridId, std::int32_t mv) const;
         void recomputeDynPhaseGuardAndCapFloor();
+        void projectMissingEnemySpawns();
 
         const std::vector<std::vector<std::int32_t>> * getCombatEnemyRevTurns(
             CombatFerryCtx & ctx, int gId, std::int32_t minR, std::int32_t maxR, std::int32_t mp) const;

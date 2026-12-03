@@ -201,13 +201,224 @@ namespace Coordinator
             }
         }
 
+        struct DinicFrame
+        {
+            std::size_t state{0};
+            int chosenArc{-1};
+            std::size_t nextState{0};
+        };
+
+        struct DinicWorkspace
+        {
+            static constexpr std::size_t NODE_STRIDE = 2;
+            const MobilityCostGrid & grid;
+            int width{0};
+            int height{0};
+            std::size_t cells{0};
+            std::span<const std::uint8_t> passable;
+            std::size_t dirCount{0};
+            std::span<const int> oppDir;
+            std::span<const std::uint8_t> inSource;
+            std::span<const std::uint8_t> inSink;
+            std::span<const std::size_t> sourceCells;
+            std::vector<int> vFlow;
+            std::vector<int> eFlow;
+            std::vector<std::int32_t> level;
+            std::vector<std::uint32_t> levelGen;
+            std::vector<int> curArc;
+            std::vector<std::uint32_t> curArcGen;
+            std::vector<std::size_t> bfsQueue;
+            std::vector<DinicFrame> dfsStack;
+        };
+
+        std::optional<std::size_t> nextDinicResidualTarget(
+            const DinicWorkspace & dw, std::size_t u, bool isOut, int arc, bool allowResidualBack)
+        {
+            const int ux = static_cast<int>(u % static_cast<std::size_t>(dw.width));
+            const int uy = static_cast<int>(u / static_cast<std::size_t>(dw.width));
+            if (arc == 0)
+            {
+                if (dw.inSource[u] != 0)
+                    return std::nullopt;
+                if (!isOut && dw.vFlow[u] == 0)
+                    return u * DinicWorkspace::NODE_STRIDE + 1;
+                if (isOut && dw.vFlow[u] == 1)
+                    return u * DinicWorkspace::NODE_STRIDE;
+                return std::nullopt;
+            }
+            const std::size_t di = static_cast<std::size_t>(arc - 1);
+            const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
+            const int nx = ux + st.dx;
+            const int ny = uy + st.dy;
+            if (nx < 0 || nx >= dw.width || ny < 0 || ny >= dw.height)
+                return std::nullopt;
+            const std::size_t nb =
+                static_cast<std::size_t>(ny) * static_cast<std::size_t>(dw.width) +
+                static_cast<std::size_t>(nx);
+            if (dw.passable[nb] == 0)
+                return std::nullopt;
+            if (!isOut)
+            {
+                if (!allowResidualBack)
+                    return std::nullopt;
+                const int dirWToU = dw.oppDir[di];
+                if (dw.eFlow[nb * dw.dirCount + static_cast<std::size_t>(dirWToU)] != 1)
+                    return std::nullopt;
+                return nb * DinicWorkspace::NODE_STRIDE + 1;
+            }
+            if (dw.grid.uncheckedCost(nb, ENTRY_DIRECTIONS[di]) == IMPASSABLE_COST)
+                return std::nullopt;
+            if (dw.eFlow[u * dw.dirCount + di] >= 1)
+                return std::nullopt;
+            return nb * DinicWorkspace::NODE_STRIDE;
+        }
+
+        std::int32_t runDinicLevelBfs(DinicWorkspace & dw, std::uint32_t dinicGen)
+        {
+            dw.bfsQueue.clear();
+            for (const std::size_t u : dw.sourceCells)
+            {
+                const std::size_t outNode = u * DinicWorkspace::NODE_STRIDE + 1;
+                dw.levelGen[outNode] = dinicGen;
+                dw.level[outNode] = 0;
+                dw.bfsQueue.push_back(outNode);
+            }
+            std::int32_t sinkLevel = std::numeric_limits<std::int32_t>::max();
+            const int totalArcs = static_cast<int>(dw.dirCount) + 1;
+            for (std::size_t qi = 0; qi < dw.bfsQueue.size(); ++qi)
+            {
+                const std::size_t state = dw.bfsQueue[qi];
+                const std::int32_t curL = dw.level[state];
+                if (curL >= sinkLevel)
+                    break;
+                const std::size_t u = state / DinicWorkspace::NODE_STRIDE;
+                const bool isOut = (state % DinicWorkspace::NODE_STRIDE) == 1;
+                if (!isOut && dw.inSink[u] != 0)
+                {
+                    sinkLevel = curL;
+                    continue;
+                }
+                for (int arc = 0; arc < totalArcs; ++arc)
+                {
+                    const auto nextNode = nextDinicResidualTarget(dw, u, isOut, arc, true);
+                    if (!nextNode.has_value() || dw.levelGen[*nextNode] == dinicGen)
+                        continue;
+                    dw.levelGen[*nextNode] = dinicGen;
+                    dw.level[*nextNode] = curL + 1;
+                    dw.bfsQueue.push_back(*nextNode);
+                    const std::size_t nbU = *nextNode / DinicWorkspace::NODE_STRIDE;
+                    const bool nbIsOut = (*nextNode % DinicWorkspace::NODE_STRIDE) == 1;
+                    if (!nbIsOut && dw.inSink[nbU] != 0 && curL + 1 < sinkLevel)
+                        sinkLevel = curL + 1;
+                }
+            }
+            return sinkLevel;
+        }
+
+        void augmentDinicStackPath(DinicWorkspace & dw)
+        {
+            for (std::size_t fi = 0; fi + 1 < dw.dfsStack.size(); ++fi)
+            {
+                const auto & pf = dw.dfsStack[fi];
+                const std::size_t pu = pf.state / DinicWorkspace::NODE_STRIDE;
+                const bool pOut = (pf.state % DinicWorkspace::NODE_STRIDE) == 1;
+                const std::size_t nu = pf.nextState / DinicWorkspace::NODE_STRIDE;
+                if (pf.chosenArc == 0)
+                {
+                    dw.vFlow[pu] = pOut ? 0 : 1;
+                    continue;
+                }
+                const std::size_t di = static_cast<std::size_t>(pf.chosenArc - 1);
+                const std::size_t opp = static_cast<std::size_t>(dw.oppDir[di]);
+                if (!pOut)
+                {
+                    --dw.eFlow[nu * dw.dirCount + opp];
+                    ++dw.eFlow[pu * dw.dirCount + di];
+                }
+                else
+                {
+                    ++dw.eFlow[pu * dw.dirCount + di];
+                    --dw.eFlow[nu * dw.dirCount + opp];
+                }
+            }
+        }
+
+        bool tryAdvanceDinicFrame(
+            DinicWorkspace & dw, std::uint32_t dinicGen, std::int32_t sinkLevel, int totalArcs)
+        {
+            auto & frame = dw.dfsStack.back();
+            const std::size_t state = frame.state;
+            if (dw.curArcGen[state] != dinicGen)
+            {
+                dw.curArcGen[state] = dinicGen;
+                dw.curArc[state] = 0;
+            }
+            const std::int32_t nextL = dw.level[state] + 1;
+            if (nextL > sinkLevel)
+                return false;
+            const std::size_t u = state / DinicWorkspace::NODE_STRIDE;
+            const bool isOut = (state % DinicWorkspace::NODE_STRIDE) == 1;
+            int & arc = dw.curArc[state];
+            while (arc < totalArcs)
+            {
+                const auto nextNode = nextDinicResidualTarget(dw, u, isOut, arc, true);
+                if (nextNode.has_value() && dw.levelGen[*nextNode] == dinicGen && dw.level[*nextNode] == nextL)
+                {
+                    frame.chosenArc = arc;
+                    frame.nextState = *nextNode;
+                    dw.dfsStack.push_back({*nextNode, -1, 0});
+                    return true;
+                }
+                ++arc;
+            }
+            return false;
+        }
+
+        std::int32_t runDinicBlockingDfs(DinicWorkspace & dw, std::uint32_t dinicGen, std::int32_t sinkLevel)
+        {
+            std::int32_t phaseFlow = 0;
+            const int totalArcs = static_cast<int>(dw.dirCount) + 1;
+            for (const std::size_t srcU : dw.sourceCells)
+            {
+                const std::size_t rootState = srcU * DinicWorkspace::NODE_STRIDE + 1;
+                while (true)
+                {
+                    dw.dfsStack.clear();
+                    dw.dfsStack.push_back({rootState, -1, 0});
+                    bool augmented = false;
+                    while (!dw.dfsStack.empty())
+                    {
+                        const std::size_t state = dw.dfsStack.back().state;
+                        const std::size_t u = state / DinicWorkspace::NODE_STRIDE;
+                        const bool isOut = (state % DinicWorkspace::NODE_STRIDE) == 1;
+                        if (!isOut && dw.inSink[u] != 0)
+                        {
+                            augmentDinicStackPath(dw);
+                            ++phaseFlow;
+                            augmented = true;
+                            break;
+                        }
+                        if (!tryAdvanceDinicFrame(dw, dinicGen, sinkLevel, totalArcs))
+                        {
+                            dw.curArc[state] = totalArcs;
+                            dw.dfsStack.pop_back();
+                            if (!dw.dfsStack.empty())
+                                ++dw.curArc[dw.dfsStack.back().state];
+                        }
+                    }
+                    if (!augmented)
+                        break;
+                }
+            }
+            return phaseFlow;
+        }
+
         std::int32_t runVertexDinicFlow(
             const MobilityCostGrid & grid, int width, int height, std::size_t cells,
             std::span<const std::uint8_t> passable, std::size_t dirCount, std::span<const int> oppDir,
             const std::vector<std::uint8_t> & inSource, const std::vector<std::uint8_t> & inSink,
             std::int32_t & capSrcOut, std::int32_t & capSnkOut, bool & directAdjOut)
         {
-            static constexpr std::size_t NODE_STRIDE = 2;
             const auto cellOf = [width](TilePoint t) -> std::size_t {
                 return static_cast<std::size_t>(t.y) * static_cast<std::size_t>(width) +
                        static_cast<std::size_t>(t.x);
@@ -283,303 +494,33 @@ namespace Coordinator
             }
             if (capSrcOut <= 0 || capSnkOut <= 0)
                 return 0;
-            const std::size_t nodeCount = cells * NODE_STRIDE;
-            std::vector<int> vFlow(cells, 0);
-            std::vector<int> eFlow(cells * dirCount, 0);
-            std::vector<std::int32_t> level(nodeCount, 0);
-            std::vector<std::uint32_t> levelGen(nodeCount, 0);
-            std::vector<int> curArc(nodeCount, 0);
-            std::vector<std::uint32_t> curArcGen(nodeCount, 0);
+            const std::size_t nodeCount = cells * DinicWorkspace::NODE_STRIDE;
+            DinicWorkspace dw{
+                grid, width, height, cells, passable, dirCount, oppDir, inSource, inSink, sourceCells,
+                std::vector<int>(cells, 0),
+                std::vector<int>(cells * dirCount, 0),
+                std::vector<std::int32_t>(nodeCount, 0),
+                std::vector<std::uint32_t>(nodeCount, 0),
+                std::vector<int>(nodeCount, 0),
+                std::vector<std::uint32_t>(nodeCount, 0),
+                {},
+                {}};
+            dw.bfsQueue.reserve(nodeCount);
+            dw.dfsStack.reserve(nodeCount);
             std::uint32_t dinicGen = 0;
-            std::vector<std::size_t> bfsQueue;
-            bfsQueue.reserve(nodeCount);
-            struct DinicFrame
-            {
-                std::size_t state{0};
-                int chosenArc{-1};
-                std::size_t nextState{0};
-            };
-            std::vector<DinicFrame> dfsStack;
-            dfsStack.reserve(nodeCount);
             std::int32_t flow = 0;
             while (true)
             {
                 if (++dinicGen == 0)
                 {
-                    std::ranges::fill(levelGen, 0);
-                    std::ranges::fill(curArcGen, 0);
+                    std::ranges::fill(dw.levelGen, 0);
+                    std::ranges::fill(dw.curArcGen, 0);
                     dinicGen = 1;
                 }
-                bfsQueue.clear();
-                for (const std::size_t u : sourceCells)
-                {
-                    const std::size_t outNode = u * NODE_STRIDE + 1;
-                    levelGen[outNode] = dinicGen;
-                    level[outNode] = 0;
-                    bfsQueue.push_back(outNode);
-                }
-                std::int32_t sinkLevel = std::numeric_limits<std::int32_t>::max();
-                for (std::size_t qi = 0; qi < bfsQueue.size(); ++qi)
-                {
-                    const std::size_t state = bfsQueue[qi];
-                    const std::int32_t curL = level[state];
-                    if (curL >= sinkLevel)
-                        break;
-                    const std::size_t u = state / NODE_STRIDE;
-                    const bool isOut = (state % NODE_STRIDE) == 1;
-                    const int ux = static_cast<int>(u % static_cast<std::size_t>(width));
-                    const int uy = static_cast<int>(u / static_cast<std::size_t>(width));
-                    if (!isOut)
-                    {
-                        if (inSink[u] != 0)
-                        {
-                            sinkLevel = curL;
-                            continue;
-                        }
-                        if (inSource[u] == 0 && vFlow[u] == 0)
-                        {
-                            const std::size_t outU = u * NODE_STRIDE + 1;
-                            if (levelGen[outU] != dinicGen)
-                            {
-                                levelGen[outU] = dinicGen;
-                                level[outU] = curL + 1;
-                                bfsQueue.push_back(outU);
-                            }
-                        }
-                        for (std::size_t di = 0; di < dirCount; ++di)
-                        {
-                            const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
-                            const int wx = ux + st.dx;
-                            const int wy = uy + st.dy;
-                            if (wx < 0 || wx >= width || wy < 0 || wy >= height)
-                                continue;
-                            const std::size_t w = cellOf({wx, wy});
-                            if (passable[w] == 0)
-                                continue;
-                            const int dirWToU = oppDir[di];
-                            if (eFlow[w * dirCount + static_cast<std::size_t>(dirWToU)] == 1)
-                            {
-                                const std::size_t outW = w * NODE_STRIDE + 1;
-                                if (levelGen[outW] != dinicGen)
-                                {
-                                    levelGen[outW] = dinicGen;
-                                    level[outW] = curL + 1;
-                                    bfsQueue.push_back(outW);
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        if (inSource[u] == 0 && vFlow[u] == 1)
-                        {
-                            const std::size_t inU = u * NODE_STRIDE;
-                            if (levelGen[inU] != dinicGen)
-                            {
-                                levelGen[inU] = dinicGen;
-                                level[inU] = curL + 1;
-                                bfsQueue.push_back(inU);
-                            }
-                        }
-                        for (std::size_t di = 0; di < dirCount; ++di)
-                        {
-                            const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
-                            const int vx = ux + st.dx;
-                            const int vy = uy + st.dy;
-                            if (vx < 0 || vx >= width || vy < 0 || vy >= height)
-                                continue;
-                            const std::size_t v = cellOf({vx, vy});
-                            if (passable[v] == 0 || grid.uncheckedCost(v, ENTRY_DIRECTIONS[di]) == IMPASSABLE_COST)
-                                continue;
-                            if (eFlow[u * dirCount + di] < 1)
-                            {
-                                const std::size_t inV = v * NODE_STRIDE;
-                                if (levelGen[inV] != dinicGen)
-                                {
-                                    levelGen[inV] = dinicGen;
-                                    level[inV] = curL + 1;
-                                    bfsQueue.push_back(inV);
-                                    if (inSink[v] != 0 && curL + 1 < sinkLevel)
-                                        sinkLevel = curL + 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                const std::int32_t sinkLevel = runDinicLevelBfs(dw, dinicGen);
                 if (sinkLevel == std::numeric_limits<std::int32_t>::max())
                     break;
-                const int totalArcs = static_cast<int>(dirCount) + 1;
-                for (const std::size_t srcU : sourceCells)
-                {
-                    const std::size_t rootState = srcU * NODE_STRIDE + 1;
-                    while (true)
-                    {
-                        dfsStack.clear();
-                        dfsStack.push_back({rootState, -1, 0});
-                        bool augmented = false;
-                        while (!dfsStack.empty())
-                        {
-                            auto & frame = dfsStack.back();
-                            const std::size_t state = frame.state;
-                            const std::size_t u = state / NODE_STRIDE;
-                            const bool isOut = (state % NODE_STRIDE) == 1;
-                            if (!isOut && inSink[u] != 0)
-                            {
-                                for (std::size_t fi = 0; fi + 1 < dfsStack.size(); ++fi)
-                                {
-                                    const auto & pf = dfsStack[fi];
-                                    const std::size_t pu = pf.state / NODE_STRIDE;
-                                    const bool pOut = (pf.state % NODE_STRIDE) == 1;
-                                    const std::size_t nu = pf.nextState / NODE_STRIDE;
-                                    if (!pOut)
-                                    {
-                                        if (pf.chosenArc == 0)
-                                        {
-                                            vFlow[pu] = 1;
-                                        }
-                                        else
-                                        {
-                                            const std::size_t di = static_cast<std::size_t>(pf.chosenArc - 1);
-                                            const int dirWToU = oppDir[di];
-                                            --eFlow[nu * dirCount + static_cast<std::size_t>(dirWToU)];
-                                            ++eFlow[pu * dirCount + di];
-                                        }
-                                    }
-                                    else
-                                    {
-                                        if (pf.chosenArc == 0)
-                                        {
-                                            vFlow[pu] = 0;
-                                        }
-                                        else
-                                        {
-                                            const std::size_t di = static_cast<std::size_t>(pf.chosenArc - 1);
-                                            ++eFlow[pu * dirCount + di];
-                                            --eFlow[nu * dirCount + static_cast<std::size_t>(oppDir[di])];
-                                        }
-                                    }
-                                }
-                                ++flow;
-                                augmented = true;
-                                break;
-                            }
-                            if (curArcGen[state] != dinicGen)
-                            {
-                                curArcGen[state] = dinicGen;
-                                curArc[state] = 0;
-                            }
-                            const std::int32_t nextL = level[state] + 1;
-                            const int ux = static_cast<int>(u % static_cast<std::size_t>(width));
-                            const int uy = static_cast<int>(u / static_cast<std::size_t>(width));
-                            bool advanced = false;
-                            if (nextL <= sinkLevel)
-                            {
-                                int & arc = curArc[state];
-                                while (arc < totalArcs)
-                                {
-                                    if (!isOut)
-                                    {
-                                        if (arc == 0)
-                                        {
-                                            if (inSource[u] == 0 && vFlow[u] == 0)
-                                            {
-                                                const std::size_t outU = u * NODE_STRIDE + 1;
-                                                if (levelGen[outU] == dinicGen && level[outU] == nextL)
-                                                {
-                                                    frame.chosenArc = 0;
-                                                    frame.nextState = outU;
-                                                    dfsStack.push_back({outU, -1, 0});
-                                                    advanced = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        else
-                                        {
-                                            const std::size_t di = static_cast<std::size_t>(arc - 1);
-                                            const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
-                                            const int wx = ux + st.dx;
-                                            const int wy = uy + st.dy;
-                                            if (wx >= 0 && wx < width && wy >= 0 && wy < height)
-                                            {
-                                                const std::size_t w = cellOf({wx, wy});
-                                                if (passable[w] != 0)
-                                                {
-                                                    const int dirWToU = oppDir[di];
-                                                    if (eFlow[w * dirCount + static_cast<std::size_t>(dirWToU)] == 1)
-                                                    {
-                                                        const std::size_t outW = w * NODE_STRIDE + 1;
-                                                        if (levelGen[outW] == dinicGen && level[outW] == nextL)
-                                                        {
-                                                            frame.chosenArc = arc;
-                                                            frame.nextState = outW;
-                                                            dfsStack.push_back({outW, -1, 0});
-                                                            advanced = true;
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    else
-                                    {
-                                        if (arc == 0)
-                                        {
-                                            if (inSource[u] == 0 && vFlow[u] == 1)
-                                            {
-                                                const std::size_t inU = u * NODE_STRIDE;
-                                                if (levelGen[inU] == dinicGen && level[inU] == nextL)
-                                                {
-                                                    frame.chosenArc = 0;
-                                                    frame.nextState = inU;
-                                                    dfsStack.push_back({inU, -1, 0});
-                                                    advanced = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        else
-                                        {
-                                            const std::size_t di = static_cast<std::size_t>(arc - 1);
-                                            const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
-                                            const int vx = ux + st.dx;
-                                            const int vy = uy + st.dy;
-                                            if (vx >= 0 && vx < width && vy >= 0 && vy < height)
-                                            {
-                                                const std::size_t v = cellOf({vx, vy});
-                                                if (passable[v] != 0 &&
-                                                    grid.uncheckedCost(v, ENTRY_DIRECTIONS[di]) != IMPASSABLE_COST &&
-                                                    eFlow[u * dirCount + di] < 1)
-                                                {
-                                                    const std::size_t inV = v * NODE_STRIDE;
-                                                    if (levelGen[inV] == dinicGen && level[inV] == nextL)
-                                                    {
-                                                        frame.chosenArc = arc;
-                                                        frame.nextState = inV;
-                                                        dfsStack.push_back({inV, -1, 0});
-                                                        advanced = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    ++arc;
-                                }
-                            }
-                            if (!advanced)
-                            {
-                                curArc[state] = totalArcs;
-                                dfsStack.pop_back();
-                                if (!dfsStack.empty())
-                                    ++curArc[dfsStack.back().state];
-                            }
-                        }
-                        if (!augmented)
-                            break;
-                    }
-                }
+                flow += runDinicBlockingDfs(dw, dinicGen, sinkLevel);
             }
             return flow;
         }

@@ -161,7 +161,7 @@ namespace Coordinator
         {
             return best;
         }
-        double actorRealHp = -1.0;
+        double actorRealHp = UNIFIED_UNSPECIFIED_REAL_HP;
         MilliFunds actorCargoCapital = 0;
         for (const auto & unit : boardUnits)
         {

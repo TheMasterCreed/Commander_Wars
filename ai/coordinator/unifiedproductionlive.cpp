@@ -476,25 +476,17 @@ namespace Coordinator
                 ProductionPlan prevPlan = ePlan0;
                 MilliFunds prevBudget = eWave0Budget;
                 std::int32_t rolledUpTo = 0;
-                for (std::int32_t tau = 1; tau < eRollH; ++tau)
+                for (std::int32_t tau = 1; tau < eRollH - 1; ++tau)
                 {
-                    MilliFunds repairTau = 0;
-                    if (tau == 1)
-                        repairTau = eInp.nextTurnRepairBill;
-                    else if (tau == 2)
-                        repairTau = eInp.wave2RepairBill;
-                    const MilliFunds waveBudget = std::max<MilliFunds>(0, prevPlan.remainingFunds + eIncome - repairTau);
-                    const bool needWave1Blk = tau == 1 && computeEnemyBlockDenial && waveBudget > 0 &&
-                        enemyRoster.openWave0Tiles.size() < enemyRoster.ownSiteTiles.size();
-                    const bool bankedUnlock = waveBudget > 0 && prevPlan.remainingFunds > 0 &&
-                        prevBudget < eMaxCost && waveBudget > prevBudget &&
-                        (prevPlan.choseSave || enemyCrossesHigherTier(eInp, prevBudget, waveBudget));
-                    if (!needWave1Blk && !bankedUnlock)
+                    const MilliFunds repairTau = curModelPtr->m_input.nextTurnRepairBill;
+                    curEInp.horizonTurns = std::max<std::int32_t>(2, eRollH - tau);
+                    curEInp.computeOwnSiteSurpluses = false;
+                    curModelPtr->carryPurchasesForward(curEInp, prevPlan, true);
+                    const MilliFunds waveBudget = std::max<MilliFunds>(
+                        0, prevPlan.remainingFunds + curEInp.nextTurnIncome - repairTau);
+                    if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0)
                         break;
                     curEInp.currentFunds = waveBudget;
-                    curEInp.nextTurnRepairBill = (tau == 1) ? std::min(waveBudget + eIncome, eInp.wave2RepairBill) : 0;
-                    curEInp.wave2RepairBill = 0;
-                    curModelPtr->carryPurchasesForward(curEInp, prevPlan);
                     UnifiedProductionModel nextMdl = curModelPtr->cloneForNextWave(curEInp);
                     const ProductionPlan tauPlan = nextMdl.planBuilds(enemyRoster.ownSiteTiles, waveBudget);
                     if (tau == 1)
@@ -502,6 +494,7 @@ namespace Coordinator
                         ePlan1 = tauPlan;
                         eModel1.emplace(nextMdl);
                     }
+                    projectWaveOrdersIntoInput(ctx, ownRoster, enemyPlayer, eInp, tauPlan, tau, enemyHasActivePower);
                     for (const auto & ord : tauPlan.orders)
                     {
                         if (ord.templateIndex < 0 || static_cast<std::size_t>(ord.templateIndex) >= eInp.templates.size())
@@ -509,18 +502,6 @@ namespace Coordinator
                         const auto & et = eInp.templates[static_cast<std::size_t>(ord.templateIndex)];
                         if (et.hasWeapons)
                             eAccCap += std::max<MilliFunds>(0, ord.survivingCapital);
-                        if (ord.cost > eWave0Budget && et.hasWeapons)
-                        {
-                            const MilliFunds weightedThreat = (ord.cost * static_cast<MilliFunds>(eRollH - tau)) / eRollH;
-                            if (et.bypassesGroundDefense)
-                                ownRoster.input.enemyAirCapital += weightedThreat;
-                            else if (et.isStealthCapable)
-                                ownRoster.input.enemySubCapital += weightedThreat;
-                            else if ((et.unitType & GameEnums::UnitType_Naval) != 0 && et.canMoveAndFire)
-                                ownRoster.input.enemyNavalDirectCapital += weightedThreat;
-                            else if (et.canMoveAndFire && !et.canCapture)
-                                ownRoster.input.enemyDirectCapital += weightedThreat;
-                        }
                     }
                     eRolledCap[static_cast<std::size_t>(tau)] = eAccCap;
                     rolledUpTo = tau;
@@ -528,6 +509,8 @@ namespace Coordinator
                     prevBudget = waveBudget;
                     rollingModel.emplace(std::move(nextMdl));
                     curModelPtr = &(*rollingModel);
+                    if (tauPlan.orders.empty() && waveBudget >= eMaxCost)
+                        break;
                 }
                 const MilliFunds steadyStep = eSiteMaxCapSum > 0
                     ? std::min(std::max<MilliFunds>(0, eIncome), eSiteMaxCapSum)
@@ -751,18 +734,23 @@ namespace Coordinator
                 const auto & tmpl = eInp.templates[static_cast<std::size_t>(ord.templateIndex)];
                 ProductionEnemyUnit eu = makeProjectedEnemyUnit(
                     ctx, ownRoster, enemyPlayer, tmpl, ord.tile, ord.cost, ord.survivingCapital, delayWave, enemyHasActivePower);
-                if (delayWave == 0 && tmpl.hasWeapons)
+                if (tmpl.hasWeapons)
                 {
-                    if (eu.bypassesGroundScreen)
+                    const std::int32_t eH = std::max<std::int32_t>(1, eInp.horizonTurns);
+                    const MilliFunds timeScaledCap = delayWave == 0
+                        ? ord.survivingCapital
+                        : (ord.survivingCapital * static_cast<MilliFunds>(std::max<std::int32_t>(0, eH - delayWave))) / eH;
+                    if (delayWave == 0 && eu.bypassesGroundScreen)
                         ownRoster.input.enemyAirCapital += ord.survivingCapital;
-                    if (eu.isStealthCapable)
+                    if (delayWave == 0 && eu.isStealthCapable)
                         ownRoster.input.enemySubCapital += ord.survivingCapital;
                     if ((eu.unitType & GameEnums::UnitType_Naval) != 0 && eu.canMoveAndFire)
-                        ownRoster.input.enemyNavalDirectCapital += ord.survivingCapital;
+                        ownRoster.input.enemyNavalDirectCapital += timeScaledCap;
                     if (eu.canMoveAndFire && !eu.canCapture && !eu.bypassesGroundScreen)
                     {
-                        ownRoster.input.enemyDirectCapital += ord.survivingCapital;
-                        ++ownRoster.input.enemyDirectCount;
+                        ownRoster.input.enemyDirectCapital += timeScaledCap;
+                        if (delayWave == 0)
+                            ++ownRoster.input.enemyDirectCount;
                     }
                 }
                 ownRoster.input.enemies.push_back(std::move(eu));
@@ -788,6 +776,7 @@ namespace Coordinator
         ProductionModelInput input;
         input.width = knowledge.width();
         input.height = knowledge.height();
+        input.enemyRolloutPreprojected = true;
         resolveHorizonAndRules(map, stockField, input);
 
         LiveBoardFactCache ctx(map, player, knowledge, mobilityFields, oracle, properties, stockField);

@@ -1082,12 +1082,12 @@ namespace Coordinator::ProdLiveInternal
         for (std::size_t ti = 0; ti < tCount && ti < templateProbes.size(); ++ti)
         {
             auto & tmpl = dstInput.templates[ti];
-            tmpl.baseDamageVsEnemy.assign(eCount, -1.0);
+            tmpl.baseDamageVsEnemy.assign(eCount, UNIFIED_PROD_UNCOMPUTED_DAMAGE);
             tmpl.returnDamageFromEnemy.assign(eCount, 0.0);
             tmpl.enemyFirstStrikeVsMe.assign(eCount, 0.0);
             tmpl.counterDamageWhenStruck.assign(eCount, 0.0);
             tmpl.weaponSlotVsEnemy.assign(eCount, 0);
-            tmpl.baseDamageVsTemplate.assign(tCount, -1.0);
+            tmpl.baseDamageVsTemplate.assign(tCount, UNIFIED_PROD_UNCOMPUTED_DAMAGE);
             if (anyStealthTmpl)
                 tmpl.canAttackStealthedTemplate.assign(tCount, 0);
             if (anyStealthEnemy)
@@ -1479,7 +1479,7 @@ namespace Coordinator::ProdLiveInternal
                 if (manhattanDistance(up.tile, cu.tile) > UNIFIED_SILO_BLAST_RADIUS)
                     continue;
                 const double hpAfter = std::max(
-                    UNIFIED_PROD_SILO_MIN_SURVIVE_HP,
+                    UNIFIED_NONLETHAL_MIN_REAL_HP,
                     up.hp - static_cast<double>(UNIFIED_SILO_DAMAGE_STEPS));
                 const double lostFrac = std::max(0.0, up.hp - hpAfter) / UNIFIED_PROD_FULL_HP;
                 const MilliFunds loss = static_cast<MilliFunds>(std::llround(static_cast<double>(up.cost) * lostFrac));

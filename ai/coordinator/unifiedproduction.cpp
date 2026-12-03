@@ -505,6 +505,7 @@ namespace Coordinator
         ent.key.spawnTurn = view.spawnTurn;
         ent.key.indirectScreened = view.indirectScreened;
         ent.key.hasDirectParity = view.hasDirectParity;
+        ent.key.hasUncoveredLiveAir = view.hasUncoveredLiveAir;
         ent.key.combatBoardMask = DynamicBitMask::fromView(view.combatBoardMask);
         ent.key.effSacrificialBodies = view.effSacrificialBodies;
         ent.key.effScreenWallBodies = view.effScreenWallBodies;
@@ -648,6 +649,15 @@ namespace Coordinator
         fast->tileToOwnSite = m_fast->tileToOwnSite;
         out.m_fast = std::move(fast);
         out.m_marginalCacheMutex = m_marginalCacheMutex;
+        if (!out.m_input.computeOwnSiteSurpluses && out.m_fast->mutableDynSnap)
+        {
+            const auto & srcSnap = m_fast->snap();
+            auto & dstDyn = out.m_fast->editSnap();
+            dstDyn.siteCaptureSurplusByIdx = srcSnap.siteCaptureSurplusByIdx;
+            dstDyn.siteCaptureOneTimeSurplusByIdx = srcSnap.siteCaptureOneTimeSurplusByIdx;
+            dstDyn.ownSiteLossSurplusByIdx = srcSnap.ownSiteLossSurplusByIdx;
+            dstDyn.ownSiteLossOneTimeSurplusByIdx = srcSnap.ownSiteLossOneTimeSurplusByIdx;
+        }
         out.recomputeDynamicTables();
         return out;
     }
@@ -810,6 +820,7 @@ namespace Coordinator
             mirror.terrainDefensePerStarPct = src.terrainDefensePerStarPct;
             mirror.hpDefenseReduction = src.hpDefenseReduction;
             mirror.computeEnemySiteSurpluses = false;
+            mirror.enemyRolloutPreprojected = true;
             mirror.grids = src.grids;
             mirror.templates = src.templates;
             mirror.totalFriendlyCombatCapital = src.totalEnemyCombatCapital;
@@ -868,7 +879,7 @@ namespace Coordinator
                 eu.hp = fu.replacementCost > 0
                     ? std::clamp((UNIFIED_PROD_FULL_HP * static_cast<double>(fu.liveCapital)) /
                                      static_cast<double>(fu.replacementCost),
-                                 PROD_MIN_LIVE_HP, UNIFIED_PROD_FULL_HP)
+                                 UNIFIED_NONLETHAL_MIN_REAL_HP, UNIFIED_PROD_FULL_HP)
                     : UNIFIED_PROD_FULL_HP;
                 eu.movementPoints = fu.movementPoints;
                 eu.minRange = fu.minRange;
@@ -975,6 +986,11 @@ namespace Coordinator
             return mirror;
         }
     } // namespace
+
+    ProductionModelInput UnifiedProductionInternalAccess::buildMirroredEnemyInput(const ProductionModelInput & src)
+    {
+        return buildMirroredEnemyProductionInput(src);
+    }
 
     MilliFunds UnifiedProductionModel::auraCaptureSideValue(MilliFunds liveCap,
                                                             const std::vector<MilliFunds> & futureByTurn,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/coordinator/unifiedproduction.h"
+#include "ai/coordinator/unifiedspecialactions.h"
 #include "ai/coordinator/bundlebuilder.h"
 #include "ai/coordinator/unifiedthreadpool.h"
 #include "game/GameEnums.h"
@@ -48,7 +49,7 @@ namespace Coordinator
         constexpr std::size_t PROD_CAPPER_CACHE_MAX_ENTRIES = 65536;
         constexpr std::size_t PROD_TRANSPORT_CACHE_MAX_ENTRIES = 32768;
         constexpr std::size_t PROD_GREEDY_MEMO_MAX_ENTRIES = 65536;
-        constexpr double PROD_MIN_LIVE_HP = 0.1;
+        constexpr double PROD_UNSET_EFFICIENCY = -1.0;
         constexpr std::size_t PROD_PARALLEL_PRECOMPUTE_MIN_PAIRS = 8;
         constexpr std::size_t PROD_PARALLEL_EXACT_MIN_SITES = 3;
         constexpr int PROD_PARALLEL_EXACT_MIN_BRANCHES = 3;
@@ -396,6 +397,7 @@ namespace Coordinator
             std::int32_t spawnTurn{0};
             bool indirectScreened{false};
             bool hasDirectParity{false};
+            bool hasUncoveredLiveAir{false};
             DynamicBitMask combatBoardMask;
             std::int32_t effSacrificialBodies{0};
             std::int32_t effScreenWallBodies{0};
@@ -420,6 +422,7 @@ namespace Coordinator
             std::int32_t spawnTurn{0};
             bool indirectScreened{false};
             bool hasDirectParity{false};
+            bool hasUncoveredLiveAir{false};
             DynamicBitMaskView combatBoardMask;
             std::int32_t effSacrificialBodies{0};
             std::int32_t effScreenWallBodies{0};
@@ -467,6 +470,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectScreened));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasDirectParity));
+                prodHashCombine(h, static_cast<std::size_t>(k.hasUncoveredLiveAir));
                 prodHashCombine(h, bitMaskHash(k.combatBoardMask));
                 prodHashCombine(h, static_cast<std::size_t>(k.effSacrificialBodies));
                 prodHashCombine(h, static_cast<std::size_t>(k.effScreenWallBodies));
@@ -520,6 +524,7 @@ namespace Coordinator
                 return a.siteIdx == b.siteIdx && a.tmplIdx == b.tmplIdx && a.spawnTurn == b.spawnTurn &&
                     a.indirectScreened == b.indirectScreened &&
                     a.hasDirectParity == b.hasDirectParity &&
+                    a.hasUncoveredLiveAir == b.hasUncoveredLiveAir &&
                     bitMaskEqual(a.combatBoardMask, b.combatBoardMask) &&
                     a.effSacrificialBodies == b.effSacrificialBodies &&
                     a.effScreenWallBodies == b.effScreenWallBodies &&
@@ -635,6 +640,7 @@ namespace Coordinator
             std::int32_t spawnTurn{0};
             std::int32_t effDirectVehicles{0};
             bool hasCombatBoard{false};
+            bool hasUncoveredLiveAir{false};
             friend bool operator==(const BaseT1Key &, const BaseT1Key &) = default;
         };
         struct BaseT1KeyHash
@@ -645,6 +651,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.effDirectVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasCombatBoard));
+                prodHashCombine(h, static_cast<std::size_t>(k.hasUncoveredLiveAir));
                 return h;
             }
         };
@@ -1105,6 +1112,7 @@ namespace Coordinator
             std::int32_t bestTurnsScreened{UNIFIED_PROD_UNREACHABLE_TURNS};
             std::int32_t bestTurnsUnscreened{UNIFIED_PROD_UNREACHABLE_TURNS};
             std::vector<std::size_t> occupyingEnemies;
+            std::int32_t propIdx{-1};
         };
 
         struct ScreenThreatStep
@@ -1939,6 +1947,7 @@ namespace Coordinator
         {
             return m.enemyRemainingShare(enemy, coveredFrac);
         }
+        static ProductionModelInput buildMirroredEnemyInput(const ProductionModelInput & src);
         static std::int32_t effectiveDirectVehicles(const UnifiedProductionModel & m)
         {
             return m.effectiveDirectVehicles();
@@ -2169,6 +2178,7 @@ namespace Coordinator
             MilliFunds growthBudget{0};
             std::int32_t incWaves{1};
             const std::vector<double> & baseCoverage;
+            const std::vector<double> & futureCoverage;
             const std::vector<std::int32_t> & baseClaimed;
             const std::vector<std::int32_t> & futureClaimed;
             MilliFunds baselineLive{0};
@@ -2185,6 +2195,12 @@ namespace Coordinator
                                                    MilliFunds budget,
                                                    const std::vector<double> & cov,
                                                    const std::vector<std::int32_t> & claims);
+        static MilliFunds evaluateSitesMultiWavePerWaveSurplus(const UnifiedProductionModel & m,
+                                                               std::span<const int> sites,
+                                                               MilliFunds waveBudget,
+                                                               std::int32_t maxWaves,
+                                                               const std::vector<double> & cov,
+                                                               const std::vector<std::int32_t> & claims);
         static void evaluateSingleSiteCaptureSurplus(const UnifiedProductionModel & m, int si,
                                                      const SiteCaptureSurplusContext & ctx);
 
@@ -2192,6 +2208,20 @@ namespace Coordinator
         static UnifiedProductionModel::GreedyScalarSnapshot snapshotScalars(const UnifiedProductionModel::GreedyTurnOutcome & s)
         {
             return UnifiedProductionModel::snapshotScalars(s);
+        }
+        static std::array<MilliFunds, 6> debugWave1Breakdown(
+            const UnifiedProductionModel & m, std::span<const int> sites,
+            const UnifiedProductionModel::GreedyTurnOutcome & state)
+        {
+            const MilliFunds w1Funds = std::max<MilliFunds>(
+                0, state.remainingFunds + m.scheduledIncomeForWave(1, state.claims) - m.m_input.nextTurnRepairBill);
+            const auto ss = m.searchStateFromOutcome(state);
+            const auto out = m.evaluateSingleTurnGreedy(sites, w1Funds, 1, ss, sites.size() <= 2, true, false, true);
+            const MilliFunds lp2 = m.evaluateWaveCarryoverLp(sites, out, 2, true);
+            return {out.utility, lp2, out.remainingFunds,
+                    static_cast<MilliFunds>(out.directVehicles - state.directVehicles),
+                    static_cast<MilliFunds>(out.indirectCount - state.indirectCount),
+                    static_cast<MilliFunds>(out.capperCount - state.capperCount)};
         }
     };
 

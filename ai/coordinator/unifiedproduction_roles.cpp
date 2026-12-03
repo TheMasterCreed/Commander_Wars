@@ -925,7 +925,7 @@ namespace Coordinator
                 if (remaining <= 0.0 || enemy.hp <= 0.0 || enemy.replacementCost <= 0)
                     continue;
                 const double baseDmg = eLeg.enemyIdx < pTmpl.baseDamageVsEnemy.size()
-                    ? pTmpl.baseDamageVsEnemy[eLeg.enemyIdx] : -1.0;
+                    ? pTmpl.baseDamageVsEnemy[eLeg.enemyIdx] : UNIFIED_PROD_UNCOMPUTED_DAMAGE;
                 if (baseDmg <= 0.0)
                     continue;
                 const double retDmg = eLeg.enemyIdx < pTmpl.returnDamageFromEnemy.size()
@@ -2946,13 +2946,15 @@ namespace Coordinator
                 const bool overmatchFrontHit = frontCapDirty &&
                     siteIdx >= 0 && sIdx < snap.siteHasOvermatchFront.size() &&
                     snap.siteHasOvermatchFront[sIdx] != 0;
+                const bool zoneClaimsDirty = dirty.claimsChanged && isIndirect &&
+                    stKey < snap.indirectZoneTargets.size() && !snap.indirectZoneTargets[stKey].empty();
                 if (isIndirect)
                 {
                     if (dirty.covOrStopChangedMask.intersects(dyn.activeCovMaskUnion[turnBkt]) ||
                         dirty.directCapChanged || dirty.directVehChanged ||
                         dirty.screensChanged || dirty.indirectChanged ||
                         (isNaval && dirty.navalChanged) || aaHit || antiSubHit || antiStealthHit ||
-                        guardUnlockClaimsDirty || overmatchFrontHit)
+                        guardUnlockClaimsDirty || zoneClaimsDirty || overmatchFrontHit)
                     {
                         dirtyMask |= CachedTemplateScore::VALID_CBT;
                     }
