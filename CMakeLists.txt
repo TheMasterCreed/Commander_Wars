@@ -369,6 +369,11 @@ if (BUILD_TESTING)
         ai/coordinator/unifiedthreadpool.cpp
         ai/coordinator/unifiedproduction.cpp
         ai/coordinator/unifiedteamvalue.cpp
+        ai/coordinator/unifiedteamvalue_paths.cpp
+        ai/coordinator/unifiedteamvalue_combat.cpp
+        ai/coordinator/unifiedteamvalue_forward.cpp
+        ai/coordinator/unifiedteamvalue_stock.cpp
+        ai/coordinator/unifiedteamvalue_transport.cpp
         ai/coordinator/unifiedteamsearch.cpp
         ai/coordinator/unifiedteamsearch_descent.cpp
         ai/coordinator/unifiedteamsearch_vacate.cpp
