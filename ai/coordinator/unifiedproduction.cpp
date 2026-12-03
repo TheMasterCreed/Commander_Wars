@@ -581,8 +581,14 @@ namespace Coordinator
         std::unique_lock<std::shared_mutex> cacheLock;
         if (m_marginalCacheMutex)
             cacheLock = std::unique_lock<std::shared_mutex>(*m_marginalCacheMutex);
-        if (!valid() || !m_fast || next.horizonTurns > m_input.horizonTurns)
+        if (!valid() || !m_fast || next.horizonTurns > m_input.horizonTurns ||
+            next.enemies.size() != m_fast->enemyCount ||
+            next.properties.size() != m_input.properties.size() ||
+            next.sites.size() != m_fast->siteCount ||
+            next.templates.size() != m_fast->tmplCount)
+        {
             return UnifiedProductionModel(std::move(next));
+        }
         UnifiedProductionModel out;
         out.m_input = std::move(next);
         if (!out.valid())

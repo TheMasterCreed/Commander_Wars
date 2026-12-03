@@ -2717,12 +2717,12 @@ namespace Coordinator
         next.friendlyNavalIndirectCount = state.naval.indirectCount;
         next.friendlyAntiSubCapital = state.naval.antiSubCapital;
         next.friendlyStealthCapital = state.naval.stealthCapital;
-        for (std::size_t i = 0; i < state.coverage.size(); ++i)
+        for (std::size_t i = 0; i < state.coverage.size() && i < next.enemies.size(); ++i)
             next.enemies[i].initialFriendlyCoverage = state.coverage[i];
         const std::int32_t prevH = std::max<std::int32_t>(1, m_input.horizonTurns);
         if (advanceWaveHorizon)
             next.horizonTurns = std::max<std::int32_t>(1, std::min<std::int32_t>(next.horizonTurns, prevH - 1));
-        for (std::size_t i = 0; i < state.claims.size(); ++i)
+        for (std::size_t i = 0; i < state.claims.size() && i < next.properties.size(); ++i)
         {
             if (!advanceWaveHorizon)
             {

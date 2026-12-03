@@ -470,7 +470,7 @@ namespace Coordinator
             ProductionPlan ePlan1;
             const MilliFunds eWave1Budget = std::max<MilliFunds>(0, ePlan0.remainingFunds + eIncome - eInp.nextTurnRepairBill);
             {
-                ProductionModelInput curEInp = eInp;
+                ProductionModelInput curEInp = eModel0.input();
                 const UnifiedProductionModel * curModelPtr = &eModel0;
                 std::optional<UnifiedProductionModel> rollingModel;
                 ProductionPlan prevPlan = ePlan0;
@@ -478,7 +478,7 @@ namespace Coordinator
                 std::int32_t rolledUpTo = 0;
                 for (std::int32_t tau = 1; tau < eRollH - 1; ++tau)
                 {
-                    const MilliFunds repairTau = curModelPtr->m_input.nextTurnRepairBill;
+                    const MilliFunds repairTau = curModelPtr->input().nextTurnRepairBill;
                     curEInp.horizonTurns = std::max<std::int32_t>(2, eRollH - tau);
                     curEInp.computeOwnSiteSurpluses = false;
                     curModelPtr->carryPurchasesForward(curEInp, prevPlan, true);
