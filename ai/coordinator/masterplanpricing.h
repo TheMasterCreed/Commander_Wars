@@ -76,9 +76,7 @@ namespace Coordinator
         MasterPlanPricingStatus status{MasterPlanPricingStatus::Unavailable};
         MilliFunds ceiling{0};
         MasterFuturePricing pricing;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         std::vector<std::int32_t> choicePositions;
-#endif
         std::vector<MilliFunds> actorMaxima;
         std::vector<std::int32_t> nodeDemand;
     };
@@ -99,11 +97,9 @@ namespace Coordinator
         std::int64_t skippedResponses{0};
         std::int64_t tieSwitches{0};
         std::int64_t laterSwitches{0};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         std::int64_t skipViolations{0};
         std::int64_t laterEntries{0};
         std::int32_t laterDeepestRank{0};
-#endif
         std::int64_t states{0};
         std::int64_t pickSearchWork{0};
         std::int64_t polishSearchWork{0};
@@ -126,7 +122,6 @@ namespace Coordinator
         MasterPlanWitness witness;
         std::int32_t rounds{0};
         bool stoppedOnTarget{false};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         MilliFunds ceiling{0};
         std::optional<MilliFunds> floor;
         std::int64_t pricingWork{0};
@@ -134,32 +129,25 @@ namespace Coordinator
         std::int64_t preparationWork{0};
         std::int64_t witnessWork{0};
         MasterPlanWitnessStats witnessStats;
-#endif
     };
 
     struct MasterPlanPolishResult
     {
         MasterPlanPricingStatus status{MasterPlanPricingStatus::Unavailable};
         MasterPlanWitness witness;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         MasterPlanWitnessStats witnessStats;
-#endif
     };
 
     enum class MasterPlanSearchMode : std::int8_t
     {
         Pruned,
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         Exhaustive,
-#endif
     };
 
     struct MasterPlanWitnessOptions
     {
         MasterPlanSearchMode mode{MasterPlanSearchMode::Pruned};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         bool auditSkips{false};
-#endif
     };
 
     void removeCapturedNode(SequentialRow & row, std::int32_t node);

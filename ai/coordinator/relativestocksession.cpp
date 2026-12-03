@@ -177,9 +177,7 @@ namespace Coordinator
     RelativeStockRefinedTerm JointPlanStockValuer::RelativeSession::refineOur(
         const ContinuationKey & key, std::int64_t stateCap)
     {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         m_owner.m_diagnosticLastWarmStart.reset();
-#endif
         RelativeStockRefinedTerm result;
         CheapInitialPrice initial;
         if (!m_owner.livePairSwapIntervals() || !m_owner.priceCheap(key, initial))
@@ -217,9 +215,7 @@ namespace Coordinator
     RelativeStockRefinedTerm JointPlanStockValuer::RelativeSession::refineEnemy(
         const std::vector<std::int32_t> & capturedColumns, std::int64_t stateCap)
     {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         m_owner.m_diagnosticLastWarmStart.reset();
-#endif
         RelativeStockRefinedTerm result;
         auto* enemy = m_owner.m_continuationStore.enemyFor(capturedColumns);
         if (!m_owner.livePairSwapIntervals() || enemy == nullptr)

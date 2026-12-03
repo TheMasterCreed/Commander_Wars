@@ -182,17 +182,10 @@ namespace
         return order;
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
     bool auditing(const MasterPlanWitnessOptions & options)
     {
         return options.auditSkips;
     }
-#else
-    constexpr bool auditing(const MasterPlanWitnessOptions &)
-    {
-        return false;
-    }
-#endif
 
     enum class ResourcePolicy : std::int8_t
     {
@@ -237,9 +230,7 @@ namespace
         result.status = MasterPlanPricingStatus::Unavailable;
         result.ceiling = 0;
         result.actorMaxima.clear();
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         result.choicePositions.clear();
-#endif
         meter.priceFutureInto(model.catalog, prices, pPreparation, result.pricing);
         const auto & pricing = result.pricing;
         if (pricing.status != MasterFutureStatus::Valid)
@@ -261,9 +252,7 @@ namespace
             return;
         }
         result.actorMaxima.reserve(model.actors.size());
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         result.choicePositions.reserve(model.actors.size());
-#endif
         for (const auto & actor : model.actors)
         {
             if (!meter.charge(actor.candidates.size(), RefinementWork::MasterDualOptimization))
@@ -307,9 +296,7 @@ namespace
             {
                 ++result.nodeDemand[static_cast<std::size_t>(chosen.capturedNode)];
             }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             result.choicePositions.push_back(static_cast<std::int32_t>(best));
-#endif
             result.actorMaxima.push_back(bestValue);
         }
         result.ceiling = ceiling;
@@ -897,21 +884,17 @@ namespace
             {
                 return false;
             }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             ++context.stats.laterEntries;
-#endif
             return true;
         });
         if (!read)
         {
             return std::nullopt;
         }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         if (read->state == SequentialLaterKeyState::FirstPositive)
         {
             context.stats.laterDeepestRank = std::max(context.stats.laterDeepestRank, read->examined);
         }
-#endif
         return read;
     }
 
@@ -1234,12 +1217,10 @@ namespace
                 {
                     return false;
                 }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                 if (skipped && outcome == PolishOutcome::Improved)
                 {
                     ++context.stats.skipViolations;
                 }
-#endif
                 if (outcome == PolishOutcome::Improved)
                 {
                     ++version;
@@ -1440,11 +1421,9 @@ namespace
               m_limits(limits),
               m_options(options),
               m_meter(ledger, limits.maximumWork),
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
               m_ledger(ledger),
               m_pricingStart(granted(RefinementWork::MasterDualOptimization)),
               m_witnessStart(granted(RefinementWork::MasterWitness)),
-#endif
               m_prices(model.catalog.columns.size(), 0)
         {
             std::copy(seed.begin(), seed.end(), m_prices.begin());
@@ -1453,9 +1432,7 @@ namespace
         MasterPlanPricingResult run()
         {
             m_preparation = m_meter.prepareFuture(m_model.catalog);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             m_result.preparationWork = granted(RefinementWork::MasterDualOptimization) - m_pricingStart;
-#endif
             if (m_preparation.status != MasterFutureStatus::Valid)
             {
                 return finish(unpricedStatus(m_preparation.status, m_meter));
@@ -1592,35 +1569,29 @@ namespace
 
         MasterPlanPricingResult finish(MasterPlanPricingStatus status)
         {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             m_result.pricingWork = granted(RefinementWork::MasterDualOptimization) - m_pricingStart;
             m_result.witnessWork = granted(RefinementWork::MasterWitness) - m_witnessStart;
             m_result.ceiling = m_bestCeiling.value_or(0);
             m_result.floor = m_floor;
             m_result.witnessStats = m_stats;
-#endif
             m_result.status = status == MasterPlanPricingStatus::LimitReached && !m_bestCeiling
                 ? MasterPlanPricingStatus::Unavailable : status;
             return m_result;
         }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         std::int64_t granted(RefinementWork work) const
         {
             return m_ledger.stats().grantedByWork[static_cast<std::size_t>(work)];
         }
-#endif
 
         const MasterPlanPricingModel & m_model;
         const MasterPlanPricingLimits & m_limits;
         MasterPlanWitnessOptions m_options;
         WorkMeter m_meter;
         MasterFuturePreparation m_preparation;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         const RefinementLedger & m_ledger;
         std::int64_t m_pricingStart{0};
         std::int64_t m_witnessStart{0};
-#endif
         std::vector<MilliFunds> m_prices;
         MasterPlanPricingResult m_result;
         MasterPlanCeiling m_scratchCeiling;
@@ -1822,9 +1793,7 @@ namespace Coordinator
         result.witness = collectWitness(model, seats);
         result.status =
             result.witness.valid ? MasterPlanPricingStatus::Valid : MasterPlanPricingStatus::ArithmeticFailure;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         result.witnessStats = stats;
-#endif
         return result;
     }
 

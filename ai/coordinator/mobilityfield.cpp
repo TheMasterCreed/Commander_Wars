@@ -608,7 +608,6 @@ namespace Coordinator
         return pLabel == nullptr ? UNREACHABLE : pLabel->cost;
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
     std::int64_t ActivationField::settledTiles(std::int32_t activationLimit) const
     {
         std::int64_t settled = 0;
@@ -623,7 +622,6 @@ namespace Coordinator
         }
         return settled;
     }
-#endif
 
     ActivationField::ActivationLabel ActivationField::enteredLabel(const ActivationLabel & from, std::int32_t cost,
                                                                      std::int32_t movementPoints)

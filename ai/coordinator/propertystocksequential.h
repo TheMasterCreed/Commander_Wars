@@ -356,7 +356,6 @@ namespace Coordinator
             virtual void store(std::int32_t rowIndex,
                                std::span<const RowOption> options,
                                std::int64_t statesSpent) = 0;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             virtual bool onceCharge(
                 std::int32_t,
                 std::int64_t statesSpent,
@@ -368,7 +367,6 @@ namespace Coordinator
             virtual void recordCharge(std::int32_t)
             {
             }
-#endif
         };
 
         void recordOption(RowOptionMap & options,
@@ -434,7 +432,6 @@ namespace Coordinator
         return WITNESS_PASSES * (rows + nodes + 1);
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
     struct SequentialRowPhaseAudit
     {
         std::int32_t row{NO_STOCK_ROW};
@@ -452,7 +449,6 @@ namespace Coordinator
         std::int32_t row{NO_STOCK_ROW};
         std::vector<SequentialDetail::RowOption> options;
     };
-#endif
 
     struct SequentialTierResult
     {
@@ -467,7 +463,6 @@ namespace Coordinator
         std::int64_t rowsSearched{0};
         std::int64_t cacheHits{0};
         std::int64_t cacheFallbacks{0};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         std::int64_t rowCacheLookups{0};
         std::int64_t rowCacheQuotedStates{0};
         std::int64_t rowCacheChargedStates{0};
@@ -479,12 +474,10 @@ namespace Coordinator
         std::int64_t packingIncumbentImprovements{0};
         std::int64_t unexploredPackingBranches{0};
         MilliFunds maximumUnexploredPackingBound{0};
-#endif
         bool continuationSeen{false};
         bool certificate{false};
         bool searchCompleted{false};
         bool warmStartAccepted{false};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         bool warmStartSelected{false};
         bool rowOptionDomainsComplete{false};
         bool packingAttempted{false};
@@ -492,7 +485,6 @@ namespace Coordinator
         std::vector<SequentialRowPhaseAudit> rowPhases;
         std::vector<PropertyStockColumn> nodeColumns;
         std::vector<SequentialRowCatalogAudit> rowCatalogs;
-#endif
         std::vector<SequentialRowWitness> witness;
     };
 
@@ -684,13 +676,11 @@ namespace Coordinator
             std::vector<const RowOption*>* pCurrentChoices{nullptr};
             std::vector<const RowOption*>* pBestChoices{nullptr};
             IncumbentWitnessSource witnessSource{IncumbentWitnessSource::Untracked};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             std::int64_t leaves{0};
             std::int64_t prunes{0};
             std::int64_t incumbentImprovements{0};
             std::int64_t unexploredBranches{0};
             MilliFunds maximumUnexploredBound{0};
-#endif
             bool exact{false};
         };
 
@@ -719,27 +709,21 @@ namespace Coordinator
             }
             if (pack.pBudget->truncated)
             {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                 ++pack.unexploredBranches;
                 pack.maximumUnexploredBound =
                     std::max(pack.maximumUnexploredBound,
                              value + pack.suffixBound[depth]);
-#endif
                 return;
             }
             if (depth == pack.rows.size())
             {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                 ++pack.leaves;
-#endif
                 if (canImproveOrWitness(pack, value))
                 {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                     if (value > pack.incumbent)
                     {
                         ++pack.incumbentImprovements;
                     }
-#endif
                     pack.incumbent = value;
                     if (pack.pCurrentChoices != nullptr)
                     {
@@ -755,9 +739,7 @@ namespace Coordinator
             }
             if (!canImproveOrWitness(pack, value + pack.suffixBound[depth]))
             {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                 ++pack.prunes;
-#endif
                 return;
             }
             if constexpr (CompatibleRows)
@@ -781,11 +763,9 @@ namespace Coordinator
                     }
                     if (pack.pBudget->truncated)
                     {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                         ++pack.unexploredBranches;
                         pack.maximumUnexploredBound = std::max(
                             pack.maximumUnexploredBound, value + pack.suffixBound[depth]);
-#endif
                         return;
                     }
                 }
@@ -795,9 +775,7 @@ namespace Coordinator
                     {
                         audit->count(audit->compatibleBoundPrunes);
                     }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                     ++pack.prunes;
-#endif
                     return;
                 }
             }
@@ -817,9 +795,7 @@ namespace Coordinator
                     {
                         audit->count(audit->boundRejectedOptions);
                     }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                     ++pack.prunes;
-#endif
                     break;
                 }
                 bool free = true;
@@ -849,14 +825,12 @@ namespace Coordinator
                     {
                         audit->count(audit->refusedOptions);
                     }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                     ++pack.unexploredBranches;
                     pack.maximumUnexploredBound =
                         std::max(
                             pack.maximumUnexploredBound,
                             value + option.value +
                                 pack.suffixBound[depth + 1]);
-#endif
                     return;
                 }
                 if constexpr (CountOperations)

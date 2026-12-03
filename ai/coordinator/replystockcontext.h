@@ -138,9 +138,7 @@ namespace Coordinator
         std::int64_t buildWork{0};
         std::int64_t builds{0};
         MasterPlanPricingLimits limits;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         std::int64_t preparationWork{0};
-#endif
     };
 
     struct ReplyStockTune
@@ -156,12 +154,10 @@ namespace Coordinator
         ReplyStockFloorSource floorSource{ReplyStockFloorSource::None};
         ReplyStockTuneLimits limits;
         std::int64_t tunerWork{0};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         std::int64_t tunerPricingWork{0};
         std::int64_t tunerPreparationWork{0};
         std::int64_t tunerWitnessWork{0};
         MasterPlanWitnessStats witnessStats;
-#endif
         std::int64_t work{0};
     };
 

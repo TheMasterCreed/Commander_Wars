@@ -515,14 +515,12 @@ namespace Coordinator
         result.floorValue = floorValue;
         result.relaxedValue = floorValue;
         result.bookedValue = floorValue;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         if (captureWitness && auditMode == SequentialTierAuditMode::Full)
         {
             result.nodeColumns.assign(instance.nodeColumns.begin(),
                                       instance.nodeColumns.end());
             result.rowCatalogs.reserve(instance.rows.size());
         }
-#endif
         const std::int32_t nodeCount = instance.nodeCount();
         const std::int32_t rowCount =
             static_cast<std::int32_t>(instance.rows.size());
@@ -594,9 +592,7 @@ namespace Coordinator
                 instance, pWarmStart->witness, pWarmStart->value);
             if (result.warmStartAccepted && (pWarmStart->value == result.relaxedValue || stateCap <= 0))
             {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                 result.warmStartSelected = true;
-#endif
                 result.certificate = pWarmStart->value == result.relaxedValue;
                 result.bookedValue = pWarmStart->value;
                 result.witness.assign(pWarmStart->witness.begin(), pWarmStart->witness.end());
@@ -813,16 +809,13 @@ namespace Coordinator
         std::vector<std::vector<RowOption>> ownedOptions;
         ownedOptions.reserve(static_cast<std::size_t>(rowCount));
         std::vector<PackedRow> packedRows;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         if (auditMode == SequentialTierAuditMode::Full)
         {
             result.rowPhases.reserve(static_cast<std::size_t>(rowCount));
         }
         result.rowOptionDomainsComplete = true;
-#endif
         for (std::int32_t rowIndex = 0; rowIndex < rowCount; ++rowIndex)
         {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             SequentialRowPhaseAudit phase{
                 .row = rowIndex,
                 .cacheLookup = pRowSource != nullptr,
@@ -831,27 +824,22 @@ namespace Coordinator
             {
                 ++result.rowCacheLookups;
             }
-#endif
             std::span<const RowOption> options;
             std::int64_t cachedCost = 0;
             const bool cached =
                 pRowSource != nullptr &&
                 pRowSource->lookup(rowIndex, options, cachedCost);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             phase.cacheQuotedStates = cached ? cachedCost : 0;
             result.rowCacheQuotedStates += phase.cacheQuotedStates;
-#endif
             if (cached && budget.states + cachedCost < budget.stateCap)
             {
                 budget.states += cachedCost;
                 ++result.cacheHits;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                 phase.cacheHit = true;
                 phase.cacheChargedStates = cachedCost;
                 phase.complete = true;
                 result.rowCacheChargedStates += cachedCost;
                 pRowSource->recordCharge(rowIndex);
-#endif
             }
             else
             {
@@ -867,7 +855,6 @@ namespace Coordinator
                     budget,
                     result.itinerariesEnumerated));
                 options = std::span<const RowOption>(ownedOptions.back());
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
                 phase.constructionStates =
                     budget.states - statesBefore;
                 result.rowConstructionStates +=
@@ -883,18 +870,7 @@ namespace Coordinator
                     }
                     pRowSource->recordCharge(rowIndex);
                 }
-#else
-                if (!cached && pRowSource != nullptr &&
-                    !budget.truncated)
-                {
-                    pRowSource->store(
-                        rowIndex,
-                        options,
-                        budget.states - statesBefore);
-                }
-#endif
             }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             phase.uniqueOptions =
                 static_cast<std::int64_t>(options.size());
             result.totalUniqueRowOptions += phase.uniqueOptions;
@@ -913,7 +889,6 @@ namespace Coordinator
                             options.begin(), options.end()),
                     });
             }
-#endif
             if (options.empty())
             {
                 continue;
@@ -960,9 +935,7 @@ namespace Coordinator
         }
         if (result.warmStartAccepted && canImproveOrWitness(pack, pWarmStart->value))
         {
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
             result.warmStartSelected = true;
-#endif
             pack.incumbent = pWarmStart->value;
             pack.witnessSource = IncumbentWitnessSource::WarmStart;
         }
@@ -975,10 +948,8 @@ namespace Coordinator
             pack.pCurrentChoices = &*currentChoices;
             pack.pBestChoices = &*bestChoices;
         }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         const std::int64_t statesBeforePacking = budget.states;
         result.packingAttempted = true;
-#endif
         if (packingPolicy == SequentialPackingPolicy::CompatibleRows)
         {
             if (pCostAudit != nullptr && pCostAudit->countOperations)
@@ -1001,7 +972,6 @@ namespace Coordinator
         packingTiming.finish();
         CostAuditScope witnessTiming(pCostAudit, &SequentialCostAudit::finalWitnessNanos);
         result.searchStates = budget.states;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         result.packingStates =
             budget.states - statesBeforePacking;
         result.packingLeaves = pack.leaves;
@@ -1014,7 +984,6 @@ namespace Coordinator
             pack.maximumUnexploredBound;
         result.packingResidualUpperValid =
             result.rowOptionDomainsComplete;
-#endif
         result.searchCompleted = pack.exact || !budget.truncated;
         result.searchValue = pack.incumbent;
         result.certificate = pack.exact;

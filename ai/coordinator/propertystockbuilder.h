@@ -5,9 +5,7 @@
 #include <map>
 #include <memory>
 #include <optional>
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
 #include <set>
-#endif
 #include <span>
 #include <vector>
 
@@ -19,9 +17,6 @@
 #include "ai/coordinator/propertystocksequential.h"
 #include "ai/coordinator/refinementledger.h"
 #include "ai/coordinator/relativestocksession.h"
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-#include "ai/coordinator/sequentialthreshold.h"
-#endif
 
 class GameMap;
 
@@ -122,7 +117,6 @@ namespace Coordinator
         }
     };
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
     struct DiagnosticWarmStart
     {
         std::size_t witnesses{0};
@@ -138,17 +132,6 @@ namespace Coordinator
         bool selected{false};
         bool witnessReplays{false};
     };
-
-    struct DiagnosticSequentialThresholdProof
-    {
-        SequentialThresholdResult proof;
-        std::int64_t tariff{0};
-        std::int64_t stateCap{0};
-        std::int64_t workUsed{0};
-        bool witnessReplays{false};
-        bool valid{false};
-    };
-#endif
 
     class JointPlanStockValuer final : public PlanStockValuer
     {
@@ -181,7 +164,6 @@ namespace Coordinator
             RefinementLedger & ledger);
         bool prepareMasterContinuationPricing(ContinuationPricingCatalog catalog, RefinementLedger & ledger,
                                               MasterAssignmentProfile* profile = nullptr);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         bool prepareDiagnosticContinuationPricing(
             ContinuationPricingCatalog catalog, RefinementLedger & ledger, std::int64_t diagnosticWorkLimit);
         const SequentialTierResult* diagnosticLastOurRefinement() const
@@ -197,14 +179,6 @@ namespace Coordinator
         {
             return warmStartTariff(witnesses, keyWidth, rows, columns);
         }
-        DiagnosticSequentialThresholdProof
-        diagnosticProveOurBelow(
-            const ContinuationKey & key,
-            MilliFunds threshold,
-            std::int64_t maximumWork,
-            SequentialCacheAccounting cacheAccounting,
-            SequentialThresholdOptions options = {});
-#endif
 
     private:
         friend class MasterAssignmentStockContext;
@@ -504,7 +478,6 @@ namespace Coordinator
         mutable std::map<std::vector<std::int64_t>,
                          SequentialDetail::CachedRowEnumeration>
             m_rowOptionCache;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         void recordWarmStart(std::size_t witnesses, std::size_t keyWidth, std::size_t rows, std::size_t columns,
                              const std::optional<SequentialWarmStart> & seed,
                              const SequentialTierResult & tier, bool witnessReplays);
@@ -512,7 +485,6 @@ namespace Coordinator
         mutable std::set<std::vector<std::int64_t>>
             m_rowOptionPaidKeys;
         std::optional<SequentialTierResult> m_diagnosticLastOurRefinement;
-#endif
         std::unique_ptr<PropertyStockField> m_pricingField;
         std::optional<RelativeSession> m_relativeSession;
         CheapPricingModel m_cheapModel;

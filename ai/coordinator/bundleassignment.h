@@ -25,9 +25,7 @@
 #include "ai/coordinator/replypredictionmode.h"
 #include "ai/coordinator/turnplan.h"
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
 class ArenaRelativeStockSupportAudit;
-#endif
 
 namespace Coordinator
 {

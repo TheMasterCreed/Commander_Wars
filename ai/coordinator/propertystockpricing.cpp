@@ -2507,9 +2507,7 @@ namespace Coordinator
         {
             return ReplyStockStatus::ArithmeticFailure;
         }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         result.preparationWork = *preparation;
-#endif
         result.evaluationWork = *evaluation;
         result.pricingWork = *pricing;
         result.buildWork = *build;
@@ -2567,12 +2565,10 @@ namespace Coordinator
         result.rounds = tuned.rounds;
         result.stoppedOnTarget = tuned.stoppedOnTarget;
         result.tunerWork = ledger.stats().granted;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         result.tunerPricingWork = tuned.pricingWork;
         result.tunerPreparationWork = tuned.preparationWork;
         result.tunerWitnessWork = tuned.witnessWork;
         result.witnessStats = tuned.witnessStats;
-#endif
         if (!m_meter.consume(result.tunerWork, REPLY_STOCK_WORK))
         {
             return ReplyStockStatus::LimitReached;

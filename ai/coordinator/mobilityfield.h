@@ -333,10 +333,8 @@ namespace Coordinator
         // Summed entry cost of the very route this arrival was credited to, not the cheapest route.
         std::int32_t routeCost(std::int32_t x, std::int32_t y) const;
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         // Tiles the last build settled whose label a build with this limit would also have settled.
         std::int64_t settledTiles(std::int32_t activationLimit) const;
-#endif
 
     private:
         struct ActivationLabel

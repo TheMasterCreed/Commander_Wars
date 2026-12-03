@@ -4,9 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
 #include <optional>
-#endif
 #include <span>
 #include <vector>
 
@@ -233,7 +231,6 @@ namespace Coordinator
         return result;
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
     inline std::optional<MilliFunds>
     commonEnemySequentialThreshold(
         const RelativeStockQuote & incumbent,
@@ -265,7 +262,6 @@ namespace Coordinator
         }
         return threshold;
     }
-#endif
 
     inline bool relativeStockUpperFirst(
         const RelativeStockComparison & left, std::span<const std::int32_t> leftTuple,

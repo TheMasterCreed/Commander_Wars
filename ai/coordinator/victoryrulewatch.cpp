@@ -449,7 +449,9 @@ namespace Coordinator
                 continue;
             if (pawn.tile == watch.home)
                 watch.standing = i;
-            if (std::abs(pawn.tile.x - watch.home.x) + std::abs(pawn.tile.y - watch.home.y) > 2 * pawn.movement)
+            const auto & grid = terrain.grids[static_cast<std::size_t>(pawn.grid)];
+            if (!grid.hasZeroCost() &&
+                std::abs(pawn.tile.x - watch.home.x) + std::abs(pawn.tile.y - watch.home.y) > 2 * pawn.movement)
                 continue;
             watch.approaching.insert(i);
         }

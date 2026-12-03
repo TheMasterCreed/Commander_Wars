@@ -27,6 +27,7 @@
 #include "coreengine/settings.h"
 #include "game/building.h"
 #include "game/gameaction.h"
+#include "game/gameanimation/gameanimationfactory.h"
 #include "game/gamemap.h"
 #include "game/gamerules.h"
 #include "game/player.h"
@@ -40,59 +41,56 @@ namespace Coordinator
     namespace
     {
         constexpr qint32 OFF_MAP_PROBE_COORD = -10;
-        constexpr qint32 DEFAULT_BUILDING_REPAIR_STEPS = 2;
+        constexpr float PROBE_DAMAGED_HP = 1.0F;
+        constexpr qint32 PROBE_OWNER_FUNDS = 1000000;
         constexpr QLatin1String SUPPORT_ACTION_PREFIX("ACTION_SUPPORT");
 
-        qint32 probeBuildingBaseRepairSteps(GameMap & map, const QString & bldId, std::map<QString, qint32> & cache)
+        qint32 probeBuildingBaseRepairSteps(GameMap & map,
+                                            const QString & bldId,
+                                            const QString & sampleUnitId,
+                                            std::map<QString, qint32> & cache)
         {
-            if (bldId.isEmpty())
+            if (bldId.isEmpty() || sampleUnitId.isEmpty())
                 return 0;
             if (const auto it = cache.find(bldId); it != cache.end())
                 return it->second;
-            qint32 baseHealth = DEFAULT_BUILDING_REPAIR_STEPS;
-            if (Interpreter * pInterp = Interpreter::getInstance(); pInterp != nullptr)
+            Terrain * pSampleTerrain = map.getTerrain(0, 0);
+            if (pSampleTerrain == nullptr)
+                return 0;
+            spTerrain scratchTerrain = Terrain::createTerrain(
+                pSampleTerrain->getID(), OFF_MAP_PROBE_COORD, OFF_MAP_PROBE_COORD, QString(), &map);
+            spPlayer scratchOwner = MemoryManagement::create<Player>(&map);
+            spBuilding scratchBld = MemoryManagement::create<Building>(bldId, &map);
+            if (scratchTerrain.get() == nullptr || scratchOwner.get() == nullptr || scratchBld.get() == nullptr)
+                return 0;
+            scratchOwner->init();
+            scratchOwner->setFunds(PROBE_OWNER_FUNDS);
+            scratchBld->setOwner(scratchOwner.get());
+            scratchTerrain->setBuilding(scratchBld);
+            spUnit probe = MemoryManagement::create<Unit>(sampleUnitId, scratchOwner.get(), false, &map);
+            if (probe.get() == nullptr)
             {
-                static const QString PROBE_CODE = QStringLiteral(
-                    "(function(bId, mapObj) {"
-                    "  var bObj = Global[bId];"
-                    "  if (!bObj || typeof bObj.startOfTurn !== 'function' || typeof BUILDING === 'undefined' || typeof BUILDING.replenishUnit !== 'function') return -1;"
-                    "  var orig = BUILDING.replenishUnit;"
-                    "  var called = false;"
-                    "  var captured = 2;"
-                    "  BUILDING.replenishUnit = function(b, m, health) {"
-                    "    called = true;"
-                    "    captured = (typeof health === 'number') ? health : 2;"
-                    "  };"
-                    "  try {"
-                    "    var stub = {"
-                    "      getOwner: function() { return { getIsDefeated: function() { return false; } }; },"
-                    "      getBuildingID: function() { return bId; },"
-                    "      getTerrain: function() { return { getUnit: function() { return null; } }; },"
-                    "      setFireCount: function() {},"
-                    "      getFireCount: function() { return 0; },"
-                    "      unloadSprites: function() {},"
-                    "      getVariables: function() { return { createVariable: function() { return { readDataInt32: function() { return 0; }, readDataBool: function() { return false; }, writeDataInt32: function() {}, writeDataBool: function() {} }; } }; }"
-                    "    };"
-                    "    bObj.startOfTurn(stub, mapObj);"
-                    "  } catch (e) {"
-                    "    captured = -1;"
-                    "  } finally {"
-                    "    BUILDING.replenishUnit = orig;"
-                    "  }"
-                    "  return called ? captured : (captured < 0 ? -1 : 0);"
-                    "})");
-                const QJSValue fn = pInterp->evaluate(PROBE_CODE);
-                if (fn.isCallable())
-                {
-                    const QJSValue res = fn.call(QJSValueList({QJSValue(bldId), GameMap::getMapJsThis(&map)}));
-                    if (res.isNumber())
-                    {
-                        const qint32 probed = res.toInt();
-                        if (probed >= 0)
-                            baseHealth = probed;
-                    }
-                }
+                scratchTerrain->setBuilding(nullptr);
+                return 0;
             }
+            probe->setHp(PROBE_DAMAGED_HP);
+            probe->setHasMoved(false);
+            scratchTerrain->setUnit(probe);
+            const auto detachGuard = qScopeGuard([&]() {
+                scratchTerrain->setUnit(nullptr);
+                scratchTerrain->setBuilding(nullptr);
+            });
+            const qint32 animBefore = GameAnimationFactory::getAnimationCount();
+            const qint32 hpBefore = probe->getHpRounded();
+            scratchBld->startOfTurn();
+            for (qint32 idx = GameAnimationFactory::getAnimationCount() - 1; idx >= animBefore; --idx)
+            {
+                if (GameAnimation * pAnim = GameAnimationFactory::getAnimation(idx))
+                    GameAnimationFactory::removeAnimation(pAnim, false);
+            }
+            const qint32 totalHealed = std::max<qint32>(0, probe->getHpRounded() - hpBefore);
+            const qint32 bonus = probe->getRepairBonus(QPoint(OFF_MAP_PROBE_COORD, OFF_MAP_PROBE_COORD));
+            const qint32 baseHealth = totalHealed > 0 ? std::max<qint32>(0, totalHealed - bonus) : 0;
             cache.emplace(bldId, baseHealth);
             return baseHealth;
         }
@@ -251,7 +249,7 @@ namespace Coordinator
                 int x{0};
                 int y{0};
                 Building * site{nullptr};
-                qint32 baseSteps{0};
+                qint32 baseSteps{-1};
             };
             std::vector<RepairSite> sites;
             std::map<QString, qint32> bldRepairHealthCache;
@@ -263,11 +261,10 @@ namespace Coordinator
                     Building * pB = pT != nullptr ? pT->getBuilding() : nullptr;
                     if (pB == nullptr)
                         continue;
-                    const qint32 baseSteps = probeBuildingBaseRepairSteps(map, pB->getBuildingID(), bldRepairHealthCache);
                     const std::size_t cell = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
                                              static_cast<std::size_t>(x);
                     (*siteIdxByCell)[cell] = static_cast<std::int32_t>(sites.size());
-                    sites.push_back(RepairSite{x, y, pB, baseSteps});
+                    sites.push_back(RepairSite{x, y, pB, -1});
                 }
             }
             const std::size_t siteCount = sites.size();
@@ -280,10 +277,15 @@ namespace Coordinator
                     continue;
                 for (std::size_t sIdx = 0; sIdx < siteCount; ++sIdx)
                 {
-                    const RepairSite & site = sites[sIdx];
+                    RepairSite & site = sites[sIdx];
                     const QPoint pt(site.x, site.y);
                     if (!site.site->canRepair(source, true) || !source->canBeRepaired(pt))
                         continue;
+                    if (site.baseSteps < 0)
+                    {
+                        site.baseSteps = probeBuildingBaseRepairSteps(
+                            map, site.site->getBuildingID(), source->getUnitID(), bldRepairHealthCache);
+                    }
                     const std::size_t flat = uIdx * siteCount + sIdx;
                     (*canRepairTable)[flat] = 1;
                     if (site.baseSteps > 0)

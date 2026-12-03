@@ -100,9 +100,7 @@ namespace
                  Coordinator::SequentialDetail::CachedRowEnumeration>*
             pCache{nullptr};
         const std::vector<std::vector<std::int64_t>>* pKeys{nullptr};
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         std::set<std::vector<std::int64_t>>* pPaidKeys{nullptr};
-#endif
 
         bool lookup(
             std::int32_t rowIndex,
@@ -134,7 +132,6 @@ namespace
                 std::move(entry));
         }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         bool onceCharge(
             std::int32_t rowIndex,
             std::int64_t statesSpent,
@@ -159,7 +156,6 @@ namespace
                     (*pKeys)[static_cast<std::size_t>(rowIndex)]);
             }
         }
-#endif
     };
 
     std::vector<Coordinator::TilePoint> captureRouteBlockers(const Coordinator::BattlefieldKnowledge & knowledge)
@@ -464,7 +460,6 @@ namespace Coordinator
         return prepareContinuationPricing(std::move(catalog), ledger, LIVE_PAIR_REFINEMENT_BUDGET);
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
     bool JointPlanStockValuer::prepareDiagnosticContinuationPricing(
         ContinuationPricingCatalog catalog, RefinementLedger & ledger, std::int64_t diagnosticWorkLimit)
     {
@@ -480,7 +475,6 @@ namespace Coordinator
         }
         return prepareContinuationPricing(std::move(catalog), ledger, diagnosticWorkLimit);
     }
-#endif
 
     bool JointPlanStockValuer::prepareMasterContinuationPricing(
         ContinuationPricingCatalog catalog, RefinementLedger & ledger, MasterAssignmentProfile* profile)
@@ -608,9 +602,7 @@ namespace Coordinator
             m_pricingState = ContinuationPricingState::Failed;
             return false;
         }
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         m_rowOptionPaidKeys.clear();
-#endif
         m_preparedCatalogKey = std::move(catalogKey);
         m_pricingState = ContinuationPricingState::Prepared;
         m_pRefinementLedger = &ledger;
@@ -2363,12 +2355,10 @@ namespace Coordinator
         ValuerRowOptionSource rowSource;
         rowSource.pCache = &m_rowOptionCache;
         rowSource.pKeys = &problem.rowKeys;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         rowSource.pPaidKeys =
             m_pRefinementLedger != nullptr
                 ? &m_rowOptionPaidKeys
                 : nullptr;
-#endif
         {
             MasterProfileScope searchTiming(m_masterProfile, MasterPhase::FriendlySearch);
             solved.tier = solveSequentialPacking(
@@ -2394,82 +2384,6 @@ namespace Coordinator
         return solved;
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-    DiagnosticSequentialThresholdProof
-    JointPlanStockValuer::diagnosticProveOurBelow(
-        const ContinuationKey & key,
-        MilliFunds threshold,
-        std::int64_t maximumWork,
-        SequentialCacheAccounting cacheAccounting,
-        SequentialThresholdOptions options)
-    {
-        DiagnosticSequentialThresholdProof result;
-        result.tariff = ourRerunTariff();
-        CheapInitialPrice initial;
-        if (!livePairSwapIntervals() ||
-            !priceCheap(key, initial) ||
-            maximumWork <= result.tariff ||
-            result.tariff < 0 ||
-            m_pRefinementLedger == nullptr)
-        {
-            return result;
-        }
-        const std::int64_t available =
-            std::min(maximumWork, m_pRefinementLedger->balance());
-        if (available <= result.tariff)
-        {
-            return result;
-        }
-        result.stateCap = available - result.tariff;
-        const GrantId grant = m_pRefinementLedger->draw(
-            available, RefinementWork::SearchSlice);
-        if (grant == NO_GRANT)
-        {
-            return result;
-        }
-        const std::int64_t balanceBefore =
-            m_pRefinementLedger->balance() + available;
-        OurSequentialProblem problem =
-            buildOurSequentialProblem(planActions(key));
-        ValuerRowOptionSource rowSource;
-        rowSource.pCache = &m_rowOptionCache;
-        rowSource.pKeys = &problem.rowKeys;
-        rowSource.pPaidKeys = &m_rowOptionPaidKeys;
-        result.proof = proveSequentialBelow(
-            problem.instance,
-            problem.floorValue,
-            threshold,
-            result.stateCap,
-            &rowSource,
-            cacheAccounting,
-            options);
-        if (result.proof.workUsed < 0 ||
-            result.proof.workUsed > result.stateCap ||
-            !m_pRefinementLedger->refund(
-                grant,
-                result.stateCap - result.proof.workUsed))
-        {
-            return result;
-        }
-        result.workUsed =
-            balanceBefore - m_pRefinementLedger->balance();
-        result.witnessReplays = replaySequentialWitness(
-            problem.instance,
-            result.proof.witness,
-            result.proof.feasibleLower);
-        result.proof.witnessReplays =
-            result.proof.witnessReplays &&
-            result.witnessReplays;
-        result.valid =
-            result.proof.status !=
-                SequentialThresholdStatus::Invalid &&
-            result.witnessReplays &&
-            result.workUsed ==
-                result.tariff + result.proof.workUsed;
-        return result;
-    }
-#endif
-
     MilliFunds JointPlanStockValuer::sequentialJointStock(
         std::span<const PlanRowAction> actions) const
     {
@@ -2481,7 +2395,6 @@ namespace Coordinator
         return ours.owned + ours.tier.bookedValue - enemyBooked;
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
     void JointPlanStockValuer::recordWarmStart(
         std::size_t witnesses, std::size_t keyWidth, std::size_t rows, std::size_t columns,
         const std::optional<SequentialWarmStart> & seed, const SequentialTierResult & tier, bool witnessReplays)
@@ -2504,7 +2417,6 @@ namespace Coordinator
             m_diagnosticLastWarmStart->seedValue = seed->value;
         }
     }
-#endif
 
     bool JointPlanStockValuer::refineOur(
         ContinuationEntry & entry,
@@ -2540,7 +2452,6 @@ namespace Coordinator
                 true,
                 nullptr,
                 seed ? &*seed : nullptr);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         recordWarmStart(m_refinedOurWitnesses.size(), m_field.m_ours.rows.size(),
                         m_field.m_ours.rows.size(), m_field.m_ours.columns.size(),
                         seed, solved.tier, solved.witnessReplays);
@@ -2549,7 +2460,6 @@ namespace Coordinator
             MasterProfileScope archiveTiming(m_masterProfile, MasterPhase::TierArchiveCopy);
             m_diagnosticLastOurRefinement = solved.tier;
         }
-#endif
         const SequentialIntervalRefinement refined =
             refineSequentialInterval(entry.ours, solved.tier, solved.witnessReplays, stateCap);
         if ((seed && !solved.tier.warmStartAccepted) ||
@@ -2696,11 +2606,9 @@ namespace Coordinator
                 true,
                 nullptr,
                 seed ? &*seed : nullptr);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         recordWarmStart(m_refinedEnemyWitnesses.size(), capturedColumns.size(),
                         m_field.m_theirs.rows.size(), m_field.m_theirs.columns.size(),
                         seed, solved.tier, solved.witnessReplays);
-#endif
         const SequentialIntervalRefinement refined =
             refineSequentialInterval(enemy.bounds, solved.tier, solved.witnessReplays, stateCap);
         if ((seed && !solved.tier.warmStartAccepted) ||
