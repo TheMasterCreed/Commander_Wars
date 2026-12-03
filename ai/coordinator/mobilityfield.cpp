@@ -10,6 +10,81 @@ namespace Coordinator
 {
     namespace
     {
+        template<bool Reverse, typename PushNext>
+        void relaxGridNeighbors(const MobilityCostGrid & grid,
+                                std::int32_t w,
+                                std::int32_t h,
+                                std::vector<std::int32_t> & dist,
+                                std::int32_t curIdx,
+                                std::int32_t curDist,
+                                PushNext & pushNext)
+        {
+            const std::int32_t cx = curIdx % w;
+            const std::int32_t cy = curIdx / w;
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                const std::int32_t nx = Reverse ? (cx - step.dx) : (cx + step.dx);
+                const std::int32_t ny = Reverse ? (cy - step.dy) : (cy + step.dy);
+                if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+                {
+                    continue;
+                }
+                const std::size_t nextIdx =
+                    static_cast<std::size_t>(ny) * static_cast<std::size_t>(w) + static_cast<std::size_t>(nx);
+                const std::int32_t c = Reverse
+                    ? grid.uncheckedCost(static_cast<std::size_t>(curIdx), dir)
+                    : grid.uncheckedCost(nextIdx, dir);
+                if (c < 0)
+                {
+                    continue;
+                }
+                const std::int32_t nd = curDist + c;
+                if (nd < dist[nextIdx])
+                {
+                    dist[nextIdx] = nd;
+                    pushNext(static_cast<std::int32_t>(nextIdx), nd, c);
+                }
+            }
+        }
+
+        struct DialBucketPusher
+        {
+            std::vector<std::vector<std::int32_t>> & buckets;
+            std::size_t curBucket;
+            std::size_t numBuckets;
+            std::size_t & remaining;
+
+            void operator()(std::int32_t nextIdx, std::int32_t, std::int32_t c) const
+            {
+                std::size_t nb = curBucket + static_cast<std::size_t>(c);
+                if (nb >= numBuckets)
+                {
+                    nb -= numBuckets;
+                }
+                buckets[nb].push_back(nextIdx);
+                ++remaining;
+            }
+        };
+
+        using DistanceHeapNode = std::pair<std::int32_t, std::int32_t>;
+
+        bool compareDistanceNodeMin(const DistanceHeapNode & a, const DistanceHeapNode & b)
+        {
+            return a.first > b.first;
+        }
+
+        struct HeapDistancePusher
+        {
+            std::vector<DistanceHeapNode> & heap;
+
+            void operator()(std::int32_t nextIdx, std::int32_t nd, std::int32_t) const
+            {
+                heap.push_back({nd, nextIdx});
+                std::push_heap(heap.begin(), heap.end(), compareDistanceNodeMin);
+            }
+        };
+
         template<bool Reverse>
         void runGridDijkstra(const MobilityCostGrid & grid,
                              std::vector<std::int32_t> & dist,
@@ -17,36 +92,6 @@ namespace Coordinator
         {
             const std::int32_t w = grid.width();
             const std::int32_t h = grid.height();
-            auto relaxNeighbors = [&](std::int32_t curIdx, std::int32_t curDist, auto && pushNext) {
-                const std::int32_t cx = curIdx % w;
-                const std::int32_t cy = curIdx / w;
-                for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                {
-                    const StepVector step = entryStep(dir);
-                    const std::int32_t nx = Reverse ? (cx - step.dx) : (cx + step.dx);
-                    const std::int32_t ny = Reverse ? (cy - step.dy) : (cy + step.dy);
-                    if (nx < 0 || ny < 0 || nx >= w || ny >= h)
-                    {
-                        continue;
-                    }
-                    const std::size_t nextIdx =
-                        static_cast<std::size_t>(ny) * static_cast<std::size_t>(w) + static_cast<std::size_t>(nx);
-                    const std::int32_t c = Reverse
-                        ? grid.uncheckedCost(static_cast<std::size_t>(curIdx), dir)
-                        : grid.uncheckedCost(nextIdx, dir);
-                    if (c < 0)
-                    {
-                        continue;
-                    }
-                    const std::int32_t nd = curDist + c;
-                    if (nd < dist[nextIdx])
-                    {
-                        dist[nextIdx] = nd;
-                        pushNext(static_cast<std::int32_t>(nextIdx), nd, c);
-                    }
-                }
-            };
-
             if (grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST)
             {
                 const std::size_t numBuckets =
@@ -67,6 +112,7 @@ namespace Coordinator
                         }
                     }
                     auto & bucket = buckets[curBucket];
+                    DialBucketPusher pushDial{buckets, curBucket, numBuckets, remaining};
                     for (std::size_t head = 0; head < bucket.size(); ++head)
                     {
                         const std::int32_t curIdx = bucket[head];
@@ -75,43 +121,31 @@ namespace Coordinator
                         {
                             continue;
                         }
-                        relaxNeighbors(curIdx, curDist, [&](std::int32_t nextIdx, std::int32_t, std::int32_t c) {
-                            std::size_t nb = curBucket + static_cast<std::size_t>(c);
-                            if (nb >= numBuckets)
-                            {
-                                nb -= numBuckets;
-                            }
-                            buckets[nb].push_back(nextIdx);
-                            ++remaining;
-                        });
+                        relaxGridNeighbors<Reverse>(grid, w, h, dist, curIdx, curDist, pushDial);
                     }
                     bucket.clear();
                 }
                 return;
             }
 
-            using Node = std::pair<std::int32_t, std::int32_t>;
-            constexpr auto cmp = [](const Node & a, const Node & b) { return a.first > b.first; };
-            std::vector<Node> heap;
+            std::vector<DistanceHeapNode> heap;
             heap.reserve(seedIndices.size());
             for (const std::int32_t idx : seedIndices)
             {
                 heap.push_back({0, idx});
             }
-            std::make_heap(heap.begin(), heap.end(), cmp);
+            std::make_heap(heap.begin(), heap.end(), compareDistanceNodeMin);
+            HeapDistancePusher pushHeap{heap};
             while (!heap.empty())
             {
-                std::pop_heap(heap.begin(), heap.end(), cmp);
+                std::pop_heap(heap.begin(), heap.end(), compareDistanceNodeMin);
                 const auto [d, curIdx] = heap.back();
                 heap.pop_back();
                 if (d > dist[static_cast<std::size_t>(curIdx)])
                 {
                     continue;
                 }
-                relaxNeighbors(curIdx, d, [&](std::int32_t nextIdx, std::int32_t nd, std::int32_t) {
-                    heap.push_back({nd, nextIdx});
-                    std::push_heap(heap.begin(), heap.end(), cmp);
-                });
+                relaxGridNeighbors<Reverse>(grid, w, h, dist, curIdx, d, pushHeap);
             }
         }
     }

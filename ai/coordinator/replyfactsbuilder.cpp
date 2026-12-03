@@ -21,18 +21,6 @@ namespace
     // A counter answers an adjacent shot.
     constexpr std::int32_t COUNTER_DISTANCE = 1;
 
-    Coordinator::CaptureDamageFormula damageFormula(GameEnums::DamageFormula formula)
-    {
-        switch (formula)
-        {
-            case GameEnums::DamageFormula_AdvanceWars1_3:
-                return Coordinator::CaptureDamageFormula::AdvanceWars1To3;
-            case GameEnums::DamageFormula_AdvanceWars4:
-                break;
-        }
-        return Coordinator::CaptureDamageFormula::AdvanceWars4;
-    }
-
     bool mapHasCombatModifiers(GameMap & map, std::span<const Coordinator::PropertyFacts> properties)
     {
         for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
@@ -62,8 +50,23 @@ namespace
         }
         return false;
     }
+}
 
-    double coScaledBaseDamage(GameMap & map, Coordinator::CaptureDamageFormula formula,
+namespace Coordinator
+{
+    CaptureDamageFormula damageFormula(GameEnums::DamageFormula formula)
+    {
+        switch (formula)
+        {
+            case GameEnums::DamageFormula_AdvanceWars1_3:
+                return CaptureDamageFormula::AdvanceWars1To3;
+            case GameEnums::DamageFormula_AdvanceWars4:
+                break;
+        }
+        return CaptureDamageFormula::AdvanceWars4;
+    }
+
+    double coScaledBaseDamage(GameMap & map, CaptureDamageFormula formula,
                               Unit & attacker, QPoint atkPos, Unit & defender, QPoint defPos,
                               double rawBase, bool isDefender)
     {
@@ -82,27 +85,9 @@ namespace
             const qint32 perStar = pRules != nullptr ? pRules->getTerrainDefense() : 0;
             defBonus -= static_cast<qint32>(defender.getTerrainDefense(defPos.x(), defPos.y()) * perStar * hpMalus);
         }
-        if (offBonus == 0 && defBonus == 0)
-            return rawBase;
-        double effOff = Coordinator::NEUTRAL_OFFENSE + static_cast<double>(offBonus);
-        double effDef = Coordinator::NEUTRAL_DEFENSE + static_cast<double>(defBonus);
-        if (effDef <= 0.0)
-        {
-            effOff += effDef;
-            effDef = Coordinator::MIN_DEFENSE;
-        }
-        if (effOff <= 0.0)
-            return 0.0;
-        if (formula == Coordinator::CaptureDamageFormula::AdvanceWars4)
-            return rawBase * (effOff / effDef);
-        const double classicDef = std::max(
-            0.0, (Coordinator::CLASSIC_DEFENSE_CEILING - effDef) / Coordinator::NEUTRAL_DEFENSE);
-        return rawBase * (effOff / Coordinator::NEUTRAL_OFFENSE) * classicDef;
+        return scaleCombatDamage(formula, rawBase, offBonus, defBonus);
     }
-}
 
-namespace Coordinator
-{
     // building.js repairs and resupplies a unit on its owner's building at that owner's turn start.
     bool ownBuildingAt(GameMap & map, const TilePoint & tile, std::int32_t ownerId)
     {
@@ -242,8 +227,10 @@ namespace Coordinator
         const std::int32_t horizonTurns = m_propertyStock.horizonTurns();
         const PropertyStockColumn & column = m_propertyStock.enemyColumn(slot);
         const std::int32_t points = m_propertyStock.capturePointsToCapture();
-        shooter.captureCost = forgoneCaptureStream(column, facts.capturePoints, unit.captureRate, shooter.interruption,
-                                                   points, horizonTurns);
+        shooter.captureCost = scalePaybackToRelevanceHorizon(
+            forgoneCaptureStream(column, facts.capturePoints, unit.captureRate, shooter.interruption,
+                                 points, horizonTurns),
+            horizonTurns);
         const std::int32_t row = m_propertyStock.enemyRowOf(index);
         if (row != NO_STOCK_ROW)
         {

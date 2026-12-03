@@ -2,6 +2,286 @@
 
 namespace Coordinator
 {
+    namespace
+    {
+        constexpr std::size_t LINEAR_OCC_LIMIT = 12;
+        constexpr unsigned TILE_KEY_SHIFT = 32;
+
+        std::uint64_t packTileKey(TilePoint tile) noexcept
+        {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(tile.x)) << TILE_KEY_SHIFT) |
+                   static_cast<std::uint64_t>(static_cast<std::uint32_t>(tile.y));
+        }
+
+        template <typename K, typename V>
+        bool comparePairKeyLess(const std::pair<K, V> & lhs, const std::pair<K, V> & rhs) noexcept
+        {
+            return lhs.first < rhs.first;
+        }
+
+        template <typename K, typename V>
+        bool comparePairEntryKey(const std::pair<K, V> & entry, K target) noexcept
+        {
+            return entry.first < target;
+        }
+
+        std::int32_t lookupTileOccupant(std::span<const OccupancyEntry> occupancy,
+                                        const std::vector<std::pair<std::uint64_t, std::int32_t>> & tileIndex,
+                                        TilePoint tile)
+        {
+            if (tileIndex.empty())
+            {
+                for (const OccupancyEntry & entry : occupancy)
+                {
+                    if (entry.tile == tile)
+                    {
+                        return entry.unitId;
+                    }
+                }
+                return NO_UNIT;
+            }
+            const std::uint64_t key = packTileKey(tile);
+            const auto it = std::lower_bound(tileIndex.begin(), tileIndex.end(), key, comparePairEntryKey<std::uint64_t, std::int32_t>);
+            return (it != tileIndex.end() && it->first == key) ? it->second : NO_UNIT;
+        }
+
+        std::int32_t lookupLiveUnitAction(const TurnPlan & plan,
+                                          const std::vector<std::pair<std::int32_t, std::int32_t>> & liveByUnit,
+                                          std::int32_t unitId)
+        {
+            if (liveByUnit.empty())
+            {
+                const std::int32_t count = plan.actionCount();
+                for (std::int32_t index = 0; index < count; ++index)
+                {
+                    const PlannedAction & candidate = plan.action(index);
+                    if (candidate.unitId == unitId && isLiveState(candidate.state))
+                    {
+                        return index;
+                    }
+                }
+                return NO_ACTION;
+            }
+            const auto it = std::lower_bound(liveByUnit.begin(), liveByUnit.end(), unitId, comparePairEntryKey<std::int32_t, std::int32_t>);
+            return (it != liveByUnit.end() && it->first == unitId) ? it->second : NO_ACTION;
+        }
+
+        bool plannedActionVacatesTile(const PlannedAction & occupant, TilePoint occupiedTile)
+        {
+            return (isMovingBundle(occupant.kind) || occupant.kind == PlanBundleKind::MoveAndService) &&
+                   occupant.destination != occupiedTile;
+        }
+
+        void checkTileVacateDependency(TurnPlan & plan,
+                                       std::span<const OccupancyEntry> occupancy,
+                                       const std::vector<std::pair<std::uint64_t, std::int32_t>> & tileIndex,
+                                       const std::vector<std::pair<std::int32_t, std::int32_t>> & liveByUnit,
+                                       std::vector<VacateConflict> & conflicts,
+                                       std::int32_t index,
+                                       const PlannedAction & mover,
+                                       TilePoint tile)
+        {
+            if (tile == INVALID_TILE)
+            {
+                return;
+            }
+            const std::int32_t occupantUnit = lookupTileOccupant(occupancy, tileIndex, tile);
+            if (occupantUnit == NO_UNIT || occupantUnit == mover.unitId)
+            {
+                return;
+            }
+            const std::int32_t occupantAction = lookupLiveUnitAction(plan, liveByUnit, occupantUnit);
+            if (occupantAction == NO_ACTION)
+            {
+                const auto killers = plan.lethalContributorsOn(occupantUnit);
+                if (!killers.empty())
+                {
+                    for (const std::int32_t killerAction : killers)
+                    {
+                        if (killerAction != index && !plan.hasEdge(killerAction, index))
+                        {
+                            plan.addEdge(killerAction, index, PlanEdgeKind::Wallbreak);
+                        }
+                    }
+                    return;
+                }
+                conflicts.push_back(VacateConflict{index, occupantUnit, occupantAction});
+                return;
+            }
+            if (!plannedActionVacatesTile(plan.action(occupantAction), tile))
+            {
+                conflicts.push_back(VacateConflict{index, occupantUnit, occupantAction});
+                return;
+            }
+            if (!plan.hasEdge(occupantAction, index))
+            {
+                plan.addEdge(occupantAction, index, PlanEdgeKind::Vacate);
+            }
+        }
+
+        bool isStationaryArmedWait(const PlannedAction & a) noexcept
+        {
+            return a.armedCombatUnit && a.kind == PlanBundleKind::Wait &&
+                   (a.path.empty() || a.path.front() == a.destination);
+        }
+
+        bool outranksInExecution(const PlannedAction & lhs, const PlannedAction & rhs)
+        {
+            const bool lWait = isStationaryArmedWait(lhs);
+            const bool rWait = isStationaryArmedWait(rhs);
+            if (lWait != rWait)
+            {
+                return !lWait;
+            }
+            return outranksInPlan(lhs, rhs);
+        }
+
+        struct ExecutionSortOrder
+        {
+            const TurnPlan & plan;
+
+            bool operator()(std::int32_t lhs, std::int32_t rhs) const
+            {
+                return outranksInExecution(plan.action(lhs), plan.action(rhs));
+            }
+        };
+
+        struct ExecutionHeapOrder
+        {
+            const TurnPlan & plan;
+
+            bool operator()(std::int32_t lhs, std::int32_t rhs) const
+            {
+                return outranksInExecution(plan.action(rhs), plan.action(lhs));
+            }
+        };
+
+        bool isSingleRepairAction(const PlannedAction & a)
+        {
+            switch (a.supportAction)
+            {
+                case SupportActionCode::SingleRepair:
+                case SupportActionCode::SingleFreeRepair:
+                    return true;
+                case SupportActionCode::None:
+                    // WAVE1-TEST-SHIM: manual test fixtures populate actionId directly without supportAction.
+                    return a.actionId == QLatin1String(ACTION_ID_SUPPORTSINGLE_REPAIR) ||
+                           a.actionId == QLatin1String(ACTION_ID_SUPPORTSINGLE_FREEREPAIR);
+                case SupportActionCode::Ration:
+                case SupportActionCode::RationMoney:
+                case SupportActionCode::SingleSupply:
+                    return false;
+            }
+            return false;
+        }
+
+        bool isAreaRationAction(const PlannedAction & a)
+        {
+            switch (a.supportAction)
+            {
+                case SupportActionCode::Ration:
+                case SupportActionCode::RationMoney:
+                    return true;
+                case SupportActionCode::None:
+                    // WAVE1-TEST-SHIM: manual test fixtures populate actionId directly without supportAction.
+                    return a.actionId == QLatin1String(ACTION_ID_SUPPORTALL_RATION) ||
+                           a.actionId == QLatin1String(ACTION_ID_SUPPORTALL_RATION_MONEY);
+                case SupportActionCode::SingleSupply:
+                case SupportActionCode::SingleRepair:
+                case SupportActionCode::SingleFreeRepair:
+                    return false;
+            }
+            return false;
+        }
+
+        bool isLoadAction(const PlannedAction & a)
+        {
+            switch (a.serviceKind)
+            {
+                case ServiceActionKind::Load:
+                    return true;
+                case ServiceActionKind::None:
+                    // WAVE1-TEST-SHIM: manual test fixtures populate actionId directly without serviceKind.
+                    return a.actionId == QLatin1String(ACTION_ID_LOAD);
+                case ServiceActionKind::Repair:
+                case ServiceActionKind::Unload:
+                case ServiceActionKind::SupportAll:
+                case ServiceActionKind::SupportSingle:
+                case ServiceActionKind::Missile:
+                    return false;
+            }
+            return false;
+        }
+
+        TilePoint originTileOf(const PlannedAction & a) noexcept
+        {
+            if (!a.path.empty())
+            {
+                return a.path.front();
+            }
+            if (!isMovingBundle(a.kind))
+            {
+                return a.destination;
+            }
+            return INVALID_TILE;
+        }
+
+        bool tileBlocksRepairPath(const PlannedAction & repairAct, TilePoint allyOrigin) noexcept
+        {
+            if (allyOrigin == INVALID_TILE || repairAct.destination == allyOrigin)
+            {
+                return true;
+            }
+            for (const TilePoint step : repairAct.path)
+            {
+                if (step == allyOrigin)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool hasEffectiveEdge(const std::vector<PlanEdge> & effectiveEdges, std::int32_t u, std::int32_t v)
+        {
+            for (const PlanEdge & e : effectiveEdges)
+            {
+                if (e.from == u && e.to == v)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool canReachInEdges(const std::vector<PlanEdge> & effectiveEdges, std::size_t count,
+                             std::int32_t src, std::int32_t dst)
+        {
+            std::vector<std::uint8_t> seen(count, 0);
+            std::vector<std::int32_t> stack;
+            stack.push_back(src);
+            seen[static_cast<std::size_t>(src)] = 1;
+            while (!stack.empty())
+            {
+                const std::int32_t cur = stack.back();
+                stack.pop_back();
+                if (cur == dst)
+                {
+                    return true;
+                }
+                for (const PlanEdge & e : effectiveEdges)
+                {
+                    if (e.from == cur && seen[static_cast<std::size_t>(e.to)] == 0)
+                    {
+                        seen[static_cast<std::size_t>(e.to)] = 1;
+                        stack.push_back(e.to);
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
     bool outranksInPlan(const PlannedAction & candidate, const PlannedAction & incumbent)
     {
         if (candidate.marginalValue != incumbent.marginalValue)
@@ -402,33 +682,16 @@ namespace Coordinator
         {
             return conflicts;
         }
-        static constexpr std::size_t LINEAR_OCC_LIMIT = 12;
-        static constexpr unsigned TILE_KEY_SHIFT = 32;
         std::vector<std::pair<std::uint64_t, std::int32_t>> tileIndex;
-        const auto packTile = [](TilePoint tile) -> std::uint64_t {
-            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(tile.x)) << TILE_KEY_SHIFT) |
-                   static_cast<std::uint64_t>(static_cast<std::uint32_t>(tile.y));
-        };
         if (occupancy.size() > LINEAR_OCC_LIMIT)
         {
             tileIndex.reserve(occupancy.size());
             for (const OccupancyEntry & entry : occupancy)
             {
-                tileIndex.emplace_back(packTile(entry.tile), entry.unitId);
+                tileIndex.emplace_back(packTileKey(entry.tile), entry.unitId);
             }
-            std::stable_sort(tileIndex.begin(), tileIndex.end(),
-                             [](const auto & lhs, const auto & rhs) { return lhs.first < rhs.first; });
+            std::stable_sort(tileIndex.begin(), tileIndex.end(), comparePairKeyLess<std::uint64_t, std::int32_t>);
         }
-        const auto lookupOccupant = [&](TilePoint tile) -> std::int32_t {
-            if (tileIndex.empty())
-            {
-                return occupantAt(occupancy, tile);
-            }
-            const std::uint64_t key = packTile(tile);
-            const auto it = std::lower_bound(tileIndex.begin(), tileIndex.end(), key,
-                                             [](const auto & entry, std::uint64_t target) { return entry.first < target; });
-            return (it != tileIndex.end() && it->first == key) ? it->second : NO_UNIT;
-        };
         std::vector<std::pair<std::int32_t, std::int32_t>> liveByUnit;
         if (static_cast<std::size_t>(totalActions) > LINEAR_OCC_LIMIT)
         {
@@ -440,60 +703,11 @@ namespace Coordinator
                     liveByUnit.emplace_back(action(index).unitId, index);
                 }
             }
-            if (!std::is_sorted(liveByUnit.begin(), liveByUnit.end(),
-                                [](const auto & lhs, const auto & rhs) { return lhs.first < rhs.first; }))
+            if (!std::is_sorted(liveByUnit.begin(), liveByUnit.end(), comparePairKeyLess<std::int32_t, std::int32_t>))
             {
-                std::sort(liveByUnit.begin(), liveByUnit.end(),
-                          [](const auto & lhs, const auto & rhs) { return lhs.first < rhs.first; });
+                std::sort(liveByUnit.begin(), liveByUnit.end(), comparePairKeyLess<std::int32_t, std::int32_t>);
             }
         }
-        const auto lookupLiveAction = [&](std::int32_t unitId) -> std::int32_t {
-            if (liveByUnit.empty())
-            {
-                return liveActionOfUnit(unitId);
-            }
-            const auto it = std::lower_bound(liveByUnit.begin(), liveByUnit.end(), unitId,
-                                             [](const auto & entry, std::int32_t target) { return entry.first < target; });
-            return (it != liveByUnit.end() && it->first == unitId) ? it->second : NO_ACTION;
-        };
-        const auto checkTileVacate = [&](std::int32_t index, const PlannedAction & mover, TilePoint tile) {
-            if (tile == INVALID_TILE)
-            {
-                return;
-            }
-            const std::int32_t occupantUnit = lookupOccupant(tile);
-            if (occupantUnit == NO_UNIT || occupantUnit == mover.unitId)
-            {
-                return;
-            }
-            const std::int32_t occupantAction = lookupLiveAction(occupantUnit);
-            if (occupantAction == NO_ACTION)
-            {
-                const auto killers = lethalContributorsOn(occupantUnit);
-                if (!killers.empty())
-                {
-                    for (const std::int32_t killerAction : killers)
-                    {
-                        if (killerAction != index && !hasEdge(killerAction, index))
-                        {
-                            addEdge(killerAction, index, PlanEdgeKind::Wallbreak);
-                        }
-                    }
-                    return;
-                }
-                conflicts.push_back(VacateConflict{index, occupantUnit, occupantAction});
-                return;
-            }
-            if (!vacatesTile(action(occupantAction), tile))
-            {
-                conflicts.push_back(VacateConflict{index, occupantUnit, occupantAction});
-                return;
-            }
-            if (!hasEdge(occupantAction, index))
-            {
-                addEdge(occupantAction, index, PlanEdgeKind::Vacate);
-            }
-        };
         for (std::int32_t index = 0; index < totalActions; ++index)
         {
             const PlannedAction & mover = action(index);
@@ -509,7 +723,8 @@ namespace Coordinator
             }
             if (isMovingBundle(mover.kind) || (isUnload && mover.kind == PlanBundleKind::MoveAndService))
             {
-                checkTileVacate(index, mover, mover.destination);
+                checkTileVacateDependency(*this, occupancy, tileIndex, liveByUnit, conflicts,
+                                          index, mover, mover.destination);
             }
             if (isUnload)
             {
@@ -519,13 +734,15 @@ namespace Coordinator
                     {
                         if (step.unloadTile != INVALID_TILE && step.unloadTile != mover.destination)
                         {
-                            checkTileVacate(index, mover, step.unloadTile);
+                            checkTileVacateDependency(*this, occupancy, tileIndex, liveByUnit, conflicts,
+                                                      index, mover, step.unloadTile);
                         }
                     }
                 }
                 else if (mover.target != INVALID_TILE && mover.target != mover.destination)
                 {
-                    checkTileVacate(index, mover, mover.target);
+                    checkTileVacateDependency(*this, occupancy, tileIndex, liveByUnit, conflicts,
+                                              index, mover, mover.target);
                 }
             }
         }
@@ -534,52 +751,6 @@ namespace Coordinator
 
     OrderingResult TurnPlan::executionOrder() const
     {
-        const auto isStationaryArmedWait = [](const PlannedAction & a) noexcept -> bool {
-            return a.armedCombatUnit && a.kind == PlanBundleKind::Wait &&
-                   (a.path.empty() || a.path.front() == a.destination);
-        };
-        const auto outranksInExecution = [&](const PlannedAction & lhs, const PlannedAction & rhs) -> bool {
-            const bool lWait = isStationaryArmedWait(lhs);
-            const bool rWait = isStationaryArmedWait(rhs);
-            if (lWait != rWait)
-            {
-                return !lWait;
-            }
-            return outranksInPlan(lhs, rhs);
-        };
-        const auto isSingleRepairAction = [](const PlannedAction & a) -> bool {
-            return a.actionId == QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR") ||
-                   a.actionId == QStringLiteral("ACTION_SUPPORTSINGLE_FREEREPAIR");
-        };
-        const auto isAreaRationAction = [](const PlannedAction & a) -> bool {
-            return a.actionId == QStringLiteral("ACTION_SUPPORTALL_RATION") ||
-                   a.actionId == QStringLiteral("ACTION_SUPPORTALL_RATION_MONEY");
-        };
-        const auto originTileOf = [](const PlannedAction & a) noexcept -> TilePoint {
-            if (!a.path.empty())
-            {
-                return a.path.front();
-            }
-            if (!isMovingBundle(a.kind))
-            {
-                return a.destination;
-            }
-            return INVALID_TILE;
-        };
-        const auto tileBlocksRepairPath = [](const PlannedAction & repairAct, TilePoint allyOrigin) noexcept -> bool {
-            if (allyOrigin == INVALID_TILE || repairAct.destination == allyOrigin)
-            {
-                return true;
-            }
-            for (const TilePoint step : repairAct.path)
-            {
-                if (step == allyOrigin)
-                {
-                    return true;
-                }
-            }
-            return false;
-        };
         const std::size_t count = static_cast<std::size_t>(actionCount());
         OrderingResult result;
         result.order.reserve(count);
@@ -616,7 +787,7 @@ namespace Coordinator
                     continue;
                 }
                 const PlannedAction & allyAct = action(allyIdx);
-                if (allyAct.actionId == QStringLiteral("ACTION_LOAD"))
+                if (isLoadAction(allyAct))
                 {
                     continue;
                 }
@@ -653,9 +824,7 @@ namespace Coordinator
                     result.order.push_back(index);
                 }
             }
-            std::sort(result.order.begin(), result.order.end(), [&](std::int32_t lhs, std::int32_t rhs) {
-                return outranksInExecution(action(lhs), action(rhs));
-            });
+            std::sort(result.order.begin(), result.order.end(), ExecutionSortOrder{*this});
             return result;
         }
         std::vector<PlanEdge> effectiveEdges;
@@ -669,9 +838,18 @@ namespace Coordinator
             {
                 continue;
             }
-            const bool isReverseOfPreFire = dependency.kind == PlanEdgeKind::Service &&
-                std::any_of(preFireSupportPairs.begin(), preFireSupportPairs.end(),
-                            [&](const auto & p) { return p.first == dependency.to && p.second == dependency.from; });
+            bool isReverseOfPreFire = false;
+            if (dependency.kind == PlanEdgeKind::Service)
+            {
+                for (const auto & p : preFireSupportPairs)
+                {
+                    if (p.first == dependency.to && p.second == dependency.from)
+                    {
+                        isReverseOfPreFire = true;
+                        break;
+                    }
+                }
+            }
             if (isReverseOfPreFire)
             {
                 suppressedServiceEdges.push_back(dependency);
@@ -681,45 +859,11 @@ namespace Coordinator
         }
         if (!preFireSupportPairs.empty())
         {
-            const auto hasEffectiveEdge = [&](std::int32_t u, std::int32_t v) -> bool {
-                for (const PlanEdge & e : effectiveEdges)
-                {
-                    if (e.from == u && e.to == v)
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            };
-            const auto canReach = [&](std::int32_t src, std::int32_t dst) -> bool {
-                std::vector<std::uint8_t> seen(count, 0);
-                std::vector<std::int32_t> stack;
-                stack.push_back(src);
-                seen[static_cast<std::size_t>(src)] = 1;
-                while (!stack.empty())
-                {
-                    const std::int32_t cur = stack.back();
-                    stack.pop_back();
-                    if (cur == dst)
-                    {
-                        return true;
-                    }
-                    for (const PlanEdge & e : effectiveEdges)
-                    {
-                        if (e.from == cur && seen[static_cast<std::size_t>(e.to)] == 0)
-                        {
-                            seen[static_cast<std::size_t>(e.to)] = 1;
-                            stack.push_back(e.to);
-                        }
-                    }
-                }
-                return false;
-            };
             for (const auto & [repairIdx, allyIdx] : preFireSupportPairs)
             {
-                if (!canReach(allyIdx, repairIdx))
+                if (!canReachInEdges(effectiveEdges, count, allyIdx, repairIdx))
                 {
-                    if (!hasEffectiveEdge(repairIdx, allyIdx))
+                    if (!hasEffectiveEdge(effectiveEdges, repairIdx, allyIdx))
                     {
                         effectiveEdges.push_back(PlanEdge{repairIdx, allyIdx, PlanEdgeKind::Service});
                     }
@@ -728,7 +872,8 @@ namespace Coordinator
                 {
                     for (const PlanEdge & sup : suppressedServiceEdges)
                     {
-                        if (sup.from == allyIdx && sup.to == repairIdx && !hasEffectiveEdge(sup.from, sup.to))
+                        if (sup.from == allyIdx && sup.to == repairIdx &&
+                            !hasEffectiveEdge(effectiveEdges, sup.from, sup.to))
                         {
                             effectiveEdges.push_back(sup);
                         }
@@ -756,9 +901,7 @@ namespace Coordinator
             head[from] = e;
             ++indegree[to];
         }
-        const auto heapLess = [&](std::int32_t lhs, std::int32_t rhs) {
-            return outranksInExecution(action(rhs), action(lhs));
-        };
+        const ExecutionHeapOrder heapLess{*this};
         std::vector<std::int32_t> readyHeap;
         readyHeap.reserve(liveCount);
         for (std::int32_t index = 0; index < actionCount(); ++index)

@@ -16,7 +16,6 @@
 #include "ai/coordinator/masterreplyactions.h"
 #include "ai/coordinator/combatforecast.h"
 #include "ai/coordinator/stockreplykeys.h"
-#include "ai/coordinator/survivorshot.h"
 
 namespace Coordinator
 {
@@ -222,6 +221,7 @@ namespace Coordinator
         MasterReplyActions owned;
         ResolvedPlanReply resolved;
         std::vector<ReplyPassActor> initialActors;
+        std::vector<std::int32_t> combatStartSteps;
 
         bool ready() const
         {

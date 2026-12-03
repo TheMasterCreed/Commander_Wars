@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ai/coordinator/coordinatorcommon.h"
 #include "ai/coordinator/masterassignmentfuture.h"
 #include "ai/coordinator/masterplanpricing.h"
 #include "ai/coordinator/propertyeconomics.h"
@@ -164,17 +165,6 @@ namespace Coordinator
         std::int64_t work{0};
     };
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-    struct DiagnosticPricingModels
-    {
-        std::size_t classes{0};
-        std::vector<std::optional<MasterPlanPricingModel>> models;
-        // The built catalog, its action rows as built and before any captured node is cleared.
-        std::shared_ptr<const MasterFutureCatalog> catalog;
-        LaterListMeasure laterList;
-    };
-#endif
-
     // Prices our side of one turn's reply keys on a private copy of the field; never touches a live session.
     class ReplyStockContext final
     {
@@ -183,10 +173,10 @@ namespace Coordinator
             std::int64_t allowance = std::numeric_limits<std::int64_t>::max(),
             std::span<const MobilityCostGrid> projectedGrids = {}, std::span<const int> gridOfUnit = {});
 
-        bool valid() const
-        {
-            return m_valid;
-        }
+        ReplyStockContext cloneForWorker(
+            std::int64_t allowance = std::numeric_limits<std::int64_t>::max()) const;
+
+        bool valid() const;
 
         ReplyStockPriceInstall installPrices(std::span<const MilliFunds> prices);
         ReplyStockCeiling ceiling(const ContinuationKey & key);
@@ -199,10 +189,7 @@ namespace Coordinator
                             ReplyStockTuneStart start = ReplyStockTuneStart::Zero,
                             const ReplyStockFloor * reference = nullptr, MilliFunds targetGap = 0);
 
-        std::size_t nodeCount() const
-        {
-            return m_nodeSlots.size();
-        }
+        std::size_t nodeCount() const;
 
         std::size_t classCount() const
         {
@@ -214,10 +201,7 @@ namespace Coordinator
             return m_actions.size();
         }
 
-        std::size_t rowCount() const
-        {
-            return m_dayRows.size();
-        }
+        std::size_t rowCount() const;
 
         std::uint64_t priceVersion() const
         {
@@ -235,21 +219,11 @@ namespace Coordinator
             return m_meter.stats().granted;
         }
 
-        MilliFunds enemyOptimum() const
-        {
-            return m_field ? m_field->enemyOptimum() : 0;
-        }
+        MilliFunds enemyOptimum() const;
 
-        TilePoint nodeTile(std::size_t node) const
-        {
-            if (!m_field || node >= m_nodeSlots.size()) return INVALID_TILE;
-            return m_field->m_columnTiles[static_cast<std::size_t>(m_nodeSlots[node])];
-        }
+        TilePoint nodeTile(std::size_t node) const;
 
-        OwnerSign nodeOwner(std::size_t node) const
-        {
-            return node < m_nodeColumns.size() ? m_nodeColumns[node].ownerBefore : OwnerSign::Neutral;
-        }
+        OwnerSign nodeOwner(std::size_t node) const;
 
         bool enemyClaimsNeutralBeforeUs(std::size_t node,
                                         std::span<const std::int32_t> killedEnemyKnowledge = {}) const;
@@ -282,21 +256,8 @@ namespace Coordinator
             friend constexpr auto operator<=>(const EnemyClaim &, const EnemyClaim &) = default;
         };
 
-        struct KilledRowsHash
-        {
-            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
-            static constexpr std::size_t HASH_SHIFT = 6;
-
-            std::size_t operator()(const std::vector<std::size_t> & rows) const noexcept
-            {
-                std::size_t h = rows.size() * HASH_MIX;
-                for (const std::size_t r : rows)
-                {
-                    h ^= r + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
-                }
-                return h;
-            }
-        };
+        struct ImmutableBase;
+        PropertyStockField & workingField();
 
         ReplyStockStatus extend(const ContinuationKey & key, ReplyStockCounters & counters);
         ReplyStockStatus claimKey(const ContinuationKey & key, std::vector<bool> & capturedNodes,
@@ -327,23 +288,10 @@ namespace Coordinator
                                   ReplyStockCounters & counters);
         ReplyStockStatus priceClass(std::int32_t classIndex, ReplyStockCounters & counters);
 
-        std::unique_ptr<PropertyStockField> m_field;
-        std::vector<std::int32_t> m_nodeSlots;
-        std::vector<std::int32_t> m_nodeOfSlot;
-        std::vector<PropertyStockColumn> m_nodeColumns;
+        std::shared_ptr<const ImmutableBase> m_base;
+        std::optional<PropertyStockField> m_workingField;
         std::vector<SequentialClassKey> m_classKeys;
         std::vector<SequentialClassTable> m_classTables;
-        std::vector<std::int32_t> m_classOfRow;
-        std::vector<SequentialRow> m_dayRows;
-        std::vector<std::int32_t> m_minOurDayTurn;
-        std::vector<std::int32_t> m_enemyRowByKnowledge;
-        std::vector<EnemyClaim> m_allEnemyClaims;
-        std::vector<std::int32_t> m_baseClaimedEnemyTurn;
-        mutable std::uint64_t m_lastKilledMask{0};
-        mutable const std::vector<std::int32_t>* m_pLastClaimedTurn{nullptr};
-        mutable std::unordered_map<std::uint64_t, std::vector<std::int32_t>> m_claimedEnemyTurnByMask;
-        mutable std::unordered_map<std::vector<std::size_t>, std::vector<std::int32_t>, KilledRowsHash>
-            m_claimedEnemyTurnByRows;
         std::unordered_map<CanonicalPlanActionKey, ActionEntry, CanonicalPlanActionKeyHash> m_actions;
         std::vector<MilliFunds> m_prices;
         std::uint64_t m_priceVersion{0};
@@ -353,6 +301,5 @@ namespace Coordinator
         SequentialInstance m_scratchInstance;
         MasterPlanPricingModel m_scratchForcedModel;
         RefinementLedger m_meter;
-        bool m_valid{false};
     };
 }

@@ -12,9 +12,9 @@ namespace
 
     constexpr std::int32_t STALL_ROUNDS = 20;
     constexpr std::int32_t WITNESS_INTERVAL = MASTER_PLAN_WITNESS_INTERVAL;
-    constexpr std::int32_t MAX_POLISH_PASSES = MASTER_PLAN_POLISH_PASSES;
     constexpr double INITIAL_SCALE = 1.0;
     constexpr double SCALE_DECAY = 0.5;
+    // Clamp below 2^53 so double -> MilliFunds conversion stays finite and exact.
     constexpr double PRICE_LIMIT = static_cast<double>(MASTER_PLAN_PRICE_LIMIT);
 
     enum class MeterStop : std::int8_t
@@ -1214,7 +1214,8 @@ namespace
         // Bumped on every switch; a seat settled at the current version would only re-find its own value.
         std::int64_t version = 0;
         auto changed = true;
-        for (std::int32_t pass = 0; changed && pass < MAX_POLISH_PASSES; ++pass)
+        // Loop runs until local convergence; WorkMeter enforces the caller's work budget.
+        while (changed)
         {
             changed = false;
             for (auto & seat : seats)

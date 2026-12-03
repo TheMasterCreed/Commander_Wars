@@ -1,4 +1,5 @@
 #include "ai/coordinator/replypassevaluation.h"
+#include "ai/coordinator/masterreplyactions.h"
 
 #include <algorithm>
 #include <cmath>
@@ -6,6 +7,55 @@
 
 namespace Coordinator
 {
+    std::optional<MasterReplyActions> masterReplyActions(std::span<const MasterActor> actors,
+                                                           std::span<const std::int32_t> choices,
+                                                           const MasterAssignmentReplayResult & replay)
+    {
+        MasterReplyActions result;
+        result.actions.reserve(replay.ordering.order.size());
+        result.actorSlots.reserve(replay.ordering.order.size());
+        const std::size_t noSlot = actors.size();
+        const std::size_t actionBound = static_cast<std::size_t>(std::max<std::int32_t>(0, replay.plan.actionCount()));
+        std::vector<std::size_t> slotByAction(actionBound, noSlot);
+        for (std::size_t slot = 0; slot < replay.actionIndices.size(); ++slot)
+        {
+            const std::int32_t idx = replay.actionIndices[slot];
+            if (idx >= 0 && static_cast<std::size_t>(idx) < actionBound &&
+                slotByAction[static_cast<std::size_t>(idx)] == noSlot)
+            {
+                slotByAction[static_cast<std::size_t>(idx)] = slot;
+            }
+        }
+        for (const std::int32_t actionIndex : replay.ordering.order)
+        {
+            std::size_t slot = noSlot;
+            if (actionIndex >= 0 && static_cast<std::size_t>(actionIndex) < actionBound)
+            {
+                slot = slotByAction[static_cast<std::size_t>(actionIndex)];
+            }
+            else
+            {
+                const auto found = std::find(replay.actionIndices.begin(), replay.actionIndices.end(), actionIndex);
+                if (found != replay.actionIndices.end())
+                {
+                    slot = static_cast<std::size_t>(found - replay.actionIndices.begin());
+                }
+            }
+            if (slot >= actors.size() || choices[slot] == NO_CANDIDATE)
+            {
+                return std::nullopt;
+            }
+            const MasterActor & actor = actors[slot];
+            result.actions.push_back(PlanReplyAction{
+                .pCandidate = &actor.candidates[static_cast<std::size_t>(choices[slot])].source,
+                .engineUnitId = actor.engineUnitId,
+                .actionIndex = actionIndex,
+            });
+            result.actorSlots.push_back(slot);
+        }
+        return result;
+    }
+
     namespace ReplyPassEvaluationDetail
     {
         ReplyPassEvaluation & refuse(ReplyPassEvaluation & result, ReplyPassNoValue reason,
@@ -213,7 +263,6 @@ namespace Coordinator
                                                bool copyPaths)
     {
         using namespace ReplyPassEvaluationDetail;
-        pumpUiEventsIfDue();
         PreparedReplyPassPlan prepared;
         const auto fail = [&](ReplyPassNoValue reason, std::int32_t slot = NO_REPLY_PASS_ACTOR) -> PreparedReplyPassPlan
         {
@@ -272,6 +321,7 @@ namespace Coordinator
                 .dayStartSteps = candidate.actor.hpSteps,
                 .stockRow = problem.actors()[slot].stockRow,
             });
+            prepared.combatStartSteps.push_back(candidate.actor.hpSteps);
         }
         // Pre-fire SupportSingle repair targeting ally.origin heals ally before ally acts (so fired shots use post-repair HP).
         std::vector<CandidateBundle> preRepairedCands;
@@ -336,7 +386,8 @@ namespace Coordinator
                 }
                 preRepairedCands.push_back(std::move(repaired));
                 allyPreRepaired[aIdx] = static_cast<std::uint8_t>(preRepairedCands.size());
-                prepared.initialActors[aIdx].dayStartSteps = ceilHpSteps(healedHp);
+                // Preserve original dayStartSteps for stock key stepsLost; record post-heal HP separately for combat terms.
+                prepared.combatStartSteps[aIdx] = ceilHpSteps(healedHp);
                 break;
             }
         }
@@ -424,7 +475,7 @@ namespace Coordinator
         std::vector<int> counterWeapons;
         std::optional<PlanReplyRun> projected = board.combat
             ? combatPlanReply(resolved, actions, *board.combat, result.combatLocations, result.enemyReplyHp,
-                              &result.encirclement, &result.realAfterReply, &result.lethalThreats, &result.captureChips,
+                              &result.encirclement, &result.realAfterReply, nullptr, nullptr,
                               &result.openingRecruitFight, &result.openingRecruitFiringSquares, &result.openingRecruitWindows, &result.servicedStockShots, &counterWeapons)
             : std::optional<PlanReplyRun>(runResolvedPlanReply(resolved));
         if (!projected) return refuse(result, ReplyPassNoValue::MovementLimit);
@@ -457,71 +508,59 @@ namespace Coordinator
                     run.reply.outcomes[index].hp;
             entry.destroyedBy = entry.stepsAfterOwnActions <= 0 ? StockDeathCause::OwnAction :
                                 entry.stepsAfterReply <= 0 ? StockDeathCause::Reply : StockDeathCause::None;
-            const std::int32_t replyStart = ceilHpSteps(resolved.targets[index].target.hp);
-            const MilliFunds cost = candidate.actor.replacementCost;
-            auto acting = checkedActingSeatedCandidateValue(candidate, entry.grantedDamage);
-            auto correction = ownCounterCorrection(candidate, entry.dayStartSteps - entry.stepsAfterOwnActions);
             if (!resolved.own.ownShots.empty() && resolved.own.ownShots[index].target != NO_UNIT)
             {
                 entry.ownShot = resolved.own.ownShots[index];
                 entry.grantedDamage = ceilHpSteps(entry.ownShot.targetBefore) - ceilHpSteps(entry.ownShot.targetAfter);
                 const auto & fire = candidate.bundle.components.front().fire;
                 entry.ownShot.targetCost = fire.targetReplacementCost;
-                entry.ownShot.actorCost = cost;
+                entry.ownShot.actorCost = candidate.actor.replacementCost;
                 entry.ownShot.targetCapital = combatCapitalLoss(fire.targetReplacementCost, entry.ownShot.targetBefore,
                                                                entry.ownShot.targetAfter);
-                entry.ownShot.counterCapital = combatCapitalLoss(cost, entry.ownShot.attackerBefore,
+                entry.ownShot.counterCapital = combatCapitalLoss(candidate.actor.replacementCost, entry.ownShot.attackerBefore,
                                                                 entry.ownShot.attackerAfter);
-                const auto base = AssignmentValuationDetail::actingStaticValue(candidate);
-                // Replace both isolated whole-step bookings; reservations are a capacity check, not a second money source.
-                acting = base ? AssignmentValuationDetail::checkedCapitalAdjustment(fire, *base, 0) : std::nullopt;
-                correction = ownCounterCorrection(candidate, 0);
-                if (!acting || !correction || !RelativeStockDetail::checkedAdd(*acting, entry.ownShot.targetCapital) ||
-                    !RelativeStockDetail::checkedSubtract(*correction, entry.ownShot.counterCapital))
-                    return refuse(result, ReplyPassNoValue::Arithmetic, entry.actorSlot);
             }
-            const auto capital = board.combat && board.combat->ownFire ? std::optional<MilliFunds>{combatCapitalLoss(
-                cost, resolved.targets[index].target.hp, run.reply.outcomes[index].hp)}
-                : checkedReplyCapitalLoss(cost, replyStart, entry.stepsAfterReply);
-            MilliFunds counter = 0;
-            bool counted = true;
-            for (const ReplyPassShot & shot : result.shots)
+            if (board.combat == nullptr)
             {
-                counted = counted && (shot.target != index ||
-                                      RelativeStockDetail::checkedAdd(counter, shot.counterCapital));
-            }
-            if (!acting || !correction || !capital || !counted)
-            {
-                return refuse(result, ReplyPassNoValue::Arithmetic, entry.actorSlot);
-            }
-            std::optional<MilliFunds> nextShot = MilliFunds{0};
-            if (entry.stepsAfterReply > 0)
-            {
-                // The normal destination estimate is defined at isolated HP. A rescued actor needs a new quote.
-                const std::int32_t basis = hpAfterAction(candidate.bundle, entry.dayStartSteps).hpSteps;
-                if (basis <= 0)
+                const std::int32_t combatStart = index < prepared.combatStartSteps.size()
+                    ? prepared.combatStartSteps[index] : entry.dayStartSteps;
+                const std::int32_t replyStart = ceilHpSteps(resolved.targets[index].target.hp);
+                const MilliFunds cost = candidate.actor.replacementCost;
+                auto acting = checkedActingSeatedCandidateValue(candidate, entry.grantedDamage);
+                auto correction = ownCounterCorrection(candidate, combatStart - entry.stepsAfterOwnActions);
+                if (!resolved.own.ownShots.empty() && resolved.own.ownShots[index].target != NO_UNIT)
                 {
-                    if (!candidate.replyFacts->survivorWeapon)
-                        return refuse(result, ReplyPassNoValue::MissingNextShotBasis, entry.actorSlot);
-                    const auto & weapon = *candidate.replyFacts->survivorWeapon;
-                    if (board.combat && !board.combat->pay(weapon.work(board.width, board.height)))
-                        return refuse(result, ReplyPassNoValue::MovementLimit, entry.actorSlot);
-                    auto state = survivorReplyPosition(weapon, board, actions, resolved, run, index,
-                                                       result.combatLocations, result.enemyReplyHp);
-                    nextShot = survivorShotValue(weapon, state, candidate.bundle.destination, candidate.movementCost,
-                                                 entry.stepsAfterReply);
-                    entry.repricedSurvivor = true;
-                    entry.survivorAmmo = state.ammo;
+                    const auto & fire = candidate.bundle.components.front().fire;
+                    const auto base = AssignmentValuationDetail::actingStaticValue(candidate);
+                    acting = base ? AssignmentValuationDetail::checkedCapitalAdjustment(fire, *base, 0) : std::nullopt;
+                    correction = ownCounterCorrection(candidate, 0);
+                    if (!acting || !correction || !Coordinator::checkedAdd(*acting, entry.ownShot.targetCapital) ||
+                        !Coordinator::checkedSubtract(*correction, entry.ownShot.counterCapital))
+                        return refuse(result, ReplyPassNoValue::Arithmetic, entry.actorSlot);
                 }
-                else
+                const auto capital = checkedReplyCapitalLoss(cost, replyStart, entry.stepsAfterReply);
+                MilliFunds counter = 0;
+                bool counted = true;
+                for (const ReplyPassShot & shot : result.shots)
+                {
+                    counted = counted && (shot.target != index ||
+                                          Coordinator::checkedAdd(counter, shot.counterCapital));
+                }
+                if (!acting || !correction || !capital || !counted)
+                    return refuse(result, ReplyPassNoValue::Arithmetic, entry.actorSlot);
+                std::optional<MilliFunds> nextShot = MilliFunds{0};
+                if (entry.stepsAfterReply > 0)
+                {
+                    const std::int32_t basis = hpAfterAction(candidate.bundle, combatStart).hpSteps;
+                    if (basis <= 0)
+                        return refuse(result, ReplyPassNoValue::MissingNextShotBasis, entry.actorSlot);
                     nextShot = scaledNextShot(bestShot(candidate.actorNextShotsAtDestination), entry.stepsAfterReply,
                                               basis);
-            }
-            entry.terms = ReplyPassTerms{*acting, *correction, *capital, counter, nextShot.value_or(0)};
-            const std::optional<MilliFunds> value = checkedTermSum(entry.terms);
-            if (!nextShot || !value || !RelativeStockDetail::checkedAdd(result.exactNonStock, *value))
-            {
-                return refuse(result, ReplyPassNoValue::Arithmetic, entry.actorSlot);
+                }
+                entry.terms = ReplyPassTerms{*acting, *correction, *capital, counter, nextShot.value_or(0)};
+                const std::optional<MilliFunds> value = checkedTermSum(entry.terms);
+                if (!nextShot || !value || !Coordinator::checkedAdd(result.exactNonStock, *value))
+                    return refuse(result, ReplyPassNoValue::Arithmetic, entry.actorSlot);
             }
             if (entry.stockRow == NO_STOCK_ROW)
             {
@@ -545,23 +584,17 @@ namespace Coordinator
             const auto before = defender.facts->actorRealHp;
             result.realAfterReply[defender.knowledgeIndex] = after.hp;
             const int start = ceilHpSteps(before);
-            auto loss = board.combat->ownFire ? std::optional<MilliFunds>{combatCapitalLoss(defender.cost, before, after.hp)} :
-                checkedReplyCapitalLoss(defender.cost, start, after.hpSteps);
-            // Loaded cargo is only destroyed when the carrier itself dies, never on partial hits.
-            if (loss && after.hpSteps <= 0 && board.combat &&
-                defender.knowledgeIndex >= 0 &&
-                static_cast<std::size_t>(defender.knowledgeIndex) < board.combat->units.size())
+            if (board.combat == nullptr)
             {
-                const MilliFunds cargoLoss =
-                    board.combat->units[static_cast<std::size_t>(defender.knowledgeIndex)].loadedCargoCost;
-                if (cargoLoss > 0 && !RelativeStockDetail::checkedAdd(*loss, cargoLoss))
-                    loss = std::nullopt;
-            }
-            if (!loss || !RelativeStockDetail::checkedSubtract(result.exactNonStock, *loss))
-                return refuse(result, ReplyPassNoValue::Arithmetic);
-            for (const auto & shot : result.shots)
-                if (shot.target == target && !RelativeStockDetail::checkedAdd(result.exactNonStock, shot.counterCapital))
+                auto loss = checkedReplyCapitalLoss(defender.cost, start, after.hpSteps);
+                if (!loss || !Coordinator::checkedSubtract(result.exactNonStock, *loss))
                     return refuse(result, ReplyPassNoValue::Arithmetic);
+                for (const auto & shot : result.shots)
+                {
+                    if (shot.target == target && !Coordinator::checkedAdd(result.exactNonStock, shot.counterCapital))
+                        return refuse(result, ReplyPassNoValue::Arithmetic);
+                }
+            }
             if (defender.stockRow != NO_STOCK_ROW)
             {
                 // Observed capture carry already includes orders executed before this cut.
@@ -571,10 +604,12 @@ namespace Coordinator
                 result.afterReply.push_back(row->keys.afterReply);
             }
         }
-        if (result.openingRecruitFight &&
-           (!RelativeStockDetail::checkedAdd(result.exactNonStock, result.openingRecruitFight->stockCapitalLost) ||
-            !RelativeStockDetail::checkedSubtract(result.exactNonStock, result.openingRecruitFight->recruitCapitalLost)))
+        if (board.combat == nullptr && result.openingRecruitFight &&
+            (!Coordinator::checkedAdd(result.exactNonStock, result.openingRecruitFight->stockCapitalLost) ||
+             !Coordinator::checkedSubtract(result.exactNonStock, result.openingRecruitFight->recruitCapitalLost)))
+        {
             return refuse(result, ReplyPassNoValue::Arithmetic);
+        }
         std::sort(result.afterOwnActions.begin(), result.afterOwnActions.end());
         std::sort(result.afterReply.begin(), result.afterReply.end());
         result.reason = ReplyPassNoValue::None;

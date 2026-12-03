@@ -148,8 +148,6 @@ namespace Coordinator
         bool witnessReplays{false};
         bool valid{false};
     };
-
-    struct DiagnosticPricingModels;
 #endif
 
     class JointPlanStockValuer final : public PlanStockValuer
@@ -184,8 +182,6 @@ namespace Coordinator
         bool prepareMasterContinuationPricing(ContinuationPricingCatalog catalog, RefinementLedger & ledger,
                                               MasterAssignmentProfile* profile = nullptr);
 #ifdef COW_COORDINATED_REFINEMENT_TESTING
-        static DiagnosticPricingModels diagnosticPricingModels(
-            const PropertyStockField & field, std::span<const ContinuationKey> keys);
         bool prepareDiagnosticContinuationPricing(
             ContinuationPricingCatalog catalog, RefinementLedger & ledger, std::int64_t diagnosticWorkLimit);
         const SequentialTierResult* diagnosticLastOurRefinement() const
@@ -195,10 +191,6 @@ namespace Coordinator
         const DiagnosticWarmStart* diagnosticLastWarmStart() const
         {
             return m_diagnosticLastWarmStart ? &*m_diagnosticLastWarmStart : nullptr;
-        }
-        const LaterListMeasure* laterListMeasure() const
-        {
-            return m_pricingField ? &m_pricingField->m_laterMeasure : nullptr;
         }
         static std::int64_t diagnosticWarmStartTariff(std::size_t witnesses, std::size_t keyWidth,
                                                     std::size_t rows, std::size_t columns)

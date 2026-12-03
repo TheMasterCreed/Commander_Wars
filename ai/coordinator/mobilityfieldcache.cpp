@@ -21,6 +21,7 @@
 namespace
 {
     constexpr qint32 NO_BUILDING_ALLY = -1;
+    const QString MOVEMENT_COST_MODIFIER_FN = QStringLiteral("getMovementcostModifier");
 
     qint32 normalizeCost(qint32 cost)
     {
@@ -34,7 +35,6 @@ namespace
         {
             return true;
         }
-        static const QString MODIFIER_FUNCTION = QStringLiteral("getMovementcostModifier");
         QSet<QString> checked;
         const qint32 playerCount = map.getPlayerCount();
         for (qint32 player = 0; player < playerCount; ++player)
@@ -55,7 +55,7 @@ namespace
                 if (!coId.isEmpty() && !checked.contains(coId))
                 {
                     checked.insert(coId);
-                    if (pInterpreter->exists(coId, MODIFIER_FUNCTION))
+                    if (pInterpreter->exists(coId, MOVEMENT_COST_MODIFIER_FN))
                     {
                         return true;
                     }
@@ -65,7 +65,7 @@ namespace
                     if (!perk.isEmpty() && !checked.contains(perk))
                     {
                         checked.insert(perk);
-                        if (pInterpreter->exists(perk, MODIFIER_FUNCTION))
+                        if (pInterpreter->exists(perk, MOVEMENT_COST_MODIFIER_FN))
                         {
                             return true;
                         }
@@ -83,7 +83,6 @@ namespace
         {
             return true;
         }
-        static const QString MODIFIER_FUNCTION = QStringLiteral("getMovementcostModifier");
         QSet<QString> checked;
         const qint32 width = map.getMapWidth();
         const qint32 height = map.getMapHeight();
@@ -102,7 +101,7 @@ namespace
                     continue;
                 }
                 checked.insert(terrainId);
-                if (pInterpreter->exists(terrainId, MODIFIER_FUNCTION))
+                if (pInterpreter->exists(terrainId, MOVEMENT_COST_MODIFIER_FN))
                 {
                     return true;
                 }
@@ -242,16 +241,21 @@ namespace Coordinator
         epoch.playerTeams.reserve(static_cast<std::size_t>(playerCount));
         epoch.coIds.reserve(playerCount * CO_SLOT_COUNT);
         epoch.coPowerModes.reserve(static_cast<std::size_t>(playerCount) * CO_SLOT_COUNT);
+        epoch.coUnitCoords.reserve(static_cast<std::size_t>(playerCount) * CO_SLOT_COUNT * 2);
         for (qint32 player = 0; player < playerCount; ++player)
         {
             Player* pPlayer = map.getPlayer(player);
-            epoch.playerTeams.push_back(pPlayer != nullptr ? pPlayer->getTeam() : NO_OWNER);
+            epoch.playerTeams.push_back(pPlayer != nullptr ? pPlayer->getTeam() : Coordinator::NO_OWNER);
             for (qint32 slot = 0; slot < CO_SLOT_COUNT; ++slot)
             {
                 CO* pCO = pPlayer != nullptr ? pPlayer->getCO(static_cast<quint8>(slot)) : nullptr;
                 epoch.coIds.append(pCO != nullptr ? pCO->getCoID() : QString());
                 epoch.coPerks.append(pCO != nullptr ? pCO->getPerkList().join(QChar(',')) : QString());
                 epoch.coPowerModes.push_back(pCO != nullptr ? static_cast<qint32>(pCO->getPowerMode()) : NO_CO);
+                Unit* pCoUnit = pCO != nullptr ? pCO->getCOUnit() : nullptr;
+                const bool onBoard = pCoUnit != nullptr && pCoUnit->getTerrain() != nullptr;
+                epoch.coUnitCoords.push_back(onBoard ? pCoUnit->getX() : -1);
+                epoch.coUnitCoords.push_back(onBoard ? pCoUnit->getY() : -1);
             }
         }
         // Building::setOwner never touches the terrain generation, so ownership is fingerprinted directly.
@@ -268,7 +272,7 @@ namespace Coordinator
                     continue;
                 }
                 Player* pOwner = pBuilding->getOwner();
-                epoch.buildingOwners.push_back(pOwner != nullptr ? pOwner->getPlayerID() : NO_OWNER);
+                epoch.buildingOwners.push_back(pOwner != nullptr ? pOwner->getPlayerID() : Coordinator::NO_OWNER);
             }
         }
         return epoch;
@@ -286,6 +290,7 @@ namespace Coordinator
         m_grids.clear();
         m_epoch = MobilityEpoch();
         m_hasEpoch = false;
+        m_freezeDepth = 0;
         m_epochHasTerrainMod.reset();
         m_epochHasCoMoveMod.reset();
         m_buildCount = 0;
@@ -304,7 +309,9 @@ namespace Coordinator
             return false;
         }
         const qint32 playerCount = map.getPlayerCount();
-        if (static_cast<std::size_t>(std::max<qint32>(0, playerCount)) != m_epoch.playerTeams.size())
+        if (static_cast<std::size_t>(std::max<qint32>(0, playerCount)) != m_epoch.playerTeams.size() ||
+            static_cast<std::size_t>(std::max<qint32>(0, playerCount)) * MobilityEpoch::CO_SLOT_COUNT * 2 !=
+                m_epoch.coUnitCoords.size())
         {
             return false;
         }
@@ -312,7 +319,7 @@ namespace Coordinator
         for (qint32 player = 0; player < playerCount; ++player)
         {
             Player* pPlayer = map.getPlayer(player);
-            const qint32 team = pPlayer != nullptr ? pPlayer->getTeam() : MobilityEpoch::NO_OWNER;
+            const qint32 team = pPlayer != nullptr ? pPlayer->getTeam() : Coordinator::NO_OWNER;
             if (team != m_epoch.playerTeams[static_cast<std::size_t>(player)])
             {
                 return false;
@@ -322,6 +329,15 @@ namespace Coordinator
                 CO* pCO = pPlayer != nullptr ? pPlayer->getCO(static_cast<quint8>(slot)) : nullptr;
                 const qint32 powerMode = pCO != nullptr ? static_cast<qint32>(pCO->getPowerMode()) : MobilityEpoch::NO_CO;
                 if (powerMode != m_epoch.coPowerModes[static_cast<std::size_t>(coSlotIndex)])
+                {
+                    return false;
+                }
+                Unit* pCoUnit = pCO != nullptr ? pCO->getCOUnit() : nullptr;
+                const bool onBoard = pCoUnit != nullptr && pCoUnit->getTerrain() != nullptr;
+                const qint32 coX = onBoard ? pCoUnit->getX() : -1;
+                const qint32 coY = onBoard ? pCoUnit->getY() : -1;
+                const std::size_t coordBase = static_cast<std::size_t>(coSlotIndex) * 2;
+                if (coX != m_epoch.coUnitCoords[coordBase] || coY != m_epoch.coUnitCoords[coordBase + 1])
                 {
                     return false;
                 }
@@ -377,7 +393,7 @@ namespace Coordinator
                     return false;
                 }
                 Player* pOwner = pBuilding->getOwner();
-                const qint32 ownerId = pOwner != nullptr ? pOwner->getPlayerID() : MobilityEpoch::NO_OWNER;
+                const qint32 ownerId = pOwner != nullptr ? pOwner->getPlayerID() : Coordinator::NO_OWNER;
                 if (ownerId != m_epoch.buildingOwners[bldgIdx++])
                 {
                     return false;

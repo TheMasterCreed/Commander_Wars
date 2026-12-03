@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 
 namespace Coordinator
 {
@@ -117,4 +118,30 @@ namespace Coordinator
             return divideRoundHalfAwayFromZero(replacementCost * hpSteps, UNIT_HP_STEPS);
         }
     };
+
+    constexpr bool checkedAdd(MilliFunds & value, MilliFunds term)
+    {
+        constexpr auto minimum = std::numeric_limits<MilliFunds>::min();
+        constexpr auto maximum = std::numeric_limits<MilliFunds>::max();
+        if ((term > 0 && value > maximum - term) ||
+            (term < 0 && value < minimum - term))
+        {
+            return false;
+        }
+        value += term;
+        return true;
+    }
+
+    constexpr bool checkedSubtract(MilliFunds & value, MilliFunds term)
+    {
+        constexpr auto minimum = std::numeric_limits<MilliFunds>::min();
+        constexpr auto maximum = std::numeric_limits<MilliFunds>::max();
+        if ((term > 0 && value < minimum + term) ||
+            (term < 0 && value > maximum + term))
+        {
+            return false;
+        }
+        value -= term;
+        return true;
+    }
 }

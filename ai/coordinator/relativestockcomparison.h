@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ai/coordinator/continuationinterval.h"
+#include "ai/coordinator/economicledger.h"
 
 namespace Coordinator
 {
@@ -129,30 +130,15 @@ namespace Coordinator
 
     namespace RelativeStockDetail
     {
+        // WAVE1-SHIM: forward to canonical economicledger.h helpers until untouched Core callers migrate in Wave 2.
         inline bool checkedAdd(MilliFunds & value, MilliFunds term)
         {
-            constexpr auto minimum = std::numeric_limits<MilliFunds>::min();
-            constexpr auto maximum = std::numeric_limits<MilliFunds>::max();
-            if ((term > 0 && value > maximum - term) ||
-                (term < 0 && value < minimum - term))
-            {
-                return false;
-            }
-            value += term;
-            return true;
+            return Coordinator::checkedAdd(value, term);
         }
 
         inline bool checkedSubtract(MilliFunds & value, MilliFunds term)
         {
-            constexpr auto minimum = std::numeric_limits<MilliFunds>::min();
-            constexpr auto maximum = std::numeric_limits<MilliFunds>::max();
-            if ((term > 0 && value < minimum + term) ||
-                (term < 0 && value > maximum + term))
-            {
-                return false;
-            }
-            value -= term;
-            return true;
+            return Coordinator::checkedSubtract(value, term);
         }
 
         inline bool canonical(const RelativeStockQuote & quote)

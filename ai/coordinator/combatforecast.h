@@ -10,7 +10,6 @@
 #include <tuple>
 
 #include "ai/coordinator/mobilityfield.h"
-#include "ai/coordinator/townworkerfence.h"
 #include "ai/coordinator/screenfireprofile.h"
 #include "ai/coordinator/combatencirclement.h"
 #include "ai/coordinator/combatrecruitreply.h"
@@ -126,7 +125,6 @@ namespace Coordinator
             std::vector<std::int32_t> posReachDirty;
             Key posLookupKey{};
             std::vector<int> targetUnits;
-            std::vector<std::uint8_t> completedCaptures;
             std::vector<std::array<int, 2>> counterLoad;
             std::vector<std::size_t> poolPosByUnit;
             std::vector<std::size_t> shooterCounts;
@@ -144,29 +142,24 @@ namespace Coordinator
         };
         struct KeyHash
         {
-            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
-            static constexpr std::size_t HASH_LEFT_SHIFT = 6;
             std::size_t operator()(const Key & k) const noexcept
             {
-                std::size_t h = static_cast<std::size_t>(std::get<0>(k)) * HASH_MIX;
-                h ^= static_cast<std::size_t>(std::get<1>(k)) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(std::get<2>(k)) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(std::get<3>(k)) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
+                std::size_t h = Coordinator::hashCombine(0, static_cast<std::size_t>(std::get<0>(k)));
+                h = Coordinator::hashCombine(h, static_cast<std::size_t>(std::get<1>(k)));
+                h = Coordinator::hashCombine(h, static_cast<std::size_t>(std::get<2>(k)));
+                h = Coordinator::hashCombine(h, static_cast<std::size_t>(std::get<3>(k)));
                 for (const int b : std::get<4>(k))
-                    h ^= static_cast<std::size_t>(b) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
+                    h = Coordinator::hashCombine(h, static_cast<std::size_t>(b));
                 return h;
             }
         };
         struct UnblockedKeyHash
         {
-            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
-            static constexpr std::size_t HASH_LEFT_SHIFT = 6;
             std::size_t operator()(const UnblockedKey & k) const noexcept
             {
-                std::size_t h = static_cast<std::size_t>(std::get<0>(k)) * HASH_MIX;
-                h ^= static_cast<std::size_t>(std::get<1>(k)) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(std::get<2>(k)) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                return h;
+                std::size_t h = Coordinator::hashCombine(0, static_cast<std::size_t>(std::get<0>(k)));
+                h = Coordinator::hashCombine(h, static_cast<std::size_t>(std::get<1>(k)));
+                return Coordinator::hashCombine(h, static_cast<std::size_t>(std::get<2>(k)));
             }
         };
         struct UnblockedField
@@ -216,7 +209,6 @@ namespace Coordinator
         std::int32_t height{0};
         std::int64_t *workLeft{};
         TilePoint guardedHQ{INVALID_TILE};
-        std::set<std::pair<int,int>> contestableSites;
         // A proposed F0 purchase is present before the opponent chooses its E0 movement.
         std::set<std::pair<int,int>> friendlyBirthSites;
         std::function<double(int, int, int)> weapon;
@@ -232,8 +224,6 @@ namespace Coordinator
         TilePoint containFrom{INVALID_TILE};
         bool pay(std::int64_t work) const
         {
-            pumpUiEventsIfDue();
-            requireTownOwnerState("OUTER_COMBAT_WORK");
             if (!workLeft || work < 0 || *workLeft < work)
                 return false;
             *workLeft -= work;

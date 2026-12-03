@@ -74,37 +74,6 @@ namespace
         return capturedColumn == NO_STOCK_COLUMN ? NO_SEQUENTIAL_NODE : futureNodeOfColumn(columns, capturedColumn);
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-    // Counts the state a pricing copy reaches once it clears the action's own captured node.
-    void countLaterState(LaterListMeasure & measure, SequentialLaterList later, std::int32_t capturedNode)
-    {
-        if (capturedNode != NO_SEQUENTIAL_NODE)
-        {
-            clearLaterNode(later, capturedNode);
-        }
-        if (later.state == SequentialLaterState::Complete)
-        {
-            ++measure.completeRows;
-            return;
-        }
-        switch (later.check)
-        {
-            case SequentialLaterCheck::Unprepared:
-                ++measure.unpreparedRows;
-                return;
-            case SequentialLaterCheck::Overflow:
-                ++measure.overflowRows;
-                return;
-            case SequentialLaterCheck::NegativeStream:
-                ++measure.negativeStreamRows;
-                return;
-            case SequentialLaterCheck::Passed:
-                break;
-        }
-        ++(later.earlyNodes == 1 ? measure.earlyNodeRows : measure.earlyNodesRows);
-    }
-#endif
-
     // The ceiling refunds each captured node price once, so a second capturer of it would be unsound.
     bool claimCapturedNode(std::vector<bool> & capturedNodes, std::int32_t node)
     {
@@ -376,17 +345,7 @@ namespace Coordinator
             return known->second;
         }
         const MobilityCostGrid & grid = m_grids[static_cast<std::size_t>(gridIdentity)];
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-        const auto started = std::chrono::steady_clock::now();
-#endif
         m_reach.build(grid, tile, movementPoints, UNBOUNDED_ACTIVATIONS, m_columnTiles);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-        m_laterMeasure.floodNanos += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - started).count();
-        ++m_laterMeasure.endpointFloods;
-        m_laterMeasure.settledWithLimit += m_reach.settledTiles(m_horizonTurns);
-        m_laterMeasure.settledWithoutLimit += m_reach.settledTiles(UNBOUNDED_ACTIVATIONS);
-#endif
         if (!m_arrivals.contains(key))
         {
             m_arrivals.emplace(key, readArrivals(m_horizonTurns));
@@ -411,9 +370,6 @@ namespace Coordinator
                                               std::span<const std::int32_t> nodeSlots, SequentialLaterList & later)
     {
         const ArrivalVectors & raw = rawArrivalsFrom(row.gridIdentity, mover.movementPoints, mover.tile);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-        const auto started = std::chrono::steady_clock::now();
-#endif
         later = {};
         later.check = SequentialLaterCheck::Passed;
         const auto fail = [&later](SequentialLaterCheck cause)
@@ -458,13 +414,6 @@ namespace Coordinator
             }
         }
         settleLaterState(later);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-        ++m_laterMeasure.rowsPrepared;
-        m_laterMeasure.mostQualifyingNodes =
-            std::max(m_laterMeasure.mostQualifyingNodes, static_cast<std::int64_t>(later.entries.size()));
-        m_laterMeasure.preparationNanos += std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - started).count();
-#endif
     }
 
     std::vector<MilliFunds> PropertyStockField::actingWeights(std::int32_t row, const PropertyStockActor & actor)
@@ -562,35 +511,72 @@ namespace Coordinator
         return m_scratchSolver.optimum();
     }
 
-    std::int32_t PropertyStockField::enemyRowOf(std::int32_t knowledgeIndex) const
+    namespace
     {
-        if (knowledgeIndex < 0)
-        {
-            return NO_STOCK_ROW;
-        }
-        if (m_enemyRowIndexCount != m_theirs.rows.size())
+        void buildSideKnowledgeIndex(const std::vector<PropertyStockRow> & rows,
+                                     std::vector<std::int32_t> & indexByKnowledge,
+                                     std::size_t & indexedCount)
         {
             std::int32_t maxKi = -1;
-            for (const PropertyStockRow & r : m_theirs.rows)
+            for (const PropertyStockRow & r : rows)
             {
                 if (r.knowledgeIndex > maxKi)
                 {
                     maxKi = r.knowledgeIndex;
                 }
             }
-            m_enemyRowByKnowledge.assign(static_cast<std::size_t>(maxKi + 1), NO_STOCK_ROW);
-            for (std::size_t row = 0; row < m_theirs.rows.size(); ++row)
+            indexByKnowledge.assign(static_cast<std::size_t>(maxKi + 1), NO_STOCK_ROW);
+            for (std::size_t row = 0; row < rows.size(); ++row)
             {
-                const std::int32_t ki = m_theirs.rows[row].knowledgeIndex;
-                if (ki >= 0 && m_enemyRowByKnowledge[static_cast<std::size_t>(ki)] == NO_STOCK_ROW)
+                const std::int32_t ki = rows[row].knowledgeIndex;
+                if (ki >= 0 && indexByKnowledge[static_cast<std::size_t>(ki)] == NO_STOCK_ROW)
                 {
-                    m_enemyRowByKnowledge[static_cast<std::size_t>(ki)] = static_cast<std::int32_t>(row);
+                    indexByKnowledge[static_cast<std::size_t>(ki)] = static_cast<std::int32_t>(row);
                 }
             }
-            m_enemyRowIndexCount = m_theirs.rows.size();
+            indexedCount = rows.size();
         }
-        const auto idx = static_cast<std::size_t>(knowledgeIndex);
-        return idx < m_enemyRowByKnowledge.size() ? m_enemyRowByKnowledge[idx] : NO_STOCK_ROW;
+
+        std::int32_t rowByKnowledgeIndex(const std::vector<PropertyStockRow> & rows,
+                                         const std::vector<std::int32_t> & indexByKnowledge,
+                                         std::size_t indexedCount,
+                                         std::int32_t knowledgeIndex)
+        {
+            if (knowledgeIndex < 0)
+            {
+                return NO_STOCK_ROW;
+            }
+            if (indexedCount == rows.size())
+            {
+                const auto idx = static_cast<std::size_t>(knowledgeIndex);
+                return idx < indexByKnowledge.size() ? indexByKnowledge[idx] : NO_STOCK_ROW;
+            }
+            // Fallback for tests mutating rows directly without calling buildRowKnowledgeIndices().
+            for (std::size_t row = 0; row < rows.size(); ++row)
+            {
+                if (rows[row].knowledgeIndex == knowledgeIndex)
+                {
+                    return static_cast<std::int32_t>(row);
+                }
+            }
+            return NO_STOCK_ROW;
+        }
+    }
+
+    void PropertyStockField::buildRowKnowledgeIndices()
+    {
+        buildSideKnowledgeIndex(m_ours.rows, m_ourRowByKnowledge, m_ourRowIndexCount);
+        buildSideKnowledgeIndex(m_theirs.rows, m_enemyRowByKnowledge, m_enemyRowIndexCount);
+    }
+
+    std::int32_t PropertyStockField::ourRowOf(std::int32_t knowledgeIndex) const
+    {
+        return rowByKnowledgeIndex(m_ours.rows, m_ourRowByKnowledge, m_ourRowIndexCount, knowledgeIndex);
+    }
+
+    std::int32_t PropertyStockField::enemyRowOf(std::int32_t knowledgeIndex) const
+    {
+        return rowByKnowledgeIndex(m_theirs.rows, m_enemyRowByKnowledge, m_enemyRowIndexCount, knowledgeIndex);
     }
 
     MilliFunds PropertyStockField::enemyOptimumWithout(std::int32_t removedRow)
@@ -625,6 +611,47 @@ namespace Coordinator
         }
         result.ourOpenOptimum = ourOpenOptimum(facts);
         result.jointEnemyOptimum = m_enemyOptimum;
+        const std::size_t enemyRows = m_theirs.rows.size();
+        const std::size_t enemyCols = m_theirs.columns.size();
+        if (!facts.capturedColumns.empty() && enemyRows > 0 && enemyCols > 0 &&
+            m_theirs.weights.size() >= enemyRows * enemyCols)
+        {
+            bool ownershipChanged = false;
+            std::vector<MilliFunds> updatedWeights;
+            for (const std::int32_t column : facts.capturedColumns)
+            {
+                if (column < 0 || static_cast<std::size_t>(column) >= enemyCols ||
+                    static_cast<std::size_t>(column) >= m_ours.columns.size() ||
+                    m_ours.columns[static_cast<std::size_t>(column)].ownerBefore == STOCK_OWNER_AFTER)
+                {
+                    continue;
+                }
+                if (!ownershipChanged)
+                {
+                    updatedWeights = m_theirs.weights;
+                    ownershipChanged = true;
+                }
+                const PropertyStockColumn updatedCol =
+                    mirroredColumn(capturedColumn(m_ours.columns[static_cast<std::size_t>(column)]));
+                const auto colIdx = static_cast<std::size_t>(column);
+                const bool haveArrivals = m_enemyArrivals.size() >= enemyRows * enemyCols;
+                for (std::size_t r = 0; r < enemyRows; ++r)
+                {
+                    const PropertyStockRow & eRow = m_theirs.rows[r];
+                    const std::int32_t arrival = haveArrivals
+                        ? m_enemyArrivals[r * enemyCols + colIdx]
+                        : arrivalsFrom(eRow.gridIdentity, eRow.movementPoints, eRow.tile).activations[colIdx];
+                    updatedWeights[r * enemyCols + colIdx] = columnWeight(
+                        updatedCol, ArrivalFacts{arrival, carriedFor(eRow, column), eRow.captureRate},
+                        m_capturePointsToCapture, m_horizonTurns);
+                }
+            }
+            if (ownershipChanged)
+            {
+                m_scratchSolver.solve(m_theirs.rowCount(), m_theirs.columnCount(), updatedWeights);
+                result.jointEnemyOptimum = m_scratchSolver.optimum();
+            }
+        }
         result.stockAbsolute =
             result.ownedBaseline +
             result.ownershipFlipSwingTotal +
@@ -942,32 +969,6 @@ namespace Coordinator
         return captured;
     }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-    DiagnosticPricingModels JointPlanStockValuer::diagnosticPricingModels(
-        const PropertyStockField & field, std::span<const ContinuationKey> keys)
-    {
-        DiagnosticPricingModels result;
-        result.models.resize(keys.size());
-        const DiagnosticCatalogKeys selected = diagnosticCatalogKeys(field, keys);
-        auto build = selected.validKeys.empty() ? std::nullopt :
-            buildCheapModelFor(field, planActions(selected.catalog), true, &result.classes, nullptr);
-        if (!build)
-        {
-            return result;
-        }
-        for (std::size_t valid = 0; valid < selected.validKeys.size(); ++valid)
-        {
-            const ContinuationKey & key = selected.validKeys[valid];
-            const PropertyStockField::JointActionFacts facts = build->field->jointActionFacts(planActions(key));
-            result.models[selected.validIndices[valid]] = dualModel(*build->future, build->model, key,
-                capturedNodesOf(build->future->columns, facts.capturedColumns));
-        }
-        result.catalog = build->future;
-        result.laterList = build->field->m_laterMeasure;
-        return result;
-    }
-#endif
-
     void JointPlanStockValuer::ourStockNodes(const PropertyStockField & field, std::vector<std::int32_t> & nodeSlots,
                                              std::vector<PropertyStockColumn> & nodeColumns)
     {
@@ -1106,9 +1107,6 @@ namespace Coordinator
     {
         std::unique_ptr<PropertyStockField> pricingField =
             std::make_unique<PropertyStockField>(source);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-        pricingField->m_laterMeasure = {};
-#endif
         std::vector<std::int32_t> nodeSlots;
         std::vector<PropertyStockColumn> nodeColumns;
         ourStockNodes(*pricingField, nodeSlots, nodeColumns);
@@ -1185,9 +1183,6 @@ namespace Coordinator
             if (future)
             {
                 future->actions.push_back({canonicalPlanActionKey(action), row});
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-                countLaterState(pricingField->m_laterMeasure, row.later, capturedNodeOf(nodeColumns, capturedColumn));
-#endif
             }
             CheapRowTerms terms =
                 cheapRowTerms(templateInstance,
@@ -1347,78 +1342,136 @@ namespace Coordinator
         return result;
     }
 
+    struct ReplyStockContext::ImmutableBase
+    {
+        PropertyStockField field;
+        std::vector<std::int32_t> nodeSlots;
+        std::vector<std::int32_t> nodeOfSlot;
+        std::vector<PropertyStockColumn> nodeColumns;
+        std::vector<SequentialClassKey> initialClassKeys;
+        std::vector<SequentialClassTable> initialClassTables;
+        std::vector<std::int32_t> classOfRow;
+        std::vector<SequentialRow> dayRows;
+        std::vector<std::int32_t> minOurDayTurn;
+        std::vector<std::int32_t> enemyRowByKnowledge;
+        std::vector<EnemyClaim> allEnemyClaims;
+        std::vector<std::int32_t> baseClaimedEnemyTurn;
+        bool valid{false};
+    };
+
     ReplyStockContext::ReplyStockContext(const PropertyStockField & field, std::int64_t allowance,
         std::span<const MobilityCostGrid> projectedGrids, std::span<const int> gridOfUnit)
-        : m_field(nullptr)
     {
         if (!m_meter.open(allowance)) return;
+        const std::int32_t safeHorizon = std::max<std::int32_t>(0, field.m_horizonTurns);
+        if (!gridOfUnit.empty())
+        {
+            for (const PropertyStockRow & row : field.m_ours.rows)
+            {
+                if (row.knowledgeIndex < 0 || static_cast<std::size_t>(row.knowledgeIndex) >= gridOfUnit.size())
+                {
+                    return;
+                }
+            }
+        }
         if (allowance != std::numeric_limits<std::int64_t>::max())
         {
-            std::set<std::tuple<int,int,int>> classes;
+            std::set<std::tuple<int, int, int>> classes;
             for (const auto & row : field.m_ours.rows)
-                classes.emplace(gridOfUnit.empty() ? row.gridIdentity : gridOfUnit[row.knowledgeIndex], row.movementPoints,row.captureRate);
-            const auto columns = static_cast<std::int64_t>(field.m_columnTiles.size());
-            const auto copies = static_cast<std::int64_t>(field.m_grids.size()+projectedGrids.size()+field.m_ours.rows.size());
-            const auto floods = static_cast<std::int64_t>(classes.size())*(columns+1);
-            const auto cells = masterWorkProduct(static_cast<std::size_t>(field.m_width)*field.m_height,copies+floods+1);
-            const auto tables = masterWorkProduct(static_cast<std::size_t>(columns)*columns,classes.size()*field.m_horizonTurns);
-            if (!cells || !tables || !chargeMasterWork(m_meter,*cells+1,1,REPLY_STOCK_WORK) ||
-                !chargeMasterWork(m_meter,*tables+1,1,REPLY_STOCK_WORK)) return;
+            {
+                if (!gridOfUnit.empty() &&
+                    (row.knowledgeIndex < 0 || static_cast<std::size_t>(row.knowledgeIndex) >= gridOfUnit.size()))
+                {
+                    return;
+                }
+                classes.emplace(gridOfUnit.empty() ? row.gridIdentity
+                                                   : gridOfUnit[static_cast<std::size_t>(row.knowledgeIndex)],
+                                row.movementPoints, row.captureRate);
+            }
+            const std::size_t colCount = field.m_columnTiles.size();
+            const std::optional<std::int64_t> area = (field.m_width > 0 && field.m_height > 0)
+                ? masterWorkProduct(static_cast<std::size_t>(field.m_width), static_cast<std::size_t>(field.m_height))
+                : std::optional<std::int64_t>{0};
+            const std::size_t copies = field.m_grids.size() + projectedGrids.size() + field.m_ours.rows.size();
+            const std::optional<std::int64_t> floods = masterWorkProduct(classes.size(), colCount + 1);
+            const auto maxInt64 = std::numeric_limits<std::int64_t>::max();
+            const std::optional<std::int64_t> cellFactor =
+                (floods && *floods >= 0 && *floods < maxInt64 &&
+                 copies < static_cast<std::size_t>(maxInt64 - *floods))
+                    ? std::optional<std::int64_t>{static_cast<std::int64_t>(copies) + *floods + 1}
+                    : std::nullopt;
+            const std::optional<std::int64_t> cells = (area && cellFactor && *area >= 0 && *cellFactor >= 0)
+                ? masterWorkProduct(static_cast<std::size_t>(*area), static_cast<std::size_t>(*cellFactor))
+                : std::nullopt;
+            const std::optional<std::int64_t> colSq = masterWorkProduct(colCount, colCount);
+            const std::optional<std::int64_t> tableLayers =
+                masterWorkProduct(classes.size(), static_cast<std::size_t>(safeHorizon));
+            const std::optional<std::int64_t> tables = (colSq && tableLayers && *colSq >= 0 && *tableLayers >= 0)
+                ? masterWorkProduct(static_cast<std::size_t>(*colSq), static_cast<std::size_t>(*tableLayers))
+                : std::nullopt;
+            if (!cells || !tables || *cells >= maxInt64 || *tables >= maxInt64 ||
+                !chargeMasterWork(m_meter, static_cast<std::size_t>(*cells) + 1, 1, REPLY_STOCK_WORK) ||
+                !chargeMasterWork(m_meter, static_cast<std::size_t>(*tables) + 1, 1, REPLY_STOCK_WORK))
+            {
+                return;
+            }
         }
-        m_field=std::make_unique<PropertyStockField>(field);
+        auto base = std::make_shared<ImmutableBase>();
+        base->field = field;
+        base->field.buildRowKnowledgeIndices();
         if (!gridOfUnit.empty())
         {
             // Appended slots keep cached terrain-only or day-start arrival keys distinct.
-            const auto offset = static_cast<int>(m_field->m_grids.size());
-            m_field->m_grids.insert(m_field->m_grids.end(), projectedGrids.begin(), projectedGrids.end());
-            m_field->m_ours.weights.clear();
-            for (auto & row : m_field->m_ours.rows)
+            const auto offset = static_cast<int>(base->field.m_grids.size());
+            base->field.m_grids.insert(base->field.m_grids.end(), projectedGrids.begin(), projectedGrids.end());
+            base->field.m_ours.weights.clear();
+            for (auto & row : base->field.m_ours.rows)
             {
                 const int grid = gridOfUnit[static_cast<std::size_t>(row.knowledgeIndex)];
                 if (grid < 0 || static_cast<std::size_t>(grid) >= projectedGrids.size()) return;
                 row.gridIdentity = offset + grid;
-                const auto & arrivals = m_field->arrivalsFrom(row.gridIdentity,row.movementPoints,row.tile);
-                const auto weights = m_field->rowWeights(m_field->m_ours,arrivals.activations,row);
-                m_field->m_ours.weights.insert(m_field->m_ours.weights.end(),weights.begin(),weights.end());
+                const auto & arrivals = base->field.arrivalsFrom(row.gridIdentity, row.movementPoints, row.tile);
+                const auto weights = base->field.rowWeights(base->field.m_ours, arrivals.activations, row);
+                base->field.m_ours.weights.insert(base->field.m_ours.weights.end(), weights.begin(), weights.end());
             }
         }
-        JointPlanStockValuer::ourStockNodes(*m_field, m_nodeSlots, m_nodeColumns);
-        m_nodeOfSlot.assign(m_field->m_columnTiles.size(), NO_SEQUENTIAL_NODE);
-        for (std::size_t n = 0; n < m_nodeSlots.size(); ++n)
+        JointPlanStockValuer::ourStockNodes(base->field, base->nodeSlots, base->nodeColumns);
+        base->nodeOfSlot.assign(base->field.m_columnTiles.size(), NO_SEQUENTIAL_NODE);
+        for (std::size_t n = 0; n < base->nodeSlots.size(); ++n)
         {
-            const std::int32_t slot = m_nodeSlots[n];
-            if (slot >= 0 && static_cast<std::size_t>(slot) < m_nodeOfSlot.size())
+            const std::int32_t slot = base->nodeSlots[n];
+            if (slot >= 0 && static_cast<std::size_t>(slot) < base->nodeOfSlot.size())
             {
-                m_nodeOfSlot[static_cast<std::size_t>(slot)] = static_cast<std::int32_t>(n);
+                base->nodeOfSlot[static_cast<std::size_t>(slot)] = static_cast<std::int32_t>(n);
             }
         }
-        m_classOfRow =
-            JointPlanStockValuer::dayClassIndices(*m_field, m_nodeSlots, m_nodeColumns, m_classKeys, m_classTables);
-        m_dayRows.reserve(m_classOfRow.size());
-        for (std::size_t row = 0; row < m_classOfRow.size(); ++row)
+        base->classOfRow = JointPlanStockValuer::dayClassIndices(
+            base->field, base->nodeSlots, base->nodeColumns, base->initialClassKeys, base->initialClassTables);
+        base->dayRows.reserve(base->classOfRow.size());
+        for (std::size_t row = 0; row < base->classOfRow.size(); ++row)
         {
-            m_dayRows.push_back(JointPlanStockValuer::daySequentialRow(
-                *m_field, static_cast<std::int32_t>(row), m_nodeSlots, m_classOfRow[row]));
+            base->dayRows.push_back(JointPlanStockValuer::daySequentialRow(
+                base->field, static_cast<std::int32_t>(row), base->nodeSlots, base->classOfRow[row]));
         }
-        m_minOurDayTurn.assign(m_nodeColumns.size(), std::numeric_limits<std::int32_t>::max());
-        for (const SequentialRow & row : m_dayRows)
+        base->minOurDayTurn.assign(base->nodeColumns.size(), std::numeric_limits<std::int32_t>::max());
+        for (const SequentialRow & row : base->dayRows)
         {
-            const std::size_t limit = std::min(row.ownedTurn.size(), m_minOurDayTurn.size());
+            const std::size_t limit = std::min(row.ownedTurn.size(), base->minOurDayTurn.size());
             for (std::size_t n = 0; n < limit; ++n)
             {
-                if (row.ownedTurn[n] != NO_CAPTURE_TURNS && row.ownedTurn[n] < m_minOurDayTurn[n])
+                if (row.ownedTurn[n] != NO_CAPTURE_TURNS && row.ownedTurn[n] < base->minOurDayTurn[n])
                 {
-                    m_minOurDayTurn[n] = row.ownedTurn[n];
+                    base->minOurDayTurn[n] = row.ownedTurn[n];
                 }
             }
         }
-        const std::size_t enemyColCount = m_field->m_theirs.columns.size();
-        const std::size_t enemyRowCount = m_field->m_theirs.rows.size();
+        const std::size_t enemyColCount = base->field.m_theirs.columns.size();
+        const std::size_t enemyRowCount = base->field.m_theirs.rows.size();
         if (enemyRowCount > 0 && enemyColCount > 0 &&
-            m_field->m_enemyArrivals.size() >= enemyRowCount * enemyColCount)
+            base->field.m_enemyArrivals.size() >= enemyRowCount * enemyColCount)
         {
             std::int32_t maxEnemyKi = -1;
-            for (const PropertyStockRow & eRow : m_field->m_theirs.rows)
+            for (const PropertyStockRow & eRow : base->field.m_theirs.rows)
             {
                 if (eRow.knowledgeIndex > maxEnemyKi)
                 {
@@ -1427,64 +1480,119 @@ namespace Coordinator
             }
             if (maxEnemyKi >= 0)
             {
-                m_enemyRowByKnowledge.assign(static_cast<std::size_t>(maxEnemyKi + 1), NO_STOCK_ROW);
+                base->enemyRowByKnowledge.assign(static_cast<std::size_t>(maxEnemyKi + 1), NO_STOCK_ROW);
                 for (std::size_t r = 0; r < enemyRowCount; ++r)
                 {
-                    const std::int32_t ki = m_field->m_theirs.rows[r].knowledgeIndex;
-                    if (ki >= 0 && m_enemyRowByKnowledge[static_cast<std::size_t>(ki)] == NO_STOCK_ROW)
+                    const std::int32_t ki = base->field.m_theirs.rows[r].knowledgeIndex;
+                    if (ki >= 0 && base->enemyRowByKnowledge[static_cast<std::size_t>(ki)] == NO_STOCK_ROW)
                     {
-                        m_enemyRowByKnowledge[static_cast<std::size_t>(ki)] = static_cast<std::int32_t>(r);
+                        base->enemyRowByKnowledge[static_cast<std::size_t>(ki)] = static_cast<std::int32_t>(r);
                     }
                 }
             }
-            m_allEnemyClaims.reserve(enemyRowCount * enemyColCount);
+            base->allEnemyClaims.reserve(enemyRowCount * enemyColCount);
             for (std::size_t r = 0; r < enemyRowCount; ++r)
             {
-                const PropertyStockRow & eRow = m_field->m_theirs.rows[r];
+                const PropertyStockRow & eRow = base->field.m_theirs.rows[r];
                 for (std::size_t c = 0; c < enemyColCount; ++c)
                 {
-                    const std::int32_t arrival = m_field->m_enemyArrivals[r * enemyColCount + c];
+                    const std::int32_t arrival = base->field.m_enemyArrivals[r * enemyColCount + c];
                     if (arrival == UNREACHABLE)
                     {
                         continue;
                     }
-                    const std::int32_t carried = m_field->carriedFor(eRow, static_cast<std::int32_t>(c));
+                    const std::int32_t carried = base->field.carriedFor(eRow, static_cast<std::int32_t>(c));
                     const RawOwnership owned = rawOwnedTurns(arrival, carried, eRow.captureRate,
-                                                             m_field->m_capturePointsToCapture);
+                                                             base->field.m_capturePointsToCapture);
                     if (owned.status == RawOwnershipStatus::Owned)
                     {
-                        m_allEnemyClaims.push_back(EnemyClaim{owned.turns, r, c});
+                        base->allEnemyClaims.push_back(EnemyClaim{owned.turns, r, c});
                     }
                 }
             }
-            std::sort(m_allEnemyClaims.begin(), m_allEnemyClaims.end());
-            m_baseClaimedEnemyTurn.assign(enemyColCount, std::numeric_limits<std::int32_t>::max());
+            std::sort(base->allEnemyClaims.begin(), base->allEnemyClaims.end());
+            base->baseClaimedEnemyTurn.assign(enemyColCount, std::numeric_limits<std::int32_t>::max());
             std::vector<std::uint8_t> enemyUsed(enemyRowCount, 0);
             std::size_t matched = 0;
-            for (const EnemyClaim & claim : m_allEnemyClaims)
+            for (const EnemyClaim & claim : base->allEnemyClaims)
             {
                 if (enemyUsed[claim.row] != 0 ||
-                    m_baseClaimedEnemyTurn[claim.col] < std::numeric_limits<std::int32_t>::max())
+                    base->baseClaimedEnemyTurn[claim.col] < std::numeric_limits<std::int32_t>::max())
                 {
                     continue;
                 }
                 enemyUsed[claim.row] = 1;
-                m_baseClaimedEnemyTurn[claim.col] = claim.turns;
+                base->baseClaimedEnemyTurn[claim.col] = claim.turns;
                 if (++matched == enemyRowCount)
                 {
                     break;
                 }
             }
         }
-        m_pricedDayRows.resize(m_dayRows.size());
-        m_valid = true;
+        base->valid = true;
+        m_classKeys = base->initialClassKeys;
+        m_classTables = base->initialClassTables;
+        m_pricedDayRows.resize(base->dayRows.size());
+        m_base = std::move(base);
+    }
+
+    ReplyStockContext ReplyStockContext::cloneForWorker(std::int64_t allowance) const
+    {
+        ReplyStockContext cloned = *this;
+        cloned.m_workingField.reset();
+        cloned.m_meter.open(allowance);
+        return cloned;
+    }
+
+    bool ReplyStockContext::valid() const
+    {
+        return m_base != nullptr && m_base->valid;
+    }
+
+    std::size_t ReplyStockContext::nodeCount() const
+    {
+        return m_base ? m_base->nodeSlots.size() : 0;
+    }
+
+    std::size_t ReplyStockContext::rowCount() const
+    {
+        return m_base ? m_base->dayRows.size() : 0;
+    }
+
+    MilliFunds ReplyStockContext::enemyOptimum() const
+    {
+        return m_base ? m_base->field.enemyOptimum() : 0;
+    }
+
+    TilePoint ReplyStockContext::nodeTile(std::size_t node) const
+    {
+        if (!m_base || node >= m_base->nodeSlots.size()) return INVALID_TILE;
+        return m_base->field.m_columnTiles[static_cast<std::size_t>(m_base->nodeSlots[node])];
+    }
+
+    OwnerSign ReplyStockContext::nodeOwner(std::size_t node) const
+    {
+        return (m_base && node < m_base->nodeColumns.size()) ? m_base->nodeColumns[node].ownerBefore : OwnerSign::Neutral;
+    }
+
+    PropertyStockField & ReplyStockContext::workingField()
+    {
+        if (!m_workingField)
+        {
+            m_workingField = m_base->field;
+        }
+        return *m_workingField;
     }
 
     ReplyStockPriceInstall ReplyStockContext::installPrices(std::span<const MilliFunds> prices)
     {
         ReplyStockPriceInstall result{ReplyStockStatus::Invalid, m_priceVersion};
-        const std::int32_t horizon = m_field->m_horizonTurns;
-        if (!m_valid || horizon < 0 || prices.size() != m_nodeColumns.size())
+        if (!valid() || prices.size() != m_base->nodeColumns.size())
+        {
+            return result;
+        }
+        const std::int32_t horizon = m_base->field.m_horizonTurns;
+        if (horizon < 0)
         {
             return result;
         }
@@ -1493,7 +1601,7 @@ namespace Coordinator
             result.status = ReplyStockStatus::LimitReached;
             return result;
         }
-        if (!MasterFutureDetail::validMasterFuturePrices(m_nodeColumns, prices))
+        if (!MasterFutureDetail::validMasterFuturePrices(m_base->nodeColumns, prices))
         {
             return result;
         }
@@ -1505,7 +1613,7 @@ namespace Coordinator
         m_prices.assign(prices.begin(), prices.end());
         m_pricedClasses.assign(m_classTables.size(), {});
         m_classPriced.assign(m_classTables.size(), false);
-        m_pricedDayRows.assign(m_dayRows.size(), std::nullopt);
+        m_pricedDayRows.assign(m_base->dayRows.size(), std::nullopt);
         for (auto & [key, entry] : m_actions)
         {
             entry.priced.reset();
@@ -1538,7 +1646,7 @@ namespace Coordinator
         {
             return result;
         }
-        const std::vector<PropertyStockColumn> & columns = m_field->m_ours.columns;
+        const std::vector<PropertyStockColumn> & columns = m_base->field.m_ours.columns;
         std::vector<bool> captured(columns.size(), false);
         for (const CanonicalPlanActionKey & action : key)
         {
@@ -1548,11 +1656,11 @@ namespace Coordinator
                 captured[static_cast<std::size_t>(column)] = true;
             }
         }
-        MilliFunds owned = m_field->m_ownedBaseline;
+        MilliFunds owned = m_base->field.m_ownedBaseline;
         for (std::size_t column = 0; column < columns.size(); ++column)
         {
             if (captured[column] &&
-                !RelativeStockDetail::checkedAdd(owned, ownershipFlipSwing(columns[column], m_field->m_horizonTurns)))
+                !RelativeStockDetail::checkedAdd(owned, ownershipFlipSwing(columns[column], m_base->field.m_horizonTurns)))
             {
                 result.status = ReplyStockStatus::ArithmeticFailure;
                 return result;
@@ -1564,11 +1672,11 @@ namespace Coordinator
 
     ReplyStockStatus ReplyStockContext::extend(const ContinuationKey & key, ReplyStockCounters & counters)
     {
-        if (!m_valid)
+        if (!valid())
         {
             return ReplyStockStatus::PreparationFailed;
         }
-        if (!JointPlanStockValuer::validDiagnosticKey(*m_field, key))
+        if (!JointPlanStockValuer::validDiagnosticKey(m_base->field, key))
         {
             return ReplyStockStatus::InvalidKey;
         }
@@ -1579,6 +1687,7 @@ namespace Coordinator
             {
                 continue;
             }
+            PropertyStockField & workField = workingField();
             const PlanRowAction action{
                 .row = act.row(),
                 .destination = TilePoint{act.x(), act.y()},
@@ -1588,7 +1697,8 @@ namespace Coordinator
             };
             const std::size_t classesBefore = m_classTables.size();
             const std::int32_t classIndex = JointPlanStockValuer::actionClassIndexFor(
-                *m_field, action, m_classOfRow, m_nodeSlots, m_nodeColumns, m_classKeys, m_classTables);
+                workField, action, m_base->classOfRow, m_base->nodeSlots, m_base->nodeColumns, m_classKeys,
+                m_classTables);
             if (classIndex == NO_SEQUENTIAL_CLASS)
             {
                 return ReplyStockStatus::PreparationFailed;
@@ -1601,9 +1711,9 @@ namespace Coordinator
             }
             ActionEntry entry;
             entry.row = JointPlanStockValuer::actionSequentialRow(
-                *m_field, action, m_nodeSlots, classIndex, entry.capturedColumn,
+                workField, action, m_base->nodeSlots, classIndex, entry.capturedColumn,
                 LaterListPreparation::Skip);
-            entry.capturedNode = capturedNodeOf(m_nodeColumns, entry.capturedColumn);
+            entry.capturedNode = capturedNodeOf(m_base->nodeColumns, entry.capturedColumn);
             if (entry.capturedNode != NO_SEQUENTIAL_NODE)
             {
                 removeCapturedNode(entry.row, entry.capturedNode);
@@ -1682,8 +1792,8 @@ namespace Coordinator
     ReplyStockStatus ReplyStockContext::claimKey(const ContinuationKey & key, std::vector<bool> & capturedNodes,
                                                  std::vector<bool> & acting, std::span<const std::uint8_t> blockedNodes) const
     {
-        capturedNodes.assign(m_nodeColumns.size(), false);
-        acting.assign(m_dayRows.size(), false);
+        capturedNodes.assign(m_base->nodeColumns.size(), false);
+        acting.assign(m_base->dayRows.size(), false);
         for (const CanonicalPlanActionKey & action : key)
         {
             const ActionEntry & entry = m_actions.at(action);
@@ -1712,15 +1822,15 @@ namespace Coordinator
         {
             return status;
         }
-        instance.horizonTurns = m_field->m_horizonTurns;
-        instance.nodeColumns = m_nodeColumns;
+        instance.horizonTurns = m_base->field.m_horizonTurns;
+        instance.nodeColumns = m_base->nodeColumns;
         instance.classes = m_classTables;
-        instance.rows = m_dayRows;
+        instance.rows = m_base->dayRows;
         for (const CanonicalPlanActionKey & action : key)
         {
             instance.rows[static_cast<std::size_t>(action.row())] = m_actions.at(action).row;
         }
-        for (std::size_t n = 0; n < blockedNodes.size() && n < m_nodeColumns.size(); ++n)
+        for (std::size_t n = 0; n < blockedNodes.size() && n < m_base->nodeColumns.size(); ++n)
         {
             if (!blockedNodes[n])
             {
@@ -1743,15 +1853,15 @@ namespace Coordinator
         {
             return status;
         }
-        m_scratchInstance.horizonTurns = m_field->m_horizonTurns;
-        m_scratchInstance.nodeColumns = m_nodeColumns;
+        m_scratchInstance.horizonTurns = m_base->field.m_horizonTurns;
+        m_scratchInstance.nodeColumns = m_base->nodeColumns;
         m_scratchInstance.classes = m_classTables;
-        m_scratchInstance.rows = m_dayRows;
+        m_scratchInstance.rows = m_base->dayRows;
         for (const CanonicalPlanActionKey & action : key)
         {
             m_scratchInstance.rows[static_cast<std::size_t>(action.row())] = m_actions.at(action).row;
         }
-        for (std::size_t n = 0; n < blockedNodes.size() && n < m_nodeColumns.size(); ++n)
+        for (std::size_t n = 0; n < blockedNodes.size() && n < m_base->nodeColumns.size(); ++n)
         {
             if (!blockedNodes[n])
             {
@@ -1769,14 +1879,14 @@ namespace Coordinator
                                                       std::span<const std::uint8_t> blockedNodes)
     {
         const bool hasBlocked = std::ranges::any_of(blockedNodes, [](std::uint8_t b) { return b != 0; });
-        m_scratchForcedModel.catalog.horizon = m_field->m_horizonTurns;
+        m_scratchForcedModel.catalog.horizon = m_base->field.m_horizonTurns;
         m_scratchForcedModel.catalog.complete = true;
-        m_scratchForcedModel.catalog.columns = m_nodeColumns;
+        m_scratchForcedModel.catalog.columns = m_base->nodeColumns;
         for (std::size_t c = m_scratchForcedModel.catalog.classes.size(); c < m_classTables.size(); ++c)
         {
             m_scratchForcedModel.catalog.classes.push_back(m_classTables[c]);
         }
-        m_scratchForcedModel.catalog.dayRows = m_dayRows;
+        m_scratchForcedModel.catalog.dayRows = m_base->dayRows;
         if (hasBlocked)
         {
             for (std::size_t n = 0; n < blockedNodes.size() && n < m_scratchForcedModel.catalog.columns.size(); ++n)
@@ -1797,9 +1907,9 @@ namespace Coordinator
                 }
             }
         }
-        m_scratchForcedModel.rowActors.assign(m_dayRows.size(), MASTER_PLAN_NO_ACTOR);
+        m_scratchForcedModel.rowActors.assign(m_base->dayRows.size(), MASTER_PLAN_NO_ACTOR);
         m_scratchForcedModel.actors.clear();
-        std::vector<bool> capturedNodes(m_nodeColumns.size(), false);
+        std::vector<bool> capturedNodes(m_base->nodeColumns.size(), false);
         for (const CanonicalPlanActionKey & action : key)
         {
             const auto found = m_actions.find(action);
@@ -1812,7 +1922,7 @@ namespace Coordinator
             candidate.row = found->second.row;
             if (hasBlocked)
             {
-                for (std::size_t n = 0; n < blockedNodes.size() && n < m_nodeColumns.size(); ++n)
+                for (std::size_t n = 0; n < blockedNodes.size() && n < m_base->nodeColumns.size(); ++n)
                 {
                     if (blockedNodes[n])
                     {
@@ -1845,10 +1955,10 @@ namespace Coordinator
         {
             return claimed;
         }
-        for (std::size_t row = 0; row < m_dayRows.size(); ++row)
+        for (std::size_t row = 0; row < m_base->dayRows.size(); ++row)
         {
             const ReplyStockStatus status = acting[row] ? ReplyStockStatus::Valid :
-                rowUpper(m_dayRows[row], m_pricedDayRows[row], result.counters);
+                rowUpper(m_base->dayRows[row], m_pricedDayRows[row], result.counters);
             if (status != ReplyStockStatus::Valid)
             {
                 return status;
@@ -1872,7 +1982,7 @@ namespace Coordinator
         {
             return ReplyStockStatus::ArithmeticFailure;
         }
-        for (std::size_t row = 0; row < m_dayRows.size(); ++row)
+        for (std::size_t row = 0; row < m_base->dayRows.size(); ++row)
         {
             if (!acting[row] && !RelativeStockDetail::checkedAdd(ceiling, m_pricedDayRows[row]->upper))
             {
@@ -1911,7 +2021,7 @@ namespace Coordinator
         }
         const SequentialInstance & instance = m_scratchInstance;
         const std::size_t rowCount = instance.rows.size();
-        const std::size_t nodeCount = m_nodeColumns.size();
+        const std::size_t nodeCount = m_base->nodeColumns.size();
         std::vector<bool> used(nodeCount, false);
         const auto freeNode = [&](std::int32_t node)
         {
@@ -1982,7 +2092,7 @@ namespace Coordinator
         std::vector<std::int32_t> partialCaptureNode(rowCount, NO_SEQUENTIAL_NODE);
         std::vector<std::int32_t> partialOwner(nodeCount, NO_STOCK_ROW);
         if (reference != nullptr && reference->status == ReplyStockStatus::Valid &&
-            JointPlanStockValuer::validDiagnosticKey(*m_field, reference->key))
+            JointPlanStockValuer::validDiagnosticKey(m_base->field, reference->key))
         {
             const std::vector<const CanonicalPlanActionKey*> referenceVariants =
                 rowVariants(reference->key, rowCount);
@@ -1999,12 +2109,12 @@ namespace Coordinator
                 {
                     continue;
                 }
-                const std::int32_t colSlot = m_field->columnSlotAt({variants[slot]->x(), variants[slot]->y()});
-                if (colSlot == NO_STOCK_COLUMN || static_cast<std::size_t>(colSlot) >= m_nodeOfSlot.size())
+                const std::int32_t colSlot = m_base->field.columnSlotAt({variants[slot]->x(), variants[slot]->y()});
+                if (colSlot == NO_STOCK_COLUMN || static_cast<std::size_t>(colSlot) >= m_base->nodeOfSlot.size())
                 {
                     continue;
                 }
-                const std::int32_t node = m_nodeOfSlot[static_cast<std::size_t>(colSlot)];
+                const std::int32_t node = m_base->nodeOfSlot[static_cast<std::size_t>(colSlot)];
                 if (node != NO_SEQUENTIAL_NODE)
                 {
                     const auto n = static_cast<std::size_t>(node);
@@ -2209,7 +2319,7 @@ namespace Coordinator
                 }
             }
         }
-        const auto searchPass = rowSearchWork(rowCount, m_nodeColumns.size(), m_field->m_horizonTurns);
+        const auto searchPass = rowSearchWork(rowCount, m_base->nodeColumns.size(), m_base->field.m_horizonTurns);
         const auto cap = searchPass ? masterWorkProduct(static_cast<std::size_t>(MASTER_PLAN_POLISH_PASSES),
                                                         static_cast<std::size_t>(*searchPass))
                                     : std::nullopt;
@@ -2265,7 +2375,7 @@ namespace Coordinator
             return ReplyStockStatus::ArithmeticFailure;
         }
         const std::size_t steps = witnessSteps(rows);
-        if (!chargeFloor(rows.size() + m_nodeColumns.size() + steps))
+        if (!chargeFloor(rows.size() + m_base->nodeColumns.size() + steps))
         {
             return ReplyStockStatus::LimitReached;
         }
@@ -2290,7 +2400,8 @@ namespace Coordinator
         const bool hasBlocked = std::ranges::any_of(blockedNodes, [](std::uint8_t b) { return b != 0; });
         if (!hasBlocked)
         {
-            return forcedPricingModel(m_field->m_horizonTurns, m_nodeColumns, m_classTables, m_dayRows, key,
+            return forcedPricingModel(m_base->field.m_horizonTurns, m_base->nodeColumns, m_classTables, m_base->dayRows,
+                key,
                 [&](const CanonicalPlanActionKey & action)
             {
                 const auto found = m_actions.find(action);
@@ -2298,7 +2409,7 @@ namespace Coordinator
                     ForcedAction{&found->second.row, found->second.capturedNode};
             }, nullptr);
         }
-        std::vector<PropertyStockColumn> deliverableColumns = m_nodeColumns;
+        std::vector<PropertyStockColumn> deliverableColumns = m_base->nodeColumns;
         for (std::size_t n = 0; n < blockedNodes.size() && n < deliverableColumns.size(); ++n)
         {
             if (blockedNodes[n])
@@ -2306,7 +2417,7 @@ namespace Coordinator
                 deliverableColumns[n].income = {0, 0};
             }
         }
-        std::vector<SequentialRow> deliverableDayRows = m_dayRows;
+        std::vector<SequentialRow> deliverableDayRows = m_base->dayRows;
         std::map<CanonicalPlanActionKey, SequentialRow> deliverableActionRows;
         for (const CanonicalPlanActionKey & action : key)
         {
@@ -2328,7 +2439,8 @@ namespace Coordinator
                 if (blockedNodes[n]) removeCapturedNode(row, static_cast<std::int32_t>(n));
             }
         }
-        return forcedPricingModel(m_field->m_horizonTurns, deliverableColumns, m_classTables, deliverableDayRows, key,
+        return forcedPricingModel(m_base->field.m_horizonTurns, deliverableColumns, m_classTables, deliverableDayRows,
+            key,
             [&](const CanonicalPlanActionKey & action)
         {
             const auto found = m_actions.find(action);
@@ -2470,7 +2582,7 @@ namespace Coordinator
             return replyStatusOf(tuned.status);
         }
         // Only an evaluated round leaves prices, and an empty vector is correct for a field without stock nodes.
-        if (tuned.rounds <= 0 || tuned.prices.size() != m_nodeColumns.size())
+        if (tuned.rounds <= 0 || tuned.prices.size() != m_base->nodeColumns.size())
         {
             return ReplyStockStatus::LimitReached;
         }
@@ -2531,7 +2643,7 @@ namespace Coordinator
         }
         MasterFutureRowPrice price;
         const MasterFutureStatus status = MasterFutureDetail::priceMasterFutureRow(row, m_classTables,
-            m_pricedClasses, m_field->m_horizonTurns, m_prices, m_meter, REPLY_STOCK_WORK, price);
+            m_pricedClasses, m_base->field.m_horizonTurns, m_prices, m_meter, REPLY_STOCK_WORK, price);
         if (status != MasterFutureStatus::Valid)
         {
             return replyStatusOf(status);
@@ -2559,7 +2671,8 @@ namespace Coordinator
             return ReplyStockStatus::LimitReached;
         }
         const MasterFutureStatus status = MasterFutureDetail::priceMasterFutureClass(m_classTables[slot],
-            m_nodeColumns, m_field->m_horizonTurns, m_prices, m_meter, REPLY_STOCK_WORK, m_pricedClasses[slot]);
+            m_base->nodeColumns, m_base->field.m_horizonTurns, m_prices, m_meter, REPLY_STOCK_WORK,
+            m_pricedClasses[slot]);
         if (status != MasterFutureStatus::Valid)
         {
             return replyStatusOf(status);
@@ -2572,143 +2685,70 @@ namespace Coordinator
     bool ReplyStockContext::enemyClaimsNeutralBeforeUs(std::size_t node,
                                                        std::span<const std::int32_t> killedEnemyKnowledge) const
     {
-        if (!m_valid || !m_field || node >= m_nodeSlots.size() || node >= m_nodeColumns.size() ||
-            m_nodeColumns[node].ownerBefore != OwnerSign::Neutral)
+        if (!valid() || node >= m_base->nodeSlots.size() || node >= m_base->nodeColumns.size() ||
+            m_base->nodeColumns[node].ownerBefore != OwnerSign::Neutral)
         {
             return false;
         }
-        const std::int32_t slot = m_nodeSlots[node];
-        const std::size_t colCount = m_field->m_theirs.columns.size();
-        const std::size_t rowCount = m_field->m_theirs.rows.size();
+        const std::int32_t slot = m_base->nodeSlots[node];
+        const std::size_t colCount = m_base->field.m_theirs.columns.size();
+        const std::size_t rowCount = m_base->field.m_theirs.rows.size();
         if (slot < 0 || static_cast<std::size_t>(slot) >= colCount || rowCount == 0 ||
-            m_baseClaimedEnemyTurn.size() < colCount)
+            m_base->baseClaimedEnemyTurn.size() < colCount)
         {
             return false;
         }
-        const std::int32_t minOurTurn = m_minOurDayTurn[node];
+        const std::int32_t minOurTurn = m_base->minOurDayTurn[node];
         if (minOurTurn <= 1)
         {
             return false;
         }
-        const std::vector<std::int32_t>* pClaimed = &m_baseClaimedEnemyTurn;
+        const auto colSlot = static_cast<std::size_t>(slot);
+        std::int32_t enemyTurn = m_base->baseClaimedEnemyTurn[colSlot];
         if (!killedEnemyKnowledge.empty())
         {
-            if (rowCount <= STOCK_BITMASK_BITS)
+            std::vector<std::uint8_t> enemyUsed(rowCount, 0);
+            std::size_t aliveRows = rowCount;
+            for (const std::int32_t ki : killedEnemyKnowledge)
             {
-                std::uint64_t killedMask = 0;
-                for (const std::int32_t ki : killedEnemyKnowledge)
+                if (ki >= 0 && static_cast<std::size_t>(ki) < m_base->enemyRowByKnowledge.size())
                 {
-                    if (ki >= 0 && static_cast<std::size_t>(ki) < m_enemyRowByKnowledge.size())
+                    const std::int32_t r = m_base->enemyRowByKnowledge[static_cast<std::size_t>(ki)];
+                    if (r != NO_STOCK_ROW && enemyUsed[static_cast<std::size_t>(r)] == 0)
                     {
-                        const std::int32_t r = m_enemyRowByKnowledge[static_cast<std::size_t>(ki)];
-                        if (r != NO_STOCK_ROW)
-                        {
-                            killedMask |= (std::uint64_t{1} << static_cast<std::size_t>(r));
-                        }
-                    }
-                }
-                if (killedMask != 0)
-                {
-                    if (killedMask == m_lastKilledMask && m_pLastClaimedTurn != nullptr)
-                    {
-                        pClaimed = m_pLastClaimedTurn;
-                    }
-                    else if (const auto it = m_claimedEnemyTurnByMask.find(killedMask);
-                             it != m_claimedEnemyTurnByMask.end())
-                    {
-                        m_lastKilledMask = killedMask;
-                        m_pLastClaimedTurn = &it->second;
-                        pClaimed = m_pLastClaimedTurn;
-                    }
-                    else
-                    {
-                        std::vector<std::int32_t> claimedTurn(colCount, std::numeric_limits<std::int32_t>::max());
-                        std::vector<std::uint8_t> enemyUsed(rowCount, 0);
-                        std::size_t aliveRows = 0;
-                        for (std::size_t r = 0; r < rowCount; ++r)
-                        {
-                            if ((killedMask & (std::uint64_t{1} << r)) == 0)
-                            {
-                                ++aliveRows;
-                            }
-                        }
-                        std::size_t matched = 0;
-                        for (const EnemyClaim & claim : m_allEnemyClaims)
-                        {
-                            if ((killedMask & (std::uint64_t{1} << claim.row)) != 0 ||
-                                enemyUsed[claim.row] != 0 ||
-                                claimedTurn[claim.col] < std::numeric_limits<std::int32_t>::max())
-                            {
-                                continue;
-                            }
-                            enemyUsed[claim.row] = 1;
-                            claimedTurn[claim.col] = claim.turns;
-                            if (++matched == aliveRows)
-                            {
-                                break;
-                            }
-                        }
-                        auto [ins, ok] = m_claimedEnemyTurnByMask.emplace(killedMask, std::move(claimedTurn));
-                        m_lastKilledMask = killedMask;
-                        m_pLastClaimedTurn = &ins->second;
-                        pClaimed = m_pLastClaimedTurn;
+                        enemyUsed[static_cast<std::size_t>(r)] = 1;
+                        --aliveRows;
                     }
                 }
             }
-            else
+            if (aliveRows < rowCount)
             {
-                std::vector<std::size_t> killedRows;
-                for (const std::int32_t ki : killedEnemyKnowledge)
+                enemyTurn = std::numeric_limits<std::int32_t>::max();
+                if (aliveRows > 0)
                 {
-                    if (ki >= 0 && static_cast<std::size_t>(ki) < m_enemyRowByKnowledge.size())
+                    std::vector<std::uint8_t> colClaimed(colCount, 0);
+                    std::size_t matched = 0;
+                    for (const EnemyClaim & claim : m_base->allEnemyClaims)
                     {
-                        const std::int32_t r = m_enemyRowByKnowledge[static_cast<std::size_t>(ki)];
-                        if (r != NO_STOCK_ROW)
+                        if (enemyUsed[claim.row] != 0 || colClaimed[claim.col] != 0)
                         {
-                            killedRows.push_back(static_cast<std::size_t>(r));
+                            continue;
                         }
-                    }
-                }
-                if (!killedRows.empty())
-                {
-                    std::sort(killedRows.begin(), killedRows.end());
-                    killedRows.erase(std::unique(killedRows.begin(), killedRows.end()), killedRows.end());
-                    if (const auto it = m_claimedEnemyTurnByRows.find(killedRows);
-                        it != m_claimedEnemyTurnByRows.end())
-                    {
-                        pClaimed = &it->second;
-                    }
-                    else
-                    {
-                        std::vector<std::uint8_t> enemyUsed(rowCount, 0);
-                        for (const std::size_t r : killedRows)
+                        enemyUsed[claim.row] = 1;
+                        colClaimed[claim.col] = 1;
+                        if (claim.col == colSlot)
                         {
-                            enemyUsed[r] = 1;
+                            enemyTurn = claim.turns;
+                            break;
                         }
-                        const std::size_t aliveRows = rowCount - killedRows.size();
-                        std::vector<std::int32_t> claimedTurn(colCount, std::numeric_limits<std::int32_t>::max());
-                        std::size_t matched = 0;
-                        for (const EnemyClaim & claim : m_allEnemyClaims)
+                        if (++matched == aliveRows)
                         {
-                            if (enemyUsed[claim.row] != 0 ||
-                                claimedTurn[claim.col] < std::numeric_limits<std::int32_t>::max())
-                            {
-                                continue;
-                            }
-                            enemyUsed[claim.row] = 1;
-                            claimedTurn[claim.col] = claim.turns;
-                            if (++matched == aliveRows)
-                            {
-                                break;
-                            }
+                            break;
                         }
-                        auto [ins, ok] = m_claimedEnemyTurnByRows.emplace(std::move(killedRows), std::move(claimedTurn));
-                        pClaimed = &ins->second;
                     }
                 }
             }
         }
-        const std::int32_t enemyTurn = (*pClaimed)[static_cast<std::size_t>(slot)];
         return enemyTurn < std::numeric_limits<std::int32_t>::max() && enemyTurn < minOurTurn;
     }
 
@@ -2717,12 +2757,12 @@ namespace Coordinator
                                                          std::int32_t observerId,
                                                          std::span<const std::uint8_t> blockedNodes) const
     {
-        if (!m_valid || !m_field || floor.status != ReplyStockStatus::Valid ||
-            m_nodeSlots.empty() || m_classTables.empty())
+        if (!valid() || floor.status != ReplyStockStatus::Valid ||
+            m_base->nodeSlots.empty() || m_classTables.empty())
         {
             return 0;
         }
-        const std::int32_t horizon = m_field->m_horizonTurns;
+        const std::int32_t horizon = m_base->field.m_horizonTurns;
         if (horizon <= 2)
         {
             return 0;
@@ -2737,17 +2777,17 @@ namespace Coordinator
             {
                 continue;
             }
-            const std::int32_t slot = m_field->columnSlotAt({prop.x, prop.y});
-            if (slot == NO_STOCK_COLUMN || static_cast<std::size_t>(slot) >= m_nodeOfSlot.size())
+            const std::int32_t slot = m_base->field.columnSlotAt({prop.x, prop.y});
+            if (slot == NO_STOCK_COLUMN || static_cast<std::size_t>(slot) >= m_base->nodeOfSlot.size())
             {
                 continue;
             }
-            const std::int32_t node = m_nodeOfSlot[static_cast<std::size_t>(slot)];
+            const std::int32_t node = m_base->nodeOfSlot[static_cast<std::size_t>(slot)];
             if (node != NO_SEQUENTIAL_NODE)
             {
                 const auto n = static_cast<std::size_t>(node);
-                if ((m_nodeColumns[n].ownerBefore == OwnerSign::Neutral && !isBlocked(n)) ||
-                    m_nodeColumns[n].ownerBefore == OwnerSign::Enemy)
+                if ((m_base->nodeColumns[n].ownerBefore == OwnerSign::Neutral && !isBlocked(n)) ||
+                    m_base->nodeColumns[n].ownerBefore == OwnerSign::Enemy)
                 {
                     capturableFactories.push_back(node);
                 }
@@ -2763,11 +2803,11 @@ namespace Coordinator
         {
             return 0;
         }
-        const std::size_t rowCount = m_dayRows.size();
+        const std::size_t rowCount = m_base->dayRows.size();
         std::vector<const SequentialRow*> rowPtrs(rowCount, nullptr);
         for (std::size_t r = 0; r < rowCount; ++r)
         {
-            rowPtrs[r] = &m_dayRows[r];
+            rowPtrs[r] = &m_base->dayRows[r];
         }
         for (const CanonicalPlanActionKey & action : key)
         {
@@ -2793,7 +2833,7 @@ namespace Coordinator
             return 0;
         }
         const SequentialClassTable & table = m_classTables[static_cast<std::size_t>(baseClass)];
-        const std::size_t nodeCount = m_nodeColumns.size();
+        const std::size_t nodeCount = m_base->nodeColumns.size();
         std::vector<std::int32_t> claimedTurn(nodeCount, horizon);
         for (std::size_t n = 0; n < nodeCount; ++n)
         {
@@ -2832,33 +2872,33 @@ namespace Coordinator
             {
                 continue;
             }
-            const std::int32_t slot = m_field->columnSlotAt({action.x(), action.y()});
-            if (slot == NO_STOCK_COLUMN || static_cast<std::size_t>(slot) >= m_nodeOfSlot.size())
+            const std::int32_t slot = m_base->field.columnSlotAt({action.x(), action.y()});
+            if (slot == NO_STOCK_COLUMN || static_cast<std::size_t>(slot) >= m_base->nodeOfSlot.size())
             {
                 continue;
             }
-            const std::int32_t node = m_nodeOfSlot[static_cast<std::size_t>(slot)];
+            const std::int32_t node = m_base->nodeOfSlot[static_cast<std::size_t>(slot)];
             if (node != NO_SEQUENTIAL_NODE)
             {
                 partialCaptureNode[rIdx] = node;
             }
         }
         // Preserve already-moved mid-turn cappers' in-progress partial captures absent from key.
-        for (std::size_t r = 0; r < rowCount && r < m_field->m_ours.rows.size(); ++r)
+        for (std::size_t r = 0; r < rowCount && r < m_base->field.m_ours.rows.size(); ++r)
         {
             if (rowInKey[r] != 0)
             {
                 continue;
             }
-            const PropertyStockRow & row = m_field->m_ours.rows[r];
-            const std::int32_t slot = m_field->columnSlotAt(row.tile);
-            if (slot == NO_STOCK_COLUMN || static_cast<std::size_t>(slot) >= m_nodeOfSlot.size())
+            const PropertyStockRow & row = m_base->field.m_ours.rows[r];
+            const std::int32_t slot = m_base->field.columnSlotAt(row.tile);
+            if (slot == NO_STOCK_COLUMN || static_cast<std::size_t>(slot) >= m_base->nodeOfSlot.size())
             {
                 continue;
             }
-            const std::int32_t node = m_nodeOfSlot[static_cast<std::size_t>(slot)];
+            const std::int32_t node = m_base->nodeOfSlot[static_cast<std::size_t>(slot)];
             if (node != NO_SEQUENTIAL_NODE && !capturedNodes[static_cast<std::size_t>(node)] &&
-                m_field->carriedFor(row, slot) > 0)
+                m_base->field.carriedFor(row, slot) > 0)
             {
                 partialCaptureNode[r] = node;
             }
@@ -2915,7 +2955,7 @@ namespace Coordinator
                     {
                         const std::int32_t pNode = static_cast<std::int32_t>(p);
                         if (pNode == curNode || pNode == fNode || isBlocked(p) ||
-                            m_nodeColumns[p].ownerBefore == OwnerSign::Ours)
+                            m_base->nodeColumns[p].ownerBefore == OwnerSign::Ours)
                         {
                             continue;
                         }
@@ -2924,9 +2964,9 @@ namespace Coordinator
                         {
                             continue;
                         }
-                        const MilliFunds afterVal = columnStreamValue(m_nodeColumns[p], nextTurn, horizon);
+                        const MilliFunds afterVal = columnStreamValue(m_base->nodeColumns[p], nextTurn, horizon);
                         const MilliFunds beforeVal = claimedTurn[p] < horizon
-                            ? columnStreamValue(m_nodeColumns[p], claimedTurn[p], horizon)
+                            ? columnStreamValue(m_base->nodeColumns[p], claimedTurn[p], horizon)
                             : 0;
                         const MilliFunds gain = afterVal - beforeVal;
                         if (gain > bestGain || (gain == bestGain && gain > 0 && nextTurn < bestTurn))

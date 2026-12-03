@@ -13,12 +13,17 @@
 #include "ai/coordinator/propertyeconomics.h"
 #include "ai/coordinator/propertystockfield.h"
 #include "ai/coordinator/replyfacts.h"
+#include "game/GameEnums.h"
 
 class GameMap;
 class Unit;
 
 namespace Coordinator
 {
+    CaptureDamageFormula damageFormula(GameEnums::DamageFormula formula);
+    double coScaledBaseDamage(GameMap & map, CaptureDamageFormula formula,
+                              Unit & attacker, QPoint atkPos, Unit & defender, QPoint defPos,
+                              double rawBase, bool isDefender);
     TerrainDefenseRule projectedTerrainRule(GameMap &map, Unit &actor, const TilePoint &tile);
     bool ownBuildingAt(GameMap & map, const TilePoint & tile, std::int32_t ownerId);
     ReplyBoard replyBoardOf(const BattlefieldKnowledge & knowledge);

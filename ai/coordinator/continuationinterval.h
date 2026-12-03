@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "ai/coordinator/coordinatorcommon.h"
 #include "ai/coordinator/economicledger.h"
 
 namespace Coordinator
@@ -81,8 +82,8 @@ namespace Coordinator
 
         constexpr std::uint64_t hashValue() const
         {
-            return m_limbs[0] ^ (m_limbs[1] + UINT64_C(0x9e3779b97f4a7c15) +
-                                 (m_limbs[0] << 6) + (m_limbs[0] >> 2));
+            return static_cast<std::uint64_t>(
+                hashCombine(static_cast<std::size_t>(m_limbs[0]), static_cast<std::size_t>(m_limbs[1])));
         }
 
         friend constexpr bool operator==(const CanonicalPlanActionKey & lhs,

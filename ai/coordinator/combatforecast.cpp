@@ -2,6 +2,851 @@
 
 namespace Coordinator
 {
+    namespace
+    {
+        using ReachHeapEntry = std::pair<std::int32_t, int>;
+
+        bool compareReachHeapEntry(const ReachHeapEntry & a, const ReachHeapEntry & b)
+        {
+            return a.first > b.first;
+        }
+
+        template <typename PushFn>
+        bool relaxBlockedNeighborCells(const CombatTerrain & terrain,
+                                       const CombatPosPawn & pawn,
+                                       const MobilityCostGrid & grid,
+                                       std::span<const CombatPosPawn> units,
+                                       std::span<const int> cells,
+                                       bool hasBirthSites,
+                                       bool useCache,
+                                       std::vector<std::int32_t> & costs,
+                                       std::int32_t cost,
+                                       int curCell,
+                                       bool & exhausted,
+                                       PushFn & pushFn)
+        {
+            if (cost != costs[curCell])
+            {
+                return true;
+            }
+            if (!useCache && !terrain.pay(ENTRY_DIRECTION_COUNT))
+            {
+                exhausted = true;
+                return false;
+            }
+            const int x = curCell % terrain.width;
+            const int y = curCell / terrain.width;
+            for (const auto direction : ENTRY_DIRECTIONS)
+            {
+                const auto step = entryStep(direction);
+                const TilePoint next{x + step.dx, y + step.dy};
+                const auto price = grid.cost(next.x, next.y, direction);
+                if (price < 0 || price > pawn.movement - cost)
+                {
+                    continue;
+                }
+                const int slot = static_cast<int>(static_cast<std::size_t>(next.y) * terrain.width + next.x);
+                const auto occupant = cells[slot];
+                if (!pawn.ignoresCollision &&
+                    ((occupant != NO_UNIT && !units[occupant].enemy) ||
+                     (hasBirthSites && terrain.friendlyBirthSites.contains({next.x, next.y}))))
+                {
+                    continue;
+                }
+                const std::int32_t nextCost = cost + price;
+                if (costs[slot] >= 0 && costs[slot] <= nextCost)
+                {
+                    continue;
+                }
+                costs[slot] = nextCost;
+                pushFn(nextCost, slot);
+            }
+            return true;
+        }
+
+        struct BlockedDialPusher
+        {
+            std::vector<std::vector<int>> & buckets;
+
+            void operator()(std::int32_t nc, int sl) const
+            {
+                buckets[static_cast<std::size_t>(nc)].push_back(sl);
+            }
+        };
+
+        struct BlockedHeapPusher
+        {
+            std::vector<ReachHeapEntry> & heap;
+
+            void operator()(std::int32_t nc, int sl) const
+            {
+                heap.emplace_back(nc, sl);
+                std::push_heap(heap.begin(), heap.end(), compareReachHeapEntry);
+            }
+        };
+
+        struct RecruitMoveCostQuery
+        {
+            CombatReplyPosition & position;
+            int gun;
+
+            int operator()(TilePoint from) const
+            {
+                return position.movementCost(gun, from);
+            }
+        };
+
+        struct RecruitDefenseQuery
+        {
+            const CombatTerrain & terrain;
+            int gun;
+
+            TerrainDefenseRule operator()(TilePoint from) const
+            {
+                return terrain.defense(gun, from);
+            }
+        };
+
+        struct OrderedLaneMoveCostQuery
+        {
+            CombatReplyPosition & position;
+
+            int operator()(const OpeningLaneState &, int actor, TilePoint to, std::int64_t &) const
+            {
+                return position.movementCost(actor, to);
+            }
+        };
+
+        struct CombatReplyPlanner
+        {
+            const CombatTerrain & terrain;
+            const ResolvedPlanReply & resolved;
+            CombatReplyPosition & position;
+            PlanReplyRun & run;
+            std::span<const int> targetUnits;
+            std::span<const OneActionTarget> targets;
+            std::span<const std::size_t> shooterOffsets;
+            std::span<const std::size_t> edgeTargets;
+            std::vector<CombatReplyPair> & activePairs;
+            std::vector<std::array<int, 2>> & counterLoad;
+            std::vector<bool> & spent;
+            std::vector<TilePoint> & reserved;
+            std::vector<double> & realHp;
+            std::vector<TilePoint> & firedFrom;
+            std::map<int, int> & enemyReplyHp;
+            CombatEncirclement & trap;
+            bool contain;
+            OrderedOpeningReplay & prefix;
+            OpeningLaneState & orderedState;
+            std::optional<OpeningLaneAction> & prepared;
+            bool & incompleteOpening;
+            std::map<int, double> *realAfter;
+            std::vector<LethalFiringThreat> *lethalThreats;
+            CaptureChips *captureChips;
+            std::optional<OpeningRecruitFight> *recruitFight;
+            std::vector<TilePoint> *alternativeFiringSquares;
+            std::vector<OpeningRecruitWindow> *openingWindows;
+            std::vector<OpeningLaneAction> *servicedShots;
+            std::vector<int> *counterWeapons;
+
+            static constexpr double NATIVE_HIT_SANITY_LIMIT = 10000.0;
+            static constexpr double HP_TEN_SCALE = 10.0;
+
+            double counterDamage(const ResolvedReplyShot & shot, int shooter, TilePoint from,
+                                 int after, double targetBefore, double rawPrimary) const
+            {
+                if (shot.counterRawBase < 0 || after <= 0)
+                {
+                    return 0.0;
+                }
+                return terrain.defense
+                    ? engineShotDamage(sameActionCounterDamage(
+                          terrain.defense(shooter, from), shot.counterRawBase, targetBefore, rawPrimary,
+                          shot.pricedHpSteps))
+                    : hpScaledBase(shot.counterRawBase, after);
+            }
+
+            double shooterRealHp(int shooter, int pricedSteps, bool onBuilding) const
+            {
+                if (terrain.orderedOpening)
+                {
+                    return terrain.orderedOpening->afterService.at(shooter).hp / HP_TEN_SCALE;
+                }
+                const auto changed = resolved.own.targetRealAfter.find(shooter);
+                double hp = terrain.units[shooter].realHp;
+                if (changed != resolved.own.targetRealAfter.end())
+                {
+                    hp = changed->second;
+                }
+                else if (const auto legacy = resolved.own.chain.chain.find(shooter);
+                         legacy != resolved.own.chain.chain.end())
+                {
+                    hp = legacy->second.after;
+                }
+                if (hp < 0)
+                {
+                    return static_cast<double>(pricedSteps);
+                }
+                if (onBuilding && ceilHpSteps(hp) < pricedSteps)
+                {
+                    hp = std::min<double>(UNIT_HP_STEPS, hp + BUILDING_REPAIR_STEPS);
+                }
+                return hp;
+            }
+
+            int counterSteps(const CombatReplyPair & pair, int shooter, double damage) const
+            {
+                const int hp = pair.shot.pricedHpSteps;
+                const double before = shooterRealHp(shooter, hp, pair.facts->onOwnBuilding);
+                return hp - ceilHpSteps(engineHpAfterReply(before, damage));
+            }
+
+            void reserveContainmentPosts()
+            {
+                const int loan = terrain.openingRecruitTarget ? terrain.openingRecruitTarget->shooter : NO_UNIT;
+                const bool wasSpent = loan != NO_UNIT && spent.at(loan);
+                if (loan != NO_UNIT)
+                {
+                    spent[loan] = true;
+                }
+                position.reserveExits(trap.targetKnowledge, spent, reserved, trap);
+                if (loan != NO_UNIT)
+                {
+                    spent[loan] = wasSpent;
+                }
+            }
+
+            void tryNewborn(bool afterAll, bool beforeBlocks = false)
+            {
+                const auto * target = terrain.openingRecruitTarget;
+                if (!target || incompleteOpening || !prefix.complete())
+                {
+                    return;
+                }
+                if (!recruitFight || !terrain.workLeft || !terrain.defense)
+                {
+                    incompleteOpening = true;
+                    return;
+                }
+                if (*recruitFight)
+                {
+                    return;
+                }
+                const int firedPrefix = static_cast<int>(firedFrom.size());
+                const bool collect = target->afterStockFires == OpeningRecruitTarget::COLLECT;
+                if (collect)
+                {
+                    if (afterAll && !(contain && trap.openerKnowledge == NO_UNIT && !trap.blockOrders.empty()))
+                    {
+                        return;
+                    }
+                }
+                else if (beforeBlocks != target->beforeBlockOrders ||
+                         afterAll != (target->afterStockFires == OpeningRecruitTarget::AFTER_ALL) ||
+                         (!afterAll && target->afterStockFires != firedPrefix))
+                {
+                    return;
+                }
+                const int gun = target->shooter;
+                if (gun < 0 || gun >= static_cast<int>(terrain.units.size()))
+                {
+                    incompleteOpening = true;
+                    return;
+                }
+                if (spent[gun] || reserved[gun] != INVALID_TILE)
+                {
+                    return;
+                }
+                const auto & pawn = terrain.units[gun];
+                bool complete = true;
+                const auto options = openingRecruitShots(
+                    gun, pawn.tile, target->factory, terrain.width, terrain.height, target->minRange, target->maxRange,
+                    pawn.grid >= 0, terrain.orderedOpening ? orderedState[gun].hp / HP_TEN_SCALE : target->stockHp,
+                    HP_TEN_SCALE, pawn.replacementCost, target->recruitCost,
+                    terrain.orderedOpening ? orderedState[gun].rounds : target->stockLoad, target->recruitLoad,
+                    target->defense, RecruitMoveCostQuery{position, gun}, target->powers,
+                    RecruitDefenseQuery{terrain, gun}, *terrain.workLeft, complete);
+                if (!complete || position.exhausted())
+                {
+                    incompleteOpening = true;
+                    return;
+                }
+                if (collect)
+                {
+                    if (!openingWindows)
+                    {
+                        incompleteOpening = true;
+                        return;
+                    }
+                    const int time = afterAll ? OpeningRecruitTarget::AFTER_ALL : firedPrefix;
+                    for (const auto & shot : options)
+                    {
+                        openingWindows->push_back({time, shot.from, beforeBlocks});
+                    }
+                    return;
+                }
+                if (alternativeFiringSquares)
+                {
+                    for (const auto & shot : options)
+                    {
+                        alternativeFiringSquares->push_back(shot.from);
+                    }
+                }
+                auto selected = options.end();
+                for (auto it = options.begin(); it != options.end(); ++it)
+                {
+                    if (target->from == INVALID_TILE || target->from == it->from)
+                    {
+                        selected = it;
+                        break;
+                    }
+                }
+                if (selected == options.end())
+                {
+                    return;
+                }
+                *recruitFight = *selected;
+                spent[gun] = true;
+                position.applyOpeningFight(*selected);
+                if (terrain.orderedOpening)
+                {
+                    auto & a = orderedState[gun];
+                    a.at = selected->from;
+                    a.hp = static_cast<int>(std::lround(HP_TEN_SCALE * selected->stockAfter));
+                    a.spent = true;
+                    if (a.fuel >= 0)
+                    {
+                        a.fuel -= selected->movementCost;
+                    }
+                    if (!debitOpeningLaneRound(a.rounds, selected->weapon))
+                    {
+                        incompleteOpening = true;
+                        return;
+                    }
+                }
+                const int hp = ceilHpSteps(selected->stockAfter);
+                enemyReplyHp[gun] = hp;
+                if (realAfter)
+                {
+                    (*realAfter)[gun] = selected->stockAfter;
+                }
+                const auto found = std::lower_bound(run.pool.begin(), run.pool.end(), gun);
+                if (found != run.pool.end() && *found == gun)
+                {
+                    run.poolHp[found - run.pool.begin()] = hp;
+                }
+            }
+
+            ResolvedReplyShot resolveShotFromTile(CombatReplyPair & pair, const PlanReplyEntry & entry,
+                                                  int id, std::size_t s, std::size_t t,
+                                                  bool focus, TilePoint from) const
+            {
+                auto base = *pair.base;
+                const int distance = manhattanDistance(from, entry.destination);
+                if ((focus || terrain.terrainAwareFiringTile) && terrain.weapon && distance != pair.facts->distance)
+                {
+                    base.rawBase = terrain.weapon(id, targetUnits[t], distance);
+                    base.withAmmo = base.rawBase;
+                }
+                if (!terrain.orderedOpening && terrain.weaponSlots &&
+                    drawsCounter(pair.facts->direct, from, entry.destination))
+                {
+                    base.counterRawBase = supportWeapon(terrain, targetUnits[t], id, distance, counterLoad[t]).base;
+                }
+                auto shot = resolveReplyShot(*pair.facts, base, run.poolHp[s], from, entry.destination);
+                if (terrain.orderedOpening)
+                {
+                    shot.pricedHpSteps = ceilHpSteps(orderedState[id].hp / HP_TEN_SCALE);
+                }
+                return shot;
+            }
+
+            struct FiringTileScorer
+            {
+                CombatReplyPlanner & planner;
+                CombatReplyPair & pair;
+                const PlanReplyEntry & entry;
+                int id;
+                std::size_t s;
+                std::size_t t;
+                bool focus;
+
+                std::pair<double, int> operator()(TilePoint from) const
+                {
+                    if (!focus && !planner.terrain.terrainAwareFiringTile)
+                    {
+                        return std::pair{0.0, 0};
+                    }
+                    const auto defended = planner.resolveShotFromTile(pair, entry, id, s, t, focus, from);
+                    if (!pricedShotPossible(defended.resolution))
+                    {
+                        return std::pair{std::numeric_limits<double>::infinity(), 0};
+                    }
+                    const double damage = pricedTerrainDamage(
+                        entry.pFacts->terrain, defended, defended.pricedHpSteps, ceilHpSteps(planner.realHp[t]));
+                    const int after = ceilHpSteps(engineHpAfterReply(planner.realHp[t], engineShotDamage(damage)));
+                    const double counter = planner.counterDamage(defended, id, from, after, planner.realHp[t], damage);
+                    const auto rule = planner.terrain.defense ? planner.terrain.defense(id, from) : TerrainDefenseRule{};
+                    const int hp = defended.pricedHpSteps;
+                    if (focus)
+                    {
+                        const double before = planner.shooterRealHp(id, hp, pair.facts->onOwnBuilding);
+                        const double remaining = engineHpAfterReply(before, counter);
+                        pair.firingOptions.push_back({from, planner.position.movementCost(id, from), rule.stars,
+                                                      hp - ceilHpSteps(remaining), before - remaining});
+                    }
+                    return std::pair{counter, terrainDefenseBonus(rule, hp)};
+                }
+            };
+
+            bool edgeAllowed(std::size_t edge, std::size_t s, std::size_t t)
+            {
+                auto & pair = activePairs[edge];
+                const auto * forced = prefix.next();
+                if (forced && (run.pool[s] != forced->shot.shooter || targetUnits[t] != forced->shot.target))
+                {
+                    return false;
+                }
+                if (terrain.policy == TacticalReply::BypassUnit && terrain.replyTarget != NO_UNIT &&
+                    targets[t].unitId == terrain.replyTarget)
+                {
+                    return false;
+                }
+                if (terrain.policy == TacticalReply::InfantryCapture && terrain.units[run.pool[s]].capper)
+                {
+                    return false;
+                }
+                if (terrain.policy == TacticalReply::PreserveCapture && terrain.units[run.pool[s]].carrying)
+                {
+                    return false;
+                }
+                if (!pair.facts || run.poolHp[s] <= 0 || position.exhausted())
+                {
+                    return false;
+                }
+                const int id = run.pool[s];
+                if (terrain.openingRecruitTarget && terrain.openingRecruitTarget->shooter == id)
+                {
+                    return false;
+                }
+                if (terrain.policy == TacticalReply::WaitOnProperty && terrain.units[id].engineUnitId == terrain.replyTarget)
+                {
+                    return false;
+                }
+                const bool focus = contain && trap.targetKnowledge == targetUnits[t];
+                if (focus && (trap.openerKnowledge != NO_UNIT ||
+                              (terrain.containShooter != NO_UNIT && terrain.containShooter != id)))
+                {
+                    return false;
+                }
+                const auto & entry = resolved.entries[t];
+                pair.firingOptions.clear();
+                const TilePoint fixed = forced
+                    ? forced->shot.from
+                    : (focus && terrain.containFrom != INVALID_TILE ? terrain.containFrom : reserved[id]);
+                pair.firing = position.firingTile(*pair.facts, fixed,
+                                                  FiringTileScorer{*this, pair, entry, id, s, t, focus});
+                if (pair.firing == INVALID_TILE)
+                {
+                    return false;
+                }
+                if (forced)
+                {
+                    if (!terrain.workLeft || std::lround(HP_TEN_SCALE * realHp[t]) != forced->targetBefore ||
+                        !position.sameLivingRoster(orderedState))
+                    {
+                        incompleteOpening = true;
+                        return false;
+                    }
+                    if (!prepared)
+                    {
+                        auto trial = orderedState;
+                        const int protectedGun = terrain.orderedOpening->reservedShooter;
+                        if (terrain.openingRecruitTarget && protectedGun != terrain.openingRecruitTarget->shooter)
+                        {
+                            incompleteOpening = true;
+                            return false;
+                        }
+                        OrderedLaneMoveCostQuery moveQuery{position};
+                        prepared = applyOpeningLaneShot(trial, forced->shot, protectedGun, moveQuery,
+                                                        terrain.orderedOpening->exchange, *terrain.workLeft);
+                        if (!prepared)
+                        {
+                            incompleteOpening = true;
+                            return false;
+                        }
+                    }
+                }
+                pair.shot = resolveShotFromTile(pair, entry, id, s, t, focus, pair.firing);
+                pair.native.reset();
+                if (terrain.orderedOpening && !forced)
+                {
+                    const int victim = targetUnits[t];
+                    if (!terrain.workLeft || orderedState[victim].hp != std::lround(realHp[t] * HP_TEN_SCALE))
+                    {
+                        incompleteOpening = true;
+                        return false;
+                    }
+                    pair.native = terrain.orderedOpening->exchange(orderedState, OpeningLaneShot{id, victim, pair.firing},
+                                                                   *terrain.workLeft);
+                    if (!pair.native || !std::isfinite(pair.native->hit) || !std::isfinite(pair.native->counter) ||
+                        pair.native->hit > NATIVE_HIT_SANITY_LIMIT || pair.native->counter > NATIVE_HIT_SANITY_LIMIT)
+                    {
+                        incompleteOpening = true;
+                        return false;
+                    }
+                    if (pair.native->hit < 0)
+                    {
+                        return false;
+                    }
+                }
+                if (!pair.native && !pricedShotPossible(pair.shot.resolution))
+                {
+                    return false;
+                }
+                if (reserved[id] != INVALID_TILE && pair.native)
+                {
+                    if (static_cast<int>(std::max(0.0, pair.native->counter)) >= orderedState[id].hp)
+                    {
+                        return false;
+                    }
+                }
+                else if (reserved[id] != INVALID_TILE)
+                {
+                    const double damage = pricedTerrainDamage(
+                        entry.pFacts->terrain, pair.shot, pair.shot.pricedHpSteps, ceilHpSteps(realHp[t]));
+                    const int after = ceilHpSteps(engineHpAfterReply(realHp[t], engineShotDamage(damage)));
+                    if (counterSteps(pair, id, counterDamage(pair.shot, id, pair.firing, after, realHp[t], damage)) >=
+                        pair.shot.pricedHpSteps)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            double edgePrimaryDamage(std::size_t edge, std::size_t t, std::int32_t hp)
+            {
+                auto & pair = activePairs[edge];
+                const auto & shot = pair.shot;
+                if (prefix.next() && prepared)
+                {
+                    return prepared->native.hit;
+                }
+                const double damage = pair.native
+                    ? pair.native->hit
+                    : pricedTerrainDamage(resolved.entries[t].pFacts->terrain, shot, shot.pricedHpSteps, hp);
+                pair.rawPrimary = damage;
+                if (captureChips && terrain.policy == TacticalReply::Economic && firedFrom.empty() &&
+                    terrain.units[targetUnits[t]].capper)
+                {
+                    pair.firstHitRemaining = engineHpAfterReply(realHp[t], engineShotDamage(damage));
+                }
+                return damage;
+            }
+
+            MilliFunds edgeCounterDamage(std::size_t edge, std::size_t s, std::size_t t, std::int32_t hp)
+            {
+                const auto & pair = activePairs[edge];
+                if (prefix.next() && prepared)
+                {
+                    return combatCapitalLoss(pair.facts->cost, prepared->shooterBefore / HP_TEN_SCALE,
+                                             prepared->shooterAfter / HP_TEN_SCALE);
+                }
+                if (terrain.ownFire)
+                {
+                    const int i = run.pool[s];
+                    const double before = shooterRealHp(i, pair.shot.pricedHpSteps, pair.facts->onOwnBuilding);
+                    const double rawCounter = pair.native
+                        ? engineShotDamage(pair.native->counter)
+                        : counterDamage(pair.shot, i, pair.firing, hp, realHp[t], pair.rawPrimary);
+                    const MilliFunds counter =
+                        combatCapitalLoss(pair.facts->cost, before, engineHpAfterReply(before, rawCounter));
+                    const double left = pair.firstHitRemaining;
+                    if (captureChips && firedFrom.empty() && left > 0 && ceilHpSteps(left) < ceilHpSteps(realHp[t]) &&
+                        terrain.pay(1))
+                    {
+                        const int victim = targets[t].unitId;
+                        CaptureChip offered{i, pair.firing, realHp[t], left,
+                                            combatCapitalLoss(targets[t].cost, realHp[t], left),
+                                            counter, pair.facts->captureCost};
+                        auto [it, fresh] = captureChips->try_emplace({victim, hp}, offered);
+                        if (!fresh && offered.exchange() > it->second.exchange())
+                        {
+                            it->second = offered;
+                        }
+                    }
+                    return counter;
+                }
+                return bookDamage(pair.facts->cost,
+                                  counterSteps(pair, run.pool[s],
+                                               counterDamage(pair.shot, run.pool[s], pair.firing, hp, realHp[t],
+                                                             pair.rawPrimary)));
+            }
+
+            void onChosenShot(std::size_t edge, const OneActionShot & chosen)
+            {
+                const auto & pair = activePairs[edge];
+                const int hp = pair.shot.pricedHpSteps;
+                const int id = run.pool[chosen.shooter];
+                const auto * expected = prefix.next();
+                auto actual = prepared;
+                if (!expected && pair.native)
+                {
+                    const int victim = targetUnits[chosen.target];
+                    const auto & a = orderedState[id];
+                    const auto & v = orderedState[victim];
+                    auto blockIt = trap.blockOrders.end();
+                    for (auto it = trap.blockOrders.begin(); it != trap.blockOrders.end(); ++it)
+                    {
+                        if (it->unitIndex == id && it->destination == pair.firing)
+                        {
+                            blockIt = it;
+                            break;
+                        }
+                    }
+                    const int cost = blockIt == trap.blockOrders.end() ? position.movementCost(id, pair.firing)
+                                                                       : blockIt->movementCost;
+                    if (cost < 0 || (a.fuel >= 0 && a.fuel < cost))
+                    {
+                        incompleteOpening = true;
+                        return;
+                    }
+                    actual = OpeningLaneAction{
+                        {id, victim, pair.firing}, *pair.native, cost, a.hp,
+                        std::max(0, a.hp - static_cast<int>(std::max(0.0, pair.native->counter))), v.hp,
+                        std::max(0, v.hp - static_cast<int>(pair.native->hit)), a.rounds, v.rounds, a.at, v.at};
+                }
+                if (expected && (!actual || !prefix.accept(*actual)))
+                {
+                    incompleteOpening = true;
+                    return;
+                }
+                const double returned = actual
+                    ? actual->native.counter
+                    : counterDamage(pair.shot, id, pair.firing, chosen.hpStepsAfter, realHp[chosen.target],
+                                    pair.rawPrimary);
+                const int counter = actual ? hp - ceilHpSteps(actual->shooterAfter / HP_TEN_SCALE)
+                                           : counterSteps(pair, id, returned);
+                const double damage = pricedTerrainDamage(
+                    resolved.entries[chosen.target].pFacts->terrain, pair.shot, hp, chosen.hpStepsBefore);
+                realHp[chosen.target] = actual
+                    ? actual->targetAfter / HP_TEN_SCALE
+                    : engineHpAfterReply(realHp[chosen.target], engineShotDamage(damage));
+                if (actual)
+                {
+                    if (servicedShots)
+                    {
+                        servicedShots->push_back(*actual);
+                    }
+                    const int victim = actual->shot.target;
+                    auto & a = orderedState[id];
+                    auto & v = orderedState[victim];
+                    a.hp = actual->shooterAfter;
+                    v.hp = actual->targetAfter;
+                    a.at = actual->shot.from;
+                    a.spent = true;
+                    if (a.fuel >= 0)
+                    {
+                        a.fuel -= actual->moveCost;
+                    }
+                    if (!debitOpeningLaneRound(a.rounds, actual->native.weapon) ||
+                        (actual->native.counter >= 0 && !debitOpeningLaneRound(v.rounds, actual->native.counterWeapon)) ||
+                        chosen.hpStepsAfter != ceilHpSteps(realHp[chosen.target]))
+                    {
+                        incompleteOpening = true;
+                        return;
+                    }
+                    prepared.reset();
+                }
+                int counterWeapon = -1;
+                if (actual)
+                {
+                    counterWeapon = actual->native.counter >= 0 ? actual->native.counterWeapon : -1;
+                }
+                else if (chosen.hpStepsAfter > 0 && pair.shot.counterRawBase >= 0 && terrain.weaponSlots)
+                {
+                    const int t = targetUnits[chosen.target];
+                    auto & load = counterLoad[chosen.target];
+                    const int range = manhattanDistance(pair.firing, resolved.entries[chosen.target].destination);
+                    counterWeapon = supportWeapon(terrain, t, id, range, load).slot;
+                    spendCombatRound(load, counterWeapon);
+                }
+                if (counterWeapons)
+                {
+                    counterWeapons->push_back(counterWeapon);
+                }
+                spent[id] = true;
+                if (realAfter)
+                {
+                    (*realAfter)[id] = actual
+                        ? actual->shooterAfter / HP_TEN_SCALE
+                        : engineHpAfterReply(shooterRealHp(id, hp, pair.facts->onOwnBuilding), returned);
+                }
+                enemyReplyHp[run.pool[chosen.shooter]] = std::max(0, hp - counter);
+                if (lethalThreats && chosen.hpStepsAfter == 0 && pair.facts->direct &&
+                    terrain.units[targetUnits[chosen.target]].capper &&
+                    (pair.facts->firingTiles.size() == 1 || position.hasReachField(id)) &&
+                    terrain.pay(1 + pair.facts->firingTiles.size()))
+                {
+                    LethalFiringThreat threat{targets[chosen.target].unitId, id, {}};
+                    const auto targetTile = resolved.entries[chosen.target].destination;
+                    for (const auto & from : pair.facts->firingTiles)
+                    {
+                        if (position.movementCost(id, from) < 0)
+                        {
+                            continue;
+                        }
+                        const int range = manhattanDistance(from, targetTile);
+                        if (from != pair.firing && range != pair.facts->distance && terrain.weapon &&
+                            terrain.weapon(id, targetUnits[chosen.target], range) <= 0)
+                        {
+                            continue;
+                        }
+                        if (std::find(threat.origins.begin(), threat.origins.end(), from) == threat.origins.end())
+                        {
+                            threat.origins.push_back(from);
+                        }
+                    }
+                    if (!threat.origins.empty())
+                    {
+                        lethalThreats->push_back(std::move(threat));
+                    }
+                }
+                position.apply(run.pool[chosen.shooter], pair.firing, hp > counter,
+                               targetUnits[chosen.target], chosen.hpStepsAfter > 0);
+                firedFrom.push_back(pair.firing);
+                if (contain && targets[chosen.target].unitId == trap.target && trap.openerKnowledge == NO_UNIT)
+                {
+                    trap.opener = terrain.units[id].engineUnitId;
+                    trap.openerKnowledge = id;
+                    trap.firingTile = pair.firing;
+                    trap.counterSteps = counter;
+                    trap.firingOptions = pair.firingOptions;
+                    tryNewborn(false, true);
+                    reserveContainmentPosts();
+                }
+                else if (reserved[id] != INVALID_TILE)
+                {
+                    for (auto & order : trap.blockOrders)
+                    {
+                        if (order.unitIndex == id)
+                        {
+                            order.fired = true;
+                        }
+                    }
+                }
+                tryNewborn(false);
+            }
+
+            int victimPriority(std::size_t shooter, std::size_t victim) const
+            {
+                if (prefix.next())
+                {
+                    return 1;
+                }
+                if (contain)
+                {
+                    return targets[victim].unitId == trap.target && trap.openerKnowledge == NO_UNIT ? 1 : 0;
+                }
+                if (terrain.policy == TacticalReply::Economic || terrain.policy == TacticalReply::PreserveCapture ||
+                    terrain.policy == TacticalReply::InfantryCapture || terrain.policy == TacticalReply::BypassUnit ||
+                    terrain.policy == TacticalReply::WaitOnProperty)
+                {
+                    return 0;
+                }
+                const auto at = resolved.entries[victim].destination;
+                const int index = targetUnits[victim];
+                if (terrain.policy == TacticalReply::ClearGuard)
+                {
+                    return at == terrain.guardedHQ ? 2 : 0;
+                }
+                // Never force a shooter to abandon an active capture below economic net break-even.
+                bool shooterAbandonsCapture = false;
+                for (std::size_t e = shooterOffsets[shooter]; e < shooterOffsets[shooter + 1]; ++e)
+                {
+                    if (edgeTargets[e] == victim)
+                    {
+                        const auto * f = activePairs[e].facts;
+                        shooterAbandonsCapture =
+                            (f != nullptr && f->interruption != CaptureInterruption::None && f->captureCost > 0);
+                        break;
+                    }
+                }
+                if (shooterAbandonsCapture)
+                {
+                    return 0;
+                }
+                if (terrain.policy == TacticalReply::TargetUnit)
+                {
+                    return terrain.replyTarget != NO_UNIT && targets[victim].unitId == terrain.replyTarget ? 1 : 0;
+                }
+                // Legacy InterruptCapture policy kept as Wave 1 shim without contestableSites work.
+                if (terrain.policy == TacticalReply::InterruptCapture)
+                {
+                    return 0;
+                }
+                const bool vehicle = !terrain.units[index].capper;
+                const bool infantry = terrain.units[run.pool[shooter]].capper;
+                return (!infantry && vehicle) ? 1 : 0;
+            }
+        };
+
+        struct EdgeAllowedAdapter
+        {
+            CombatReplyPlanner & planner;
+            bool operator()(std::size_t edge, std::size_t s, std::size_t t) const
+            {
+                return planner.edgeAllowed(edge, s, t);
+            }
+        };
+
+        struct EdgePrimaryAdapter
+        {
+            CombatReplyPlanner & planner;
+            double operator()(std::size_t edge, std::size_t, std::size_t t, std::int32_t hp) const
+            {
+                return planner.edgePrimaryDamage(edge, t, hp);
+            }
+        };
+
+        struct EdgeCounterAdapter
+        {
+            CombatReplyPlanner & planner;
+            MilliFunds operator()(std::size_t edge, std::size_t s, std::size_t t, std::int32_t hp) const
+            {
+                return planner.edgeCounterDamage(edge, s, t, hp);
+            }
+        };
+
+        struct EdgeCaptureCostAdapter
+        {
+            const std::vector<CombatReplyPair> & activePairs;
+            MilliFunds operator()(std::size_t edge, std::size_t, std::size_t) const
+            {
+                return activePairs[edge].facts->captureCost;
+            }
+        };
+
+        struct ShotRecorderAdapter
+        {
+            CombatReplyPlanner & planner;
+            void operator()(std::size_t edge, const OneActionShot & chosen) const
+            {
+                planner.onChosenShot(edge, chosen);
+            }
+        };
+
+        struct VictimPriorityAdapter
+        {
+            const CombatReplyPlanner & planner;
+            int operator()(std::size_t shooter, std::size_t victim) const
+            {
+                return planner.victimPriority(shooter, victim);
+            }
+        };
+    }
+
     LoadedCombatWeapon supportWeapon(const CombatTerrain &terrain, int actor, int target, int distance,
                                             const std::array<int,2> &load)
     {
@@ -420,40 +1265,12 @@ namespace Coordinator
         static constexpr std::int32_t DIAL_MAX_MOVEMENT = 64;
         const int startCellIdx = static_cast<int>(cell(pawn.tile));
         costs[startCellIdx] = 0;
-        const auto relaxBlockedNeighbors = [&](std::int32_t cost, int curCell, auto && pushFn) -> bool {
-            if (cost != costs[curCell])
-                return true;
-            if (!cache && !m_terrain.pay(ENTRY_DIRECTION_COUNT))
-            {
-                m_exhausted = true;
-                return false;
-            }
-            const int x = curCell % m_terrain.width;
-            const int y = curCell / m_terrain.width;
-            for (const auto direction : ENTRY_DIRECTIONS)
-            {
-                const auto step = entryStep(direction);
-                TilePoint next{x + step.dx, y + step.dy};
-                const auto price = grid.cost(next.x, next.y, direction);
-                if (price < 0 || price > pawn.movement - cost)
-                    continue;
-                const int slot = static_cast<int>(cell(next));
-                const auto occupant = m_cells[slot];
-                if (!pawn.ignoresCollision && ((occupant != NO_UNIT && !m_units[occupant].enemy) ||
-                    (hasBirthSites && m_terrain.friendlyBirthSites.contains({next.x,next.y}))))
-                    continue;
-                const std::int32_t nextCost = cost + price;
-                if (costs[slot] >= 0 && costs[slot] <= nextCost)
-                    continue;
-                costs[slot] = nextCost;
-                pushFn(nextCost, slot);
-            }
-            return true;
-        };
+        const bool useCache = (cache != nullptr);
         if (pawn.movement >= 0 && pawn.movement <= DIAL_MAX_MOVEMENT)
         {
             std::vector<std::vector<int>> buckets(static_cast<std::size_t>(pawn.movement) + 1);
             buckets[0].push_back(startCellIdx);
+            BlockedDialPusher dialPush{buckets};
             for (std::int32_t cost = 0; cost <= pawn.movement && !m_exhausted; ++cost)
             {
                 auto & b = buckets[static_cast<std::size_t>(cost)];
@@ -461,9 +1278,8 @@ namespace Coordinator
                 {
                     const int curCell = b.back();
                     b.pop_back();
-                    if (!relaxBlockedNeighbors(cost, curCell, [&](std::int32_t nc, int sl) {
-                            buckets[static_cast<std::size_t>(nc)].push_back(sl);
-                        }))
+                    if (!relaxBlockedNeighborCells(m_terrain, pawn, grid, m_units, m_cells, hasBirthSites,
+                                                   useCache, costs, cost, curCell, m_exhausted, dialPush))
                     {
                         break;
                     }
@@ -472,19 +1288,16 @@ namespace Coordinator
         }
         else
         {
-            using Entry = std::pair<std::int32_t, int>;
-            const auto cmp = [](const Entry & a, const Entry & b) { return a.first > b.first; };
-            std::vector<Entry> heap;
+            std::vector<ReachHeapEntry> heap;
             heap.emplace_back(0, startCellIdx);
+            BlockedHeapPusher heapPush{heap};
             while (!heap.empty() && !m_exhausted)
             {
-                std::pop_heap(heap.begin(), heap.end(), cmp);
+                std::pop_heap(heap.begin(), heap.end(), compareReachHeapEntry);
                 const auto [cost, curCell] = heap.back();
                 heap.pop_back();
-                if (!relaxBlockedNeighbors(cost, curCell, [&](std::int32_t nc, int sl) {
-                        heap.emplace_back(nc, sl);
-                        std::push_heap(heap.begin(), heap.end(), cmp);
-                    }))
+                if (!relaxBlockedNeighborCells(m_terrain, pawn, grid, m_units, m_cells, hasBirthSites,
+                                               useCache, costs, cost, curCell, m_exhausted, heapPush))
                 {
                     break;
                 }
@@ -539,21 +1352,13 @@ namespace Coordinator
             run.poolHp.push_back(changed == resolved.own.chain.chain.end() ? startHp : changed->second.after);
         }
         auto &targetUnits = scratch.targetUnits;
-        auto &completedCaptures = scratch.completedCaptures;
         targetUnits.clear();
-        completedCaptures.clear();
         targetUnits.reserve(actions.size() + terrain.observedDefenders.size());
-        completedCaptures.reserve(actions.size() + terrain.observedDefenders.size());
         for(const auto &action:actions){
-            const auto &bundle=action.pCandidate->bundle;
-            targetUnits.push_back(bundle.unitId);
-            completedCaptures.push_back(std::any_of(bundle.components.begin(),bundle.components.end(),[](const auto &c){
-                return c.kind==ComponentKind::Capture && c.capture.turnsUntilOwned==0;
-            }) ? 1 : 0);
+            targetUnits.push_back(action.pCandidate->bundle.unitId);
         }
         for(const auto &defender:terrain.observedDefenders){
             targetUnits.push_back(defender.knowledgeIndex);
-            completedCaptures.push_back(0);
         }
         if(targetUnits.size()!=resolved.targets.size())return std::nullopt;
         // All defenders share the same E0 resource timeline, including those
@@ -692,390 +1497,56 @@ namespace Coordinator
                 trap.center = resolved.entries[t].destination;
             }
         }
-        const auto counterDamage = [&](const ResolvedReplyShot &shot, int shooter, TilePoint from, int after, double targetBefore, double rawPrimary) {
-            if (shot.counterRawBase < 0 || after <= 0)
-                return 0.;
-            return terrain.defense ? engineShotDamage(sameActionCounterDamage(terrain.defense(shooter, from),
-                                         shot.counterRawBase,targetBefore,rawPrimary,shot.pricedHpSteps))
-                                   : hpScaledBase(shot.counterRawBase, after);
-        };
-        const auto shooterRealHp = [&](int shooter, int pricedSteps, bool onBuilding) {
-            if(terrain.orderedOpening)return terrain.orderedOpening->afterService.at(shooter).hp/10.;
-            const auto changed = resolved.own.targetRealAfter.find(shooter);
-            double hp = terrain.units[shooter].realHp;
-            if (changed != resolved.own.targetRealAfter.end())
-                hp = changed->second;
-            else if (const auto legacy = resolved.own.chain.chain.find(shooter); legacy != resolved.own.chain.chain.end())
-                hp = legacy->second.after;
-            if (hp < 0)
-                return static_cast<double>(pricedSteps);
-            if (onBuilding && ceilHpSteps(hp) < pricedSteps)
-                hp = std::min<double>(UNIT_HP_STEPS, hp + BUILDING_REPAIR_STEPS);
-            return hp;
-        };
-        const auto counterSteps = [&](const Pair &pair, int shooter, double damage) {
-            const int hp = pair.shot.pricedHpSteps;
-            const auto before = shooterRealHp(shooter, hp, pair.facts->onOwnBuilding);
-            return hp - ceilHpSteps(engineHpAfterReply(before, damage));
-        };
-        auto &firedFrom = scratch.firedFrom;
+        auto & firedFrom = scratch.firedFrom;
         firedFrom.clear();
-        bool incompleteOpening=false;
-        const auto *ordered=terrain.orderedOpening;
-        const auto orders=ordered?std::span<const OpeningLaneAction>(ordered->prefix):std::span<const OpeningLaneAction>{};
+        bool incompleteOpening = false;
+        const auto * ordered = terrain.orderedOpening;
+        const auto orders = ordered ? std::span<const OpeningLaneAction>(ordered->prefix)
+                                    : std::span<const OpeningLaneAction>{};
         OrderedOpeningReplay prefix(orders);
         OpeningLaneState orderedState;
         std::optional<OpeningLaneAction> prepared;
-        if(ordered){
-            if(!position.sameLivingRoster(ordered->afterService) || !terrain.workLeft || !ordered->exchange)return std::nullopt;
-            orderedState=ordered->afterService;
-            for(std::size_t i=0;i<orderedState.size();++i)if(terrain.units[i].enemy){
-                enemyReplyHp[i]=ceilHpSteps(orderedState[i].hp/10.);
-                if(realAfter)(*realAfter)[i]=orderedState[i].hp/10.;
+        if (ordered)
+        {
+            if (!position.sameLivingRoster(ordered->afterService) || !terrain.workLeft || !ordered->exchange)
+                return std::nullopt;
+            orderedState = ordered->afterService;
+            for (std::size_t i = 0; i < orderedState.size(); ++i)
+            {
+                if (terrain.units[i].enemy)
+                {
+                    enemyReplyHp[i] = ceilHpSteps(orderedState[i].hp / 10.0);
+                    if (realAfter)
+                        (*realAfter)[i] = orderedState[i].hp / 10.0;
+                }
             }
         }
-        const auto reserveContainmentPosts=[&] {
-            const int loan=terrain.openingRecruitTarget ? terrain.openingRecruitTarget->shooter : NO_UNIT;
-            const bool wasSpent=loan!=NO_UNIT && spent.at(loan);
-            if(loan!=NO_UNIT) spent[loan]=true;
-            position.reserveExits(trap.targetKnowledge,spent,reserved,trap);
-            if(loan!=NO_UNIT) spent[loan]=wasSpent;
-        };
-        const auto tryNewborn=[&](bool afterAll,bool beforeBlocks=false) {
-            const auto *target=terrain.openingRecruitTarget;
-            if(!target || incompleteOpening || !prefix.complete()) return;
-            if(!recruitFight || !terrain.workLeft || !terrain.defense){incompleteOpening=true;return;}
-            if(*recruitFight) return;
-            const int prefix=static_cast<int>(firedFrom.size());
-            const bool collect=target->afterStockFires==OpeningRecruitTarget::COLLECT;
-            if(collect)
-            {
-                if(afterAll && !(contain && trap.openerKnowledge==NO_UNIT && !trap.blockOrders.empty()))return;
-            }
-            else if(beforeBlocks!=target->beforeBlockOrders || afterAll!=(target->afterStockFires==OpeningRecruitTarget::AFTER_ALL) ||
-                    (!afterAll && target->afterStockFires!=prefix))return;
-            const int gun=target->shooter;
-            if(gun<0 || gun>=static_cast<int>(terrain.units.size())){incompleteOpening=true;return;}
-            if(spent[gun] || reserved[gun]!=INVALID_TILE)return;
-            const auto &pawn=terrain.units[gun];bool complete=true;
-            const auto options=openingRecruitShots(gun,pawn.tile,target->factory,terrain.width,terrain.height,
-                target->minRange,target->maxRange,pawn.grid>=0,ordered?orderedState[gun].hp/10.:target->stockHp,10.,
-                pawn.replacementCost,target->recruitCost,ordered?orderedState[gun].rounds:target->stockLoad,target->recruitLoad,target->defense,
-                [&](TilePoint from){return position.movementCost(gun,from);},target->powers,
-                [&](TilePoint from){return terrain.defense(gun,from);},*terrain.workLeft,complete);
-            if(!complete || position.exhausted()){incompleteOpening=true;return;}
-            if(collect)
-            {
-                if(!openingWindows){incompleteOpening=true;return;}
-                const int time=afterAll ? OpeningRecruitTarget::AFTER_ALL : prefix;
-                for(const auto &shot:options)openingWindows->push_back({time,shot.from,beforeBlocks});
-                return;
-            }
-            if(alternativeFiringSquares)
-                for(const auto &shot:options)alternativeFiringSquares->push_back(shot.from);
-            const auto selected=std::find_if(options.begin(),options.end(),[&](const auto &shot){
-                return target->from==INVALID_TILE || target->from==shot.from;
-            });
-            if(selected==options.end())return;
-            *recruitFight=*selected;
-            spent[gun]=true;
-            position.applyOpeningFight(*selected);
-            if(ordered){
-                auto &a=orderedState[gun];
-                a.at=selected->from;a.hp=static_cast<int>(std::lround(10*selected->stockAfter));a.spent=true;
-                if(a.fuel>=0)a.fuel-=selected->movementCost;
-                if(!debitOpeningLaneRound(a.rounds,selected->weapon)){incompleteOpening=true;return;}
-            }
-            const int hp=ceilHpSteps(selected->stockAfter);
-            enemyReplyHp[gun]=hp;
-            if(realAfter)(*realAfter)[gun]=selected->stockAfter;
-            const auto found=std::lower_bound(run.pool.begin(),run.pool.end(),gun);
-            if(found!=run.pool.end() && *found==gun)run.poolHp[found-run.pool.begin()]=hp;
-        };
-        tryNewborn(false);
+        CombatReplyPlanner planner{
+            terrain, resolved, position, run, targetUnits, targets, shooterOffsets, edgeTargets,
+            activePairs, counterLoad, spent, reserved, realHp, firedFrom, enemyReplyHp,
+            trap, contain, prefix, orderedState, prepared, incompleteOpening,
+            realAfter, lethalThreats, captureChips, recruitFight,
+            alternativeFiringSquares, openingWindows, servicedShots, counterWeapons};
+        planner.tryNewborn(false);
         run.reply = oneActionReplySparse(
             targets, run.pool, shooterOffsets, edgeTargets,
-            [&](std::size_t edge, std::size_t s, std::size_t t) {
-                auto &pair = activePairs[edge];
-                const auto *forced=prefix.next();
-                if(forced && (run.pool[s]!=forced->shot.shooter || targetUnits[t]!=forced->shot.target))return false;
-                if (terrain.policy == TacticalReply::BypassUnit && terrain.replyTarget != NO_UNIT && targets[t].unitId == terrain.replyTarget)
-                    return false;
-                if (terrain.policy == TacticalReply::InfantryCapture && terrain.units[run.pool[s]].capper)
-                    return false;
-                if (terrain.policy == TacticalReply::PreserveCapture && terrain.units[run.pool[s]].carrying)
-                    return false;
-                if (!pair.facts || run.poolHp[s] <= 0 || position.exhausted())
-                    return false;
-                const auto id = run.pool[s];
-                if (terrain.openingRecruitTarget && terrain.openingRecruitTarget->shooter==id) return false;
-                if (terrain.policy == TacticalReply::WaitOnProperty && terrain.units[id].engineUnitId == terrain.replyTarget)
-                    return false;
-                const bool focus = contain && trap.targetKnowledge == targetUnits[t];
-                if (focus && (trap.openerKnowledge != NO_UNIT || (terrain.containShooter != NO_UNIT && terrain.containShooter != id)))
-                    return false;
-                const auto &entry = resolved.entries[t];
-                const auto shotAt = [&](TilePoint from) {
-                    auto base = *pair.base;
-                    const int distance = manhattanDistance(from, entry.destination);
-                    if ((focus || terrain.terrainAwareFiringTile) && terrain.weapon && distance != pair.facts->distance)
-                    {
-                        // The cached weapon slots describe the sampled range. Do not carry an
-                        // indirect weapon or a speculative reload over to a different range.
-                        base.rawBase = terrain.weapon(id, targetUnits[t], distance);
-                        base.withAmmo = base.rawBase;
-                    }
-                    if(!ordered && terrain.weaponSlots && drawsCounter(pair.facts->direct,from,entry.destination))
-                        base.counterRawBase=supportWeapon(terrain,targetUnits[t],id,distance,counterLoad[t]).base;
-                    auto shot=resolveReplyShot(*pair.facts, base, run.poolHp[s], from, entry.destination);
-                    if(ordered)shot.pricedHpSteps=ceilHpSteps(orderedState[id].hp/10.);
-                    return shot;
-                };
-                pair.firingOptions.clear();
-                const auto fixed = forced ? forced->shot.from : focus && terrain.containFrom != INVALID_TILE ? terrain.containFrom : reserved[id];
-                pair.firing = position.firingTile(*pair.facts, fixed, [&](TilePoint from) {
-                    if (!focus && !terrain.terrainAwareFiringTile)
-                        return std::pair{0., 0};
-                    const auto defended = shotAt(from);
-                    if (!pricedShotPossible(defended.resolution))
-                        return std::pair{std::numeric_limits<double>::infinity(), 0};
-                    const double damage = pricedTerrainDamage(entry.pFacts->terrain, defended,
-                                                               defended.pricedHpSteps, ceilHpSteps(realHp[t]));
-                    const int after = ceilHpSteps(engineHpAfterReply(realHp[t], engineShotDamage(damage)));
-                    const double counter = counterDamage(defended,id,from,after,realHp[t],damage);
-                    const auto rule = terrain.defense ? terrain.defense(id, from) : TerrainDefenseRule{};
-                    const int hp = defended.pricedHpSteps;
-                    if (focus)
-                    {
-                        const double before = shooterRealHp(id, hp, pair.facts->onOwnBuilding);
-                        const double remaining = engineHpAfterReply(before, counter);
-                        pair.firingOptions.push_back({from, position.movementCost(id, from), rule.stars,
-                            hp - ceilHpSteps(remaining), before - remaining});
-                    }
-                    return std::pair{counter, terrainDefenseBonus(rule, hp)};
-                });
-                if (pair.firing == INVALID_TILE)
-                    return false;
-                if(forced){
-                    if(!terrain.workLeft || std::lround(10*realHp[t])!=forced->targetBefore ||
-                       !position.sameLivingRoster(orderedState)){incompleteOpening=true;return false;}
-                    if(!prepared){
-                        auto trial=orderedState;
-                        auto move=[&](const OpeningLaneState&,int actor,TilePoint to,std::int64_t&){return position.movementCost(actor,to);};
-                        const int protectedGun=ordered->reservedShooter;
-                        if(terrain.openingRecruitTarget && protectedGun!=terrain.openingRecruitTarget->shooter){incompleteOpening=true;return false;}
-                        prepared=applyOpeningLaneShot(trial,forced->shot,protectedGun,move,ordered->exchange,*terrain.workLeft);
-                        if(!prepared){incompleteOpening=true;return false;}
-                    }
-                }
-                pair.shot = shotAt(pair.firing);
-                pair.native.reset();
-                if(ordered && !forced){
-                    const int victim=targetUnits[t];
-                    if(!terrain.workLeft || orderedState[victim].hp!=std::lround(realHp[t]*10)){
-                        incompleteOpening=true;return false;
-                    }
-                    pair.native=ordered->exchange(orderedState,OpeningLaneShot{id,victim,pair.firing},*terrain.workLeft);
-                    if(!pair.native || !std::isfinite(pair.native->hit) || !std::isfinite(pair.native->counter) ||
-                       pair.native->hit>10000 || pair.native->counter>10000){incompleteOpening=true;return false;}
-                    if(pair.native->hit<0)return false;
-                }
-                if (!pair.native && !pricedShotPossible(pair.shot.resolution))
-                    return false;
-                if(reserved[id]!=INVALID_TILE && pair.native)
-                {
-                    if(static_cast<int>(std::max(0.,pair.native->counter))>=orderedState[id].hp)return false;
-                }
-                else if (reserved[id] != INVALID_TILE)
-                {
-                    const auto damage = pricedTerrainDamage(entry.pFacts->terrain, pair.shot, pair.shot.pricedHpSteps,
-                                                             ceilHpSteps(realHp[t]));
-                    const int after = ceilHpSteps(engineHpAfterReply(realHp[t], engineShotDamage(damage)));
-                    if (counterSteps(pair,id,counterDamage(pair.shot,id,pair.firing,after,realHp[t],damage)) >= pair.shot.pricedHpSteps)
-                        return false;
-                }
-                return true;
-            },
-            [&](std::size_t edge, std::size_t, std::size_t t, std::int32_t hp) {
-                auto &pair=activePairs[edge];
-                const auto &shot=pair.shot;
-                if(prefix.next() && prepared)return prepared->native.hit;
-                const auto damage=pair.native?pair.native->hit:pricedTerrainDamage(resolved.entries[t].pFacts->terrain,shot,shot.pricedHpSteps,hp);
-                pair.rawPrimary=damage;
-                if (captureChips && terrain.policy==TacticalReply::Economic && firedFrom.empty() &&
-                    terrain.units[targetUnits[t]].capper)
-                    pair.firstHitRemaining=engineHpAfterReply(realHp[t],engineShotDamage(damage));
-                return damage;
-            },
-            [&](std::size_t edge, std::size_t s, std::size_t t, std::int32_t hp) {
-                const auto &pair = activePairs[edge];
-                if(prefix.next() && prepared)return combatCapitalLoss(pair.facts->cost,prepared->shooterBefore/10.,prepared->shooterAfter/10.);
-                if (terrain.ownFire)
-                {
-                    const int i = run.pool[s];
-                    const double before = shooterRealHp(i, pair.shot.pricedHpSteps, pair.facts->onOwnBuilding);
-                    const auto counter=combatCapitalLoss(pair.facts->cost,before,
-                        engineHpAfterReply(before,pair.native?engineShotDamage(pair.native->counter):counterDamage(pair.shot,i,pair.firing,hp,realHp[t],pair.rawPrimary)));
-                    const double left=pair.firstHitRemaining;
-                    if (captureChips && firedFrom.empty() && left>0 && ceilHpSteps(left)<ceilHpSteps(realHp[t]) &&
-                        terrain.pay(1))
-                    {
-                        // Geometry, weapon, ammo and counter are exactly those already resolved
-                        // for this legal E0 opening. Capture before the greedy net filter can
-                        // spend that opposing unit elsewhere. No hypothetical damage is booked.
-                        const int victim=targets[t].unitId;
-                        CaptureChip offered{i,pair.firing,realHp[t],left,
-                            combatCapitalLoss(targets[t].cost,realHp[t],left),counter,pair.facts->captureCost};
-                        auto [it,fresh]=captureChips->try_emplace({victim,hp},offered);
-                        if (!fresh && offered.exchange()>it->second.exchange()) it->second=offered;
-                    }
-                    return counter;
-                }
-                return bookDamage(pair.facts->cost,counterSteps(pair,run.pool[s],
-                    counterDamage(pair.shot,run.pool[s],pair.firing,hp,realHp[t],pair.rawPrimary)));
-            },
-            [&](std::size_t edge, std::size_t, std::size_t) { return activePairs[edge].facts->captureCost; },
-            [&](std::size_t edge, const OneActionShot &chosen) {
-                const auto &pair = activePairs[edge];
-                const auto hp = pair.shot.pricedHpSteps;
-                const auto id = run.pool[chosen.shooter];
-                const auto *expected=prefix.next();
-                auto actual=prepared;
-                if(!expected && pair.native){
-                    const int victim=targetUnits[chosen.target];
-                    const auto &a=orderedState[id];const auto &v=orderedState[victim];
-                    const auto block=std::find_if(trap.blockOrders.begin(),trap.blockOrders.end(),
-                        [&](const auto &b){return b.unitIndex==id && b.destination==pair.firing;});
-                    const int cost=block==trap.blockOrders.end()?position.movementCost(id,pair.firing):block->movementCost;
-                    if(cost<0 || (a.fuel>=0 && a.fuel<cost)){incompleteOpening=true;return;}
-                    actual=OpeningLaneAction{{id,victim,pair.firing},*pair.native,cost,a.hp,
-                        std::max(0,a.hp-static_cast<int>(std::max(0.,pair.native->counter))),v.hp,
-                        std::max(0,v.hp-static_cast<int>(pair.native->hit)),a.rounds,v.rounds,a.at,v.at};
-                }
-                if(expected && (!actual || !prefix.accept(*actual))){incompleteOpening=true;return;}
-                // The primary and its counter share this one exchange. A later primary rounds
-                // its shooter HP, but rounding the surviving target here can change the target selected.
-                const auto returned=actual ? actual->native.counter :
-                    counterDamage(pair.shot,id,pair.firing,chosen.hpStepsAfter,realHp[chosen.target],pair.rawPrimary);
-                const auto counter = actual ? hp-ceilHpSteps(actual->shooterAfter/10.) : counterSteps(pair,id,returned);
-                const auto damage = pricedTerrainDamage(resolved.entries[chosen.target].pFacts->terrain, pair.shot,
-                                                         hp, chosen.hpStepsBefore);
-                realHp[chosen.target] = actual?actual->targetAfter/10.:engineHpAfterReply(realHp[chosen.target], engineShotDamage(damage));
-                if(actual){
-                    if(servicedShots)servicedShots->push_back(*actual);
-                    const int victim=actual->shot.target;
-                    auto &a=orderedState[id],&v=orderedState[victim];
-                    a.hp=actual->shooterAfter;v.hp=actual->targetAfter;a.at=actual->shot.from;a.spent=true;
-                    if(a.fuel>=0)a.fuel-=actual->moveCost;
-                    if(!debitOpeningLaneRound(a.rounds,actual->native.weapon) ||
-                       (actual->native.counter>=0 && !debitOpeningLaneRound(v.rounds,actual->native.counterWeapon)) ||
-                       chosen.hpStepsAfter!=ceilHpSteps(realHp[chosen.target])){incompleteOpening=true;return;}
-                    prepared.reset();
-                }
-                int counterWeapon=-1;
-                if(actual)counterWeapon=actual->native.counter>=0?actual->native.counterWeapon:-1;
-                else if(chosen.hpStepsAfter>0 && pair.shot.counterRawBase>=0 && terrain.weaponSlots){
-                    const int t=targetUnits[chosen.target];
-                    auto &load=counterLoad[chosen.target];
-                    const int range=manhattanDistance(pair.firing,resolved.entries[chosen.target].destination);
-                    counterWeapon=supportWeapon(terrain,t,id,range,load).slot;
-                    spendCombatRound(load,counterWeapon);
-                }
-                if(counterWeapons)counterWeapons->push_back(counterWeapon);
-                spent[id] = true;
-                if (realAfter)
-                    (*realAfter)[id] = actual ? actual->shooterAfter/10. : engineHpAfterReply(shooterRealHp(id, hp, pair.facts->onOwnBuilding),
-                        returned);
-                enemyReplyHp[run.pool[chosen.shooter]] = std::max(0, hp - counter);
-                if (lethalThreats && chosen.hpStepsAfter == 0 && pair.facts->direct &&
-                    terrain.units[targetUnits[chosen.target]].capper &&
-                    (pair.facts->firingTiles.size() == 1 || position.hasReachField(id)) &&
-                    terrain.pay(1 + pair.facts->firingTiles.size()))
-                {
-                    LethalFiringThreat threat{targets[chosen.target].unitId, id, {}};
-                    const auto targetTile = resolved.entries[chosen.target].destination;
-                    for (const auto & from : pair.facts->firingTiles)
-                    {
-                        if (position.movementCost(id, from) < 0) continue;
-                        const int range = manhattanDistance(from, targetTile);
-                        if (from != pair.firing && range != pair.facts->distance && terrain.weapon &&
-                            terrain.weapon(id, targetUnits[chosen.target], range) <= 0)
-                            continue;
-                        if (std::find(threat.origins.begin(), threat.origins.end(), from) == threat.origins.end())
-                            threat.origins.push_back(from);
-                    }
-                    if (!threat.origins.empty())
-                        lethalThreats->push_back(std::move(threat));
-                }
-                position.apply(run.pool[chosen.shooter], pair.firing, hp > counter,
-                               targetUnits[chosen.target], chosen.hpStepsAfter > 0);
-                firedFrom.push_back(pair.firing);
-                if (contain && targets[chosen.target].unitId == trap.target && trap.openerKnowledge == NO_UNIT)
-                {
-                    trap.opener = terrain.units[id].engineUnitId;
-                    trap.openerKnowledge = id;
-                    trap.firingTile = pair.firing;
-                    trap.counterSteps = counter;
-                    trap.firingOptions = pair.firingOptions;
-                    tryNewborn(false,true);
-                    reserveContainmentPosts();
-                }
-                else if (reserved[id] != INVALID_TILE)
-                    for (auto &order : trap.blockOrders)
-                        if (order.unitIndex == id)
-                            order.fired = true;
-                tryNewborn(false);
-            },
-            [&](std::size_t shooter, std::size_t victim) {
-                if(prefix.next())return 1;
-                if (contain)
-                    return targets[victim].unitId == trap.target && trap.openerKnowledge == NO_UNIT ? 1 : 0;
-                if (terrain.policy == TacticalReply::Economic || terrain.policy == TacticalReply::PreserveCapture ||
-                    terrain.policy == TacticalReply::InfantryCapture || terrain.policy == TacticalReply::BypassUnit ||
-                    terrain.policy == TacticalReply::WaitOnProperty)
-                    return 0;
-                const auto at=resolved.entries[victim].destination;
-                const int index=targetUnits[victim];
-                if (terrain.policy == TacticalReply::ClearGuard)
-                    return at == terrain.guardedHQ ? 2 : 0;
-
-                // Never force a shooter to abandon an active capture below economic net break-even.
-                bool shooterAbandonsCapture = false;
-                for (std::size_t e = shooterOffsets[shooter]; e < shooterOffsets[shooter + 1]; ++e)
-                {
-                    if (edgeTargets[e] == victim)
-                    {
-                        const auto * f = activePairs[e].facts;
-                        shooterAbandonsCapture = (f != nullptr && f->interruption != CaptureInterruption::None &&
-                                                  f->captureCost > 0);
-                        break;
-                    }
-                }
-                if (shooterAbandonsCapture)
-                    return 0;
-
-                if (terrain.policy == TacticalReply::TargetUnit)
-                    return terrain.replyTarget != NO_UNIT && targets[victim].unitId == terrain.replyTarget ? 1 : 0;
-
-                // An infantry on a capturable property remains a target if it issued WAIT
-                // or FIRE. Only a completed transfer removes this particular capture threat.
-                const bool capping=terrain.units[index].capper && terrain.contestableSites.contains({at.x,at.y}) && !completedCaptures[victim];
-                const bool vehicle = !terrain.units[index].capper;
-                if (terrain.policy == TacticalReply::InterruptCapture)
-                    return capping ? 1 : 0;
-                const bool infantry = terrain.units[run.pool[shooter]].capper;
-                return ((infantry && capping) || (!infantry && vehicle)) ? 1 : 0;
-            }, static_cast<bool>(terrain.ownFire), shooterAllowed);
+            EdgeAllowedAdapter{planner},
+            EdgePrimaryAdapter{planner},
+            EdgeCounterAdapter{planner},
+            EdgeCaptureCostAdapter{activePairs},
+            ShotRecorderAdapter{planner},
+            VictimPriorityAdapter{planner},
+            static_cast<bool>(terrain.ownFire), shooterAllowed);
         if (position.exhausted())
             return std::nullopt;
         if (contain && trap.targetKnowledge != NO_UNIT)
         {
             if (trap.openerKnowledge == NO_UNIT)
-                reserveContainmentPosts();
+                planner.reserveContainmentPosts();
             if (position.exhausted())
                 return std::nullopt;
         }
-        tryNewborn(true);
+        planner.tryNewborn(true);
         if(incompleteOpening || !prefix.complete()) return std::nullopt;
         if (contain && trap.targetKnowledge!=NO_UNIT)
         {

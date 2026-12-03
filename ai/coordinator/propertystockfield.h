@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ai/coordinator/coordinatorcommon.h"
 #include "ai/coordinator/mobilityfield.h"
 #include "ai/coordinator/propertystock.h"
 #include "ai/coordinator/propertystocksequential.h"
@@ -114,25 +115,6 @@ namespace Coordinator
         Prepare,
     };
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-    struct LaterListMeasure
-    {
-        std::int64_t endpointFloods{0};
-        std::int64_t settledWithLimit{0};
-        std::int64_t settledWithoutLimit{0};
-        std::int64_t rowsPrepared{0};
-        std::int64_t completeRows{0};
-        std::int64_t unpreparedRows{0};
-        std::int64_t overflowRows{0};
-        std::int64_t negativeStreamRows{0};
-        std::int64_t earlyNodeRows{0};
-        std::int64_t earlyNodesRows{0};
-        std::int64_t mostQualifyingNodes{0};
-        std::int64_t floodNanos{0};
-        std::int64_t preparationNanos{0};
-    };
-#endif
-
     struct JointStockDecomposition
     {
         std::vector<std::int32_t> capturedColumns;
@@ -202,20 +184,16 @@ namespace Coordinator
             return m_theirs.weights[static_cast<std::size_t>(row) * m_theirs.columns.size() + static_cast<std::size_t>(slot)];
         }
 
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         MilliFunds diagnosticOpenOptimum(std::span<const PlanRowAction> actions, std::vector<std::int32_t>* pColumnOfRow)
         {
             return ourOpenOptimum(jointActionFacts(actions), pColumnOfRow);
         }
-#endif
 
         friend PropertyStockField buildPropertyStockField(GameMap & map, const BattlefieldKnowledge & knowledge,
                                                           std::span<const PropertyFacts> properties,
                                                           MobilityFieldCache & mobility, std::int32_t horizonTurns);
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
         friend struct PropertyStockDiagnosticFixture;
         friend struct CaptureDangerAuditView;
-#endif
         friend class JointPlanStockValuer;
         friend class MasterAssignmentStockContext;
         friend class ReplyStockContext;
@@ -248,16 +226,12 @@ namespace Coordinator
 
         struct ArrivalKeyHash
         {
-            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
-            static constexpr std::size_t HASH_SHIFT = 6;
-
             std::size_t operator()(const ArrivalKey & k) const noexcept
             {
-                std::size_t h = static_cast<std::size_t>(k.gridIdentity) * HASH_MIX;
-                h ^= static_cast<std::size_t>(k.movementPoints) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(k.x) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(k.y) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
-                return h;
+                std::size_t h = hashCombine(0, static_cast<std::size_t>(k.gridIdentity));
+                h = hashCombine(h, static_cast<std::size_t>(k.movementPoints));
+                h = hashCombine(h, static_cast<std::size_t>(k.x));
+                return hashCombine(h, static_cast<std::size_t>(k.y));
             }
         };
 
@@ -271,28 +245,21 @@ namespace Coordinator
 
         struct MarginalKeyHash
         {
-            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
-            static constexpr std::size_t HASH_SHIFT = 6;
-
             std::size_t operator()(const MarginalKey & k) const noexcept
             {
-                std::size_t h = static_cast<std::size_t>(k.row) * HASH_MIX;
-                h ^= static_cast<std::size_t>(k.excludedColumn) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
-                return h;
+                const std::size_t h = hashCombine(0, static_cast<std::size_t>(k.row));
+                return hashCombine(h, static_cast<std::size_t>(k.excludedColumn));
             }
         };
 
         struct RemovedRowsHash
         {
-            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
-            static constexpr std::size_t HASH_SHIFT = 6;
-
             std::size_t operator()(const std::vector<std::int32_t> & rows) const noexcept
             {
-                std::size_t h = rows.size() * HASH_MIX;
+                std::size_t h = hashCombine(0, rows.size());
                 for (const std::int32_t r : rows)
                 {
-                    h ^= static_cast<std::size_t>(r) + HASH_MIX + (h << HASH_SHIFT) + (h >> 2);
+                    h = hashCombine(h, static_cast<std::size_t>(r));
                 }
                 return h;
             }
@@ -316,6 +283,7 @@ namespace Coordinator
                                            std::span<const std::int32_t> arrivals,
                                            const PropertyStockRow & row) const;
         std::int32_t carriedFor(const PropertyStockRow & row, std::int32_t slot) const;
+        void buildRowKnowledgeIndices();
 
         std::int32_t m_horizonTurns{0};
         std::int32_t m_width{0};
@@ -336,10 +304,10 @@ namespace Coordinator
         std::vector<MobilityCostGrid> m_grids;
         ActivationField m_reach;
         AssignmentSolver m_scratchSolver;
-        mutable std::vector<std::int32_t> m_ourRowByKnowledge;
-        mutable std::size_t m_ourRowIndexCount{0};
-        mutable std::vector<std::int32_t> m_enemyRowByKnowledge;
-        mutable std::size_t m_enemyRowIndexCount{0};
+        std::vector<std::int32_t> m_ourRowByKnowledge;
+        std::size_t m_ourRowIndexCount{0};
+        std::vector<std::int32_t> m_enemyRowByKnowledge;
+        std::size_t m_enemyRowIndexCount{0};
         std::unordered_map<ArrivalKey, ArrivalVectors, ArrivalKeyHash> m_arrivals;
         // Kept apart from m_arrivals so a raw request never answers a clipped one, nor the reverse.
         std::unordered_map<ArrivalKey, ArrivalVectors, ArrivalKeyHash> m_rawArrivals;
@@ -347,8 +315,5 @@ namespace Coordinator
         std::unordered_map<std::int32_t, MilliFunds> m_enemyOptimaWithoutRow;
         std::unordered_map<std::uint64_t, MilliFunds> m_enemyLossByMask;
         std::unordered_map<std::vector<std::int32_t>, MilliFunds, RemovedRowsHash> m_enemyLossByRows;
-#ifdef COW_COORDINATED_REFINEMENT_TESTING
-        LaterListMeasure m_laterMeasure;
-#endif
     };
 }

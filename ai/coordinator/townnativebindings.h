@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/coordinator/capturedanger.h"
+#include "ai/coordinator/coordinatorcommon.h"
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -17,16 +18,9 @@ namespace Coordinator
     {
         std::size_t operator()(const std::tuple<int,int,int> &key) const noexcept
         {
-            constexpr std::uint64_t MIX_A=0x9e3779b97f4a7c15ULL;
-            constexpr std::uint64_t MIX_B=0xbf58476d1ce4e5b9ULL;
-            constexpr int HASH_SHIFT=30;
-            const auto a=static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::get<0>(key)));
-            const auto b=static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::get<1>(key)));
-            const auto c=static_cast<std::uint64_t>(static_cast<std::uint32_t>(std::get<2>(key)));
-            std::uint64_t h=a^(b*MIX_A);
-            h^=c*MIX_B;
-            h^=h>>HASH_SHIFT;
-            return static_cast<std::size_t>(h);
+            std::size_t h = Coordinator::hashCombine(0, static_cast<std::size_t>(std::get<0>(key)));
+            h = Coordinator::hashCombine(h, static_cast<std::size_t>(std::get<1>(key)));
+            return Coordinator::hashCombine(h, static_cast<std::size_t>(std::get<2>(key)));
         }
     };
 

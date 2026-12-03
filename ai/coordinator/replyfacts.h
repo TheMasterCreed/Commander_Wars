@@ -51,8 +51,6 @@ namespace Coordinator
         double counterRawBase{NO_COUNTER};
     };
 
-    struct SurvivorWeaponFacts;
-
     // shots run parallel to tile->shooters.
     struct ReplyFacts
     {
@@ -60,7 +58,6 @@ namespace Coordinator
         TerrainDefenseRule terrain;
         double actorRealHp{0};
         std::vector<ReplyShotBase> shots;
-        std::shared_ptr<const SurvivorWeaponFacts> survivorWeapon;
     };
 
     // Already-activated surface unit at the observed position. E0 can target

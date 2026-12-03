@@ -112,15 +112,15 @@ namespace Coordinator
         switch (code)
         {
             case SupportActionCode::Ration:
-                return QStringLiteral("ACTION_SUPPORTALL_RATION");
+                return QLatin1String(ACTION_ID_SUPPORTALL_RATION);
             case SupportActionCode::RationMoney:
-                return QStringLiteral("ACTION_SUPPORTALL_RATION_MONEY");
+                return QLatin1String(ACTION_ID_SUPPORTALL_RATION_MONEY);
             case SupportActionCode::SingleSupply:
-                return QStringLiteral("ACTION_SUPPORTSINGLE_SUPPLY");
+                return QLatin1String(ACTION_ID_SUPPORTSINGLE_SUPPLY);
             case SupportActionCode::SingleRepair:
-                return QStringLiteral("ACTION_SUPPORTSINGLE_REPAIR");
+                return QLatin1String(ACTION_ID_SUPPORTSINGLE_REPAIR);
             case SupportActionCode::SingleFreeRepair:
-                return QStringLiteral("ACTION_SUPPORTSINGLE_FREEREPAIR");
+                return QLatin1String(ACTION_ID_SUPPORTSINGLE_FREEREPAIR);
             case SupportActionCode::None:
                 break;
         }
@@ -140,7 +140,8 @@ namespace Coordinator
         action.marginalValue = candidate.valuation.value();
         if (isTransportUnloadBundle(candidate.bundle))
         {
-            action.actionId = QStringLiteral("ACTION_UNLOAD");
+            action.actionId = QLatin1String(ACTION_ID_UNLOAD);
+            action.serviceKind = ServiceActionKind::Unload;
             action.unloadSteps.reserve(candidate.bundle.components.size());
             for (const BundleComponent & comp : candidate.bundle.components)
             {
@@ -200,35 +201,42 @@ namespace Coordinator
                 action.target = candidate.bundle.destination;
                 break;
             case ComponentKind::Service:
-                if (pComponent->service.serviceKind == ServiceActionKind::Load)
+                action.serviceKind = pComponent->service.serviceKind;
+                action.supportAction = pComponent->service.supportAction;
+                switch (pComponent->service.serviceKind)
                 {
-                    const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
-                    action.actionId = QStringLiteral("ACTION_LOAD");
-                    action.targetUnitId = partner.engineUnitId;
-                    action.target = candidate.bundle.destination;
-                }
-                else if (pComponent->service.serviceKind == ServiceActionKind::Unload)
-                {
-                    action.actionId = QStringLiteral("ACTION_UNLOAD");
-                    action.target = pComponent->service.unloadTile;
-                    action.cargoSlot = pComponent->service.cargoSlot;
-                }
-                else if (pComponent->service.serviceKind == ServiceActionKind::SupportAll)
-                {
-                    action.actionId = supportActionIdOf(pComponent->service.supportAction);
-                    action.target = candidate.bundle.destination;
-                }
-                else if (pComponent->service.serviceKind == ServiceActionKind::SupportSingle)
-                {
-                    const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
-                    action.actionId = supportActionIdOf(pComponent->service.supportAction);
-                    action.targetUnitId = partner.engineUnitId;
-                    action.target = pComponent->service.supportTargetTile;
-                }
-                else if (pComponent->service.serviceKind == ServiceActionKind::Missile)
-                {
-                    action.actionId = QStringLiteral("ACTION_MISSILE");
-                    action.target = pComponent->service.missileTargetTile;
+                    case ServiceActionKind::Load:
+                    {
+                        const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
+                        action.actionId = QLatin1String(ACTION_ID_LOAD);
+                        action.targetUnitId = partner.engineUnitId;
+                        action.target = candidate.bundle.destination;
+                        break;
+                    }
+                    case ServiceActionKind::Unload:
+                        action.actionId = QLatin1String(ACTION_ID_UNLOAD);
+                        action.target = pComponent->service.unloadTile;
+                        action.cargoSlot = pComponent->service.cargoSlot;
+                        break;
+                    case ServiceActionKind::SupportAll:
+                        action.actionId = supportActionIdOf(pComponent->service.supportAction);
+                        action.target = candidate.bundle.destination;
+                        break;
+                    case ServiceActionKind::SupportSingle:
+                    {
+                        const KnownUnitLink partner = linkOf(links, pComponent->service.partnerUnitId);
+                        action.actionId = supportActionIdOf(pComponent->service.supportAction);
+                        action.targetUnitId = partner.engineUnitId;
+                        action.target = pComponent->service.supportTargetTile;
+                        break;
+                    }
+                    case ServiceActionKind::Missile:
+                        action.actionId = QLatin1String(ACTION_ID_MISSILE);
+                        action.target = pComponent->service.missileTargetTile;
+                        break;
+                    case ServiceActionKind::Repair:
+                    case ServiceActionKind::None:
+                        break;
                 }
                 break;
         }

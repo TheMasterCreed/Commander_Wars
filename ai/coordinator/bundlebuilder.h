@@ -14,6 +14,8 @@
 
 #include "ai/coordinator/attackopportunityfield.h"
 #include "ai/coordinator/battlefieldknowledge.h"
+// WAVE1-SHIM: untouched Core files depend on singleComponentOf transitively.
+#include "ai/coordinator/bundleassignment.h"
 #include "ai/coordinator/candidatebundle.h"
 #include "ai/coordinator/coordinatorcommon.h"
 #include "ai/coordinator/damageoracle.h"
@@ -270,6 +272,8 @@ namespace Coordinator
         std::map<ShotKey, MilliFunds> targetBestShots;
         std::unordered_map<std::int32_t, std::vector<TilePoint>> transportRendezvousTiles;
         std::unordered_map<QString, bool> missileBuildingAllowed;
+        std::map<std::pair<QString, QString>, bool> unloadTerrainAllowed;
+        std::map<std::pair<QString, QString>, bool> loadingTerrainAllowed;
     };
 
     struct BundleBuildContext

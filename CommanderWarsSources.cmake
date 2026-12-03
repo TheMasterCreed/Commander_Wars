@@ -815,6 +815,8 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/trainingdatagenerator.h ${COW_ROOT_DIR}/ai/trainingdatagenerator.cpp
     ${COW_ROOT_DIR}/ai/coordinatedai.cpp ${COW_ROOT_DIR}/ai/coordinatedai.h
     ${COW_ROOT_DIR}/ai/coordinator/coordinatorcommon.h
+    ${COW_ROOT_DIR}/ai/coordinator/refinementledger.h ${COW_ROOT_DIR}/ai/coordinator/refinementledger.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/combatmath.h ${COW_ROOT_DIR}/ai/coordinator/combatmath.cpp
     ${COW_ROOT_DIR}/ai/coordinator/economicledger.h
     ${COW_ROOT_DIR}/ai/coordinator/terminalvalue.h
     ${COW_ROOT_DIR}/ai/coordinator/ownershipschedule.h
@@ -829,11 +831,11 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/coordinator/mobilityfield.h ${COW_ROOT_DIR}/ai/coordinator/mobilityfield.cpp
     ${COW_ROOT_DIR}/ai/coordinator/mobilityfieldcache.h ${COW_ROOT_DIR}/ai/coordinator/mobilityfieldcache.cpp
     ${COW_ROOT_DIR}/ai/coordinator/battlefieldknowledge.h ${COW_ROOT_DIR}/ai/coordinator/battlefieldknowledge.cpp
-    ${COW_ROOT_DIR}/ai/coordinator/attackopportunityfield.h
+    ${COW_ROOT_DIR}/ai/coordinator/attackopportunityfield.h ${COW_ROOT_DIR}/ai/coordinator/attackopportunityfield.cpp
     ${COW_ROOT_DIR}/ai/coordinator/attackopportunitybuilder.h ${COW_ROOT_DIR}/ai/coordinator/attackopportunitybuilder.cpp
     ${COW_ROOT_DIR}/ai/coordinator/propertyeconomics.h
     ${COW_ROOT_DIR}/ai/coordinator/propertyeconomicsbuilder.h ${COW_ROOT_DIR}/ai/coordinator/propertyeconomicsbuilder.cpp
-    ${COW_ROOT_DIR}/ai/coordinator/propertystock.h
+    ${COW_ROOT_DIR}/ai/coordinator/propertystock.h ${COW_ROOT_DIR}/ai/coordinator/propertystock.cpp
     ${COW_ROOT_DIR}/ai/coordinator/propertystockfield.h
     ${COW_ROOT_DIR}/ai/coordinator/propertystockbuilder.h ${COW_ROOT_DIR}/ai/coordinator/propertystockbuilder.cpp
     ${COW_ROOT_DIR}/ai/coordinator/propertystockpricing.cpp
@@ -850,6 +852,9 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/coordinator/capturedangerdecisions.h ${COW_ROOT_DIR}/ai/coordinator/capturedangerdecisions.cpp
     ${COW_ROOT_DIR}/ai/coordinator/combatforecast.h ${COW_ROOT_DIR}/ai/coordinator/combatforecast.cpp
     ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.h ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/combatterrainbuilder.h ${COW_ROOT_DIR}/ai/coordinator/combatterrainbuilder.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/victoryrulewatch.h ${COW_ROOT_DIR}/ai/coordinator/victoryrulewatch.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedtelemetry.h ${COW_ROOT_DIR}/ai/coordinator/unifiedtelemetry.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.cpp
@@ -857,7 +862,8 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/coordinator/capturedangerpricing.h
     ${COW_ROOT_DIR}/ai/coordinator/replypredictionmode.h
     ${COW_ROOT_DIR}/ai/coordinator/replyfacts.h
-    ${COW_ROOT_DIR}/ai/coordinator/replyprediction.h
+    ${COW_ROOT_DIR}/ai/coordinator/replyprediction.h ${COW_ROOT_DIR}/ai/coordinator/replyprediction.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/opentacticalrefinement.h ${COW_ROOT_DIR}/ai/coordinator/opentacticalrefinement.cpp
     ${COW_ROOT_DIR}/ai/coordinator/ownactionmeasurement.h ${COW_ROOT_DIR}/ai/coordinator/ownactionmeasurement.cpp
     ${COW_ROOT_DIR}/ai/coordinator/stockreplykeys.h
     ${COW_ROOT_DIR}/ai/coordinator/replypassevaluation.h ${COW_ROOT_DIR}/ai/coordinator/replypassevaluation.cpp

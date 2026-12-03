@@ -1099,16 +1099,84 @@ namespace Coordinator
         return replayMasterAssignment(problem, choices, problem.m_replyPrediction);
     }
 
+    namespace
+    {
+        bool isChangedCombatHelper(const MasterAssignmentProblem & problem,
+                                   std::span<const std::int32_t> choices,
+                                   bool combatHelpers,
+                                   const MasterActor & actor)
+        {
+            return combatHelpers && !problem.canChangeActor(actor.canonicalSlot) &&
+                   problem.canChangeCombatHelper(actor) &&
+                   choices[static_cast<std::size_t>(actor.canonicalSlot)] != actor.incumbentCandidateIndex;
+        }
+
+        bool isValidSourcePath(const PlannedAction & src)
+        {
+            if (isMovingBundle(src.kind) && src.path.empty())
+            {
+                return false;
+            }
+            return src.path.empty() || src.path.back() == src.destination;
+        }
+
+        PlannedAction copyPlannedActionWithPaths(const PlannedAction & src, bool copyPaths)
+        {
+            if (copyPaths)
+            {
+                return src;
+            }
+            PlannedAction dst;
+            dst.actionIndex = src.actionIndex;
+            dst.unitId = src.unitId;
+            dst.kind = src.kind;
+            dst.serviceKind = src.serviceKind;
+            dst.supportAction = src.supportAction;
+            dst.actionId = src.actionId;
+            dst.destination = src.destination;
+            dst.target = src.target;
+            dst.targetUnitId = src.targetUnitId;
+            dst.cargoSlot = src.cargoSlot;
+            dst.unloadSteps = src.unloadSteps;
+            dst.armedCombatUnit = src.armedCombatUnit;
+            dst.marginalValue = src.marginalValue;
+            dst.plannedDamageSteps = src.plannedDamageSteps;
+            dst.state = src.state;
+            return dst;
+        }
+
+        void collectSequentialWallbreakKillers(const TurnPlan & plan,
+                                               std::int32_t moverAction,
+                                               std::int32_t enemyUnitId,
+                                               std::vector<std::int32_t> & killersOut)
+        {
+            killersOut.clear();
+            const std::int32_t count = plan.actionCount();
+            for (std::int32_t idx = 0; idx < count; ++idx)
+            {
+                if (idx == moverAction)
+                {
+                    continue;
+                }
+                const PlannedAction & act = plan.action(idx);
+                if (isLiveState(act.state) && act.targetUnitId == enemyUnitId && act.plannedDamageSteps > 0)
+                {
+                    killersOut.push_back(idx);
+                }
+            }
+            // Sequential defense-star drops require >= 2 hits; a single sub-lethal hit cannot lower defense for a follow-up.
+            if (killersOut.size() < 2)
+            {
+                killersOut.clear();
+            }
+        }
+    }
+
     MasterAssignmentReplayResult replayMasterAssignment(
         const MasterAssignmentProblem & problem,
         std::span<const std::int32_t> choices,
         const ReplyPredictionSetup & prediction, bool combatHelpers, bool copyPaths)
     {
-        // A changed helper retains its original reservation priority. Untouched fixed actions stay pinned.
-        const auto changedHelper = [&](const MasterActor & actor) {
-            return combatHelpers && !problem.canChangeActor(actor.canonicalSlot) && problem.canChangeCombatHelper(actor) &&
-                   choices[static_cast<std::size_t>(actor.canonicalSlot)] != actor.incumbentCandidateIndex;
-        };
         MasterAssignmentReplayResult result;
         if (choices.size() != problem.m_actors.size())
         {
@@ -1140,7 +1208,8 @@ namespace Coordinator
                 result.candidateIndex = choice;
                 return result;
             }
-            if (!problem.canChangeActor(actor.canonicalSlot) && !changedHelper(actor) &&
+            if (!problem.canChangeActor(actor.canonicalSlot) &&
+                !isChangedCombatHelper(problem, choices, combatHelpers, actor) &&
                 choice != actor.incumbentCandidateIndex)
             {
                 result.error =
@@ -1151,35 +1220,6 @@ namespace Coordinator
                 return result;
             }
         }
-
-        const auto validSourcePath = [](const PlannedAction & src) -> bool {
-            if (isMovingBundle(src.kind) && src.path.empty())
-            {
-                return false;
-            }
-            return src.path.empty() || src.path.back() == src.destination;
-        };
-        const auto copyPlannedAction = [copyPaths](const PlannedAction & src) -> PlannedAction {
-            if (copyPaths)
-            {
-                return src;
-            }
-            PlannedAction dst;
-            dst.actionIndex = src.actionIndex;
-            dst.unitId = src.unitId;
-            dst.kind = src.kind;
-            dst.actionId = src.actionId;
-            dst.destination = src.destination;
-            dst.target = src.target;
-            dst.targetUnitId = src.targetUnitId;
-            dst.cargoSlot = src.cargoSlot;
-            dst.unloadSteps = src.unloadSteps;
-            dst.armedCombatUnit = src.armedCombatUnit;
-            dst.marginalValue = src.marginalValue;
-            dst.plannedDamageSteps = src.plannedDamageSteps;
-            dst.state = src.state;
-            return dst;
-        };
         const std::size_t expectedActionCount = problem.m_actionTemplates.size() + problem.m_actors.size();
         result.plan.reserveActions(expectedActionCount);
         std::vector<const PlannedAction*> sourceActions;
@@ -1213,13 +1253,13 @@ namespace Coordinator
                         actor->canonicalSlot)];
                 if (choice == NO_CANDIDATE)
                 {
-                    if (!copyPaths && !validSourcePath(actionTemplate))
+                    if (!copyPaths && !isValidSourcePath(actionTemplate))
                     {
                         result.error = MasterAssignmentReplayError::InvalidAction;
                         result.actionIndex = actionIndex;
                         return result;
                     }
-                    action = copyPlannedAction(actionTemplate);
+                    action = copyPlannedActionWithPaths(actionTemplate, copyPaths);
                     action.plannedDamageSteps = 0;
                 }
                 else
@@ -1228,26 +1268,26 @@ namespace Coordinator
                         actor->candidates[static_cast<std::size_t>(
                             choice)];
                     pSource = &candidate.plannedAction;
-                    if (!copyPaths && !validSourcePath(candidate.plannedAction))
+                    if (!copyPaths && !isValidSourcePath(candidate.plannedAction))
                     {
                         result.error = MasterAssignmentReplayError::InvalidAction;
                         result.actionIndex = actionIndex;
                         return result;
                     }
-                    action = copyPlannedAction(candidate.plannedAction);
+                    action = copyPlannedActionWithPaths(candidate.plannedAction, copyPaths);
                     action.state = incumbentTuple || !problem.canChangeActor(actor->canonicalSlot)
                         ? actionTemplate.state : PlanActionState::Pending;
                 }
             }
             else
             {
-                if (!copyPaths && !validSourcePath(actionTemplate))
+                if (!copyPaths && !isValidSourcePath(actionTemplate))
                 {
                     result.error = MasterAssignmentReplayError::InvalidAction;
                     result.actionIndex = actionIndex;
                     return result;
                 }
-                action = copyPlannedAction(actionTemplate);
+                action = copyPlannedActionWithPaths(actionTemplate, copyPaths);
             }
             if (result.plan.addAction(std::move(action), copyPaths) ==
                 NO_ACTION)
@@ -1269,13 +1309,14 @@ namespace Coordinator
             if (actor.actionIndex == NO_ACTION && choices[slot] != NO_CANDIDATE)
             {
                 const auto & candidate = actor.candidates[static_cast<std::size_t>(choices[slot])];
-                if (!copyPaths && !validSourcePath(candidate.plannedAction))
+                if (!copyPaths && !isValidSourcePath(candidate.plannedAction))
                 {
                     result.error = MasterAssignmentReplayError::InvalidAction;
                     result.actorSlot = actor.canonicalSlot;
                     return result;
                 }
-                const auto index = result.plan.addAction(copyPlannedAction(candidate.plannedAction), copyPaths);
+                const auto index =
+                    result.plan.addAction(copyPlannedActionWithPaths(candidate.plannedAction, copyPaths), copyPaths);
                 if (index == NO_ACTION)
                 {
                     result.error = MasterAssignmentReplayError::InvalidAction;
@@ -1309,7 +1350,7 @@ namespace Coordinator
                 if (component != nullptr && component->kind == ComponentKind::Fire)
                 {
                     requestedDamageBySlot[slot] =
-                        incumbentTuple || (!changeable && !changedHelper(actor))
+                        incumbentTuple || (!changeable && !isChangedCombatHelper(problem, choices, combatHelpers, actor))
                             ? actor.incumbentDamageSteps
                             : component->fire.damageSteps;
                 }
@@ -1366,7 +1407,8 @@ namespace Coordinator
                 });
             for (const MasterActor* actor : claimOrder)
             {
-                if (problem.canChangeActor(actor->canonicalSlot) || changedHelper(*actor))
+                if (problem.canChangeActor(actor->canonicalSlot) ||
+                    isChangedCombatHelper(problem, choices, combatHelpers, *actor))
                 {
                     continue;
                 }
@@ -1505,13 +1547,13 @@ namespace Coordinator
         }
         else
         {
+            std::vector<std::int32_t> killersScratch;
             const auto conflicts = result.plan.rebuildVacateEdges(problem.m_occupancy);
             for (const VacateConflict & conflict : conflicts)
             {
                 bool sequentialKillResolved = false;
                 if (conflict.occupantAction == NO_ACTION && conflict.occupantUnit != NO_UNIT)
                 {
-                    // Allow multi-shooter sequential defense-star kills to pass into prepareReplyPassPlan's exact check.
                     const MasterCandidate * moverCand = nullptr;
                     for (const MasterActor & actor : problem.m_actors)
                     {
@@ -1528,20 +1570,13 @@ namespace Coordinator
                         std::ranges::find(moverCand->requiredKilledEnemyIds, conflict.occupantUnit) !=
                             moverCand->requiredKilledEnemyIds.end())
                     {
-                        std::vector<std::int32_t> seqKillers;
-                        for (std::int32_t idx = 0; idx < result.plan.actionCount(); ++idx)
-                        {
-                            if (idx == conflict.moverAction)
-                                continue;
-                            const PlannedAction & a = result.plan.action(idx);
-                            if (isLiveState(a.state) && a.targetUnitId == conflict.occupantUnit &&
-                                a.plannedDamageSteps > 0)
-                                seqKillers.push_back(idx);
-                        }
-                        if (seqKillers.size() >= 2)
+                        // Admits multi-shooter sequential defense-star drops; prepareReplyPassPlan verifies exact ownFire lethality.
+                        collectSequentialWallbreakKillers(
+                            result.plan, conflict.moverAction, conflict.occupantUnit, killersScratch);
+                        if (!killersScratch.empty())
                         {
                             sequentialKillResolved = true;
-                            for (const std::int32_t killerAction : seqKillers)
+                            for (const std::int32_t killerAction : killersScratch)
                             {
                                 if (!result.plan.hasEdge(killerAction, conflict.moverAction) &&
                                     !result.plan.addEdge(killerAction, conflict.moverAction, PlanEdgeKind::Wallbreak))
@@ -1555,13 +1590,13 @@ namespace Coordinator
                 }
                 if (!sequentialKillResolved)
                 {
-                    result.error =
-                        MasterAssignmentReplayError::VacateConflict;
+                    result.error = MasterAssignmentReplayError::VacateConflict;
                     result.actionIndex = conflict.moverAction;
                     return result;
                 }
             }
         }
+        std::vector<std::int32_t> killersScratch;
         for (const MasterActor & actor : problem.m_actors)
         {
             const std::int32_t choice = choices[static_cast<std::size_t>(actor.canonicalSlot)];
@@ -1717,7 +1752,7 @@ namespace Coordinator
                     if (pChoice == NO_CANDIDATE)
                         break;
                     const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
-                    partnerAction = pAct.actionIndex;
+                    partnerAction = result.actionIndices[static_cast<std::size_t>(pAct.canonicalSlot)];
                     partnerOrigin = pCand.source.bundle.origin;
                     partnerDest = pCand.destination;
                     partnerLoads = isTransportLoadBundle(pCand.source.bundle);
@@ -1767,8 +1802,9 @@ namespace Coordinator
             {
                 for (const MasterActor & pAct : problem.m_actors)
                 {
-                    if (pAct.actionIndex == actionIndex || pAct.actionIndex == NO_ACTION ||
-                        !isLiveState(result.plan.action(pAct.actionIndex).state))
+                    const std::int32_t pActionIndex = result.actionIndices[static_cast<std::size_t>(pAct.canonicalSlot)];
+                    if (pActionIndex == actionIndex || pActionIndex == NO_ACTION ||
+                        !isLiveState(result.plan.action(pActionIndex).state))
                     {
                         continue;
                     }
@@ -1780,10 +1816,10 @@ namespace Coordinator
                         continue;
                     const int distAfter = std::abs(pCand.destination.x - cand.destination.x) +
                                           std::abs(pCand.destination.y - cand.destination.y);
-                    if (distAfter == 1 && !result.plan.hasEdge(pAct.actionIndex, actionIndex) &&
-                        !result.plan.hasEdge(actionIndex, pAct.actionIndex))
+                    if (distAfter == 1 && !result.plan.hasEdge(pActionIndex, actionIndex) &&
+                        !result.plan.hasEdge(actionIndex, pActionIndex))
                     {
-                        result.plan.addEdge(pAct.actionIndex, actionIndex, PlanEdgeKind::Service);
+                        result.plan.addEdge(pActionIndex, actionIndex, PlanEdgeKind::Service);
                     }
                 }
             }
@@ -1793,10 +1829,13 @@ namespace Coordinator
                 pComp->service.missileTargetTile != INVALID_TILE)
             {
                 const TilePoint mt = pComp->service.missileTargetTile;
+                const int blastRadius = pComp->service.missileRadius > 0
+                    ? pComp->service.missileRadius : SILO_MISSILE_RADIUS;
                 for (const MasterActor & pAct : problem.m_actors)
                 {
-                    if (pAct.actionIndex == actionIndex || pAct.actionIndex == NO_ACTION ||
-                        !isLiveState(result.plan.action(pAct.actionIndex).state))
+                    const std::int32_t pActionIndex = result.actionIndices[static_cast<std::size_t>(pAct.canonicalSlot)];
+                    if (pActionIndex == actionIndex || pActionIndex == NO_ACTION ||
+                        !isLiveState(result.plan.action(pActionIndex).state))
                     {
                         continue;
                     }
@@ -1807,49 +1846,40 @@ namespace Coordinator
                     const int distOrig = std::abs(pCand.origin.x - mt.x) + std::abs(pCand.origin.y - mt.y);
                     const bool loadsOut = isTransportLoadBundle(pCand.source.bundle);
                     const int distDest = loadsOut
-                        ? (SILO_MISSILE_RADIUS + 1)
+                        ? (blastRadius + 1)
                         : (std::abs(pCand.destination.x - mt.x) + std::abs(pCand.destination.y - mt.y));
-                    if (distOrig <= SILO_MISSILE_RADIUS && distDest > SILO_MISSILE_RADIUS &&
-                        !result.plan.hasEdge(pAct.actionIndex, actionIndex) &&
-                        !result.plan.hasEdge(actionIndex, pAct.actionIndex))
+                    if (distOrig <= blastRadius && distDest > blastRadius &&
+                        !result.plan.hasEdge(pActionIndex, actionIndex) &&
+                        !result.plan.hasEdge(actionIndex, pActionIndex))
                     {
                         // Let allies evacuating the blast diamond move before the silo launches.
-                        result.plan.addEdge(pAct.actionIndex, actionIndex, PlanEdgeKind::Service);
+                        result.plan.addEdge(pActionIndex, actionIndex, PlanEdgeKind::Service);
                     }
-                    else if (distOrig > SILO_MISSILE_RADIUS && distDest <= SILO_MISSILE_RADIUS &&
-                             !result.plan.hasEdge(actionIndex, pAct.actionIndex) &&
-                             !result.plan.hasEdge(pAct.actionIndex, actionIndex))
+                    else if (distOrig > blastRadius && distDest <= blastRadius &&
+                             !result.plan.hasEdge(actionIndex, pActionIndex) &&
+                             !result.plan.hasEdge(pActionIndex, actionIndex))
                     {
                         // Launch the silo before an ally advances into the blast diamond.
-                        result.plan.addEdge(actionIndex, pAct.actionIndex, PlanEdgeKind::Service);
+                        result.plan.addEdge(actionIndex, pActionIndex, PlanEdgeKind::Service);
                     }
                 }
             }
             for (const std::int32_t reqEnemyId : cand.requiredKilledEnemyIds)
             {
-                auto killers = result.plan.lethalContributorsOn(reqEnemyId);
-                // Multi-shooter sequential defense-star drops can kill even when solo damageSteps sum below full HP.
-                if (killers.empty() && !cand.requiredKilledKnowledgeIndices.empty())
+                killersScratch = result.plan.lethalContributorsOn(reqEnemyId);
+                if (killersScratch.empty() && !cand.requiredKilledKnowledgeIndices.empty())
                 {
-                    for (std::int32_t idx = 0; idx < result.plan.actionCount(); ++idx)
-                    {
-                        if (idx == actionIndex)
-                            continue;
-                        const PlannedAction & a = result.plan.action(idx);
-                        if (isLiveState(a.state) && a.targetUnitId == reqEnemyId && a.plannedDamageSteps > 0)
-                            killers.push_back(idx);
-                    }
-                    if (killers.size() < 2)
-                        killers.clear();
+                    // Admits multi-shooter sequential defense-star drops; prepareReplyPassPlan verifies exact ownFire lethality.
+                    collectSequentialWallbreakKillers(result.plan, actionIndex, reqEnemyId, killersScratch);
                 }
-                if (killers.empty())
+                if (killersScratch.empty())
                 {
                     result.error = MasterAssignmentReplayError::DependencyRejected;
                     result.actorSlot = actor.canonicalSlot;
                     result.actionIndex = actionIndex;
                     return result;
                 }
-                for (const std::int32_t killerAction : killers)
+                for (const std::int32_t killerAction : killersScratch)
                 {
                     if (killerAction == actionIndex)
                     {
@@ -1871,11 +1901,15 @@ namespace Coordinator
         }
         for (const auto & actor : problem.m_actors)
         {
-            if (problem.canChangeActor(actor.canonicalSlot) || changedHelper(actor) || actor.actionIndex == NO_ACTION)
+            if (problem.canChangeActor(actor.canonicalSlot) ||
+                isChangedCombatHelper(problem, choices, combatHelpers, actor) ||
+                actor.actionIndex == NO_ACTION)
             {
                 continue;
             }
             auto expected = problem.m_actionTemplates[actor.actionIndex];
+            if (!copyPaths)
+                expected.path.clear();
             auto reservations = actor.incumbentReservations;
             const auto & actual = result.plan.action(actor.actionIndex);
             if (!incumbentTuple && isLiveState(expected.state) &&

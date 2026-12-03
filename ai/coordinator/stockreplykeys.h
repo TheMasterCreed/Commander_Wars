@@ -56,9 +56,17 @@ namespace Coordinator
                                                       std::int32_t dayStartSteps, std::int32_t stepsAfterOwnActions,
                                                       std::int32_t stepsAfterReply)
     {
+        if (dayStartSteps <= 0 || stepsAfterOwnActions < 0 || stepsAfterReply < 0 ||
+            stepsAfterReply > stepsAfterOwnActions)
+        {
+            return std::nullopt;
+        }
         const auto today = CanonicalPlanActionKey::fromAction(row, destination.x, destination.y, captures);
-        const std::int32_t counterSteps = dayStartSteps - stepsAfterOwnActions;
-        const std::int32_t replySteps = stepsAfterOwnActions - stepsAfterReply;
+        // Clamp against original dayStartSteps so pre-fire healing cannot underflow stepsLost.
+        const std::int32_t clampedOwn = std::min(dayStartSteps, stepsAfterOwnActions);
+        const std::int32_t clampedReply = std::min(dayStartSteps, stepsAfterReply);
+        const std::int32_t counterSteps = dayStartSteps - clampedOwn;
+        const std::int32_t replySteps = clampedOwn - clampedReply;
         const auto keys = stockReplyKeys(today, dayStartSteps, counterSteps, replySteps);
         if (!keys)
         {

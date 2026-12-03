@@ -347,11 +347,17 @@ if (BUILD_TESTING)
     set(COORDINATOR_AI_TEST_CORE_SRCS
         ai/coordinator/bundleassignmentcore.cpp
         ai/coordinator/turnplan.cpp
+        ai/coordinator/refinementledger.cpp
+        ai/coordinator/combatmath.cpp
+        ai/coordinator/propertystock.cpp
+        ai/coordinator/replyprediction.cpp
+        ai/coordinator/opentacticalrefinement.cpp
         ai/coordinator/replypassevaluation.cpp
         ai/coordinator/ownactionmeasurement.cpp
         ai/coordinator/capturedangerdecisions.cpp
         ai/coordinator/capturedanger.cpp
         ai/coordinator/combatforecast.cpp
+        ai/coordinator/attackopportunityfield.cpp
         ai/coordinator/mobilityfield.cpp
         ai/coordinator/propertystocksequential.cpp
         ai/coordinator/packingdualcertificate.cpp
@@ -655,7 +661,9 @@ if (BUILD_TESTING)
         tests/coordinator_ai/damageoracletests.cpp
     )
     target_compile_definitions(${PROJECT_NAME} PRIVATE COW_ACTION_SEED_TESTING)
-    target_compile_definitions(${PROJECT_NAME} PRIVATE COW_COORDINATED_REFINEMENT_TESTING)
+    set_property(SOURCE tests/arena/arenamatchrunner.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS COW_COORDINATED_REFINEMENT_TESTING
+    )
     set_property(SOURCE coreengine/interpreter.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS COW_AI_ARENA_TESTING
     )

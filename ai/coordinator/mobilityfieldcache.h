@@ -30,7 +30,6 @@ namespace Coordinator
     {
         static constexpr qint32 CO_SLOT_COUNT = 2;
         static constexpr qint32 NO_CO = -1;
-        static constexpr qint32 NO_OWNER = -1;
         static constexpr qint32 NO_WEATHER = -1;
 
         qint32 terrainGeneration{0};
@@ -39,6 +38,7 @@ namespace Coordinator
         QStringList coIds;
         QStringList coPerks;
         std::vector<qint32> coPowerModes;
+        std::vector<qint32> coUnitCoords;
         std::vector<qint32> buildingOwners;
 
         static MobilityEpoch capture(GameMap & map);

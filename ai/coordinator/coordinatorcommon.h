@@ -62,6 +62,36 @@ namespace Coordinator
         Compound,
     };
 
+    enum class ServiceActionKind : std::int8_t
+    {
+        None,
+        Repair,
+        Load,
+        Unload,
+        SupportAll,
+        SupportSingle,
+        Missile,
+    };
+
+    enum class SupportActionCode : std::int8_t
+    {
+        None,
+        Ration,
+        RationMoney,
+        SingleSupply,
+        SingleRepair,
+        SingleFreeRepair,
+    };
+
+    inline constexpr const char ACTION_ID_LOAD[] = "ACTION_LOAD";
+    inline constexpr const char ACTION_ID_UNLOAD[] = "ACTION_UNLOAD";
+    inline constexpr const char ACTION_ID_MISSILE[] = "ACTION_MISSILE";
+    inline constexpr const char ACTION_ID_SUPPORTALL_RATION[] = "ACTION_SUPPORTALL_RATION";
+    inline constexpr const char ACTION_ID_SUPPORTALL_RATION_MONEY[] = "ACTION_SUPPORTALL_RATION_MONEY";
+    inline constexpr const char ACTION_ID_SUPPORTSINGLE_SUPPLY[] = "ACTION_SUPPORTSINGLE_SUPPLY";
+    inline constexpr const char ACTION_ID_SUPPORTSINGLE_REPAIR[] = "ACTION_SUPPORTSINGLE_REPAIR";
+    inline constexpr const char ACTION_ID_SUPPORTSINGLE_FREEREPAIR[] = "ACTION_SUPPORTSINGLE_FREEREPAIR";
+
     constexpr std::uint64_t COORDINATOR_HASH_GOLDEN_RATIO = 0x9e3779b97f4a7c15ULL;
     constexpr unsigned COORDINATOR_HASH_LSHIFT = 6U;
     constexpr unsigned COORDINATOR_HASH_RSHIFT = 2U;

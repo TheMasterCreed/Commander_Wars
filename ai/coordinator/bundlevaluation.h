@@ -61,28 +61,8 @@ namespace Coordinator
         std::int32_t turnsUntilOwned{NO_CAPTURE_TURNS};
     };
 
-    enum class ServiceActionKind : std::int8_t
-    {
-        Repair,
-        Load,
-        Unload,
-        SupportAll,
-        SupportSingle,
-        Missile,
-    };
-
     inline constexpr std::int32_t SILO_MISSILE_RADIUS = 2;
     inline constexpr std::int32_t SILO_MISSILE_DAMAGE_STEPS = 3;
-
-    enum class SupportActionCode : std::int8_t
-    {
-        None,
-        Ration,
-        RationMoney,
-        SingleSupply,
-        SingleRepair,
-        SingleFreeRepair,
-    };
 
     // resupplied ammo is unpriced
     struct ServiceFacts
@@ -108,6 +88,7 @@ namespace Coordinator
         bool refillsFuel{false};
         bool refillsAmmo{false};
         TilePoint missileTargetTile{INVALID_TILE};
+        std::int32_t missileRadius{0};
         bool missileSpecialDestruction{false};
     };
 

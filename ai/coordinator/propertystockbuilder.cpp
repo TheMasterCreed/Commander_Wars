@@ -28,7 +28,7 @@
 
 namespace
 {
-    constexpr std::size_t ROW_ENUM_KEY_PREFIX = 5;
+    constexpr std::size_t ROW_ENUM_KEY_PREFIX = 7;
     constexpr std::int64_t CERTIFICATE_OPTION_SCAN_WORK = 3;
 
     bool addWork(std::int64_t & total, std::int64_t amount)
@@ -177,17 +177,20 @@ namespace
         return tiles;
     }
 
-    // Already-moved friendly units stay fixed through the enemy reply turn, so they block enemy capper routes mid-turn.
+    // Already-moved friendly units and stationary bystanders stay fixed through the enemy reply turn, blocking enemy cappers symmetrically.
     std::vector<Coordinator::TilePoint> movedOwnRouteBlockers(const Coordinator::BattlefieldKnowledge & knowledge)
     {
         using namespace Coordinator;
         std::vector<TilePoint> tiles;
         for (const KnownUnit & unit : knowledge.units())
         {
-            if (unit.carrier == KnownUnit::NO_CARRIER && unit.hpRounded > 0 && unit.hasMoved &&
-                sideOf(knowledge.relation(unit.ownerId)) == Side::Ours)
+            if (unit.carrier == KnownUnit::NO_CARRIER && unit.hpRounded > 0)
             {
-                tiles.push_back({unit.x, unit.y});
+                const Side side = sideOf(knowledge.relation(unit.ownerId));
+                if (side == Side::Bystander || (unit.hasMoved && side == Side::Ours))
+                {
+                    tiles.push_back({unit.x, unit.y});
+                }
             }
         }
         return tiles;
@@ -258,37 +261,6 @@ namespace Coordinator
             return NO_PROPERTY_INDEX;
         }
         return m_propertyAtTile[static_cast<std::size_t>(slot)];
-    }
-
-    std::int32_t PropertyStockField::ourRowOf(std::int32_t knowledgeIndex) const
-    {
-        if (knowledgeIndex < 0)
-        {
-            return NO_STOCK_ROW;
-        }
-        if (m_ourRowIndexCount != m_ours.rows.size())
-        {
-            std::int32_t maxKi = -1;
-            for (const PropertyStockRow & r : m_ours.rows)
-            {
-                if (r.knowledgeIndex > maxKi)
-                {
-                    maxKi = r.knowledgeIndex;
-                }
-            }
-            m_ourRowByKnowledge.assign(static_cast<std::size_t>(maxKi + 1), NO_STOCK_ROW);
-            for (std::size_t row = 0; row < m_ours.rows.size(); ++row)
-            {
-                const std::int32_t ki = m_ours.rows[row].knowledgeIndex;
-                if (ki >= 0 && m_ourRowByKnowledge[static_cast<std::size_t>(ki)] == NO_STOCK_ROW)
-                {
-                    m_ourRowByKnowledge[static_cast<std::size_t>(ki)] = static_cast<std::int32_t>(row);
-                }
-            }
-            m_ourRowIndexCount = m_ours.rows.size();
-        }
-        const auto idx = static_cast<std::size_t>(knowledgeIndex);
-        return idx < m_ourRowByKnowledge.size() ? m_ourRowByKnowledge[idx] : NO_STOCK_ROW;
     }
 
     const MarginalTable & PropertyStockField::marginalFor(std::int32_t row, std::int32_t excludedColumn)
@@ -1340,6 +1312,7 @@ namespace Coordinator
             return;
         }
         m_ourStateSource = &field;
+        m_rowOptionCache.clear();
         m_ourNodeSlots.clear();
         m_ourNodeColumns.clear();
         m_ourClassKeys.clear();
@@ -1551,9 +1524,11 @@ namespace Coordinator
         std::vector<std::int64_t> key;
         key.reserve(ROW_ENUM_KEY_PREFIX + capturedColumns.size());
         key.push_back(row);
+        key.push_back(mover != nullptr ? 1 : 0);
         key.push_back(mover != nullptr ? mover->tile.x : NO_STOCK_COLUMN);
         key.push_back(mover != nullptr ? mover->tile.y : NO_STOCK_COLUMN);
         key.push_back(mover != nullptr ? mover->carriedCapturePoints : 0);
+        key.push_back(mover != nullptr ? mover->movementPoints : 0);
         constexpr std::int64_t REPLY_STEPS_STRIDE = 2;
         constexpr std::int64_t REPLY_DESTROYED_BIT = 32;
         key.push_back(mover != nullptr ? static_cast<std::int64_t>(mover->survival) +
@@ -3178,6 +3153,7 @@ namespace Coordinator
                                          arrivals.activations.end());
             field.m_theirs.weights.insert(field.m_theirs.weights.end(), weights.begin(), weights.end());
         }
+        field.buildRowKnowledgeIndices();
         field.m_ourOptimum = instanceOptimum(field.m_ours);
         field.m_enemyOptimum = instanceOptimum(field.m_theirs);
         field.m_originStock = field.m_ownedBaseline + field.m_ourOptimum - field.m_enemyOptimum;

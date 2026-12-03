@@ -1,5 +1,8 @@
 #include "ai/coordinator/attackopportunitybuilder.h"
 
+#include <deque>
+#include <unordered_map>
+
 #include "ai/coordinator/battlefieldknowledge.h"
 #include "ai/coordinator/mobilityfieldcache.h"
 
@@ -11,8 +14,26 @@ namespace Coordinator
     AttackOpportunityField buildAttackOpportunityField(GameMap & map, const BattlefieldKnowledge & knowledge, MobilityFieldCache & cache)
     {
         const MobilityFieldCache::ScopedFreeze freeze(cache, map);
-        std::vector<AttackerSpec> attackers;
+        std::vector<TilePoint> nonEnemyBlockers;
+        std::vector<TilePoint> occupiedTiles;
         const std::vector<KnownUnit> & units = knowledge.units();
+        nonEnemyBlockers.reserve(units.size());
+        occupiedTiles.reserve(units.size());
+        for (const KnownUnit & unit : units)
+        {
+            if (unit.carrier != KnownUnit::NO_CARRIER || unit.hpRounded <= 0)
+            {
+                continue;
+            }
+            occupiedTiles.push_back(TilePoint{unit.x, unit.y});
+            if (knowledge.relation(unit.ownerId) != Relation::Enemy)
+            {
+                nonEnemyBlockers.push_back(TilePoint{unit.x, unit.y});
+            }
+        }
+        std::deque<MobilityCostGrid> blockedGrids;
+        std::unordered_map<const MobilityCostGrid*, const MobilityCostGrid*> blockedByRawGrid;
+        std::vector<AttackerSpec> attackers;
         for (std::size_t i = 0; i < units.size(); ++i)
         {
             const KnownUnit & unit = units[i];
@@ -27,6 +48,18 @@ namespace Coordinator
             {
                 continue;
             }
+            const MobilityCostGrid & rawGrid = cache.grid(map, *pOwner, unit.unitId);
+            const MobilityCostGrid* pEffectiveGrid = &rawGrid;
+            if (!unit.ignoresUnitCollision && !nonEnemyBlockers.empty())
+            {
+                auto [it, inserted] = blockedByRawGrid.try_emplace(&rawGrid, nullptr);
+                if (inserted)
+                {
+                    blockedGrids.push_back(rawGrid.withBlockedTiles(nonEnemyBlockers));
+                    it->second = &blockedGrids.back();
+                }
+                pEffectiveGrid = it->second;
+            }
             attackers.push_back(AttackerSpec{
                 .unitIndex = static_cast<std::int32_t>(i),
                 .x = unit.x,
@@ -35,9 +68,9 @@ namespace Coordinator
                 .minRange = unit.minRange,
                 .maxRange = unit.maxRange,
                 .canMoveAndFire = unit.canMoveAndFire,
-                .grid = &cache.grid(map, *pOwner, unit.unitId),
+                .grid = pEffectiveGrid,
             });
         }
-        return AttackOpportunityField::build(knowledge.width(), knowledge.height(), attackers);
+        return AttackOpportunityField::build(knowledge.width(), knowledge.height(), attackers, occupiedTiles);
     }
 }
