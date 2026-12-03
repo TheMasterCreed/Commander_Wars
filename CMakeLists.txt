@@ -360,6 +360,12 @@ if (BUILD_TESTING)
         ai/coordinator/replypass.cpp
         ai/coordinator/propertystockpricing.cpp
         ai/coordinator/unifiedproduction.cpp
+        ai/coordinator/unifiedproduction_precompute.cpp
+        ai/coordinator/unifiedproduction_mobility.cpp
+        ai/coordinator/unifiedproduction_combat.cpp
+        ai/coordinator/unifiedproduction_roles.cpp
+        ai/coordinator/unifiedproduction_search.cpp
+        ai/coordinator/unifiedspecialactions.cpp
         ai/coordinator/unifiedteamvalue.cpp
         ai/coordinator/unifiedteamsearch.cpp
         ai/coordinator/masterplanhandoff.cpp

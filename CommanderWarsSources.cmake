@@ -850,8 +850,20 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/coordinator/capturedangerdecisions.h ${COW_ROOT_DIR}/ai/coordinator/capturedangerdecisions.cpp
     ${COW_ROOT_DIR}/ai/coordinator/combatforecast.h ${COW_ROOT_DIR}/ai/coordinator/combatforecast.cpp
     ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.h ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.cpp
-    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_internal.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_precompute.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_mobility.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_combat.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_roles.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_search.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedspecialactions.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedspecialactions.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive_internal.h
     ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive_helpers.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive_tactical.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.cpp
     ${COW_ROOT_DIR}/ai/coordinator/capturedangerpricing.h
