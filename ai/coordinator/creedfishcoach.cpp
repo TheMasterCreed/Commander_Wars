@@ -92,29 +92,46 @@ namespace Coordinator
             return "OPEN";
         }
 
+        struct ActionDisplayDescriptor
+        {
+            QString actionId;
+            QLatin1StringView tag;
+            QColor tint;
+        };
+
+        const ActionDisplayDescriptor * findActionDisplay(const QString & actionId)
+        {
+            static const ActionDisplayDescriptor kActionDisplays[] = {
+                {CoreAI::ACTION_FIRE, QLatin1StringView("FIRE"),
+                 QColor(COACH_FULL_CHANNEL, COACH_LOW_CHANNEL, COACH_LOW_CHANNEL, COACH_MARK_ALPHA)},
+                {CoreAI::ACTION_CAPTURE, QLatin1StringView("CAP"),
+                 QColor(COACH_LOW_CHANNEL, COACH_HIGH_CHANNEL, COACH_MID_CHANNEL, COACH_MARK_ALPHA)},
+                {CoreAI::ACTION_LOAD, QLatin1StringView("LOAD"),
+                 QColor(COACH_LOW_CHANNEL, COACH_HIGH_CHANNEL, COACH_FULL_CHANNEL, COACH_MARK_ALPHA)},
+                {CoreAI::ACTION_UNLOAD, QLatin1StringView("DROP"),
+                 QColor(COACH_LOW_CHANNEL, COACH_HIGH_CHANNEL, COACH_FULL_CHANNEL, COACH_MARK_ALPHA)},
+                {CoreAI::ACTION_JOIN, QLatin1StringView("JOIN"),
+                 QColor(COACH_SAVE_R, COACH_SAVE_G, COACH_SAVE_B, COACH_MARK_ALPHA)},
+            };
+            for (const auto & desc : kActionDisplays)
+            {
+                if (actionId == desc.actionId)
+                    return &desc;
+            }
+            return nullptr;
+        }
+
         QString shortActionTag(const QString & actionId)
         {
-            if (actionId == CoreAI::ACTION_FIRE)
-                return QStringLiteral("FIRE");
-            if (actionId == CoreAI::ACTION_CAPTURE)
-                return QStringLiteral("CAP");
-            if (actionId == CoreAI::ACTION_LOAD)
-                return QStringLiteral("LOAD");
-            if (actionId == CoreAI::ACTION_UNLOAD)
-                return QStringLiteral("DROP");
-            if (actionId == CoreAI::ACTION_JOIN)
-                return QStringLiteral("JOIN");
-            return QString();
+            const ActionDisplayDescriptor * desc = findActionDisplay(actionId);
+            return desc != nullptr ? QString(desc->tag) : QString();
         }
 
         QColor actionTintColor(const QString & actionId)
         {
-            if (actionId == CoreAI::ACTION_FIRE)
-                return QColor(COACH_FULL_CHANNEL, COACH_LOW_CHANNEL, COACH_LOW_CHANNEL, COACH_MARK_ALPHA);
-            if (actionId == CoreAI::ACTION_CAPTURE)
-                return QColor(COACH_LOW_CHANNEL, COACH_HIGH_CHANNEL, COACH_MID_CHANNEL, COACH_MARK_ALPHA);
-            if (actionId == CoreAI::ACTION_LOAD || actionId == CoreAI::ACTION_UNLOAD)
-                return QColor(COACH_LOW_CHANNEL, COACH_HIGH_CHANNEL, COACH_FULL_CHANNEL, COACH_MARK_ALPHA);
+            const ActionDisplayDescriptor * desc = findActionDisplay(actionId);
+            if (desc != nullptr)
+                return desc->tint;
             return QColor(COACH_SAVE_R, COACH_SAVE_G, COACH_SAVE_B, COACH_MARK_ALPHA);
         }
 
@@ -355,33 +372,16 @@ namespace Coordinator
         return it->second.get();
     }
 
-    CreedfishCoach::BoardLedger CreedfishCoach::captureBoardLedger(Player* pPlayer) const
+    namespace
     {
-        BoardLedger ledger;
-        if (m_pMap == nullptr || pPlayer == nullptr)
-            return ledger;
-        ledger.day = m_pMap->getCurrentDay();
-        ledger.playerId = pPlayer->getPlayerID();
-        ledger.funds = pPlayer->getFunds();
-        // Match unifiedproductionlive.cpp fog visibility gate so rival wallet never leaks under Fog of War.
-        const GameRules * pLiveRules = m_pMap->getGameRules();
-        const bool rivalEconomyHidden = pLiveRules != nullptr &&
-            pLiveRules->getFogMode() != GameEnums::Fog_Off &&
-            pLiveRules->getFogMode() != GameEnums::Fog_OfMist;
-        ledger.rivalEconomyHidden = rivalEconomyHidden;
-        for (qint32 pi = 0; pi < m_pMap->getPlayerCount(); ++pi)
+        void appendUnitAndCargoToLedger(CoachBoardLedger & ledger,
+                                        Player* pPlayer,
+                                        bool rivalEconomyHidden,
+                                        Unit* pUnit,
+                                        TilePoint hostTile,
+                                        bool inTransport,
+                                        qint32 carrierId)
         {
-            Player* pOther = m_pMap->getPlayer(pi);
-            if (pOther == nullptr || pOther->getIsDefeated())
-                continue;
-            if (pOther == pPlayer || pPlayer->isAlly(pOther))
-                ledger.ownFundsMilli += toMilliFunds(std::max<qint32>(0, pOther->getFunds()));
-            else if (!rivalEconomyHidden && pPlayer->isEnemy(pOther))
-                ledger.enemyFundsMilli += toMilliFunds(std::max<qint32>(0, pOther->getFunds()));
-        }
-
-        auto appendUnitAndCargo = [&](auto & self, Unit* pUnit, TilePoint hostTile,
-                                      bool inTransport, qint32 carrierId) -> void {
             if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
                 return;
             const qint32 ownerId = pUnit->getOwner() != nullptr ? pUnit->getOwner()->getPlayerID() : NO_OWNER;
@@ -411,10 +411,37 @@ namespace Coordinator
                 const qint32 loadedCount = pUnit->getLoadedUnitCount();
                 for (qint32 ci = 0; ci < loadedCount; ++ci)
                 {
-                    self(self, pUnit->getLoadedUnit(ci), hostTile, true, pUnit->getUniqueID());
+                    appendUnitAndCargoToLedger(ledger, pPlayer, rivalEconomyHidden, pUnit->getLoadedUnit(ci),
+                                               hostTile, true, pUnit->getUniqueID());
                 }
             }
-        };
+        }
+    }
+
+    CreedfishCoach::BoardLedger CreedfishCoach::captureBoardLedger(Player* pPlayer) const
+    {
+        BoardLedger ledger;
+        if (m_pMap == nullptr || pPlayer == nullptr)
+            return ledger;
+        ledger.day = m_pMap->getCurrentDay();
+        ledger.playerId = pPlayer->getPlayerID();
+        ledger.funds = pPlayer->getFunds();
+        // Match unifiedproductionlive.cpp fog visibility gate so rival wallet never leaks under Fog of War.
+        const GameRules * pLiveRules = m_pMap->getGameRules();
+        const bool rivalEconomyHidden = pLiveRules != nullptr &&
+            pLiveRules->getFogMode() != GameEnums::Fog_Off &&
+            pLiveRules->getFogMode() != GameEnums::Fog_OfMist;
+        ledger.rivalEconomyHidden = rivalEconomyHidden;
+        for (qint32 pi = 0; pi < m_pMap->getPlayerCount(); ++pi)
+        {
+            Player* pOther = m_pMap->getPlayer(pi);
+            if (pOther == nullptr || pOther->getIsDefeated())
+                continue;
+            if (pOther == pPlayer || pPlayer->isAlly(pOther))
+                ledger.ownFundsMilli += toMilliFunds(std::max<qint32>(0, pOther->getFunds()));
+            else if (!rivalEconomyHidden && pPlayer->isEnemy(pOther))
+                ledger.enemyFundsMilli += toMilliFunds(std::max<qint32>(0, pOther->getFunds()));
+        }
 
         const qint32 w = m_pMap->getMapWidth();
         const qint32 h = m_pMap->getMapHeight();
@@ -427,7 +454,7 @@ namespace Coordinator
                     continue;
                 if (Unit* pUnit = pTerrain->getUnit(); pUnit != nullptr && !pUnit->isStealthed(pPlayer))
                 {
-                    appendUnitAndCargo(appendUnitAndCargo, pUnit, {x, y}, false, NO_UNIT);
+                    appendUnitAndCargoToLedger(ledger, pPlayer, rivalEconomyHidden, pUnit, {x, y}, false, NO_UNIT);
                 }
                 if (Building* pBuilding = pTerrain->getBuilding();
                     pBuilding != nullptr && pBuilding->getX() == x && pBuilding->getY() == y &&
@@ -471,7 +498,7 @@ namespace Coordinator
             return "SEAT OFF";
         }
 
-        void CreedfishCoach::onPreAction(const spGameAction & pAction)
+    void CreedfishCoach::onPreAction(const spGameAction & pAction)
     {
         m_pendingAction.reset();
         if (!isCurrentHumanTurn() || pAction.get() == nullptr)
@@ -1850,6 +1877,78 @@ namespace Coordinator
         it->second = std::move(remaining);
     }
 
+    namespace
+    {
+        QJsonValue optionalIntToJson(std::optional<qint32> v)
+        {
+            return v.has_value() ? QJsonValue(*v) : QJsonValue(QJsonValue::Null);
+        }
+    }
+
+    QJsonArray CreedfishCoach::buildFrontTakeoverSummaryJson(const OpenHorizonAnchor & anchor)
+    {
+        QJsonArray frontArr;
+        for (const auto & front : anchor.frontClusters.fronts)
+        {
+            if (front.unownedProperties <= 0)
+                continue;
+            std::optional<qint32> cfEarly;
+            std::optional<qint32> cfFull;
+            for (const auto & e : anchor.cfFrontEta)
+            {
+                if (e.frontId == front.frontId)
+                {
+                    cfEarly = e.earliestCaptureDay;
+                    cfFull = e.fullControlDay;
+                    break;
+                }
+            }
+            std::optional<qint32> huEarly;
+            std::optional<qint32> huFull;
+            for (const auto & e : anchor.humanFrontEta)
+            {
+                if (e.frontId == front.frontId)
+                {
+                    huEarly = e.earliestCaptureDay;
+                    huFull = e.fullControlDay;
+                    break;
+                }
+            }
+            std::optional<qint32> realizedFirst;
+            qint32 realizedCapCount = 0;
+            for (const TilePoint pt : front.propertyTiles)
+            {
+                if (auto capIt = anchor.realizedPropertyCapturedDay.find({pt.x, pt.y});
+                    capIt != anchor.realizedPropertyCapturedDay.end())
+                {
+                    ++realizedCapCount;
+                    if (!realizedFirst || capIt->second < *realizedFirst)
+                        realizedFirst = capIt->second;
+                }
+            }
+            std::optional<qint32> realizedFull;
+            if (const auto ctrlIt = anchor.realizedFrontControlledDay.find(front.frontId);
+                ctrlIt != anchor.realizedFrontControlledDay.end())
+            {
+                realizedFull = ctrlIt->second;
+            }
+            frontArr.append(QJsonObject{
+                {"frontId", front.frontId},
+                {"totalProperties", front.totalProperties},
+                {"unownedAtAnchor", front.unownedProperties},
+                {"unownedProdAtAnchor", front.unownedProductionSites},
+                {"cfPredictedEarliestDay", optionalIntToJson(cfEarly)},
+                {"cfPredictedFullControlDay", optionalIntToJson(cfFull)},
+                {"humanPredictedEarliestDay", optionalIntToJson(huEarly)},
+                {"humanPredictedFullControlDay", optionalIntToJson(huFull)},
+                {"realizedFirstCaptureDay", optionalIntToJson(realizedFirst)},
+                {"realizedFullControlDay", optionalIntToJson(realizedFull)},
+                {"realizedCapturedCount", realizedCapCount},
+            });
+        }
+        return frontArr;
+    }
+
     void CreedfishCoach::emitHorizonMaturityRecord(const OpenHorizonAnchor & anchor,
                                                    bool settledByVictory,
                                                    qint32 winningTeam,
@@ -1924,64 +2023,7 @@ namespace Coordinator
             {"horizonSurpriseVsCfPredMilli", static_cast<qint64>(surpriseVsCf)},
             {"verdict", verdict},
             {"trajectorySamples", samplesArr},
-            {"frontTakeoverSummary", [&]() {
-                QJsonArray frontArr;
-                for (const auto & front : anchor.frontClusters.fronts)
-                {
-                    if (front.unownedProperties <= 0)
-                        continue;
-                    qint32 cfEarly = -1;
-                    qint32 cfFull = -1;
-                    for (const auto & e : anchor.cfFrontEta)
-                    {
-                        if (e.frontId == front.frontId)
-                        {
-                            cfEarly = e.earliestCaptureDay;
-                            cfFull = e.fullControlDay;
-                            break;
-                        }
-                    }
-                    qint32 huEarly = -1;
-                    qint32 huFull = -1;
-                    for (const auto & e : anchor.humanFrontEta)
-                    {
-                        if (e.frontId == front.frontId)
-                        {
-                            huEarly = e.earliestCaptureDay;
-                            huFull = e.fullControlDay;
-                            break;
-                        }
-                    }
-                    qint32 realizedFirst = -1;
-                    qint32 realizedCapCount = 0;
-                    for (const TilePoint pt : front.propertyTiles)
-                    {
-                        if (auto capIt = anchor.realizedPropertyCapturedDay.find({pt.x, pt.y});
-                            capIt != anchor.realizedPropertyCapturedDay.end())
-                        {
-                            ++realizedCapCount;
-                            if (realizedFirst < 0 || capIt->second < realizedFirst)
-                                realizedFirst = capIt->second;
-                        }
-                    }
-                    const auto ctrlIt = anchor.realizedFrontControlledDay.find(front.frontId);
-                    const qint32 realizedFull = ctrlIt != anchor.realizedFrontControlledDay.end() ? ctrlIt->second : -1;
-                    frontArr.append(QJsonObject{
-                        {"frontId", front.frontId},
-                        {"totalProperties", front.totalProperties},
-                        {"unownedAtAnchor", front.unownedProperties},
-                        {"unownedProdAtAnchor", front.unownedProductionSites},
-                        {"cfPredictedEarliestDay", cfEarly},
-                        {"cfPredictedFullControlDay", cfFull},
-                        {"humanPredictedEarliestDay", huEarly},
-                        {"humanPredictedFullControlDay", huFull},
-                        {"realizedFirstCaptureDay", realizedFirst},
-                        {"realizedFullControlDay", realizedFull},
-                        {"realizedCapturedCount", realizedCapCount},
-                    });
-                }
-                return frontArr;
-            }()},
+            {"frontTakeoverSummary", buildFrontTakeoverSummaryJson(anchor)},
         };
         appendCoachJsonl(rec);
     }

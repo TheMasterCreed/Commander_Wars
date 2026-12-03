@@ -7,6 +7,7 @@
 #include <QString>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -94,9 +95,9 @@ namespace Coordinator
     {
         qint32 transportId{NO_UNIT};
         qint32 passengerId{NO_UNIT};
-        qint32 targetFrontId{-1};
-        qint32 walkEta{-1};
-        qint32 ferryDropEta{-1};
+        qint32 targetFrontId{0};
+        std::optional<qint32> walkEta;
+        std::optional<qint32> ferryDropEta;
         qint32 ferryTurnsSaved{0};
     };
 
@@ -106,8 +107,8 @@ namespace Coordinator
         qint32 totalProperties{0};
         qint32 unownedProperties{0};
         qint32 unownedProductionSites{0};
-        qint32 earliestCaptureDay{-1};
-        qint32 fullControlDay{-1};
+        std::optional<qint32> earliestCaptureDay;
+        std::optional<qint32> fullControlDay;
         std::vector<FerryAssignmentDiag> ferryAssignments;
     };
 
@@ -145,8 +146,8 @@ namespace Coordinator
         bool destIsStrategicStructure{false};
         qint32 destRemainingCapPoints{0};
         qint32 abandonedPartialCapPoints{0};
-        qint32 nearestUnownedFactoryTurnSteppedEta{-1};
-        qint32 nearestUnownedPropTurnSteppedEta{-1};
+        std::optional<qint32> nearestUnownedFactoryTurnSteppedEta;
+        std::optional<qint32> nearestUnownedPropTurnSteppedEta;
 
         // Transport, cargo, resupply, staging & drops
         bool isTransporter{false};
@@ -158,15 +159,15 @@ namespace Coordinator
         qint32 adjacentCompatibleCappersOrCargo{0};
         qint32 adjacentResuppliedAlliesCount{0};
         MilliFunds resuppliedAlliesCapitalMilli{0};
-        qint32 minTurnSteppedEtaToUnownedFront{-1};
-        qint32 passengerWalkEtaToNearestUnownedProp{-1};
-        qint32 transportDropEtaToNearestUnownedProp{-1};
+        std::optional<qint32> minTurnSteppedEtaToUnownedFront;
+        std::optional<qint32> passengerWalkEtaToNearestUnownedProp;
+        std::optional<qint32> transportDropEtaToNearestUnownedProp;
         qint32 ferryTurnsSaved{0};
         std::vector<TilePoint> dropTilesSelected;
-        qint32 droppedPassengerTurnSteppedEtaToTargetProp{-1};
+        std::optional<qint32> droppedPassengerTurnSteppedEtaToTargetProp;
         qint32 dropTileEnemyStrikersCount{0};
-        qint32 turnSteppedEtaFromDestToNearestFriendlyCapper{-1};
-        qint32 turnSteppedEtaFromDestToNearestOpenFactory{-1};
+        std::optional<qint32> turnSteppedEtaFromDestToNearestFriendlyCapper;
+        std::optional<qint32> turnSteppedEtaFromDestToNearestOpenFactory;
         bool onChokepointOrExposedCoast{false};
     };
 
@@ -186,7 +187,7 @@ namespace Coordinator
         DomainWaveSummary navalWave;
         qint32 maxSynchronizedWaveUnitsOnTargetCluster{0};
         MilliFunds synchronizedWaveCapitalMilli{0};
-        qint32 topTargetFrontId{-1};
+        std::optional<qint32> topTargetFrontId;
 
         qint32 transportsInThreatTotal{0};
         qint32 transportsEscortedCount{0};

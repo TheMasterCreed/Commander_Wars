@@ -6,6 +6,128 @@ namespace Coordinator
     {
         constexpr int SURVIVAL_STAY_CAP_MIN_HP = 1;
         constexpr std::size_t UNIFIED_INITIAL_SEED_COUNT = 5U;
+
+        bool isSafeSeedCandidate(const MasterCandidate & c)
+        {
+            return !c.source.replyFacts || !c.source.replyFacts->tile ||
+                   c.source.replyFacts->tile->shooters.empty();
+        }
+    }
+
+    bool isMultiOrSingleUnloadBundle(const ActionBundle & b)
+    {
+        if (b.components.empty())
+        {
+            return false;
+        }
+        for (const auto & comp : b.components)
+        {
+            if (comp.kind != ComponentKind::Service ||
+                comp.service.serviceKind != ServiceActionKind::Unload)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool hasAnyConditionalUnload(const MasterActor & trAct, const MasterCandidate & c)
+    {
+        bool found = false;
+        forEachConditionalUnloadPassKi(trAct, c, [&](int, TilePoint) { found = true; });
+        return found;
+    }
+
+    bool isRepairOrSupportServiceKind(ServiceActionKind kind)
+    {
+        return kind == ServiceActionKind::SupportAll ||
+               kind == ServiceActionKind::SupportSingle ||
+               kind == ServiceActionKind::Repair;
+    }
+
+    bool isRepairOrSupportBundle(const ActionBundle & b)
+    {
+        const auto * comp = singleComponentOf(b);
+        return comp != nullptr && comp->kind == ComponentKind::Service &&
+               isRepairOrSupportServiceKind(comp->service.serviceKind);
+    }
+
+    bool isPureWaitCandidate(const MasterCandidate & c)
+    {
+        return !c.capture.has_value() &&
+               c.targetUnitId == NO_UNIT &&
+               !isTransportLoadBundle(c.source.bundle) &&
+               !isMultiOrSingleUnloadBundle(c.source.bundle) &&
+               !isRepairOrSupportBundle(c.source.bundle) &&
+               !isMissileLaunchBundle(c.source.bundle);
+    }
+
+    bool isInPlaceWaitCandidate(const MasterCandidate & c)
+    {
+        return c.destination == c.origin && isPureWaitCandidate(c);
+    }
+
+    bool tileInVec(std::span<const TilePoint> vec, TilePoint t)
+    {
+        return std::ranges::find(vec, t) != vec.end();
+    }
+
+    static int findTeamTileOccupantSlot(
+        const MasterAssignmentProblem & problem,
+        std::span<const int> team,
+        int skipSlot,
+        TilePoint tile,
+        std::span<const std::uint8_t> lockedMask = {})
+    {
+        for (const auto & other : problem.actors())
+        {
+            const int s = other.canonicalSlot;
+            if (s == skipSlot || s < 0 || s >= static_cast<int>(team.size()))
+            {
+                continue;
+            }
+            if (!lockedMask.empty() &&
+                static_cast<std::size_t>(s) < lockedMask.size() &&
+                lockedMask[static_cast<std::size_t>(s)] != 0)
+            {
+                continue;
+            }
+            const int idx = team[static_cast<std::size_t>(s)];
+            if (idx < 0 || idx >= static_cast<int>(other.candidates.size()))
+            {
+                continue;
+            }
+            const auto & oc = other.candidates[static_cast<std::size_t>(idx)];
+            if (isTransportLoadBundle(oc.source.bundle))
+            {
+                continue;
+            }
+            if (oc.destination == tile)
+            {
+                return s;
+            }
+            if (isMultiOrSingleUnloadBundle(oc.source.bundle))
+            {
+                bool dropHit = false;
+                forEachUnloadTile(oc, [&](TilePoint uTile) {
+                    if (uTile == tile)
+                    {
+                        dropHit = true;
+                    }
+                });
+                if (dropHit)
+                {
+                    return s;
+                }
+            }
+        }
+        return NO_REPLY_PASS_ACTOR;
+    }
+
+    int openRefinementOccupantSlot(
+        const MasterAssignmentProblem & problem, std::span<const int> team, int skipSlot, TilePoint tile)
+    {
+        return findTeamTileOccupantSlot(problem, team, skipSlot, tile);
     }
 
     QString seedKindName(SeedKind kind)
@@ -850,6 +972,60 @@ namespace Coordinator
         return seed;
     }
 
+    static void assignSeedCapturePass(
+        const MasterAssignmentProblem & problem,
+        const BattlefieldKnowledge & knowledge,
+        std::span<const PropertyFacts> properties,
+        bool readyOnly,
+        bool safeOnly,
+        std::vector<int> & seed)
+    {
+        for (const auto & member : problem.actors())
+        {
+            const int slot = member.canonicalSlot;
+            if (!unifiedCanChangeSlot(problem, member) || member.stockRow == NO_STOCK_ROW)
+            {
+                continue;
+            }
+            const auto & curCand = member.candidates[static_cast<std::size_t>(seed[static_cast<std::size_t>(slot)])];
+            if (curCand.capture.has_value())
+            {
+                continue;
+            }
+            int bestCapOpt = NO_CANDIDATE;
+            auto bestCapRank = captureSeedRank(member.candidates.front(), properties, knowledge);
+            for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
+            {
+                const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                if (!c.plannable || !c.capture.has_value())
+                {
+                    continue;
+                }
+                if (readyOnly && c.capture->turnsUntilOwned > 0)
+                {
+                    continue;
+                }
+                if (safeOnly && !isSafeSeedCandidate(c))
+                {
+                    continue;
+                }
+                if (!openRefinementDestinationTaken(problem, seed, slot, c.destination))
+                {
+                    const auto rk = captureSeedRank(c, properties, knowledge);
+                    if (bestCapOpt == NO_CANDIDATE || rk > bestCapRank)
+                    {
+                        bestCapOpt = opt;
+                        bestCapRank = rk;
+                    }
+                }
+            }
+            if (bestCapOpt != NO_CANDIDATE)
+            {
+                seed[static_cast<std::size_t>(slot)] = bestCapOpt;
+            }
+        }
+    }
+
     std::vector<int> buildDirectUnifiedSeed(
         const MasterAssignmentProblem & problem,
         const BattlefieldKnowledge & knowledge,
@@ -866,60 +1042,10 @@ namespace Coordinator
                 friendlyFactories.push_back(TilePoint{p.x, p.y});
             }
         }
-        const auto isSafeCandidate = [](const MasterCandidate & c) {
-            return !c.source.replyFacts || !c.source.replyFacts->tile ||
-                   c.source.replyFacts->tile->shooters.empty();
-        };
         assignProtectedPartialCaptures(problem, knowledge, properties, seed);
         vacateBlockedCapturableTiles(problem, knowledge, properties, friendlyFactories, evaluator, seed);
-        const auto assignCapturePass = [&](bool readyOnly, bool safeOnly) {
-            for (const auto & member : problem.actors())
-            {
-                const int slot = member.canonicalSlot;
-                if (!unifiedCanChangeSlot(problem, member) || member.stockRow == NO_STOCK_ROW)
-                {
-                    continue;
-                }
-                const auto & curCand = member.candidates[static_cast<std::size_t>(seed[static_cast<std::size_t>(slot)])];
-                if (curCand.capture.has_value())
-                {
-                    continue;
-                }
-                int bestCapOpt = NO_CANDIDATE;
-                auto bestCapRank = captureSeedRank(member.candidates.front(), properties, knowledge);
-                for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
-                {
-                    const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                    if (!c.plannable || !c.capture.has_value())
-                    {
-                        continue;
-                    }
-                    if (readyOnly && c.capture->turnsUntilOwned > 0)
-                    {
-                        continue;
-                    }
-                    if (safeOnly && !isSafeCandidate(c))
-                    {
-                        continue;
-                    }
-                    if (!openRefinementDestinationTaken(problem, seed, slot, c.destination))
-                    {
-                        const auto rk = captureSeedRank(c, properties, knowledge);
-                        if (bestCapOpt == NO_CANDIDATE || rk > bestCapRank)
-                        {
-                            bestCapOpt = opt;
-                            bestCapRank = rk;
-                        }
-                    }
-                }
-                if (bestCapOpt != NO_CANDIDATE)
-                {
-                    seed[static_cast<std::size_t>(slot)] = bestCapOpt;
-                }
-            }
-        };
-        assignCapturePass(true, false);
-        assignCapturePass(false, true);
+        assignSeedCapturePass(problem, knowledge, properties, true, false, seed);
+        assignSeedCapturePass(problem, knowledge, properties, false, true, seed);
         clearFriendlyFactoriesInSeed(problem, evaluator, friendlyFactories, true, seed);
         return seed;
     }
@@ -1787,44 +1913,7 @@ namespace Coordinator
             {
                 continue;
             }
-            bool condValid = true;
-            forEachConditionalUnloadPassKi(trAct, trCand, [&](int reqPassKi, TilePoint uTile) {
-                if (!condValid)
-                {
-                    return;
-                }
-                if (const_cast<UnifiedSearchContext *>(this)->isNoopSameTurnUnload(
-                        trAct.knowledgeUnitIndex, reqPassKi, uTile))
-                {
-                    condValid = false;
-                    return;
-                }
-                bool passLoaded = false;
-                if (reqPassKi >= 0 && reqPassKi < static_cast<int>(slotByKi.size()))
-                {
-                    const int pSlot = slotByKi[static_cast<std::size_t>(reqPassKi)];
-                    if (pSlot >= 0)
-                    {
-                        const auto & pAct = problem.actors()[static_cast<std::size_t>(pSlot)];
-                        const int pCh = team[static_cast<std::size_t>(pSlot)];
-                        if (pCh >= 0 && pCh < static_cast<int>(pAct.candidates.size()))
-                        {
-                            const auto & pCand = pAct.candidates[static_cast<std::size_t>(pCh)];
-                            if (isTransportLoadBundle(pCand.source.bundle) &&
-                                pCand.targetUnitId == trAct.engineUnitId &&
-                                pCand.destination == trCand.origin)
-                            {
-                                passLoaded = true;
-                            }
-                        }
-                    }
-                }
-                if (!passLoaded)
-                {
-                    condValid = false;
-                }
-            });
-            if (!condValid)
+            if (!const_cast<UnifiedSearchContext *>(this)->areConditionalUnloadPassengersLoaded(trAct, trCand, team))
             {
                 return false;
             }
@@ -2134,6 +2223,103 @@ namespace Coordinator
                 evaluatedLosingTeams.insert(trialBuf);
             }
         }
+    }
+
+    static bool isConditionalUnloadPassengerLoaded(
+        UnifiedSearchContext & ctx,
+        const MasterActor & trAct,
+        const MasterCandidate & trCand,
+        std::span<const int> team,
+        int forbiddenPassSlot,
+        int reqPassKi,
+        TilePoint uTile)
+    {
+        if (ctx.isNoopSameTurnUnload(trAct.knowledgeUnitIndex, reqPassKi, uTile))
+        {
+            return false;
+        }
+        if (reqPassKi < 0 || reqPassKi >= static_cast<int>(ctx.slotByKi.size()))
+        {
+            return false;
+        }
+        const int pSlot = ctx.slotByKi[static_cast<std::size_t>(reqPassKi)];
+        if (pSlot < 0 || pSlot == forbiddenPassSlot ||
+            static_cast<std::size_t>(pSlot) >= team.size())
+        {
+            return false;
+        }
+        const auto & pAct = ctx.problem.actors()[static_cast<std::size_t>(pSlot)];
+        const int pCh = team[static_cast<std::size_t>(pSlot)];
+        if (pCh < 0 || pCh >= static_cast<int>(pAct.candidates.size()))
+        {
+            return false;
+        }
+        const auto & pCand = pAct.candidates[static_cast<std::size_t>(pCh)];
+        return isTransportLoadBundle(pCand.source.bundle) &&
+               pCand.targetUnitId == trAct.engineUnitId &&
+               pCand.destination == trCand.origin;
+    }
+
+    bool UnifiedSearchContext::areConditionalUnloadPassengersLoaded(
+        const MasterActor & trAct,
+        const MasterCandidate & trCand,
+        std::span<const int> team,
+        int forbiddenPassSlot)
+    {
+        bool allLoaded = true;
+        forEachConditionalUnloadPassKi(trAct, trCand, [&](int reqPassKi, TilePoint uTile) {
+            if (allLoaded &&
+                !isConditionalUnloadPassengerLoaded(
+                    *this, trAct, trCand, team, forbiddenPassSlot, reqPassKi, uTile))
+            {
+                allLoaded = false;
+            }
+        });
+        return allLoaded;
+    }
+
+    int UnifiedSearchContext::occupantSlotInTeam(
+        std::span<const int> team,
+        TilePoint tile,
+        int skipSlot,
+        std::span<const std::uint8_t> lockedMask) const
+    {
+        return findTeamTileOccupantSlot(problem, team, skipSlot, tile, lockedMask);
+    }
+
+    int UnifiedSearchContext::actorDefenseStars(int ki, TilePoint tile) const
+    {
+        if (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
+        {
+            return local.defense(ki, tile).stars;
+        }
+        return 0;
+    }
+
+    bool UnifiedSearchContext::runBatchFirstImprovement(std::vector<std::vector<int>> & batchTrials)
+    {
+        if (batchTrials.empty() || evaluator.evalCount() >= maxEvals || work < replayTariff)
+        {
+            batchTrials.clear();
+            return false;
+        }
+        bool improved = false;
+        runParallelCandidates(
+            batchTrials.size(), out.bestScore,
+            [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
+            [&](std::vector<int> & buf, std::size_t vi) { buf = batchTrials[vi]; },
+            [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                ReplyPassEvaluation && econEval) {
+                setBestTeam(trial);
+                out.bestScore = score;
+                out.bestFireOrders.clear();
+                setBestEconEval(std::move(econEval));
+                ++out.pairImprovements;
+                improved = true;
+                return false;
+            });
+        batchTrials.clear();
+        return improved;
     }
 
     void UnifiedSearchContext::setBestTeam(std::span<const int> nextTeam)

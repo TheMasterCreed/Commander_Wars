@@ -144,6 +144,7 @@ namespace Coordinator
                                        qint32 winningTeam,
                                        qint32 elapsedTurns,
                                        MilliFunds finalHardLedgerDelta);
+        static QJsonArray buildFrontTakeoverSummaryJson(const OpenHorizonAnchor & anchor);
         void ensureOverlayRoot();
         void ensureHud();
         void clearOverlay();

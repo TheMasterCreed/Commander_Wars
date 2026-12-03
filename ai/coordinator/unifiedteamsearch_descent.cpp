@@ -2,6 +2,46 @@
 
 namespace Coordinator
 {
+    void UnifiedSearchContext::pickBestRepairSiteOption(
+        const MasterActor & member,
+        int ki,
+        const std::vector<int> & pool,
+        std::span<const TilePoint> actorEnemies,
+        const std::function<void(int)> & addOpt)
+    {
+        for (const TilePoint site : friendlyRepairSites)
+        {
+            if (local.canRepairOnTerrain && !local.canRepairOnTerrain(ki, site))
+            {
+                continue;
+            }
+            int bestSiteOpt = NO_CANDIDATE;
+            auto bestSiteKey = std::tuple{std::numeric_limits<int>::max(), std::numeric_limits<int>::min(),
+                                          std::numeric_limits<int>::max()};
+            for (const int opt : pool)
+            {
+                const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                const int d = turnSteppedState(ki, c.destination, site, false);
+                if (d >= UNIFIED_UNREACHABLE_COST)
+                {
+                    continue;
+                }
+                const int stars = actorDefenseStars(ki, c.destination);
+                const int eDist = !actorEnemies.empty() ? evaluator.enemyPathDistance(ki, c.destination) : 0;
+                const auto key = std::tuple{d, -stars, eDist};
+                if (key < bestSiteKey)
+                {
+                    bestSiteKey = key;
+                    bestSiteOpt = opt;
+                }
+            }
+            if (bestSiteOpt != NO_CANDIDATE)
+            {
+                addOpt(bestSiteOpt);
+            }
+        }
+    }
+
     void UnifiedSearchContext::appendRepairAndSupportOptions(
         const MasterActor & member,
         int ki,
@@ -14,47 +54,13 @@ namespace Coordinator
         const auto & actorEnemies = evaluator.enemyPositionsFor(ki);
         if (!friendlyRepairSites.empty() && (isDamaged || needsFuelReturn))
         {
-            const auto pickBestRepairFrom = [&](const std::vector<int> & pool) {
-                for (const TilePoint site : friendlyRepairSites)
-                {
-                    if (local.canRepairOnTerrain && !local.canRepairOnTerrain(ki, site))
-                    {
-                        continue;
-                    }
-                    int bestSiteOpt = NO_CANDIDATE;
-                    auto bestSiteKey = std::tuple{std::numeric_limits<int>::max(), std::numeric_limits<int>::min(),
-                                                  std::numeric_limits<int>::max()};
-                    for (const int opt : pool)
-                    {
-                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                        const int d = turnSteppedState(ki, c.destination, site, false);
-                        if (d >= UNIFIED_UNREACHABLE_COST)
-                        {
-                            continue;
-                        }
-                        const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
-                            ? local.defense(ki, c.destination).stars : 0;
-                        const int eDist = !actorEnemies.empty() ? evaluator.enemyPathDistance(ki, c.destination) : 0;
-                        const auto key = std::tuple{d, -stars, eDist};
-                        if (key < bestSiteKey)
-                        {
-                            bestSiteKey = key;
-                            bestSiteOpt = opt;
-                        }
-                    }
-                    if (bestSiteOpt != NO_CANDIDATE)
-                    {
-                        addOpt(bestSiteOpt);
-                    }
-                }
-            };
             if (!safePositionals.empty())
             {
-                pickBestRepairFrom(safePositionals);
+                pickBestRepairSiteOption(member, ki, safePositionals, actorEnemies, addOpt);
             }
             if (needsFuelReturn && !exposedPositionals.empty())
             {
-                pickBestRepairFrom(exposedPositionals);
+                pickBestRepairSiteOption(member, ki, exposedPositionals, actorEnemies, addOpt);
             }
         }
         if (needsFuelReturn && (!safePositionals.empty() || !exposedPositionals.empty()))
@@ -405,6 +411,102 @@ namespace Coordinator
         }
     }
 
+    bool UnifiedSearchContext::isInF1FiringBand(
+        TilePoint dest, std::span<const TilePoint> f1Enemies, int uMinR, int uMaxR) const
+    {
+        for (const TilePoint e : f1Enemies)
+        {
+            const int d = manhattanDistance(dest, e);
+            if (d >= uMinR && d <= uMaxR)
+            {
+                return true;
+            }
+        }
+        for (const TilePoint uf : unownedFactories)
+        {
+            const int d = manhattanDistance(dest, uf);
+            if (d >= uMinR && d <= uMaxR)
+            {
+                return true;
+            }
+        }
+        for (const TilePoint ef : enemyFactories)
+        {
+            const int d = manhattanDistance(dest, ef);
+            if (d >= uMinR && d <= uMaxR)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void UnifiedSearchContext::addTopFrontOptionsForAnchor(
+        const MasterActor & member,
+        int ki,
+        TilePoint anchor,
+        int uMinR,
+        int uMaxR,
+        const std::vector<int> & pool,
+        const std::function<void(int)> & addOpt)
+    {
+        using FrontKey = std::tuple<int, int, int>;
+        struct FrontRec
+        {
+            FrontKey key;
+            int opt;
+            int off;
+            int negD;
+            int stars;
+        };
+        std::vector<FrontRec> recs;
+        recs.reserve(pool.size());
+        for (const int opt : pool)
+        {
+            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+            const int d = turnSteppedRingState(ki, c.destination, anchor, uMinR, uMaxR);
+            if (d >= UNIFIED_UNREACHABLE_COST)
+            {
+                continue;
+            }
+            const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+            const int stars = actorDefenseStars(ki, c.destination);
+            recs.push_back({FrontKey{offFactory, -d, stars}, opt, offFactory, -d, stars});
+        }
+        std::stable_sort(recs.begin(), recs.end(), [](const FrontRec & a, const FrontRec & b) {
+            return a.key > b.key;
+        });
+        // Sorted descending by (off, negD, stars): linear skyline retains every non-dominated tile.
+        int maxStarsOff1 = std::numeric_limits<int>::min();
+        int maxStarsOff0 = std::numeric_limits<int>::min();
+        int groupPendingStars1 = std::numeric_limits<int>::min();
+        int groupPendingStars0 = std::numeric_limits<int>::min();
+        std::pair<int, int> prevPair{std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
+        for (const auto & rec : recs)
+        {
+            const std::pair<int, int> curPair{rec.off, rec.negD};
+            if (curPair != prevPair)
+            {
+                maxStarsOff1 = std::max(maxStarsOff1, groupPendingStars1);
+                maxStarsOff0 = std::max(maxStarsOff0, groupPendingStars0);
+                prevPair = curPair;
+            }
+            const int skyline = rec.off != 0 ? maxStarsOff1 : std::max(maxStarsOff1, maxStarsOff0);
+            if (rec.stars > skyline)
+            {
+                addOpt(rec.opt);
+                if (rec.off != 0)
+                {
+                    groupPendingStars1 = std::max(groupPendingStars1, rec.stars);
+                }
+                else
+                {
+                    groupPendingStars0 = std::max(groupPendingStars0, rec.stars);
+                }
+            }
+        }
+    }
+
     void UnifiedSearchContext::appendFiringBandAndFrontOptions(
         const MasterActor & member,
         int ki,
@@ -424,43 +526,18 @@ namespace Coordinator
             const std::vector<TilePoint> f1Enemies = indirectActor
                 ? liveActorEnemies
                 : evaluator.liveEnemyPositionsFor(ki, out.bestTeam);
-            const auto inF1FiringBand = [&](TilePoint dest) -> bool {
-                for (const TilePoint e : f1Enemies)
-                {
-                    const int d = manhattanDistance(dest, e);
-                    if (d >= uMinR && d <= uMaxR)
-                    {
-                        return true;
-                    }
-                }
-                for (const TilePoint uf : unownedFactories)
-                {
-                    const int d = manhattanDistance(dest, uf);
-                    if (d >= uMinR && d <= uMaxR)
-                    {
-                        return true;
-                    }
-                }
-                for (const TilePoint ef : enemyFactories)
-                {
-                    const int d = manhattanDistance(dest, ef);
-                    if (d >= uMinR && d <= uMaxR)
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            };
             for (const int opt : safePositionals)
             {
-                if (inF1FiringBand(member.candidates[static_cast<std::size_t>(opt)].destination))
+                if (isInF1FiringBand(member.candidates[static_cast<std::size_t>(opt)].destination,
+                                     f1Enemies, uMinR, uMaxR))
                 {
                     addOpt(opt);
                 }
             }
             for (const int opt : exposedPositionals)
             {
-                if (inF1FiringBand(member.candidates[static_cast<std::size_t>(opt)].destination))
+                if (isInF1FiringBand(member.candidates[static_cast<std::size_t>(opt)].destination,
+                                     f1Enemies, uMinR, uMaxR))
                 {
                     addOpt(opt);
                 }
@@ -471,74 +548,203 @@ namespace Coordinator
         {
             for (const TilePoint anchor : evaluator.alternateFrontAnchorsFor(ki))
             {
-                using FrontKey = std::tuple<int, int, int>;
-                const auto addTopForAnchor = [&](const std::vector<int> & pool) {
-                    struct FrontRec
-                    {
-                        FrontKey key;
-                        int opt;
-                        int off;
-                        int negD;
-                        int stars;
-                    };
-                    std::vector<FrontRec> recs;
-                    recs.reserve(pool.size());
-                    for (const int opt : pool)
-                    {
-                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                        const int d = turnSteppedRingState(ki, c.destination, anchor, uMinR, uMaxR);
-                        if (d >= UNIFIED_UNREACHABLE_COST)
-                        {
-                            continue;
-                        }
-                        const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
-                        const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
-                            ? local.defense(ki, c.destination).stars : 0;
-                        recs.push_back({FrontKey{offFactory, -d, stars}, opt, offFactory, -d, stars});
-                    }
-                    std::stable_sort(recs.begin(), recs.end(), [](const FrontRec & a, const FrontRec & b) {
-                        return a.key > b.key;
-                    });
-                    // Sorted descending by (off, negD, stars): linear skyline retains every non-dominated tile.
-                    int maxStarsOff1 = std::numeric_limits<int>::min();
-                    int maxStarsOff0 = std::numeric_limits<int>::min();
-                    int groupPendingStars1 = std::numeric_limits<int>::min();
-                    int groupPendingStars0 = std::numeric_limits<int>::min();
-                    std::pair<int, int> prevPair{std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
-                    for (const auto & rec : recs)
-                    {
-                        const std::pair<int, int> curPair{rec.off, rec.negD};
-                        if (curPair != prevPair)
-                        {
-                            maxStarsOff1 = std::max(maxStarsOff1, groupPendingStars1);
-                            maxStarsOff0 = std::max(maxStarsOff0, groupPendingStars0);
-                            prevPair = curPair;
-                        }
-                        const int skyline = rec.off != 0 ? maxStarsOff1 : std::max(maxStarsOff1, maxStarsOff0);
-                        if (rec.stars > skyline)
-                        {
-                            addOpt(rec.opt);
-                            if (rec.off != 0)
-                            {
-                                groupPendingStars1 = std::max(groupPendingStars1, rec.stars);
-                            }
-                            else
-                            {
-                                groupPendingStars0 = std::max(groupPendingStars0, rec.stars);
-                            }
-                        }
-                    }
-                };
                 if (!safePositionals.empty())
                 {
-                    addTopForAnchor(safePositionals);
+                    addTopFrontOptionsForAnchor(member, ki, anchor, uMinR, uMaxR, safePositionals, addOpt);
                 }
                 if (!exposedPositionals.empty())
                 {
-                    addTopForAnchor(exposedPositionals);
+                    addTopFrontOptionsForAnchor(member, ki, anchor, uMinR, uMaxR, exposedPositionals, addOpt);
                 }
             }
         }
+    }
+
+    void UnifiedSearchContext::addBestTransportTargetOption(
+        const MasterActor & member,
+        int ki,
+        TilePoint tTarget,
+        const std::vector<int> & pool,
+        const std::function<void(int)> & addOpt)
+    {
+        int bestOpt = NO_CANDIDATE;
+        std::tuple<int, int, int> bestKey{std::numeric_limits<int>::min(),
+                                          std::numeric_limits<int>::min(),
+                                          std::numeric_limits<int>::min()};
+        for (const int opt : pool)
+        {
+            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+            const int d = evaluator.transportPathDistanceToTarget(ki, c.destination, tTarget);
+            if (d >= UNIFIED_UNREACHABLE_COST)
+            {
+                continue;
+            }
+            const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+            const int stars = actorDefenseStars(ki, c.destination);
+            const std::tuple<int, int, int> key{offFactory, -d, stars};
+            if (key > bestKey)
+            {
+                bestKey = key;
+                bestOpt = opt;
+            }
+        }
+        if (bestOpt != NO_CANDIDATE)
+        {
+            addOpt(bestOpt);
+        }
+    }
+
+    static void addParetoStagingOptionsForGoal(
+        UnifiedSearchContext & ctx,
+        const MasterActor & member,
+        int ki,
+        int trMove,
+        int stageHorizon,
+        const std::vector<int> & safePositionals,
+        TilePoint anchor,
+        int capKi,
+        int capMove,
+        TilePoint goal,
+        bool useGenericObj,
+        const std::function<void(int)> & addOpt)
+    {
+        const int walkGoalState = useGenericObj
+            ? UNIFIED_UNREACHABLE_COST
+            : ctx.turnSteppedState(capKi, anchor, goal, false);
+        const int walkGoalTurns = walkGoalState < UNIFIED_UNREACHABLE_COST
+            ? UnifiedSearchContext::stateToTurns(walkGoalState, capMove) : UNIFIED_UNREACHABLE_COST;
+        struct StageRec
+        {
+            int totalTurn{UNIFIED_UNREACHABLE_COST};
+            int pT{UNIFIED_UNREACHABLE_COST};
+            int sailState{UNIFIED_UNREACHABLE_COST};
+            int stars{0};
+            int loadWalk{UNIFIED_UNREACHABLE_COST};
+            int opt{NO_CANDIDATE};
+        };
+        std::vector<StageRec> recs;
+        for (const int opt : safePositionals)
+        {
+            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+            if (c.destination == anchor || ctx.isFriendlyFactoryTile(c.destination))
+            {
+                continue;
+            }
+            const int loadWalk = ctx.turnSteppedState(capKi, anchor, c.destination, false);
+            if (loadWalk >= UNIFIED_UNREACHABLE_COST)
+            {
+                continue;
+            }
+            const int pT = UnifiedSearchContext::stateToTurns(loadWalk, capMove);
+            if (pT >= stageHorizon)
+            {
+                continue;
+            }
+            const int sailState = useGenericObj
+                ? ctx.evaluator.transportObjectivePathDistance(ki, c.destination, true)
+                : ctx.evaluator.transportPathDistanceToTarget(ki, c.destination, goal);
+            if (sailState >= UNIFIED_UNREACHABLE_COST)
+            {
+                continue;
+            }
+            const int sailStartTurn = std::max(1, pT);
+            const int totalTurn = sailStartTurn + UnifiedSearchContext::stateToTurns(sailState, trMove);
+            if (totalTurn >= stageHorizon)
+            {
+                continue;
+            }
+            if (!useGenericObj && walkGoalTurns < UNIFIED_UNREACHABLE_COST && totalTurn >= walkGoalTurns)
+            {
+                continue;
+            }
+            const int stars = ctx.actorDefenseStars(ki, c.destination);
+            recs.push_back({totalTurn, pT, sailState, stars, loadWalk, opt});
+        }
+        if (recs.empty())
+        {
+            return;
+        }
+        std::stable_sort(recs.begin(), recs.end(), [](const StageRec & a, const StageRec & b) {
+            return std::tuple{a.pT, a.sailState, -a.stars, a.loadWalk} <
+                   std::tuple{b.pT, b.sailState, -b.stars, b.loadWalk};
+        });
+        int bestSailSoFar = UNIFIED_UNREACHABLE_COST;
+        for (const auto & r : recs)
+        {
+            if (r.sailState < bestSailSoFar)
+            {
+                bestSailSoFar = r.sailState;
+                addOpt(r.opt);
+            }
+        }
+    }
+
+    std::pair<int, int> UnifiedSearchContext::addBestStealthRevealAndApproach(
+        const MasterActor & member,
+        int ki,
+        const RememberedStealthEnemy & re,
+        const std::vector<int> & pool,
+        const std::function<void(int)> & addOpt)
+    {
+        int bestRevealOpt = NO_CANDIDATE;
+        int bestRevealCovered = 0;
+        std::tuple<int, int, int, int> bestRevealKey{
+            std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
+            std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
+        int bestApproachOpt = NO_CANDIDATE;
+        int bestApproachPath = UNIFIED_UNREACHABLE_COST;
+        std::tuple<int, int, int, int> bestApproachKey{
+            std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
+            std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
+        for (const int opt : pool)
+        {
+            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+            int covered = 0;
+            int minPath = UNIFIED_UNREACHABLE_COST;
+            for (const TilePoint bt : re.beliefTiles)
+            {
+                if (manhattanDistance(c.destination, bt) <= 1)
+                {
+                    ++covered;
+                }
+                if (ki >= 0)
+                {
+                    const int pd = turnSteppedState(ki, c.destination, bt, true);
+                    if (pd < minPath)
+                    {
+                        minPath = pd;
+                    }
+                }
+            }
+            const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+            const int stars = actorDefenseStars(ki, c.destination);
+            const std::tuple<int, int, int, int> revealKey{covered, offFactory, -minPath, stars};
+            if (revealKey > bestRevealKey)
+            {
+                bestRevealKey = revealKey;
+                bestRevealOpt = opt;
+                bestRevealCovered = covered;
+            }
+            if (minPath < UNIFIED_UNREACHABLE_COST)
+            {
+                const std::tuple<int, int, int, int> approachKey{-minPath, offFactory, covered, stars};
+                if (approachKey > bestApproachKey)
+                {
+                    bestApproachKey = approachKey;
+                    bestApproachOpt = opt;
+                    bestApproachPath = minPath;
+                }
+            }
+        }
+        if (bestRevealOpt != NO_CANDIDATE)
+        {
+            addOpt(bestRevealOpt);
+        }
+        if (bestApproachOpt != NO_CANDIDATE && bestApproachOpt != bestRevealOpt)
+        {
+            addOpt(bestApproachOpt);
+        }
+        return {bestRevealCovered, bestApproachPath};
     }
 
     void UnifiedSearchContext::appendTransportAndStealthOptions(
@@ -553,41 +759,13 @@ namespace Coordinator
         {
             for (const TilePoint tTarget : evaluator.transportTopTargets(ki))
             {
-                const auto addBestTowardTarget = [&](const std::vector<int> & pool) {
-                    int bestOpt = NO_CANDIDATE;
-                    std::tuple<int, int, int> bestKey{std::numeric_limits<int>::min(),
-                                                      std::numeric_limits<int>::min(),
-                                                      std::numeric_limits<int>::min()};
-                    for (const int opt : pool)
-                    {
-                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                        const int d = evaluator.transportPathDistanceToTarget(ki, c.destination, tTarget);
-                        if (d >= UNIFIED_UNREACHABLE_COST)
-                        {
-                            continue;
-                        }
-                        const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
-                        const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
-                            ? local.defense(ki, c.destination).stars : 0;
-                        const std::tuple<int, int, int> key{offFactory, -d, stars};
-                        if (key > bestKey)
-                        {
-                            bestKey = key;
-                            bestOpt = opt;
-                        }
-                    }
-                    if (bestOpt != NO_CANDIDATE)
-                    {
-                        addOpt(bestOpt);
-                    }
-                };
                 if (!safePositionals.empty())
                 {
-                    addBestTowardTarget(safePositionals);
+                    addBestTransportTargetOption(member, ki, tTarget, safePositionals, addOpt);
                 }
                 if (!exposedPositionals.empty())
                 {
-                    addBestTowardTarget(exposedPositionals);
+                    addBestTransportTargetOption(member, ki, tTarget, exposedPositionals, addOpt);
                 }
             }
 
@@ -663,84 +841,14 @@ namespace Coordinator
                 const int stageHorizon = field.horizonTurns() > 0
                     ? field.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
                 const int trMove = std::max(1, trPawn.movement);
-                const auto addParetoStagingForGoal = [&](TilePoint anchor, int capKi, int capMove,
-                                                         TilePoint goal, bool useGenericObj) {
-                    const int walkGoalState = useGenericObj
-                        ? UNIFIED_UNREACHABLE_COST
-                        : turnSteppedState(capKi, anchor, goal, false);
-                    const int walkGoalTurns = walkGoalState < UNIFIED_UNREACHABLE_COST
-                        ? stateToTurns(walkGoalState, capMove) : UNIFIED_UNREACHABLE_COST;
-                    struct StageRec
-                    {
-                        int totalTurn{UNIFIED_UNREACHABLE_COST};
-                        int pT{UNIFIED_UNREACHABLE_COST};
-                        int sailState{UNIFIED_UNREACHABLE_COST};
-                        int stars{0};
-                        int loadWalk{UNIFIED_UNREACHABLE_COST};
-                        int opt{NO_CANDIDATE};
-                    };
-                    std::vector<StageRec> recs;
-                    for (const int opt : safePositionals)
-                    {
-                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                        if (c.destination == anchor || isFriendlyFactoryTile(c.destination))
-                        {
-                            continue;
-                        }
-                        const int loadWalk = turnSteppedState(capKi, anchor, c.destination, false);
-                        if (loadWalk >= UNIFIED_UNREACHABLE_COST)
-                        {
-                            continue;
-                        }
-                        const int pT = stateToTurns(loadWalk, capMove);
-                        if (pT >= stageHorizon)
-                        {
-                            continue;
-                        }
-                        const int sailState = useGenericObj
-                            ? evaluator.transportObjectivePathDistance(ki, c.destination, true)
-                            : evaluator.transportPathDistanceToTarget(ki, c.destination, goal);
-                        if (sailState >= UNIFIED_UNREACHABLE_COST)
-                        {
-                            continue;
-                        }
-                        const int sailStartTurn = std::max(1, pT);
-                        const int totalTurn = sailStartTurn + stateToTurns(sailState, trMove);
-                        if (totalTurn >= stageHorizon)
-                        {
-                            continue;
-                        }
-                        if (!useGenericObj && walkGoalTurns < UNIFIED_UNREACHABLE_COST && totalTurn >= walkGoalTurns)
-                        {
-                            continue;
-                        }
-                        const int stars = local.defense ? local.defense(ki, c.destination).stars : 0;
-                        recs.push_back({totalTurn, pT, sailState, stars, loadWalk, opt});
-                    }
-                    if (recs.empty())
-                    {
-                        return;
-                    }
-                    std::stable_sort(recs.begin(), recs.end(), [](const StageRec & a, const StageRec & b) {
-                        return std::tuple{a.pT, a.sailState, -a.stars, a.loadWalk} <
-                               std::tuple{b.pT, b.sailState, -b.stars, b.loadWalk};
-                    });
-                    int bestSailSoFar = UNIFIED_UNREACHABLE_COST;
-                    for (const auto & r : recs)
-                    {
-                        if (r.sailState < bestSailSoFar)
-                        {
-                            bestSailSoFar = r.sailState;
-                            addOpt(r.opt);
-                        }
-                    }
-                };
                 for (const auto & [anchor, capKi, capMove] : stageAnchors)
                 {
-                    addParetoStagingForGoal(anchor, capKi, capMove, INVALID_TILE, true);
+                    addParetoStagingOptionsForGoal(*this, member, ki, trMove, stageHorizon, safePositionals,
+                                                   anchor, capKi, capMove, INVALID_TILE, true, addOpt);
                     for (const TilePoint sp : unownedStrategicProps)
                     {
-                        addParetoStagingForGoal(anchor, capKi, capMove, sp, false);
+                        addParetoStagingOptionsForGoal(*this, member, ki, trMove, stageHorizon, safePositionals,
+                                                       anchor, capKi, capMove, sp, false, addOpt);
                     }
                 }
             }
@@ -757,106 +865,29 @@ namespace Coordinator
                 const bool isStealthHunter = ki >= 0 &&
                     static_cast<std::size_t>(ki) < re.friendlyBaseDamage.size() &&
                     re.friendlyBaseDamage[static_cast<std::size_t>(ki)] > 0.0;
-                const auto addBestRevealAndApproach = [&](const std::vector<int> & pool) -> std::pair<int, int> {
-                    int bestRevealOpt = NO_CANDIDATE;
-                    int bestRevealCovered = 0;
-                    std::tuple<int, int, int, int> bestRevealKey{
-                        std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
-                        std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
-                    int bestApproachOpt = NO_CANDIDATE;
-                    int bestApproachPath = UNIFIED_UNREACHABLE_COST;
-                    std::tuple<int, int, int, int> bestApproachKey{
-                        std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
-                        std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
-                    for (const int opt : pool)
-                    {
-                        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                        int covered = 0;
-                        int minPath = UNIFIED_UNREACHABLE_COST;
-                        for (const TilePoint bt : re.beliefTiles)
-                        {
-                            if (manhattanDistance(c.destination, bt) <= 1)
-                            {
-                                ++covered;
-                            }
-                            if (ki >= 0)
-                            {
-                                const int pd = turnSteppedState(ki, c.destination, bt, true);
-                                if (pd < minPath)
-                                {
-                                    minPath = pd;
-                                }
-                            }
-                        }
-                        const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
-                        const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
-                            ? local.defense(ki, c.destination).stars : 0;
-                        const std::tuple<int, int, int, int> revealKey{covered, offFactory, -minPath, stars};
-                        if (revealKey > bestRevealKey)
-                        {
-                            bestRevealKey = revealKey;
-                            bestRevealOpt = opt;
-                            bestRevealCovered = covered;
-                        }
-                        if (minPath < UNIFIED_UNREACHABLE_COST)
-                        {
-                            const std::tuple<int, int, int, int> approachKey{-minPath, offFactory, covered, stars};
-                            if (approachKey > bestApproachKey)
-                            {
-                                bestApproachKey = approachKey;
-                                bestApproachOpt = opt;
-                                bestApproachPath = minPath;
-                            }
-                        }
-                    }
-                    if (bestRevealOpt != NO_CANDIDATE)
-                    {
-                        addOpt(bestRevealOpt);
-                    }
-                    if (bestApproachOpt != NO_CANDIDATE && bestApproachOpt != bestRevealOpt)
-                    {
-                        addOpt(bestApproachOpt);
-                    }
-                    return {bestRevealCovered, bestApproachPath};
-                };
                 if (!safePositionals.empty())
                 {
-                    const auto [safeCovered, safePath] = addBestRevealAndApproach(safePositionals);
+                    const auto [safeCovered, safePath] =
+                        addBestStealthRevealAndApproach(member, ki, re, safePositionals, addOpt);
                     if (isStealthHunter && !exposedPositionals.empty() &&
                         (safeCovered == 0 || safePath >= UNIFIED_UNREACHABLE_COST))
                     {
-                        addBestRevealAndApproach(exposedPositionals);
+                        addBestStealthRevealAndApproach(member, ki, re, exposedPositionals, addOpt);
                     }
                 }
                 else
                 {
-                    addBestRevealAndApproach(exposedPositionals);
+                    addBestStealthRevealAndApproach(member, ki, re, exposedPositionals, addOpt);
                 }
             }
         }
     }
 
-    std::vector<int> UnifiedSearchContext::shortlistForActor(const MasterActor & member, int slot, int currentOpt)
+    void UnifiedSearchContext::appendShortlistDirectAndStockOptions(
+        const MasterActor & member,
+        int slot,
+        const std::function<void(int)> & addOpt)
     {
-        std::vector<int> picked;
-        slSeen.assign(member.candidates.size(), 0);
-        const auto addOpt = [&](int opt) {
-            if (opt < 0 || opt >= static_cast<int>(member.candidates.size()) || opt == currentOpt ||
-                slSeen[static_cast<std::size_t>(opt)] != 0)
-            {
-                return;
-            }
-            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-            if (!c.plannable || !breakthroughDepsMetBest(slot, c) ||
-                isDisallowedPartialCapAbandonAt(member, c) ||
-                teamIndex.destinationTaken(out.bestTeam, slot, c.destination))
-            {
-                return;
-            }
-            slSeen[static_cast<std::size_t>(opt)] = 1;
-            picked.push_back(opt);
-        };
-
         if (!stockProposed.empty() && slot < static_cast<int>(stockProposed.size()))
         {
             addOpt(stockProposed[static_cast<std::size_t>(slot)]);
@@ -874,6 +905,306 @@ namespace Coordinator
         {
             addOpt(findInPlaceWaitCandidate(member));
         }
+    }
+
+    PosRankTuple UnifiedSearchContext::computeShortlistPosRank(
+        const MasterActor & member,
+        int ki,
+        int opt,
+        bool indirectActor,
+        bool hasDeadF0Enemies,
+        bool isTransportActor,
+        TilePoint trWinningTarget,
+        std::span<const TilePoint> actorEnemies,
+        std::span<const TilePoint> liveActorEnemies,
+        std::span<const TilePoint> stealthHunterBeliefTiles,
+        int uMinR,
+        int uMaxR)
+    {
+        const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+        const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+        int inRing = 0;
+        int screenContacts = 0;
+        if (indirectActor && !liveActorEnemies.empty())
+        {
+            const bool ring = std::ranges::any_of(liveActorEnemies, [&](TilePoint e) {
+                const int d = manhattanDistance(c.destination, e);
+                return d >= uMinR && d <= uMaxR;
+            });
+            const bool jammed = evaluator.isJammedInReachableBlindSpot(ki, c.destination, uMinR, out.bestTeam);
+            if (jammed)
+            {
+                inRing = -1;
+            }
+            else if (ring)
+            {
+                inRing = 1;
+            }
+            else
+            {
+                inRing = 0;
+            }
+            if (!jammed)
+            {
+                screenContacts = evaluator.indirectScreenContactCount(ki, c.destination, out.bestTeam);
+            }
+        }
+        int minDist = 0;
+        if (member.stockRow == NO_STOCK_ROW)
+        {
+            if (!actorEnemies.empty())
+            {
+                minDist = evaluator.enemyPathDistance(ki, c.destination);
+                if (indirectActor && hasDeadF0Enemies && minDist == 0)
+                {
+                    int liveMin = UNIFIED_UNREACHABLE_COST;
+                    for (const TilePoint e : liveActorEnemies)
+                    {
+                        liveMin = std::min(liveMin, turnSteppedRingState(ki, c.destination, e, uMinR, uMaxR));
+                    }
+                    if (liveMin < UNIFIED_UNREACHABLE_COST)
+                    {
+                        minDist = liveMin;
+                    }
+                }
+            }
+            else if (!unownedProps.empty())
+            {
+                minDist = evaluator.combatObjectivePathDistance(ki, c.destination);
+            }
+        }
+        else if (!unownedProps.empty())
+        {
+            minDist = evaluator.unownedPropertyPathDistance(ki, c.destination);
+        }
+        else if (!actorEnemies.empty())
+        {
+            minDist = evaluator.enemyPathDistance(ki, c.destination);
+        }
+        if (!stealthHunterBeliefTiles.empty())
+        {
+            int stealthMin = UNIFIED_UNREACHABLE_COST;
+            for (const TilePoint bt : stealthHunterBeliefTiles)
+            {
+                stealthMin = std::min(stealthMin, turnSteppedState(ki, c.destination, bt, true));
+            }
+            if (stealthMin < UNIFIED_UNREACHABLE_COST &&
+                (actorEnemies.empty() || minDist >= UNIFIED_UNREACHABLE_COST || stealthMin < minDist))
+            {
+                minDist = stealthMin;
+            }
+        }
+        if (minDist >= UNIFIED_UNREACHABLE_COST && evaluator.hasFriendlyTransports())
+        {
+            minDist = evaluator.transportObjectivePathDistance(ki, c.destination);
+        }
+        if (isTransportActor)
+        {
+            const int trDist = trWinningTarget != INVALID_TILE
+                ? evaluator.transportPathDistanceToTarget(ki, c.destination, trWinningTarget)
+                : evaluator.transportObjectivePathDistance(ki, c.destination);
+            if (trDist < UNIFIED_UNREACHABLE_COST)
+            {
+                minDist = trDist;
+            }
+        }
+        const int stars = actorDefenseStars(ki, c.destination);
+        return PosRankTuple{offFactory, inRing, screenContacts, -minDist, stars};
+    }
+
+    void UnifiedSearchContext::sortShortlistPositionals(
+        const MasterActor & member,
+        int ki,
+        std::vector<int> & list,
+        std::vector<PosRankTuple> * outRanks,
+        bool indirectActor,
+        bool hasDeadF0Enemies,
+        bool isTransportActor,
+        TilePoint trWinningTarget,
+        std::span<const TilePoint> actorEnemies,
+        std::span<const TilePoint> liveActorEnemies,
+        std::span<const TilePoint> stealthHunterBeliefTiles,
+        int uMinR,
+        int uMaxR)
+    {
+        slPosKeyed.clear();
+        slPosKeyed.reserve(list.size());
+        for (std::size_t i = 0; i < list.size(); ++i)
+        {
+            slPosKeyed.emplace_back(
+                computeShortlistPosRank(member, ki, list[i], indirectActor, hasDeadF0Enemies, isTransportActor,
+                                        trWinningTarget, actorEnemies, liveActorEnemies, stealthHunterBeliefTiles,
+                                        uMinR, uMaxR),
+                i);
+        }
+        std::sort(slPosKeyed.begin(), slPosKeyed.end(), [](const auto & a, const auto & b) {
+            return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
+        });
+        slPosSorted.clear();
+        slPosSorted.reserve(list.size());
+        if (outRanks != nullptr)
+        {
+            outRanks->clear();
+            outRanks->reserve(list.size());
+        }
+        for (const auto & [r, idx] : slPosKeyed)
+        {
+            slPosSorted.push_back(list[idx]);
+            if (outRanks != nullptr)
+            {
+                outRanks->push_back(r);
+            }
+        }
+        list.assign(slPosSorted.begin(), slPosSorted.end());
+    }
+
+    bool UnifiedSearchContext::computeNeedsFuelReturn(int ki)
+    {
+        if (ki < 0 || ki >= static_cast<int>(local.units.size()))
+        {
+            return false;
+        }
+        const auto & up = local.units[static_cast<std::size_t>(ki)];
+        if (up.maxFuel <= 0 || up.dailyFuelCost <= 0)
+        {
+            return false;
+        }
+        int bestRepState = UNIFIED_UNREACHABLE_COST;
+        for (const TilePoint site : friendlyRepairSites)
+        {
+            if (local.canRepairOnTerrain && !local.canRepairOnTerrain(ki, site))
+            {
+                continue;
+            }
+            const int st = turnSteppedState(ki, up.tile, site, false);
+            if (st < bestRepState)
+            {
+                bestRepState = st;
+            }
+        }
+        const int moveStep = std::max(1, up.movement);
+        const int fuelMargin = (moveStep + up.dailyFuelCost) * 2;
+        const int returnNeed = bestRepState < UNIFIED_UNREACHABLE_COST
+            ? (bestRepState + stateToTurns(bestRepState, moveStep) * up.dailyFuelCost)
+            : up.maxFuel;
+        return up.fuel <= returnNeed + fuelMargin;
+    }
+
+    void UnifiedSearchContext::appendShortlistStrategicAndFinalPositionals(
+        const MasterActor & member,
+        int ki,
+        int currentOpt,
+        std::span<const int> safePositionals,
+        std::span<const int> exposedPositionals,
+        std::span<const PosRankTuple> exposedRanks,
+        const std::function<void(int)> & addOpt)
+    {
+        if (member.stockRow != NO_STOCK_ROW && !unownedStrategicProps.empty() && !member.candidates.empty())
+        {
+            for (const TilePoint sp : unownedStrategicProps)
+            {
+                const int originDist = turnSteppedState(ki, member.candidates.front().origin, sp, false);
+                if (originDist >= UNIFIED_UNREACHABLE_COST)
+                {
+                    continue;
+                }
+                int bestStratOpt = NO_CANDIDATE;
+                std::tuple<int, int, int> bestKey{std::numeric_limits<int>::min(),
+                                                  std::numeric_limits<int>::min(),
+                                                  std::numeric_limits<int>::min()};
+                for (const int opt : safePositionals)
+                {
+                    const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                    const int d = turnSteppedState(ki, c.destination, sp, false);
+                    if (d >= originDist)
+                    {
+                        continue;
+                    }
+                    const int offFac = isFriendlyFactoryTile(c.destination) ? 0 : 1;
+                    const int stars = actorDefenseStars(ki, c.destination);
+                    const std::tuple<int, int, int> key{offFac, -d, stars};
+                    if (key > bestKey)
+                    {
+                        bestKey = key;
+                        bestStratOpt = opt;
+                    }
+                }
+                if (bestStratOpt != NO_CANDIDATE)
+                {
+                    addOpt(bestStratOpt);
+                }
+            }
+        }
+        if (hasActiveHazard)
+        {
+            const bool curInHazard = currentOpt >= 0 &&
+                currentOpt < static_cast<int>(member.candidates.size()) &&
+                isActiveHazardTile(member.candidates[static_cast<std::size_t>(currentOpt)].destination);
+            if (curInHazard)
+            {
+                if (!safePositionals.empty())
+                {
+                    addOpt(safePositionals.front());
+                }
+                else
+                {
+                    for (const int opt : exposedPositionals)
+                    {
+                        if (!isActiveHazardTile(member.candidates[static_cast<std::size_t>(opt)].destination))
+                        {
+                            addOpt(opt);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (const int opt : safePositionals)
+        {
+            addOpt(opt);
+        }
+        if (!exposedPositionals.empty())
+        {
+            slStagingRanked.clear();
+            slStagingRanked.reserve(exposedPositionals.size());
+            for (std::size_t ei = 0; ei < exposedPositionals.size(); ++ei)
+            {
+                const int opt = exposedPositionals[ei];
+                const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+                const auto [offF, inRingR, screenR, negMinDistR, starsR] = exposedRanks[ei];
+                const int liveShooters = teamIndex.countLiveShooters(c);
+                const MilliFunds expVal = c.source.valuation.valid ? c.source.valuation.continuation.exposure : 0;
+                slStagingRanked.emplace_back(
+                    StagingKeyTuple{offF, expVal, -liveShooters, inRingR, screenR, negMinDistR, starsR},
+                    opt);
+            }
+            std::stable_sort(slStagingRanked.begin(), slStagingRanked.end(),
+                             [](const auto & a, const auto & b) { return a.first > b.first; });
+            for (const auto & [_, sOpt] : slStagingRanked)
+            {
+                addOpt(sOpt);
+            }
+        }
+    }
+
+    std::vector<int> UnifiedSearchContext::shortlistForActor(const MasterActor & member, int slot, int currentOpt)
+    {
+        std::vector<int> picked;
+        slSeen.assign(member.candidates.size(), 0);
+        const auto addOpt = [&](int opt) {
+            if (opt < 0 || opt >= static_cast<int>(member.candidates.size()) || opt == currentOpt ||
+                slSeen[static_cast<std::size_t>(opt)] != 0)
+                return;
+            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
+            if (!c.plannable || !breakthroughDepsMetBest(slot, c) ||
+                isDisallowedPartialCapAbandonAt(member, c) ||
+                teamIndex.destinationTaken(out.bestTeam, slot, c.destination))
+                return;
+            slSeen[static_cast<std::size_t>(opt)] = 1;
+            picked.push_back(opt);
+        };
+
+        appendShortlistDirectAndStockOptions(member, slot, addOpt);
         if (currentOpt >= 0 && currentOpt < static_cast<int>(member.candidates.size()))
         {
             const auto & curCand = member.candidates[static_cast<std::size_t>(currentOpt)];
@@ -959,38 +1290,7 @@ namespace Coordinator
             }
             if (isMultiOrSingleUnloadBundle(c.source.bundle))
             {
-                bool allCondOk = true;
-                forEachConditionalUnloadPassKi(member, c, [&](int reqPassKi, TilePoint uTile) {
-                    if (!allCondOk)
-                    {
-                        return;
-                    }
-                    bool passLoaded = false;
-                    if (reqPassKi >= 0 && reqPassKi < static_cast<int>(slotByKi.size()))
-                    {
-                        const int pSlot = slotByKi[static_cast<std::size_t>(reqPassKi)];
-                        if (pSlot >= 0)
-                        {
-                            const auto & pAct = problem.actors()[static_cast<std::size_t>(pSlot)];
-                            const int pCh = out.bestTeam[static_cast<std::size_t>(pSlot)];
-                            if (pCh >= 0 && pCh < static_cast<int>(pAct.candidates.size()))
-                            {
-                                const auto & pCand = pAct.candidates[static_cast<std::size_t>(pCh)];
-                                if (isTransportLoadBundle(pCand.source.bundle) &&
-                                    pCand.targetUnitId == member.engineUnitId &&
-                                    pCand.destination == c.origin)
-                                {
-                                    passLoaded = true;
-                                }
-                            }
-                        }
-                    }
-                    if (!passLoaded || isNoopSameTurnUnload(member.knowledgeUnitIndex, reqPassKi, uTile))
-                    {
-                        allCondOk = false;
-                    }
-                });
-                if (!allCondOk)
+                if (!areConditionalUnloadPassengersLoaded(member, c, out.bestTeam))
                 {
                     continue;
                 }
@@ -1146,87 +1446,6 @@ namespace Coordinator
                 }
             }
         }
-        const auto posRank = [&](int opt) {
-            const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-            const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
-            int inRing = 0;
-            int screenContacts = 0;
-            if (indirectActor && !liveActorEnemies.empty())
-            {
-                const bool ring = std::ranges::any_of(liveActorEnemies, [&](TilePoint e) {
-                    const int d = manhattanDistance(c.destination, e);
-                    return d >= uMinR && d <= uMaxR;
-                });
-                const bool jammed = evaluator.isJammedInReachableBlindSpot(ki, c.destination, uMinR, out.bestTeam);
-                inRing = jammed ? -1 : (ring ? 1 : 0);
-                if (!jammed)
-                {
-                    screenContacts = evaluator.indirectScreenContactCount(ki, c.destination, out.bestTeam);
-                }
-            }
-            int minDist = 0;
-            if (member.stockRow == NO_STOCK_ROW)
-            {
-                if (!actorEnemies.empty())
-                {
-                    minDist = evaluator.enemyPathDistance(ki, c.destination);
-                    if (indirectActor && hasDeadF0Enemies && minDist == 0)
-                    {
-                        int liveMin = UNIFIED_UNREACHABLE_COST;
-                        for (const TilePoint e : liveActorEnemies)
-                        {
-                            liveMin = std::min(liveMin, turnSteppedRingState(ki, c.destination, e, uMinR, uMaxR));
-                        }
-                        if (liveMin < UNIFIED_UNREACHABLE_COST)
-                        {
-                            minDist = liveMin;
-                        }
-                    }
-                }
-                else if (!unownedProps.empty())
-                {
-                    minDist = evaluator.combatObjectivePathDistance(ki, c.destination);
-                }
-            }
-            else if (!unownedProps.empty())
-            {
-                minDist = evaluator.unownedPropertyPathDistance(ki, c.destination);
-            }
-            else if (!actorEnemies.empty())
-            {
-                minDist = evaluator.enemyPathDistance(ki, c.destination);
-            }
-            if (!stealthHunterBeliefTiles.empty())
-            {
-                int stealthMin = UNIFIED_UNREACHABLE_COST;
-                for (const TilePoint bt : stealthHunterBeliefTiles)
-                {
-                    stealthMin = std::min(stealthMin, turnSteppedState(ki, c.destination, bt, true));
-                }
-                if (stealthMin < UNIFIED_UNREACHABLE_COST &&
-                    (actorEnemies.empty() || minDist >= UNIFIED_UNREACHABLE_COST || stealthMin < minDist))
-                {
-                    minDist = stealthMin;
-                }
-            }
-            if (minDist >= UNIFIED_UNREACHABLE_COST && evaluator.hasFriendlyTransports())
-            {
-                minDist = evaluator.transportObjectivePathDistance(ki, c.destination);
-            }
-            if (isTransportActor)
-            {
-                const int trDist = trWinningTarget != INVALID_TILE
-                    ? evaluator.transportPathDistanceToTarget(ki, c.destination, trWinningTarget)
-                    : evaluator.transportObjectivePathDistance(ki, c.destination);
-                if (trDist < UNIFIED_UNREACHABLE_COST)
-                {
-                    minDist = trDist;
-                }
-            }
-            const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
-                ? local.defense(ki, c.destination).stars : 0;
-            return PosRankTuple{offFactory, inRing, screenContacts, -minDist, stars};
-        };
 
         slSafePositionals.clear();
         slExposedPositionals.clear();
@@ -1245,67 +1464,18 @@ namespace Coordinator
                 exposedPositionals.push_back(opt);
             }
         }
-        const auto sortByPosRank = [&](std::vector<int> & list, std::vector<PosRankTuple> * outRanks) {
-            slPosKeyed.clear();
-            slPosKeyed.reserve(list.size());
-            for (std::size_t i = 0; i < list.size(); ++i)
-            {
-                slPosKeyed.emplace_back(posRank(list[i]), i);
-            }
-            std::sort(slPosKeyed.begin(), slPosKeyed.end(), [](const auto & a, const auto & b) {
-                return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
-            });
-            slPosSorted.clear();
-            slPosSorted.reserve(list.size());
-            if (outRanks != nullptr)
-            {
-                outRanks->clear();
-                outRanks->reserve(list.size());
-            }
-            for (const auto & [r, idx] : slPosKeyed)
-            {
-                slPosSorted.push_back(list[idx]);
-                if (outRanks != nullptr)
-                {
-                    outRanks->push_back(r);
-                }
-            }
-            list.assign(slPosSorted.begin(), slPosSorted.end());
-        };
         slExposedRanks.clear();
         auto & exposedRanks = slExposedRanks;
-        sortByPosRank(safePositionals, nullptr);
-        sortByPosRank(exposedPositionals, &exposedRanks);
+        sortShortlistPositionals(member, ki, safePositionals, nullptr, indirectActor, hasDeadF0Enemies,
+                                 isTransportActor, trWinningTarget, actorEnemies, liveActorEnemies,
+                                 stealthHunterBeliefTiles, uMinR, uMaxR);
+        sortShortlistPositionals(member, ki, exposedPositionals, &exposedRanks, indirectActor, hasDeadF0Enemies,
+                                 isTransportActor, trWinningTarget, actorEnemies, liveActorEnemies,
+                                 stealthHunterBeliefTiles, uMinR, uMaxR);
 
         const bool isDamaged = ki >= 0 && ki < static_cast<int>(knowledge.units().size()) &&
             knowledge.units()[static_cast<std::size_t>(ki)].hpRounded < UNIT_HP_STEPS;
-        bool needsFuelReturn = false;
-        if (ki >= 0 && ki < static_cast<int>(local.units.size()))
-        {
-            const auto & up = local.units[static_cast<std::size_t>(ki)];
-            if (up.maxFuel > 0 && up.dailyFuelCost > 0)
-            {
-                int bestRepState = UNIFIED_UNREACHABLE_COST;
-                for (const TilePoint site : friendlyRepairSites)
-                {
-                    if (local.canRepairOnTerrain && !local.canRepairOnTerrain(ki, site))
-                    {
-                        continue;
-                    }
-                    const int st = turnSteppedState(ki, up.tile, site, false);
-                    if (st < bestRepState)
-                    {
-                        bestRepState = st;
-                    }
-                }
-                const int moveStep = std::max(1, up.movement);
-                const int fuelMargin = (moveStep + up.dailyFuelCost) * 2;
-                const int returnNeed = bestRepState < UNIFIED_UNREACHABLE_COST
-                    ? (bestRepState + stateToTurns(bestRepState, moveStep) * up.dailyFuelCost)
-                    : up.maxFuel;
-                needsFuelReturn = up.fuel <= returnNeed + fuelMargin;
-            }
-        }
+        const bool needsFuelReturn = computeNeedsFuelReturn(ki);
 
         appendRepairAndSupportOptions(member, ki, safePositionals, exposedPositionals,
                                       needsFuelReturn, isDamaged, addOpt);
@@ -1314,94 +1484,8 @@ namespace Coordinator
                                         safePositionals, exposedPositionals, addOpt);
         appendTransportAndStealthOptions(member, ki, isTransportActor, safePositionals,
                                          exposedPositionals, addOpt);
-
-        if (member.stockRow != NO_STOCK_ROW && !unownedStrategicProps.empty() && !member.candidates.empty())
-        {
-            for (const TilePoint sp : unownedStrategicProps)
-            {
-                const int originDist = turnSteppedState(ki, member.candidates.front().origin, sp, false);
-                if (originDist >= UNIFIED_UNREACHABLE_COST)
-                {
-                    continue;
-                }
-                int bestStratOpt = NO_CANDIDATE;
-                std::tuple<int, int, int> bestKey{std::numeric_limits<int>::min(),
-                                                  std::numeric_limits<int>::min(),
-                                                  std::numeric_limits<int>::min()};
-                for (const int opt : safePositionals)
-                {
-                    const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                    const int d = turnSteppedState(ki, c.destination, sp, false);
-                    if (d >= originDist)
-                    {
-                        continue;
-                    }
-                    const int offFac = isFriendlyFactoryTile(c.destination) ? 0 : 1;
-                    const int stars = (local.defense && ki >= 0 && ki < static_cast<int>(local.units.size()))
-                        ? local.defense(ki, c.destination).stars : 0;
-                    const std::tuple<int, int, int> key{offFac, -d, stars};
-                    if (key > bestKey)
-                    {
-                        bestKey = key;
-                        bestStratOpt = opt;
-                    }
-                }
-                if (bestStratOpt != NO_CANDIDATE)
-                {
-                    addOpt(bestStratOpt);
-                }
-            }
-        }
-        if (hasActiveHazard)
-        {
-            const bool curInHazard = currentOpt >= 0 &&
-                currentOpt < static_cast<int>(member.candidates.size()) &&
-                isActiveHazardTile(member.candidates[static_cast<std::size_t>(currentOpt)].destination);
-            if (curInHazard)
-            {
-                if (!safePositionals.empty())
-                {
-                    addOpt(safePositionals.front());
-                }
-                else
-                {
-                    for (const int opt : exposedPositionals)
-                    {
-                        if (!isActiveHazardTile(member.candidates[static_cast<std::size_t>(opt)].destination))
-                        {
-                            addOpt(opt);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        for (const int opt : safePositionals)
-        {
-            addOpt(opt);
-        }
-        if (!exposedPositionals.empty())
-        {
-            slStagingRanked.clear();
-            slStagingRanked.reserve(exposedPositionals.size());
-            for (std::size_t ei = 0; ei < exposedPositionals.size(); ++ei)
-            {
-                const int opt = exposedPositionals[ei];
-                const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                const auto [offF, inRingR, screenR, negMinDistR, starsR] = exposedRanks[ei];
-                const int liveShooters = teamIndex.countLiveShooters(c);
-                const MilliFunds expVal = c.source.valuation.valid ? c.source.valuation.continuation.exposure : 0;
-                slStagingRanked.emplace_back(
-                    StagingKeyTuple{offF, expVal, -liveShooters, inRingR, screenR, negMinDistR, starsR},
-                    opt);
-            }
-            std::stable_sort(slStagingRanked.begin(), slStagingRanked.end(),
-                             [](const auto & a, const auto & b) { return a.first > b.first; });
-            for (const auto & [_, sOpt] : slStagingRanked)
-            {
-                addOpt(sOpt);
-            }
-        }
+        appendShortlistStrategicAndFinalPositionals(member, ki, currentOpt, safePositionals,
+                                                    exposedPositionals, exposedRanks, addOpt);
         return picked;
     }
 

@@ -43,22 +43,7 @@ namespace Coordinator
     inline constexpr unsigned BLOCKED_FIRE_KEY_SHIFT = 32U;
     inline constexpr std::size_t REGIME_HASH_TARGET_PRIME = 83492791U;
 
-    inline bool isMultiOrSingleUnloadBundle(const ActionBundle & b)
-    {
-        if (b.components.empty())
-        {
-            return false;
-        }
-        for (const auto & comp : b.components)
-        {
-            if (comp.kind != ComponentKind::Service ||
-                comp.service.serviceKind != ServiceActionKind::Unload)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
+    bool isMultiOrSingleUnloadBundle(const ActionBundle & b);
 
     template <typename Fn>
     void forEachUnloadTile(const MasterCandidate & c, Fn && fn)
@@ -130,46 +115,12 @@ namespace Coordinator
         }
     }
 
-    inline bool hasAnyConditionalUnload(const MasterActor & trAct, const MasterCandidate & c)
-    {
-        bool found = false;
-        forEachConditionalUnloadPassKi(trAct, c, [&](int, TilePoint) { found = true; });
-        return found;
-    }
-
-    inline bool isRepairOrSupportServiceKind(ServiceActionKind kind)
-    {
-        return kind == ServiceActionKind::SupportAll ||
-               kind == ServiceActionKind::SupportSingle ||
-               kind == ServiceActionKind::Repair;
-    }
-
-    inline bool isRepairOrSupportBundle(const ActionBundle & b)
-    {
-        const auto * comp = singleComponentOf(b);
-        return comp != nullptr && comp->kind == ComponentKind::Service &&
-               isRepairOrSupportServiceKind(comp->service.serviceKind);
-    }
-
-    inline bool isPureWaitCandidate(const MasterCandidate & c)
-    {
-        return !c.capture.has_value() &&
-               c.targetUnitId == NO_UNIT &&
-               !isTransportLoadBundle(c.source.bundle) &&
-               !isMultiOrSingleUnloadBundle(c.source.bundle) &&
-               !isRepairOrSupportBundle(c.source.bundle) &&
-               !isMissileLaunchBundle(c.source.bundle);
-    }
-
-    inline bool isInPlaceWaitCandidate(const MasterCandidate & c)
-    {
-        return c.destination == c.origin && isPureWaitCandidate(c);
-    }
-
-    inline bool tileInVec(const std::vector<TilePoint> & vec, TilePoint t)
-    {
-        return std::ranges::find(vec, t) != vec.end();
-    }
+    bool hasAnyConditionalUnload(const MasterActor & trAct, const MasterCandidate & c);
+    bool isRepairOrSupportServiceKind(ServiceActionKind kind);
+    bool isRepairOrSupportBundle(const ActionBundle & b);
+    bool isPureWaitCandidate(const MasterCandidate & c);
+    bool isInPlaceWaitCandidate(const MasterCandidate & c);
+    bool tileInVec(std::span<const TilePoint> vec, TilePoint t);
 
     struct TeamVectorHash
     {
@@ -319,45 +270,8 @@ namespace Coordinator
         auto operator<=>(const SlotPrioKey &) const = default;
     };
 
-    inline int openRefinementOccupantSlot(
-        const MasterAssignmentProblem & problem, std::span<const int> team, int skipSlot, TilePoint tile)
-    {
-        for (const auto & other : problem.actors())
-        {
-            const int s = other.canonicalSlot;
-            if (s == skipSlot || s < 0 || s >= static_cast<int>(team.size()))
-            {
-                continue;
-            }
-            const int idx = team[static_cast<std::size_t>(s)];
-            if (idx < 0 || idx >= static_cast<int>(other.candidates.size()))
-            {
-                continue;
-            }
-            const auto & oc = other.candidates[static_cast<std::size_t>(idx)];
-            if (isTransportLoadBundle(oc.source.bundle))
-            {
-                continue;
-            }
-            if (oc.destination == tile)
-            {
-                return s;
-            }
-            if (isTransportUnloadBundle(oc.source.bundle))
-            {
-                for (const auto & comp : oc.source.bundle.components)
-                {
-                    if (comp.kind == ComponentKind::Service &&
-                        comp.service.serviceKind == ServiceActionKind::Unload &&
-                        comp.service.unloadTile == tile)
-                    {
-                        return s;
-                    }
-                }
-            }
-        }
-        return NO_REPLY_PASS_ACTOR;
-    }
+    int openRefinementOccupantSlot(
+        const MasterAssignmentProblem & problem, std::span<const int> team, int skipSlot, TilePoint tile);
 
     struct CachedThreatEntry
     {
@@ -507,6 +421,12 @@ namespace Coordinator
         bool isStaticPartialCapAbandon(const MasterActor & act, const MasterCandidate & c) const;
         bool isNoopSameTurnUnload(int trKi, int passKi, TilePoint unloadTile);
         bool isDisallowedNoopCondUnload(const MasterActor & trAct, const MasterCandidate & c);
+        bool areConditionalUnloadPassengersLoaded(const MasterActor & trAct, const MasterCandidate & trCand,
+                                                  std::span<const int> team,
+                                                  int forbiddenPassSlot = NO_REPLY_PASS_ACTOR);
+        int occupantSlotInTeam(std::span<const int> team, TilePoint tile, int skipSlot,
+                               std::span<const std::uint8_t> lockedMask = {}) const;
+        int actorDefenseStars(int ki, TilePoint tile) const;
         bool isSupportServiceCandidateLegal(const std::vector<int> & team, int svcSlot) const;
         static TilePoint actorOriginOf(const MasterActor & a);
         TilePoint transportOriginByEngineId(std::int32_t engineUnitId) const;
@@ -535,6 +455,7 @@ namespace Coordinator
             const std::function<void(std::vector<int> &, std::size_t)> & applyItem,
             const std::function<bool(std::size_t, const std::vector<int> &, const UnifiedTeamScore &,
                                      ReplyPassEvaluation &&)> & onBetter);
+        bool runBatchFirstImprovement(std::vector<std::vector<int>> & batchTrials);
 
         void setBestTeam(std::span<const int> nextTeam);
         void setBestTeamSlot(int slot, int opt);
@@ -559,6 +480,38 @@ namespace Coordinator
         void initializeSearchGeometry();
 
         // unifiedteamsearch_descent.cpp
+        void pickBestRepairSiteOption(const MasterActor & member, int ki, const std::vector<int> & pool,
+                                      std::span<const TilePoint> actorEnemies,
+                                      const std::function<void(int)> & addOpt);
+        bool isInF1FiringBand(TilePoint dest, std::span<const TilePoint> f1Enemies, int uMinR, int uMaxR) const;
+        void addTopFrontOptionsForAnchor(const MasterActor & member, int ki, TilePoint anchor, int uMinR, int uMaxR,
+                                         const std::vector<int> & pool, const std::function<void(int)> & addOpt);
+        void addBestTransportTargetOption(const MasterActor & member, int ki, TilePoint tTarget,
+                                          const std::vector<int> & pool, const std::function<void(int)> & addOpt);
+        std::pair<int, int> addBestStealthRevealAndApproach(const MasterActor & member, int ki,
+                                                            const RememberedStealthEnemy & re,
+                                                            const std::vector<int> & pool,
+                                                            const std::function<void(int)> & addOpt);
+        void appendShortlistDirectAndStockOptions(const MasterActor & member, int slot,
+                                                  const std::function<void(int)> & addOpt);
+        PosRankTuple computeShortlistPosRank(const MasterActor & member, int ki, int opt, bool indirectActor,
+                                             bool hasDeadF0Enemies, bool isTransportActor,
+                                             TilePoint trWinningTarget, std::span<const TilePoint> actorEnemies,
+                                             std::span<const TilePoint> liveActorEnemies,
+                                             std::span<const TilePoint> stealthHunterBeliefTiles,
+                                             int uMinR, int uMaxR);
+        void sortShortlistPositionals(const MasterActor & member, int ki, std::vector<int> & list,
+                                      std::vector<PosRankTuple> * outRanks, bool indirectActor, bool hasDeadF0Enemies,
+                                      bool isTransportActor, TilePoint trWinningTarget,
+                                      std::span<const TilePoint> actorEnemies,
+                                      std::span<const TilePoint> liveActorEnemies,
+                                      std::span<const TilePoint> stealthHunterBeliefTiles, int uMinR, int uMaxR);
+        bool computeNeedsFuelReturn(int ki);
+        void appendShortlistStrategicAndFinalPositionals(const MasterActor & member, int ki, int currentOpt,
+                                                         std::span<const int> safePositionals,
+                                                         std::span<const int> exposedPositionals,
+                                                         std::span<const PosRankTuple> exposedRanks,
+                                                         const std::function<void(int)> & addOpt);
         std::vector<int> shortlistForActor(const MasterActor & member, int slot, int currentOpt);
         void appendRepairAndSupportOptions(const MasterActor & member, int ki,
                                            const std::vector<int> & safePositionals,
@@ -602,7 +555,16 @@ namespace Coordinator
         void runTransportChainPass();
         void runEmbarkVacateDockPass();
         void runFocusFireWavePass();
+        void runWallbreakReadyPass();
+        void runWallbreakBlockerSetPass(std::span<const std::int32_t> blockerSet);
+        void runWallbreakRoleSwapPass();
         void runWallbreakPass();
+        void polishSameTileWaitCandidates(bool allowUnloadAndMissile, bool testFireOrders);
+        void runSameTargetFireTileSwapPass();
+        void runPostPairConvergenceLoop();
+        void runRelayCapturePreservationPass();
+        void runOpenTilePositiveFirePolishPass();
+        void runFireOrderPolishPass();
         void runPostPairConvergenceAndPolish();
     };
 }

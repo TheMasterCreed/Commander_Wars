@@ -22,7 +22,6 @@
 #include "ai/coordinator/unifiedproduction.h"
 
 #ifdef COW_CREEDFISH_COACH
-#include <QJsonObject>
 #include "ai/coordinator/unifiedteamvalue.h"
 class GameMenue;
 #endif
@@ -107,6 +106,12 @@ private:
     bool ensureFactLayers();
     void buildFactLayers();
     void ensureTurnPlan();
+    struct TurnPlanWorkspace;
+    void recordPropertyDecisionTrace() const;
+    void ensureTurnLuckNonce();
+    void buildAssignmentActors(TurnPlanWorkspace & ws);
+    bool runBreakthroughCandidatePasses(TurnPlanWorkspace & ws);
+    void seedAndSolveUnifiedAssignment(TurnPlanWorkspace & ws);
     void buildTurnPlan();
     bool localSessionMenu() const;
     Unit* plannableUnit(const Coordinator::KnownUnit & known, bool changesHeadquartersRoute = false) const;
@@ -143,6 +148,11 @@ private:
     bool tryExecuteUnifiedCoBoarding();
     bool tryExecuteUnifiedUnitSpecialActions();
     void recordEndOfTurnFriendlies();
+    struct StealthUpdateWorkspace;
+    void collectStealthSnapshotUnits(StealthUpdateWorkspace & ws);
+    void propagateHiddenStealthMemories(StealthUpdateWorkspace & ws);
+    void inferOwnTurnAmbushMemories(StealthUpdateWorkspace & ws);
+    void inferThirdPartyFfaAmbushMemories(StealthUpdateWorkspace & ws);
     void updateStealthMemory(const Coordinator::BattlefieldKnowledge & knowledge);
     std::vector<Coordinator::RememberedStealthEnemy> rememberedStealthEnemies() const;
 
@@ -230,7 +240,8 @@ private:
     std::int64_t m_coPowerCheckNanos{0};
 #ifdef COW_CREEDFISH_COACH
     bool m_coachQuietMode{false};
-    QJsonObject m_lastCoachEvidence;
+    Coordinator::UnifiedTeamScore m_lastCoachBaselineScore;
+    Coordinator::UnifiedTeamScore m_lastCoachSelectedScore;
 #endif
 };
 
