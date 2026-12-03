@@ -86,7 +86,7 @@ namespace Coordinator
             for (qint32 idx = GameAnimationFactory::getAnimationCount() - 1; idx >= animBefore; --idx)
             {
                 if (GameAnimation * pAnim = GameAnimationFactory::getAnimation(idx))
-                    GameAnimationFactory::removeAnimation(pAnim, false);
+                    GameAnimationFactory::removeAnimation(pAnim, true);
             }
             const qint32 totalHealed = std::max<qint32>(0, probe->getHpRounded() - hpBefore);
             const qint32 bonus = probe->getRepairBonus(QPoint(OFF_MAP_PROBE_COORD, OFF_MAP_PROBE_COORD));
