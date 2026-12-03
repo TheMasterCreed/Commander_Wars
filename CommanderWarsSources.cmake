@@ -844,6 +844,7 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/coordinator/replystockcontext.h
     ${COW_ROOT_DIR}/ai/coordinator/damageoracle.h ${COW_ROOT_DIR}/ai/coordinator/damageoracle.cpp
     ${COW_ROOT_DIR}/ai/coordinator/decisiontrace.h ${COW_ROOT_DIR}/ai/coordinator/decisiontrace.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedthreadpool.h ${COW_ROOT_DIR}/ai/coordinator/unifiedthreadpool.cpp
     ${COW_ROOT_DIR}/ai/coordinator/bundlebuilder.h ${COW_ROOT_DIR}/ai/coordinator/bundlebuilder.cpp
     ${COW_ROOT_DIR}/ai/coordinator/capturedanger.h ${COW_ROOT_DIR}/ai/coordinator/capturedanger.cpp
     ${COW_ROOT_DIR}/ai/coordinator/capturedangerstream.h
@@ -853,7 +854,12 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.cpp
-    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_internal.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_descent.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_vacate.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_waves.cpp
     ${COW_ROOT_DIR}/ai/coordinator/capturedangerpricing.h
     ${COW_ROOT_DIR}/ai/coordinator/replypredictionmode.h
     ${COW_ROOT_DIR}/ai/coordinator/replyfacts.h

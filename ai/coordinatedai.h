@@ -23,9 +23,11 @@
 
 #ifdef COW_CREEDFISH_COACH
 #include <QJsonObject>
+#include "ai/coordinator/unifiedteamvalue.h"
 class GameMenue;
 #endif
 
+class QDataStream;
 class CoordinatedAi;
 using spCoordinatedAi = std::shared_ptr<CoordinatedAi>;
 
@@ -42,21 +44,11 @@ public:
     explicit CoordinatedAi(GameMap* pMap);
     ~CoordinatedAi() override = default;
 
+    qint32 getVersion() const override;
+    void serializeObject(QDataStream& pStream) const override;
+    void deserializeObject(QDataStream& pStream) override;
+
 #ifdef COW_CREEDFISH_COACH
-    struct CoachScoreSummary
-    {
-        bool valid{false};
-        qint32 terminalClass{0};
-        Coordinator::MilliFunds worstEconomicValue{0};
-        Coordinator::MilliFunds realizedMaterial{0};
-        Coordinator::MilliFunds postReplyStock{0};
-        Coordinator::MilliFunds forwardCoverage{0};
-        Coordinator::MilliFunds enemyDenial{0};
-        Coordinator::MilliFunds ownCaptureRisk{0};
-        Coordinator::MilliFunds factoryValue{0};
-        Coordinator::MilliFunds transportValue{0};
-        qint64 geodesicProgress{0};
-    };
     struct CoachOrder
     {
         qint32 executionRank{0};
@@ -66,8 +58,8 @@ public:
         QString unitTypeId;
         Coordinator::PlannedAction planned;
         bool isNoOpWait{false};
-        double combatActorHpAfter{-1.0};
-        double combatTargetHpAfter{-1.0};
+        std::optional<double> combatActorHpAfter;
+        std::optional<double> combatTargetHpAfter;
     };
     struct CoachPlanSnapshot
     {
@@ -78,8 +70,8 @@ public:
         qint32 capturePointsToCapture{0};
         qint32 funds{0};
         quint32 turnLuckNonce{0};
-        CoachScoreSummary baseline;
-        CoachScoreSummary selected;
+        Coordinator::UnifiedTeamScore baseline;
+        Coordinator::UnifiedTeamScore selected;
         std::vector<CoachOrder> orders;
         Coordinator::ProductionPlan productionPlan;
         std::vector<Coordinator::TilePoint> openProductionSites;
@@ -108,7 +100,10 @@ public slots:
 
 private:
     static constexpr qint32 UNBUILT_DAY = -1;
+    static constexpr qint32 COORDINATED_SERIALIZE_VERSION = 11;
+    static constexpr qint32 DEFAULT_STEALTH_DAILY_FUEL = 1;
 
+    void resetTurnPlanState();
     bool ensureFactLayers();
     void buildFactLayers();
     void ensureTurnPlan();
@@ -135,8 +130,6 @@ private:
                     spQmlVectorUnit & pEnemyUnits, spQmlVectorBuilding & pEnemyBuildings) override;
     void invalidateSelectedTeam(qint32 actionIndex,qint32 unit,const QString &reason,bool &replanAllowed);
     bool performPlannedAction(qint32 actionIndex, bool & replanAllowed);
-    void failPlannedAction(qint32 actionIndex);
-    bool replanFailedAction(qint32 actionIndex);
     void recordCaptureDecisions(const Coordinator::AssignmentInput & input);
     const Coordinator::AssignmentResult::Selection* selectionForAction(
         qint32 actionIndex) const;
@@ -149,8 +142,6 @@ private:
     bool tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash);
     bool tryExecuteUnifiedCoBoarding();
     bool tryExecuteUnifiedUnitSpecialActions();
-    spGameAction maybeUpgradeMoveToJoinOrStealth(const Coordinator::PlannedAction & planned,
-                                                const spGameAction & baseAction) const;
     void recordEndOfTurnFriendlies();
     void updateStealthMemory(const Coordinator::BattlefieldKnowledge & knowledge);
     std::vector<Coordinator::RememberedStealthEnemy> rememberedStealthEnemies() const;
@@ -186,7 +177,7 @@ private:
         qint32 movementPoints{0};
         qint32 unitType{0};
         Coordinator::MilliFunds cost{0};
-        qint32 stealthDailyFuel{1};
+        qint32 stealthDailyFuel{DEFAULT_STEALTH_DAILY_FUEL};
         std::vector<Coordinator::TilePoint> beliefTiles;
     };
     std::map<qint32, StealthMemoryEntry> m_stealthMemory;
@@ -203,8 +194,8 @@ private:
     Coordinator::PropertyStockField m_propertyStock;
     Coordinator::AssignmentResult m_assignment;
     std::size_t m_executionCursor{0};
-    enum class TeamSelection { Ordinary, Ranked, FundedClear, StockProgress, FactoryProgram, OpenTactical };
-    TeamSelection m_teamSelection{TeamSelection::Ordinary};
+    enum class TurnPlanState : std::uint8_t { Unbuilt, UnifiedReady };
+    TurnPlanState m_teamSelection{TurnPlanState::Unbuilt};
     struct ExpectedFireResult
     {
         qint32 shooter, target;
@@ -229,7 +220,7 @@ private:
     qint32 m_coBoardCheckedDay{UNBUILT_DAY};
     qint32 m_unifiedProductionDay{UNBUILT_DAY};
     qint32 m_unifiedProductionFunds{0};
-    std::size_t m_unifiedOpenSiteCount{0};
+    std::vector<Coordinator::TilePoint> m_unifiedOpenSites;
     std::vector<Coordinator::ProductionBuildOrder> m_unifiedBuildQueue;
     std::size_t m_unifiedBuildCursor{0};
     std::unique_ptr<Coordinator::DecisionTrace> m_decisionTrace;

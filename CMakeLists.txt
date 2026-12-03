@@ -359,9 +359,14 @@ if (BUILD_TESTING)
         ai/coordinator/sequentialpackingcertificate.cpp
         ai/coordinator/replypass.cpp
         ai/coordinator/propertystockpricing.cpp
+        ai/coordinator/decisiontrace.cpp
+        ai/coordinator/unifiedthreadpool.cpp
         ai/coordinator/unifiedproduction.cpp
         ai/coordinator/unifiedteamvalue.cpp
         ai/coordinator/unifiedteamsearch.cpp
+        ai/coordinator/unifiedteamsearch_descent.cpp
+        ai/coordinator/unifiedteamsearch_vacate.cpp
+        ai/coordinator/unifiedteamsearch_waves.cpp
         ai/coordinator/masterplanhandoff.cpp
         ai/coordinator/masterassignmentproblem.cpp
         ai/coordinator/masterassignmentfuture.cpp

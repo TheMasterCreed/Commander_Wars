@@ -2,8 +2,10 @@
 
 #include "ai/coordinator/creedfishcoach.h"
 
+#include <QDebug>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
@@ -66,7 +68,6 @@ namespace Coordinator
         static constexpr qint32 COACH_OVERLAY_PRIORITY = 50;
         static constexpr qint32 COACH_HUD_PRIORITY = 900;
         static constexpr double COACH_MILLI_PER_K = 1'000'000.0;
-        static constexpr double COACH_HP_FULL = 10.0;
         static constexpr double COACH_HP_EPS = 0.01;
         static constexpr double COACH_HUD_MIN_MARGIN = 40.0;
         static constexpr double COACH_FONT_SCALE_SMALL = 0.75;
@@ -77,54 +78,17 @@ namespace Coordinator
             return QStringLiteral("%1$%2k").arg(k >= 0.0 ? QStringLiteral("+") : QStringLiteral("")).arg(k, 0, 'f', 1);
         }
 
-        enum class SeatCoachMode : std::uint8_t
+        const char* terminalClassLabel(TerminalClass tc)
         {
-            SeatOff = 0,
-            Full = 1,
-            TopAndFactories = 2,
-            BlindLog = 3,
-        };
-
-        struct CoachInstanceSeatState
-        {
-            std::map<qint32, SeatCoachMode> seatModes;
-            std::uint64_t offBannerGeneration{0};
-        };
-
-        // Kept in .cpp to avoid header/PCH churn while preserving per-instance seat state.
-        std::map<const CreedfishCoach*, CoachInstanceSeatState> g_coachSeatStates;
-
-        SeatCoachMode seatModeFor(const CreedfishCoach* self, qint32 playerId)
-        {
-            const auto it = g_coachSeatStates.find(self);
-            if (it == g_coachSeatStates.end())
-                return SeatCoachMode::SeatOff;
-            const auto sit = it->second.seatModes.find(playerId);
-            return sit != it->second.seatModes.end() ? sit->second : SeatCoachMode::SeatOff;
-        }
-
-        const char* seatModeLabel(SeatCoachMode mode)
-        {
-            switch (mode)
+            switch (tc)
             {
-                case SeatCoachMode::Full:
-                    return "FULL";
-                case SeatCoachMode::TopAndFactories:
-                    return "TOP+FAC";
-                case SeatCoachMode::BlindLog:
-                    return "BLIND LOG";
-                case SeatCoachMode::SeatOff:
-                    return "SEAT OFF";
+                case TerminalClass::ForcedWin:
+                    return "WIN";
+                case TerminalClass::ForcedLoss:
+                    return "LOSS";
+                case TerminalClass::Unresolved:
+                    break;
             }
-            return "SEAT OFF";
-        }
-
-        const char* terminalClassLabel(qint32 tc)
-        {
-            if (tc > 0)
-                return "WIN";
-            if (tc < 0)
-                return "LOSS";
             return "OPEN";
         }
 
@@ -250,11 +214,7 @@ namespace Coordinator
         {
             if (pAdvisor == nullptr || pMenu == nullptr || pPlayer == nullptr)
                 return {};
-            // Defer factory build planning until all plannable unit moves are completed.
-            CoordinatedAi::CoachPlanSnapshot snap = pAdvisor->computeCoachSnapshot(pMenu, pPlayer, false);
-            if (snap.valid && !hasRemainingUnitMoves(snap))
-                snap = pAdvisor->computeCoachSnapshot(pMenu, pPlayer, true);
-            return snap;
+            return pAdvisor->computeCoachSnapshot(pMenu, pPlayer, true);
         }
 
         bool tryRebindPlannedOrderToUnit(
@@ -263,9 +223,13 @@ namespace Coordinator
         {
             if (pMap == nullptr || pPlayer == nullptr || pAdvisor == nullptr || pMenu == nullptr ||
                 pNewUnit == nullptr || pNewUnit->getHasMoved() || pNewUnit->getCapturePoints() > 0 ||
+                pNewUnit->getLoadedUnitCount() > 0 ||
                 !origPlanned.unloadSteps.empty() || origPlanned.cargoSlot >= 0 ||
                 origPlanned.actionId == QLatin1String(CoreAI::ACTION_LOAD) ||
                 origPlanned.actionId == QLatin1String(CoreAI::ACTION_JOIN))
+                return false;
+            const GameRules* pRules = pMap->getGameRules();
+            if (pRules != nullptr && pRules->getFogMode() != GameEnums::Fog_Off)
                 return false;
             UnitPathFindingSystem pfs(pMap, pNewUnit, pPlayer);
             pfs.explore();
@@ -280,10 +244,12 @@ namespace Coordinator
             outRebound.path.reserve(rawPath.size());
             for (std::size_t i = rawPath.size(); i > 0; --i)
                 outRebound.path.push_back({rawPath[i - 1].x(), rawPath[i - 1].y()});
+            if (pNewUnit->getMaxFuel() > 0 && pfs.getCosts(rawPath) > pNewUnit->getFuel())
+                return false;
             return pAdvisor->buildCoachActionForOrder(pMenu, pPlayer, outRebound).get() != nullptr;
         }
 
-        MilliFunds newlyRevealedEnemyCapital(GameMap* pMap, Player* pPlayer,
+        MilliFunds fowVisibilityCapitalDelta(GameMap* pMap, Player* pPlayer,
                                              const CoachBoardLedger & before,
                                              const CoachBoardLedger & after)
         {
@@ -293,19 +259,50 @@ namespace Coordinator
             seenBefore.reserve(before.units.size());
             for (const auto & u : before.units)
                 seenBefore.insert(u.uniqueId);
-            MilliFunds revealed = 0;
+            std::unordered_set<qint32> seenAfter;
+            seenAfter.reserve(after.units.size());
+            for (const auto & u : after.units)
+                seenAfter.insert(u.uniqueId);
+
+            MilliFunds delta = 0;
             for (const auto & u : after.units)
             {
                 if (seenBefore.contains(u.uniqueId))
                     continue;
                 Player* pOwner = pMap->getPlayer(u.ownerId);
                 if (pOwner != nullptr && pPlayer->isEnemy(pOwner))
-                {
-                    revealed += static_cast<MilliFunds>(std::llround(
-                        static_cast<double>(u.cost) * (u.hp / COACH_HP_FULL)));
-                }
+                    delta += DEFAULT_CAPITAL_POLICY.bookValue(u.cost, u.hpSteps);
             }
-            return revealed;
+            for (const auto & u : before.units)
+            {
+                if (seenAfter.contains(u.uniqueId))
+                    continue;
+                Player* pOwner = pMap->getPlayer(u.ownerId);
+                if (pOwner == nullptr || !pPlayer->isEnemy(pOwner))
+                    continue;
+                Unit* pLive = pMap->getUnit(u.uniqueId);
+                if (pLive != nullptr && pLive->getHpRounded() > 0)
+                    delta -= DEFAULT_CAPITAL_POLICY.bookValue(u.cost, u.hpSteps);
+            }
+            return delta;
+        }
+
+        MilliFunds computeSideNetIncomeMilli(GameMap* pMap, Player* pPlayer, bool rivalEconomyHidden)
+        {
+            if (pMap == nullptr || pPlayer == nullptr)
+                return 0;
+            MilliFunds total = 0;
+            for (qint32 pi = 0; pi < pMap->getPlayerCount(); ++pi)
+            {
+                Player* pOther = pMap->getPlayer(pi);
+                if (pOther == nullptr || pOther->getIsDefeated())
+                    continue;
+                if (pOther == pPlayer || pPlayer->isAlly(pOther))
+                    total += toMilliFunds(pOther->calcIncome());
+                else if (!rivalEconomyHidden && pPlayer->isEnemy(pOther))
+                    total -= toMilliFunds(pOther->calcIncome());
+            }
+            return total;
         }
     }
 
@@ -317,8 +314,14 @@ namespace Coordinator
 
     CreedfishCoach::~CreedfishCoach()
     {
-        g_coachSeatStates.erase(this);
+        m_aliveFlag.reset();
         detachVisuals();
+    }
+
+    CreedfishCoach::SeatCoachMode CreedfishCoach::seatModeFor(qint32 playerId) const
+    {
+        const auto it = m_seatModes.find(playerId);
+        return it != m_seatModes.end() ? it->second : SeatCoachMode::SeatOff;
     }
 
     bool CreedfishCoach::isAllowed() const
@@ -365,6 +368,7 @@ namespace Coordinator
         const bool rivalEconomyHidden = pLiveRules != nullptr &&
             pLiveRules->getFogMode() != GameEnums::Fog_Off &&
             pLiveRules->getFogMode() != GameEnums::Fog_OfMist;
+        ledger.rivalEconomyHidden = rivalEconomyHidden;
         for (qint32 pi = 0; pi < m_pMap->getPlayerCount(); ++pi)
         {
             Player* pOther = m_pMap->getPlayer(pi);
@@ -375,6 +379,42 @@ namespace Coordinator
             else if (!rivalEconomyHidden && pPlayer->isEnemy(pOther))
                 ledger.enemyFundsMilli += toMilliFunds(std::max<qint32>(0, pOther->getFunds()));
         }
+
+        auto appendUnitAndCargo = [&](auto & self, Unit* pUnit, TilePoint hostTile,
+                                      bool inTransport, qint32 carrierId) -> void {
+            if (pUnit == nullptr || pUnit->getHpRounded() <= 0)
+                return;
+            const qint32 ownerId = pUnit->getOwner() != nullptr ? pUnit->getOwner()->getPlayerID() : NO_OWNER;
+            const MilliFunds cost = toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
+            const qint32 hpSteps = std::clamp<qint32>(pUnit->getHpRounded(), 0, UNIT_HP_STEPS);
+            const double hp = std::max(0.0, static_cast<double>(pUnit->getHp()));
+            const MilliFunds cap = DEFAULT_CAPITAL_POLICY.bookValue(cost, hpSteps);
+            ledger.units.push_back({
+                pUnit->getUniqueID(), ownerId, pUnit->getUnitID(), hostTile, hp, hpSteps, cost,
+                inTransport, carrierId
+            });
+            const bool isOwnSide = pUnit->getOwner() != nullptr &&
+                (ownerId == ledger.playerId || pPlayer->isAlly(pUnit->getOwner()));
+            const bool isEnemySide = pUnit->getOwner() != nullptr && pPlayer->isEnemy(pUnit->getOwner());
+            if (isOwnSide)
+            {
+                ledger.ownUnitCapital += cap;
+                ++ledger.ownUnitCount;
+            }
+            else if (isEnemySide)
+            {
+                ledger.enemyUnitCapital += cap;
+                ++ledger.enemyUnitCount;
+            }
+            if (isOwnSide || !rivalEconomyHidden)
+            {
+                const qint32 loadedCount = pUnit->getLoadedUnitCount();
+                for (qint32 ci = 0; ci < loadedCount; ++ci)
+                {
+                    self(self, pUnit->getLoadedUnit(ci), hostTile, true, pUnit->getUniqueID());
+                }
+            }
+        };
 
         const qint32 w = m_pMap->getMapWidth();
         const qint32 h = m_pMap->getMapHeight();
@@ -387,24 +427,7 @@ namespace Coordinator
                     continue;
                 if (Unit* pUnit = pTerrain->getUnit(); pUnit != nullptr && !pUnit->isStealthed(pPlayer))
                 {
-                    const qint32 ownerId = pUnit->getOwner() != nullptr ? pUnit->getOwner()->getPlayerID() : NO_OWNER;
-                    const MilliFunds cost = toMilliFunds(pUnit->getUnitCosts());
-                    const double hp = std::max(0.0, static_cast<double>(pUnit->getHp()));
-                    const MilliFunds cap = static_cast<MilliFunds>(std::llround(
-                        static_cast<double>(cost) * (hp / COACH_HP_FULL)));
-                    ledger.units.push_back({
-                        pUnit->getUniqueID(), ownerId, pUnit->getUnitID(), {x, y}, hp, cost
-                    });
-                    if (pUnit->getOwner() != nullptr && (ownerId == ledger.playerId || pPlayer->isAlly(pUnit->getOwner())))
-                    {
-                        ledger.ownUnitCapital += cap;
-                        ++ledger.ownUnitCount;
-                    }
-                    else if (pUnit->getOwner() != nullptr && pPlayer->isEnemy(pUnit->getOwner()))
-                    {
-                        ledger.enemyUnitCapital += cap;
-                        ++ledger.enemyUnitCount;
-                    }
+                    appendUnitAndCargo(appendUnitAndCargo, pUnit, {x, y}, false, NO_UNIT);
                 }
                 if (Building* pBuilding = pTerrain->getBuilding();
                     pBuilding != nullptr && pBuilding->getX() == x && pBuilding->getY() == y &&
@@ -414,14 +437,10 @@ namespace Coordinator
                     Unit* pOccupant = pTerrain->getUnit();
                     const qint32 capPts = (pOccupant != nullptr && !pOccupant->isStealthed(pPlayer))
                         ? pOccupant->getCapturePoints() : 0;
-                    const bool isStrategic = (pBuilding->getOffensiveBonus() > 0 ||
-                                              pBuilding->getDefensiveBonus() > 0 ||
-                                              pBuilding->getVisionBonus() > 0 ||
-                                              !pBuilding->getActionList().isEmpty());
                     ledger.buildings.push_back({
                         {x, y}, ownerId, capPts,
                         pBuilding->isProductionBuilding(), pBuilding->isHq(),
-                        isStrategic, pBuilding->getBuildingID()
+                        isStrategicBuilding(pBuilding), pBuilding->getBuildingID()
                     });
                     if (pBuilding->getOwner() != nullptr && (ownerId == ledger.playerId || pPlayer->isAlly(pBuilding->getOwner())))
                         ++ledger.ownPropertyCount;
@@ -430,12 +449,29 @@ namespace Coordinator
                 }
             }
         }
+        ledger.netVisibleUnitCapital = ledger.ownUnitCapital - ledger.enemyUnitCapital;
         ledger.netBalanceSheetE = (ledger.ownFundsMilli + ledger.ownUnitCapital) -
             (ledger.enemyFundsMilli + ledger.enemyUnitCapital);
         return ledger;
     }
 
-    void CreedfishCoach::onPreAction(const spGameAction & pAction)
+        const char* CreedfishCoach::seatModeLabel(SeatCoachMode mode)
+        {
+            switch (mode)
+            {
+                case SeatCoachMode::Full:
+                    return "FULL";
+                case SeatCoachMode::TopAndFactories:
+                    return "TOP+FAC";
+                case SeatCoachMode::BlindLog:
+                    return "BLIND LOG";
+                case SeatCoachMode::SeatOff:
+                    return "SEAT OFF";
+            }
+            return "SEAT OFF";
+        }
+
+        void CreedfishCoach::onPreAction(const spGameAction & pAction)
     {
         m_pendingAction.reset();
         if (!isCurrentHumanTurn() || pAction.get() == nullptr)
@@ -444,7 +480,8 @@ namespace Coordinator
             return;
         }
         Player* pCur = m_pMap->getCurrentPlayer();
-        if (pCur == nullptr || seatModeFor(this, pCur->getPlayerID()) == SeatCoachMode::SeatOff)
+        const SeatCoachMode curMode = pCur != nullptr ? seatModeFor(pCur->getPlayerID()) : SeatCoachMode::SeatOff;
+        if (pCur == nullptr || curMode == SeatCoachMode::SeatOff)
         {
             if (m_pHudBox.get() != nullptr)
                 m_pHudBox->setVisible(false);
@@ -477,40 +514,81 @@ namespace Coordinator
         pending.wasStepExecuted = m_stepExecuting;
         m_stepExecuting = false;
         pending.beforeLedger = captureBoardLedger(pCur);
+        if (actionId == CoreAI::ACTION_BUILD_UNITS && m_currentPlan.valid && !m_currentPlan.productionValid &&
+            m_currentPlan.day == pending.day && m_currentPlan.playerId == pending.playerId)
+        {
+            const auto prodSnap = advisorFor(pending.playerId)->computeCoachSnapshot(m_pMenu, pCur, true);
+            m_currentPlan.productionValid = prodSnap.productionValid;
+            m_currentPlan.openProductionSites = prodSnap.openProductionSites;
+            m_currentPlan.productionPlan = prodSnap.productionPlan;
+            m_currentPlan.nextTurnIncome = prodSnap.nextTurnIncome;
+        }
         if (m_currentPlan.valid &&
             m_currentPlan.day == pending.day &&
             m_currentPlan.playerId == pending.playerId)
         {
             pending.prePlan = m_currentPlan;
+            const bool isFieldTargetAct =
+                pending.actionId == CoreAI::ACTION_FIRE ||
+                pending.actionId == CoreAI::ACTION_MISSILE ||
+                pending.actionId == CoreAI::ACTION_SUPPORTSINGLE_REPAIR ||
+                pending.actionId == CoreAI::ACTION_SUPPORTSINGLE_FREEREPAIR ||
+                pending.actionId == CoreAI::ACTION_SUPPORTSINGLE_SUPPLY ||
+                pending.actionId == CoreAI::ACTION_EXPLODE;
+            if (isFieldTargetAct)
+            {
+                pAction->startReading();
+                const qint32 tx = pAction->readDataInt32();
+                const qint32 ty = pAction->readDataInt32();
+                pAction->startReading();
+                if (m_pMap->onMap(tx, ty))
+                    pending.fireOrServiceTarget = {tx, ty};
+            }
+            else if (pending.actionId == CoreAI::ACTION_UNLOAD)
+            {
+                Unit* pTrans = pAction->getTargetUnit();
+                const qint32 maxSteps = pTrans != nullptr ? std::max<qint32>(0, pTrans->getLoadedUnitCount()) : 0;
+                pAction->startReading();
+                for (qint32 si = 0; si < maxSteps; ++si)
+                {
+                    const QString slotStr = pAction->readDataString();
+                    bool ok = false;
+                    const qint32 slotIdx = slotStr.toInt(&ok);
+                    if (!ok || slotIdx < 0)
+                        break;
+                    const qint32 ux = pAction->readDataInt32();
+                    const qint32 uy = pAction->readDataInt32();
+                    if (!m_pMap->onMap(ux, uy))
+                        break;
+                    const qint32 cid = (pTrans != nullptr && slotIdx < pTrans->getLoadedUnitCount() &&
+                                        pTrans->getLoadedUnit(slotIdx) != nullptr)
+                        ? pTrans->getLoadedUnit(slotIdx)->getUniqueID() : NO_UNIT;
+                    pending.unloadSteps.push_back(PlannedUnloadStep{slotIdx, TilePoint{ux, uy}, cid});
+                }
+                pAction->startReading();
+            }
+
             if (!pending.wasStepExecuted)
             {
                 Unit* pTargetUnit = pAction->getTargetUnit();
-                TilePoint humanFireTarget = INVALID_TILE;
-                if (pending.actionId == CoreAI::ACTION_FIRE)
+                if (pending.actionId == CoreAI::ACTION_FIRE && curMode != SeatCoachMode::BlindLog &&
+                    pTargetUnit != nullptr && m_currentPlan.turnLuckNonce != 0 &&
+                    pending.fireOrServiceTarget != INVALID_TILE)
                 {
-                    pAction->startReading();
-                    const qint32 fireTx = pAction->readDataInt32();
-                    const qint32 fireTy = pAction->readDataInt32();
-                    pAction->startReading();
-                    if (m_pMap->onMap(fireTx, fireTy))
-                        humanFireTarget = {fireTx, fireTy};
-                    if (pTargetUnit != nullptr && m_currentPlan.turnLuckNonce != 0 && humanFireTarget != INVALID_TILE)
+                    if (Terrain* pDefTerrain = m_pMap->getTerrain(pending.fireOrServiceTarget.x,
+                                                                  pending.fireOrServiceTarget.y);
+                        pDefTerrain != nullptr && pDefTerrain->getUnit() != nullptr)
                     {
-                        if (Terrain* pDefTerrain = m_pMap->getTerrain(humanFireTarget.x, humanFireTarget.y);
-                            pDefTerrain != nullptr && pDefTerrain->getUnit() != nullptr)
-                        {
-                            // Match manual Coach-enabled attack seed to Creedfish's DamageOracle peeked seed.
-                            const quint32 shotSeed = computePeekedShotSeed(
-                                m_currentPlan.turnLuckNonce, pTargetUnit->getUniqueID(),
-                                pending.dest, humanFireTarget,
-                                pTargetUnit->getHp(), pDefTerrain->getUnit()->getHp());
-                            pAction->setSeed(shotSeed);
-                        }
+                        const quint32 shotSeed = computePeekedShotSeed(
+                            m_currentPlan.turnLuckNonce, pTargetUnit->getUniqueID(),
+                            pending.dest, pending.fireOrServiceTarget,
+                            pTargetUnit->getHp(), pDefTerrain->getUnit()->getHp());
+                        pAction->setSeed(shotSeed);
                     }
                 }
                 TilePoint cfDest = INVALID_TILE;
                 QString cfActionId;
-                std::vector<TilePoint> cfDropTiles;
+                std::vector<PlannedUnloadStep> cfUnloadSteps;
                 bool actionMatchesCf = false;
                 if (pTargetUnit != nullptr)
                 {
@@ -520,12 +598,14 @@ namespace Coordinator
                         {
                             cfDest = ord.planned.destination;
                             cfActionId = ord.planned.actionId;
-                            for (const auto & step : ord.planned.unloadSteps)
-                                cfDropTiles.push_back(step.unloadTile);
-                            actionMatchesCf = (cfDest == pending.dest && cfActionId == pending.actionId &&
-                                               (pending.actionId != CoreAI::ACTION_FIRE ||
-                                                humanFireTarget == INVALID_TILE ||
-                                                ord.planned.target == humanFireTarget));
+                            cfUnloadSteps = ord.planned.unloadSteps;
+                            if (cfActionId == CoreAI::ACTION_UNLOAD && cfUnloadSteps.empty() &&
+                                ord.planned.target != INVALID_TILE)
+                            {
+                                cfUnloadSteps.push_back(PlannedUnloadStep{
+                                    ord.planned.cargoSlot, ord.planned.target, ord.planned.targetUnitId});
+                            }
+                            actionMatchesCf = matchesCurrentPlan(pending, QString{});
                             break;
                         }
                     }
@@ -551,13 +631,13 @@ namespace Coordinator
                         {
                             pending.cfRoleFootprint = computeFootprintDiagnostics(
                                 m_pMap, pCur, pTargetUnit, cfDest, cfActionId,
-                                m_currentPlan.capturePointsToCapture, cfDropTiles,
-                                pending.beforeLedger, pending.frontClusters);
+                                m_currentPlan.capturePointsToCapture, cfUnloadSteps,
+                                pending.beforeLedger);
                         }
                         pending.humanRoleFootprint = computeFootprintDiagnostics(
                             m_pMap, pCur, pTargetUnit, pending.dest, pending.actionId,
-                            m_currentPlan.capturePointsToCapture, {},
-                            pending.beforeLedger, pending.frontClusters);
+                            m_currentPlan.capturePointsToCapture, pending.unloadSteps,
+                            pending.beforeLedger);
                     }
                 }
             }
@@ -566,15 +646,14 @@ namespace Coordinator
     }
 
     bool CreedfishCoach::matchesCurrentPlan(const PendingHumanAction & act,
-                                            const QString & builtUnitIdAfter,
-                                            TilePoint firedTargetAfter) const
+                                            const QString & builtUnitIdAfter) const
     {
         if (act.wasStepExecuted || !act.prePlan.valid)
             return true;
         if (act.actionId == CoreAI::ACTION_BUILD_UNITS)
         {
             if (!act.prePlan.productionValid)
-                return true;
+                return false;
             for (const auto & ord : act.prePlan.productionPlan.orders)
             {
                 if (ord.tile == act.origin && ord.unitId == builtUnitIdAfter)
@@ -594,13 +673,37 @@ namespace Coordinator
         {
             if (ord.engineUnitId != act.actorUnitId && ord.origin != act.origin)
                 continue;
-            if (ord.planned.destination == act.dest && ord.planned.actionId == act.actionId)
+            if (ord.planned.destination != act.dest || ord.planned.actionId != act.actionId)
+                return false;
+            if (act.actionId == CoreAI::ACTION_FIRE ||
+                act.actionId == CoreAI::ACTION_MISSILE ||
+                act.actionId == CoreAI::ACTION_SUPPORTSINGLE_REPAIR ||
+                act.actionId == CoreAI::ACTION_SUPPORTSINGLE_FREEREPAIR ||
+                act.actionId == CoreAI::ACTION_SUPPORTSINGLE_SUPPLY ||
+                act.actionId == CoreAI::ACTION_EXPLODE)
             {
-                if (act.actionId != CoreAI::ACTION_FIRE || firedTargetAfter == INVALID_TILE ||
-                    ord.planned.target == firedTargetAfter)
-                    return true;
+                return act.fireOrServiceTarget == INVALID_TILE || ord.planned.target == act.fireOrServiceTarget;
             }
-            return false;
+            if (act.actionId == CoreAI::ACTION_UNLOAD && !act.unloadSteps.empty())
+            {
+                std::vector<PlannedUnloadStep> cfSteps = ord.planned.unloadSteps;
+                if (cfSteps.empty() && ord.planned.target != INVALID_TILE)
+                {
+                    cfSteps.push_back(PlannedUnloadStep{
+                        ord.planned.cargoSlot, ord.planned.target, ord.planned.targetUnitId});
+                }
+                if (cfSteps.size() != act.unloadSteps.size())
+                    return false;
+                for (const PlannedUnloadStep & step : act.unloadSteps)
+                {
+                    const bool found = std::ranges::any_of(cfSteps, [&](const PlannedUnloadStep & c) {
+                        return c.unloadTile == step.unloadTile && c.cargoSlot == step.cargoSlot;
+                    });
+                    if (!found)
+                        return false;
+                }
+            }
+            return true;
         }
         return false;
     }
@@ -657,7 +760,7 @@ namespace Coordinator
                     }
                 }
             }
-            bool matched = matchesCurrentPlan(*resolvedPending, builtUnitIdAfter, firedTargetAfter);
+            bool matched = matchesCurrentPlan(*resolvedPending, builtUnitIdAfter);
             qint32 swappedFulfilledPeerUnitId = NO_UNIT;
             qint32 swappedTargetPeerUnitId = NO_UNIT;
             PlannedAction swappedPeerPlanned;
@@ -680,25 +783,33 @@ namespace Coordinator
                     else if (ord.planned.destination == resolvedPending->dest &&
                              ord.planned.actionId == resolvedPending->actionId &&
                              (resolvedPending->actionId != CoreAI::ACTION_FIRE ||
-                              firedTargetAfter == INVALID_TILE ||
-                              ord.planned.target == firedTargetAfter))
+                              resolvedPending->fireOrServiceTarget == INVALID_TILE ||
+                              ord.planned.target == resolvedPending->fireOrServiceTarget))
                         pPeerOrd = &ord;
                 }
                 if (!actorHadPartialCap && pSelfOrd != nullptr && pPeerOrd != nullptr &&
                     pSelfOrd->unitTypeId == pPeerOrd->unitTypeId)
                 {
-                    double preSelfHp = COACH_HP_FULL;
+                    qint32 preSelfRounded = UNIT_HP_STEPS;
                     for (const auto & preU : resolvedPending->beforeLedger.units)
                     {
                         if (preU.uniqueId == resolvedPending->actorUnitId)
                         {
-                            preSelfHp = preU.hp;
+                            preSelfRounded = preU.hpSteps;
                             break;
                         }
                     }
+                    Unit* pSelfUnit = m_pMap->getUnit(resolvedPending->actorUnitId);
                     Unit* pPeerUnit = m_pMap->getUnit(pPeerOrd->engineUnitId);
-                    const qint32 preSelfRounded = static_cast<qint32>(std::ceil(preSelfHp - COACH_HP_EPS));
-                    if (pPeerUnit != nullptr && pPeerUnit->getHpRounded() == preSelfRounded &&
+                    const bool sameUnitState = pPeerUnit != nullptr && pSelfUnit != nullptr &&
+                        pPeerUnit->getHpRounded() == preSelfRounded &&
+                        pPeerUnit->getLoadedUnitCount() == 0 && pSelfUnit->getLoadedUnitCount() == 0 &&
+                        pPeerUnit->getAmmo1() == pSelfUnit->getAmmo1() &&
+                        pPeerUnit->getAmmo2() == pSelfUnit->getAmmo2() &&
+                        pPeerUnit->getFuel() == pSelfUnit->getFuel() &&
+                        pPeerUnit->getUnitRank() == pSelfUnit->getUnitRank() &&
+                        pPeerUnit->getHidden() == pSelfUnit->getHidden();
+                    if (sameUnitState &&
                         tryRebindPlannedOrderToUnit(
                             m_pMap, pCur, advisorFor(pCur->getPlayerID()), m_pMenu,
                             pPeerUnit, pSelfOrd->planned, swappedPeerPlanned))
@@ -714,11 +825,11 @@ namespace Coordinator
                 std::vector<qint32> droppedIds;
                 for (const auto & postU : afterLedger.units)
                 {
-                    if (postU.ownerId != resolvedPending->playerId)
+                    if (postU.ownerId != resolvedPending->playerId || postU.inTransport)
                         continue;
-                    const bool existedBefore = std::ranges::any_of(resolvedPending->beforeLedger.units,
-                        [&](const auto & preU) { return preU.uniqueId == postU.uniqueId; });
-                    if (!existedBefore)
+                    const bool wasInTransportBefore = std::ranges::any_of(resolvedPending->beforeLedger.units,
+                        [&](const auto & preU) { return preU.uniqueId == postU.uniqueId && preU.inTransport; });
+                    if (wasInTransportBefore)
                         droppedIds.push_back(postU.uniqueId);
                 }
                 enrichUnloadDropDiagnostics(m_pMap, pActingPlayer, droppedIds, afterLedger,
@@ -741,21 +852,20 @@ namespace Coordinator
             if (resolvedPending->actionId == CoreAI::ACTION_NEXT_PLAYER)
             {
                 if (!matched && resolvedPending->prePlan.valid)
-                    emitCorrectionRecord(*resolvedPending, afterLedger, builtUnitIdAfter, firedTargetAfter, nullptr);
+                    emitCorrectionRecord(*resolvedPending, afterLedger, builtUnitIdAfter, nullptr);
                 if (resolvedPending->prePlan.valid)
                 {
-                    const auto & endForecast = resolvedPending->prePlan.baseline.valid
-                        ? resolvedPending->prePlan.baseline
-                        : resolvedPending->prePlan.selected;
+                    const auto & endForecast = resolvedPending->prePlan.selected.valid
+                        ? resolvedPending->prePlan.selected
+                        : resolvedPending->prePlan.baseline;
                     PendingHindsight hs;
                     hs.day = resolvedPending->day;
                     hs.playerId = resolvedPending->playerId;
                     hs.humanOverrideCount = m_turnOverrideCount[resolvedPending->playerId];
                     hs.endOfTurnLedger = resolvedPending->beforeLedger;
                     hs.endOfTurnForecast = endForecast;
-                    hs.endOfTurnProdValue = resolvedPending->prePlan.productionValid
-                        ? resolvedPending->prePlan.productionPlan.totalValue
-                        : 0;
+                    hs.expectedNetIncomeNextTurn = computeSideNetIncomeMilli(
+                        m_pMap, pActingPlayer, resolvedPending->beforeLedger.rivalEconomyHidden);
                     m_pendingHindsight[resolvedPending->playerId] = std::move(hs);
                     pushOpenHorizonAnchor(pActingPlayer, resolvedPending->day,
                                           resolvedPending->prePlan.horizon,
@@ -768,6 +878,10 @@ namespace Coordinator
             else if (humanNow && pCur != nullptr && pCur->getPlayerID() == resolvedPending->playerId)
             {
                 CoordinatedAi* pAdvisor = advisorFor(pCur->getPlayerID());
+                const MilliFunds fowDelta = fowVisibilityCapitalDelta(
+                    m_pMap, pActingPlayer, resolvedPending->beforeLedger, afterLedger);
+                const MilliFunds keptStepRealizedDelta =
+                    (afterLedger.netBalanceSheetE - resolvedPending->beforeLedger.netBalanceSheetE) + fowDelta;
                 bool keptJointPlan = false;
                 if (matched && m_currentPlan.valid &&
                     m_currentPlan.day == resolvedPending->day &&
@@ -789,15 +903,18 @@ namespace Coordinator
                     }
                     else if (resolvedPending->actorUnitId != NO_UNIT)
                     {
+                        const auto enemyIdsOf = [&](const BoardLedger & l) {
+                            std::unordered_set<qint32> ids;
+                            for (const auto & u : l.units)
+                            {
+                                if (u.ownerId != resolvedPending->playerId)
+                                    ids.insert(u.uniqueId);
+                            }
+                            return ids;
+                        };
                         const bool fogUnchanged =
                             afterLedger.buildings.size() == resolvedPending->beforeLedger.buildings.size() &&
-                            std::ranges::all_of(afterLedger.units, [&](const auto & postU) {
-                                if (postU.ownerId == resolvedPending->playerId)
-                                    return true;
-                                return std::ranges::any_of(resolvedPending->beforeLedger.units, [&](const auto & preU) {
-                                    return preU.uniqueId == postU.uniqueId;
-                                });
-                            });
+                            enemyIdsOf(afterLedger) == enemyIdsOf(resolvedPending->beforeLedger);
                         const CoordinatedAi::CoachOrder* pMatchedOrd = nullptr;
                         for (const auto & ord : m_currentPlan.orders)
                         {
@@ -809,7 +926,8 @@ namespace Coordinator
                         }
                         bool combatMatched = true;
                         if (pMatchedOrd != nullptr && resolvedPending->actionId == CoreAI::ACTION_FIRE &&
-                            pMatchedOrd->combatTargetHpAfter >= 0.0)
+                            pMatchedOrd->combatTargetHpAfter.has_value() &&
+                            pMatchedOrd->combatActorHpAfter.has_value())
                         {
                             double postActorHp = 0.0;
                             double postTargetHp = 0.0;
@@ -824,8 +942,8 @@ namespace Coordinator
                                 return h <= COACH_HP_EPS ? 0 : static_cast<qint32>(std::ceil(h - COACH_HP_EPS));
                             };
                             combatMatched =
-                                hpStep(postActorHp) == hpStep(pMatchedOrd->combatActorHpAfter) &&
-                                hpStep(postTargetHp) == hpStep(pMatchedOrd->combatTargetHpAfter);
+                                hpStep(postActorHp) == hpStep(*pMatchedOrd->combatActorHpAfter) &&
+                                hpStep(postTargetHp) == hpStep(*pMatchedOrd->combatTargetHpAfter);
                         }
                         if (fogUnchanged && combatMatched &&
                             (pMatchedOrd != nullptr || swappedFulfilledPeerUnitId != NO_UNIT))
@@ -879,6 +997,16 @@ namespace Coordinator
                                 m_currentPlan.productionValid = false;
                                 m_currentPlan.openProductionSites.clear();
                                 m_currentPlan.productionPlan = {};
+                                if (m_currentPlan.selected.valid)
+                                {
+                                    m_currentPlan.selected.realizedMaterial -= keptStepRealizedDelta;
+                                    m_currentPlan.selected.worstEconomicValue -= keptStepRealizedDelta;
+                                }
+                                if (m_currentPlan.baseline.valid)
+                                {
+                                    m_currentPlan.baseline.realizedMaterial -= keptStepRealizedDelta;
+                                    m_currentPlan.baseline.worstEconomicValue -= keptStepRealizedDelta;
+                                }
                                 keptJointPlan = true;
                             }
                         }
@@ -890,8 +1018,7 @@ namespace Coordinator
                 }
                 if (!matched && resolvedPending->prePlan.valid)
                 {
-                    emitCorrectionRecord(*resolvedPending, afterLedger, builtUnitIdAfter,
-                                         firedTargetAfter, &m_currentPlan);
+                    emitCorrectionRecord(*resolvedPending, afterLedger, builtUnitIdAfter, &m_currentPlan);
                 }
                 rebuildVisuals();
                 return;
@@ -907,7 +1034,7 @@ namespace Coordinator
         }
 
         const qint32 pid = pCur->getPlayerID();
-        if (seatModeFor(this, pid) == SeatCoachMode::SeatOff)
+        if (seatModeFor(pid) == SeatCoachMode::SeatOff)
         {
             clearOverlay();
             if (m_pHudBox.get() != nullptr)
@@ -955,8 +1082,7 @@ namespace Coordinator
         if (pCur == nullptr)
             return;
         const qint32 pid = pCur->getPlayerID();
-        auto & state = g_coachSeatStates[this];
-        const SeatCoachMode curMode = seatModeFor(this, pid);
+        const SeatCoachMode curMode = seatModeFor(pid);
         SeatCoachMode nextMode = SeatCoachMode::Full;
         if (curMode == SeatCoachMode::SeatOff)
             nextMode = SeatCoachMode::Full;
@@ -966,15 +1092,8 @@ namespace Coordinator
             nextMode = SeatCoachMode::BlindLog;
         else
             nextMode = SeatCoachMode::SeatOff;
-        state.seatModes[pid] = nextMode;
-        const std::uint64_t bannerGen = ++state.offBannerGeneration;
-
-        if (nextMode == SeatCoachMode::Full)
-            m_overlayMode = OverlayMode::Full;
-        else if (nextMode == SeatCoachMode::TopAndFactories)
-            m_overlayMode = OverlayMode::TopAndFactories;
-        else
-            m_overlayMode = OverlayMode::Hidden;
+        m_seatModes[pid] = nextMode;
+        const std::uint64_t bannerGen = ++m_offBannerGeneration;
 
         if (nextMode == SeatCoachMode::SeatOff)
         {
@@ -990,11 +1109,14 @@ namespace Coordinator
                 m_pHudBox->setVisible(true);
             }
             Mainapp::getInstance()->continueRendering();
-            QTimer::singleShot(COACH_OFF_BANNER_MS, m_pMenu, [this, bannerGen, pid]() {
-                const auto it = g_coachSeatStates.find(this);
-                if (it == g_coachSeatStates.end() || it->second.offBannerGeneration != bannerGen)
+            const QPointer<GameMenue> menuGuard(m_pMenu);
+            const std::weak_ptr<bool> aliveWeak(m_aliveFlag);
+            QTimer::singleShot(COACH_OFF_BANNER_MS, m_pMenu, [this, menuGuard, aliveWeak, bannerGen, pid]() {
+                if (!menuGuard || aliveWeak.expired())
                     return;
-                if (seatModeFor(this, pid) == SeatCoachMode::SeatOff && m_pHudBox.get() != nullptr)
+                if (m_offBannerGeneration != bannerGen)
+                    return;
+                if (seatModeFor(pid) == SeatCoachMode::SeatOff && m_pHudBox.get() != nullptr)
                     m_pHudBox->setVisible(false);
             });
             return;
@@ -1018,7 +1140,7 @@ namespace Coordinator
         if (!isCurrentHumanTurn() || m_pMenu->getActionRunning())
             return false;
         Player* pCur = m_pMap->getCurrentPlayer();
-        if (pCur == nullptr || seatModeFor(this, pCur->getPlayerID()) == SeatCoachMode::SeatOff)
+        if (pCur == nullptr || seatModeFor(pCur->getPlayerID()) == SeatCoachMode::SeatOff)
             return false;
         CoordinatedAi* pAdvisor = advisorFor(pCur->getPlayerID());
         if (!m_currentPlan.valid ||
@@ -1133,7 +1255,7 @@ namespace Coordinator
         Player* pCur = m_pMap->getCurrentPlayer();
         if (pCur == nullptr)
             return;
-        const SeatCoachMode mode = seatModeFor(this, pCur->getPlayerID());
+        const SeatCoachMode mode = seatModeFor(pCur->getPlayerID());
         if (mode == SeatCoachMode::SeatOff)
         {
             clearOverlay();
@@ -1225,7 +1347,7 @@ namespace Coordinator
                     if (m_pMap->onMap(ord.origin.x, ord.origin.y))
                     {
                         if (Unit* pLive = m_pMap->getTerrain(ord.origin.x, ord.origin.y)->getUnit();
-                            pLive != nullptr && pLive->getHp() < COACH_HP_FULL)
+                            pLive != nullptr && pLive->getHp() < static_cast<double>(UNIT_HP_STEPS))
                         {
                             pGhost->setHp(pLive->getHp());
                         }
@@ -1280,7 +1402,7 @@ namespace Coordinator
         if (m_pHudText.get() == nullptr)
             return;
         const qint32 pid = m_currentPlan.playerId;
-        const SeatCoachMode mode = seatModeFor(this, pid);
+        const SeatCoachMode mode = seatModeFor(pid);
         if (mode == SeatCoachMode::BlindLog)
         {
             m_pHudText->setHtmlText(
@@ -1288,11 +1410,13 @@ namespace Coordinator
             return;
         }
         const auto & sc = m_currentPlan.selected.valid ? m_currentPlan.selected : m_currentPlan.baseline;
+        bool hasUnitMove = false;
         QString nextText = QStringLiteral("All moves done");
         for (const auto & ord : m_currentPlan.orders)
         {
             if (ord.isNoOpWait)
                 continue;
+            hasUnitMove = true;
             nextText = QStringLiteral("#1 %1 (%2,%3)->(%4,%5) %6")
                 .arg(ord.unitTypeId)
                 .arg(ord.origin.x)
@@ -1302,7 +1426,7 @@ namespace Coordinator
                 .arg(ord.planned.actionId);
             break;
         }
-        if (nextText == QStringLiteral("All moves done") && m_currentPlan.productionValid)
+        if (!hasUnitMove && m_currentPlan.productionValid)
         {
             if (!m_currentPlan.productionPlan.orders.empty())
             {
@@ -1321,7 +1445,7 @@ namespace Coordinator
             .arg(formatDollarK(sc.realizedMaterial))
             .arg(formatDollarK(sc.postReplyStock))
             .arg(formatDollarK(sc.forwardCoverage))
-            .arg(QString::fromLatin1(terminalClassLabel(sc.terminalClass)));
+            .arg(QString::fromLatin1(terminalClassLabel(std::get<0>(sc.worstHqRank))));
 
         QString line3;
         if (auto it = m_openHorizonAnchors.find(m_currentPlan.playerId); it != m_openHorizonAnchors.end())
@@ -1333,14 +1457,19 @@ namespace Coordinator
                 const qint32 tau = rIt->trajectorySamples.empty()
                     ? std::max<qint32>(0, m_currentPlan.day - rIt->anchorDay)
                     : rIt->trajectorySamples.back().tau;
-                const MilliFunds actualDelta = rIt->trajectorySamples.empty()
+                const MilliFunds rawDelta = rIt->trajectorySamples.empty()
                     ? 0
                     : rIt->trajectorySamples.back().realizedHardLedgerDelta;
+                const MilliFunds normInc = rIt->horizonTurns > 0
+                    ? scalePaybackToRelevanceHorizon(rIt->accumulatedNetIncomeMilli, rIt->horizonTurns)
+                    : rIt->accumulatedNetIncomeMilli;
+                const MilliFunds normalizedDelta =
+                    (rawDelta - rIt->accumulatedNetIncomeMilli) + normInc;
                 line3 = QStringLiteral("\nOverride D%1 (%2/%3): actual %4 vs pred %5 (CF %6)")
                     .arg(rIt->anchorDay)
                     .arg(tau)
                     .arg(rIt->horizonTurns)
-                    .arg(formatDollarK(actualDelta))
+                    .arg(formatDollarK(normalizedDelta))
                     .arg(formatDollarK(rIt->expectedGainHuman))
                     .arg(formatDollarK(rIt->expectedGainCf));
                 break;
@@ -1352,15 +1481,14 @@ namespace Coordinator
     void CreedfishCoach::emitCorrectionRecord(const PendingHumanAction & pending,
                                               const BoardLedger & afterLedger,
                                               const QString & builtUnitIdAfter,
-                                              TilePoint firedTargetAfter,
                                               const CoordinatedAi::CoachPlanSnapshot * pPostPlan)
     {
         Player* pActingPlayer = m_pMap != nullptr ? m_pMap->getPlayer(pending.playerId) : nullptr;
-        // Conserve builds/repairs/joins via netBalanceSheetE while backing out newly scouted FoW enemies.
-        const MilliFunds fowRevealedEnemyCap = newlyRevealedEnemyCapital(
+        // Conserve builds/repairs/joins via netBalanceSheetE while symmetrically backing out FoW visibility shifts.
+        const MilliFunds fowDelta = fowVisibilityCapitalDelta(
             m_pMap, pActingPlayer, pending.beforeLedger, afterLedger);
         const MilliFunds stepRealizedDelta =
-            (afterLedger.netBalanceSheetE - pending.beforeLedger.netBalanceSheetE) + fowRevealedEnemyCap;
+            (afterLedger.netBalanceSheetE - pending.beforeLedger.netBalanceSheetE) + fowDelta;
 
         QJsonObject humanActionObj{
             {"actionId", pending.actionId},
@@ -1369,7 +1497,7 @@ namespace Coordinator
             {"origin", QJsonArray{pending.origin.x, pending.origin.y}},
             {"destination", QJsonArray{pending.dest.x, pending.dest.y}},
             {"builtUnitId", builtUnitIdAfter},
-            {"firedTarget", QJsonArray{firedTargetAfter.x, firedTargetAfter.y}},
+            {"fireOrServiceTarget", QJsonArray{pending.fireOrServiceTarget.x, pending.fireOrServiceTarget.y}},
             {"immediateRealizedDeltaMilli", static_cast<qint64>(stepRealizedDelta)},
         };
 
@@ -1394,7 +1522,7 @@ namespace Coordinator
             }
         }
 
-        CoordinatedAi::CoachScoreSummary humanTotalScore;
+        UnifiedTeamScore humanTotalScore;
         if (pending.actionId == CoreAI::ACTION_NEXT_PLAYER)
         {
             humanTotalScore = pending.prePlan.baseline;
@@ -1407,8 +1535,27 @@ namespace Coordinator
         }
 
         const auto & cfScore = pending.prePlan.selected.valid ? pending.prePlan.selected : pending.prePlan.baseline;
+        const qint32 terminalClassDelta =
+            static_cast<qint32>(std::get<0>(humanTotalScore.worstHqRank)) -
+            static_cast<qint32>(std::get<0>(cfScore.worstHqRank));
         const MilliFunds deltaMilli = humanTotalScore.valid && cfScore.valid
             ? (humanTotalScore.worstEconomicValue - cfScore.worstEconomicValue) : 0;
+
+        MilliFunds productionDeltaMilli = 0;
+        if (pending.actionId == CoreAI::ACTION_BUILD_UNITS && pending.prePlan.productionValid)
+        {
+            const MilliFunds cfSiteVal = [&]() -> MilliFunds {
+                for (const auto & po : pending.prePlan.productionPlan.orders)
+                {
+                    if (po.tile == pending.origin)
+                        return po.utility;
+                }
+                return 0;
+            }();
+            const MilliFunds postProdVal =
+                (pPostPlan != nullptr && pPostPlan->productionValid) ? pPostPlan->productionPlan.totalValue : 0;
+            productionDeltaMilli = postProdVal - (pending.prePlan.productionPlan.totalValue - cfSiteVal);
+        }
 
         const FrontClusterPartition postFronts = pending.frontClusters.fronts.empty()
             ? buildFrontClusterPartition(m_pMap, pActingPlayer, afterLedger)
@@ -1460,7 +1607,9 @@ namespace Coordinator
             {"recommendedAction", recommendedObj},
             {"creedfishScore", scoreToJson(cfScore)},
             {"humanPostContinuationScore", scoreToJson(humanTotalScore)},
+            {"terminalClassDelta", terminalClassDelta},
             {"predictedDeltaHumanMinusCfMilli", static_cast<qint64>(deltaMilli)},
+            {"productionDeltaHumanMinusCfMilli", static_cast<qint64>(productionDeltaMilli)},
             {"preProduction", prodPlanToJson(pending.prePlan)},
             {"postProduction", pPostPlan != nullptr ? prodPlanToJson(*pPostPlan) : QJsonObject{}},
             {"humanBuildOrder", humanBuildObj},
@@ -1490,25 +1639,38 @@ namespace Coordinator
         const PendingHindsight hs = std::move(it->second);
         m_pendingHindsight.erase(it);
 
-        const auto & realizedScore = curPlan.baseline.valid ? curPlan.baseline : curPlan.selected;
+        const auto & realizedScore = curPlan.selected.valid ? curPlan.selected : curPlan.baseline;
         const MilliFunds ownCapDelta = curLedger.ownUnitCapital - hs.endOfTurnLedger.ownUnitCapital;
         const MilliFunds enemyCapDelta = hs.endOfTurnLedger.enemyUnitCapital - curLedger.enemyUnitCapital;
-        // Conserve enemy builds and own auto-repairs via netBalanceSheetE; strip Turn t+1 ALL-WAIT reply punish from Phi.
         const MilliFunds realizedMaterialSwing = curLedger.netBalanceSheetE - hs.endOfTurnLedger.netBalanceSheetE;
+        const MilliFunds realizedAttritionSwing = realizedMaterialSwing - hs.expectedNetIncomeNextTurn;
         const MilliFunds nextTurnPhi = realizedScore.valid
             ? (realizedScore.worstEconomicValue - realizedScore.realizedMaterial)
             : 0;
         const MilliFunds predictedMilli = hs.endOfTurnForecast.worstEconomicValue;
         const MilliFunds realizedMilli = realizedMaterialSwing + nextTurnPhi;
         const MilliFunds valueSurpriseMilli = realizedMilli - predictedMilli;
-        const MilliFunds replyMaterialSurpriseMilli = realizedMaterialSwing - hs.endOfTurnForecast.realizedMaterial;
+        const MilliFunds replyMaterialSurpriseMilli = realizedAttritionSwing - hs.endOfTurnForecast.realizedMaterial;
 
-        QString verdict = QStringLiteral("FORECAST_CALIBRATION_DRIFT");
+        const TerminalClass predTc = std::get<0>(hs.endOfTurnForecast.worstHqRank);
+        const TerminalClass realTc = std::get<0>(realizedScore.worstHqRank);
+        QString verdict = (valueSurpriseMilli == 0 && predTc == realTc)
+            ? QStringLiteral("FORECAST_EXACT_MATCH")
+            : QStringLiteral("FORECAST_CALIBRATION_DRIFT");
         if (hs.humanOverrideCount > 0)
         {
-            verdict = valueSurpriseMilli > 0
-                ? QStringLiteral("HUMAN_OUTPERFORMED_CREEDFISH_FORECAST")
-                : QStringLiteral("PREDICTED_PUNISH_MATERIALIZED");
+            if (realTc != predTc)
+            {
+                verdict = realTc > predTc
+                    ? QStringLiteral("HUMAN_OUTPERFORMED_CREEDFISH_TERMINAL")
+                    : QStringLiteral("PREDICTED_TERMINAL_LOSS_MATERIALIZED");
+            }
+            else if (valueSurpriseMilli != 0)
+            {
+                verdict = valueSurpriseMilli > 0
+                    ? QStringLiteral("HUMAN_OUTPERFORMED_CREEDFISH_FORECAST")
+                    : QStringLiteral("PREDICTED_PUNISH_MATERIALIZED");
+            }
         }
 
         QJsonObject rec{
@@ -1518,7 +1680,7 @@ namespace Coordinator
             {"player", pid},
             {"humanOverrideCount", hs.humanOverrideCount},
             {"predictedEndOfTurnScore", scoreToJson(hs.endOfTurnForecast)},
-            {"realizedNextTurnBaselineScore", scoreToJson(realizedScore)},
+            {"realizedNextTurnBaselineScore", scoreToJson(curPlan.baseline)},
             {"realizedNextTurnSelectedScore", scoreToJson(curPlan.selected)},
             {"ownUnitCapitalDeltaMilli", static_cast<qint64>(ownCapDelta)},
             {"enemyUnitCapitalLostMilli", static_cast<qint64>(enemyCapDelta)},
@@ -1564,7 +1726,7 @@ namespace Coordinator
     void CreedfishCoach::pushOpenHorizonAnchor(Player* pPlayer, qint32 day, qint32 horizonTurns,
                                                qint32 capturePointsLimit,
                                                const BoardLedger & endLedger,
-                                               const CoordinatedAi::CoachScoreSummary & endForecast)
+                                               const UnifiedTeamScore & endForecast)
     {
         if (pPlayer == nullptr)
             return;
@@ -1572,7 +1734,7 @@ namespace Coordinator
         OpenHorizonAnchor anchor;
         anchor.anchorDay = day;
         anchor.playerId = playerId;
-        anchor.horizonTurns = std::max<qint32>(1, horizonTurns);
+        anchor.horizonTurns = std::max<qint32>(0, horizonTurns);
         anchor.humanOverrideCount = m_turnOverrideCount[playerId];
         anchor.hadHumanOverride = (anchor.humanOverrideCount > 0);
         anchor.overrideSummary = m_turnOverrideSummary[playerId];
@@ -1587,6 +1749,9 @@ namespace Coordinator
             ? cfIt->second
             : (endForecast.valid ? endForecast.worstEconomicValue : 0);
         anchor.expectedGainHuman = sameTurnDeltaE + (endForecast.valid ? endForecast.worstEconomicValue : 0);
+        anchor.expectedTerminalClassCf = endForecast.valid
+            ? std::get<0>(endForecast.worstHqRank) : TerminalClass::Unresolved;
+        anchor.expectedTerminalClassHuman = anchor.expectedTerminalClassCf;
         if (sameDayStart && m_turnStartFrontClusters.count(playerId) > 0)
         {
             anchor.frontClusters = m_turnStartFrontClusters[playerId];
@@ -1598,6 +1763,11 @@ namespace Coordinator
         }
         anchor.humanFrontEta = computeFrontCaptureSchedule(
             m_pMap, pPlayer, day, capturePointsLimit, {}, endLedger, anchor.frontClusters);
+        if (anchor.horizonTurns <= 0)
+        {
+            emitHorizonMaturityRecord(anchor, false, -1, 0, sameTurnDeltaE);
+            return;
+        }
         m_openHorizonAnchors[playerId].push_back(std::move(anchor));
     }
 
@@ -1647,9 +1817,11 @@ namespace Coordinator
         if (it == m_openHorizonAnchors.end() || it->second.empty())
             return;
 
-        const auto & curScore = curPlan.baseline.valid ? curPlan.baseline : curPlan.selected;
+        const auto & curScore = curPlan.selected.valid ? curPlan.selected : curPlan.baseline;
         const MilliFunds mtmQ = curLedger.netBalanceSheetE +
             (curScore.valid ? curScore.worstEconomicValue : 0);
+        const MilliFunds stepTurnIncomeMilli =
+            computeSideNetIncomeMilli(m_pMap, pPlayer, curLedger.rivalEconomyHidden);
 
         std::vector<OpenHorizonAnchor> remaining;
         remaining.reserve(it->second.size());
@@ -1664,7 +1836,11 @@ namespace Coordinator
             const qint32 tau = curLedger.day - anchor.anchorDay;
             const MilliFunds hardDelta = curLedger.netBalanceSheetE - anchor.startLedgerE;
             if (anchor.trajectorySamples.empty() || anchor.trajectorySamples.back().sampleDay < curLedger.day)
+            {
+                anchor.accumulatedNetIncomeMilli += stepTurnIncomeMilli;
+                anchor.accumulatedCapitalAttritionMilli = hardDelta - anchor.accumulatedNetIncomeMilli;
                 anchor.trajectorySamples.push_back({tau, curLedger.day, hardDelta, mtmQ});
+            }
 
             if (tau >= anchor.horizonTurns)
                 emitHorizonMaturityRecord(anchor, false, -1, tau, hardDelta);
@@ -1683,12 +1859,19 @@ namespace Coordinator
         Player* pPlayer = m_pMap != nullptr ? m_pMap->getPlayer(anchor.playerId) : nullptr;
         const bool wonBeforeHorizon = settledByVictory && pPlayer != nullptr &&
             winningTeam >= 0 && pPlayer->getTeam() == winningTeam;
-        const MilliFunds normalizedHardDelta =
-            scalePaybackToRelevanceHorizon(finalHardLedgerDelta, anchor.horizonTurns);
+        // Scale only Class-2 recurring income to P_horizon; Class-1 capital attrition stays undiscounted (1x).
+        const MilliFunds realizedNetIncomeMilli = anchor.accumulatedNetIncomeMilli;
+        const MilliFunds realizedCapitalAttritionMilli = finalHardLedgerDelta - realizedNetIncomeMilli;
+        const MilliFunds normalizedNetIncome = anchor.horizonTurns > 0
+            ? scalePaybackToRelevanceHorizon(realizedNetIncomeMilli, anchor.horizonTurns)
+            : realizedNetIncomeMilli;
+        const MilliFunds normalizedHardDelta = realizedCapitalAttritionMilli + normalizedNetIncome;
         const MilliFunds surpriseVsHuman = normalizedHardDelta - anchor.expectedGainHuman;
         const MilliFunds surpriseVsCf = normalizedHardDelta - anchor.expectedGainCf;
 
-        QString verdict = QStringLiteral("HORIZON_CALIBRATION_DRIFT");
+        QString verdict = surpriseVsHuman == 0
+            ? QStringLiteral("HORIZON_EXACT_MATCH")
+            : QStringLiteral("HORIZON_CALIBRATION_DRIFT");
         if (wonBeforeHorizon)
         {
             verdict = QStringLiteral("OUTRIGHT_VICTORY_IN_TAU_TURNS");
@@ -1697,7 +1880,7 @@ namespace Coordinator
         {
             verdict = QStringLiteral("DEFEAT_BEFORE_HORIZON");
         }
-        else if (anchor.hadHumanOverride)
+        else if (anchor.hadHumanOverride && surpriseVsHuman != 0)
         {
             verdict = surpriseVsHuman > 0
                 ? QStringLiteral("HUMAN_OUTPERFORMED_CREEDFISH_HORIZON")
@@ -1730,8 +1913,11 @@ namespace Coordinator
             {"humanOverrideCount", anchor.humanOverrideCount},
             {"overrideSummary", anchor.overrideSummary},
             {"startLedgerEMilli", static_cast<qint64>(anchor.startLedgerE)},
+            {"expectedGainCfMilli", static_cast<qint64>(anchor.expectedGainCf)},
             {"expectedHorizonGainCfMilli", static_cast<qint64>(anchor.expectedGainCf)},
             {"expectedHorizonGainHumanMilli", static_cast<qint64>(anchor.expectedGainHuman)},
+            {"realizedCapitalAttritionMilli", static_cast<qint64>(realizedCapitalAttritionMilli)},
+            {"realizedNetIncomeMilli", static_cast<qint64>(realizedNetIncomeMilli)},
             {"actualRealizedGainAtMaturityMilli", static_cast<qint64>(finalHardLedgerDelta)},
             {"normalizedRealizedGainAtMaturityMilli", static_cast<qint64>(normalizedHardDelta)},
             {"horizonSurpriseVsHumanPredMilli", static_cast<qint64>(surpriseVsHuman)},
@@ -1803,14 +1989,17 @@ namespace Coordinator
     void CreedfishCoach::appendCoachJsonl(const QJsonObject & record) const
     {
         const QString path = Settings::getInstance()->getUserPath() + QStringLiteral("coordinated-ai-coach.jsonl");
-        appendTraceRecords(path, {QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact))});
+        if (!appendTraceRecords(path, {QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact))}))
+        {
+            qWarning() << "CreedfishCoach JSONL write failed:" << path;
+        }
     }
 
-    QJsonObject CreedfishCoach::scoreToJson(const CoordinatedAi::CoachScoreSummary & s)
+    QJsonObject CreedfishCoach::scoreToJson(const UnifiedTeamScore & s)
     {
         return QJsonObject{
             {"valid", s.valid},
-            {"terminalClass", s.terminalClass},
+            {"terminalClass", static_cast<qint32>(std::get<0>(s.worstHqRank))},
             {"worstEconomicValue", static_cast<qint64>(s.worstEconomicValue)},
             {"realizedMaterial", static_cast<qint64>(s.realizedMaterial)},
             {"postReplyStock", static_cast<qint64>(s.postReplyStock)},

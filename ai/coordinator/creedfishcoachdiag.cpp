@@ -10,6 +10,11 @@
 #include <set>
 #include <tuple>
 
+#include "ai/coordinator/battlefieldknowledge.h"
+#include "ai/coordinator/bundlevaluation.h"
+#include "ai/coordinator/damageoracle.h"
+#include "ai/coordinator/mobilityfield.h"
+#include "ai/coordinator/unifiedproduction.h"
 #include "ai/coreai.h"
 #include "game/GameEnums.h"
 #include "game/building.h"
@@ -18,18 +23,11 @@
 #include "game/player.h"
 #include "game/terrain.h"
 #include "game/unit.h"
-#include "game/unitpathfindingsystem.h"
 
 namespace Coordinator
 {
     namespace
     {
-        static constexpr double DIAG_HP_FULL = 10.0;
-        static constexpr qint32 DIAG_DEFAULT_CAP_LIMIT = 20;
-        static constexpr qint32 DIAG_DEFAULT_CAP_RATE = 10;
-        static constexpr qint32 DIAG_MAX_CO_SLOTS = 2;
-        static constexpr qint32 DIAG_SCREEN_RADIUS = 2;
-        static constexpr qint32 DIAG_CHOKEPOINT_MAX_NEIGHBORS = 2;
         static constexpr std::array<std::pair<qint32, qint32>, 4> ORTHO_DIRS = {{
             {1, 0}, {-1, 0}, {0, 1}, {0, -1},
         }};
@@ -39,30 +37,54 @@ namespace Coordinator
             return std::abs(a.x - b.x) + std::abs(a.y - b.y);
         }
 
-        MilliFunds unitCapitalMilli(Unit* pUnit)
+        const char* unitDomainName(UnitDomain domain)
+        {
+            switch (domain)
+            {
+                case UnitDomain::Ground:
+                    return "GROUND";
+                case UnitDomain::Air:
+                    return "AIR";
+                case UnitDomain::Naval:
+                    return "NAVAL";
+            }
+            return "GROUND";
+        }
+
+        UnitDomain domainForUnit(Unit* pUnit)
         {
             if (pUnit == nullptr)
-                return 0;
-            const MilliFunds cost = toMilliFunds(pUnit->getUnitCosts());
-            const double hp = std::max(0.0, static_cast<double>(pUnit->getHp()));
-            return static_cast<MilliFunds>(std::llround(static_cast<double>(cost) * (hp / DIAG_HP_FULL)));
+                return UnitDomain::Ground;
+            const qint32 ut = pUnit->getUnitType();
+            if (ut == GameEnums::UnitType_Air)
+                return UnitDomain::Air;
+            if (ut == GameEnums::UnitType_Naval)
+                return UnitDomain::Naval;
+            return UnitDomain::Ground;
         }
 
         MilliFunds ledgerUnitCapitalMilli(const CoachUnitLedgerEntry & u)
         {
-            return static_cast<MilliFunds>(std::llround(static_cast<double>(u.cost) * (u.hp / DIAG_HP_FULL)));
+            return DEFAULT_CAPITAL_POLICY.bookValue(u.cost, u.hpSteps);
         }
 
-        QString domainLabelForUnit(Unit* pUnit)
+        MilliFunds recursiveLoadedCargoCapital(Unit* pUnit, std::vector<qint32> & passengerIds)
         {
             if (pUnit == nullptr)
-                return QStringLiteral("GROUND");
-            const qint32 ut = pUnit->getUnitType();
-            if (ut == GameEnums::UnitType_Air)
-                return QStringLiteral("AIR");
-            if (ut == GameEnums::UnitType_Naval)
-                return QStringLiteral("NAVAL");
-            return QStringLiteral("GROUND");
+                return 0;
+            MilliFunds total = 0;
+            const qint32 count = pUnit->getLoadedUnitCount();
+            for (qint32 i = 0; i < count; ++i)
+            {
+                Unit* pCargo = pUnit->getLoadedUnit(i);
+                if (pCargo == nullptr || pCargo->getHpRounded() <= 0)
+                    continue;
+                passengerIds.push_back(pCargo->getUniqueID());
+                const MilliFunds cCost = toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
+                total += DEFAULT_CAPITAL_POLICY.bookValue(cCost, pCargo->getHpRounded());
+                total += recursiveLoadedCargoCapital(pCargo, passengerIds);
+            }
+            return total;
         }
 
         bool isCapperUnit(Unit* pUnit)
@@ -84,6 +106,15 @@ namespace Coordinator
                    acts.contains(CoreAI::ACTION_SUPPORTSINGLE_SUPPLY);
         }
 
+        bool canRepairAllies(Unit* pUnit)
+        {
+            if (pUnit == nullptr)
+                return false;
+            const QStringList acts = pUnit->getActionList();
+            return acts.contains(CoreAI::ACTION_SUPPORTSINGLE_REPAIR) ||
+                   acts.contains(CoreAI::ACTION_SUPPORTSINGLE_FREEREPAIR);
+        }
+
         bool isOwnOrAllyOwner(Player* pPlayer, GameMap* pMap, qint32 ownerId)
         {
             if (pPlayer == nullptr || pMap == nullptr || ownerId < 0)
@@ -94,102 +125,341 @@ namespace Coordinator
             return pOther != nullptr && pPlayer->isAlly(pOther);
         }
 
-        struct EnemyStrikerResult
+        bool isEnemyOwner(Player* pPlayer, GameMap* pMap, qint32 ownerId)
         {
-            qint32 count{0};
-            MilliFunds totalCapitalMilli{0};
-            std::vector<qint32> strikerIds;
-        };
-
-        EnemyStrikerResult countEnemyStrikersReachingTile(
-            GameMap* pMap, Player* pPlayer, Unit* pTargetUnit, TilePoint dest,
-            TilePoint vacatedOrigin, const CoachBoardLedger & ledger)
-        {
-            EnemyStrikerResult res;
-            if (pMap == nullptr || pPlayer == nullptr || pTargetUnit == nullptr || !pMap->onMap(dest.x, dest.y))
-                return res;
-
-            const QPoint qDest(dest.x, dest.y);
-            const QPoint qVacated(vacatedOrigin.x, vacatedOrigin.y);
-            for (const auto & u : ledger.units)
-            {
-                Unit* pEnemy = pMap->getUnit(u.uniqueId);
-                if (pEnemy == nullptr || pEnemy->getOwner() == nullptr ||
-                    !pPlayer->isEnemy(pEnemy->getOwner()) || pEnemy->isStealthed(pPlayer))
-                    continue;
-                if (!pEnemy->hasWeapons() || pEnemy->getBaseDamage(pTargetUnit) <= 0.0)
-                    continue;
-                const QPoint ePos(u.tile.x, u.tile.y);
-                const qint32 eMin = pEnemy->getMinRange(ePos);
-                const qint32 eMax = pEnemy->getMaxRange(ePos);
-                if (eMax <= 0)
-                    continue;
-                const qint32 directDist = manhattanTile(u.tile, dest);
-                if (!pEnemy->canMoveAndFire(ePos))
-                {
-                    if (directDist >= eMin && directDist <= eMax)
-                    {
-                        ++res.count;
-                        res.totalCapitalMilli += ledgerUnitCapitalMilli(u);
-                        res.strikerIds.push_back(u.uniqueId);
-                    }
-                    continue;
-                }
-                const qint32 eMp = pEnemy->getMovementpoints(ePos);
-                // Conservative unreachable lower-bound prune (min terrain step cost >= 1).
-                if (directDist > eMp + eMax)
-                    continue;
-                UnitPathFindingSystem ePfs(pMap, pEnemy, pEnemy->getOwner());
-                ePfs.setMovepoints(eMp);
-                ePfs.explore();
-                for (const QPoint & pt : ePfs.getAllNodePointsFast())
-                {
-                    const qint32 d = std::abs(pt.x() - dest.x) + std::abs(pt.y() - dest.y);
-                    if (d < eMin || d > eMax || pt == qDest)
-                        continue;
-                    Unit* pOcc = pMap->getTerrain(pt.x(), pt.y())->getUnit();
-                    if (pOcc == nullptr || pOcc == pEnemy || pt == qVacated)
-                    {
-                        ++res.count;
-                        res.totalCapitalMilli += ledgerUnitCapitalMilli(u);
-                        res.strikerIds.push_back(u.uniqueId);
-                        break;
-                    }
-                }
-            }
-            return res;
+            if (pPlayer == nullptr || pMap == nullptr || ownerId < 0)
+                return false;
+            Player* pOther = pMap->getPlayer(ownerId);
+            return pOther != nullptr && pPlayer->isEnemy(pOther);
         }
 
-        qint32 minEtaToUnownedBuildings(const std::vector<qint32> & etaGrid, qint32 w,
-                                        Player* pPlayer, GameMap* pMap,
-                                        const CoachBoardLedger & ledger, bool productionOnly)
+        bool matchesSide(Player* pPlayer, GameMap* pMap, qint32 ownerId, bool forEnemy)
+        {
+            return forEnemy ? isEnemyOwner(pPlayer, pMap, ownerId)
+                            : isOwnOrAllyOwner(pPlayer, pMap, ownerId);
+        }
+
+        std::vector<TilePoint> hostileTilesForSide(Player* pPlayer, GameMap* pMap,
+                                                   const CoachBoardLedger & ledger, bool forEnemy)
+        {
+            std::vector<TilePoint> blocked;
+            for (const auto & u : ledger.units)
+            {
+                if (u.inTransport)
+                    continue;
+                const bool isHostile = forEnemy ? isOwnOrAllyOwner(pPlayer, pMap, u.ownerId)
+                                                : isEnemyOwner(pPlayer, pMap, u.ownerId);
+                if (isHostile && pMap->onMap(u.tile.x, u.tile.y))
+                    blocked.push_back(u.tile);
+            }
+            return blocked;
+        }
+
+        std::vector<qint32> buildHostileAwareEtaGrid(GameMap* pMap, MobilityFieldCache & mobCache,
+                                                     Unit* pUnit, TilePoint start,
+                                                     const std::vector<TilePoint> & hostileTiles)
+        {
+            std::vector<qint32> turnsOut;
+            if (pMap == nullptr || pUnit == nullptr || pUnit->getOwner() == nullptr ||
+                !pMap->onMap(start.x, start.y))
+            {
+                return turnsOut;
+            }
+            const MobilityCostGrid & baseGrid =
+                mobCache.grid(*pMap, *pUnit->getOwner(), pUnit->getUnitID());
+            const qint32 mp = std::max<qint32>(0, pUnit->getMovementpoints(QPoint(start.x, start.y)));
+            std::vector<std::int32_t> rawTurns;
+            if (!pUnit->getIgnoreUnitCollision() && !hostileTiles.empty())
+            {
+                const MobilityCostGrid blockedGrid = baseGrid.withBlockedTiles(hostileTiles);
+                rawTurns = buildTurnSteppedTurns(blockedGrid, start, mp);
+            }
+            else
+            {
+                rawTurns = buildTurnSteppedTurns(baseGrid, start, mp);
+            }
+            turnsOut.resize(rawTurns.size(), -1);
+            for (std::size_t i = 0; i < rawTurns.size(); ++i)
+            {
+                const std::int32_t t = rawTurns[i];
+                if (t >= 0 && t < UNIFIED_PROD_UNREACHABLE_TURNS)
+                    turnsOut[i] = t;
+            }
+            return turnsOut;
+        }
+
+        struct CachedStrikerEntry
+        {
+            qint32 unitId{NO_UNIT};
+            Unit* pUnit{nullptr};
+            TilePoint pos{INVALID_TILE};
+            MilliFunds capital{0};
+            qint32 minRange{1};
+            qint32 maxRange{1};
+            bool canMoveAndFire{false};
+            bool ignoresUnitCollision{false};
+            std::vector<qint32> etaGrid;
+        };
+
+        class CoachThreatCache
+        {
+        public:
+            CoachThreatCache(GameMap* pMap, Player* pPlayer, const CoachBoardLedger & ledger,
+                             MobilityFieldCache & mobCache, bool targetIsEnemySide)
+                : m_pMap(pMap),
+                  m_pPlayer(pPlayer),
+                  m_oracle(*pMap)
+            {
+                if (pMap == nullptr || pPlayer == nullptr)
+                    return;
+                m_width = pMap->getMapWidth();
+                m_height = pMap->getMapHeight();
+                m_hostileForStrikers = hostileTilesForSide(pPlayer, pMap, ledger, !targetIsEnemySide);
+
+                const std::size_t total =
+                    static_cast<std::size_t>(std::max<qint32>(0, m_width)) *
+                    static_cast<std::size_t>(std::max<qint32>(0, m_height));
+                m_baseOccupied.assign(total, 0);
+                for (const auto & u : ledger.units)
+                {
+                    if (!u.inTransport && pMap->onMap(u.tile.x, u.tile.y))
+                        m_baseOccupied[tileIdx(u.tile)] = 1;
+                }
+
+                for (const auto & u : ledger.units)
+                {
+                    if (u.inTransport)
+                        continue;
+                    if (!matchesSide(pPlayer, pMap, u.ownerId, !targetIsEnemySide))
+                        continue;
+                    Unit* pStriker = pMap->getUnit(u.uniqueId);
+                    if (pStriker == nullptr || !pStriker->hasWeapons())
+                        continue;
+                    if (!targetIsEnemySide && pStriker->isStealthed(pPlayer))
+                        continue;
+                    const QPoint ePos(u.tile.x, u.tile.y);
+                    const qint32 eMax = pStriker->getMaxRange(ePos);
+                    if (eMax <= 0)
+                        continue;
+
+                    CachedStrikerEntry entry;
+                    entry.unitId = u.uniqueId;
+                    entry.pUnit = pStriker;
+                    entry.pos = u.tile;
+                    entry.capital = ledgerUnitCapitalMilli(u);
+                    entry.minRange = std::max<qint32>(1, pStriker->getMinRange(ePos));
+                    entry.maxRange = eMax;
+                    entry.canMoveAndFire = pStriker->canMoveAndFire(ePos);
+                    entry.ignoresUnitCollision = pStriker->getIgnoreUnitCollision();
+                    if (entry.canMoveAndFire)
+                    {
+                        entry.etaGrid = buildHostileAwareEtaGrid(
+                            pMap, mobCache, pStriker, u.tile, m_hostileForStrikers);
+                    }
+                    m_strikers.push_back(std::move(entry));
+                }
+            }
+
+            struct StrikerResult
+            {
+                qint32 count{0};
+                MilliFunds totalCapitalMilli{0};
+                std::vector<qint32> strikerIds;
+            };
+
+            StrikerResult strikersReachingTile(Unit* pTargetUnit, TilePoint dest, TilePoint vacatedOrigin,
+                                               const std::map<qint32, TilePoint> * pOverrides,
+                                               const CoachBoardLedger & ledger) const
+            {
+                StrikerResult res;
+                if (m_pMap == nullptr || m_pPlayer == nullptr || pTargetUnit == nullptr ||
+                    !m_pMap->onMap(dest.x, dest.y))
+                {
+                    return res;
+                }
+                const bool targetHidden = pTargetUnit->getHidden();
+                const std::vector<std::uint8_t> occupied = buildEffectiveOccupied(
+                    pTargetUnit->getUniqueID(), dest, vacatedOrigin, pOverrides, ledger);
+
+                for (const auto & s : m_strikers)
+                {
+                    if (s.pUnit == nullptr || s.unitId == pTargetUnit->getUniqueID())
+                        continue;
+                    if (targetHidden && !s.pUnit->canAttackStealthedUnit(pTargetUnit))
+                        continue;
+                    if (!s.canMoveAndFire)
+                    {
+                        const qint32 d = manhattanTile(s.pos, dest);
+                        if (d >= s.minRange && d <= s.maxRange &&
+                            m_oracle.baseDamageAgainst(*s.pUnit, *pTargetUnit, d, s.minRange, s.maxRange) > 0.0)
+                        {
+                            ++res.count;
+                            res.totalCapitalMilli += s.capital;
+                            res.strikerIds.push_back(s.unitId);
+                        }
+                        continue;
+                    }
+                    if (s.etaGrid.empty())
+                        continue;
+                    const qint32 eMin = s.minRange;
+                    const qint32 eMax = s.maxRange;
+                    if (m_oracle.baseDamageAgainst(*s.pUnit, *pTargetUnit, eMin, eMin, eMax) <= 0.0)
+                        continue;
+                    const qint32 y0 = std::max<qint32>(0, dest.y - eMax);
+                    const qint32 y1 = std::min<qint32>(m_height - 1, dest.y + eMax);
+                    const qint32 x0 = std::max<qint32>(0, dest.x - eMax);
+                    const qint32 x1 = std::min<qint32>(m_width - 1, dest.x + eMax);
+                    bool canHit = false;
+                    for (qint32 y = y0; y <= y1 && !canHit; ++y)
+                    {
+                        for (qint32 x = x0; x <= x1; ++x)
+                        {
+                            const qint32 d = std::abs(x - dest.x) + std::abs(y - dest.y);
+                            if (d < eMin || d > eMax)
+                                continue;
+                            const TilePoint pt{x, y};
+                            if (pt == dest)
+                                continue;
+                            const qint32 eta = s.etaGrid[tileIdx(pt)];
+                            if (eta < 0 || eta > 1)
+                                continue;
+                            if (pt != s.pos && occupied[tileIdx(pt)] != 0)
+                                continue;
+                            const QPoint qPt(pt.x, pt.y);
+                            const qint32 localMin = std::max<qint32>(1, s.pUnit->getMinRange(qPt));
+                            const qint32 localMax = std::max<qint32>(localMin, s.pUnit->getMaxRange(qPt));
+                            if (d >= localMin && d <= localMax &&
+                                m_oracle.baseDamageAgainst(*s.pUnit, *pTargetUnit, d, localMin, localMax) > 0.0)
+                            {
+                                canHit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (canHit)
+                    {
+                        ++res.count;
+                        res.totalCapitalMilli += s.capital;
+                        res.strikerIds.push_back(s.unitId);
+                    }
+                }
+                return res;
+            }
+
+            const std::vector<CachedStrikerEntry> & strikers() const
+            {
+                return m_strikers;
+            }
+
+            const std::vector<TilePoint> & hostileTilesForStrikers() const
+            {
+                return m_hostileForStrikers;
+            }
+
+        private:
+            std::size_t tileIdx(TilePoint pt) const
+            {
+                return static_cast<std::size_t>(pt.y) * static_cast<std::size_t>(m_width) +
+                       static_cast<std::size_t>(pt.x);
+            }
+
+            std::vector<std::uint8_t> buildEffectiveOccupied(
+                qint32 targetUnitId, TilePoint dest, TilePoint vacatedOrigin,
+                const std::map<qint32, TilePoint> * pOverrides, const CoachBoardLedger & ledger) const
+            {
+                std::vector<std::uint8_t> occ = m_baseOccupied;
+                if (pOverrides == nullptr)
+                {
+                    if (m_pMap->onMap(vacatedOrigin.x, vacatedOrigin.y))
+                        occ[tileIdx(vacatedOrigin)] = 0;
+                    if (m_pMap->onMap(dest.x, dest.y))
+                        occ[tileIdx(dest)] = 1;
+                    return occ;
+                }
+                for (const auto & u : ledger.units)
+                {
+                    if (u.inTransport)
+                        continue;
+                    if (auto it = pOverrides->find(u.uniqueId); it != pOverrides->end())
+                    {
+                        if (m_pMap->onMap(u.tile.x, u.tile.y))
+                            occ[tileIdx(u.tile)] = 0;
+                    }
+                }
+                for (const auto & u : ledger.units)
+                {
+                    if (u.inTransport)
+                        continue;
+                    if (auto it = pOverrides->find(u.uniqueId); it != pOverrides->end() &&
+                        m_pMap->onMap(it->second.x, it->second.y))
+                    {
+                        occ[tileIdx(it->second)] = 1;
+                    }
+                }
+                if (targetUnitId != NO_UNIT && m_pMap->onMap(dest.x, dest.y))
+                    occ[tileIdx(dest)] = 1;
+                return occ;
+            }
+
+            GameMap* m_pMap{nullptr};
+            Player* m_pPlayer{nullptr};
+            mutable DamageOracle m_oracle;
+            qint32 m_width{0};
+            qint32 m_height{0};
+            std::vector<std::uint8_t> m_baseOccupied;
+            std::vector<TilePoint> m_hostileForStrikers;
+            std::vector<CachedStrikerEntry> m_strikers;
+        };
+
+        bool tileDropLegalForPassenger(GameMap* pMap, MobilityFieldCache & mobCache,
+                                       Unit* pPassenger, TilePoint dropTile)
+        {
+            if (pMap == nullptr || pPassenger == nullptr || pPassenger->getOwner() == nullptr ||
+                !pMap->onMap(dropTile.x, dropTile.y))
+            {
+                return false;
+            }
+            const MobilityCostGrid & grid =
+                mobCache.grid(*pMap, *pPassenger->getOwner(), pPassenger->getUnitID());
+            return grid.tileEnterable(dropTile.x, dropTile.y);
+        }
+
+        qint32 minEtaToBuildings(const std::vector<qint32> & etaGrid, qint32 w,
+                                 Player* pPlayer, GameMap* pMap,
+                                 const CoachBoardLedger & ledger, bool productionOnly, bool forEnemy)
         {
             qint32 best = -1;
             for (const auto & b : ledger.buildings)
             {
-                if (isOwnOrAllyOwner(pPlayer, pMap, b.ownerId))
+                if (matchesSide(pPlayer, pMap, b.ownerId, forEnemy))
                     continue;
                 if (productionOnly && !b.isProductionSite)
                     continue;
                 const qint32 idx = b.tile.y * w + b.tile.x;
                 if (idx < 0 || idx >= static_cast<qint32>(etaGrid.size()))
                     continue;
-                const qint32 eta = etaGrid[idx];
+                const qint32 eta = etaGrid[static_cast<std::size_t>(idx)];
                 if (eta >= 0 && (best < 0 || eta < best))
                     best = eta;
             }
             return best;
         }
 
-        qint32 minEtaAdjacentOrOnUnownedBuildings(const std::vector<qint32> & etaGrid, qint32 w, qint32 h,
-                                                  Player* pPlayer, GameMap* pMap,
-                                                  const CoachBoardLedger & ledger)
+        qint32 minLegalDropEtaToBuildings(const std::vector<qint32> & transportEta, qint32 w, qint32 h,
+                                          Player* pPlayer, GameMap* pMap, MobilityFieldCache & mobCache,
+                                          Unit* pSamplePassenger, const CoachBoardLedger & ledger)
         {
             qint32 best = -1;
             auto consider = [&](qint32 tx, qint32 ty) {
                 if (tx < 0 || ty < 0 || tx >= w || ty >= h)
                     return;
-                const qint32 eta = etaGrid[ty * w + tx];
+                if (pSamplePassenger != nullptr &&
+                    !tileDropLegalForPassenger(pMap, mobCache, pSamplePassenger, {tx, ty}))
+                {
+                    return;
+                }
+                const qint32 eta = transportEta[static_cast<std::size_t>(ty) * static_cast<std::size_t>(w) +
+                                                static_cast<std::size_t>(tx)];
                 if (eta >= 0 && (best < 0 || eta < best))
                     best = eta;
             };
@@ -205,6 +475,15 @@ namespace Coordinator
         }
     }
 
+    bool isStrategicBuilding(Building* pBuilding)
+    {
+        return pBuilding != nullptr &&
+               (pBuilding->getOffensiveBonus() > 0 ||
+                pBuilding->getDefensiveBonus() > 0 ||
+                pBuilding->getVisionBonus() > 0 ||
+                !pBuilding->getActionList().isEmpty());
+    }
+
     qint32 FrontClusterPartition::frontAt(TilePoint pt) const
     {
         if (pt.x < 0 || pt.y < 0 || pt.x >= width || pt.y >= height)
@@ -214,83 +493,9 @@ namespace Coordinator
         return idx < tileFrontId.size() ? tileFrontId[idx] : -1;
     }
 
-    std::vector<qint32> computeTurnSteppedEtaGrid(GameMap* pMap, Unit* pUnit, TilePoint start)
-    {
-        std::vector<qint32> turnsOut;
-        if (pMap == nullptr || pUnit == nullptr || !pMap->onMap(start.x, start.y))
-            return turnsOut;
-        const qint32 w = pMap->getMapWidth();
-        const qint32 h = pMap->getMapHeight();
-        const std::size_t total = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-        turnsOut.assign(total, -1);
-
-        const qint32 mp = pUnit->getMovementpoints(QPoint(start.x, start.y));
-        if (mp <= 0)
-        {
-            turnsOut[static_cast<std::size_t>(start.y) * static_cast<std::size_t>(w) +
-                     static_cast<std::size_t>(start.x)] = 0;
-            return turnsOut;
-        }
-
-        using State = std::tuple<qint32, qint32, qint32>;
-        constexpr qint32 INF_VAL = std::numeric_limits<qint32>::max();
-        std::vector<std::pair<qint32, qint32>> best(total, {INF_VAL, INF_VAL});
-        std::priority_queue<State, std::vector<State>, std::greater<State>> pq;
-
-        const qint32 startIdx = start.y * w + start.x;
-        best[static_cast<std::size_t>(startIdx)] = {0, 0};
-        pq.emplace(0, 0, startIdx);
-
-        while (!pq.empty())
-        {
-            const auto [curTurns, curMp, idx] = pq.top();
-            pq.pop();
-            if (std::make_pair(curTurns, curMp) > best[static_cast<std::size_t>(idx)])
-                continue;
-            const qint32 cx = idx % w;
-            const qint32 cy = idx / w;
-            for (const auto & [dx, dy] : ORTHO_DIRS)
-            {
-                const qint32 nx = cx + dx;
-                const qint32 ny = cy + dy;
-                if (nx < 0 || ny < 0 || nx >= w || ny >= h)
-                    continue;
-                const qint32 stepCost = pUnit->getMovementCosts(nx, ny, cx, cy);
-                if (stepCost <= 0 || stepCost > mp)
-                    continue;
-                // Leftover MP cannot carry into a tile whose cost exceeds remaining turn MP.
-                qint32 nextTurns = curTurns;
-                qint32 nextMp = curMp + stepCost;
-                if (curTurns == 0)
-                {
-                    nextTurns = 1;
-                    nextMp = stepCost;
-                }
-                else if (nextMp > mp)
-                {
-                    nextTurns = curTurns + 1;
-                    nextMp = stepCost;
-                }
-                const qint32 nIdx = ny * w + nx;
-                const auto cand = std::make_pair(nextTurns, nextMp);
-                if (cand < best[static_cast<std::size_t>(nIdx)])
-                {
-                    best[static_cast<std::size_t>(nIdx)] = cand;
-                    pq.emplace(nextTurns, nextMp, nIdx);
-                }
-            }
-        }
-
-        for (std::size_t i = 0; i < total; ++i)
-        {
-            if (best[i].first < INF_VAL)
-                turnsOut[i] = best[i].first;
-        }
-        return turnsOut;
-    }
-
     FrontClusterPartition buildFrontClusterPartition(GameMap* pMap, Player* pPlayer,
-                                                     const CoachBoardLedger & ledger)
+                                                     const CoachBoardLedger & ledger,
+                                                     bool forEnemy)
     {
         FrontClusterPartition part;
         if (pMap == nullptr)
@@ -300,23 +505,45 @@ namespace Coordinator
         const qint32 total = part.width * part.height;
         part.tileFrontId.assign(static_cast<std::size_t>(total), -1);
 
-        Unit* pLandProbe = nullptr;
+        // Union land-capper mobility grids so mountains/rivers match actual infantry vs mech connectivity.
+        MobilityFieldCache mobCache;
+        std::vector<std::uint8_t> landPassable(static_cast<std::size_t>(total), 0);
+        bool anyCapperGrid = false;
+        std::set<std::pair<qint32, QString>> seenTypes;
         for (const auto & u : ledger.units)
         {
-            if (Unit* pU = pMap->getUnit(u.uniqueId); isCapperUnit(pU))
+            if (u.inTransport)
+                continue;
+            Unit* pU = pMap->getUnit(u.uniqueId);
+            if (!isCapperUnit(pU) || pU->getOwner() == nullptr || pU->getUnitType() != GameEnums::UnitType_Ground)
+                continue;
+            const auto key = std::pair{u.ownerId, u.unitId};
+            if (!seenTypes.insert(key).second)
+                continue;
+            const MobilityCostGrid & g = mobCache.grid(*pMap, *pU->getOwner(), u.unitId);
+            anyCapperGrid = true;
+            for (qint32 y = 0; y < part.height; ++y)
             {
-                pLandProbe = pU;
-                break;
+                for (qint32 x = 0; x < part.width; ++x)
+                {
+                    if (g.tileEnterable(x, y))
+                        landPassable[static_cast<std::size_t>(y) * static_cast<std::size_t>(part.width) +
+                                     static_cast<std::size_t>(x)] = 1;
+                }
             }
         }
-        auto isLandPassable = [&](qint32 nx, qint32 ny, qint32 cx, qint32 cy) -> bool {
-            Terrain* pT = pMap->getTerrain(nx, ny);
-            if (pT == nullptr)
-                return false;
-            if (pLandProbe != nullptr)
-                return pLandProbe->getMovementCosts(nx, ny, cx, cy) > 0;
-            return pT->getTerrainGroup() > 0;
-        };
+        if (!anyCapperGrid)
+        {
+            for (qint32 y = 0; y < part.height; ++y)
+            {
+                for (qint32 x = 0; x < part.width; ++x)
+                {
+                    if (Terrain* pT = pMap->getTerrain(x, y); pT != nullptr && pT->getBuilding() != nullptr)
+                        landPassable[static_cast<std::size_t>(y) * static_cast<std::size_t>(part.width) +
+                                     static_cast<std::size_t>(x)] = 1;
+                }
+            }
+        }
 
         std::vector<qint32> compOfTile(static_cast<std::size_t>(total), -1);
         qint32 nextComp = 0;
@@ -326,9 +553,8 @@ namespace Coordinator
             for (qint32 x = 0; x < part.width; ++x)
             {
                 const qint32 idx = y * part.width + x;
-                if (compOfTile[static_cast<std::size_t>(idx)] >= 0)
-                    continue;
-                if (!isLandPassable(x, y, x, y))
+                if (compOfTile[static_cast<std::size_t>(idx)] >= 0 ||
+                    landPassable[static_cast<std::size_t>(idx)] == 0)
                     continue;
                 const qint32 cid = nextComp++;
                 compOfTile[static_cast<std::size_t>(idx)] = cid;
@@ -344,19 +570,16 @@ namespace Coordinator
                         if (nx < 0 || ny < 0 || nx >= part.width || ny >= part.height)
                             continue;
                         const qint32 nIdx = ny * part.width + nx;
-                        if (compOfTile[static_cast<std::size_t>(nIdx)] >= 0)
+                        if (compOfTile[static_cast<std::size_t>(nIdx)] >= 0 ||
+                            landPassable[static_cast<std::size_t>(nIdx)] == 0)
                             continue;
-                        if (isLandPassable(nx, ny, cur.x, cur.y))
-                        {
-                            compOfTile[static_cast<std::size_t>(nIdx)] = cid;
-                            q.push({nx, ny});
-                        }
+                        compOfTile[static_cast<std::size_t>(nIdx)] = cid;
+                        q.push({nx, ny});
                     }
                 }
             }
         }
 
-        // Only components that contain at least one building become deterministic FrontClusterInfo entries.
         std::map<qint32, qint32> compToFront;
         for (const auto & b : ledger.buildings)
         {
@@ -376,7 +599,7 @@ namespace Coordinator
             }
             FrontClusterInfo & front = part.fronts[static_cast<std::size_t>(it->second)];
             ++front.totalProperties;
-            const bool owned = isOwnOrAllyOwner(pPlayer, pMap, b.ownerId);
+            const bool owned = matchesSide(pPlayer, pMap, b.ownerId, forEnemy);
             if (!owned)
                 ++front.unownedProperties;
             if (b.isProductionSite)
@@ -409,8 +632,8 @@ namespace Coordinator
     FootprintDiagnostics computeFootprintDiagnostics(
         GameMap* pMap, Player* pPlayer, Unit* pUnit, TilePoint dest,
         const QString & actionId, qint32 capturePointsLimit,
-        const std::vector<TilePoint> & plannedDropTiles,
-        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts)
+        std::span<const PlannedUnloadStep> plannedUnloadSteps,
+        const CoachBoardLedger & ledger)
     {
         FootprintDiagnostics diag;
         if (pMap == nullptr || pPlayer == nullptr || pUnit == nullptr || !pMap->onMap(dest.x, dest.y))
@@ -420,14 +643,16 @@ namespace Coordinator
         const qint32 h = pMap->getMapHeight();
         const QPoint qDest(dest.x, dest.y);
         const TilePoint unitOrigin{pUnit->Unit::getX(), pUnit->Unit::getY()};
+        MobilityFieldCache mobCache;
+        const std::vector<TilePoint> hostileTiles = hostileTilesForSide(pPlayer, pMap, ledger, false);
 
         diag.valid = true;
         diag.unitType = pUnit->getUnitID();
-        diag.unitDomain = domainLabelForUnit(pUnit);
+        diag.unitDomain = domainForUnit(pUnit);
         diag.dest = dest;
 
         const bool armed = pUnit->hasWeapons();
-        diag.minRange = armed ? pUnit->getMinRange(qDest) : 0;
+        diag.minRange = armed ? std::max<qint32>(1, pUnit->getMinRange(qDest)) : 0;
         diag.maxRange = armed ? pUnit->getMaxRange(qDest) : 0;
         diag.canMoveAndFire = armed && pUnit->canMoveAndFire(qDest);
 
@@ -442,14 +667,12 @@ namespace Coordinator
                 diag.destBuildingOwner = bOwner;
                 diag.destIsProductionSite = pBldg->isProductionBuilding();
                 diag.destIsHq = pBldg->isHq();
-                diag.destIsStrategicStructure = (pBldg->getOffensiveBonus() > 0 ||
-                                                 pBldg->getDefensiveBonus() > 0 ||
-                                                 pBldg->getVisionBonus() > 0 ||
-                                                 !pBldg->getActionList().isEmpty());
+                diag.destIsStrategicStructure = isStrategicBuilding(pBldg);
                 diag.onRepairBuilding = isOwnOrAllyOwner(pPlayer, pMap, bOwner) && pBldg->canRepair(pUnit);
                 if (!isOwnOrAllyOwner(pPlayer, pMap, bOwner))
                 {
-                    const qint32 capLimit = capturePointsLimit > 0 ? capturePointsLimit : DIAG_DEFAULT_CAP_LIMIT;
+                    const qint32 capLimit = capturePointsLimit > 0
+                        ? capturePointsLimit : Unit::MAX_CAPTURE_POINTS;
                     const qint32 existingCap = (dest == unitOrigin) ? pUnit->getCapturePoints() : 0;
                     diag.destRemainingCapPoints = std::max<qint32>(0, capLimit - existingCap);
                 }
@@ -458,15 +681,29 @@ namespace Coordinator
         if (dest != unitOrigin && pUnit->getCapturePoints() > 0)
             diag.abandonedPartialCapPoints = pUnit->getCapturePoints();
 
+        const MobilityCostGrid & unitBaseGrid =
+            mobCache.grid(*pMap, *pUnit->getOwner(), pUnit->getUnitID());
+        const bool honorUnitCollision = !pUnit->getIgnoreUnitCollision();
         for (const auto & [dx, dy] : ORTHO_DIRS)
         {
             const qint32 nx = dest.x + dx;
             const qint32 ny = dest.y + dy;
-            if (pMap->onMap(nx, ny) && pUnit->getMovementCosts(nx, ny, dest.x, dest.y) > 0)
-                ++diag.orthogonalPassableNeighbors;
+            if (!pMap->onMap(nx, ny))
+                continue;
+            if (!unitBaseGrid.tileEnterable(nx, ny))
+                continue;
+            if (honorUnitCollision &&
+                std::ranges::find(hostileTiles, TilePoint{nx, ny}) != hostileTiles.end())
+            {
+                continue;
+            }
+            ++diag.orthogonalPassableNeighbors;
         }
 
-        // Threat & coverage footprint (both static firing arc and 1-turn move+fire projection for directs).
+        const std::vector<qint32> destEtaGrid =
+            buildHostileAwareEtaGrid(pMap, mobCache, pUnit, dest, hostileTiles);
+
+        // Threat & coverage footprint using collision-aware mobility + DamageOracle.
         if (armed && diag.maxRange > 0)
         {
             const qint32 yMin = std::max<qint32>(0, dest.y - diag.maxRange);
@@ -483,74 +720,81 @@ namespace Coordinator
                 }
             }
 
-            std::vector<QPoint> fireOrigins;
-            if (diag.canMoveAndFire)
+            std::vector<TilePoint> fireOrigins;
+            fireOrigins.push_back(dest);
+            if (diag.canMoveAndFire && !destEtaGrid.empty())
             {
-                UnitPathFindingSystem pfs(pMap, pUnit, pPlayer);
-                pfs.setStartPoint(dest.x, dest.y);
-                pfs.setMovepoints(pUnit->getMovementpoints(qDest));
-                pfs.explore();
-                fireOrigins = pfs.getAllNodePointsFast();
-                if (std::ranges::find(fireOrigins, qDest) == fireOrigins.end())
-                    fireOrigins.push_back(qDest);
-            }
-            else
-            {
-                fireOrigins.push_back(qDest);
-            }
-
-            if (diag.canMoveAndFire)
-            {
-                std::vector<std::uint8_t> tileHit(static_cast<std::size_t>(w * h), 0);
-                for (const QPoint & orig : fireOrigins)
+                for (qint32 y = 0; y < h; ++y)
                 {
-                    const qint32 oyMin = std::max<qint32>(0, orig.y() - diag.maxRange);
-                    const qint32 oyMax = std::min<qint32>(h - 1, orig.y() + diag.maxRange);
-                    const qint32 oxMin = std::max<qint32>(0, orig.x() - diag.maxRange);
-                    const qint32 oxMax = std::min<qint32>(w - 1, orig.x() + diag.maxRange);
-                    for (qint32 y = oyMin; y <= oyMax; ++y)
+                    for (qint32 x = 0; x < w; ++x)
                     {
-                        for (qint32 x = oxMin; x <= oxMax; ++x)
-                        {
-                            const qint32 d = std::abs(x - orig.x()) + std::abs(y - orig.y());
-                            if (d >= diag.minRange && d <= diag.maxRange)
-                                tileHit[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
-                                        static_cast<std::size_t>(x)] = 1;
-                        }
+                        const TilePoint pt{x, y};
+                        if (pt == dest)
+                            continue;
+                        const qint32 eta = destEtaGrid[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                                       static_cast<std::size_t>(x)];
+                        if (eta != 1)
+                            continue;
+                        Unit* pOcc = pMap->getTerrain(x, y) != nullptr
+                            ? pMap->getTerrain(x, y)->getUnit() : nullptr;
+                        if (pOcc == nullptr || pOcc == pUnit || pt == unitOrigin)
+                            fireOrigins.push_back(pt);
                     }
                 }
-                for (const std::uint8_t hit : tileHit)
-                    diag.threatenedTilesCount += hit;
-                for (const auto & b : ledger.buildings)
+            }
+
+            DamageOracle oracle(*pMap);
+            std::vector<std::uint8_t> tileHit(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0);
+            for (const TilePoint orig : fireOrigins)
+            {
+                const QPoint qOrig(orig.x, orig.y);
+                const qint32 minR = std::max<qint32>(1, pUnit->getMinRange(qOrig));
+                const qint32 maxR = std::max<qint32>(minR, pUnit->getMaxRange(qOrig));
+                const qint32 oyMin = std::max<qint32>(0, orig.y - maxR);
+                const qint32 oyMax = std::min<qint32>(h - 1, orig.y + maxR);
+                const qint32 oxMin = std::max<qint32>(0, orig.x - maxR);
+                const qint32 oxMax = std::min<qint32>(w - 1, orig.x + maxR);
+                for (qint32 y = oyMin; y <= oyMax; ++y)
                 {
-                    if (tileHit[static_cast<std::size_t>(b.tile.y) * static_cast<std::size_t>(w) +
-                                static_cast<std::size_t>(b.tile.x)] != 0)
-                        ++diag.contestedPropsCoveredCount;
+                    for (qint32 x = oxMin; x <= oxMax; ++x)
+                    {
+                        const qint32 d = std::abs(x - orig.x) + std::abs(y - orig.y);
+                        if (d >= minR && d <= maxR)
+                            tileHit[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                    static_cast<std::size_t>(x)] = 1;
+                    }
                 }
             }
-            else
+            for (const std::uint8_t hit : tileHit)
+                diag.threatenedTilesCount += hit;
+            for (const auto & b : ledger.buildings)
             {
-                diag.threatenedTilesCount = diag.coveredBoardTilesCount;
-                for (const auto & b : ledger.buildings)
+                if (!isOwnOrAllyOwner(pPlayer, pMap, b.ownerId) &&
+                    tileHit[static_cast<std::size_t>(b.tile.y) * static_cast<std::size_t>(w) +
+                            static_cast<std::size_t>(b.tile.x)] != 0)
                 {
-                    const qint32 d = manhattanTile(b.tile, dest);
-                    if (d >= diag.minRange && d <= diag.maxRange)
-                        ++diag.contestedPropsCoveredCount;
+                    ++diag.contestedPropsCoveredCount;
                 }
             }
 
             for (const auto & u : ledger.units)
             {
+                if (u.inTransport)
+                    continue;
                 Unit* pEnemy = pMap->getUnit(u.uniqueId);
                 if (pEnemy == nullptr || pEnemy->getOwner() == nullptr ||
                     !pPlayer->isEnemy(pEnemy->getOwner()) || pEnemy->isStealthed(pPlayer))
-                    continue;
-                if (pUnit->getBaseDamage(pEnemy) <= 0.0)
-                    continue;
-                for (const QPoint & orig : fireOrigins)
                 {
-                    const qint32 d = std::abs(orig.x() - u.tile.x) + std::abs(orig.y() - u.tile.y);
-                    if (d >= diag.minRange && d <= diag.maxRange)
+                    continue;
+                }
+                for (const TilePoint orig : fireOrigins)
+                {
+                    const qint32 d = manhattanTile(orig, u.tile);
+                    const QPoint qOrig(orig.x, orig.y);
+                    const qint32 minR = std::max<qint32>(1, pUnit->getMinRange(qOrig));
+                    const qint32 maxR = std::max<qint32>(minR, pUnit->getMaxRange(qOrig));
+                    if (d >= minR && d <= maxR &&
+                        oracle.baseDamageAgainst(*pUnit, *pEnemy, d, minR, maxR) > 0.0)
                     {
                         ++diag.threatenedEnemiesCount;
                         diag.threatenedEnemyCapitalMilli += ledgerUnitCapitalMilli(u);
@@ -560,46 +804,96 @@ namespace Coordinator
             }
         }
 
-        // Incoming enemy strikers & friendly screening / chokepoint value.
-        const EnemyStrikerResult incoming =
-            countEnemyStrikersReachingTile(pMap, pPlayer, pUnit, dest, unitOrigin, ledger);
+        // Incoming enemy strikers & true graph interception screening.
+        CoachThreatCache threatCache(pMap, pPlayer, ledger, mobCache, false);
+        const CoachThreatCache::StrikerResult incoming =
+            threatCache.strikersReachingTile(pUnit, dest, unitOrigin, nullptr, ledger);
         diag.enemyStrikersReachingDestCount = incoming.count;
         diag.enemyStrikersTotalCapitalMilli = incoming.totalCapitalMilli;
 
-        bool ownPropNearby = false;
+        std::vector<std::pair<TilePoint, MilliFunds>> vipTargets;
         for (const auto & b : ledger.buildings)
         {
-            if (isOwnOrAllyOwner(pPlayer, pMap, b.ownerId) && manhattanTile(b.tile, dest) <= DIAG_SCREEN_RADIUS)
-            {
-                ownPropNearby = true;
-                break;
-            }
+            if (isOwnOrAllyOwner(pPlayer, pMap, b.ownerId))
+                vipTargets.push_back({b.tile, 0});
         }
+        std::vector<TilePoint> allyScreenTiles;
         for (const auto & u : ledger.units)
         {
-            if (u.uniqueId == pUnit->getUniqueID())
+            if (u.inTransport || u.uniqueId == pUnit->getUniqueID() ||
+                !isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+            {
                 continue;
-            if (!isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
-                continue;
-            const qint32 d = manhattanTile(u.tile, dest);
-            if (d > DIAG_SCREEN_RADIUS)
-                continue;
+            }
             Unit* pAlly = pMap->getUnit(u.uniqueId);
             if (pAlly == nullptr)
                 continue;
             const QPoint aPos(u.tile.x, u.tile.y);
-            const bool allyIsIndirect = pAlly->hasWeapons() && !pAlly->canMoveAndFire(aPos) && pAlly->getMaxRange(aPos) > 1;
+            const bool allyIsIndirect =
+                pAlly->hasWeapons() && !pAlly->canMoveAndFire(aPos) && pAlly->getMaxRange(aPos) > 1;
             const bool allyIsCapper = isCapperUnit(pAlly);
             const bool allyIsTransport = pAlly->getLoadingPlace() > 0;
             if (allyIsIndirect || allyIsCapper || allyIsTransport)
-            {
-                ++diag.friendlyUnitsScreenedCount;
-                diag.friendlyScreenedCapitalMilli += ledgerUnitCapitalMilli(u);
-            }
+                allyScreenTiles.push_back(u.tile);
         }
-        diag.blocksEnemyPathToOwnPropOrIndirect =
-            (diag.enemyStrikersReachingDestCount > 0) &&
-            (diag.friendlyUnitsScreenedCount > 0 || ownPropNearby);
+
+        if (incoming.count > 0 && (!vipTargets.empty() || !allyScreenTiles.empty()))
+        {
+            std::vector<TilePoint> withDestBlocked = threatCache.hostileTilesForStrikers();
+            withDestBlocked.push_back(dest);
+            bool blocksAny = false;
+            for (const auto & s : threatCache.strikers())
+            {
+                if (std::ranges::find(incoming.strikerIds, s.unitId) == incoming.strikerIds.end())
+                    continue;
+                if (s.ignoresUnitCollision || s.pUnit == nullptr || s.pUnit->getOwner() == nullptr)
+                    continue;
+                const MobilityCostGrid & eBase =
+                    mobCache.grid(*pMap, *s.pUnit->getOwner(), s.pUnit->getUnitID());
+                const MobilityCostGrid gridOpen =
+                    eBase.withBlockedTiles(threatCache.hostileTilesForStrikers());
+                const MobilityCostGrid gridBlocked = eBase.withBlockedTiles(withDestBlocked);
+                const qint32 eMp = std::max<qint32>(0, s.pUnit->getMovementpoints(QPoint(s.pos.x, s.pos.y)));
+                const auto etaOpen = buildTurnSteppedTurns(gridOpen, s.pos, eMp);
+                const auto etaBlocked = buildTurnSteppedTurns(gridBlocked, s.pos, eMp);
+                for (const TilePoint vip : allyScreenTiles)
+                {
+                    const std::size_t idx =
+                        static_cast<std::size_t>(vip.y) * static_cast<std::size_t>(w) +
+                        static_cast<std::size_t>(vip.x);
+                    if (idx < etaOpen.size() && idx < etaBlocked.size() &&
+                        etaBlocked[idx] > etaOpen[idx])
+                    {
+                        ++diag.friendlyUnitsScreenedCount;
+                        for (const auto & u : ledger.units)
+                        {
+                            if (!u.inTransport && u.tile == vip &&
+                                isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+                            {
+                                diag.friendlyScreenedCapitalMilli += ledgerUnitCapitalMilli(u);
+                            }
+                        }
+                        blocksAny = true;
+                    }
+                }
+                if (!blocksAny)
+                {
+                    for (const auto & [bPt, _] : vipTargets)
+                    {
+                        const std::size_t idx =
+                            static_cast<std::size_t>(bPt.y) * static_cast<std::size_t>(w) +
+                            static_cast<std::size_t>(bPt.x);
+                        if (idx < etaOpen.size() && idx < etaBlocked.size() &&
+                            etaBlocked[idx] > etaOpen[idx])
+                        {
+                            blocksAny = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            diag.blocksEnemyPathToOwnPropOrIndirect = blocksAny;
+        }
 
         // Capture phase exact turn-stepped ETAs.
         diag.canCapture = isCapperUnit(pUnit);
@@ -608,38 +902,29 @@ namespace Coordinator
         diag.cargoCount = pUnit->getLoadedUnitCount();
         diag.canResupply = isResupplyUnit(pUnit);
 
-        const bool needEtaGrid = diag.canCapture || diag.isTransporter || diag.canResupply ||
-            actionId == CoreAI::ACTION_LOAD || actionId == CoreAI::ACTION_UNLOAD;
-        std::vector<qint32> destEtaGrid;
-        if (needEtaGrid)
-            destEtaGrid = computeTurnSteppedEtaGrid(pMap, pUnit, dest);
-
         if (diag.canCapture && !destEtaGrid.empty())
         {
             diag.nearestUnownedFactoryTurnSteppedEta =
-                minEtaToUnownedBuildings(destEtaGrid, w, pPlayer, pMap, ledger, true);
+                minEtaToBuildings(destEtaGrid, w, pPlayer, pMap, ledger, true, false);
             diag.nearestUnownedPropTurnSteppedEta =
-                minEtaToUnownedBuildings(destEtaGrid, w, pPlayer, pMap, ledger, false);
+                minEtaToBuildings(destEtaGrid, w, pPlayer, pMap, ledger, false, false);
         }
 
-        // Transport, cargo, resupply, staging & drops.
+        // Transport, recursive cargo, resupply, staging & drops.
         if (diag.isTransporter)
         {
-            for (qint32 ci = 0; ci < diag.cargoCount; ++ci)
-            {
-                if (Unit* pCargo = pUnit->getLoadedUnit(ci); pCargo != nullptr)
-                {
-                    diag.loadedPassengerIds.push_back(pCargo->getUniqueID());
-                    diag.loadedCargoCapitalMilli += unitCapitalMilli(pCargo);
-                }
-            }
+            diag.loadedCargoCapitalMilli = recursiveLoadedCargoCapital(pUnit, diag.loadedPassengerIds);
         }
         if (diag.isTransporter || diag.canResupply)
         {
+            const bool repairCapable = canRepairAllies(pUnit);
             for (const auto & u : ledger.units)
             {
-                if (u.uniqueId == pUnit->getUniqueID() || !isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+                if (u.inTransport || u.uniqueId == pUnit->getUniqueID() ||
+                    !isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+                {
                     continue;
+                }
                 if (manhattanTile(u.tile, dest) != 1)
                     continue;
                 Unit* pAlly = pMap->getUnit(u.uniqueId);
@@ -649,12 +934,12 @@ namespace Coordinator
                     ++diag.adjacentCompatibleCappersOrCargo;
                 if (diag.canResupply)
                 {
-                    const bool needsSupply =
+                    const bool needsAmmoOrFuel =
                         (pAlly->getMaxFuel() > 0 && pAlly->getFuel() < pAlly->getMaxFuel()) ||
                         (pAlly->getMaxAmmo1() > 0 && pAlly->getAmmo1() < pAlly->getMaxAmmo1()) ||
-                        (pAlly->getMaxAmmo2() > 0 && pAlly->getAmmo2() < pAlly->getMaxAmmo2()) ||
-                        (pAlly->getHp() < DIAG_HP_FULL);
-                    if (needsSupply)
+                        (pAlly->getMaxAmmo2() > 0 && pAlly->getAmmo2() < pAlly->getMaxAmmo2());
+                    const bool needsHpRepair = repairCapable && pAlly->getHpRounded() < UNIT_HP_STEPS;
+                    if (needsAmmoOrFuel || needsHpRepair)
                     {
                         ++diag.adjacentResuppliedAlliesCount;
                         diag.resuppliedAlliesCapitalMilli += ledgerUnitCapitalMilli(u);
@@ -662,91 +947,134 @@ namespace Coordinator
                 }
             }
             if (!destEtaGrid.empty())
+            {
+                Unit* pSampleCargo = diag.cargoCount > 0 ? pUnit->getLoadedUnit(0) : nullptr;
                 diag.minTurnSteppedEtaToUnownedFront =
-                    minEtaAdjacentOrOnUnownedBuildings(destEtaGrid, w, h, pPlayer, pMap, ledger);
+                    minLegalDropEtaToBuildings(destEtaGrid, w, h, pPlayer, pMap, mobCache, pSampleCargo, ledger);
+            }
         }
 
-        // ACTION_LOAD or passenger boarding/approaching a transporter: walk ETA vs ferry ETA.
+        // ACTION_LOAD or passenger boarding: compare walk vs ferry ETA to the SAME target property.
         if (actionId == CoreAI::ACTION_LOAD || (diag.canCapture && !diag.isTransporter))
         {
-            const std::vector<qint32> walkEtaGrid =
-                !destEtaGrid.empty() ? destEtaGrid : computeTurnSteppedEtaGrid(pMap, pUnit, unitOrigin);
+            const std::vector<qint32> walkEtaGrid = !destEtaGrid.empty()
+                ? destEtaGrid
+                : buildHostileAwareEtaGrid(pMap, mobCache, pUnit, unitOrigin, hostileTiles);
             diag.passengerWalkEtaToNearestUnownedProp =
-                minEtaToUnownedBuildings(walkEtaGrid, w, pPlayer, pMap, ledger, false);
+                minEtaToBuildings(walkEtaGrid, w, pPlayer, pMap, ledger, false, false);
 
-            Unit* pTargetTrans = nullptr;
+            std::vector<Unit*> candidateTransports;
             if (pDestTerrain != nullptr && pDestTerrain->getUnit() != nullptr &&
                 pDestTerrain->getUnit() != pUnit && pDestTerrain->getUnit()->getLoadingPlace() > 0 &&
                 pDestTerrain->getUnit()->canTransportUnit(pUnit, true))
             {
-                pTargetTrans = pDestTerrain->getUnit();
+                candidateTransports.push_back(pDestTerrain->getUnit());
             }
             else if (actionId != CoreAI::ACTION_LOAD)
             {
-                qint32 bestDist = std::numeric_limits<qint32>::max();
                 for (const auto & u : ledger.units)
                 {
-                    if (!isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+                    if (u.inTransport || !isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
                         continue;
                     Unit* pCand = pMap->getUnit(u.uniqueId);
                     if (pCand != nullptr && pCand->getLoadingPlace() > 0 && pCand->canTransportUnit(pUnit, true))
+                        candidateTransports.push_back(pCand);
+                }
+            }
+
+            const std::vector<qint32> originWalkEta =
+                buildHostileAwareEtaGrid(pMap, mobCache, pUnit, unitOrigin, hostileTiles);
+            qint32 bestFerryEta = -1;
+            qint32 bestMatchingWalkEta = -1;
+            for (Unit* pTrans : candidateTransports)
+            {
+                const TilePoint transPos{pTrans->Unit::getX(), pTrans->Unit::getY()};
+                const std::size_t tIdx =
+                    static_cast<std::size_t>(transPos.y) * static_cast<std::size_t>(w) +
+                    static_cast<std::size_t>(transPos.x);
+                const qint32 walkToTrans =
+                    (actionId == CoreAI::ACTION_LOAD) ? 0
+                    : (tIdx < walkEtaGrid.size() ? walkEtaGrid[tIdx] : -1);
+                if (walkToTrans < 0)
+                    continue;
+                const auto transEta = buildHostileAwareEtaGrid(pMap, mobCache, pTrans, transPos, hostileTiles);
+                for (const auto & b : ledger.buildings)
+                {
+                    if (isOwnOrAllyOwner(pPlayer, pMap, b.ownerId))
+                        continue;
+                    qint32 dropEta = -1;
+                    auto tryDrop = [&](qint32 tx, qint32 ty) {
+                        if (tx < 0 || ty < 0 || tx >= w || ty >= h)
+                            return;
+                        if (!tileDropLegalForPassenger(pMap, mobCache, pUnit, {tx, ty}))
+                            return;
+                        const qint32 te = transEta[static_cast<std::size_t>(ty) * static_cast<std::size_t>(w) +
+                                                   static_cast<std::size_t>(tx)];
+                        if (te >= 0 && (dropEta < 0 || te < dropEta))
+                            dropEta = te;
+                    };
+                    tryDrop(b.tile.x, b.tile.y);
+                    for (const auto & [dx, dy] : ORTHO_DIRS)
+                        tryDrop(b.tile.x + dx, b.tile.y + dy);
+                    if (dropEta < 0)
+                        continue;
+                    const qint32 arrivalTurn = walkToTrans + dropEta + (pTrans->getHasMoved() ? 1 : 0);
+                    const std::size_t bIdx =
+                        static_cast<std::size_t>(b.tile.y) * static_cast<std::size_t>(w) +
+                        static_cast<std::size_t>(b.tile.x);
+                    const qint32 samePropWalk = bIdx < originWalkEta.size() ? originWalkEta[bIdx] : -1;
+                    if (bestFerryEta < 0 || arrivalTurn < bestFerryEta)
                     {
-                        const qint32 d = manhattanTile(u.tile, dest);
-                        if (d <= DIAG_SCREEN_RADIUS && d < bestDist)
-                        {
-                            bestDist = d;
-                            pTargetTrans = pCand;
-                        }
+                        bestFerryEta = arrivalTurn;
+                        bestMatchingWalkEta = samePropWalk;
                     }
                 }
             }
-            if (pTargetTrans != nullptr)
+            if (bestFerryEta >= 0)
             {
-                const TilePoint transPos{pTargetTrans->Unit::getX(), pTargetTrans->Unit::getY()};
-                const auto transEtaGrid = computeTurnSteppedEtaGrid(pMap, pTargetTrans, transPos);
-                const qint32 ferryFrontEta =
-                    minEtaAdjacentOrOnUnownedBuildings(transEtaGrid, w, h, pPlayer, pMap, ledger);
-                if (ferryFrontEta >= 0)
-                {
-                    // Boarding takes the current turn; unloading occurs on the transport's arrival turn + 1.
-                    diag.transportDropEtaToNearestUnownedProp = ferryFrontEta + 1;
-                    if (diag.passengerWalkEtaToNearestUnownedProp >= 0)
-                        diag.ferryTurnsSaved =
-                            diag.passengerWalkEtaToNearestUnownedProp - diag.transportDropEtaToNearestUnownedProp;
-                }
+                diag.transportDropEtaToNearestUnownedProp = bestFerryEta;
+                if (bestMatchingWalkEta >= 0)
+                    diag.ferryTurnsSaved = bestMatchingWalkEta - bestFerryEta;
             }
         }
 
-        // ACTION_UNLOAD planned drops (human drops enriched post-action via enrichUnloadDropDiagnostics).
-        if (!plannedDropTiles.empty())
+        // ACTION_UNLOAD multi-passenger drops querying cargoSlot per step.
+        if (!plannedUnloadSteps.empty())
         {
-            diag.dropTilesSelected = plannedDropTiles;
-            Unit* pFirstCargo = diag.cargoCount > 0 ? pUnit->getLoadedUnit(0) : nullptr;
-            for (const TilePoint dt : plannedDropTiles)
+            for (const PlannedUnloadStep & step : plannedUnloadSteps)
             {
+                const TilePoint dt = step.unloadTile;
+                diag.dropTilesSelected.push_back(dt);
                 if (!pMap->onMap(dt.x, dt.y))
                     continue;
-                if (pFirstCargo != nullptr)
+                Unit* pCargo = (step.cargoSlot >= 0 && step.cargoSlot < diag.cargoCount)
+                    ? pUnit->getLoadedUnit(step.cargoSlot)
+                    : (diag.cargoCount > 0 ? pUnit->getLoadedUnit(0) : nullptr);
+                if (pCargo != nullptr)
                 {
-                    const auto cargoEta = computeTurnSteppedEtaGrid(pMap, pFirstCargo, dt);
-                    const qint32 toProp = minEtaToUnownedBuildings(cargoEta, w, pPlayer, pMap, ledger, false);
+                    const auto cargoEta = buildHostileAwareEtaGrid(pMap, mobCache, pCargo, dt, hostileTiles);
+                    const qint32 toProp = minEtaToBuildings(cargoEta, w, pPlayer, pMap, ledger, false, false);
                     if (toProp >= 0 && (diag.droppedPassengerTurnSteppedEtaToTargetProp < 0 ||
                                         toProp < diag.droppedPassengerTurnSteppedEtaToTargetProp))
+                    {
                         diag.droppedPassengerTurnSteppedEtaToTargetProp = toProp;
-                    const auto dropRisk =
-                        countEnemyStrikersReachingTile(pMap, pPlayer, pFirstCargo, dt, unitOrigin, ledger);
+                    }
+                    const auto dropRisk = threatCache.strikersReachingTile(pCargo, dt, unitOrigin, nullptr, ledger);
                     diag.dropTileEnemyStrikersCount += dropRisk.count;
                 }
             }
         }
 
-        // Empty transport staging diagnostics (rendezvous with capper / open factory / exposed chokepoint).
+        // Empty transport staging diagnostics (corridor min-cut / exposure).
         if (diag.isTransporter && diag.cargoCount == 0 && !destEtaGrid.empty())
         {
             for (const auto & u : ledger.units)
             {
-                if (u.uniqueId == pUnit->getUniqueID() || !isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+                if (u.inTransport || u.uniqueId == pUnit->getUniqueID() ||
+                    !isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+                {
                     continue;
+                }
                 Unit* pAlly = pMap->getUnit(u.uniqueId);
                 if (pAlly == nullptr || !isCapperUnit(pAlly) || !pUnit->canTransportUnit(pAlly, true))
                     continue;
@@ -757,14 +1085,19 @@ namespace Coordinator
                                                    static_cast<std::size_t>(tx)];
                     if (eta >= 0 && (diag.turnSteppedEtaFromDestToNearestFriendlyCapper < 0 ||
                                      eta < diag.turnSteppedEtaFromDestToNearestFriendlyCapper))
+                    {
                         diag.turnSteppedEtaFromDestToNearestFriendlyCapper = eta;
+                    }
                 };
                 checkTile(u.tile.x, u.tile.y);
                 for (const auto & [dx, dy] : ORTHO_DIRS)
                     checkTile(u.tile.x + dx, u.tile.y + dy);
             }
+            std::vector<TilePoint> unownedPropSinks;
             for (const auto & b : ledger.buildings)
             {
+                if (!isOwnOrAllyOwner(pPlayer, pMap, b.ownerId))
+                    unownedPropSinks.push_back(b.tile);
                 if (!b.isProductionSite || !isOwnOrAllyOwner(pPlayer, pMap, b.ownerId))
                     continue;
                 if (pMap->getTerrain(b.tile.x, b.tile.y)->getUnit() != nullptr)
@@ -776,18 +1109,25 @@ namespace Coordinator
                                                    static_cast<std::size_t>(tx)];
                     if (eta >= 0 && (diag.turnSteppedEtaFromDestToNearestOpenFactory < 0 ||
                                      eta < diag.turnSteppedEtaFromDestToNearestOpenFactory))
+                    {
                         diag.turnSteppedEtaFromDestToNearestOpenFactory = eta;
+                    }
                 };
                 checkTile(b.tile.x, b.tile.y);
                 for (const auto & [dx, dy] : ORTHO_DIRS)
                     checkTile(b.tile.x + dx, b.tile.y + dy);
             }
-            diag.onChokepointOrExposedCoast =
-                (diag.orthogonalPassableNeighbors <= DIAG_CHOKEPOINT_MAX_NEIGHBORS) ||
-                (diag.enemyStrikersReachingDestCount > 0);
+            bool narrowCut = false;
+            if (!unownedPropSinks.empty() && unitBaseGrid.tileEnterable(dest.x, dest.y))
+            {
+                const std::vector<TilePoint> sources{dest};
+                const qint32 cut = UnifiedProductionModel::computeGridCorridorMinCut(
+                    unitBaseGrid, sources, unownedPropSinks);
+                narrowCut = (cut == 1);
+            }
+            diag.onChokepointOrExposedCoast = narrowCut || (diag.enemyStrikersReachingDestCount > 0);
         }
 
-        (void)fronts;
         return diag;
     }
 
@@ -799,6 +1139,10 @@ namespace Coordinator
         if (pMap == nullptr || pPlayer == nullptr || droppedUnitIds.empty())
             return;
         const qint32 w = pMap->getMapWidth();
+        MobilityFieldCache mobCache;
+        const std::vector<TilePoint> hostileTiles = hostileTilesForSide(pPlayer, pMap, afterLedger, false);
+        CoachThreatCache threatCache(pMap, pPlayer, afterLedger, mobCache, false);
+
         diag.dropTilesSelected.clear();
         diag.droppedPassengerTurnSteppedEtaToTargetProp = -1;
         diag.dropTileEnemyStrikersCount = 0;
@@ -810,12 +1154,14 @@ namespace Coordinator
                 continue;
             const TilePoint dt{pDropped->Unit::getX(), pDropped->Unit::getY()};
             diag.dropTilesSelected.push_back(dt);
-            const auto cargoEta = computeTurnSteppedEtaGrid(pMap, pDropped, dt);
-            const qint32 toProp = minEtaToUnownedBuildings(cargoEta, w, pPlayer, pMap, afterLedger, false);
+            const auto cargoEta = buildHostileAwareEtaGrid(pMap, mobCache, pDropped, dt, hostileTiles);
+            const qint32 toProp = minEtaToBuildings(cargoEta, w, pPlayer, pMap, afterLedger, false, false);
             if (toProp >= 0 && (diag.droppedPassengerTurnSteppedEtaToTargetProp < 0 ||
                                 toProp < diag.droppedPassengerTurnSteppedEtaToTargetProp))
+            {
                 diag.droppedPassengerTurnSteppedEtaToTargetProp = toProp;
-            const auto dropRisk = countEnemyStrikersReachingTile(pMap, pPlayer, pDropped, dt, INVALID_TILE, afterLedger);
+            }
+            const auto dropRisk = threatCache.strikersReachingTile(pDropped, dt, INVALID_TILE, nullptr, afterLedger);
             diag.dropTileEnemyStrikersCount += dropRisk.count;
         }
     }
@@ -823,7 +1169,8 @@ namespace Coordinator
     std::vector<FrontCaptureScheduleEntry> computeFrontCaptureSchedule(
         GameMap* pMap, Player* pPlayer, qint32 currentDay, qint32 capturePointsLimit,
         const std::map<qint32, TilePoint> & unitPosOverrides,
-        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts)
+        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts,
+        bool forEnemy)
     {
         std::vector<FrontCaptureScheduleEntry> result;
         if (pMap == nullptr || pPlayer == nullptr)
@@ -831,8 +1178,9 @@ namespace Coordinator
 
         const qint32 w = pMap->getMapWidth();
         const qint32 h = pMap->getMapHeight();
-        const qint32 capLimit = capturePointsLimit > 0 ? capturePointsLimit : DIAG_DEFAULT_CAP_LIMIT;
-        const qint32 fullCapTurns = (capLimit + DIAG_DEFAULT_CAP_RATE - 1) / DIAG_DEFAULT_CAP_RATE;
+        const qint32 capLimit = capturePointsLimit > 0 ? capturePointsLimit : Unit::MAX_CAPTURE_POINTS;
+        MobilityFieldCache mobCache;
+        const std::vector<TilePoint> hostileTiles = hostileTilesForSide(pPlayer, pMap, ledger, forEnemy);
 
         struct LiveCapperEta
         {
@@ -853,18 +1201,21 @@ namespace Coordinator
 
         for (const auto & u : ledger.units)
         {
-            if (!isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+            if (u.inTransport || !matchesSide(pPlayer, pMap, u.ownerId, forEnemy))
                 continue;
             Unit* pU = pMap->getUnit(u.uniqueId);
             if (pU == nullptr)
                 continue;
             TilePoint pos = u.tile;
-            if (auto it = unitPosOverrides.find(u.uniqueId); it != unitPosOverrides.end() && pMap->onMap(it->second.x, it->second.y))
+            if (auto it = unitPosOverrides.find(u.uniqueId);
+                it != unitPosOverrides.end() && pMap->onMap(it->second.x, it->second.y))
+            {
                 pos = it->second;
+            }
             if (isCapperUnit(pU))
-                cappers.push_back({u.uniqueId, pU, pos, computeTurnSteppedEtaGrid(pMap, pU, pos)});
+                cappers.push_back({u.uniqueId, pU, pos, buildHostileAwareEtaGrid(pMap, mobCache, pU, pos, hostileTiles)});
             if (pU->getLoadingPlace() > 0)
-                transports.push_back({u.uniqueId, pU, pos, computeTurnSteppedEtaGrid(pMap, pU, pos)});
+                transports.push_back({u.uniqueId, pU, pos, buildHostileAwareEtaGrid(pMap, mobCache, pU, pos, hostileTiles)});
         }
 
         for (const auto & f : fronts.fronts)
@@ -883,58 +1234,57 @@ namespace Coordinator
             }
 
             std::vector<qint32> propCapDays;
+            std::set<qint32> frontCapperIds;
+            qint32 sumCapRate = 0;
             for (const TilePoint pt : f.propertyTiles)
             {
                 Building* pBldg = pMap->getTerrain(pt.x, pt.y)->getBuilding();
                 if (pBldg == nullptr)
                     continue;
                 const qint32 ownerId = pBldg->getOwner() != nullptr ? pBldg->getOwner()->getPlayerID() : NO_OWNER;
-                if (isOwnOrAllyOwner(pPlayer, pMap, ownerId))
+                if (matchesSide(pPlayer, pMap, ownerId, forEnemy))
                     continue;
 
                 qint32 bestTurns = -1;
+                const QPoint qPt(pt.x, pt.y);
                 for (const auto & cap : cappers)
                 {
                     const qint32 eta = cap.etaGrid[static_cast<std::size_t>(pt.y) * static_cast<std::size_t>(w) +
                                                    static_cast<std::size_t>(pt.x)];
                     if (eta < 0)
                         continue;
+                    if (frontCapperIds.insert(cap.unitId).second)
+                        sumCapRate += std::max<qint32>(1, cap.pUnit->getCaptureRate(qPt));
+                    const qint32 rate = std::max<qint32>(1, cap.pUnit->getCaptureRate(qPt));
                     const qint32 remCap = (cap.pos == pt && cap.pUnit != nullptr)
                         ? std::max<qint32>(0, capLimit - cap.pUnit->getCapturePoints())
                         : capLimit;
-                    const qint32 capTurns = std::max<qint32>(1, (remCap + DIAG_DEFAULT_CAP_RATE - 1) / DIAG_DEFAULT_CAP_RATE);
+                    const qint32 capTurns = std::max<qint32>(1, (remCap + rate - 1) / rate);
                     const qint32 finishTurns = eta + capTurns - 1;
                     if (bestTurns < 0 || finishTurns < bestTurns)
                         bestTurns = finishTurns;
                 }
-                // Check transport ferry arrival for properties unreachable on foot or faster by transport.
                 for (const auto & tr : transports)
                 {
-                    qint32 dropEta = -1;
-                    auto checkDrop = [&](qint32 tx, qint32 ty) {
-                        if (tx < 0 || ty < 0 || tx >= w || ty >= h)
-                            return;
-                        const qint32 e = tr.etaGrid[static_cast<std::size_t>(ty) * static_cast<std::size_t>(w) +
-                                                    static_cast<std::size_t>(tx)];
-                        if (e >= 0 && (dropEta < 0 || e < dropEta))
-                            dropEta = e;
-                    };
-                    checkDrop(pt.x, pt.y);
-                    for (const auto & [dx, dy] : ORTHO_DIRS)
-                        checkDrop(pt.x + dx, pt.y + dy);
-                    if (dropEta < 0)
+                    if (tr.pUnit == nullptr)
                         continue;
-
+                    Unit* pSampleCargo = nullptr;
                     qint32 passengerId = NO_UNIT;
                     qint32 boardWait = -1;
                     qint32 walkEta = -1;
+                    qint32 capRate = 0;
                     for (qint32 ci = 0; ci < tr.pUnit->getLoadedUnitCount(); ++ci)
                     {
                         if (Unit* pCargo = tr.pUnit->getLoadedUnit(ci); isCapperUnit(pCargo))
                         {
-                            passengerId = pCargo->getUniqueID();
-                            boardWait = 0;
-                            break;
+                            const qint32 r = std::max<qint32>(1, pCargo->getCaptureRate(qPt));
+                            if (pSampleCargo == nullptr || r > capRate)
+                            {
+                                pSampleCargo = pCargo;
+                                passengerId = pCargo->getUniqueID();
+                                boardWait = 0;
+                                capRate = r;
+                            }
                         }
                     }
                     if (boardWait < 0)
@@ -949,33 +1299,48 @@ namespace Coordinator
                             {
                                 boardWait = toTr;
                                 passengerId = cap.unitId;
+                                pSampleCargo = cap.pUnit;
+                                capRate = std::max<qint32>(1, cap.pUnit->getCaptureRate(qPt));
                                 walkEta = cap.etaGrid[static_cast<std::size_t>(pt.y) * static_cast<std::size_t>(w) +
                                                       static_cast<std::size_t>(pt.x)];
                             }
                         }
                     }
-                    if (boardWait >= 0)
+                    if (boardWait < 0 || pSampleCargo == nullptr || capRate <= 0)
+                        continue;
+                    qint32 dropEta = -1;
+                    auto checkDrop = [&](qint32 tx, qint32 ty) {
+                        if (tx < 0 || ty < 0 || tx >= w || ty >= h)
+                            return;
+                        if (!tileDropLegalForPassenger(pMap, mobCache, pSampleCargo, {tx, ty}))
+                            return;
+                        const qint32 e = tr.etaGrid[static_cast<std::size_t>(ty) * static_cast<std::size_t>(w) +
+                                                    static_cast<std::size_t>(tx)];
+                        if (e >= 0 && (dropEta < 0 || e < dropEta))
+                            dropEta = e;
+                    };
+                    checkDrop(pt.x, pt.y);
+                    for (const auto & [dx, dy] : ORTHO_DIRS)
+                        checkDrop(pt.x + dx, pt.y + dy);
+                    if (dropEta < 0)
+                        continue;
+
+                    const qint32 ferryDropEta = boardWait + dropEta + (boardWait > 0 ? 1 : 0);
+                    const qint32 capTurns = std::max<qint32>(1, (capLimit + capRate - 1) / capRate);
+                    const qint32 ferryFinish = ferryDropEta + capTurns - 1;
+                    if (bestTurns < 0 || ferryFinish < bestTurns)
                     {
-                        const qint32 ferryDropEta = boardWait + dropEta + 1;
-                        const qint32 ferryFinish = ferryDropEta + fullCapTurns - 1;
-                        if (bestTurns < 0 || ferryFinish < bestTurns)
+                        bestTurns = ferryFinish;
+                        if (frontCapperIds.insert(passengerId).second)
+                            sumCapRate += capRate;
+                        const qint32 saved = (walkEta >= 0) ? (walkEta - ferryDropEta) : 0;
+                        const bool alreadyRecorded = std::ranges::any_of(entry.ferryAssignments, [&](const FerryAssignmentDiag & fa) {
+                            return fa.transportId == tr.unitId && fa.passengerId == passengerId;
+                        });
+                        if (!alreadyRecorded)
                         {
-                            bestTurns = ferryFinish;
-                            const qint32 saved = (walkEta >= 0) ? (walkEta - ferryDropEta) : 0;
-                            bool alreadyRecorded = false;
-                            for (const auto & fa : entry.ferryAssignments)
-                            {
-                                if (fa.transportId == tr.unitId && fa.passengerId == passengerId)
-                                {
-                                    alreadyRecorded = true;
-                                    break;
-                                }
-                            }
-                            if (!alreadyRecorded)
-                            {
-                                entry.ferryAssignments.push_back(
-                                    {tr.unitId, passengerId, f.frontId, walkEta, ferryDropEta, saved});
-                            }
+                            entry.ferryAssignments.push_back(
+                                {tr.unitId, passengerId, f.frontId, walkEta, ferryDropEta, saved});
                         }
                     }
                 }
@@ -989,10 +1354,11 @@ namespace Coordinator
                 entry.earliestCaptureDay = propCapDays.front();
                 if (static_cast<qint32>(propCapDays.size()) >= f.unownedProperties)
                 {
-                    // Multiple unowned properties on one front with fewer cappers serialize across turns.
-                    const qint32 activeCappers = std::max<qint32>(1, static_cast<qint32>(cappers.size()));
+                    const qint32 activeCappers = std::max<qint32>(1, static_cast<qint32>(frontCapperIds.size()));
+                    const qint32 avgRate = std::max<qint32>(1, sumCapRate / activeCappers);
+                    const qint32 avgCapTurns = std::max<qint32>(1, (capLimit + avgRate - 1) / avgRate);
                     const qint32 extraWaves = (f.unownedProperties - 1) / activeCappers;
-                    entry.fullControlDay = propCapDays.back() + extraWaves * fullCapTurns;
+                    entry.fullControlDay = propCapDays.back() + extraWaves * avgCapTurns;
                 }
             }
             result.push_back(std::move(entry));
@@ -1003,145 +1369,231 @@ namespace Coordinator
     TeamPhaseSummary computeTeamPhaseSummary(
         GameMap* pMap, Player* pPlayer,
         const std::map<qint32, TilePoint> & unitPosOverrides,
-        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts)
+        const CoachBoardLedger & ledger, const FrontClusterPartition & fronts,
+        bool forEnemy)
     {
         TeamPhaseSummary summary;
         if (pMap == nullptr || pPlayer == nullptr)
             return summary;
         summary.valid = true;
 
-        struct OwnUnitEval
+        MobilityFieldCache mobCache;
+        DamageOracle oracle(*pMap);
+        CoachThreatCache threatCache(pMap, pPlayer, ledger, mobCache, forEnemy);
+        const std::vector<TilePoint> actorHostiles = hostileTilesForSide(pPlayer, pMap, ledger, forEnemy);
+
+        struct SideUnitEval
         {
             qint32 unitId{NO_UNIT};
             Unit* pUnit{nullptr};
             TilePoint pos{INVALID_TILE};
-            TilePoint origPos{INVALID_TILE};
             MilliFunds capital{0};
             MilliFunds cost{0};
-            QString domain;
+            UnitDomain domain{UnitDomain::Ground};
             bool armed{false};
             bool isTransporter{false};
             bool isCapper{false};
-            EnemyStrikerResult incoming;
+            CoachThreatCache::StrikerResult incoming;
         };
 
-        std::vector<OwnUnitEval> ownUnits;
-        MilliFunds totalOwnCost = 0;
+        std::vector<SideUnitEval> sideUnits;
+        MilliFunds totalSideCost = 0;
         for (const auto & u : ledger.units)
         {
-            if (!isOwnOrAllyOwner(pPlayer, pMap, u.ownerId))
+            if (u.inTransport || !matchesSide(pPlayer, pMap, u.ownerId, forEnemy))
                 continue;
             Unit* pU = pMap->getUnit(u.uniqueId);
             if (pU == nullptr)
                 continue;
             TilePoint pos = u.tile;
-            if (auto it = unitPosOverrides.find(u.uniqueId); it != unitPosOverrides.end() && pMap->onMap(it->second.x, it->second.y))
+            if (auto it = unitPosOverrides.find(u.uniqueId);
+                it != unitPosOverrides.end() && pMap->onMap(it->second.x, it->second.y))
+            {
                 pos = it->second;
-            OwnUnitEval ev;
+            }
+            SideUnitEval ev;
             ev.unitId = u.uniqueId;
             ev.pUnit = pU;
             ev.pos = pos;
-            ev.origPos = u.tile;
             ev.capital = ledgerUnitCapitalMilli(u);
             ev.cost = u.cost;
-            ev.domain = domainLabelForUnit(pU);
+            ev.domain = domainForUnit(pU);
             ev.armed = pU->hasWeapons() && pU->getMaxRange(QPoint(pos.x, pos.y)) > 0;
             ev.isTransporter = pU->getLoadingPlace() > 0;
             ev.isCapper = isCapperUnit(pU);
-            ev.incoming = countEnemyStrikersReachingTile(pMap, pPlayer, pU, pos, u.tile, ledger);
-            totalOwnCost += ev.cost;
-            ownUnits.push_back(std::move(ev));
+            ev.incoming = threatCache.strikersReachingTile(pU, pos, u.tile, &unitPosOverrides, ledger);
+            totalSideCost += ev.cost;
+            sideUnits.push_back(std::move(ev));
         }
 
-        const MilliFunds meanCost = ownUnits.empty() ? 0 : (totalOwnCost / static_cast<MilliFunds>(ownUnits.size()));
+        const MilliFunds meanCost = sideUnits.empty()
+            ? 0 : (totalSideCost / static_cast<MilliFunds>(sideUnits.size()));
         const qint32 w = pMap->getMapWidth();
+        const qint32 mapH = pMap->getMapHeight();
 
-        // 1. Safe T+1 Assault Wave Staging by domain & synchronized wave per contested front.
-        std::map<qint32, std::pair<qint32, MilliFunds>> frontWaveCountAndCap;
-        for (const auto & ev : ownUnits)
+        std::vector<std::uint8_t> postOverrideOccupied(
+            static_cast<std::size_t>(std::max<qint32>(0, w)) *
+                static_cast<std::size_t>(std::max<qint32>(0, mapH)),
+            0);
+        for (const auto & u : ledger.units)
         {
+            if (u.inTransport)
+                continue;
+            TilePoint pos = u.tile;
+            if (auto it = unitPosOverrides.find(u.uniqueId);
+                it != unitPosOverrides.end() && pMap->onMap(it->second.x, it->second.y))
+            {
+                pos = it->second;
+            }
+            if (pMap->onMap(pos.x, pos.y))
+            {
+                postOverrideOccupied[static_cast<std::size_t>(pos.y) * static_cast<std::size_t>(w) +
+                                     static_cast<std::size_t>(pos.x)] = 1;
+            }
+        }
+
+        auto domainBucket = [&](UnitDomain d) -> DomainWaveSummary & {
+            switch (d)
+            {
+                case UnitDomain::Air:
+                    return summary.airWave;
+                case UnitDomain::Naval:
+                    return summary.navalWave;
+                case UnitDomain::Ground:
+                    break;
+            }
+            return summary.groundWave;
+        };
+
+        // 1. Safe T+1 Assault Wave Staging (each unit assigned to at most one conserved front).
+        std::vector<std::vector<qint32>> unitEtaCache(sideUnits.size());
+        const auto getUnitEta = [&](std::size_t idx) -> const std::vector<qint32> & {
+            if (unitEtaCache[idx].empty())
+            {
+                unitEtaCache[idx] = buildHostileAwareEtaGrid(
+                    pMap, mobCache, sideUnits[idx].pUnit, sideUnits[idx].pos, actorHostiles);
+            }
+            return unitEtaCache[idx];
+        };
+
+        auto canUnitStrikeTileIn1Turn = [&](std::size_t idx, Unit* pAttacker, TilePoint pos,
+                                            qint32 minR, qint32 maxR, bool canMoveFire,
+                                            TilePoint target, Unit* pTargetUnit) -> bool {
+            if (!canMoveFire)
+            {
+                const qint32 d = manhattanTile(pos, target);
+                if (d < minR || d > maxR)
+                    return false;
+                return pTargetUnit == nullptr ||
+                       oracle.baseDamageAgainst(*pAttacker, *pTargetUnit, d, minR, maxR) > 0.0;
+            }
+            const auto & grid = getUnitEta(idx);
+            if (grid.empty())
+                return false;
+            const qint32 yMin = std::max<qint32>(0, target.y - maxR);
+            const qint32 yMax = std::min<qint32>(mapH - 1, target.y + maxR);
+            const qint32 xMin = std::max<qint32>(0, target.x - maxR);
+            const qint32 xMax = std::min<qint32>(w - 1, target.x + maxR);
+            for (qint32 y = yMin; y <= yMax; ++y)
+            {
+                for (qint32 x = xMin; x <= xMax; ++x)
+                {
+                    const qint32 d = std::abs(x - target.x) + std::abs(y - target.y);
+                    if (d < minR || d > maxR)
+                        continue;
+                    const TilePoint pt{x, y};
+                    if (pt == target)
+                        continue;
+                    const std::size_t cell =
+                        static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x);
+                    const qint32 eta = grid[cell];
+                    if (eta < 0 || eta > 1)
+                        continue;
+                    if (pt != pos && postOverrideOccupied[cell] != 0)
+                        continue;
+                    if (pTargetUnit == nullptr)
+                        return true;
+                    const QPoint qPt(x, y);
+                    const qint32 localMin = std::max<qint32>(1, pAttacker->getMinRange(qPt));
+                    const qint32 localMax = std::max<qint32>(localMin, pAttacker->getMaxRange(qPt));
+                    if (d >= localMin && d <= localMax &&
+                        oracle.baseDamageAgainst(*pAttacker, *pTargetUnit, d, localMin, localMax) > 0.0)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        std::map<qint32, std::pair<qint32, MilliFunds>> frontWaveCountAndCap;
+        for (std::size_t i = 0; i < sideUnits.size(); ++i)
+        {
+            const auto & ev = sideUnits[i];
             if (!ev.armed)
                 continue;
             const QPoint qPos(ev.pos.x, ev.pos.y);
-            const qint32 minR = ev.pUnit->getMinRange(qPos);
+            const qint32 minR = std::max<qint32>(1, ev.pUnit->getMinRange(qPos));
             const qint32 maxR = ev.pUnit->getMaxRange(qPos);
             const bool canMoveFire = ev.pUnit->canMoveAndFire(qPos);
-            const auto etaGrid = computeTurnSteppedEtaGrid(pMap, ev.pUnit, ev.pos);
 
-            std::set<qint32> reachedFronts;
-            auto canStrikeTileIn1Turn = [&](TilePoint target) -> bool {
-                if (!canMoveFire)
-                {
-                    const qint32 d = manhattanTile(ev.pos, target);
-                    return d >= minR && d <= maxR;
-                }
-                const qint32 yMin = std::max<qint32>(0, target.y - maxR);
-                const qint32 yMax = std::min<qint32>(pMap->getMapHeight() - 1, target.y + maxR);
-                const qint32 xMin = std::max<qint32>(0, target.x - maxR);
-                const qint32 xMax = std::min<qint32>(w - 1, target.x + maxR);
-                for (qint32 y = yMin; y <= yMax; ++y)
-                {
-                    for (qint32 x = xMin; x <= xMax; ++x)
-                    {
-                        const qint32 d = std::abs(x - target.x) + std::abs(y - target.y);
-                        if (d < minR || d > maxR)
-                            continue;
-                        const qint32 eta = etaGrid[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
-                                                   static_cast<std::size_t>(x)];
-                        if (eta >= 0 && eta <= 1)
-                            return true;
-                    }
-                }
-                return false;
-            };
-
+            qint32 primaryFront = -1;
+            qint32 bestDist = std::numeric_limits<qint32>::max();
+            bool anyFront = false;
             for (const auto & u : ledger.units)
             {
+                if (u.inTransport || matchesSide(pPlayer, pMap, u.ownerId, forEnemy))
+                    continue;
                 Unit* pEnemy = pMap->getUnit(u.uniqueId);
-                if (pEnemy == nullptr || pEnemy->getOwner() == nullptr ||
-                    !pPlayer->isEnemy(pEnemy->getOwner()) || pEnemy->isStealthed(pPlayer))
+                if (pEnemy == nullptr || pEnemy->getOwner() == nullptr)
                     continue;
-                if (ev.pUnit->getBaseDamage(pEnemy) <= 0.0)
+                if (!forEnemy && pEnemy->isStealthed(pPlayer))
                     continue;
-                if (canStrikeTileIn1Turn(u.tile))
+                if (canUnitStrikeTileIn1Turn(i, ev.pUnit, ev.pos, minR, maxR, canMoveFire, u.tile, pEnemy))
                 {
+                    const qint32 d = manhattanTile(ev.pos, u.tile);
                     const qint32 fid = fronts.frontAt(u.tile);
-                    reachedFronts.insert(fid >= 0 ? fid : -1);
+                    if (!anyFront || d < bestDist)
+                    {
+                        anyFront = true;
+                        bestDist = d;
+                        primaryFront = fid >= 0 ? fid : -1;
+                    }
                 }
             }
             for (const auto & f : fronts.fronts)
             {
-                if (f.unownedProperties <= 0 || reachedFronts.count(f.frontId) > 0)
+                if (f.unownedProperties <= 0)
                     continue;
                 for (const TilePoint pt : f.propertyTiles)
                 {
-                    if (canStrikeTileIn1Turn(pt))
+                    if (canUnitStrikeTileIn1Turn(i, ev.pUnit, ev.pos, minR, maxR, canMoveFire, pt, nullptr))
                     {
-                        reachedFronts.insert(f.frontId);
+                        const qint32 d = manhattanTile(ev.pos, pt);
+                        if (!anyFront || d < bestDist)
+                        {
+                            anyFront = true;
+                            bestDist = d;
+                            primaryFront = f.frontId;
+                        }
                         break;
                     }
                 }
             }
 
-            DomainWaveSummary & domSummary = (ev.domain == QStringLiteral("AIR"))
-                ? summary.airWave
-                : ((ev.domain == QStringLiteral("NAVAL")) ? summary.navalWave : summary.groundWave);
-
+            DomainWaveSummary & domSummary = domainBucket(ev.domain);
             if (ev.incoming.count > 0)
             {
                 ++domSummary.exposedCount;
                 domSummary.exposedCapitalMilli += ev.capital;
             }
-            else if (!reachedFronts.empty())
+            else if (anyFront)
             {
                 ++domSummary.safeStagedCount;
                 domSummary.safeStagedCapitalMilli += ev.capital;
-                for (const qint32 fid : reachedFronts)
-                {
-                    auto & agg = frontWaveCountAndCap[fid];
-                    ++agg.first;
-                    agg.second += ev.capital;
-                }
+                auto & agg = frontWaveCountAndCap[primaryFront];
+                ++agg.first;
+                agg.second += ev.capital;
             }
         }
 
@@ -1157,72 +1609,40 @@ namespace Coordinator
             }
         }
 
-        // 2. Air & Naval / Transport Escort Envelope (counter-cover against threatening enemy strikers).
-        const qint32 mapH = pMap->getMapHeight();
-        std::vector<std::vector<qint32>> allyEtaCache(ownUnits.size());
-        auto allyCanReachRing = [&](std::size_t allyIdx, const OwnUnitEval & ally,
-                                    TilePoint target, qint32 aMin, qint32 aMax, bool canMoveFire) -> bool {
-            if (!canMoveFire)
-            {
-                const qint32 d = manhattanTile(ally.pos, target);
-                return d >= aMin && d <= aMax;
-            }
-            auto & grid = allyEtaCache[allyIdx];
-            if (grid.empty())
-                grid = computeTurnSteppedEtaGrid(pMap, ally.pUnit, ally.pos);
-            if (grid.empty())
-                return false;
-            const qint32 yMin = std::max<qint32>(0, target.y - aMax);
-            const qint32 yMax = std::min<qint32>(mapH - 1, target.y + aMax);
-            const qint32 xMin = std::max<qint32>(0, target.x - aMax);
-            const qint32 xMax = std::min<qint32>(w - 1, target.x + aMax);
-            for (qint32 y = yMin; y <= yMax; ++y)
-            {
-                for (qint32 x = xMin; x <= xMax; ++x)
-                {
-                    const qint32 d = std::abs(x - target.x) + std::abs(y - target.y);
-                    if (d < aMin || d > aMax)
-                        continue;
-                    const qint32 eta = grid[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
-                                            static_cast<std::size_t>(x)];
-                    if (eta >= 0 && eta <= 1)
-                        return true;
-                }
-            }
-            return false;
-        };
-        auto hasFriendlyCounterCover = [&](const OwnUnitEval & vip) -> bool {
+        // 2. Escort envelope with conserved counter-cover (requires >= 1 viable counter responder).
+        auto hasFriendlyCounterCover = [&](const SideUnitEval & vip) -> bool {
+            MilliFunds coverCap = 0;
             for (const qint32 enemyId : vip.incoming.strikerIds)
             {
                 Unit* pThreat = pMap->getUnit(enemyId);
                 if (pThreat == nullptr)
                     continue;
                 const TilePoint threatPos{pThreat->Unit::getX(), pThreat->Unit::getY()};
-                for (std::size_t ai = 0; ai < ownUnits.size(); ++ai)
+                for (std::size_t ai = 0; ai < sideUnits.size(); ++ai)
                 {
-                    const auto & ally = ownUnits[ai];
+                    const auto & ally = sideUnits[ai];
                     if (ally.unitId == vip.unitId || !ally.armed)
                         continue;
-                    if (ally.pUnit->getBaseDamage(pThreat) <= 0.0)
-                        continue;
                     const QPoint aPos(ally.pos.x, ally.pos.y);
-                    const qint32 aMin = ally.pUnit->getMinRange(aPos);
+                    const qint32 aMin = std::max<qint32>(1, ally.pUnit->getMinRange(aPos));
                     const qint32 aMax = ally.pUnit->getMaxRange(aPos);
                     const bool canMoveFire = ally.pUnit->canMoveAndFire(aPos);
-                    if (allyCanReachRing(ai, ally, vip.pos, aMin, aMax, canMoveFire) ||
-                        allyCanReachRing(ai, ally, threatPos, aMin, aMax, canMoveFire))
-                        return true;
+                    if (canUnitStrikeTileIn1Turn(ai, ally.pUnit, ally.pos, aMin, aMax, canMoveFire, vip.pos, pThreat) ||
+                        canUnitStrikeTileIn1Turn(ai, ally.pUnit, ally.pos, aMin, aMax, canMoveFire, threatPos, pThreat))
+                    {
+                        coverCap += ally.capital;
+                    }
                 }
             }
-            return false;
+            return coverCap >= vip.incoming.totalCapitalMilli / 2 && coverCap > 0;
         };
 
-        for (const auto & ev : ownUnits)
+        for (const auto & ev : sideUnits)
         {
             if (ev.incoming.count <= 0)
                 continue;
-            const bool isHighValueStrike = !ev.isTransporter && !ev.isCapper && ev.armed &&
-                (ev.cost >= meanCost || ev.domain != QStringLiteral("GROUND"));
+            const bool isHighValueStrike =
+                !ev.isTransporter && !ev.isCapper && ev.armed && ev.cost >= meanCost;
             if (ev.isTransporter)
             {
                 ++summary.transportsInThreatTotal;
@@ -1254,7 +1674,8 @@ namespace Coordinator
         QJsonArray arr;
         if (pPlayer == nullptr)
             return arr;
-        for (qint32 i = 0; i < DIAG_MAX_CO_SLOTS; ++i)
+        const qint32 coCount = std::max<qint32>(0, pPlayer->getMaxCoCount());
+        for (qint32 i = 0; i < coCount; ++i)
         {
             CO* pCo = pPlayer->getCO(i);
             if (pCo == nullptr)
@@ -1286,7 +1707,7 @@ namespace Coordinator
         return QJsonObject{
             {"valid", true},
             {"unitType", d.unitType},
-            {"unitDomain", d.unitDomain},
+            {"unitDomain", QString::fromLatin1(unitDomainName(d.unitDomain))},
             {"dest", QJsonArray{d.dest.x, d.dest.y}},
             {"canMoveAndFire", d.canMoveAndFire},
             {"minRange", d.minRange},
