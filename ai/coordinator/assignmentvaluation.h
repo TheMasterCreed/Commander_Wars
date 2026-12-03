@@ -58,7 +58,7 @@ namespace Coordinator
                  economic.enemyCapital, economic.actionCost, economic.resourceCost,
                  economic.scriptedCapital, economic.revaluation})
             {
-                if (!RelativeStockDetail::checkedAdd(ledger, term))
+                if (!checkedAdd(ledger, term))
                 {
                     return std::nullopt;
                 }
@@ -84,12 +84,12 @@ namespace Coordinator
                  future.targetContinuationRemoved, future.propertyContinuation,
                  future.partnerContinuation})
             {
-                if (!RelativeStockDetail::checkedAdd(continuation, term))
+                if (!checkedAdd(continuation, term))
                 {
                     return false;
                 }
             }
-            return RelativeStockDetail::checkedAdd(ledger, continuation);
+            return checkedAdd(ledger, continuation);
         }
 
         inline std::optional<MilliFunds> checkedCapitalAdjustment(
@@ -99,9 +99,9 @@ namespace Coordinator
             MilliFunds adjustment = staticValue;
             if (!nonnegativeRoundedProductFits(fire.targetReplacementCost, dealt, UNIT_HP_STEPS) ||
                 !nonnegativeRoundedProductFits(fire.targetReplacementCost, granted, UNIT_HP_STEPS) ||
-                !RelativeStockDetail::checkedSubtract(
+                !checkedSubtract(
                     adjustment, bookDamage(fire.targetReplacementCost, dealt)) ||
-                !RelativeStockDetail::checkedAdd(
+                !checkedAdd(
                     adjustment, bookDamage(fire.targetReplacementCost, granted)))
             {
                 return std::nullopt;
@@ -117,7 +117,7 @@ namespace Coordinator
             const MilliFunds survivingShot =
                 dealt >= fire.targetHpSteps ? 0 : fire.targetBestShotAfter;
             const std::optional<MilliFunds> capital = checkedCapitalAdjustment(fire, staticValue, granted);
-            if (!RelativeStockDetail::checkedSubtract(staticCredit, survivingShot) || !capital)
+            if (!checkedSubtract(staticCredit, survivingShot) || !capital)
             {
                 return false;
             }
@@ -126,9 +126,9 @@ namespace Coordinator
             {
                 return true;
             }
-            return RelativeStockDetail::checkedSubtract(adjustment, staticCredit) &&
+            return checkedSubtract(adjustment, staticCredit) &&
                    nonnegativeRoundedProductFits(staticCredit, granted, dealt) &&
-                   RelativeStockDetail::checkedAdd(
+                   checkedAdd(
                        adjustment, proRatedCredit(staticCredit, granted, dealt));
         }
 
@@ -144,9 +144,9 @@ namespace Coordinator
             const ContinuationDelta & future = candidate.valuation.continuation;
             std::optional<MilliFunds> value =
                 candidate.valuation.valid ? checkedLedgerTotal(candidate.valuation.ledger) : std::nullopt;
-            if (!value || !RelativeStockDetail::checkedAdd(*value, future.propertyContinuation) ||
-                !RelativeStockDetail::checkedAdd(*value, future.partnerContinuation) ||
-                !RelativeStockDetail::checkedSubtract(*value, bestShot(candidate.actorNextShotsAtOrigin)))
+            if (!value || !checkedAdd(*value, future.propertyContinuation) ||
+                !checkedAdd(*value, future.partnerContinuation) ||
+                !checkedSubtract(*value, bestShot(candidate.actorNextShotsAtOrigin)))
             {
                 return std::nullopt;
             }

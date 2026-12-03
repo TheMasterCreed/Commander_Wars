@@ -196,6 +196,7 @@ namespace Coordinator
         MilliFunds replacementCost{0};
         double lastSeenHp{static_cast<double>(UNIT_HP_STEPS)};
         std::int32_t movement{0};
+        bool ignoresCollision{false};
         TilePoint lastSeenTile{INVALID_TILE};
         std::vector<TilePoint> beliefTiles;
         // Indexed by knowledgeUnitIndex: max base damage friendly ki deals to / receives in counter from this stealth enemy.

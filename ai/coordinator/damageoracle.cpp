@@ -276,15 +276,6 @@ namespace Coordinator
         return {best, best > 0.0 ? bestSlot : WeaponSlotKind::None};
     }
 
-    std::pair<double, std::int8_t> DamageOracle::bestSlotDamageWithSlot(
-        Unit & attacker, Unit & defender, std::int32_t distance, std::int32_t minRange,
-        std::int32_t maxRange, bool firstHasAmmo, bool secondHasAmmo)
-    {
-        const auto [dmg, kind] = bestSlotDamageWithKind(
-            attacker, defender, distance, minRange, maxRange, firstHasAmmo, secondHasAmmo);
-        return {dmg, static_cast<std::int8_t>(kind)};
-    }
-
     void DamageOracle::setLuckPeek(quint32 turnNonce, qint32 ownPlayerId)
     {
         if (m_luckPeekEnabled && m_turnLuckNonce == turnNonce && m_ownPlayerId == ownPlayerId)

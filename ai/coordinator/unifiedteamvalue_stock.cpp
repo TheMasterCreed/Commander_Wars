@@ -1028,7 +1028,7 @@ namespace Coordinator
             if (!forEnemy)
             {
                 if (ep.hqStrategicBonus > 0)
-                    RelativeStockDetail::checkedAdd(val, (ep.hqStrategicBonus * (h - arrivalTurn)) / h);
+                    checkedAdd(val, (ep.hqStrategicBonus * (h - arrivalTurn)) / h);
                 if (ep.isSilo && !ep.isFromProductionModel && liveSiloValue > 0)
                 {
                     if (ep.owner == OwnerSign::Neutral)
@@ -1042,42 +1042,42 @@ namespace Coordinator
                         if (minEnemySiloTurn < baseHorizon)
                         {
                             if (arrivalTurn < minEnemySiloTurn)
-                                RelativeStockDetail::checkedAdd(val, (liveSiloValue * 2 * (h - arrivalTurn)) / h);
+                                checkedAdd(val, (liveSiloValue * 2 * (h - arrivalTurn)) / h);
                         }
                         else
                         {
-                            RelativeStockDetail::checkedAdd(val, (liveSiloValue * (h - arrivalTurn)) / h);
+                            checkedAdd(val, (liveSiloValue * (h - arrivalTurn)) / h);
                         }
                     }
                     else
                     {
-                        RelativeStockDetail::checkedAdd(val, (liveSiloValue * (h - arrivalTurn)) / h);
+                        checkedAdd(val, (liveSiloValue * (h - arrivalTurn)) / h);
                     }
                 }
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid() && ep.isFromProductionModel)
                 {
                     const MilliFunds prod = self.m_productionModel->siteCaptureProductionSurplus(ep.tile, arrivalTurn, h);
                     if (prod > 0)
-                        RelativeStockDetail::checkedAdd(val, prod);
+                        checkedAdd(val, prod);
                     const MilliFunds cb = self.m_productionModel->combatBonusCaptureValue(ep.tile, arrivalTurn, h, false, true);
                     if (cb > 0)
-                        RelativeStockDetail::checkedAdd(val, cb);
+                        checkedAdd(val, cb);
                 }
             }
             else
             {
                 if (ep.enemyHqStrategicBonus > 0)
-                    RelativeStockDetail::checkedAdd(val, (ep.enemyHqStrategicBonus * (h - arrivalTurn)) / h);
+                    checkedAdd(val, (ep.enemyHqStrategicBonus * (h - arrivalTurn)) / h);
                 if (ep.isSilo && !ep.isFromProductionModel && ep.enemySiloBonus > 0)
-                    RelativeStockDetail::checkedAdd(val, (ep.enemySiloBonus * (h - arrivalTurn)) / h);
+                    checkedAdd(val, (ep.enemySiloBonus * (h - arrivalTurn)) / h);
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid() && ep.isFromProductionModel)
                 {
                     const MilliFunds cb = self.m_productionModel->combatBonusCaptureValue(ep.tile, arrivalTurn, h, true, true);
                     if (cb > 0)
-                        RelativeStockDetail::checkedAdd(val, cb);
+                        checkedAdd(val, cb);
                     const MilliFunds denial = self.m_productionModel->enemyCaptureInterruptStrategicValue(ep.tile, 0, arrivalTurn, h);
                     if (denial > 0)
-                        RelativeStockDetail::checkedAdd(val, denial);
+                        checkedAdd(val, denial);
                 }
             }
             return val;
@@ -1213,7 +1213,7 @@ namespace Coordinator
                     const int weightTurns = horizon - bestMetric;
                     const MilliFunds basePull = (liveCap * weightTurns) / (horizon * UNIT_HP_STEPS);
                     const MilliFunds resupplyPull = lowAmmo ? ((liveCap * weightTurns) / horizon) : 0;
-                    RelativeStockDetail::checkedAdd(sideScore, std::max(basePull, resupplyPull));
+                    checkedAdd(sideScore, std::max(basePull, resupplyPull));
                 }
             }
             return sideScore;
@@ -1519,13 +1519,13 @@ namespace Coordinator
                 const MilliFunds deniedIncome = scalePaybackToRelevanceHorizon(
                     cn.rawIncomePerTurn * static_cast<MilliFunds>(hDelay - eEta), hDelay);
                 if (deniedIncome > 0)
-                    RelativeStockDetail::checkedAdd(denialVal, deniedIncome);
+                    checkedAdd(denialVal, deniedIncome);
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid())
                 {
                     const MilliFunds deniedBonus =
                         self.m_productionModel->combatBonusCaptureValue(cn.tile, eEta, hDelay, true, false);
                     if (deniedBonus > 0)
-                        RelativeStockDetail::checkedAdd(denialVal, deniedBonus);
+                        checkedAdd(denialVal, deniedBonus);
                 }
             }
             return denialVal;
@@ -2312,10 +2312,10 @@ namespace Coordinator
                 {
                     const MilliFunds inc = propertyIncomeOneTurnSwingAt(cand.destination);
                     if (inc > 0)
-                        RelativeStockDetail::checkedAdd(noCtxVal, scalePaybackToRelevanceHorizon(inc * hDelay, hDelay));
+                        checkedAdd(noCtxVal, scalePaybackToRelevanceHorizon(inc * hDelay, hDelay));
                 }
             }
-            RelativeStockDetail::checkedAdd(noCtxVal, StockHelper::zeroFactoryRelayDelta(*this, eval, state));
+            checkedAdd(noCtxVal, StockHelper::zeroFactoryRelayDelta(*this, eval, state));
             return noCtxVal;
         }
         const std::int32_t hDelay = m_stockField.horizonTurns() > 0
@@ -2597,8 +2597,8 @@ namespace Coordinator
             !m_productionModel->input().templates.empty();
         const MilliFunds expansionGain = (!useProdSurplus && entry.spawnGain > 0)
             ? std::max(entry.spawnGain, strategicBonus) : strategicBonus;
-        RelativeStockDetail::checkedAdd(val, expansionGain);
-        RelativeStockDetail::checkedAdd(val, StockHelper::zeroFactoryRelayDelta(*this, eval, state));
+        checkedAdd(val, expansionGain);
+        checkedAdd(val, StockHelper::zeroFactoryRelayDelta(*this, eval, state));
         if (m_fast && entry.hasValidFloor && !m_fast->lastNodePokeExtraTurns.empty())
         {
             std::vector<std::size_t> order(witTurns.size());
@@ -2627,7 +2627,7 @@ namespace Coordinator
                 {
                     const MilliFunds delayLoss = scalePaybackToRelevanceHorizon(
                         oneTurnInc * static_cast<MilliFunds>(std::min(hDelay - witTurns[n], totalExtra)), hDelay);
-                    RelativeStockDetail::checkedSubtract(val, delayLoss);
+                    checkedSubtract(val, delayLoss);
                 }
             }
         }
@@ -2638,7 +2638,7 @@ namespace Coordinator
             const MilliFunds neutralDenial = StockHelper::computeConservedNeutralDenial(
                 *this, state, witTurns, matchedStratTurns, blocked, hDelay);
             if (neutralDenial > 0)
-                RelativeStockDetail::checkedAdd(val, neutralDenial);
+                checkedAdd(val, neutralDenial);
         }
         return val;
     }
@@ -2779,7 +2779,7 @@ namespace Coordinator
                     *this, ep, false, 0, baseHorizon, liveEnemySilos, liveSiloValue);
                 if (val > 0)
                 {
-                    RelativeStockDetail::checkedAdd(finishNowStratBonus, val);
+                    checkedAdd(finishNowStratBonus, val);
                     finishedStratTiles.push_back(ep.tile);
                 }
             }
@@ -2924,7 +2924,7 @@ namespace Coordinator
             if (ep.isHq)
                 maxHqBonus = std::max(maxHqBonus, effVal);
             else
-                RelativeStockDetail::checkedAdd(nonHqBonus, effVal);
+                checkedAdd(nonHqBonus, effVal);
         }
         return finishNowStratBonus + std::max(maxHqBonus, nonHqBonus);
     }
@@ -3390,7 +3390,7 @@ namespace Coordinator
                                 ? StockHelper::strategicPropNetAtTurn(
                                       *this, stratProp, true, postFin, baseHorizon, noSilos, 0)
                                 : 0;
-                            RelativeStockDetail::checkedAdd(denialSum, std::max<MilliFunds>(0, vBefore - vAfter));
+                            checkedAdd(denialSum, std::max<MilliFunds>(0, vBefore - vAfter));
                         }
                     }
                     const MilliFunds plainInc = propertyIncomeOneTurnSwingAt(ep.tile);
@@ -3398,7 +3398,7 @@ namespace Coordinator
                     {
                         const MilliFunds dPlain = scalePaybackToRelevanceHorizon(
                             plainInc * static_cast<MilliFunds>(std::min(baseHorizon, postFin) - baseFin), baseHorizon);
-                        RelativeStockDetail::checkedAdd(denialSum, dPlain);
+                        checkedAdd(denialSum, dPlain);
                     }
                 }
             }
@@ -3427,7 +3427,7 @@ namespace Coordinator
             if (ep.isHq)
                 maxHqRisk = std::max(maxHqRisk, risk);
             else
-                RelativeStockDetail::checkedAdd(nonHqRisk, risk);
+                checkedAdd(nonHqRisk, risk);
         }
         for (const auto & ownProp : m_static->ownCapturableProperties)
         {
@@ -3446,7 +3446,7 @@ namespace Coordinator
                 if (ownProp.isHq)
                     maxHqRisk = std::max(maxHqRisk, plainRisk);
                 else
-                    RelativeStockDetail::checkedAdd(nonHqRisk, plainRisk);
+                    checkedAdd(nonHqRisk, plainRisk);
             }
         }
         return {hqSafe, std::max(maxHqRisk, nonHqRisk)};
@@ -3680,7 +3680,7 @@ namespace Coordinator
                     const MilliFunds doomCap = combatCapitalLoss(cost, hpAfter, 0.0) + pawn.loadedCargoCost;
                     const MilliFunds doomLoss = (doomCap * static_cast<MilliFunds>(horizon - starveT)) / horizon;
                     if (doomLoss > 0)
-                        RelativeStockDetail::checkedSubtract(total, doomLoss);
+                        checkedSubtract(total, doomLoss);
                     continue;
                 }
             }
@@ -3740,7 +3740,7 @@ namespace Coordinator
             const MilliFunds offlineCost = (liveCap * turnsToRepair) / horizon;
             const MilliFunds netRepair = disc - offlineCost;
             if (netRepair > 0)
-                RelativeStockDetail::checkedAdd(total, netRepair);
+                checkedAdd(total, netRepair);
         }
 
         // Price explicit ally heal service actions (Black Boat repair, zero fabricated non-doomed refill pricing).
@@ -3760,7 +3760,7 @@ namespace Coordinator
             {
                 const MilliFunds healGain = static_cast<MilliFunds>(std::llround(
                     (static_cast<double>(ap.replacementCost) * actualSteps) / UNIFIED_HP_STEPS_DOUBLE));
-                RelativeStockDetail::checkedAdd(total, healGain - sa.healCost);
+                checkedAdd(total, healGain - sa.healCost);
             }
         }
         return total;
@@ -3919,8 +3919,7 @@ namespace Coordinator
                 }
             }
             rsGrid = effectiveGridId(rsGrid);
-            // WAVE1-SHIM: Wave 2 adds RememberedStealthEnemy::ignoresCollision; default blocking.
-            const bool rsIgnoresCol = false;
+            const bool rsIgnoresCol = rs.ignoresCollision;
 
             MilliFunds sumRevealVal = 0;
             MilliFunds sumAmbushRisk = 0;
@@ -3975,11 +3974,11 @@ namespace Coordinator
                         const MilliFunds net = std::max<MilliFunds>(0, (eLoss - cLoss) - k.curActionNet);
                         if (net > 0)
                         {
-                            RelativeStockDetail::checkedAdd(tileRevealNet, net);
+                            checkedAdd(tileRevealNet, net);
                             remTargetHp = sAfter;
                         }
                     }
-                    RelativeStockDetail::checkedAdd(sumRevealVal, tileRevealNet);
+                    checkedAdd(sumRevealVal, tileRevealNet);
                     if (remTargetHp <= 0.0)
                         continue;
                 }
@@ -4009,7 +4008,7 @@ namespace Coordinator
                     const double fAfter = engineHpAfterReply(f.hp, hit);
                     MilliFunds fLoss = combatCapitalLoss(f.cost, f.hp, fAfter);
                     if (fAfter <= 0.0 && f.cargoCost > 0)
-                        RelativeStockDetail::checkedAdd(fLoss, f.cargoCost);
+                        checkedAdd(fLoss, f.cargoCost);
                     MilliFunds ctrLoss = 0;
                     if (f.minR <= 1 && fAfter > 0.0 && static_cast<std::size_t>(f.ki) < rs.friendlyBaseDamage.size() &&
                         rs.friendlyBaseDamage[static_cast<std::size_t>(f.ki)] > 0.0)
@@ -4024,10 +4023,10 @@ namespace Coordinator
                     const MilliFunds netRisk = std::max<MilliFunds>(0, fLoss - ctrLoss);
                     bestRiskAtBt = std::max(bestRiskAtBt, netRisk);
                 }
-                RelativeStockDetail::checkedAdd(sumAmbushRisk, bestRiskAtBt);
+                checkedAdd(sumAmbushRisk, bestRiskAtBt);
             }
             const MilliFunds expectedVal = (sumRevealVal - sumAmbushRisk) / static_cast<MilliFunds>(uniqueBelief.size());
-            RelativeStockDetail::checkedAdd(totalUncertaintyPhi, expectedVal);
+            checkedAdd(totalUncertaintyPhi, expectedVal);
         }
         return totalUncertaintyPhi;
     }

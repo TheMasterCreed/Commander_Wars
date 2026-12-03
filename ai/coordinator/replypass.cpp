@@ -39,7 +39,7 @@ namespace Coordinator
         std::optional<MilliFunds> checkedStockSum(MilliFunds exactNonStock, MilliFunds owned, MilliFunds stock)
         {
             MilliFunds sum = exactNonStock;
-            if (!RelativeStockDetail::checkedAdd(sum, owned) || !RelativeStockDetail::checkedAdd(sum, stock))
+            if (!checkedAdd(sum, owned) || !checkedAdd(sum, stock))
             {
                 return std::nullopt;
             }
@@ -320,7 +320,7 @@ namespace Coordinator
             {
                 MilliFunds margin = lower;
                 if (lower <= incumbent.interval.upper ||
-                    !RelativeStockDetail::checkedSubtract(margin, incumbent.interval.upper))
+                    !checkedSubtract(margin, incumbent.interval.upper))
                 {
                     return std::nullopt;
                 }
@@ -361,7 +361,7 @@ namespace Coordinator
                     return false;
                 }
                 candidate.gain = candidate.upper;
-                if (!RelativeStockDetail::checkedSubtract(candidate.gain, incumbent.interval.upper))
+                if (!checkedSubtract(candidate.gain, incumbent.interval.upper))
                 {
                     refuseInterval(change, ReplyStockStatus::ArithmeticFailure);
                     return false;
@@ -599,7 +599,7 @@ namespace Coordinator
                 return ReplyPassMismatch::Interval;
             }
             MilliFunds margin = made.changedLower;
-            return RelativeStockDetail::checkedSubtract(margin, made.incumbentUpper) && margin > 0 &&
+            return checkedSubtract(margin, made.incumbentUpper) && margin > 0 &&
                            margin == made.margin ?
                 ReplyPassMismatch::None : ReplyPassMismatch::Margin;
         }

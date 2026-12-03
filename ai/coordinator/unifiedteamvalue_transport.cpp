@@ -549,7 +549,7 @@ namespace Coordinator
                     const MilliFunds gain = newMarg - prevMarg;
                     if (gain <= 0)
                         continue;
-                    RelativeStockDetail::checkedAdd(totalGain, gain);
+                    checkedAdd(totalGain, gain);
                     const std::uint8_t claimByte = static_cast<std::uint8_t>(std::clamp(ownTurn, 1, MAX_MAP_REACH_HORIZON));
                     claimedProps[pi] = claimByte;
                     if (usedPropsOut != nullptr)
@@ -682,7 +682,7 @@ namespace Coordinator
                         if (cBase > 0.0)
                         {
                             const double rawC = sameActionCounterDamage(aDef, cBase, remHp, rawH, ceilHpSteps(aHp));
-                            RelativeStockDetail::checkedAdd(
+                            checkedAdd(
                                 oppCtrLoss, combatCapitalLoss(ap.replacementCost, aHp, engineHpAfterReply(aHp, engineShotDamage(rawC))));
                         }
                     }
@@ -888,7 +888,7 @@ namespace Coordinator
                 const MilliFunds gain = std::max<MilliFunds>(0, newVal - oldVal);
                 if (gain <= 0)
                     continue;
-                RelativeStockDetail::checkedAdd(totalGain, gain);
+                checkedAdd(totalGain, gain);
                 const std::uint8_t claimByte = static_cast<std::uint8_t>(std::clamp(ownTurn, 1, MAX_MAP_REACH_HORIZON));
                 claimedProps[pi] = claimByte;
                 if (usedPropsOut != nullptr)
@@ -1204,7 +1204,7 @@ namespace Coordinator
                     const MilliFunds unloadGain = evaluateUnloadAfterE0Combo(
                         self, eval, state, cKi, ud.unloadTile, trDest, *dropPtr, actTurn, horizon,
                         claimedProps, nullptr, forEnemy, remTargetCap, nullptr, convoyCombatKis);
-                    RelativeStockDetail::checkedAdd(sideTotal, unloadGain);
+                    checkedAdd(sideTotal, unloadGain);
                 }
 
                 // 2. Evaluate aboard & newly loaded cargo delivery without double-deduction.
@@ -1343,7 +1343,7 @@ namespace Coordinator
                             claimedProps.swap(bestPropsSnap);
                         if (bestVal > 0)
                         {
-                            RelativeStockDetail::checkedAdd(sideTotal, bestVal);
+                            checkedAdd(sideTotal, bestVal);
                             if (bestTarget != INVALID_TILE)
                             {
                                 hasPrevCargoDrop = true;
@@ -1414,7 +1414,7 @@ namespace Coordinator
                             {
                                 const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
                                 const MilliFunds evacSave = (pLiveCap * static_cast<MilliFunds>(horizon - cand.tLoad)) / horizon;
-                                RelativeStockDetail::checkedAdd(dVal, evacSave);
+                                checkedAdd(dVal, evacSave);
                             }
                             const std::size_t candEmbIdx = static_cast<std::size_t>(cand.embIdx);
                             const bool betterCand = dVal > bestSlotGain ||
@@ -1531,7 +1531,7 @@ namespace Coordinator
                         }
                         if (!bestPropsSnap.empty())
                             claimedProps.swap(bestPropsSnap);
-                        RelativeStockDetail::checkedAdd(sideTotal, bestSlotGain);
+                        checkedAdd(sideTotal, bestSlotGain);
                         if (!forEnemy && winEntriesOut != nullptr && bestEmbTile != INVALID_TILE)
                             winEntriesOut->push_back({trKi, bestEmbTile, 0});
                     }
@@ -1587,7 +1587,7 @@ namespace Coordinator
                     if (sp.tile == pt && sp.isSilo)
                     {
                         const MilliFunds sVal = forEnemy ? sp.enemySiloBonus : sp.siloBonus;
-                        RelativeStockDetail::checkedAdd(strat, sVal);
+                        checkedAdd(strat, sVal);
                     }
                 }
                 int bestWalk = UNIFIED_UNREACHABLE_COST;
@@ -1744,7 +1744,7 @@ namespace Coordinator
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
         MilliFunds swing = scalePaybackToRelevanceHorizon(propertyIncomeOneTurnSwingAt(tile), horizon);
         if (m_productionModel != nullptr && m_productionModel->valid())
-            RelativeStockDetail::checkedAdd(swing, m_productionModel->enemyCaptureInterruptStrategicValue(tile, 0, 1, horizon));
+            checkedAdd(swing, m_productionModel->enemyCaptureInterruptStrategicValue(tile, 0, 1, horizon));
         return swing;
     }
 
@@ -1760,15 +1760,15 @@ namespace Coordinator
         if (m_productionModel != nullptr && m_productionModel->valid() && canProduce)
         {
             if (isOwnProp)
-                RelativeStockDetail::checkedAdd(
+                checkedAdd(
                     total, m_productionModel->enemyCaptureInterruptStrategicValue(tile, 0, ownTurn, horizon));
             else if (!forEnemy)
-                RelativeStockDetail::checkedAdd(
+                checkedAdd(
                     total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon));
             else
-                RelativeStockDetail::checkedAdd(
+                checkedAdd(
                     total, m_productionModel->enemyCaptureInterruptStrategicValue(tile, 0, ownTurn, horizon));
-            RelativeStockDetail::checkedAdd(
+            checkedAdd(
                 total, m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, forEnemy, true));
         }
         return total;

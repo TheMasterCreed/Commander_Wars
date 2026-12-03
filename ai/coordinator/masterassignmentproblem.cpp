@@ -1952,7 +1952,7 @@ namespace Coordinator
             const auto & candidate = actor.candidates[static_cast<std::size_t>(choices[slot])];
             const auto value = checkedSeatedCandidateValue(
                 candidate.source, result.plan.action(actionIndex).plannedDamageSteps);
-            if (!value || !RelativeStockDetail::checkedAdd(result.seatedEconomicTotal, *value))
+            if (!value || !checkedAdd(result.seatedEconomicTotal, *value))
             {
                 result.error = MasterAssignmentReplayError::InvalidValuation;
                 result.actorSlot = actor.canonicalSlot;
@@ -1993,7 +1993,7 @@ namespace Coordinator
             }
             seen[static_cast<std::size_t>(selection.actionIndex)] = true;
             if (isLiveState(assignment.plan.action(selection.actionIndex).state) &&
-                !RelativeStockDetail::checkedAdd(total, selection.seatedValue))
+                !checkedAdd(total, selection.seatedValue))
             {
                 return std::nullopt;
             }

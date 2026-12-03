@@ -670,7 +670,7 @@ namespace Coordinator
                 }
                 if (rLossE1 > ctrLoss)
                 {
-                    RelativeStockDetail::checkedAdd(totalE1Loss, rLossE1 - ctrLoss);
+                    checkedAdd(totalE1Loss, rLossE1 - ctrLoss);
                     if (totalE1Loss >= abortThreshold)
                         return totalE1Loss;
                     remHp = rNext;
@@ -950,7 +950,7 @@ namespace Coordinator
                 ctx.readyUnits[static_cast<std::size_t>(bestIdx)].used = true;
                 if (bestFireSq != INVALID_TILE)
                     ctx.claimedF1Squares.push_back(bestFireSq);
-                RelativeStockDetail::checkedAdd(ctx.res.total, bestNet);
+                checkedAdd(ctx.res.total, bestNet);
                 ctx.res.executedEnemyAfterF1[e] = bestAfterE;
                 ctx.res.executedUsedFriendlies.push_back(retKi);
                 ctx.res.executedFriendlyNextPos[retKi] = retDest;
@@ -975,9 +975,9 @@ namespace Coordinator
                     hiddenUnspottedAmbush = !spottedAtF0;
                 }
                 waveShots.push_back(WaveRetShot{retKi, retDest, bestAfterE, bestNet, hiddenUnspottedAmbush});
-                RelativeStockDetail::checkedAdd(waveTotalNet, bestNet);
+                checkedAdd(waveTotalNet, bestNet);
                 if (!hiddenUnspottedAmbush)
-                    RelativeStockDetail::checkedAdd(waveVisibleNet, bestNet);
+                    checkedAdd(waveVisibleNet, bestNet);
                 simShooterHp = bestAfterE;
                 if (waveVisibleNet > initialRemRealized)
                     break;
@@ -991,11 +991,11 @@ namespace Coordinator
                     if (std::ranges::find(ctx.capperShooters, e) != ctx.capperShooters.end() &&
                         std::ranges::find(ctx.res.deterredCapShooters, e) == ctx.res.deterredCapShooters.end())
                         ctx.res.deterredCapShooters.push_back(e);
-                    RelativeStockDetail::checkedAdd(ctx.res.deterredF1NetByShooter[e], waveTotalNet);
+                    checkedAdd(ctx.res.deterredF1NetByShooter[e], waveTotalNet);
                     if (initialRemRealized > 0)
                     {
-                        RelativeStockDetail::checkedAdd(ctx.res.deterredE0RealizedByShooter[e], initialRemRealized);
-                        RelativeStockDetail::checkedAdd(ctx.res.minimaxTotal, initialRemRealized);
+                        checkedAdd(ctx.res.deterredE0RealizedByShooter[e], initialRemRealized);
+                        checkedAdd(ctx.res.minimaxTotal, initialRemRealized);
                     }
                     auto & detRets = ctx.res.deterredRetaliatorsByShooter[e];
                     for (const auto & ws : waveShots)
@@ -1012,7 +1012,7 @@ namespace Coordinator
                         ctx.res.usedFriendlies.push_back(ws.retKi);
                         ctx.res.friendlyNextPos[ws.retKi] = ws.retDest;
                     }
-                    RelativeStockDetail::checkedAdd(ctx.res.minimaxTotal, waveTotalNet);
+                    checkedAdd(ctx.res.minimaxTotal, waveTotalNet);
                 }
             }
         }
@@ -1205,7 +1205,7 @@ namespace Coordinator
                 if (nextHp <= 0.0)
                     out.kills.push_back(victims[st.victimIdx].ki);
                 out.strikes.push_back({attackers[st.attackerIdx].ki, st.openedTile, gain});
-                RelativeStockDetail::checkedAdd(out.totalLoss, gain);
+                checkedAdd(out.totalLoss, gain);
             }
         }
     };
@@ -1470,9 +1470,9 @@ namespace Coordinator
                     const MilliFunds loss = combatCapitalLoss(up.replacementCost, curHp[u], nextHp);
                     curHp[u] = nextHp;
                     if (up.enemy)
-                        RelativeStockDetail::checkedAdd(totalSwing, loss);
+                        checkedAdd(totalSwing, loss);
                     else
-                        RelativeStockDetail::checkedSubtract(totalSwing, loss);
+                        checkedSubtract(totalSwing, loss);
                 }
             }
         }
@@ -1501,8 +1501,8 @@ namespace Coordinator
             const int actorKi = member.knowledgeUnitIndex;
             const MilliFunds ownShotTarget = actor.ownShot.targetCapital;
             const MilliFunds ownShotCounter = actor.ownShot.counterCapital;
-            if (!RelativeStockDetail::checkedAdd(net, ownShotTarget) ||
-                !RelativeStockDetail::checkedSubtract(net, ownShotCounter))
+            if (!checkedAdd(net, ownShotTarget) ||
+                !checkedSubtract(net, ownShotCounter))
                 return std::nullopt;
             if (actor.ownShot.target >= 0 &&
                 static_cast<std::size_t>(actor.ownShot.target) < m_local.units.size() &&
@@ -1511,7 +1511,7 @@ namespace Coordinator
             {
                 cargoCredited[static_cast<std::size_t>(actor.ownShot.target)] = 1;
                 const MilliFunds eCargo = m_local.units[static_cast<std::size_t>(actor.ownShot.target)].loadedCargoCost;
-                if (eCargo > 0 && !RelativeStockDetail::checkedAdd(net, eCargo))
+                if (eCargo > 0 && !checkedAdd(net, eCargo))
                     return std::nullopt;
             }
             if (actor.stepsAfterOwnActions <= 0 &&
@@ -1521,7 +1521,7 @@ namespace Coordinator
                 cargoCredited[static_cast<std::size_t>(actorKi)] = 1;
                 carrierDied[static_cast<std::size_t>(actorKi)] = 1;
                 const MilliFunds cargo = m_local.units[static_cast<std::size_t>(actorKi)].loadedCargoCost;
-                if (cargo > 0 && !RelativeStockDetail::checkedSubtract(net, cargo))
+                if (cargo > 0 && !checkedSubtract(net, cargo))
                     return std::nullopt;
             }
         }
@@ -1538,8 +1538,8 @@ namespace Coordinator
                         tCost, static_cast<double>(shot.hpStepsBefore), static_cast<double>(shot.hpStepsAfter));
                 }
             }
-            if (!RelativeStockDetail::checkedAdd(net, shot.counterCapital) ||
-                !RelativeStockDetail::checkedSubtract(net, targetCap))
+            if (!checkedAdd(net, shot.counterCapital) ||
+                !checkedSubtract(net, targetCap))
                 return std::nullopt;
             if (shot.hpStepsAfter <= 0 &&
                 shot.targetKnowledge >= 0 && static_cast<std::size_t>(shot.targetKnowledge) < m_local.units.size())
@@ -1550,7 +1550,7 @@ namespace Coordinator
                     cargoCredited[static_cast<std::size_t>(shot.targetKnowledge)] = 1;
                     const MilliFunds cargo =
                         m_local.units[static_cast<std::size_t>(shot.targetKnowledge)].loadedCargoCost;
-                    if (cargo > 0 && !RelativeStockDetail::checkedSubtract(net, cargo))
+                    if (cargo > 0 && !checkedSubtract(net, cargo))
                         return std::nullopt;
                 }
             }
@@ -1562,7 +1562,7 @@ namespace Coordinator
                 {
                     cargoCredited[static_cast<std::size_t>(shot.shooterIndex)] = 1;
                     const MilliFunds cargo = m_local.units[static_cast<std::size_t>(shot.shooterIndex)].loadedCargoCost;
-                    if (cargo > 0 && !RelativeStockDetail::checkedAdd(net, cargo))
+                    if (cargo > 0 && !checkedAdd(net, cargo))
                         return std::nullopt;
                 }
             }
@@ -1594,7 +1594,7 @@ namespace Coordinator
             const double pHp = getUnitHp(actorKi);
             const MilliFunds pLoss = combatCapitalLoss(passenger.replacementCost, pHp, 0.0) +
                 passenger.loadedCargoCost;
-            if (pLoss > 0 && !RelativeStockDetail::checkedSubtract(net, pLoss))
+            if (pLoss > 0 && !checkedSubtract(net, pLoss))
                 return std::nullopt;
         }
         if (!m_local.ownFire)
@@ -1615,7 +1615,7 @@ namespace Coordinator
                     if (comp.kind == ComponentKind::Fire && !isTerrainTargetId(comp.fire.targetUnitId))
                     {
                         const MilliFunds cap = (comp.fire.targetReplacementCost * actor.grantedDamage) / UNIT_HP_STEPS;
-                        if (cap > 0 && !RelativeStockDetail::checkedAdd(net, cap))
+                        if (cap > 0 && !checkedAdd(net, cap))
                             return std::nullopt;
                         break;
                     }
@@ -2676,10 +2676,10 @@ namespace Coordinator
                     const MilliFunds cargo =
                         m_local.units[static_cast<std::size_t>(s.targetKnowledge)].loadedCargoCost;
                     if (cargo > 0)
-                        RelativeStockDetail::checkedAdd(realizedStake, cargo);
+                        checkedAdd(realizedStake, cargo);
                 }
                 if (realizedStake > 0)
-                    RelativeStockDetail::checkedAdd(e0RealizedByShooter[static_cast<std::size_t>(s.shooterIndex)], realizedStake);
+                    checkedAdd(e0RealizedByShooter[static_cast<std::size_t>(s.shooterIndex)], realizedStake);
                 bool isCapTarget = false;
                 if (s.target < eval.actors.size())
                 {
@@ -2828,7 +2828,7 @@ namespace Coordinator
                 }
                 bestSafeOutcome = std::min(bestSafeOutcome, hitWorst);
             }
-            RelativeStockDetail::checkedAdd(worstLoss, bestSafeOutcome);
+            checkedAdd(worstLoss, bestSafeOutcome);
         }
         return worstLoss;
     }

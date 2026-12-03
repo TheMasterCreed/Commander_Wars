@@ -167,7 +167,7 @@ namespace
             {
                 continue;
             }
-            summed = summed && RelativeStockDetail::checkedAdd(value, row.value);
+            summed = summed && checkedAdd(value, row.value);
             rows.push_back(row);
         }
         return summed;
@@ -206,7 +206,7 @@ namespace
 
     std::optional<std::int64_t> addWork(std::int64_t left, std::optional<std::int64_t> right)
     {
-        if (!right || !RelativeStockDetail::checkedAdd(left, *right))
+        if (!right || !checkedAdd(left, *right))
         {
             return std::nullopt;
         }
@@ -222,7 +222,7 @@ namespace
         std::int64_t ledgerTotal = limits.dualWork;
         RefinementLedger ledger;
         // The final evaluation draws on what tuning leaves, so it gets a reserve as large as the tuning budget.
-        if (!model || !RelativeStockDetail::checkedAdd(ledgerTotal, limits.dualWork) || !ledger.open(ledgerTotal))
+        if (!model || !checkedAdd(ledgerTotal, limits.dualWork) || !ledger.open(ledgerTotal))
         {
             return false;
         }
@@ -1660,7 +1660,7 @@ namespace Coordinator
         for (std::size_t column = 0; column < columns.size(); ++column)
         {
             if (captured[column] &&
-                !RelativeStockDetail::checkedAdd(owned, ownershipFlipSwing(columns[column], m_base->field.m_horizonTurns)))
+                !checkedAdd(owned, ownershipFlipSwing(columns[column], m_base->field.m_horizonTurns)))
             {
                 result.status = ReplyStockStatus::ArithmeticFailure;
                 return result;
@@ -1984,7 +1984,7 @@ namespace Coordinator
         }
         for (std::size_t row = 0; row < m_base->dayRows.size(); ++row)
         {
-            if (!acting[row] && !RelativeStockDetail::checkedAdd(ceiling, m_pricedDayRows[row]->upper))
+            if (!acting[row] && !checkedAdd(ceiling, m_pricedDayRows[row]->upper))
             {
                 return ReplyStockStatus::ArithmeticFailure;
             }
@@ -1994,7 +1994,7 @@ namespace Coordinator
             const ActionEntry & entry = m_actions.at(action);
             const auto value = MasterPlanPricingDetail::masterPlanCandidateValue(
                 KEY_IMMEDIATE_VALUE, entry.capturedNode, entry.priced->upper, m_prices);
-            if (!value || !RelativeStockDetail::checkedAdd(ceiling, *value))
+            if (!value || !checkedAdd(ceiling, *value))
             {
                 return ReplyStockStatus::ArithmeticFailure;
             }
@@ -2155,7 +2155,7 @@ namespace Coordinator
                     {
                         break;
                     }
-                    if (!RelativeStockDetail::checkedAdd(kept.value, step.gain))
+                    if (!checkedAdd(kept.value, step.gain))
                     {
                         return ReplyStockStatus::ArithmeticFailure;
                     }
@@ -2977,7 +2977,7 @@ namespace Coordinator
                         break;
                     }
                     expanded = true;
-                    if (!RelativeStockDetail::checkedAdd(totalGain, bestGain))
+                    if (!checkedAdd(totalGain, bestGain))
                     {
                         return totalGain;
                     }

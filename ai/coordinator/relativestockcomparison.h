@@ -128,17 +128,6 @@ namespace Coordinator
 
     namespace RelativeStockDetail
     {
-        // WAVE1-SHIM: forward to canonical economicledger.h helpers until untouched Core callers migrate in Wave 2.
-        inline bool checkedAdd(MilliFunds & value, MilliFunds term)
-        {
-            return Coordinator::checkedAdd(value, term);
-        }
-
-        inline bool checkedSubtract(MilliFunds & value, MilliFunds term)
-        {
-            return Coordinator::checkedSubtract(value, term);
-        }
-
         inline bool canonical(const RelativeStockQuote & quote)
         {
             for (std::size_t index = 0; index < quote.key.size(); ++index)
@@ -201,24 +190,24 @@ namespace Coordinator
         }
         result.economicDelta = challenger.economic;
         result.ownedDelta = challenger.owned;
-        if (!RelativeStockDetail::checkedSubtract(result.economicDelta, incumbent.economic) ||
-            !RelativeStockDetail::checkedSubtract(result.ownedDelta, incumbent.owned))
+        if (!checkedSubtract(result.economicDelta, incumbent.economic) ||
+            !checkedSubtract(result.ownedDelta, incumbent.owned))
         {
             result.reason = RelativeStockReason::ArithmeticOverflow;
             return result;
         }
         MilliFunds constant = result.economicDelta;
-        if (!RelativeStockDetail::checkedAdd(constant, result.ownedDelta))
+        if (!checkedAdd(constant, result.ownedDelta))
         {
             result.reason = RelativeStockReason::ArithmeticOverflow;
             return result;
         }
         MilliFunds lower = constant;
         MilliFunds upper = constant;
-        if (!RelativeStockDetail::checkedAdd(lower, challenger.ours.lower) ||
-            !RelativeStockDetail::checkedSubtract(lower, incumbent.ours.upper) ||
-            !RelativeStockDetail::checkedAdd(upper, challenger.ours.upper) ||
-            !RelativeStockDetail::checkedSubtract(upper, incumbent.ours.lower))
+        if (!checkedAdd(lower, challenger.ours.lower) ||
+            !checkedSubtract(lower, incumbent.ours.upper) ||
+            !checkedAdd(upper, challenger.ours.upper) ||
+            !checkedSubtract(upper, incumbent.ours.lower))
         {
             result.reason = RelativeStockReason::ArithmeticOverflow;
             return result;
@@ -249,13 +238,13 @@ namespace Coordinator
             return std::nullopt;
         }
         MilliFunds threshold = challenger.economic;
-        if (!RelativeStockDetail::checkedSubtract(
+        if (!checkedSubtract(
                 threshold, incumbent.economic) ||
-            !RelativeStockDetail::checkedAdd(
+            !checkedAdd(
                 threshold, challenger.owned) ||
-            !RelativeStockDetail::checkedSubtract(
+            !checkedSubtract(
                 threshold, incumbent.owned) ||
-            !RelativeStockDetail::checkedAdd(
+            !checkedAdd(
                 threshold, challenger.ours.lower))
         {
             return std::nullopt;

@@ -100,7 +100,7 @@ namespace Coordinator
                 isolatedKill ? 0 : std::min(fire.counterSteps, candidate.actor.hpSteps);
             std::optional<MilliFunds> correction = checkedBooking(candidate.actor.replacementCost, isolatedTaken);
             const std::optional<MilliFunds> measured = checkedBooking(candidate.actor.replacementCost, measuredTaken);
-            if (!correction || !measured || !RelativeStockDetail::checkedSubtract(*correction, *measured))
+            if (!correction || !measured || !checkedSubtract(*correction, *measured))
             {
                 return std::nullopt;
             }
@@ -130,10 +130,10 @@ namespace Coordinator
         std::optional<MilliFunds> checkedTermSum(const ReplyPassTerms & terms)
         {
             MilliFunds sum = terms.actingSeated;
-            if (!RelativeStockDetail::checkedAdd(sum, terms.ownCounterCorrection) ||
-                !RelativeStockDetail::checkedSubtract(sum, terms.replyCapitalLoss) ||
-                !RelativeStockDetail::checkedAdd(sum, terms.replyCounterCapital) ||
-                !RelativeStockDetail::checkedAdd(sum, terms.nextShotAfterReply))
+            if (!checkedAdd(sum, terms.ownCounterCorrection) ||
+                !checkedSubtract(sum, terms.replyCapitalLoss) ||
+                !checkedAdd(sum, terms.replyCounterCapital) ||
+                !checkedAdd(sum, terms.nextShotAfterReply))
             {
                 return std::nullopt;
             }

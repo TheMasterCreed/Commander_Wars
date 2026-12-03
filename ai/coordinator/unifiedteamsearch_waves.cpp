@@ -1426,7 +1426,7 @@ namespace Coordinator
                                         const auto col = mirroredColumn(ctx.field.enemyColumn(colSlot));
                                         const MilliFunds swing = incomeSwing(
                                             col.income, waveHorizon, col.ownerBefore, OwnerSign::Enemy);
-                                        RelativeStockDetail::checkedAdd(stake, swing < 0 ? -swing : swing);
+                                        checkedAdd(stake, swing < 0 ? -swing : swing);
                                     }
                                     break;
                                 }

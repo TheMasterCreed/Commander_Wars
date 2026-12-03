@@ -4,17 +4,13 @@
 #include "ai/coordinator/mobilityfield.h"
 #include "ai/coordinator/propertyeconomics.h"
 #include "ai/coordinator/propertystockfield.h"
-#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <queue>
 #include <shared_mutex>
 #include <span>
 #include <tuple>
@@ -26,22 +22,22 @@ namespace Coordinator
     inline constexpr double UNIFIED_PROD_HP_PERCENT_PER_STEP = 10.0;
     inline constexpr double UNIFIED_PROD_PERCENT_SCALE = 100.0;
     inline constexpr std::int32_t UNIFIED_PROD_DEFAULT_HORIZON = 10;
-    inline constexpr std::int32_t UNIFIED_PROD_MAX_MAP_HORIZON = 18;
     inline constexpr std::int32_t UNIFIED_PROD_DEFAULT_CAP_POINTS = 20;
-    inline constexpr std::size_t UNIFIED_PROD_EXACT_SITE_LIMIT = 4;
-    inline constexpr std::size_t UNIFIED_PROD_EXHAUSTIVE_SITE_LIMIT = 3;
-    inline constexpr std::size_t UNIFIED_PROD_EXHAUSTIVE_PLAN_LIMIT = 128;
     inline constexpr double UNIFIED_PROD_COVERAGE_CACHE_SCALE = 1000.0;
     inline constexpr std::int32_t UNIFIED_PROD_UNREACHABLE_TURNS = 1000000;
     inline constexpr std::int32_t UNIFIED_PROD_DEFAULT_SITE_DEFENSE_STARS = 3;
     inline constexpr double UNIFIED_PROD_DEFENSE_PER_STAR_PCT = 10.0;
     inline constexpr double UNIFIED_PROD_MIN_DEFENSE_FACTOR = 0.1;
-    inline constexpr std::int32_t UNIFIED_PROD_FUTURE_WAVES = 1;
     inline constexpr std::int32_t UNIFIED_PROD_OPEN_ADJACENT_SLOTS = 4;
     inline constexpr std::int32_t UNIFIED_PROD_REPAIR_STEPS = 2;
-    inline constexpr std::int32_t UNIFIED_PROD_SILO_RADIUS = 2;
-    inline constexpr std::int32_t UNIFIED_PROD_SILO_DAMAGE_STEPS = 3;
-    inline constexpr double UNIFIED_PROD_SILO_MIN_SURVIVE_HP = 0.1;
+    inline constexpr double UNIFIED_PROD_DEFAULT_REPAIR_STEPS_SENTINEL = -1.0;
+    inline constexpr double UNIFIED_PROD_UNCOMPUTED_DAMAGE = -1.0;
+
+    enum class TeamSide : std::uint8_t
+    {
+        Own = 0,
+        Enemy = 1,
+    };
 
     struct ProductionUnitTemplate
     {
@@ -127,7 +123,7 @@ namespace Coordinator
         double defenseBonusPct{0.0};
         bool repairsOnTile{false};
         // Negative sentinel falls back to repairsOnTile ? UNIFIED_PROD_REPAIR_STEPS : 0.
-        double repairStepsOnTile{-1.0};
+        double repairStepsOnTile{UNIFIED_PROD_DEFAULT_REPAIR_STEPS_SENTINEL};
         double initialFriendlyCoverage{0.0};
         std::int32_t initialThreatStopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
@@ -338,11 +334,14 @@ namespace Coordinator
         std::map<std::pair<std::int32_t, std::int32_t>, MilliFunds> enemySiteBlockValue;
         // Exact per-horizon loss (MilliFunds) when an enemy captures our own HQ, allied site, or victory-rule property.
         std::map<std::pair<std::int32_t, std::int32_t>, MilliFunds> ownStrategicLoss;
-        // Total offensive + defensive + powerCharge/2 aura bonus (%) on owned buildings for FutureArmy(tau) mirror valuation.
+        // Total offensive + defensive aura bonus (%) on owned buildings for FutureArmy(tau) mirror valuation.
         std::map<std::pair<std::int32_t, std::int32_t>, std::int32_t> ownStrategicAuraBonusPct;
         // Projected deployed combat capital by turn tau = 0..H-1 (1:1 symmetric for aura/strike valuation).
         std::vector<MilliFunds> futureCombatCapByTurn;
         std::vector<MilliFunds> enemyFutureCombatCapByTurn;
+        bool computeEnemySiteSurpluses{true};
+        bool computeOwnSiteSurpluses{true};
+        bool enemyRolloutPreprojected{false};
     };
 
     struct ProductionBuildOrder
@@ -387,131 +386,20 @@ namespace Coordinator
         std::uint64_t lo{0};
         std::vector<std::uint64_t> hi;
 
-        bool empty() const noexcept
-        {
-            if (lo != 0ULL)
-                return false;
-            for (const std::uint64_t w : hi)
-            {
-                if (w != 0ULL)
-                    return false;
-            }
-            return true;
-        }
-
+        bool empty() const noexcept;
         bool any() const noexcept { return !empty(); }
-
-        void clear() noexcept
-        {
-            lo = 0;
-            hi.clear();
-        }
-
-        bool test(std::size_t bit) const noexcept
-        {
-            if (bit < WORD_BITS)
-                return (lo & (std::uint64_t{1} << bit)) != 0ULL;
-            const std::size_t idx = (bit / WORD_BITS) - 1;
-            return idx < hi.size() && (hi[idx] & (std::uint64_t{1} << (bit % WORD_BITS))) != 0ULL;
-        }
-
-        void set(std::size_t bit)
-        {
-            if (bit < WORD_BITS)
-            {
-                lo |= (std::uint64_t{1} << bit);
-                return;
-            }
-            const std::size_t idx = (bit / WORD_BITS) - 1;
-            if (idx >= hi.size())
-                hi.resize(idx + 1, 0ULL);
-            hi[idx] |= (std::uint64_t{1} << (bit % WORD_BITS));
-        }
-
-        void orWith(const DynamicBitMask & other)
-        {
-            lo |= other.lo;
-            if (other.hi.size() > hi.size())
-                hi.resize(other.hi.size(), 0ULL);
-            for (std::size_t i = 0; i < other.hi.size(); ++i)
-                hi[i] |= other.hi[i];
-        }
-
-        bool intersects(const DynamicBitMask & other) const noexcept
-        {
-            if ((lo & other.lo) != 0ULL)
-                return true;
-            const std::size_t n = std::min(hi.size(), other.hi.size());
-            for (std::size_t i = 0; i < n; ++i)
-            {
-                if ((hi[i] & other.hi[i]) != 0ULL)
-                    return true;
-            }
-            return false;
-        }
-
-        void normalize() noexcept
-        {
-            while (!hi.empty() && hi.back() == 0ULL)
-                hi.pop_back();
-        }
-
-        DynamicBitMaskView view() const noexcept
-        {
-            return DynamicBitMaskView{lo, hi};
-        }
-
-        static DynamicBitMask fromView(const DynamicBitMaskView & v)
-        {
-            DynamicBitMask out;
-            out.lo = v.lo;
-            if (!v.hi.empty())
-            {
-                out.hi.assign(v.hi.begin(), v.hi.end());
-                out.normalize();
-            }
-            return out;
-        }
-
+        void clear() noexcept;
+        bool test(std::size_t bit) const noexcept;
+        void set(std::size_t bit);
+        void orWith(const DynamicBitMask & other);
+        bool intersects(const DynamicBitMask & other) const noexcept;
+        void normalize() noexcept;
+        DynamicBitMaskView view() const noexcept { return DynamicBitMaskView{lo, hi}; }
+        static DynamicBitMask fromView(const DynamicBitMaskView & v);
         static bool equalMasks(std::uint64_t aLo, std::span<const std::uint64_t> aHi,
-                               std::uint64_t bLo, std::span<const std::uint64_t> bHi) noexcept
-        {
-            if (aLo != bLo)
-                return false;
-            const std::size_t n = std::min(aHi.size(), bHi.size());
-            for (std::size_t i = 0; i < n; ++i)
-            {
-                if (aHi[i] != bHi[i])
-                    return false;
-            }
-            for (std::size_t i = n; i < aHi.size(); ++i)
-            {
-                if (aHi[i] != 0ULL)
-                    return false;
-            }
-            for (std::size_t i = n; i < bHi.size(); ++i)
-            {
-                if (bHi[i] != 0ULL)
-                    return false;
-            }
-            return true;
-        }
-
-        static std::size_t hashMask(std::uint64_t mLo, std::span<const std::uint64_t> mHi) noexcept
-        {
-            std::size_t h = static_cast<std::size_t>(mLo);
-            std::size_t top = mHi.size();
-            while (top > 0 && mHi[top - 1] == 0ULL)
-                --top;
-            for (std::size_t i = 0; i < top; ++i)
-                h ^= static_cast<std::size_t>(mHi[i]) + BITMASK_HASH_MIX + (h << BITMASK_HASH_SHIFT) + (h >> 2);
-            return h;
-        }
-
-        bool operator==(const DynamicBitMask & other) const noexcept
-        {
-            return equalMasks(lo, hi, other.lo, other.hi);
-        }
+                               std::uint64_t bLo, std::span<const std::uint64_t> bHi) noexcept;
+        static std::size_t hashMask(std::uint64_t mLo, std::span<const std::uint64_t> mHi) noexcept;
+        bool operator==(const DynamicBitMask & other) const noexcept;
     };
 
     class UnifiedProductionModel
@@ -574,7 +462,8 @@ namespace Coordinator
                                   std::span<const std::int32_t> claimedTurnOverride = {}) const;
 
         // Start the mirrored second wave with exactly the claims and surviving roster of the first.
-        void carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan) const;
+        void carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan,
+                                   bool advanceWaveHorizon = false) const;
 
         MilliFunds marginalOpenSitesValue(std::span<const TilePoint> openFriendlySites,
                                           MilliFunds spendableFunds,
@@ -583,9 +472,9 @@ namespace Coordinator
         // Exact horizon utility of placing a free unit of templateIndex at siteTile (evaluated at its true replacementCost).
         MilliFunds zeroCostSpawnHorizonValue(TilePoint siteTile, int templateIndex) const;
 
-        // Exact marginal production surplus from capturing a neutral or enemy Factory, Airport, or Port.
+        // Exact marginal production surplus from capturing a neutral or hostile Factory, Airport, or Port.
         MilliFunds siteCaptureProductionSurplus(TilePoint siteTile, std::int32_t captureTurn,
-                                                std::int32_t horizon) const;
+                                                std::int32_t horizon, TeamSide side = TeamSide::Own) const;
 
         // Exact combat-bonus capture value for Com Towers and any modded attack/defense buff buildings.
         MilliFunds combatBonusCaptureValue(TilePoint tile, std::int32_t ownTurn, std::int32_t horizon,
@@ -617,6 +506,17 @@ namespace Coordinator
                                                 double defensePerStarPct = UNIFIED_PROD_DEFENSE_PER_STAR_PCT,
                                                 bool hpDefenseReduction = true);
 
+        struct NavalState
+        {
+            MilliFunds directCapital{0};
+            std::int32_t directCount{0};
+            std::int32_t indirectCount{0};
+            MilliFunds antiSubCapital{0};
+            MilliFunds stealthCapital{0};
+            friend bool operator==(const NavalState &, const NavalState &) = default;
+            auto operator<=>(const NavalState &) const = default;
+        };
+
     private:
         struct ScreenInventory
         {
@@ -642,31 +542,9 @@ namespace Coordinator
             std::uint8_t inlineCount{0};
             std::vector<ClaimedEnemyCoverage> overflow;
 
-            void clear() noexcept
-            {
-                inlineCount = 0;
-                overflow.clear();
-            }
-            void push_back(const ClaimedEnemyCoverage & item)
-            {
-                if (overflow.empty() && inlineCount < UNIFIED_PROD_INLINE_CLAIMED_CAP)
-                {
-                    inlineItems[inlineCount++] = item;
-                    return;
-                }
-                if (overflow.empty())
-                {
-                    overflow.reserve(UNIFIED_PROD_INLINE_CLAIMED_CAP + 2);
-                    overflow.insert(overflow.end(), inlineItems.begin(), inlineItems.begin() + inlineCount);
-                }
-                overflow.push_back(item);
-            }
-            std::span<const ClaimedEnemyCoverage> span() const noexcept
-            {
-                return overflow.empty()
-                    ? std::span<const ClaimedEnemyCoverage>(inlineItems.data(), inlineCount)
-                    : std::span<const ClaimedEnemyCoverage>(overflow);
-            }
+            void clear() noexcept;
+            void push_back(const ClaimedEnemyCoverage & item);
+            std::span<const ClaimedEnemyCoverage> span() const noexcept;
         };
 
         struct CandidateScore
@@ -719,6 +597,11 @@ namespace Coordinator
         void precompute(std::vector<PrecomputedForwardGrid> precomputedForward = {});
 
         void recomputeDynamicTables();
+
+        void computeSiteCaptureSurpluses(
+            const std::vector<std::tuple<std::size_t, std::size_t, std::int32_t>> & threatenedOwnPropEnemies);
+
+        void rebuildPropStreamTable(std::int32_t horizonTurns);
 
         const std::vector<std::int32_t> * getSiteForward(int gridId, int siteIdx) const;
 
@@ -872,145 +755,55 @@ namespace Coordinator
 
         bool templateAntiSubCapable(int tmplIdx) const;
 
-        struct NavalState
-        {
-            MilliFunds directCapital{0};
-            std::int32_t directCount{0};
-            std::int32_t indirectCount{0};
-            MilliFunds antiSubCapital{0};
-            MilliFunds stealthCapital{0};
-            friend bool operator==(const NavalState &, const NavalState &) = default;
-            auto operator<=>(const NavalState &) const = default;
-        };
-
-        NavalState initialNavalState() const
-        {
-            return NavalState{
-                m_input.friendlyNavalDirectCapital,
-                m_input.friendlyNavalDirectCount,
-                m_input.friendlyNavalIndirectCount,
-                m_input.friendlyAntiSubCapital,
-                m_input.friendlyStealthCapital};
-        }
+        NavalState initialNavalState() const;
 
         static DynamicBitMask makeCombatBoardMask(std::int32_t totalSlots, std::int32_t boughtSlots,
-                                                  const DynamicBitMask & boughtSiteMask)
+                                                  const DynamicBitMask & boughtSiteMask);
+
+        struct ProductionSearchState
         {
-            DynamicBitMask mask;
-            if (totalSlots > boughtSlots)
-                mask.lo |= std::uint64_t{1};
-            if (boughtSlots > 0 && boughtSiteMask.any())
-            {
-                mask.lo |= (boughtSiteMask.lo << 1);
-                std::uint64_t carry = boughtSiteMask.lo >> (DynamicBitMask::WORD_BITS - 1);
-                if (carry != 0ULL || !boughtSiteMask.hi.empty())
-                {
-                    mask.hi.reserve(boughtSiteMask.hi.size() + 1);
-                    for (const std::uint64_t w : boughtSiteMask.hi)
-                    {
-                        mask.hi.push_back((w << 1) | carry);
-                        carry = w >> (DynamicBitMask::WORD_BITS - 1);
-                    }
-                    if (carry != 0ULL)
-                        mask.hi.push_back(carry);
-                    mask.normalize();
-                }
-            }
-            return mask;
-        }
+            std::span<const double> coverage;
+            std::span<const std::int32_t> claimedTurns;
+            MilliFunds directCapital{0};
+            std::int32_t directVehicles{0};
+            std::int32_t combatCount{0};
+            ScreenInventory screens{};
+            std::int32_t indirectCount{0};
+            std::int32_t capperCount{0};
+            MilliFunds antiAirCapital{-1};
+            std::span<const std::int32_t> threatStopTurns;
+            const NavalState * navalState{nullptr};
+            std::int32_t combatTransportSlots{0};
+            const DynamicBitMask * rescuedFuelMask{nullptr};
+            MilliFunds frontBoughtCap{0};
+            std::int32_t boughtCapperTransportSlots{0};
+            const DynamicBitMask * absorbedE0StrikerMask{nullptr};
+            std::int32_t boughtTotalCapperTransportSlots{0};
+            std::int32_t boughtCombatTransportSlots{0};
+            const DynamicBitMask * boughtCombatTrSiteMask{nullptr};
+            const DynamicBitMask * usedLiveCapperTrSlotMask{nullptr};
+        };
 
-        // Sequential horizon combat trace (exact mirror of evaluateCapperGain): pure conservation, zero weights.
-        [[gnu::noinline]] bool evaluateCombatGainCached(
-            int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
-            MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
-            std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
-            std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
-            CombatEvalResult & out,
-            std::span<const std::int32_t> threatStopTurns = {},
-            const NavalState * navalState = nullptr,
-            const DynamicBitMask & combatBoardMask = {},
-            MilliFunds frontBoughtCap = 0) const;
+        bool evaluateCombatGainCached(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                      const ProductionSearchState & state,
+                                      CombatEvalResult & out) const;
 
-        CombatEvalResult evaluateCombatGain(
-            int siteIdx, int tmplIdx, std::int32_t spawnTurn, std::span<const double> coverage,
-            MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
-            std::int32_t friendlyCombatCount, std::int32_t friendlyScreenBodies,
-            std::int32_t friendlyIndirectCount, MilliFunds friendlyAntiAirCapital,
-            std::span<const std::int32_t> threatStopTurns = {},
-            const NavalState * navalState = nullptr,
-            const DynamicBitMask & combatBoardMask = {},
-            MilliFunds frontBoughtCap = 0) const;
+        CombatEvalResult evaluateCombatGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                            const ProductionSearchState & state) const;
 
         void applyClaimedCoverage(int tmplIdx, std::span<const ClaimedEnemyCoverage> claimed,
                                   std::vector<double> & coverage,
                                   std::vector<std::int32_t> & threatStopTurns) const;
 
         CandidateScore scoreSiteTemplate(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-                                         std::span<const double> coverage,
-                                         std::span<const std::int32_t> claimedTurns,
-                                         MilliFunds friendlyDirectCapital,
-                                         std::int32_t friendlyDirectVehicles,
-                                         std::int32_t friendlyCombatCount,
-                                         ScreenInventory screens,
-                                         std::int32_t friendlyIndirectCount,
-                                         std::int32_t friendlyCapperCount,
-                                         std::vector<std::int32_t> * commitClaimsOut,
-                                         MilliFunds friendlyAntiAirCapital = -1,
-                                         std::span<const std::int32_t> threatStopTurns = {},
-                                         const NavalState * navalState = nullptr,
-                                         std::int32_t combatTransportSlots = 0,
-                                         const DynamicBitMask & rescuedFuelMask = {},
-                                         MilliFunds frontBoughtCap = 0,
-                                         std::int32_t boughtCapperTransportSlots = 0,
-                                         const DynamicBitMask & absorbedE0StrikerMask = {},
-                                         std::int32_t boughtTotalCapperTransportSlots = 0,
-                                         std::int32_t boughtCombatTransportSlots = 0,
-                                         const DynamicBitMask & boughtCombatTrSiteMask = {},
-                                         const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
+                                         const ProductionSearchState & state,
+                                         std::vector<std::int32_t> * commitClaimsOut) const;
 
         std::vector<CandidateScore> paretoScoresForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
-                                                        std::span<const double> coverage,
-                                                        const std::vector<std::int32_t> & claimedTurns,
-                                                        MilliFunds friendlyDirectCapital,
-                                                        std::int32_t friendlyDirectVehicles,
-                                                        std::int32_t friendlyCombatCount,
-                                                        ScreenInventory screens,
-                                                        std::int32_t friendlyIndirectCount,
-                                                        std::int32_t friendlyCapperCount,
-                                                        MilliFunds friendlyAntiAirCapital,
-                                                        std::span<const std::int32_t> threatStopTurns = {},
-                                                        const NavalState * navalState = nullptr,
-                                                        std::int32_t combatTransportSlots = 0,
-                                                        const DynamicBitMask & rescuedFuelMask = {},
-                                                        MilliFunds frontBoughtCap = 0,
-                                                        std::int32_t boughtCapperTransportSlots = 0,
-                                                        const DynamicBitMask & absorbedE0StrikerMask = {},
-                                                        std::int32_t boughtTotalCapperTransportSlots = 0,
-                                                        std::int32_t boughtCombatTransportSlots = 0,
-                                                        const DynamicBitMask & boughtCombatTrSiteMask = {},
-                                                        const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
+                                                        const ProductionSearchState & state) const;
 
         std::vector<int> paretoTemplatesForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
-                                                std::span<const double> coverage,
-                                                const std::vector<std::int32_t> & claimedTurns,
-                                                MilliFunds friendlyDirectCapital,
-                                                std::int32_t friendlyDirectVehicles,
-                                                std::int32_t friendlyCombatCount,
-                                                ScreenInventory screens,
-                                                std::int32_t friendlyIndirectCount,
-                                                std::int32_t friendlyCapperCount,
-                                                MilliFunds friendlyAntiAirCapital,
-                                                std::span<const std::int32_t> threatStopTurns = {},
-                                                const NavalState * navalState = nullptr,
-                                                std::int32_t combatTransportSlots = 0,
-                                                const DynamicBitMask & rescuedFuelMask = {},
-                                                MilliFunds frontBoughtCap = 0,
-                                                std::int32_t boughtCapperTransportSlots = 0,
-                                                const DynamicBitMask & absorbedE0StrikerMask = {},
-                                                std::int32_t boughtTotalCapperTransportSlots = 0,
-                                                std::int32_t boughtCombatTransportSlots = 0,
-                                                const DynamicBitMask & boughtCombatTrSiteMask = {},
-                                                const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
+                                                const ProductionSearchState & state) const;
 
         struct GreedyTurnOutcome
         {
@@ -1059,14 +852,9 @@ namespace Coordinator
             DynamicBitMask usedLiveCapperTrSlotMask;
         };
 
-        static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s)
-        {
-            return GreedyScalarSnapshot{
-                s.directCapital, s.directVehicles, s.combatCount, s.screens, s.indirectCount, s.capperCount,
-                s.antiAirCapital, s.naval, s.combatTransportSlots, s.rescuedFuelMask, s.frontBoughtCap,
-                s.boughtCapperTransportSlots, s.absorbedE0StrikerMask, s.boughtTotalCapperTransportSlots,
-                s.boughtCombatTransportSlots, s.boughtCombatTrSiteMask, s.usedLiveCapperTrSlotMask};
-        }
+        static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s);
+
+        ProductionSearchState searchStateFromOutcome(const GreedyTurnOutcome & s, int siteIdx = -1) const;
 
         void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc, int siteIdx = -1) const;
 
@@ -1143,8 +931,6 @@ namespace Coordinator
         MilliFunds auraCaptureSideValue(MilliFunds liveCap, const std::vector<MilliFunds> & futureByTurn,
                                         double bonusFrac, std::int32_t startTurn, std::int32_t horizon) const;
 
-        void rebuildFerryPropStreamTable(std::int32_t ferryH) const;
-
         std::pair<std::int32_t, TilePoint> findBestEnemyApproachSquare(
             TilePoint origin, TilePoint enemyTile, const ProductionUnitTemplate & tmpl,
             const std::vector<std::int32_t> & fwd, const std::vector<std::int32_t> * tsPtr,
@@ -1183,27 +969,10 @@ namespace Coordinator
                                                     const GreedyTurnOutcome & state,
                                                     CachedTemplateScore & slot) const;
 
-        [[gnu::noinline]] GreedyTurnOutcome evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
-                                                   std::int32_t spawnTurn, std::vector<double> coverage,
-                                                   std::vector<std::int32_t> claimedTurns,
-                                                   MilliFunds friendlyDirectCapital,
-                                                   std::int32_t friendlyDirectVehicles,
-                                                   std::int32_t friendlyCombatCount,
-                                                   ScreenInventory screens,
-                                                   std::int32_t friendlyIndirectCount,
-                                                   std::int32_t friendlyCapperCount,
-                                                   MilliFunds friendlyAntiAirCapital = -1,
-                                                   bool trySeeds = true,
-                                                   std::vector<std::int32_t> threatStopTurns = {},
-                                                   std::optional<NavalState> navalState = std::nullopt,
-                                                   bool projectActiveClaims = true,
-                                                   std::int32_t combatTransportSlots = 0,
-                                                   const DynamicBitMask & rescuedFuelMask = {},
-                                                   std::int32_t boughtCombatTransportSlots = 0,
-                                                   const DynamicBitMask & boughtCombatTrSiteMask = {},
-                                                   const DynamicBitMask & usedLiveCapperTrSlotMask = {},
-                                                   bool exactIfSmall = false,
-                                                   std::int32_t boughtTotalCapperTransportSlots = 0) const;
+        GreedyTurnOutcome evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
+                                                   std::int32_t spawnTurn, const ProductionSearchState & initState,
+                                                   bool trySeeds = true, bool projectActiveClaims = true,
+                                                   bool exactIfSmall = false, bool allowCarryTail = true) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,
@@ -1211,25 +980,9 @@ namespace Coordinator
                                            bool projectActiveClaims = true) const;
 
         MilliFunds evaluateTomorrowBest(std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
-                                        const std::vector<double> & coverage,
-                                        const std::vector<std::int32_t> & claimedTurns,
-                                        MilliFunds friendlyDirectCapital,
-                                        std::int32_t friendlyDirectVehicles,
-                                        std::int32_t friendlyCombatCount,
-                                        ScreenInventory screens,
-                                        std::int32_t friendlyIndirectCount,
-                                        std::int32_t friendlyCapperCount,
-                                        MilliFunds friendlyAntiAirCapital = -1,
+                                        const ProductionSearchState & state,
                                         std::int32_t startWave = 1,
-                                        const std::vector<std::int32_t> & threatStopTurns = {},
-                                        std::optional<NavalState> navalState = std::nullopt,
-                                        bool projectActiveClaims = true,
-                                        std::int32_t combatTransportSlots = 0,
-                                        const DynamicBitMask & rescuedFuelMask = {},
-                                        std::int32_t boughtCombatTransportSlots = 0,
-                                        const DynamicBitMask & boughtCombatTrSiteMask = {},
-                                        const DynamicBitMask & usedLiveCapperTrSlotMask = {},
-                                        std::int32_t boughtTotalCapperTransportSlots = 0) const;
+                                        bool projectActiveClaims = true) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;
@@ -1247,10 +1000,88 @@ namespace Coordinator
                               const std::vector<std::int32_t> & claims, ProductionPlan & best, bool exhaustive,
                               bool cacheSubsets = false) const;
 
-        [[gnu::noinline]] void searchGreedyWithBigAlternatives(std::span<const int> sites, std::span<const int> futureSites,
+        void searchGreedyWithBigAlternatives(std::span<const int> sites, std::span<const int> futureSites,
                                              MilliFunds funds, const std::vector<double> & coverage,
                                              const std::vector<std::int32_t> & claims, ProductionPlan & best,
                                              bool projectActiveClaims = true) const;
+
+        struct StaticTransportPrepCtx;
+        struct CombatDropOption;
+        struct CombatFerryCtx;
+        struct LiveCapperFerryCtx;
+
+        std::vector<ProductionFriendlyCombatUnit> collectSpatialFriendlyCombatUnits() const;
+        std::int32_t friendlyUnitAttackTurnsToTile(const ProductionFriendlyCombatUnit & fu, TilePoint target) const;
+        MilliFunds friendlyCapitalReachingTile(const std::vector<ProductionFriendlyCombatUnit> & spatialFriendlies,
+                                               TilePoint target, std::int32_t maxTurns) const;
+        bool canTransportCarryTemplate(const ProductionUnitTemplate & trTmpl, int candTi) const;
+
+        void precomputePhaseForwardGrids(std::vector<PrecomputedForwardGrid> & precomputedForward);
+        void precomputePhaseCapperAndEnemyReach();
+        void precomputePhaseSiteFacts();
+        void precomputePhaseIndirectZones();
+        void buildStaticTransportCapperDrops(
+            std::size_t ti, StaticTransportPrepCtx & ctx,
+            std::vector<std::vector<std::pair<TilePoint, std::int32_t>>> & propDropsOut,
+            int & bestCapTiOut, std::vector<std::size_t> & compatLiveCapperIdxOut,
+            std::vector<std::size_t> & strandedCombatIdxOut) const;
+        void populateSiteStaticTransportGeom(
+            std::size_t ti, const std::vector<std::vector<std::pair<TilePoint, std::int32_t>>> & propDrops,
+            int bestCapTi, const std::vector<std::size_t> & compatLiveCapperIdx,
+            const std::vector<std::size_t> & strandedCombatIdx, StaticTransportPrepCtx & ctx);
+        void precomputePhaseTransportGeometry();
+
+        std::vector<std::tuple<std::size_t, std::size_t, std::int32_t>> recomputeDynPhaseEnemyThreats();
+        void recomputeDynPhaseScreenAndCombatTables();
+        void recomputeDynPhasePropLandFerryGuard(
+            const std::vector<ProductionFriendlyCombatUnit> & spatialFriendlies,
+            const std::vector<std::uint8_t> & armedLiveEnemy,
+            const std::vector<MilliFunds> & liveEnemyCapVec,
+            std::int32_t landGuardTurns);
+        void recomputeDynPhaseSiteOverrunAndHold(
+            const std::vector<ProductionFriendlyCombatUnit> & spatialFriendlies,
+            const std::vector<std::uint8_t> & armedLiveEnemy,
+            const std::vector<MilliFunds> & liveEnemyCapVec);
+        void recomputeDynPhaseFrontOverrunAndHold();
+        void markLandFriendlyCombatReach(TilePoint tile, int gridId, std::int32_t mv) const;
+        void recomputeDynPhaseGuardAndCapFloor();
+        void projectMissingEnemySpawns();
+
+        const std::vector<std::vector<std::int32_t>> * getCombatEnemyRevTurns(
+            CombatFerryCtx & ctx, int gId, std::int32_t minR, std::int32_t maxR, std::int32_t mp) const;
+        const std::vector<std::vector<CombatDropOption>> * getCombatTransportDrops(
+            CombatFerryCtx & ctx, std::size_t trTi, int cGridId, std::int32_t minR,
+            std::int32_t maxR, std::int32_t cMove, bool cCanMoveAndFire) const;
+        bool destHasFriendlyCombatScreen(const ProductionUnitTemplate & cTmpl, TilePoint uTile) const;
+        void upsertWaitingCombatTransportLeg(
+            std::size_t stKey, int cti, std::size_t ei, std::int32_t boardMoveTurns,
+            TilePoint unloadTile, TilePoint bestFireSq, bool indirectNeedsSetup,
+            int sourceSiteIdx, bool boughtTable);
+        void recomputeDynPhaseOverrunIslandEvac(CombatFerryCtx & ctx) const;
+        void populateSiteTmplLiveCombatFerryLegs(
+            CombatFerryCtx & ctx, std::size_t trTi, std::size_t si,
+            const std::vector<std::int32_t> & trFromSite);
+        void populateSiteTmplFactoryCombatFerryLegs(
+            CombatFerryCtx & ctx, std::size_t trTi, std::size_t si,
+            const std::vector<std::int32_t> & trFromSite);
+        void recomputeDynPhaseCombatFerrySiteTmpl(CombatFerryCtx & ctx);
+        bool tryClaimReachableCapperOnlyTransport(
+            std::vector<std::pair<std::size_t, std::pair<TilePoint, const std::vector<std::int32_t> *>>> & trList,
+            std::vector<std::int32_t> & trFreeSlots, std::size_t li) const;
+        bool canPassengerMeetCombatTransport(
+            const ProductionUnitTemplate & lTmpl, TilePoint trTile,
+            const std::vector<std::int32_t> & trFromLive, std::size_t li) const;
+        void recomputeDynPhaseCombatFerryLiveTransports(CombatFerryCtx & ctx);
+
+        MilliFunds liveFerryPropValue(std::size_t pi, std::int32_t ownTurn) const;
+        const std::vector<std::vector<std::pair<TilePoint, std::int32_t>>> * getCapperTransportDrops(
+            LiveCapperFerryCtx & ctx, std::size_t trTi, int capGridId, std::int32_t capMove) const;
+        void chainLiveFerryCapperCaptures(
+            LiveCapperFerryCtx & ctx, int startProp, std::int32_t startOwn,
+            int capGrid, std::int32_t capMove, std::int32_t capRate);
+        void processLiveTransportCapperFerry(LiveCapperFerryCtx & ctx, std::size_t trIdx);
+        void recomputeDynPhaseWaitingAndBoughtCappers(LiveCapperFerryCtx & ctx);
+        void recomputeDynPhaseLiveCapperFerry();
 
         ProductionModelInput m_input;
         std::vector<MilliFunds> m_enemyPerTurnThreat;
@@ -1261,8 +1092,8 @@ namespace Coordinator
         std::int32_t m_navalFrontDirectSlots{0};
         std::int32_t m_liveGroundEnemyCount{0};
         std::int32_t m_liveNavalEnemyCount{0};
-        std::int32_t m_ferryHorizon{UNIFIED_PROD_DEFAULT_HORIZON};
         struct FastCache;
+        friend struct UnifiedProductionInternalAccess;
         mutable std::shared_ptr<FastCache> m_fast;
         // Shared mutex preserves copy/move semantics and enables concurrent shared-read cache hits across worker threads.
         mutable std::shared_ptr<std::shared_mutex> m_marginalCacheMutex{std::make_shared<std::shared_mutex>()};

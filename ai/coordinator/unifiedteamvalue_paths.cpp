@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 
@@ -2728,7 +2729,7 @@ namespace Coordinator
                                 incomeSwing(pInfo.income, horizon - turnsAtD, pInfo.ownerBefore, targetSign),
                                 horizon);
                             if (openGain > closedGain)
-                                RelativeStockDetail::checkedAdd(
+                                checkedAdd(
                                     prof.surplusByBreachDelay[static_cast<std::size_t>(d)], openGain - closedGain);
                         }
                     }
@@ -2825,10 +2826,10 @@ namespace Coordinator
                         {
                             const int arrival = d + t.openTurns;
                             if (arrival < closedEnemyTurns && arrival < horizon)
-                                RelativeStockDetail::checkedAdd(tradeSum, t.netTrade);
+                                checkedAdd(tradeSum, t.netTrade);
                         }
                         if (tradeSum > 0)
-                            RelativeStockDetail::checkedAdd(
+                            checkedAdd(
                                 prof.surplusByBreachDelay[static_cast<std::size_t>(d)], std::min(liveCap, tradeSum));
                     }
                 }
@@ -2840,7 +2841,7 @@ namespace Coordinator
                 {
                     const MilliFunds timedWeaponStake =
                         (bt.directWeaponStake * (horizon - d)) / std::max(1, horizon);
-                    RelativeStockDetail::checkedAdd(
+                    checkedAdd(
                         prof.surplusByBreachDelay[static_cast<std::size_t>(d)], timedWeaponStake);
                 }
             }
@@ -2913,7 +2914,7 @@ namespace Coordinator
             const int remSteps = std::max(0, prof.initialHpSteps - dealt);
             const MilliFunds gain = sampleSurplus(remSteps) - sampleSurplus(prof.initialHpSteps);
             if (gain > 0)
-                RelativeStockDetail::checkedAdd(total, gain);
+                checkedAdd(total, gain);
         }
         if (anyActiveHazard)
         {
@@ -3000,11 +3001,11 @@ namespace Coordinator
                         if (bt.hazardSingleTarget)
                             singleWorst = std::max(singleWorst, dmgVal);
                         else
-                            RelativeStockDetail::checkedAdd(aoeSum, dmgVal);
+                            checkedAdd(aoeSum, dmgVal);
                     }
                     const MilliFunds hazardLoss = bt.hazardSingleTarget ? singleWorst : aoeSum;
                     if (hazardLoss > 0)
-                        RelativeStockDetail::checkedSubtract(total, hazardLoss);
+                        checkedSubtract(total, hazardLoss);
                 }
             }
         }

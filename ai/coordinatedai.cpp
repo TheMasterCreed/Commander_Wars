@@ -494,6 +494,10 @@ void CoordinatedAi::serializeObject(QDataStream & pStream) const
     {
         pStream << vid;
     }
+    for (const auto & [uid, mem] : m_stealthMemory)
+    {
+        pStream << mem.ignoresCollision;
+    }
 }
 
 void CoordinatedAi::deserializeObject(QDataStream & pStream)
@@ -509,7 +513,7 @@ void CoordinatedAi::deserializeObject(QDataStream & pStream)
     m_nextSyntheticStealthId = SYNTHETIC_STEALTH_UNIT_ID_START;
     m_turnLuckDay = UNBUILT_DAY;
     m_turnLuckNonce = 0;
-    if (version >= COORDINATED_SERIALIZE_VERSION)
+    if (version >= COORDINATED_STEALTH_MEMORY_VERSION)
     {
         pStream >> m_nextSyntheticStealthId;
         pStream >> m_prevEndOfTurnDay;
@@ -563,6 +567,13 @@ void CoordinatedAi::deserializeObject(QDataStream & pStream)
             qint32 vid = 0;
             pStream >> vid;
             m_visibleEnemyUnitIdsAtPlanStart.insert(vid);
+        }
+        if (version >= COORDINATED_SERIALIZE_VERSION)
+        {
+            for (auto & [uid, mem] : m_stealthMemory)
+            {
+                pStream >> mem.ignoresCollision;
+            }
         }
     }
     resetTurnPlanState();
@@ -4025,6 +4036,7 @@ void CoordinatedAi::collectStealthSnapshotUnits(StealthUpdateWorkspace & ws)
             .lastSeenFuel = std::max<qint32>(0, known.fuel),
             .movementPoints = effectiveUnpoweredMovement(pUnit, QPoint(known.x, known.y)),
             .unitType = uType,
+            .ignoresCollision = pUnit->getIgnoreUnitCollision(),
             .cost = Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts())),
             .stealthDailyFuel = daily,
             .beliefTiles = {{known.x, known.y}},
@@ -4246,6 +4258,7 @@ void CoordinatedAi::inferOwnTurnAmbushMemories(StealthUpdateWorkspace & ws)
                         .movementPoints = effectiveUnpoweredMovement(
                             tmplProbe.get(), QPoint(enterableAdj.front().x, enterableAdj.front().y)),
                         .unitType = tmplProbe->getUnitType(),
+                        .ignoresCollision = tmplProbe->getIgnoreUnitCollision(),
                         .cost = candCost,
                         .stealthDailyFuel = daily,
                         .beliefTiles = std::move(enterableAdj),
@@ -4513,6 +4526,7 @@ void CoordinatedAi::inferThirdPartyFfaAmbushMemories(StealthUpdateWorkspace & ws
                         .movementPoints = effectiveUnpoweredMovement(
                             tmplProbe.get(), QPoint(enterableAdj.front().x, enterableAdj.front().y)),
                         .unitType = tmplProbe->getUnitType(),
+                        .ignoresCollision = tmplProbe->getIgnoreUnitCollision(),
                         .cost = candCost,
                         .stealthDailyFuel = daily,
                         .beliefTiles = std::move(enterableAdj),
@@ -4577,6 +4591,7 @@ std::vector<Coordinator::RememberedStealthEnemy> CoordinatedAi::rememberedStealt
         entry.replacementCost = mem.cost;
         entry.lastSeenHp = static_cast<double>(mem.lastSeenHp);
         entry.movement = mem.movementPoints;
+        entry.ignoresCollision = mem.ignoresCollision;
         entry.lastSeenTile = mem.lastSeenTile;
         entry.beliefTiles = mem.beliefTiles;
         out.push_back(std::move(entry));

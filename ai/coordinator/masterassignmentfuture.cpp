@@ -19,7 +19,7 @@ namespace
         }
         else if (column.ownerBefore == OwnerSign::Enemy)
         {
-            if (!RelativeStockDetail::checkedSubtract(before, column.income.enemyPerTurn))
+            if (!checkedSubtract(before, column.income.enemyPerTurn))
             {
                 return std::nullopt;
             }
@@ -29,7 +29,7 @@ namespace
             return std::nullopt;
         }
         MilliFunds swing = column.income.oursPerTurn;
-        if (!RelativeStockDetail::checkedSubtract(swing, before))
+        if (!checkedSubtract(swing, before))
         {
             return std::nullopt;
         }
@@ -71,7 +71,7 @@ namespace
         std::int64_t total = 0;
         for (const auto & term : terms)
         {
-            if (!term || !RelativeStockDetail::checkedAdd(total, *term))
+            if (!term || !checkedAdd(total, *term))
             {
                 return std::nullopt;
             }
@@ -116,8 +116,8 @@ namespace
                         std::span<const MilliFunds> nodePrices, std::int32_t horizon)
     {
         auto value = successor.prize;
-        if (!RelativeStockDetail::checkedSubtract(value, nodePrices[static_cast<std::size_t>(successor.next)]) ||
-            !RelativeStockDetail::checkedAdd(value, priced[successor.targetCell].value))
+        if (!checkedSubtract(value, nodePrices[static_cast<std::size_t>(successor.next)]) ||
+            !checkedAdd(value, priced[successor.targetCell].value))
         {
             return false;
         }
@@ -136,9 +136,9 @@ namespace
         const auto slot = static_cast<std::size_t>(node);
         const auto turn = row.ownedTurn[slot];
         auto value = row.weight[slot];
-        if (!RelativeStockDetail::checkedSubtract(value, nodePrices[slot]) ||
+        if (!checkedSubtract(value, nodePrices[slot]) ||
             (turn != NO_CAPTURE_TURNS &&
-             !RelativeStockDetail::checkedAdd(value, values[cellIndex(node, turn, horizon)].value)))
+             !checkedAdd(value, values[cellIndex(node, turn, horizon)].value)))
         {
             return false;
         }
@@ -392,8 +392,8 @@ namespace
                         {
                             const MasterFutureSuccessor & succ = pSuccessor[i];
                             auto value = succ.prize;
-                            if (!RelativeStockDetail::checkedSubtract(value, pPrices[static_cast<std::size_t>(succ.next)]) ||
-                                !RelativeStockDetail::checkedAdd(value, pPriced[succ.targetCell].value))
+                            if (!checkedSubtract(value, pPrices[static_cast<std::size_t>(succ.next)]) ||
+                                !checkedAdd(value, pPriced[succ.targetCell].value))
                             {
                                 m_ledger.consume(static_cast<std::int64_t>(i) + 1, m_category);
                                 return MasterFutureStatus::ArithmeticFailure;

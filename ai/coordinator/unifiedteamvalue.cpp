@@ -107,13 +107,13 @@ namespace Coordinator
     MilliFunds TeamEconomicLedger::total() const
     {
         MilliFunds sum = realizedMaterial;
-        RelativeStockDetail::checkedAdd(sum, postReplyPropertyAndStrategicPhi);
-        RelativeStockDetail::checkedAdd(sum, forwardCombatPhi);
-        RelativeStockDetail::checkedAdd(sum, productionOpenSitePhi);
-        RelativeStockDetail::checkedAdd(sum, repairAndFuelPhi);
-        RelativeStockDetail::checkedAdd(sum, transportMarginalPhi);
-        RelativeStockDetail::checkedAdd(sum, breakableTerrainPhi);
-        RelativeStockDetail::checkedAdd(sum, stealthUncertaintyPhi);
+        checkedAdd(sum, postReplyPropertyAndStrategicPhi);
+        checkedAdd(sum, forwardCombatPhi);
+        checkedAdd(sum, productionOpenSitePhi);
+        checkedAdd(sum, repairAndFuelPhi);
+        checkedAdd(sum, transportMarginalPhi);
+        checkedAdd(sum, breakableTerrainPhi);
+        checkedAdd(sum, stealthUncertaintyPhi);
         return sum;
     }
 
@@ -323,9 +323,9 @@ namespace Coordinator
                 const double hp = u.realHp >= 0.0 ? u.realHp : UNIFIED_HP_STEPS_DOUBLE;
                 const MilliFunds c = combatCapitalLoss(u.replacementCost, hp, NO_SURVIVE_ZERO_HP);
                 if (u.enemy)
-                    RelativeStockDetail::checkedAdd(cap.enemyLiveCombatCap, c);
+                    checkedAdd(cap.enemyLiveCombatCap, c);
                 else
-                    RelativeStockDetail::checkedAdd(cap.ownLiveCombatCap, c);
+                    checkedAdd(cap.ownLiveCombatCap, c);
             }
             for (const auto & prop : properties)
             {
@@ -336,12 +336,12 @@ namespace Coordinator
                 if (rel == Relation::Enemy)
                 {
                     ++cap.enemySiteCap;
-                    RelativeStockDetail::checkedAdd(cap.enemyPerTurnProd, inc);
+                    checkedAdd(cap.enemyPerTurnProd, inc);
                 }
                 else if (rel == Relation::Own || rel == Relation::Allied)
                 {
                     ++cap.ownSiteCap;
-                    RelativeStockDetail::checkedAdd(cap.ownPerTurnProd, inc);
+                    checkedAdd(cap.ownPerTurnProd, inc);
                 }
             }
             if (prodModel != nullptr && prodModel->valid())
@@ -522,9 +522,9 @@ namespace Coordinator
                 if (flow <= 0)
                     continue;
                 const MilliFunds contrib = (tr.unitProfitFull * flow) / BIPARTITE_FLOW_SCALE;
-                RelativeStockDetail::checkedAdd(totalProfit, contrib);
-                RelativeStockDetail::checkedAdd(scratch.leftProfit[tr.left], contrib);
-                RelativeStockDetail::checkedAdd(scratch.rightProfit[tr.right], contrib);
+                checkedAdd(totalProfit, contrib);
+                checkedAdd(scratch.leftProfit[tr.left], contrib);
+                checkedAdd(scratch.rightProfit[tr.right], contrib);
                 scratch.leftUsedFlow[tr.left] += flow;
                 scratch.rightUsedFlow[tr.right] += flow;
                 if (flow > scratch.leftPrimaryFlow[tr.left])
@@ -557,7 +557,7 @@ namespace Coordinator
                 if (p.objective == ObjectiveKind::Headquarters)
                     ++ownerHqs;
                 if (p.buildingId != QLatin1String(SILO_ROCKET_BUILDING_ID))
-                    RelativeStockDetail::checkedAdd(ownerPropIncome, std::max<MilliFunds>(0, toMilliFunds(p.rawIncomePerTurn)));
+                    checkedAdd(ownerPropIncome, std::max<MilliFunds>(0, toMilliFunds(p.rawIncomePerTurn)));
             }
             if (ownerHqs != 1)
                 return 0;
@@ -568,7 +568,7 @@ namespace Coordinator
                 if (!u.present || u.enemy != enemyOwner || u.replacementCost <= 0)
                     continue;
                 const double hp = u.realHp >= 0.0 ? u.realHp : UNIFIED_HP_STEPS_DOUBLE;
-                RelativeStockDetail::checkedAdd(
+                checkedAdd(
                     unitCap, combatCapitalLoss(u.replacementCost, hp, NO_SURVIVE_ZERO_HP) + u.loadedCargoCost);
             }
             // Fix Class-2 Horizon Conservation leak: scale property income stream via scalePaybackToRelevanceHorizon.
@@ -602,26 +602,26 @@ namespace Coordinator
             if (!realized.has_value())
                 return std::nullopt;
             MilliFunds total = *realized;
-            RelativeStockDetail::checkedSubtract(total, vacate.totalLoss);
+            checkedSubtract(total, vacate.totalLoss);
             if (deterredShooters.empty())
             {
-                RelativeStockDetail::checkedAdd(total, f1Res.minimaxTotal);
+                checkedAdd(total, f1Res.minimaxTotal);
                 return total;
             }
             MilliFunds detE0SumAll = 0;
             for (const auto & [e, cap] : f1Res.deterredE0RealizedByShooter)
-                RelativeStockDetail::checkedAdd(detE0SumAll, cap);
-            RelativeStockDetail::checkedAdd(total, std::max<MilliFunds>(0, f1Res.minimaxTotal - detE0SumAll));
+                checkedAdd(detE0SumAll, cap);
+            checkedAdd(total, std::max<MilliFunds>(0, f1Res.minimaxTotal - detE0SumAll));
             for (const int e : deterredShooters)
             {
                 if (const auto it = f1Res.deterredE0RealizedByShooter.find(e);
                     it != f1Res.deterredE0RealizedByShooter.end())
-                    RelativeStockDetail::checkedAdd(total, it->second);
+                    checkedAdd(total, it->second);
             }
             for (const auto & [e, f1Net] : f1Res.deterredF1NetByShooter)
             {
                 if (std::ranges::find(deterredShooters, e) == deterredShooters.end())
-                    RelativeStockDetail::checkedAdd(total, f1Net);
+                    checkedAdd(total, f1Net);
             }
             return total;
         }
@@ -657,9 +657,9 @@ namespace Coordinator
                                 : std::max(1.0, curHp - static_cast<double>(SILO_BLAST_HP_STEPS));
                             const MilliFunds loss = combatCapitalLoss(u.replacementCost, curHp, afterHp);
                             if (u.enemy != forEnemySide)
-                                RelativeStockDetail::checkedAdd(net, loss);
+                                checkedAdd(net, loss);
                             else
-                                RelativeStockDetail::checkedSubtract(net, loss);
+                                checkedSubtract(net, loss);
                         }
                         best = std::max(best, net);
                     }

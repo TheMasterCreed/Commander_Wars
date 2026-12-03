@@ -368,6 +368,12 @@ if (BUILD_TESTING)
         ai/coordinator/decisiontrace.cpp
         ai/coordinator/unifiedthreadpool.cpp
         ai/coordinator/unifiedproduction.cpp
+        ai/coordinator/unifiedproduction_precompute.cpp
+        ai/coordinator/unifiedproduction_mobility.cpp
+        ai/coordinator/unifiedproduction_combat.cpp
+        ai/coordinator/unifiedproduction_roles.cpp
+        ai/coordinator/unifiedproduction_search.cpp
+        ai/coordinator/unifiedspecialactions.cpp
         ai/coordinator/unifiedteamvalue.cpp
         ai/coordinator/unifiedteamvalue_paths.cpp
         ai/coordinator/unifiedteamvalue_combat.cpp

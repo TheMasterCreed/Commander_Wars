@@ -602,6 +602,7 @@ namespace Coordinator
                     continue;
                 probe->setHidden(true);
                 RememberedStealthEnemy entry = src;
+                entry.ignoresCollision = probe->getIgnoreUnitCollision();
                 entry.friendlyBaseDamage.assign(terrain.units.size(), 0.0);
                 entry.counterBaseDamage.assign(terrain.units.size(), 0.0);
                 const qint32 probeMinR = std::max<qint32>(1, probe->getMinRange(QPoint(-1, -1)));

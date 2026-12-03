@@ -138,7 +138,7 @@ namespace Coordinator
             const auto rows = m_owner.m_field.m_ours.rows.size();
             const auto extra = warmStartTariff(m_owner.m_refinedOurWitnesses.size(), rows, rows,
                                               m_owner.m_field.m_ours.columns.size());
-            if (tariff < 0 || extra < 0 || !RelativeStockDetail::checkedAdd(tariff, extra))
+            if (tariff < 0 || extra < 0 || !checkedAdd(tariff, extra))
             {
                 return -1;
             }
@@ -154,7 +154,7 @@ namespace Coordinator
         {
             const auto extra = warmStartTariff(m_owner.m_refinedEnemyWitnesses.size(), capturedColumns.size(),
                 m_owner.m_field.m_theirs.rows.size(), m_owner.m_field.m_theirs.columns.size());
-            if (tariff < 0 || extra < 0 || !RelativeStockDetail::checkedAdd(tariff, extra))
+            if (tariff < 0 || extra < 0 || !checkedAdd(tariff, extra))
             {
                 return -1;
             }
@@ -167,7 +167,7 @@ namespace Coordinator
     {
         std::int64_t total = tariff;
         if (!m_owner.livePairSwapIntervals() || tariff < 0 || stateCap <= 0 ||
-            !RelativeStockDetail::checkedAdd(total, stateCap))
+            !checkedAdd(total, stateCap))
         {
             return NO_GRANT;
         }

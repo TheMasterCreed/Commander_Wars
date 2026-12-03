@@ -94,11 +94,6 @@ namespace Coordinator
                                                                  std::int32_t distance, std::int32_t minRange,
                                                                  std::int32_t maxRange,
                                                                  bool firstHasAmmo, bool secondHasAmmo);
-        // WAVE1-SHIM: kept for unifiedproductionlive.cpp until Wave 2 switches to WeaponSlotKind.
-        std::pair<double, std::int8_t> bestSlotDamageWithSlot(Unit & attacker, Unit & defender,
-                                                              std::int32_t distance, std::int32_t minRange,
-                                                              std::int32_t maxRange,
-                                                              bool firstHasAmmo, bool secondHasAmmo);
         void setLuckPeek(quint32 turnNonce, qint32 ownPlayerId);
         void clearLuckPeek();
         void clear();

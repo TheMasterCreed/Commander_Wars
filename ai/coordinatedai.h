@@ -99,7 +99,8 @@ public slots:
 
 private:
     static constexpr qint32 UNBUILT_DAY = -1;
-    static constexpr qint32 COORDINATED_SERIALIZE_VERSION = 11;
+    static constexpr qint32 COORDINATED_STEALTH_MEMORY_VERSION = 11;
+    static constexpr qint32 COORDINATED_SERIALIZE_VERSION = 12;
     static constexpr qint32 DEFAULT_STEALTH_DAILY_FUEL = 1;
 
     void resetTurnPlanState();
@@ -186,6 +187,7 @@ private:
         qint32 lastSeenFuel{0};
         qint32 movementPoints{0};
         qint32 unitType{0};
+        bool ignoresCollision{false};
         Coordinator::MilliFunds cost{0};
         qint32 stealthDailyFuel{DEFAULT_STEALTH_DAILY_FUEL};
         std::vector<Coordinator::TilePoint> beliefTiles;

@@ -1607,7 +1607,7 @@ namespace Coordinator
         auto owned = field.m_ownedBaseline;
         for (const auto column : facts.capturedColumns)
         {
-            if (!RelativeStockDetail::checkedAdd(owned, ownershipFlipSwing(
+            if (!checkedAdd(owned, ownershipFlipSwing(
                     field.m_ours.columns[static_cast<std::size_t>(column)], field.m_horizonTurns)))
             {
                 m_pricingFailure = true;

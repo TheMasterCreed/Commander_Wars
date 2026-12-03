@@ -729,7 +729,7 @@ namespace Coordinator
                         const MilliFunds remWNet = std::max<MilliFunds>(0, sLossWR - wCtrR);
                         if (remWNet > 0)
                         {
-                            RelativeStockDetail::checkedAdd(uncoveredNet, remWNet);
+                            checkedAdd(uncoveredNet, remWNet);
                             if (uncoveredNet >= arcNet)
                                 return arcNet;
                         }
@@ -737,7 +737,7 @@ namespace Coordinator
                 }
                 else
                 {
-                    RelativeStockDetail::checkedAdd(uncoveredNet, wNet);
+                    checkedAdd(uncoveredNet, wNet);
                     if (uncoveredNet >= arcNet)
                         return arcNet;
                 }
@@ -1035,7 +1035,7 @@ namespace Coordinator
             {
                 const std::size_t ownerSi = extraOwner[k];
                 if (ownerSi < sCount && sCount + k < scratch.leftProfit.size())
-                    RelativeStockDetail::checkedAdd(leftProfitOut[ownerSi], scratch.leftProfit[sCount + k]);
+                    checkedAdd(leftProfitOut[ownerSi], scratch.leftProfit[sCount + k]);
             }
             std::vector<double> chosenShotHit(sCount, 0.0);
             for (std::size_t si = 0; si < sCount; ++si)
@@ -1509,7 +1509,7 @@ namespace Coordinator
                 for (const auto & comp : cand.source.bundle.components)
                 {
                     if (comp.kind == ComponentKind::Service && comp.service.repairFundsCost > 0)
-                        RelativeStockDetail::checkedAdd(spentOnServices, comp.service.repairFundsCost);
+                        checkedAdd(spentOnServices, comp.service.repairFundsCost);
                 }
             }
         }
@@ -1564,7 +1564,7 @@ namespace Coordinator
             for (const TilePoint os : openOwnSites)
             {
                 const MilliFunds siteVal = m_productionModel->enemySiteBlockDenial(os);
-                RelativeStockDetail::checkedAdd(openVal, scalePaybackToRelevanceHorizon(siteVal, stockH));
+                checkedAdd(openVal, scalePaybackToRelevanceHorizon(siteVal, stockH));
             }
         }
         MilliFunds oppDenial = 0;
@@ -1574,11 +1574,11 @@ namespace Coordinator
             {
                 const MilliFunds d = scalePaybackToRelevanceHorizon(
                     m_productionModel->enemySiteBlockDenial(oppSites[i]), stockH);
-                RelativeStockDetail::checkedAdd(oppDenial, d);
+                checkedAdd(oppDenial, d);
             }
             else if (sacrificeCredit[i] > 0)
             {
-                RelativeStockDetail::checkedAdd(oppDenial, sacrificeCredit[i]);
+                checkedAdd(oppDenial, sacrificeCredit[i]);
             }
         }
         return openVal + oppDenial;

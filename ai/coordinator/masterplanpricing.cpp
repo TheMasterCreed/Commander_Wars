@@ -214,7 +214,7 @@ namespace
             {
                 continue;
             }
-            if (!RelativeStockDetail::checkedAdd(ceiling, pricing.dayRows[row].upper))
+            if (!checkedAdd(ceiling, pricing.dayRows[row].upper))
             {
                 return false;
             }
@@ -286,7 +286,7 @@ namespace
                 }
             }
             const auto & chosen = actor.candidates[best];
-            if (!RelativeStockDetail::checkedAdd(ceiling, bestValue))
+            if (!checkedAdd(ceiling, bestValue))
             {
                 result.status = MasterPlanPricingStatus::ArithmeticFailure;
                 return;
@@ -491,9 +491,9 @@ namespace
                        MilliFunds objective)
         {
             auto bound = objective;
-            if (!RelativeStockDetail::checkedAdd(bound, gain) ||
-                !RelativeStockDetail::checkedSubtract(bound, nodePrice(node)) ||
-                !RelativeStockDetail::checkedAdd(bound, tailAt(node, turn)))
+            if (!checkedAdd(bound, gain) ||
+                !checkedSubtract(bound, nodePrice(node)) ||
+                !checkedAdd(bound, tailAt(node, turn)))
             {
                 return false;
             }
@@ -528,9 +528,9 @@ namespace
             const auto node = branch.node;
             const auto turn = branch.turn;
             const auto slot = static_cast<std::size_t>(node);
-            if (!RelativeStockDetail::checkedAdd(value, branch.gain) ||
-                !RelativeStockDetail::checkedAdd(objective, branch.gain) ||
-                !RelativeStockDetail::checkedSubtract(objective, nodePrice(node)))
+            if (!checkedAdd(value, branch.gain) ||
+                !checkedAdd(objective, branch.gain) ||
+                !checkedSubtract(objective, nodePrice(node)))
             {
                 m_failed = true;
                 return;
@@ -915,7 +915,7 @@ namespace
         auto gap = running.score;
         if (&candidate == running.candidate || !running.itinerary.steps.empty() ||
             candidate.capturedNode != running.candidate->capturedNode ||
-            !RelativeStockDetail::checkedSubtract(gap, offset) || gap != 0 ||
+            !checkedSubtract(gap, offset) || gap != 0 ||
             candidate.row.later.state != SequentialLaterState::Complete ||
             running.candidate->row.later.state != SequentialLaterState::Complete)
         {
@@ -973,7 +973,7 @@ namespace
             const auto captured = static_cast<std::size_t>(candidate->capturedNode);
             const auto capturing = candidate->capturedNode != NO_SEQUENTIAL_NODE;
             auto offset = candidate->immediateValue;
-            if (capturing && !RelativeStockDetail::checkedSubtract(offset, search.nodePrice(candidate->capturedNode)))
+            if (capturing && !checkedSubtract(offset, search.nodePrice(candidate->capturedNode)))
             {
                 return SearchStatus::Failed;
             }
@@ -997,7 +997,7 @@ namespace
                 std::optional<MilliFunds>(pRunning->score) : unseededBest;
             if (threshold)
             {
-                if (!RelativeStockDetail::checkedSubtract(*threshold, offset))
+                if (!checkedSubtract(*threshold, offset))
                 {
                     return SearchStatus::Failed;
                 }
@@ -1025,7 +1025,7 @@ namespace
                 continue;
             }
             auto score = offset;
-            if (!RelativeStockDetail::checkedAdd(score, search.result().objective))
+            if (!checkedAdd(score, search.result().objective))
             {
                 return SearchStatus::Failed;
             }
@@ -1057,7 +1057,7 @@ namespace
     {
         occupancy.release(seat);
         auto current = seat.chosen->immediateValue;
-        if (!RelativeStockDetail::checkedAdd(current, seat.itinerary.value))
+        if (!checkedAdd(current, seat.itinerary.value))
         {
             return PolishOutcome::Failed;
         }
@@ -1245,13 +1245,13 @@ namespace
             row.steps = seat.itinerary.steps;
             for (const auto & step : row.steps)
             {
-                if (!RelativeStockDetail::checkedAdd(row.value, step.gain))
+                if (!checkedAdd(row.value, step.gain))
                 {
                     return result;
                 }
             }
-            if (!RelativeStockDetail::checkedAdd(value, seat.chosen->immediateValue) ||
-                !RelativeStockDetail::checkedAdd(value, row.value))
+            if (!checkedAdd(value, seat.chosen->immediateValue) ||
+                !checkedAdd(value, row.value))
             {
                 return result;
             }
@@ -1323,7 +1323,7 @@ namespace
     bool sumSteps(std::span<const SequentialWitnessStep> steps, MilliFunds & value)
     {
         return std::all_of(steps.begin(), steps.end(),
-            [&](const SequentialWitnessStep & step) { return RelativeStockDetail::checkedAdd(value, step.gain); });
+            [&](const SequentialWitnessStep & step) { return checkedAdd(value, step.gain); });
     }
 
     bool claimSlot(std::vector<bool> & used, std::int32_t node)
@@ -1516,7 +1516,7 @@ namespace
                 floor = m_limits.knownFloor;
             }
             auto gap = *m_bestCeiling;
-            return floor && RelativeStockDetail::checkedSubtract(gap, *floor) && gap >= 0 && gap <= m_limits.targetGap;
+            return floor && checkedSubtract(gap, *floor) && gap >= 0 && gap <= m_limits.targetGap;
         }
 
         void consider(std::span<const MilliFunds> at, const MasterPlanCeiling & priced)
@@ -1620,7 +1620,7 @@ namespace Coordinator
     bool MasterPlanPricingDetail::addMasterPlanTerms(MilliFunds & total, std::span<const MilliFunds> terms)
     {
         return std::all_of(terms.begin(), terms.end(),
-            [&](MilliFunds term) { return RelativeStockDetail::checkedAdd(total, term); });
+            [&](MilliFunds term) { return checkedAdd(total, term); });
     }
 
     std::optional<MilliFunds> MasterPlanPricingDetail::masterPlanCandidateValue(
@@ -1628,8 +1628,8 @@ namespace Coordinator
     {
         auto value = immediateValue;
         if ((capturedNode != NO_SEQUENTIAL_NODE &&
-             !RelativeStockDetail::checkedSubtract(value, prices[static_cast<std::size_t>(capturedNode)])) ||
-            !RelativeStockDetail::checkedAdd(value, futureUpper))
+             !checkedSubtract(value, prices[static_cast<std::size_t>(capturedNode)])) ||
+            !checkedAdd(value, futureUpper))
         {
             return std::nullopt;
         }
