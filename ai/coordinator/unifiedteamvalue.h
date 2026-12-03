@@ -4,21 +4,20 @@
 #include "ai/coordinator/propertystockfield.h"
 #include "ai/coordinator/replystockcontext.h"
 #include "ai/coordinator/unifiedproduction.h"
+#include <QString>
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <tuple>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Coordinator
@@ -32,9 +31,113 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_CITY_REPAIR_STEPS = 2;
     inline constexpr std::int32_t UNIFIED_UNREACHABLE_COST = std::numeric_limits<std::int32_t>::max() / 4;
     inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_CAP = 10'000;
-    inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_MULT = 4;
-    inline constexpr std::size_t UNIFIED_OPEN_SITE_MASK_BITS = 64;
     inline constexpr double UNIFIED_HP_STEPS_DOUBLE = 10.0;
+
+    template <typename V>
+    class FlatIntMap
+    {
+    public:
+        using Entry = std::pair<int, V>;
+        using iterator = typename std::vector<Entry>::iterator;
+        using const_iterator = typename std::vector<Entry>::const_iterator;
+
+        iterator begin() noexcept { return m_entries.begin(); }
+        iterator end() noexcept { return m_entries.end(); }
+        const_iterator begin() const noexcept { return m_entries.begin(); }
+        const_iterator end() const noexcept { return m_entries.end(); }
+        bool empty() const noexcept { return m_entries.empty(); }
+        std::size_t size() const noexcept { return m_entries.size(); }
+        void clear() noexcept { m_entries.clear(); }
+        void reserve(std::size_t cap) { m_entries.reserve(cap); }
+
+        iterator find(int key)
+        {
+            auto it = lowerBound(key);
+            if (it != m_entries.end() && it->first == key)
+                return it;
+            return m_entries.end();
+        }
+
+        const_iterator find(int key) const
+        {
+            auto it = lowerBound(key);
+            if (it != m_entries.end() && it->first == key)
+                return it;
+            return m_entries.end();
+        }
+
+        bool contains(int key) const { return find(key) != m_entries.end(); }
+
+        V & at(int key)
+        {
+            auto it = find(key);
+            if (it == m_entries.end())
+                throw std::out_of_range("FlatIntMap key missing");
+            return it->second;
+        }
+
+        const V & at(int key) const
+        {
+            auto it = find(key);
+            if (it == m_entries.end())
+                throw std::out_of_range("FlatIntMap key missing");
+            return it->second;
+        }
+
+        V & operator[](int key)
+        {
+            auto it = lowerBound(key);
+            if (it == m_entries.end() || it->first != key)
+                it = m_entries.emplace(it, key, V{});
+            return it->second;
+        }
+
+        template <typename... Args>
+        std::pair<iterator, bool> emplace(int key, Args &&... args)
+        {
+            auto it = lowerBound(key);
+            if (it != m_entries.end() && it->first == key)
+                return {it, false};
+            it = m_entries.emplace(it, key, V(std::forward<Args>(args)...));
+            return {it, true};
+        }
+
+        template <typename... Args>
+        std::pair<iterator, bool> try_emplace(int key, Args &&... args)
+        {
+            return emplace(key, std::forward<Args>(args)...);
+        }
+
+    private:
+        iterator lowerBound(int key)
+        {
+            return std::lower_bound(m_entries.begin(), m_entries.end(), key,
+                                    [](const Entry & e, int k) { return e.first < k; });
+        }
+
+        const_iterator lowerBound(int key) const
+        {
+            return std::lower_bound(m_entries.begin(), m_entries.end(), key,
+                                    [](const Entry & e, int k) { return e.first < k; });
+        }
+
+        std::vector<Entry> m_entries;
+    };
+
+    // Single-owner MilliFunds continuation ledger; total() is the sole source of worstEconomicValue.
+    struct TeamEconomicLedger
+    {
+        MilliFunds realizedMaterial{0};
+        MilliFunds postReplyPropertyAndStrategicPhi{0};
+        MilliFunds forwardCombatPhi{0};
+        MilliFunds productionOpenSitePhi{0};
+        MilliFunds repairAndFuelPhi{0};
+        MilliFunds transportMarginalPhi{0};
+        MilliFunds breakableTerrainPhi{0};
+        MilliFunds stealthUncertaintyPhi{0};
+
+        MilliFunds total() const;
+    };
 
     struct UnifiedTeamScore
     {
@@ -50,6 +153,7 @@ namespace Coordinator
         MilliFunds realizedMaterial{0};
         MilliFunds postReplyStock{0};
         MilliFunds forwardCoverage{0};
+        // WAVE1-TEST-SHIM: telemetry mirrors populated from ledger subterms without altering worstEconomicValue.
         MilliFunds enemyDenial{0};
         MilliFunds ownCaptureRisk{0};
         MilliFunds factoryValue{0};
@@ -57,43 +161,26 @@ namespace Coordinator
         int affordableBuildSlots{0};
         TacticalReply bindingPolicy{TacticalReply::Economic};
         int bindingTargetUnit{NO_UNIT};
+        TeamEconomicLedger ledger{};
 
-        auto rankingKey() const
-        {
-            return std::tuple{std::get<0>(worstHqRank), worstEconomicValue, -abandonedCapturePoints, geodesicProgress};
-        }
-
-        bool strictlyBetterThan(const UnifiedTeamScore & other) const
-        {
-            if (!valid) return false;
-            if (!other.valid) return true;
-            return rankingKey() > other.rankingKey();
-        }
-
-        bool notBetterThan(const UnifiedTeamScore & floor) const
-        {
-            if (!valid || !floor.valid) return false;
-            return rankingKey() <= floor.rankingKey();
-        }
+        std::tuple<TerminalClass, MilliFunds, std::int32_t, std::int64_t> rankingKey() const;
+        bool strictlyBetterThan(const UnifiedTeamScore & other) const;
+        bool notBetterThan(const UnifiedTeamScore & floor) const;
     };
 
     std::vector<PlanRowAction> buildPostReplyStockActions(
         const MasterAssignmentProblem & problem, const BattlefieldKnowledge & knowledge,
         const ReplyPassEvaluation & eval);
 
-
     int mostValuableExposedUnit(
         const MasterAssignmentProblem & problem, const CombatTerrain & local, std::span<const int> choices);
-
 
     std::vector<int> allExposedUnits(
         const MasterAssignmentProblem & problem, const CombatTerrain & local, std::span<const int> choices);
 
-
     std::vector<int> allExposedActiveCappers(
         const MasterAssignmentProblem & problem, const BattlefieldKnowledge & knowledge,
         const CombatTerrain & local, std::span<const int> choices);
-
 
     struct VacateRetaliationStrike
     {
@@ -114,22 +201,121 @@ namespace Coordinator
         MilliFunds total{0};
         MilliFunds minimaxTotal{0};
         MilliFunds shotsMinimaxTotal{0};
-        std::map<int, double> enemyAfterF1;
+        FlatIntMap<double> enemyAfterF1;
         std::vector<int> usedFriendlies;
-        std::map<int, TilePoint> friendlyNextPos;
+        FlatIntMap<TilePoint> friendlyNextPos;
         std::vector<int> deterredShooters;
         std::vector<int> deterredCapShooters;
-        std::map<int, MilliFunds> deterredF1NetByShooter;
-        std::map<int, MilliFunds> deterredE0RealizedByShooter;
-        std::map<int, std::vector<std::pair<int, TilePoint>>> deterredRetaliatorsByShooter;
-        std::map<int, double> executedEnemyAfterF1;
+        FlatIntMap<MilliFunds> deterredF1NetByShooter;
+        FlatIntMap<MilliFunds> deterredE0RealizedByShooter;
+        FlatIntMap<std::vector<std::pair<int, TilePoint>>> deterredRetaliatorsByShooter;
+        FlatIntMap<double> executedEnemyAfterF1;
         std::vector<int> executedUsedFriendlies;
-        std::map<int, TilePoint> executedFriendlyNextPos;
+        FlatIntMap<TilePoint> executedFriendlyNextPos;
     };
 
     using UnifiedHqRankFn = std::function<std::optional<std::tuple<TerminalClass, int, int, MilliFunds>>(const ReplyPassEvaluation &)>;
     using UnifiedHqRankWorkerFactory = std::function<UnifiedHqRankFn(std::int64_t *)>;
     using UnifiedBuildSlotsFn = std::function<int(const ReplyPassEvaluation &)>;
+
+    namespace TeamValueDetail
+    {
+        inline constexpr std::size_t TEAM_BITS_PER_WORD = 64;
+        inline constexpr std::size_t TEAM_BIT_WORD_SHIFT = 6;
+        inline constexpr std::size_t TEAM_BIT_WORD_MASK = TEAM_BITS_PER_WORD - 1;
+        inline constexpr std::int32_t MAX_DIAL_COST = 16;
+        inline constexpr std::size_t DIAL_BUCKET_COUNT = static_cast<std::size_t>(MAX_DIAL_COST) + 1;
+        inline constexpr std::size_t WALLBREAK_ADJ_STATE_COUNT = 1u << ENTRY_DIRECTIONS.size();
+        inline constexpr std::int64_t BIPARTITE_FLOW_SCALE = 10'000;
+        inline constexpr std::int64_t BIPARTITE_FLOW_INF = std::numeric_limits<std::int64_t>::max() / 4;
+        inline constexpr std::int64_t GEO_UNREACHABLE_MULT = 4;
+        inline constexpr int SILO_RELEVANCE_DEFAULT_HP_STEPS = 3;
+
+        int turnSteppedTurns(std::int32_t state, int movePoints);
+        int turnSteppedExtraTurns(std::int32_t state, int movePoints);
+        int transportSailStartTurn(int trArriveTurn, int passArriveTurn);
+
+        struct ProjectedArmyCapacity
+        {
+            MilliFunds ownLiveCombatCap{0};
+            MilliFunds enemyLiveCombatCap{0};
+            MilliFunds ownPerTurnProd{0};
+            MilliFunds enemyPerTurnProd{0};
+            MilliFunds ownInitFunds{0};
+            MilliFunds enemyInitFunds{0};
+            MilliFunds ownSiteCap{0};
+            MilliFunds enemySiteCap{0};
+            MilliFunds ownMaxBuildCost{0};
+            MilliFunds enemyMaxBuildCost{0};
+
+            MilliFunds deployedCombatCapAt(bool enemySide, int turn) const noexcept;
+            MilliFunds projectedSiloSwingAt(bool attackerIsEnemy, int arrivalTurn) const noexcept;
+        };
+
+        ProjectedArmyCapacity buildProjectedArmyCapacity(
+            const CombatTerrain & local,
+            const BattlefieldKnowledge & knowledge,
+            std::span<const PropertyFacts> properties,
+            const UnifiedProductionModel * prodModel);
+
+        struct BipartiteFlowArc
+        {
+            std::size_t left{0};
+            std::size_t right{0};
+            std::int64_t cap{0};
+            MilliFunds unitProfitFull{0};
+        };
+
+        struct BipartiteFlowScratch
+        {
+            struct ResidualEdge
+            {
+                int to{0};
+                int rev{0};
+                std::int64_t cap{0};
+                std::int64_t cost{0};
+            };
+            struct TrackedArc
+            {
+                std::size_t edgeIdx{0};
+                std::size_t left{0};
+                std::size_t right{0};
+                std::int64_t initCap{0};
+                MilliFunds unitProfitFull{0};
+            };
+            std::vector<int> deg;
+            std::vector<int> head;
+            std::vector<int> cur;
+            std::vector<ResidualEdge> edges;
+            std::vector<TrackedArc> tracked;
+            std::vector<std::int64_t> pot;
+            std::vector<std::size_t> sinkEdgeIdx;
+            std::vector<std::int64_t> dist;
+            std::vector<int> parentNode;
+            std::vector<int> parentEdge;
+            std::vector<std::uint8_t> visited;
+            std::vector<std::uint64_t> frontierWords;
+            std::vector<std::int64_t> rightUsedFlow;
+            std::vector<std::int64_t> leftUsedFlow;
+            std::vector<MilliFunds> leftProfit;
+            std::vector<MilliFunds> rightProfit;
+            std::vector<int> leftPrimaryRight;
+            std::vector<std::int64_t> leftPrimaryFlow;
+        };
+
+        MilliFunds solveMaxWeightBipartiteFlowWithScratch(
+            std::size_t leftCount, std::size_t rightCount, std::span<const BipartiteFlowArc> arcs,
+            BipartiteFlowScratch & scratch);
+
+        MilliFunds hqEliminationCascadeValue(
+            const std::vector<CombatPawn> & units,
+            const BattlefieldKnowledge & knowledge,
+            std::span<const PropertyFacts> properties,
+            const PropertyFacts & prop,
+            int horizon);
+
+        bool resolveActorPlanFlags(const CandidateBundle & cand, bool & isLoadBundleOut, bool & firedWeaponOut);
+    }
 
     class UnifiedTeamEvaluator
     {
@@ -140,101 +326,66 @@ namespace Coordinator
                              std::int64_t & work, UnifiedHqRankFn hqRankFn, UnifiedBuildSlotsFn buildSlotsFn,
                              const UnifiedProductionModel * productionModel = nullptr,
                              UnifiedHqRankWorkerFactory hqRankWorkerFactory = {});
+        ~UnifiedTeamEvaluator();
 
         static int pawnTravelGrid(const CombatPawn & pawn);
 
         std::span<const TilePoint> enemyPositionsFor(int ki) const;
-
         std::span<const TilePoint> alternateFrontAnchorsFor(int ki) const;
-
         std::vector<TilePoint> liveEnemyPositionsFor(int ki, std::span<const int> choices) const;
 
         int enemyPathDistance(int ki, TilePoint dest) const;
-
         int repairPathDistance(int ki, TilePoint dest) const;
-
         int unownedPropertyPathDistance(int ki, TilePoint dest) const;
-
         int unownedFactoryPathDistance(int ki, TilePoint dest) const;
-
         int combatObjectivePathDistance(int ki, TilePoint dest) const;
-
         int transportObjectivePathDistance(int ki, TilePoint dest, bool assumeLoaded = false,
                                            std::optional<bool> loadedOverride = std::nullopt) const;
-
         TilePoint transportWinningTarget(int ki, bool assumeLoaded = false) const;
-
         std::vector<TilePoint> transportTopTargets(
             int ki, bool assumeLoaded = false,
             std::size_t maxCount = std::numeric_limits<std::size_t>::max()) const;
-
         int transportPathDistanceToTarget(int ki, TilePoint dest, TilePoint targetTile) const;
-
-        bool hasFriendlyTransports() const { return m_hasOwnFriendlyTransport; }
+        bool hasFriendlyTransports() const;
 
         int gridTileDistance(int gridId, TilePoint from, TilePoint goal, bool allowAdjacent = false) const;
-
         int tilePathDistance(int ki, TilePoint from, TilePoint goal, bool allowAdjacent = false) const;
-
         int gridTurnSteppedState(int gridId, TilePoint from, TilePoint goal, int movePoints,
                                  bool allowAdjacent = false) const;
-
         int unitTurnSteppedState(int ki, TilePoint from, TilePoint goal, int movePoints,
                                  bool allowAdjacent = false) const;
-
         int gridTurnSteppedTurns(int gridId, TilePoint from, TilePoint goal, int movePoints,
                                  bool allowAdjacent = false) const;
-
         int exactGridWalkTurns(int gridId, TilePoint from, TilePoint goal, int movePoints,
                                int precomputedCost) const;
-
         int unitTurnSteppedTurns(int ki, TilePoint from, TilePoint goal, int movePoints,
                                  bool allowAdjacent = false) const;
-
         int gridAttackRingTurnSteppedState(int gridId, TilePoint from, TilePoint target, int movePoints,
                                            int minRange, int maxRange) const;
-
         int unitAttackRingTurnSteppedState(int ki, TilePoint from, TilePoint target, int movePoints,
                                            int minRange, int maxRange) const;
-
         int gridAttackRingTurnSteppedTurns(int gridId, TilePoint from, TilePoint target, int movePoints,
                                            int minRange, int maxRange) const;
-
         int unitAttackRingTurnSteppedTurns(int ki, TilePoint from, TilePoint target, int movePoints,
                                            int minRange, int maxRange) const;
-
         int gridMoveCostForUnit(int ki, TilePoint from, TilePoint to) const;
-
         bool enemyFactoryThreatensTile(TilePoint f, TilePoint tile) const;
-
         bool canSpawnReachAttack(int gridId, int moveBudget, int minRange, int maxRange,
                                  TilePoint from, TilePoint target) const;
 
         std::pair<int, int> unitRangePublic(int ki) const;
-
         int attackRingPathCostPublic(int ki, TilePoint from, TilePoint target, int minR, int maxR) const;
-
         int tilePathDistancePublic(int ki, TilePoint from, TilePoint to, bool allowAdjacent) const;
-
         int indirectScreenContactCount(int ownKi, TilePoint ownPos, std::span<const int> choices = {}) const;
-
         bool isJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR,
                                           std::span<const int> choices = {}) const;
-
         bool isUnitConceded(int ki) const;
-
         bool indirectCoversMeleeSquares(int fcKi, TilePoint indirectPos, int moveBudget, int minR, int maxR,
                                         TilePoint defendedTile, std::uint8_t adjMask,
                                         std::uint32_t occEnemyGen = 0) const;
-
-        bool canExertZocOn(int blockerKi, int moverKi) const;
-
         bool canScreenCaptureTile(int helperKi, TilePoint pos, TilePoint capDest,
                                   std::span<const TilePoint> firingTiles = {}) const;
-
         std::int64_t computeGeodesicProgress(std::span<const int> choices) const;
-
-        // Orders same-target attackers by counter safety and damage efficiency so heavy openers soften targets first.
         std::vector<CombatFireOrder> buildDefaultFireOrders(std::span<const int> choices) const;
 
         UnifiedTeamScore evaluate(std::span<const int> choices, const UnifiedTeamScore * pruneFloor = nullptr,
@@ -288,11 +439,8 @@ namespace Coordinator
         };
 
         void prewarmCombatTables();
-
         bool supportsParallelEval() const;
-
         WorkerEvalScratch createWorkerScratch() const;
-
         WorkerEvalResult evaluateTeamConst(std::span<const int> choices, WorkerEvalScratch & scratch,
                                            bool allowMainThreadCallbacks = false,
                                            const UnifiedTeamScore * pruneFloor = nullptr,
@@ -301,7 +449,6 @@ namespace Coordinator
                                            bool useDefaultFireOrders = true,
                                            std::int64_t workBudget = -1,
                                            bool recordPolicyTrace = false) const;
-
         bool replayWorkerResultAgainstFloor(const WorkerEvalResult & res,
                                             const UnifiedTeamScore * currentFloor,
                                             const UnifiedTeamScore * batchFloor,
@@ -309,42 +456,32 @@ namespace Coordinator
                                             std::int64_t & outWorkUsed,
                                             int & outEvalsUsed,
                                             int & outPrunedUsed) const;
-
         void commitWorkerMetrics(std::int64_t workUsed, int evalsUsed, int prunedUsed);
-
         void commitWorkerTransportTargets(const WorkerEvalResult & res);
-
         void commitLastEvalTransportTargets();
 
-        std::int64_t remainingWork() const { return m_work; }
-
-        int evalCount() const { return m_evals; }
-        int prunedCount() const { return m_pruned; }
-
+        std::int64_t remainingWork() const;
+        int evalCount() const;
+        int prunedCount() const;
         void refreshStockBaseline(const ReplyPassEvaluation & eval);
 
+        // Public diagnostic test accessors (WAVE1-TEST-SHIM where flagged).
         MilliFunds testVacateRetaliationLoss(const ReplyPassEvaluation & eval) const;
-
         F1RetaliationResult testF1RetaliationResult(const ReplyPassEvaluation & eval) const;
-
         MilliFunds testProductionOpenSiteValue(const ReplyPassEvaluation & eval) const;
-
         int testEnemyPathDistance(int ki, TilePoint dest) const;
-
         MilliFunds testBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
-
+        std::int64_t resolveGeoProgress(
+            std::span<const int> choices, bool hasEconGeoSnapshot,
+            bool & hasComputedGeo, std::int64_t & cachedGeo,
+            bool * hasGeoOut, std::int64_t * geoOut) const;
         std::vector<std::uint8_t> testComputeBlockedStockNodes(const ReplyPassEvaluation & eval) const;
-
-        std::size_t testUnownedPropertyCount() const { return m_unownedProperties.size(); }
-        std::size_t testEnemyFactoryCount() const { return m_enemyFactories.size(); }
-        std::size_t testOwnCapturableCount() const { return m_ownCapturableProperties.size(); }
-
+        std::size_t testUnownedPropertyCount() const;
+        std::size_t testEnemyFactoryCount() const;
+        std::size_t testOwnCapturableCount() const;
         std::pair<bool, MilliFunds> testOwnPropertyCaptureRisk(const ReplyPassEvaluation & eval) const;
-
         std::int64_t testComputeGeodesicProgress(std::span<const int> choices) const;
-
         MilliFunds breakableTerrainStake(int targetId) const;
-
         std::int32_t breakableTerrainHpSteps(int targetId) const;
 
         struct CaptureCoverActor
@@ -363,246 +500,44 @@ namespace Coordinator
                                        std::uint32_t occGen, TilePoint ignoredTile,
                                        const std::vector<std::uint32_t> & genGrid,
                                        const std::vector<int> & kiGrid) const;
-
         bool canFriendlyReachFiringSquare(int ki, TilePoint from, TilePoint sq, int moveBudget,
                                           std::uint32_t occEnemyGen) const;
-
         bool canEnemyReachFiringSquare(int eKi, TilePoint from, TilePoint sq, int moveBudget,
                                        std::uint32_t occFriendlyGen, TilePoint ignoredFriendlyTile = INVALID_TILE) const;
-
         bool canMoverReachAttackOccupied(int moverKi, TilePoint from, TilePoint target, int moveBudget,
                                          int minRange, int maxRange, std::uint32_t occGen, TilePoint ignoredTile,
                                          const std::vector<std::uint32_t> & genGrid,
                                          const std::vector<int> & kiGrid) const;
-
         bool canFriendlyReachAttackOccupied(int ki, TilePoint from, TilePoint target, int moveBudget,
                                             int minRange, int maxRange, std::uint32_t occEnemyGen) const;
-
         bool canEnemyReachAttackOccupied(int eKi, TilePoint from, TilePoint target, int moveBudget,
                                          int minRange, int maxRange, std::uint32_t occFriendlyGen,
                                          TilePoint ignoredFriendlyTile = INVALID_TILE) const;
-
         std::optional<double> defenderHpAfterCover(const CaptureCoverActor & fc, const CaptureCoverActor & d,
                                                    TilePoint tile, std::uint32_t occEnemyGen = 0,
                                                    std::uint32_t occFriendlyGen = 0) const;
-
         bool isCaptureTileCovered(const CaptureCoverActor & fc, const CaptureCoverActor & d, TilePoint tile,
                                   std::uint32_t occEnemyGen = 0, std::uint32_t occFriendlyGen = 0) const;
-
         bool testCaptureTileCovered(const CaptureCoverActor & fc, const CaptureCoverActor & d, TilePoint tile) const;
-
         std::vector<std::uint8_t> testBlockedStockNodes(const ReplyPassEvaluation & eval) const;
-
+        // WAVE1-TEST-SHIM: test-only wrapper, never invoked in evaluateCore.
         MilliFunds testFollowupTrapLoss(const ReplyPassEvaluation & eval) const;
-
         std::optional<MilliFunds> testUnifiedRealizedMaterial(const ReplyPassEvaluation & eval) const;
-
         MilliFunds testF1RetaliationValue(const ReplyPassEvaluation & eval) const;
-
         MilliFunds testRepairValue(const ReplyPassEvaluation & eval) const;
-
         MilliFunds testTransportContinuationValue(const ReplyPassEvaluation & eval) const;
-
         MilliFunds testStealthRevealValue(const ReplyPassEvaluation & eval) const;
-
         MilliFunds testForwardBoardCoverageValue(const ReplyPassEvaluation & eval) const;
-
         bool testIsJammedInReachableBlindSpot(int ownKi, TilePoint ownPos, int minR) const;
 
     private:
-        MilliFunds propertyIncomeOneTurnSwingAt(TilePoint tile) const;
-        MilliFunds propertyOneTurnSwingAt(TilePoint tile) const;
-        MilliFunds ferryStrategicBonusAtTurn(TilePoint tile, bool canProduce, MilliFunds linearStratBonus,
-                                             int ownTurn, int horizon, bool isOwnProp = false,
-                                             bool forEnemy = false) const;
-
-        void precomputeForwardEnemies();
-
-        int attackRingPathCost(int ki, TilePoint from, TilePoint target, int minR, int maxR) const;
-
-        TerrainDefenseRule bestMeleeFiringDefense(int ki, TilePoint from, TilePoint target,
-                                                  int move, int maxCostBudget) const;
-
-        // Pure Section 13 forward combat continuation Phi = D_ours - D_enemy over ETA < H (gamma = 1).
-        MilliFunds computeForwardBoardCoverageValue(
-            const ReplyPassEvaluation & eval,
-            const F1RetaliationResult * f1Res = nullptr,
-            std::span<const int> vacateKills = {},
-            bool applyStockCommitments = false) const;
-        bool isOnlyHitByDeterred(const ReplyPassEvaluation & eval, int targetKi,
-                                 std::span<const int> deterredShooters, double & preDeterredHpOut) const;
-
-        // Masks future nodes a lone capper cannot deliver without creating E0 lure or 1-HP chip cliffs.
-        std::vector<std::uint8_t> computeBlockedStockNodes(
-            const ReplyPassEvaluation & eval,
-            std::span<const int> vacateKills = {},
-            std::span<const int> deterredShooters = {},
-            std::vector<std::uint8_t> * unstartedPokedStepsOut = nullptr) const;
-
-        MilliFunds cachedPostReplyStock(const ReplyPassEvaluation & eval,
-                                        std::span<const int> vacateKills = {},
-                                        std::span<const int> deterredShooters = {});
-
-        // Credits exact marginal capture value for Enemy HQs, Com Towers, Airports, Ports, and forward Factories.
-        MilliFunds computeStrategicCaptureBonus(const ReplyPassEvaluation & eval,
-                                                std::span<const std::uint8_t> blocked,
-                                                const ReplyStockFloor * floor = nullptr,
-                                                std::span<const int> vacateKills = {},
-                                                std::span<const int> deterredShooters = {},
-                                                std::span<const std::int32_t> cachedWitnessTurnByNode = {},
-                                                std::span<const std::int32_t> cachedWitnessRowByNode = {},
-                                                std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut = nullptr,
-                                                std::span<const SequentialRowWitness> cachedWitnessRows = {},
-                                                std::span<const std::uint8_t> unstartedPokedSteps = {}) const;
-
-        // Exact marginal value of open friendly production sites plus E0 denial from blocking enemy production sites.
-        MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval,
-                                                  std::span<const int> deterredShooters = {}) const;
-
-        double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const;
-
-        double maxWeaponBaseDamage(int attackerKi, int defenderKi, int range) const;
-
-        void precomputeWeaponTables();
-
-        // Prices E0 direct retaliation unlocked when an enemy blocker vacates or dies adjacent to our unit.
-        VacateRetaliationResult computeVacateRetaliationLoss(
-            const ReplyPassEvaluation & eval, std::span<const int> deterredShooters = {}) const;
-
-        int gridMinStepCost(int effGrid) const;
-
-        int gridMaxFiniteCost(int effGrid) const;
-
-        int mapProdGridToLocalGrid(int prodGridId) const;
-
-        int projectedSpawnAttackRingCost(int localGrid, TilePoint from, TilePoint target, int minR, int maxR) const;
-
-        const std::vector<std::int32_t> * reverseTileDistField(int effGrid, TilePoint goal, bool allowAdjacent) const;
-
-        const std::vector<std::int32_t> * reverseRingDistField(int effGrid, TilePoint target, int effMin, int effMax) const;
-
-        std::vector<std::int32_t> buildForwardTurnSteppedTurns(int effGrid, TilePoint from, int movePoints) const;
-
-        const std::vector<std::int32_t> * forwardTurnSteppedField(int effGrid, TilePoint from, int movePoints) const;
-
-        int indirectScreenContactCountWithKilled(int ownKi, TilePoint ownPos, std::span<const int> choices,
-                                                 std::span<const std::uint8_t> killed, bool anyKilled) const;
-
-        bool hasAnyExposedActiveCapper(std::span<const int> choices) const;
-
-        void fillKilledEnemiesInChoices(std::span<const int> choices, std::vector<std::uint8_t> & killed,
-                                        bool & anyKilled) const;
-
-        void populateEvalSnapshot(const ReplyPassEvaluation & eval) const;
-
-        std::vector<std::uint8_t> killedEnemiesInChoices(std::span<const int> choices) const;
-
-        // Prices E1 follow-up loss for trapped units with conserved 1-action-per-enemy capacity.
-        MilliFunds computeFollowupTrapLoss(const ReplyPassEvaluation & eval,
-                                           std::span<const int> vacateKills = {}) const;
-
-        MilliFunds computeEnemyDenial(const ReplyPassEvaluation & eval);
-
-        std::pair<int, int> unitAttackRangeUncached(int ki) const;
-
-        std::pair<int, int> unitAttackRange(int ki) const;
-
-        bool unitCanMoveAndFire(int ki) const;
-
-        bool unitCanCounterOnRangeAttacks(int ki) const;
-
-        bool unitCanCounterAtDistance(int defenderKi, int fireDist) const;
-
-        static bool tileEnterable(const MobilityCostGrid & grid, TilePoint t);
-
-        std::vector<std::int32_t> buildReversePathDistancesOnGrid(
-            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0,
-            int minStepCost = -1, int maxFiniteCost = -1) const;
-
-        std::vector<std::int32_t> buildReversePathDistances(
-            int gridId, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0) const;
-
-        std::vector<std::int32_t> buildReverseTurnSteppedStateOnGrid(
-            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int movePoints,
-            int minRange = 0, int maxRange = 0, int minStepCost = -1, int maxFiniteCost = -1) const;
-
-        std::vector<std::int32_t> buildReverseTurnSteppedTurnsOnGrid(
-            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int movePoints,
-            int minRange = 0, int maxRange = 0, int minStepCost = -1, int maxFiniteCost = -1) const;
-
-        std::vector<std::int32_t> buildReverseTurnSteppedState(
-            int gridId, std::span<const TilePoint> targets, int movePoints,
-            int minRange = 0, int maxRange = 0) const;
-
-        std::vector<std::int32_t> buildReverseTurnSteppedTurns(
-            int gridId, std::span<const TilePoint> targets, int movePoints,
-            int minRange = 0, int maxRange = 0) const;
-
-        int cachedSetPathDistance(const std::map<int, std::vector<std::int32_t>> & table,
-                                  std::span<const TilePoint> fallbackTargets, int ki, TilePoint dest) const;
-
-        bool canUnitReachAttack(int ki, TilePoint from, TilePoint target, int moveBudget,
-                                int minRange, int maxRange) const;
-
-        void computeBreakableProfiles();
-
-        MilliFunds computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
-
-        void buildPathDistances();
-
-        // Flags uninterruptible HQ capture starts and prices exact income swings on other own properties.
-        std::pair<bool, MilliFunds> computeOwnPropertyCaptureRisk(
-            const ReplyPassEvaluation & eval, std::span<const int> vacateKills = {},
-            MilliFunds * f1RescueOut = nullptr) const;
-
-        int deployTurnsFromFactory(int ki, TilePoint tile) const;
-
-        std::optional<MilliFunds> computeUnifiedRealizedMaterial(const ReplyPassEvaluation & eval) const;
-
-        // Credits surviving second-line units ready to retaliate on F1 against E0 firing tiles.
-        F1RetaliationResult computeF1RetaliationValue(
-            const ReplyPassEvaluation & eval, std::span<const int> vacateKills = {},
-            std::span<const VacateRetaliationStrike> vacateStrikes = {}) const;
-
-        // Prices embodied forward-deployment capital and smooth 1..9 HP repair tempo directly in MilliFunds.
-        MilliFunds computeRepairValue(const ReplyPassEvaluation & eval,
-                                      std::span<const int> vacateKills = {},
-                                      std::span<const int> deterredShooters = {}) const;
-
-        void precomputeTransportFerry(const ContinuationKey & initCapKey = {});
-        void precomputeContestedNeutrals();
-        void precomputeUnitOperationalCosts();
-        bool unitHasNativeWeapon(int unitKi) const;
-        MilliFunds effectiveOperationalCost(int unitKi) const;
-        MilliFunds effectiveEnemyReplacementCost(int enemyKi) const;
-        MilliFunds computeMissileServiceValue(const ReplyPassEvaluation & eval) const;
-
-        // Pure Section 13 multi-modal ferry continuation value (MilliFunds, gamma = 1, MobilityCostGrid).
-        MilliFunds computeTransportContinuationValue(const ReplyPassEvaluation & eval,
-                                                     std::span<const int> vacateKills = {},
-                                                     std::span<const int> deterredShooters = {}) const;
-
-        // Conserved team-union reveal-and-kill valuation for observed remembered stealth enemies.
-        MilliFunds computeStealthRevealValue(const ReplyPassEvaluation & eval,
-                                             std::span<const int> vacateKills = {},
-                                             std::span<const int> deterredShooters = {}) const;
-
-        // Expected E0 strike and path-trap risk from remembered stealth belief tiles (zero fog leaks).
-        MilliFunds computeRememberedStealthRisk(const ReplyPassEvaluation & eval,
-                                                std::span<const int> vacateKills = {},
-                                                std::span<const int> deterredShooters = {}) const;
-
-        // Prices conserved repair-pad and repair-fund capital on zero-production predeployed maps.
-        MilliFunds computeZeroFactoryRepairPropertyValue(const ReplyPassEvaluation & eval,
-                                                         std::span<const int> vacateKills = {},
-                                                         std::span<const int> deterredShooters = {}) const;
-
         struct OwnCapturableProperty
         {
             TilePoint tile{INVALID_TILE};
             PropertyIncome income{};
             bool isHq{false};
         };
+
         struct ForwardEnemySummary
         {
             int ki{NO_UNIT};
@@ -620,72 +555,129 @@ namespace Coordinator
             MilliFunds fullCapThreatPerTurn{0};
         };
 
-        struct PathDistKey
+        struct EvalStrategicProperty
         {
-            int gridId{0};
-            int x{0};
-            int y{0};
-            int minR{0};
-            int maxR{0};
-
-            friend bool operator==(const PathDistKey &, const PathDistKey &) = default;
-        };
-        struct PathDistKeyHash
-        {
-            static constexpr std::size_t HASH_MIX = 0x9e3779b97f4a7c15ULL;
-            static constexpr std::size_t HASH_LEFT_SHIFT = 6;
-
-            std::size_t operator()(const PathDistKey & k) const noexcept
-            {
-                std::size_t h = static_cast<std::size_t>(k.gridId) * HASH_MIX;
-                h ^= static_cast<std::size_t>(k.x) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(k.y) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(k.minR) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                h ^= static_cast<std::size_t>(k.maxR) + HASH_MIX + (h << HASH_LEFT_SHIFT) + (h >> 2);
-                return h;
-            }
+            TilePoint tile{INVALID_TILE};
+            OwnerSign owner{OwnerSign::Neutral};
+            bool isHq{false};
+            bool isSilo{false};
+            bool isFromProductionModel{false};
+            MilliFunds hqStrategicBonus{0};
+            MilliFunds enemyHqStrategicBonus{0};
+            MilliFunds siloBonus{0};
+            MilliFunds enemySiloBonus{0};
+            int enemySiloTurn{UNIFIED_UNREACHABLE_COST};
         };
 
-        std::uint32_t nextBfsGen() const;
+        struct FerryPropertyEntry
+        {
+            TilePoint tile{INVALID_TILE};
+            MilliFunds oneTurnSwing{0};
+            MilliFunds strategicBonus{0};
+            int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
+            int bestWalkerKi{NO_UNIT};
+            int secondBestWalkTurn{UNIFIED_UNREACHABLE_COST};
+            bool isNeutral{false};
+            bool isSilo{false};
+            MilliFunds rawIncomePerTurn{0};
+            bool canProduce{false};
+            bool isOwnProp{false};
+            std::int32_t stockNodeIdx{-1};
+            std::vector<std::pair<int, int>> opposingStrikers;
+            std::vector<std::pair<int, int>> rivalCapFinish;
+            std::vector<std::pair<int, int>> rivalTrCapFinish;
+        };
 
-        std::uint32_t nextOccFriendlyGen() const;
+        struct ContestedNeutralEntry
+        {
+            TilePoint tile{INVALID_TILE};
+            std::int32_t stockNodeIdx{-1};
+            MilliFunds rawIncomePerTurn{0};
+            bool canProduce{false};
+            std::vector<std::pair<int, int>> enemyCapFinish;
+            std::vector<std::pair<int, int>> enemyTrCapFinish;
+        };
 
-        std::uint32_t nextOccEnemyGen() const;
+        struct GuardedFerryPropertyEntry
+        {
+            TilePoint tile{INVALID_TILE};
+            MilliFunds oneTurnSwing{0};
+            MilliFunds strategicBonus{0};
+            int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
+            MilliFunds enemyGuardCap{0};
+            std::vector<int> guardEnemyKis;
+            bool isOwnDefense{false};
+            int threatCapTurn{UNIFIED_UNREACHABLE_COST};
+            int minCapperArriveTurn{UNIFIED_UNREACHABLE_COST};
+            bool canProduce{false};
+            bool isOwnProp{false};
+            int bombardClearTurn{-1};
+        };
 
-        bool hasAdjacentZoc(TilePoint cur, int moverKi, std::uint32_t occGen, TilePoint ignoredTile,
-                            const std::vector<std::uint32_t> & genGrid,
-                            const std::vector<int> & kiGrid) const;
+        struct FerryDropOption
+        {
+            TilePoint dropTile{INVALID_TILE};
+            TilePoint unloadTile{INVALID_TILE};
+            int passengerGridId{-1};
+            bool forCapper{true};
+            std::vector<std::pair<int, int>> propWalkCosts;
+            std::vector<std::pair<int, int>> reachableEnemies;
+            std::vector<std::pair<int, int>> guardedPropWalkCosts;
+            int minEnemyWalkCost{UNIFIED_UNREACHABLE_COST};
+            MilliFunds maxEnemyCapAtDrop{0};
+            std::vector<std::int32_t> trDistToDrop;
+        };
 
-        bool boundedCanReachGoalOnOcc(int moverKi, int gridId, TilePoint start, TilePoint goal, int moveBudget,
-                                      std::uint32_t occGen, TilePoint ignoredTile,
-                                      const std::vector<std::uint32_t> & genGrid,
-                                      const std::vector<int> & kiGrid) const;
+        struct FerryEmbarkOption
+        {
+            TilePoint embarkTile{INVALID_TILE};
+            int passengerGridId{-1};
+            int bestDropIdx{-1};
+            int sailCostToBestDrop{UNIFIED_UNREACHABLE_COST};
+            std::vector<std::int32_t> trDistToEmbark;
+            std::vector<std::int32_t> pDistToEmbark;
+        };
 
-        bool boundedCanReachGoal(int moverKi, int gridId, TilePoint start, TilePoint goal, int moveBudget,
-                                 std::uint32_t occFriendlyGen, TilePoint ignoredFriendly, bool allowCollision) const;
+        struct VirtualFactoryPassenger
+        {
+            TilePoint siteTile{INVALID_TILE};
+            int templateIdx{-1};
+            int gridId{-1};
+            int movement{1};
+            int capTurns{1};
+            MilliFunds cost{0};
+            bool isCapper{false};
+            bool isEnemy{false};
+        };
 
-        void collectEscapeTilesCore(int moverKi, int gridId, TilePoint start, int moveBudget,
-                                    bool ignoresCollision, std::uint32_t blockerGen,
-                                    const std::vector<std::uint32_t> & blockerGenGrid,
-                                    const std::vector<int> & blockerKiGrid,
-                                    bool skipSameSideOcc, std::uint32_t sameSideGen,
-                                    const std::vector<std::uint32_t> * sameSideGenGrid) const;
+        struct FriendlyTransportPlanInfo
+        {
+            int trKi{NO_UNIT};
+            int trGridId{-1};
+            int trMove{1};
+            int loadingPlace{0};
+            std::vector<FerryDropOption> drops;
+            std::vector<FerryEmbarkOption> embarks;
+            std::vector<VirtualFactoryPassenger> virtualPassengers;
+        };
 
-        void collectReachableEscapeTiles(int victimKi, int gridId, TilePoint start, int moveBudget,
-                                         bool ignoresCollision, std::uint32_t occEnemyGen) const;
+        struct BreakableProfile
+        {
+            std::int32_t targetId{NO_UNIT};
+            TilePoint tile{INVALID_TILE};
+            std::int32_t initialHpSteps{UNIT_HP_STEPS};
+            std::int32_t maxSingleTurnSteps{1};
+            std::vector<MilliFunds> surplusByBreachDelay;
+        };
 
-        void collectEnemyEscapeTiles(int enemyKi, int gridId, TilePoint start, int moveBudget,
-                                     bool ignoresCollision, std::uint32_t occFriendlyGen,
-                                     std::uint32_t occEnemyGen) const;
-
-        std::vector<std::uint8_t> buildActiveTransportOrServiceMask(const ReplyPassEvaluation & eval) const;
-
-        MilliFunds scaleCapitalByEffectiveCost(MilliFunds rawCap, int ki, bool protectActive,
-                                               std::span<const std::uint8_t> activeMask) const;
-
-        bool resolveSurvivingEnemyState(const ReplyPassEvaluation & eval, int eKi, bool hasSnap,
-                                        std::uint32_t snapGen, double & hpOut, bool & firedE0Out,
-                                        TilePoint & posOut) const;
+        struct CapperWitnessCommitment
+        {
+            int row{NO_STOCK_ROW};
+            int firstTurn{0};
+            TilePoint firstTile{INVALID_TILE};
+            int lastTurn{0};
+            TilePoint lastTile{INVALID_TILE};
+        };
 
         struct SurvivingStealthFriendly
         {
@@ -705,15 +697,397 @@ namespace Coordinator
             const std::vector<TilePoint> * path{nullptr};
         };
 
-        std::vector<SurvivingStealthFriendly> collectSurvivingStealthFriendlies(
-            const ReplyPassEvaluation & eval, std::span<const int> vacateKills,
-            std::span<const int> deterredShooters) const;
+        struct EnemyPathTargetSetEntry
+        {
+            int effGrid{0};
+            int minRange{1};
+            int maxRange{1};
+            std::vector<int> targetEnemyKis;
+            std::vector<std::int32_t> distField;
+        };
+
+        struct RepairDistCacheEntry
+        {
+            int effGrid{0};
+            std::vector<std::uint8_t> siteMask;
+            std::vector<std::int32_t> distField;
+        };
+
+        struct RepairSiteMaskCacheEntry
+        {
+            std::vector<std::uint8_t> siteMask;
+            std::vector<std::uint8_t> cellMask;
+        };
+
+        struct PrecomputedStealthSide
+        {
+            std::vector<int> beliefIndices;
+            std::vector<TilePoint> anchorTiles;
+            std::vector<std::uint8_t> dangerTileMask;
+        };
+
+        struct GeoCapperChoiceRef
+        {
+            int ki{NO_UNIT};
+            TilePoint dest{INVALID_TILE};
+            int move{1};
+            int ownerId{NO_OWNER};
+            bool own{true};
+            bool capturingNow{false};
+            bool sameTurnUnload{false};
+            bool crossBarrierUnload{false};
+            friend bool operator==(const GeoCapperChoiceRef &, const GeoCapperChoiceRef &) = default;
+        };
+
+        struct GeoCapPropPair
+        {
+            int arriveRound{0};
+            int turnSlot{0};
+            int dist{0};
+            std::size_t ci{0};
+            std::size_t pi{0};
+        };
+
+        // Shared canonical post-reply state passed across all 6 evaluation modules.
+        struct PostReplyBoardState
+        {
+            const ReplyPassEvaluation * sourceEval{nullptr};
+            std::size_t unitCount{0};
+            std::vector<std::uint8_t> aliveAfterOwn;
+            std::vector<std::uint8_t> aliveAfterReply;
+            std::vector<double> hpAfterOwn;
+            std::vector<double> hpAfterReply;
+            std::vector<TilePoint> posAfterOwn;
+            std::vector<TilePoint> posAfterReply;
+            std::vector<std::uint8_t> isLoadBundled;
+            std::vector<std::uint8_t> isVacateKilled;
+            std::vector<std::uint8_t> isDeterredShooter;
+            std::vector<std::uint8_t> firedInE0;
+            std::vector<TilePoint> e0FiringTile;
+            std::vector<MilliFunds> e0CounterCap;
+            std::vector<MilliFunds> e0ShotNet;
+            std::vector<int> actorSlotForKi;
+            std::vector<std::uint8_t> ownTargetShotCount;
+            std::vector<int> ownTargetSingleShooter;
+            std::vector<double> ownTargetFirstRealBefore;
+        };
+
+        // Turn-invariant data built once on master and shared zero-copy with all worker clones.
+        struct StaticCache
+        {
+            std::size_t unitCount{0};
+            std::size_t cellCount{0};
+            int maxDist{1};
+
+            std::vector<std::uint8_t> isOwnActorKi;
+            std::vector<int> actorSlotByKi;
+            std::vector<std::uint8_t> actorHasSafeCandidate;
+            std::vector<std::uint8_t> actorHasSafeStayCapture;
+            std::vector<std::int32_t> nodeIndexByCell;
+            std::vector<std::int32_t> propIdxByCell;
+            std::vector<qint32> propRepairMaskByCell;
+            std::vector<std::int32_t> friendlyFactoryIdxByCell;
+            std::vector<std::int32_t> enemyFactoryIdxByCell;
+            bool hasActiveBreakableHazard{false};
+            std::vector<std::uint8_t> hazardCellAny;
+            bool hasObservedExposedCapper{false};
+
+            std::vector<int> armedFriendlyKis;
+            std::vector<int> armedEnemyKis;
+            std::vector<int> friendlyIndirectKis;
+            std::vector<int> enemyIndirectKis;
+            std::vector<int> friendlyCappers;
+            std::vector<int> enemyCappers;
+            std::vector<int> enemyLoadedTransports;
+            std::vector<TilePoint> enemyPositions;
+            std::vector<std::pair<int, TilePoint>> enemyUnits;
+            std::vector<std::pair<int, TilePoint>> friendlyUnits;
+            std::vector<int> enemyKiByEngineId;
+            std::vector<qint32> enemyEngineIdsSorted;
+
+            std::vector<TilePoint> unownedProperties;
+            std::vector<TilePoint> enemyOwnedProperties;
+            std::vector<TilePoint> unownedNeutralProperties;
+            std::vector<TilePoint> unownedFactories;
+            std::vector<TilePoint> deliverableNeutralProperties;
+            std::vector<TilePoint> enemyFactories;
+            std::vector<TilePoint> enemyCapperFactories;
+            std::vector<TilePoint> friendlyFactories;
+            std::vector<TilePoint> friendlyCapperFactories;
+            std::vector<TilePoint> friendlyRepairSites;
+            std::vector<TilePoint> enemyRepairSites;
+            std::vector<OwnCapturableProperty> ownCapturableProperties;
+            std::vector<OwnCapturableProperty> enemyCapturableProperties;
+            std::vector<std::pair<TilePoint, OwnerSign>> strategicBonusTiles;
+            std::vector<EvalStrategicProperty> evalStrategicProps;
+            std::vector<TilePoint> siloRocketTiles;
+            MilliFunds siloLaunchValueOwn{0};
+            MilliFunds siloLaunchValueEnemy{0};
+            MilliFunds siloFerrySwingOwn{0};
+            MilliFunds siloFerrySwingEnemy{0};
+
+            std::vector<std::pair<int, int>> unitRanges;
+            std::vector<double> baseDmgRange1;
+            std::vector<double> baseDmgMinRange;
+            std::vector<MilliFunds> unitDailyFuelCost;
+
+            struct DailyFuelSiteReq
+            {
+                TilePoint site{INVALID_TILE};
+                int reqFuel{0};
+            };
+            struct DailyFuelSupReq
+            {
+                int supplierKi{NO_UNIT};
+                TilePoint tile{INVALID_TILE};
+                int reqFuel{0};
+            };
+            struct DailyFuelEntry
+            {
+                int ki{NO_UNIT};
+                int starveT{UNIFIED_UNREACHABLE_COST};
+                int fuelNext{0};
+                bool onRefuelNow{false};
+                std::vector<int> adjSupplierKis;
+                std::vector<DailyFuelSiteReq> siteReqs;
+                std::vector<DailyFuelSupReq> supplierReqs;
+            };
+            std::vector<DailyFuelEntry> dailyFuelFriendlies;
+            std::vector<DailyFuelEntry> dailyFuelEnemies;
+            std::vector<std::vector<TilePoint>> enemyE0StaticReachTiles;
+
+            std::vector<int> prodGridToLocalGrid;
+            std::vector<std::vector<TilePoint>> targetableEnemiesByKi;
+            std::vector<std::vector<TilePoint>> assignedEnemyTargetsByKi;
+            std::vector<std::vector<TilePoint>> alternateFrontAnchorsByKi;
+            std::vector<EnemyPathTargetSetEntry> enemyPathTargetSets;
+            std::vector<std::int32_t> enemyPathSetIdxByKi;
+            std::vector<RepairDistCacheEntry> repairDistCache;
+            std::vector<RepairSiteMaskCacheEntry> repairSiteMaskCache;
+            std::vector<std::int32_t> repairDistIdxByKi;
+            std::vector<std::int32_t> repairMaskIdxByKi;
+            std::vector<std::vector<std::int32_t>> unownedPropPathDistByGrid;
+            std::vector<std::vector<std::int32_t>> enemyPropPathDistByGrid;
+            std::vector<std::vector<std::int32_t>> openPropPathDistByGrid;
+            std::vector<std::vector<std::int32_t>> unownedFactoryPathDistByGrid;
+
+            std::vector<ForwardEnemySummary> forwardEnemies;
+            std::vector<ForwardEnemySummary> forwardFriendlies;
+            PrecomputedStealthSide ownStealthPre;
+            PrecomputedStealthSide enemyStealthPre;
+
+            std::vector<BreakableProfile> breakableProfilesFriendly;
+            std::vector<BreakableProfile> breakableProfilesEnemy;
+            std::vector<TilePoint> valuableBreakablesFriendly;
+            std::vector<TilePoint> valuableBreakablesEnemy;
+
+            std::vector<FerryPropertyEntry> ferryProperties;
+            std::vector<ContestedNeutralEntry> contestedNeutrals;
+            std::vector<GuardedFerryPropertyEntry> guardedFerryProperties;
+            std::size_t friendlyFerryPropEnd{0};
+            std::size_t friendlyGuardedPropEnd{0};
+            std::vector<FriendlyTransportPlanInfo> friendlyTransports;
+            bool hasOwnFriendlyTransport{false};
+            int ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
+        };
 
         struct WorkerCloneTag {};
-
         UnifiedTeamEvaluator(const UnifiedTeamEvaluator & master, WorkerCloneTag);
 
         void bindWorkerCallbacks(bool allowMainThreadCallbacks);
+        void initStaticCache(StaticCache & cache);
+        void buildPathDistances(StaticCache & cache);
+        void precomputeWeaponTables(StaticCache & cache);
+        void precomputeSideDailyFuel(StaticCache & cache, bool forEnemy);
+        void precomputeForwardEnemies(StaticCache & cache, bool forEnemy);
+        void computeBreakableProfiles(StaticCache & cache, bool forEnemy);
+        void precomputeTransportFerry(StaticCache & cache, const ContinuationKey & initCapKey = {});
+        void precomputeContestedNeutrals(StaticCache & cache);
+        void ensureFastCache() const;
+
+        PostReplyBoardState buildPostReplyBoardState(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> vacateKills = {},
+            std::span<const int> deterredShooters = {}) const;
+
+        MilliFunds propertyIncomeOneTurnSwingAt(TilePoint tile) const;
+        MilliFunds propertyOneTurnSwingAt(TilePoint tile) const;
+        MilliFunds ferryStrategicBonusAtTurn(TilePoint tile, bool canProduce, MilliFunds linearStratBonus,
+                                             int ownTurn, int horizon, bool isOwnProp = false,
+                                             bool forEnemy = false) const;
+
+        int gridMinStepCost(int effGrid) const;
+        int gridMaxFiniteCost(int effGrid) const;
+        int mapProdGridToLocalGrid(int prodGridId) const;
+        int projectedSpawnAttackRingCost(int localGrid, TilePoint from, TilePoint target, int minR, int maxR) const;
+        const std::vector<std::int32_t> * reverseTileDistField(int effGrid, TilePoint goal, bool allowAdjacent) const;
+        const std::vector<std::int32_t> * reverseRingDistField(int effGrid, TilePoint target, int effMin, int effMax) const;
+        std::vector<std::int32_t> buildForwardTurnSteppedTurns(int effGrid, TilePoint from, int movePoints) const;
+        const std::vector<std::int32_t> * forwardTurnSteppedField(int effGrid, TilePoint from, int movePoints) const;
+
+        int attackRingPathCost(int ki, TilePoint from, TilePoint target, int minR, int maxR) const;
+        TerrainDefenseRule bestMeleeFiringDefense(int ki, TilePoint from, TilePoint target,
+                                                  int move, int maxCostBudget) const;
+
+        // Module 1: Realized material + silo service.
+        std::optional<MilliFunds> computeUnifiedRealizedMaterial(const ReplyPassEvaluation & eval) const;
+        MilliFunds computeMissileServiceValue(const ReplyPassEvaluation & eval) const;
+
+        // Module 2: Vacate/wallbreak + F1 counter retaliation (symmetric by forEnemy).
+        VacateRetaliationResult computeVacateRetaliationLoss(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> deterredShooters = {},
+            bool forEnemy = false) const;
+        F1RetaliationResult computeF1RetaliationValue(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> vacateKills = {},
+            std::span<const VacateRetaliationStrike> vacateStrikes = {},
+            bool forEnemy = false) const;
+
+        // Module 3: Forward combat continuation Phi = D_ours - D_enemy (symmetric by forEnemy).
+        MilliFunds computeSideForwardCombat(
+            const ReplyPassEvaluation & eval,
+            const PostReplyBoardState & state,
+            const F1RetaliationResult * f1Res,
+            std::span<const int> vacateKills,
+            bool applyStockCommitments,
+            bool forEnemy) const;
+        MilliFunds computeForwardBoardCoverageValue(
+            const ReplyPassEvaluation & eval,
+            const F1RetaliationResult * f1Res = nullptr,
+            std::span<const int> vacateKills = {},
+            bool applyStockCommitments = false) const;
+
+        // Module 4: Post-reply property stock, strategic capture, and terminal HQ proof.
+        bool isOnlyHitByDeterred(const ReplyPassEvaluation & eval, int targetKi,
+                                 std::span<const int> deterredShooters, double & preDeterredHpOut) const;
+        std::vector<std::uint8_t> computeBlockedStockNodes(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> vacateKills = {},
+            std::span<const int> deterredShooters = {},
+            std::vector<std::uint8_t> * unstartedPokedStepsOut = nullptr) const;
+        MilliFunds cachedPostReplyStock(const ReplyPassEvaluation & eval,
+                                        std::span<const int> vacateKills = {},
+                                        std::span<const int> deterredShooters = {});
+        MilliFunds computeStrategicCaptureBonus(const ReplyPassEvaluation & eval,
+                                                std::span<const std::uint8_t> blocked,
+                                                const ReplyStockFloor * floor = nullptr,
+                                                std::span<const int> vacateKills = {},
+                                                std::span<const int> deterredShooters = {},
+                                                std::span<const std::int32_t> cachedWitnessTurnByNode = {},
+                                                std::span<const std::int32_t> cachedWitnessRowByNode = {},
+                                                std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut = nullptr,
+                                                std::span<const SequentialRowWitness> cachedWitnessRows = {},
+                                                std::span<const std::uint8_t> unstartedPokedSteps = {}) const;
+        std::pair<bool, MilliFunds> computeEnemyStrategicPropertyRisk(
+            const ReplyPassEvaluation & eval,
+            const PostReplyBoardState & state,
+            std::span<const int> vacateKills,
+            MilliFunds * enemyDenialTelemetryOut = nullptr) const;
+        bool proveHqCaptureTerminal(
+            const ReplyPassEvaluation & eval,
+            const PostReplyBoardState & state,
+            std::span<const int> vacateKills,
+            std::span<const int> deterredShooters,
+            bool forEnemy) const;
+
+        // Module 5: Open-site production Phi (symmetric by forEnemy).
+        MilliFunds computeSideOpenSiteValue(
+            const ReplyPassEvaluation & eval,
+            const PostReplyBoardState & state,
+            bool forEnemy) const;
+        MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval,
+                                                  std::span<const int> deterredShooters = {}) const;
+
+        // Module 6: Repair, fuel, breakables, stealth, and multi-modal ferry continuation.
+        MilliFunds computeSideRepairAndFuelValue(
+            const ReplyPassEvaluation & eval,
+            const PostReplyBoardState & state,
+            bool forEnemy) const;
+        MilliFunds computeRepairValue(const ReplyPassEvaluation & eval,
+                                      std::span<const int> vacateKills = {},
+                                      std::span<const int> deterredShooters = {}) const;
+        MilliFunds computeSideStealthUncertainty(
+            const ReplyPassEvaluation & eval,
+            const PostReplyBoardState & state,
+            bool forEnemy) const;
+        MilliFunds computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
+        MilliFunds computeTransportContinuationValue(const ReplyPassEvaluation & eval,
+                                                     std::span<const int> vacateKills = {},
+                                                     std::span<const int> deterredShooters = {}) const;
+
+        // Shared weapon, path, occupancy, and escape primitives.
+        double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const;
+        double maxWeaponBaseDamage(int attackerKi, int defenderKi, int range) const;
+        double queryEnvWeaponDamage(int attackerKi, TilePoint tile) const;
+        double queryEnvWeaponByTerrainIdx(int attackerKi, int terrainIdx) const;
+        std::pair<int, int> unitAttackRangeUncached(int ki) const;
+        std::pair<int, int> unitAttackRange(int ki) const;
+        bool unitHasNativeWeapon(int unitKi) const;
+        bool unitCanMoveAndFire(int ki) const;
+        bool unitCanCounterOnRangeAttacks(int ki) const;
+        bool unitCanCounterAtDistance(int defenderKi, int fireDist) const;
+        int effectiveGridId(int gridId) const;
+        static bool tileEnterable(const MobilityCostGrid & grid, TilePoint t);
+
+        std::vector<std::int32_t> buildReversePathDistancesOnGrid(
+            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0,
+            int minStepCost = -1, int maxFiniteCost = -1) const;
+        std::vector<std::int32_t> buildReversePathDistances(
+            int gridId, std::span<const TilePoint> targets, int minRange = 0, int maxRange = 0) const;
+        std::vector<std::int32_t> buildReverseTurnSteppedStateOnGrid(
+            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0, int minStepCost = -1, int maxFiniteCost = -1) const;
+        std::vector<std::int32_t> buildReverseTurnSteppedTurnsOnGrid(
+            const MobilityCostGrid & grid, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0, int minStepCost = -1, int maxFiniteCost = -1) const;
+        std::vector<std::int32_t> buildReverseTurnSteppedState(
+            int gridId, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0) const;
+        std::vector<std::int32_t> buildReverseTurnSteppedTurns(
+            int gridId, std::span<const TilePoint> targets, int movePoints,
+            int minRange = 0, int maxRange = 0) const;
+        int cachedGridSetPathDistance(std::span<const std::vector<std::int32_t>> table,
+                                      std::span<const TilePoint> fallbackTargets, int ki, TilePoint dest) const;
+        bool canUnitReachAttack(int ki, TilePoint from, TilePoint target, int moveBudget,
+                                int minRange, int maxRange) const;
+
+        int indirectScreenContactCountWithKilled(int ownKi, TilePoint ownPos, std::span<const int> choices,
+                                                 std::span<const std::uint8_t> killed, bool anyKilled) const;
+        bool hasAnyExposedActiveCapper(std::span<const int> choices) const;
+        void fillKilledEnemiesInChoices(std::span<const int> choices, std::vector<std::uint8_t> & killed,
+                                        bool & anyKilled) const;
+        void populateEvalSnapshot(const ReplyPassEvaluation & eval) const;
+        std::vector<std::uint8_t> killedEnemiesInChoices(std::span<const int> choices) const;
+        bool resolveSurvivingEnemyState(const ReplyPassEvaluation & eval, int eKi, bool hasSnap,
+                                        std::uint32_t snapGen, double & hpOut, bool & firedE0Out,
+                                        TilePoint & posOut) const;
+
+        std::uint32_t nextBfsGen() const;
+        std::uint32_t nextOccFriendlyGen() const;
+        std::uint32_t nextOccEnemyGen() const;
+        bool boundedCanReachGoalOnOcc(int moverKi, int gridId, TilePoint start, TilePoint goal, int moveBudget,
+                                      std::uint32_t occGen, TilePoint ignoredTile,
+                                      const std::vector<std::uint32_t> & genGrid,
+                                      const std::vector<int> & kiGrid) const;
+        bool boundedCanReachGoal(int moverKi, int gridId, TilePoint start, TilePoint goal, int moveBudget,
+                                 std::uint32_t occFriendlyGen, TilePoint ignoredFriendly, bool allowCollision) const;
+        void collectEscapeTilesCore(int moverKi, int gridId, TilePoint start, int moveBudget,
+                                    bool ignoresCollision, std::uint32_t blockerGen,
+                                    const std::vector<std::uint32_t> & blockerGenGrid,
+                                    const std::vector<int> & blockerKiGrid,
+                                    bool skipSameSideOcc, std::uint32_t sameSideGen,
+                                    const std::vector<std::uint32_t> * sameSideGenGrid) const;
+        void collectReachableEscapeTiles(int victimKi, int gridId, TilePoint start, int moveBudget,
+                                         bool ignoresCollision, std::uint32_t occEnemyGen) const;
+        void collectEnemyEscapeTiles(int enemyKi, int gridId, TilePoint start, int moveBudget,
+                                     bool ignoresCollision, std::uint32_t occFriendlyGen,
+                                     std::uint32_t occEnemyGen) const;
+
+        std::vector<SurvivingStealthFriendly> collectSurvivingStealthFriendlies(
+            const ReplyPassEvaluation & eval, std::span<const int> vacateKills,
+            std::span<const int> deterredShooters) const;
+        int deployTurnsFromFactory(int ki, TilePoint tile) const;
 
         UnifiedTeamScore evaluateCore(std::span<const int> choices, const UnifiedTeamScore * pruneFloor,
                                       ReplyPassEvaluation * economicOut,
@@ -748,183 +1122,115 @@ namespace Coordinator
         UnifiedHqRankFn m_hqRankFn;
         UnifiedHqRankWorkerFactory m_hqRankWorkerFactory;
         UnifiedBuildSlotsFn m_buildSlotsFn;
-        struct EvalStrategicProperty
-        {
-            TilePoint tile{INVALID_TILE};
-            OwnerSign owner{OwnerSign::Neutral};
-            bool isHq{false};
-            bool isSilo{false};
-            bool isFromProductionModel{false};
-            MilliFunds hqStrategicBonus{0};
-            MilliFunds enemyHqStrategicBonus{0};
-            MilliFunds siloBonus{0};
-            MilliFunds enemySiloBonus{0};
-            int enemySiloTurn{UNIFIED_UNREACHABLE_COST};
-        };
         const UnifiedProductionModel * m_productionModel{nullptr};
-        std::vector<std::pair<TilePoint, OwnerSign>> m_strategicBonusTiles;
-        std::vector<EvalStrategicProperty> m_evalStrategicProps;
-        std::vector<TilePoint> m_siloRocketTiles;
-        MilliFunds m_siloLaunchValueOwn{0};
-        MilliFunds m_siloLaunchValueEnemy{0};
-        MilliFunds m_siloFerrySwingOwn{0};
-        MilliFunds m_siloFerrySwingEnemy{0};
-        std::vector<MilliFunds> m_unitEffOperationalCost;
-        mutable std::map<std::uint64_t, MilliFunds> m_openSiteValueCache;
-        int m_maxDist{1};
+
         std::size_t m_unitCount{0};
         std::size_t m_cellCount{0};
-        std::vector<std::pair<int, int>> m_unitRanges;
-        std::vector<double> m_baseDmgRange1;
-        std::vector<double> m_baseDmgMinRange;
-        int m_sampleCapperKi{NO_UNIT};
-        std::vector<TilePoint> m_enemyPositions;
-        std::vector<std::pair<int, TilePoint>> m_enemyUnits;
-        std::vector<TilePoint> m_unownedProperties;
-        std::vector<TilePoint> m_enemyOwnedProperties;
-        std::vector<TilePoint> m_unownedNeutralProperties;
-        std::vector<TilePoint> m_unownedFactories;
-        std::vector<TilePoint> m_deliverableNeutralProperties;
-        std::vector<TilePoint> m_enemyFactories;
-        std::vector<TilePoint> m_enemyCapperFactories;
-        std::vector<TilePoint> m_friendlyFactories;
-        std::vector<TilePoint> m_friendlyCapperFactories;
-        std::vector<TilePoint> m_friendlyRepairSites;
-        struct FerryPropertyEntry
+        struct PrewarmedCombatTables
         {
-            TilePoint tile{INVALID_TILE};
-            MilliFunds oneTurnSwing{0};
-            MilliFunds strategicBonus{0};
-            int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
-            int bestWalkerKi{NO_UNIT};
-            int secondBestWalkTurn{UNIFIED_UNREACHABLE_COST};
-            bool isNeutral{false};
-            bool isSilo{false};
-            MilliFunds rawIncomePerTurn{0};
-            bool canProduce{false};
-            bool isOwnProp{false};
-            std::int32_t stockNodeIdx{-1};
-            std::vector<std::pair<int, int>> opposingStrikers;
-            std::vector<std::pair<int, int>> rivalCapFinish;
-            std::vector<std::pair<int, int>> rivalTrCapFinish;
-        };
-        struct ContestedNeutralEntry
-        {
-            TilePoint tile{INVALID_TILE};
-            std::int32_t stockNodeIdx{-1};
-            MilliFunds rawIncomePerTurn{0};
-            bool canProduce{false};
-            std::vector<std::pair<int, int>> enemyCapFinish;
-            std::vector<std::pair<int, int>> enemyTrCapFinish;
-        };
-        struct GuardedFerryPropertyEntry
-        {
-            TilePoint tile{INVALID_TILE};
-            MilliFunds oneTurnSwing{0};
-            MilliFunds strategicBonus{0};
-            int walkClaimTurn{UNIFIED_UNREACHABLE_COST};
-            MilliFunds enemyGuardCap{0};
-            std::vector<int> guardEnemyKis;
-            bool isOwnDefense{false};
-            int threatCapTurn{UNIFIED_UNREACHABLE_COST};
-            int minCapperArriveTurn{UNIFIED_UNREACHABLE_COST};
-            bool canProduce{false};
-            bool isOwnProp{false};
-            int bombardClearTurn{-1};
-        };
-        struct FerryDropOption
-        {
-            TilePoint dropTile{INVALID_TILE};
-            TilePoint unloadTile{INVALID_TILE};
-            int passengerGridId{-1};
-            bool forCapper{true};
-            std::vector<std::pair<int, int>> propWalkCosts;
-            std::vector<std::pair<int, int>> reachableEnemies;
-            std::vector<std::pair<int, int>> guardedPropWalkCosts;
-            int minEnemyWalkCost{UNIFIED_UNREACHABLE_COST};
-            MilliFunds maxEnemyCapAtDrop{0};
-            std::vector<std::int32_t> trDistToDrop;
-        };
-        struct FerryEmbarkOption
-        {
-            TilePoint embarkTile{INVALID_TILE};
-            int passengerGridId{-1};
-            int bestDropIdx{-1};
-            int sailCostToBestDrop{UNIFIED_UNREACHABLE_COST};
-            std::vector<std::int32_t> trDistToEmbark;
-            std::vector<std::int32_t> pDistToEmbark;
-        };
-        struct VirtualFactoryPassenger
-        {
-            TilePoint siteTile{INVALID_TILE};
-            int templateIdx{-1};
-            int gridId{-1};
-            int movement{1};
-            int capTurns{2};
-            bool isCapper{false};
-            bool isCombat{false};
-            MilliFunds cost{0};
-            bool enemy{false};
-        };
-        struct FriendlyTransportPlanInfo
-        {
-            int trKi{NO_UNIT};
-            int trGridId{-1};
-            int trMove{1};
-            int loadingPlace{0};
-            std::vector<FerryDropOption> drops;
-            std::vector<FerryEmbarkOption> embarks;
-            std::vector<VirtualFactoryPassenger> virtualPassengers;
-        };
-        std::vector<FerryPropertyEntry> m_ferryProperties;
-        std::vector<ContestedNeutralEntry> m_contestedNeutrals;
-        std::vector<GuardedFerryPropertyEntry> m_guardedFerryProperties;
-        std::size_t m_friendlyFerryPropEnd{0};
-        std::size_t m_friendlyGuardedPropEnd{0};
-        std::vector<FriendlyTransportPlanInfo> m_friendlyTransports;
-        bool m_hasOwnFriendlyTransport{false};
-        int m_ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
-        bool m_zeroFactoryRepairMode{false};
-        std::vector<OwnCapturableProperty> m_ownCapturableProperties;
-        std::vector<ForwardEnemySummary> m_forwardEnemies;
-        struct BreakableProfile
-        {
-            std::int32_t targetId{NO_UNIT};
-            TilePoint tile{INVALID_TILE};
-            std::int32_t initialHpSteps{UNIT_HP_STEPS};
-            std::int32_t maxSingleTurnSteps{1};
-            std::vector<MilliFunds> surplusByBreachDelay;
+            struct RingProfile
+            {
+                int effGrid{0};
+                int minRange{1};
+                int maxRange{1};
+                friend bool operator==(const RingProfile &, const RingProfile &) = default;
+            };
+            struct StepProfile
+            {
+                int effGrid{0};
+                int movePoints{1};
+                friend bool operator==(const StepProfile &, const StepProfile &) = default;
+            };
+
+            std::size_t cellCount{0};
+            std::size_t flatGridCount{0};
+            std::vector<int> gridMinStepCost;
+            std::vector<int> gridMaxFiniteCost;
+            std::vector<std::vector<std::int32_t>> flatTileDist;
+            std::vector<std::vector<std::int32_t>> flatTileAdjDist;
+            std::vector<RingProfile> ringProfiles;
+            std::vector<std::vector<std::int32_t>> flatRingDist;
+            std::vector<StepProfile> stepProfiles;
+            std::vector<std::vector<std::int32_t>> flatTurnStepped;
+            std::size_t breakableTerrainCount{0};
+            std::vector<int> terrainIdxByCell;
+            std::vector<double> envWeaponByAttackerTerrain;
+            std::vector<int> terrainDefFlat;
+            std::vector<std::uint8_t> enemyCoastTileMask;
         };
 
-        std::map<int, std::vector<TilePoint>> m_targetableEnemiesByKi;
-        std::map<int, std::vector<TilePoint>> m_assignedEnemyTargetsByKi;
-        std::map<int, std::vector<TilePoint>> m_alternateFrontAnchorsByKi;
-        std::vector<std::uint8_t> m_enemyClusterOverwhelmed;
-        std::vector<std::uint8_t> m_unitOriginConceded;
-        std::vector<int> m_prodGridToLocalGrid;
-        std::map<std::tuple<int, int, int, std::vector<int>>, std::vector<std::int32_t>> m_enemyPathDistByTargetSet;
-        std::map<int, const std::vector<std::int32_t> *> m_enemyPathDistByKi;
-        std::map<int, std::vector<std::int32_t>> m_factoryPathDistByGrid;
-        std::map<int, std::vector<std::int32_t>> m_repairPathDistByGrid;
-        std::map<std::pair<int, std::vector<std::uint8_t>>, std::vector<std::int32_t>> m_repairDistCache;
-        std::map<std::vector<std::uint8_t>, std::vector<std::uint8_t>> m_repairCellMaskCache;
-        std::vector<const std::vector<std::int32_t> *> m_repairPathDistByKi;
-        std::vector<const std::vector<std::uint8_t> *> m_repairSiteMaskByKi;
-        std::vector<std::uint8_t> m_actorHasSafeCandidate;
-        std::vector<std::uint8_t> m_actorHasSafeStayCapture;
-        std::map<int, std::vector<std::int32_t>> m_unownedPropPathDistByGrid;
-        std::map<int, std::vector<std::int32_t>> m_enemyPropPathDistByGrid;
-        std::map<int, std::vector<std::int32_t>> m_openPropPathDistByGrid;
-        std::map<int, std::vector<std::int32_t>> m_unownedFactoryPathDistByGrid;
-        std::map<int, BreakableProfile> m_breakableProfiles;
-        std::vector<TilePoint> m_valuableBreakables;
-        mutable std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> m_tilePathDistCache;
-        mutable std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> m_indirectTilePathCache;
-        mutable std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> m_turnSteppedCache;
+        struct OccReachState;
+        struct TransportMemoState;
+        struct StockMemoState;
+
+        struct FastCache
+        {
+            std::array<std::vector<std::uint32_t>, TeamValueDetail::DIAL_BUCKET_COUNT> revDialBuckets;
+            std::array<std::vector<std::uint32_t>, TeamValueDetail::DIAL_BUCKET_COUNT> floodDialBuckets;
+            std::uint32_t curVacIdxGen{0};
+            std::vector<std::uint32_t> vacFriendlyIdxGen;
+            std::vector<std::size_t> vacFriendlyIdx;
+            std::vector<std::uint32_t> vacEnemyIdxGen;
+            std::vector<std::size_t> vacEnemyIdx;
+            std::uint32_t curKilledDmgGen{0};
+            std::vector<std::uint32_t> killedDmgGen;
+            std::vector<std::int32_t> killedDmgByKi;
+            std::uint32_t curStratGen{0};
+            std::vector<std::uint32_t> stratWitnessGen;
+            std::vector<std::int32_t> stratWitnessTurn;
+            std::vector<std::int32_t> stratWitnessRow;
+            std::vector<std::uint32_t> stratEnemyOccGen;
+            std::vector<int> gridMinStepCost;
+            std::vector<int> gridMaxFiniteCost;
+            std::vector<TilePoint> indLiveEnemies;
+            std::vector<std::uint8_t> indSeenActor;
+            std::vector<std::uint8_t> geoKilledScratch;
+            std::vector<GeoCapperChoiceRef> geoCappersScratch;
+            std::vector<GeoCapPropPair> geoPairsScratch;
+            std::vector<std::uint8_t> geoCapAssigned;
+            std::vector<std::uint8_t> geoPropAssigned;
+            std::vector<GeoCapperChoiceRef> lastGeoCappers;
+            std::int64_t lastGeoCapperProgress{0};
+            bool hasLastGeoCappers{false};
+            std::uint32_t curGeoTrGen{0};
+            std::vector<std::uint32_t> geoLoadGen;
+            std::vector<std::uint32_t> geoUnloadGen;
+            std::vector<std::uint32_t> geoUnloadedCargoGen;
+            std::vector<TilePoint> geoUnloadedCargoTile;
+            std::vector<std::pair<TacticalReply, int>> policiesScratch;
+            std::vector<std::pair<MilliFunds, int>> exposedRankedScratch;
+            std::vector<int> ferryPropGuardClearTurn;
+            std::vector<std::vector<int>> ferryPropBombardGuardKis;
+            std::uint32_t curRepairTileBlockedGen{0};
+            std::vector<std::uint32_t> repairTileBlockedGen;
+            std::vector<int> blockedCoverArrive;
+            std::vector<std::int32_t> lastNodePokeExtraTurns;
+            std::vector<std::int32_t> lastNodePokeFinalSteps;
+            std::shared_ptr<OccReachState> friendlyReach;
+            std::shared_ptr<OccReachState> enemyReach;
+            std::shared_ptr<TransportMemoState> transportMemo;
+            std::shared_ptr<StockMemoState> stockMemo;
+            TeamValueDetail::BipartiteFlowScratch bipartiteScratch;
+            PostReplyBoardState postReplyState;
+
+            struct OvermatchState
+            {
+                std::vector<MilliFunds> friendlyOvermatchLoss;
+                std::vector<int> friendlyOvermatchTurn;
+                std::vector<std::uint8_t> friendlyConcededMask;
+                std::vector<std::uint8_t> friendlyUncommittedMask;
+                std::vector<MilliFunds> enemyOvermatchLoss;
+                std::vector<int> enemyOvermatchTurn;
+                std::vector<std::uint8_t> enemyConcededMask;
+            };
+            OvermatchState overmatch;
+        };
+
+        std::shared_ptr<const StaticCache> m_static;
+
         mutable std::vector<std::int32_t> m_bfsDist;
         mutable std::vector<std::uint32_t> m_bfsGen;
         mutable std::uint32_t m_curBfsGen{0};
-        mutable std::vector<std::pair<std::int32_t, TilePoint>> m_bfsHeap;
         mutable std::vector<TilePoint> m_escapeTilesScratch;
         mutable std::vector<std::uint32_t> m_occFriendlyGen;
         mutable std::vector<int> m_occFriendlyKi;
@@ -932,26 +1238,7 @@ namespace Coordinator
         mutable std::vector<std::uint32_t> m_occEnemyGen;
         mutable std::vector<int> m_occEnemyKi;
         mutable std::uint32_t m_curOccEnemyGen{0};
-        struct CapperWitnessCommitment
-        {
-            int row{NO_STOCK_ROW};
-            int firstTurn{0};
-            TilePoint firstTile{INVALID_TILE};
-            int lastTurn{0};
-            TilePoint lastTile{INVALID_TILE};
-        };
-        struct SeqStockCacheEntry
-        {
-            MilliFunds baseStock{0};
-            MilliFunds spawnGain{0};
-            bool hasValidFloor{false};
-            std::vector<std::int32_t> witnessTurnByNode;
-            std::vector<std::int32_t> witnessRowByNode;
-            std::vector<CapperWitnessCommitment> rowFirstSteps;
-            std::vector<std::uint8_t> witnessCapturedNode;
-            std::vector<SequentialRowWitness> witnessRows;
-        };
-        std::map<std::pair<ContinuationKey, std::vector<std::uint8_t>>, SeqStockCacheEntry> m_seqStockCache;
+
         mutable std::vector<CapperWitnessCommitment> m_lastStockCommitments;
         mutable std::vector<std::int32_t> m_lastStockWitnessTurnByNode;
         mutable std::vector<std::pair<TilePoint, std::int32_t>> m_lastStockStratTurnByTile;
@@ -963,10 +1250,11 @@ namespace Coordinator
         bool m_hasCommittedConcededMask{false};
         std::vector<std::uint8_t> m_lastEconConcededMask;
         mutable const std::vector<std::uint8_t> * m_activeGeoConcededOverride{nullptr};
+
         int m_evals{0};
         int m_pruned{0};
-        const char * m_profilePath{std::getenv("COW_UNIFIED_PROFILE")};
-        bool m_profileEnabled{m_profilePath != nullptr && m_profilePath[0] != '\0'};
+        QString m_profilePath;
+        bool m_profileEnabled{false};
         mutable std::int64_t m_profScored{0};
         mutable std::int64_t m_profReused{0};
         mutable std::int64_t m_profReplyNs{0};
@@ -984,17 +1272,29 @@ namespace Coordinator
         mutable std::int64_t m_profTransportNs{0};
         mutable std::int64_t m_profGeoNs{0};
         mutable std::int64_t m_profCtorNs{0};
-        struct FastCache;
+
         mutable std::shared_ptr<FastCache> m_fast;
-        struct PrewarmedCombatTables;
         std::shared_ptr<const PrewarmedCombatTables> m_prewarmed;
         struct SharedPathCache;
         mutable std::shared_ptr<SharedPathCache> m_sharedPathCache;
         bool m_combatTablesPrewarmed{false};
         std::uint64_t m_stockBaselineVersion{0};
-        mutable std::mutex m_hqRankMutex;
 
-    public:
-        ~UnifiedTeamEvaluator();
+        // Shared helpers across physical TU shards.
+        friend struct PathsHelper;
+        friend struct CombatHelper;
+        friend struct ForwardCombatHelper;
+        friend struct StockHelper;
+        friend struct TransportHelper;
+        friend struct EvalCoreHelper;
+        struct SharedPathCacheDeleter;
+        static std::shared_ptr<OccReachState> createOccReachState(std::size_t unitCount);
+        static void resetOccReachState(OccReachState * state);
+        static std::shared_ptr<TransportMemoState> createTransportMemoState();
+        static void clearTransportMemoState(TransportMemoState * state);
+        static std::shared_ptr<StockMemoState> createStockMemoState();
+        static void clearStockMemoState(StockMemoState * state);
+        void initSharedPathCache();
+        void prewarmSharedPathTables();
     };
 }

@@ -361,6 +361,11 @@ if (BUILD_TESTING)
         ai/coordinator/propertystockpricing.cpp
         ai/coordinator/unifiedproduction.cpp
         ai/coordinator/unifiedteamvalue.cpp
+        ai/coordinator/unifiedteamvalue_paths.cpp
+        ai/coordinator/unifiedteamvalue_combat.cpp
+        ai/coordinator/unifiedteamvalue_forward.cpp
+        ai/coordinator/unifiedteamvalue_stock.cpp
+        ai/coordinator/unifiedteamvalue_transport.cpp
         ai/coordinator/unifiedteamsearch.cpp
         ai/coordinator/masterplanhandoff.cpp
         ai/coordinator/masterassignmentproblem.cpp

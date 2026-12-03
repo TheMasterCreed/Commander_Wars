@@ -852,7 +852,7 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.h ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.cpp
-    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_paths.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_combat.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_forward.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_stock.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_transport.cpp
     ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.cpp
     ${COW_ROOT_DIR}/ai/coordinator/capturedangerpricing.h
     ${COW_ROOT_DIR}/ai/coordinator/replypredictionmode.h
