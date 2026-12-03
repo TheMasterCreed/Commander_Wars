@@ -407,7 +407,8 @@ namespace Coordinator
                     }
                 }
                 if (Building* pBuilding = pTerrain->getBuilding();
-                    pBuilding != nullptr && pPlayer->getFieldVisibleType(x, y) != GameEnums::VisionType_Shrouded)
+                    pBuilding != nullptr && pBuilding->getX() == x && pBuilding->getY() == y &&
+                    pPlayer->getFieldVisibleType(x, y) != GameEnums::VisionType_Shrouded)
                 {
                     const qint32 ownerId = pBuilding->getOwner() != nullptr ? pBuilding->getOwner()->getPlayerID() : NO_OWNER;
                     Unit* pOccupant = pTerrain->getUnit();

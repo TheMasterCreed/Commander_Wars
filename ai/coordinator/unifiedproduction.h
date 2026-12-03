@@ -58,6 +58,10 @@ namespace Coordinator
         // Independent weapon-slot magazines (-1 falls back to legacy maxAmmo; 0 means unlimited).
         std::int32_t maxAmmo1{-1};
         std::int32_t maxAmmo2{-1};
+        // Live fuel endurance & upkeep (0 means unlimited / fuel not modeled).
+        std::int32_t maxFuel{0};
+        std::int32_t dailyFuelBurn{0};
+        std::int32_t hiddenDailyFuelBurn{0};
         double defenseBonusPct{0.0};
         bool canMoveAndFire{true};
         bool canCounterOnRangeAttacks{false};
@@ -79,6 +83,7 @@ namespace Coordinator
         std::vector<std::int16_t> tileMaxRange;
         std::int32_t maxPossibleRange{0};
         bool bypassesGroundDefense{false};
+        bool ignoresCollision{false};
         std::int32_t unitType{0};
         int gridId{-1};
         // Indexed by enemyIndex in ProductionModelInput::enemies; negative means cannot hurt.
@@ -115,6 +120,7 @@ namespace Coordinator
         std::int32_t unitType{0};
         std::int32_t spawnDelayTurns{0};
         bool bypassesGroundScreen{false};
+        bool ignoresCollision{false};
         bool isStealthCapable{false};
         bool isProjected{false};
         std::int32_t defenseStars{0};
@@ -123,6 +129,7 @@ namespace Coordinator
         // Negative sentinel falls back to repairsOnTile ? UNIFIED_PROD_REPAIR_STEPS : 0.
         double repairStepsOnTile{-1.0};
         double initialFriendlyCoverage{0.0};
+        std::int32_t initialThreatStopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
         MilliFunds bestE0FriendlyStrikeNet{0};
     };
@@ -138,6 +145,7 @@ namespace Coordinator
         std::vector<MilliFunds> buildableTemplateFutureCosts;
         std::vector<std::int32_t> buildableTemplateDefenseStars;
         MilliFunds ownerAvailableFunds{0};
+        MilliFunds ownerLiquidFunds{0};
         MilliFunds ownerIncome{0};
         MilliFunds ownerNetPerTurnIncome{0};
         std::int32_t defenseStars{UNIFIED_PROD_DEFAULT_SITE_DEFENSE_STARS};
@@ -232,6 +240,7 @@ namespace Coordinator
         bool canMoveAndFire{true};
         bool canCapture{false};
         bool bypassesGroundDefense{false};
+        bool ignoresCollision{false};
         std::int32_t unitType{0};
         MilliFunds liveCapital{0};
         MilliFunds replacementCost{0};
@@ -258,6 +267,7 @@ namespace Coordinator
         std::int32_t captureRate{0};
         bool hasWeapons{false};
         bool bypassesGroundScreen{false};
+        bool ignoresCollision{false};
         bool useTerrainDefense{true};
         std::int32_t unitType{0};
         bool padOccupiedNow{false};
@@ -300,12 +310,16 @@ namespace Coordinator
         MilliFunds totalEnemyCombatCapital{0};
         std::int32_t friendlyScreenBodies{0};
         std::int32_t friendlyVehicleScreens{0};
+        std::int32_t friendlyNavalScreenBodies{0};
         std::int32_t enemyDirectCount{0};
         std::int32_t friendlyCombatUnitCount{0};
         std::int32_t friendlyDirectVehicleCount{0};
         std::int32_t friendlyIndirectCount{0};
+        MilliFunds friendlyIndirectCapital{0};
         std::int32_t friendlyCapperCount{0};
         std::int32_t totalFrontDirectSlots{0};
+        std::int32_t navalFrontDirectSlots{0};
+        bool frontDirectSlotsMeasured{false};
         std::vector<MobilityCostGrid> grids;
         std::vector<ProductionUnitTemplate> templates;
         std::vector<ProductionEnemyUnit> enemies;
@@ -531,6 +545,12 @@ namespace Coordinator
 
         MilliFunds currentFunds() const { return m_input.currentFunds; }
         MilliFunds nextTurnIncome() const { return m_input.nextTurnIncome; }
+        std::int32_t totalFrontDirectSlots() const { return m_totalFrontDirectSlots; }
+        std::int32_t navalFrontDirectSlots() const { return m_navalFrontDirectSlots; }
+
+        static std::int32_t computeGridCorridorMinCut(const MobilityCostGrid & grid,
+                                                      std::span<const TilePoint> sources,
+                                                      std::span<const TilePoint> sinks);
 
         std::optional<EnemySiteCounterThreat> bestEnemyCounterFromSite(TilePoint enemySite, int friendlyKi) const;
 
@@ -568,7 +588,8 @@ namespace Coordinator
                                                 std::int32_t horizon) const;
 
         // Exact combat-bonus capture value for Com Towers and any modded attack/defense buff buildings.
-        MilliFunds combatBonusCaptureValue(TilePoint tile, std::int32_t ownTurn, std::int32_t horizon) const;
+        MilliFunds combatBonusCaptureValue(TilePoint tile, std::int32_t ownTurn, std::int32_t horizon,
+                                           bool forEnemy = false, bool includeOneShotAndHq = true) const;
 
         // Lists all unowned strategic bonus sites (HQ, Factories, Airports, Ports, Com Towers) for capture valuation.
         std::vector<std::pair<TilePoint, OwnerSign>> strategicCaptureTiles() const;
@@ -665,6 +686,7 @@ namespace Coordinator
             bool usedBoughtCombatTransport{false};
             int usedLiveCapperTrSlot{-1};
             bool usedBoughtCapperTransport{false};
+            bool usedResidualScreen{false};
             DynamicBitMask rescuedFuelMask;
             DynamicBitMask absorbedE0StrikerMask;
             SmallClaimedCoverage claimedCoverage;
@@ -805,14 +827,28 @@ namespace Coordinator
                                       std::int32_t boughtCapperTransportSlots = 0,
                                       const DynamicBitMask & usedLiveCapperTrSlotMask = {},
                                       int * usedLiveTrSlotOut = nullptr,
-                                      bool * usedBoughtTrOut = nullptr) const;
+                                      bool * usedBoughtTrOut = nullptr,
+                                      TilePoint * lastCapTileOut = nullptr,
+                                      std::int32_t * lastCapDoneTurnOut = nullptr) const;
 
-        // Exact first-strike body absorption when screening uncovered friendly direct combat units.
+        // Exact first-strike body absorption when screening uncovered friendly direct or indirect combat units.
+        MilliFunds evaluateScreenGainFrom(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                          TilePoint originTile, std::int32_t startActiveTurn, bool isResidual,
+                                          MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
+                                          std::int32_t friendlyIndirectCount,
+                                          std::int32_t friendlyScreenBodies,
+                                          std::span<const double> coverage = {}) const;
+
         MilliFunds evaluateScreenGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                       MilliFunds friendlyDirectCapital, std::int32_t friendlyDirectVehicles,
                                       std::int32_t friendlyIndirectCount,
                                       std::int32_t friendlyScreenBodies,
                                       std::span<const double> coverage = {}) const;
+
+        std::int32_t enemyCorridorWidth(std::size_t ei) const;
+
+        bool enemyBlockedByScreenWall(std::size_t ei, std::int32_t availBodies,
+                                      bool hasDirectParity, std::int32_t domainFrontSlots) const;
 
         // Exact Section 13 multi-modal ferry valuation for transports (island unlock, land acceleration, combat ferry).
         MilliFunds evaluateTransportGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -1093,6 +1129,9 @@ namespace Coordinator
             bool combatUsedBoughtTransport{false};
             int capperUsedLiveTrSlot{-1};
             bool capperUsedBoughtTransport{false};
+            TilePoint capperLastTile{INVALID_TILE};
+            std::int32_t capperLastDoneTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+            MilliFunds rawResidualScreen{0};
             DynamicBitMask resupplyMask;
             SmallClaimedCoverage combatClaimed;
             SmallClaimedCoverage transportClaimed;
@@ -1163,7 +1202,8 @@ namespace Coordinator
                                                    std::int32_t boughtCombatTransportSlots = 0,
                                                    const DynamicBitMask & boughtCombatTrSiteMask = {},
                                                    const DynamicBitMask & usedLiveCapperTrSlotMask = {},
-                                                   bool exactIfSmall = false) const;
+                                                   bool exactIfSmall = false,
+                                                   std::int32_t boughtTotalCapperTransportSlots = 0) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,
@@ -1188,7 +1228,8 @@ namespace Coordinator
                                         const DynamicBitMask & rescuedFuelMask = {},
                                         std::int32_t boughtCombatTransportSlots = 0,
                                         const DynamicBitMask & boughtCombatTrSiteMask = {},
-                                        const DynamicBitMask & usedLiveCapperTrSlotMask = {}) const;
+                                        const DynamicBitMask & usedLiveCapperTrSlotMask = {},
+                                        std::int32_t boughtTotalCapperTransportSlots = 0) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;
@@ -1217,6 +1258,7 @@ namespace Coordinator
         std::vector<std::vector<std::int32_t>> m_combatMoveTurns;
         std::vector<std::vector<std::int32_t>> m_enemyForwardCost;
         std::int32_t m_totalFrontDirectSlots{0};
+        std::int32_t m_navalFrontDirectSlots{0};
         std::int32_t m_liveGroundEnemyCount{0};
         std::int32_t m_liveNavalEnemyCount{0};
         std::int32_t m_ferryHorizon{UNIFIED_PROD_DEFAULT_HORIZON};

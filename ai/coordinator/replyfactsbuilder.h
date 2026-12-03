@@ -78,6 +78,8 @@ namespace Coordinator
         std::map<TileKey, std::shared_ptr<const ReplyTileFacts>> m_tiles;
         std::map<ActorKey, std::shared_ptr<const ReplyFacts>> m_actors;
         std::map<QString, MilliFunds> m_baseCosts;
+        bool m_hasCombatModifiers{false};
+        bool m_profileTimings{false};
         ReplyFactsStats m_stats;
     };
 }

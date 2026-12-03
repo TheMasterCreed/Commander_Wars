@@ -38,9 +38,18 @@ qint32 liveUnitIdAt(GameMap & map, Coordinator::TilePoint tile)
     return pTerrain->getUnit()->getUniqueID();
 }
 
-Unit* resolveActor(GameMap & map, Player & player, qint32 unitId)
+Unit* resolveActor(GameMap & map, Player & player, qint32 unitId, Coordinator::TilePoint origin)
 {
-    Unit* pUnit = map.getUnit(unitId);
+    Unit* pUnit = nullptr;
+    if (map.onMap(origin.x, origin.y))
+    {
+        Terrain * pTerrain = map.getTerrain(origin.x, origin.y);
+        Unit * pAtOrigin = pTerrain != nullptr ? pTerrain->getUnit() : nullptr;
+        if (pAtOrigin != nullptr && pAtOrigin->getUniqueID() == unitId)
+            pUnit = pAtOrigin;
+    }
+    if (pUnit == nullptr)
+        pUnit = map.getUnit(unitId);
     if (pUnit == nullptr || pUnit->getOwner() != &player)
     {
         return nullptr;
@@ -61,23 +70,27 @@ Coordinator::EngineActionBuildResult Coordinator::buildEngineAction(
     {
         return reject(EngineActionFailure::InvalidShape);
     }
-    Unit* pUnit = resolveActor(map, player, planned.unitId);
+    const TilePoint origin = planned.path.front();
+    Unit* pUnit = resolveActor(map, player, planned.unitId, origin);
     if (pUnit == nullptr || pUnit->getHasMoved())
     {
         return reject(EngineActionFailure::ActorUnavailable);
     }
-    const TilePoint origin = planned.path.front();
     if (pUnit->Unit::getX() != origin.x || pUnit->Unit::getY() != origin.y)
     {
         return reject(EngineActionFailure::OriginMismatch);
     }
 
     const std::vector<QPoint> enginePath = pathToEngineOrder(planned.path);
-    UnitPathFindingSystem pfs(&map, pUnit, &player);
-    pfs.explore();
+    qint32 moveCost = 0;
+    if (enginePath.size() > 1)
+    {
+        UnitPathFindingSystem pfs(&map, pUnit, &player);
+        moveCost = pfs.getCosts(enginePath);
+    }
     spGameAction pAction = MemoryManagement::create<GameAction>(planned.actionId, &map);
     pAction->setTarget(QPoint(origin.x, origin.y));
-    pAction->setMovepath(enginePath, pfs.getCosts(enginePath));
+    pAction->setMovepath(enginePath, moveCost);
     if (!pAction->canBePerformed(planned.actionId, EMPTY_FIELD_ACTION, &player))
     {
         return reject(EngineActionFailure::IllegalAction);

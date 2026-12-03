@@ -1706,6 +1706,7 @@ namespace Coordinator
                 cand.targetUnitId != NO_UNIT && pComp->service.supportTargetTile != INVALID_TILE)
             {
                 std::int32_t partnerAction = NO_ACTION;
+                TilePoint partnerOrigin = INVALID_TILE;
                 TilePoint partnerDest = INVALID_TILE;
                 bool partnerLoads = false;
                 for (const MasterActor & pAct : problem.m_actors)
@@ -1717,6 +1718,7 @@ namespace Coordinator
                         break;
                     const MasterCandidate & pCand = pAct.candidates[static_cast<std::size_t>(pChoice)];
                     partnerAction = pAct.actionIndex;
+                    partnerOrigin = pCand.source.bundle.origin;
                     partnerDest = pCand.destination;
                     partnerLoads = isTransportLoadBundle(pCand.source.bundle);
                     break;
@@ -1725,21 +1727,37 @@ namespace Coordinator
                     isLiveState(result.plan.action(partnerAction).state))
                 {
                     const TilePoint st = pComp->service.supportTargetTile;
-                    if (partnerLoads || partnerDest != st)
+                    const bool preActionRepair = pComp->service.repairHealSteps > 0 && st == partnerOrigin;
+                    if (preActionRepair)
                     {
-                        result.error = MasterAssignmentReplayError::DependencyRejected;
-                        result.actorSlot = actor.canonicalSlot;
-                        result.actionIndex = actionIndex;
-                        return result;
+                        // Repair partner on its origin before it moves or fires, matching replypassevaluation pre-heal.
+                        if (!result.plan.hasEdge(actionIndex, partnerAction) &&
+                            !result.plan.addEdge(actionIndex, partnerAction, PlanEdgeKind::Service))
+                        {
+                            result.error = MasterAssignmentReplayError::InvalidAction;
+                            result.actorSlot = actor.canonicalSlot;
+                            result.actionIndex = actionIndex;
+                            return result;
+                        }
                     }
-                    // Execute SupportSingle after its partner settles on st so spent ammo/fuel are refilled.
-                    if (!result.plan.hasEdge(partnerAction, actionIndex) &&
-                        !result.plan.addEdge(partnerAction, actionIndex, PlanEdgeKind::Service))
+                    else
                     {
-                        result.error = MasterAssignmentReplayError::InvalidAction;
-                        result.actorSlot = actor.canonicalSlot;
-                        result.actionIndex = actionIndex;
-                        return result;
+                        if (partnerLoads || partnerDest != st)
+                        {
+                            result.error = MasterAssignmentReplayError::DependencyRejected;
+                            result.actorSlot = actor.canonicalSlot;
+                            result.actionIndex = actionIndex;
+                            return result;
+                        }
+                        // Execute SupportSingle after its partner settles on st so spent ammo/fuel are refilled.
+                        if (!result.plan.hasEdge(partnerAction, actionIndex) &&
+                            !result.plan.addEdge(partnerAction, actionIndex, PlanEdgeKind::Service))
+                        {
+                            result.error = MasterAssignmentReplayError::InvalidAction;
+                            result.actorSlot = actor.canonicalSlot;
+                            result.actionIndex = actionIndex;
+                            return result;
+                        }
                     }
                 }
             }

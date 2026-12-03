@@ -124,7 +124,8 @@ namespace Coordinator
         const int horizon = field.horizonTurns();
         const int beforeTurns = static_cast<int>(widenedCaptureTurns(prop->capturePoints, unit.captureRate, threshold));
         const int afterSteps = targetHpAfterOwn >= 0.0 ? ceilHpSteps(targetHpAfterOwn) : unit.hpRounded;
-        const int afterRate = replyCaptureRate(unit.captureRate, unit.hpRounded - afterSteps, afterSteps <= 0);
+        const int afterRate = replyCaptureRate(
+            unit.captureRate, unit.hpRounded - afterSteps, afterSteps <= 0, unit.hpRounded);
         int delayTurns = 0;
         if (afterRate <= 0)
             delayTurns = std::max(0, horizon - std::max(0, beforeTurns - 1));

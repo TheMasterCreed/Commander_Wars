@@ -218,6 +218,7 @@ private:
     std::map<qint32,ExpectedFireResult> m_expectedFireResults;
     std::optional<qint32> m_pendingExpectedFire;
     std::optional<ExpectedTerrainFire> m_pendingTerrainFire;
+    bool m_pendingUnload{false};
     qint32 m_factLayersDay{UNBUILT_DAY};
     qint32 m_planDay{UNBUILT_DAY};
     qint32 m_turnLuckDay{UNBUILT_DAY};

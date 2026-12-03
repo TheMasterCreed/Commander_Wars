@@ -213,10 +213,13 @@ namespace Coordinator
                     const std::uint64_t tok = m_batchToken.load(std::memory_order_acquire);
                     const std::uint64_t curGen = tok >> UNIFIED_BATCH_HELPER_BITS;
                     const int curHelpers = static_cast<int>(tok & UNIFIED_BATCH_HELPER_MASK);
-                    if (curGen > seenGen && workerId <= curHelpers)
+                    if (curGen > seenGen)
                     {
-                        seenGen = curGen;
-                        wokenFast = true;
+                        if (workerId <= curHelpers)
+                        {
+                            seenGen = curGen;
+                            wokenFast = true;
+                        }
                         break;
                     }
                     std::this_thread::yield();

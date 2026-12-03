@@ -227,16 +227,9 @@ namespace Coordinator
         {
             const std::int32_t w = grid.width();
             const std::int32_t h = grid.height();
-            thread_local std::vector<std::vector<std::int32_t>> buckets;
+            // Avoid non-trivial thread_local destructors on MinGW libwinpthread pool teardown.
             const std::size_t numBuckets = static_cast<std::size_t>(std::max<std::int32_t>(0, grid.maxEdgeCost())) + 1;
-            if (buckets.size() < numBuckets)
-            {
-                buckets.resize(numBuckets);
-            }
-            for (std::size_t b = 0; b < numBuckets; ++b)
-            {
-                buckets[b].clear();
-            }
+            std::vector<std::vector<std::int32_t>> buckets(numBuckets);
             std::size_t remaining = 0;
             for (const TilePoint & source : sources)
             {
@@ -315,8 +308,10 @@ namespace Coordinator
             }
             return field;
         }
-        std::vector<bool> settledTiles(field.m_distances.size(), false);
-        std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapOrder> open;
+        std::vector<std::uint8_t> settledTiles(field.m_distances.size(), 0);
+        std::vector<HeapEntry> open;
+        open.reserve(field.m_distances.size());
+        constexpr HeapOrder heapOrder{};
         std::int64_t sequence = 0;
         for (const TilePoint & source : sources)
         {
@@ -327,18 +322,20 @@ namespace Coordinator
             // A mover already stands on a source, so its entry cost never applies.
             field.m_distances[field.index(source.x, source.y)] = 0;
             ++sequence;
-            open.push(HeapEntry{0, sequence, source.x, source.y});
+            open.push_back(HeapEntry{0, sequence, source.x, source.y});
+            std::push_heap(open.begin(), open.end(), heapOrder);
         }
         while (!open.empty())
         {
-            const HeapEntry current = open.top();
-            open.pop();
+            std::pop_heap(open.begin(), open.end(), heapOrder);
+            const HeapEntry current = open.back();
+            open.pop_back();
             const std::size_t currentIndex = field.index(current.x, current.y);
-            if (settledTiles[currentIndex])
+            if (settledTiles[currentIndex] != 0)
             {
                 continue;
             }
-            settledTiles[currentIndex] = true;
+            settledTiles[currentIndex] = 1;
             for (const EntryDirection direction : EXPANSION_ORDER)
             {
                 const StepVector step = entryStep(direction);
@@ -349,7 +346,7 @@ namespace Coordinator
                     continue;
                 }
                 const std::size_t neighbourIndex = field.index(neighbourX, neighbourY);
-                if (settledTiles[neighbourIndex])
+                if (settledTiles[neighbourIndex] != 0)
                 {
                     continue;
                 }
@@ -369,7 +366,8 @@ namespace Coordinator
                 {
                     field.m_distances[neighbourIndex] = candidate;
                     ++sequence;
-                    open.push(HeapEntry{candidate, sequence, neighbourX, neighbourY});
+                    open.push_back(HeapEntry{candidate, sequence, neighbourX, neighbourY});
+                    std::push_heap(open.begin(), open.end(), heapOrder);
                 }
             }
         }

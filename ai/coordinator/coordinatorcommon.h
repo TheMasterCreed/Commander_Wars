@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace Coordinator
@@ -10,6 +12,7 @@ namespace Coordinator
     constexpr std::int32_t TERRAIN_TARGET_ID_BASE = 100'000'000;
     constexpr std::int32_t TERRAIN_TARGET_STRIDE = 10'000;
     constexpr std::int32_t TERRAIN_HP_PER_STEP = 10;
+    constexpr char SILO_ROCKET_BUILDING_ID[] = "SILO_ROCKET";
 
     struct TilePoint
     {
@@ -59,17 +62,27 @@ namespace Coordinator
         Compound,
     };
 
+    constexpr std::uint64_t COORDINATOR_HASH_GOLDEN_RATIO = 0x9e3779b97f4a7c15ULL;
+    constexpr unsigned COORDINATOR_HASH_LSHIFT = 6U;
+    constexpr unsigned COORDINATOR_HASH_RSHIFT = 2U;
+
+    constexpr std::size_t hashCombine(std::size_t seed, std::size_t value)
+    {
+        return seed ^ (value + static_cast<std::size_t>(COORDINATOR_HASH_GOLDEN_RATIO) +
+                       (seed << COORDINATOR_HASH_LSHIFT) + (seed >> COORDINATOR_HASH_RSHIFT));
+    }
+
     using UiEventPumpFn = void (*)();
 
-    inline UiEventPumpFn & uiEventPumpHook()
+    inline std::atomic<UiEventPumpFn> & uiEventPumpHook()
     {
-        static UiEventPumpFn hook = nullptr;
+        static std::atomic<UiEventPumpFn> hook{nullptr};
         return hook;
     }
 
     inline void pumpUiEventsIfDue()
     {
-        if (const UiEventPumpFn hook = uiEventPumpHook(); hook != nullptr)
+        if (const UiEventPumpFn hook = uiEventPumpHook().load(std::memory_order_relaxed); hook != nullptr)
             hook();
     }
 }

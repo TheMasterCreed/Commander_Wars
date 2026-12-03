@@ -364,6 +364,8 @@ namespace
         }
         // Populate compatible passengers and engine-truthful load/unload terrain masks for friendly and enemy transports.
         const std::size_t cellCount = static_cast<std::size_t>(terrain->width) * static_cast<std::size_t>(terrain->height);
+        std::map<std::pair<QString, QString>, bool> loadTerrainCache;
+        std::map<std::pair<QString, QString>, bool> unloadTerrainCache;
         for (int trKi = 0; trKi < static_cast<int>(terrain->units.size()); ++trKi)
         {
             auto & trPawn = terrain->units[static_cast<std::size_t>(trKi)];
@@ -385,8 +387,6 @@ namespace
                 if (allowedCargo.contains(knowledge.units()[static_cast<std::size_t>(pKi)].unitId))
                     trPawn.compatiblePassengerKis.push_back(pKi);
             }
-            std::map<std::pair<QString, QString>, bool> loadTerrainCache;
-            std::map<std::pair<QString, QString>, bool> unloadTerrainCache;
             Interpreter * pInterp = Interpreter::getInstance();
             if (pInterp != nullptr)
             {
@@ -827,7 +827,7 @@ namespace
             terrain->maxFerryHorizon = ferryCap;
         }
         const QString capperMoveType = pSampleCapper != nullptr
-            ? pSampleCapper->getMovementType() : QStringLiteral("MOVE_FEET");
+            ? pSampleCapper->getMovementType() : QString();
         MovementTableManager * pMoveMgr = MovementTableManager::getInstance();
         const auto underlyingTilePassableForCapper = [&](Terrain * pTile) -> bool {
             if (pTile == nullptr)
@@ -835,7 +835,7 @@ namespace
             Terrain * pBase = pTile->getBaseTerrain(QString());
             if (pBase == nullptr || pBase == pTile)
                 return true;
-            if (pMoveMgr == nullptr)
+            if (pMoveMgr == nullptr || capperMoveType.isEmpty())
                 return true;
             return pMoveMgr->getBaseMovementPoints(capperMoveType, pBase, pBase, pSampleCapper) > 0;
         };
@@ -1595,8 +1595,18 @@ namespace
         GameMap & map, const HeadquartersWatch & watch, const CombatTerrain & terrain,
         const BattlefieldKnowledge & knowledge, const MasterAssignmentProblem & problem,
         const PropertyStockField & field, const ReplyPassEvaluation & eval,
-        HqReachMemo * reachMemo = nullptr)
+        HqReachMemo * reachMemo = nullptr, std::int64_t * workLeftOverride = nullptr)
     {
+        const auto payHqWork = [&](std::int64_t cost) -> bool {
+            if (workLeftOverride != nullptr)
+            {
+                if (*workLeftOverride < cost)
+                    return false;
+                *workLeftOverride -= cost;
+                return true;
+            }
+            return terrain.pay(cost);
+        };
         TerminalClass terminal = TerminalClass::Unresolved;
         int guard = NO_UNIT;
         const auto ownHQ = openingHeadquartersCapture(watch, problem, field, eval);
@@ -1673,7 +1683,7 @@ namespace
                     constexpr int HQ_CAPTURE_LOSS_SECURITY = -3;
                     return CombatRank{TerminalClass::ForcedLoss, HQ_CAPTURE_LOSS_SECURITY, 0, 0};
                 }
-                if (!terrain.pay(2LL * terrain.width * terrain.height))
+                if (!payHqWork(2LL * terrain.width * terrain.height))
                     return {};
                 const auto & grid = terrain.grids[static_cast<std::size_t>(pawn.grid)];
                 const auto position = eval.combatLocations[static_cast<std::size_t>(i)];
@@ -1728,7 +1738,7 @@ namespace
                     }
                     if (std::ranges::find(beforeCache, watch.home) == beforeCache.end())
                     {
-                        if (!terrain.pay(2LL * terrain.width * terrain.height))
+                        if (!payHqWork(2LL * terrain.width * terrain.height))
                             return {};
                         int beforeArrival = UNREACHABLE;
                         if (reachMemo != nullptr)
@@ -1963,7 +1973,10 @@ namespace
                         remSteps = itR->second;
                     else if (const auto itO = eval.enemyAfterOwn.find(ki); itO != eval.enemyAfterOwn.end())
                         remSteps = itO->second;
-                    if (remSteps > 0 && ku.capturePoints + remSteps >= field.capturePointsToCapture())
+                    const int effEnemyCapRate = remSteps > 0
+                        ? replyCaptureRate(ku.captureRate, std::max(0, ku.hpRounded - remSteps), false, ku.hpRounded)
+                        : 0;
+                    if (remSteps > 0 && ku.capturePoints + effEnemyCapRate >= field.capturePointsToCapture())
                     {
                         const auto ownerIt = watch.buildingOwnerByTile.find({ku.x, ku.y});
                         if (ownerIt == watch.buildingOwnerByTile.end())
@@ -2672,8 +2685,31 @@ namespace Coordinator
         const std::int64_t unifiedWorkStart = unifiedWork;
         local->workLeft = &unifiedWork;
         HqReachMemo hqReachMemo(local->width, local->height, hq.home);
+        // Prewarm unblocked HQ-reach fields for approaching enemies before worker dispatch so workers run lock-free.
+        for (const int i : hq.approaching)
+        {
+            if (i < 0 || static_cast<std::size_t>(i) >= local->units.size())
+                continue;
+            const auto & pawn = local->units[static_cast<std::size_t>(i)];
+            if (pawn.grid < 0 || static_cast<std::size_t>(pawn.grid) >= local->grids.size())
+                continue;
+            const auto & grid = local->grids[static_cast<std::size_t>(pawn.grid)];
+            (void)hqReachMemo.getUnblocked(pawn.grid, grid, pawn.tile, pawn.movement, 1);
+            (void)hqReachMemo.getUnblocked(pawn.grid, grid, pawn.tile, pawn.movement, 2);
+        }
         const auto hqRankFor = [&](const ReplyPassEvaluation & eval) -> std::optional<CombatRank> {
             return unifiedHqRank(map, hq, *local, knowledge, problem, field, eval, &hqReachMemo);
+        };
+        const auto hqRankWorkerFactory = [&, baseUnblocked = hqReachMemo.unblockedCache](
+                                             std::int64_t * workerWorkLeft) -> UnifiedHqRankFn {
+            auto workerMemo = std::make_shared<HqReachMemo>(local->width, local->height, hq.home);
+            workerMemo->unblockedCache = baseUnblocked;
+            const CombatTerrain & terrainRef = *local;
+            return [&map, &hq, &terrainRef, &knowledge, &problem, &field, workerMemo = std::move(workerMemo),
+                    workerWorkLeft](const ReplyPassEvaluation & eval) -> std::optional<CombatRank> {
+                return unifiedHqRank(map, hq, terrainRef, knowledge, problem, field, eval,
+                                     workerMemo.get(), workerWorkLeft);
+            };
         };
         const FastBuildSlots fastBuildSlots(problem, *local, purchaseWindow);
         const auto buildSlotsFor = [&](const ReplyPassEvaluation & eval) {
@@ -2700,7 +2736,7 @@ namespace Coordinator
         const auto search = optimizeUnifiedTeam(
             problem, knowledge, field, properties, *local, actingBoard,
             handoff.choices, stockProposed, replayTariff, unifiedWork,
-            hqRankFor, buildSlotsFor, allowAll, prodModel ? &*prodModel : nullptr);
+            hqRankFor, buildSlotsFor, allowAll, prodModel ? &*prodModel : nullptr, hqRankWorkerFactory);
         if (profileEnabled)
         {
             const auto now = ProfileClock::now();

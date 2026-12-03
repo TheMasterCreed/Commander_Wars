@@ -6,11 +6,8 @@
 #include "ai/coordinator/unifiedproduction.h"
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -19,8 +16,6 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
-#include <queue>
-#include <shared_mutex>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -126,14 +121,14 @@ namespace Coordinator
         std::vector<int> deterredCapShooters;
         std::map<int, MilliFunds> deterredF1NetByShooter;
         std::map<int, MilliFunds> deterredE0RealizedByShooter;
-        std::map<int, int> deterredRetaliatorByShooter;
-        std::map<int, TilePoint> deterredRetDestByShooter;
+        std::map<int, std::vector<std::pair<int, TilePoint>>> deterredRetaliatorsByShooter;
         std::map<int, double> executedEnemyAfterF1;
         std::vector<int> executedUsedFriendlies;
         std::map<int, TilePoint> executedFriendlyNextPos;
     };
 
     using UnifiedHqRankFn = std::function<std::optional<std::tuple<TerminalClass, int, int, MilliFunds>>(const ReplyPassEvaluation &)>;
+    using UnifiedHqRankWorkerFactory = std::function<UnifiedHqRankFn(std::int64_t *)>;
     using UnifiedBuildSlotsFn = std::function<int(const ReplyPassEvaluation &)>;
 
     class UnifiedTeamEvaluator
@@ -143,7 +138,8 @@ namespace Coordinator
                              const PropertyStockField & field, std::span<const PropertyFacts> properties,
                              CombatTerrain & local, const ReplyBoard & actingBoard, std::int64_t replayTariff,
                              std::int64_t & work, UnifiedHqRankFn hqRankFn, UnifiedBuildSlotsFn buildSlotsFn,
-                             const UnifiedProductionModel * productionModel = nullptr);
+                             const UnifiedProductionModel * productionModel = nullptr,
+                             UnifiedHqRankWorkerFactory hqRankWorkerFactory = {});
 
         static int pawnTravelGrid(const CombatPawn & pawn);
 
@@ -163,7 +159,8 @@ namespace Coordinator
 
         int combatObjectivePathDistance(int ki, TilePoint dest) const;
 
-        int transportObjectivePathDistance(int ki, TilePoint dest, bool assumeLoaded = false) const;
+        int transportObjectivePathDistance(int ki, TilePoint dest, bool assumeLoaded = false,
+                                           std::optional<bool> loadedOverride = std::nullopt) const;
 
         TilePoint transportWinningTarget(int ki, bool assumeLoaded = false) const;
 
@@ -439,7 +436,8 @@ namespace Coordinator
         std::vector<std::uint8_t> computeBlockedStockNodes(
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills = {},
-            std::span<const int> deterredShooters = {}) const;
+            std::span<const int> deterredShooters = {},
+            std::vector<std::uint8_t> * unstartedPokedStepsOut = nullptr) const;
 
         MilliFunds cachedPostReplyStock(const ReplyPassEvaluation & eval,
                                         std::span<const int> vacateKills = {},
@@ -453,7 +451,9 @@ namespace Coordinator
                                                 std::span<const int> deterredShooters = {},
                                                 std::span<const std::int32_t> cachedWitnessTurnByNode = {},
                                                 std::span<const std::int32_t> cachedWitnessRowByNode = {},
-                                                std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut = nullptr) const;
+                                                std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut = nullptr,
+                                                std::span<const SequentialRowWitness> cachedWitnessRows = {},
+                                                std::span<const std::uint8_t> unstartedPokedSteps = {}) const;
 
         // Exact marginal value of open friendly production sites plus E0 denial from blocking enemy production sites.
         MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval,
@@ -746,6 +746,7 @@ namespace Coordinator
         std::int64_t m_replayTariff{0};
         std::int64_t & m_work;
         UnifiedHqRankFn m_hqRankFn;
+        UnifiedHqRankWorkerFactory m_hqRankWorkerFactory;
         UnifiedBuildSlotsFn m_buildSlotsFn;
         struct EvalStrategicProperty
         {
@@ -829,6 +830,7 @@ namespace Coordinator
             int minCapperArriveTurn{UNIFIED_UNREACHABLE_COST};
             bool canProduce{false};
             bool isOwnProp{false};
+            int bombardClearTurn{-1};
         };
         struct FerryDropOption
         {
@@ -935,6 +937,8 @@ namespace Coordinator
             int row{NO_STOCK_ROW};
             int firstTurn{0};
             TilePoint firstTile{INVALID_TILE};
+            int lastTurn{0};
+            TilePoint lastTile{INVALID_TILE};
         };
         struct SeqStockCacheEntry
         {
@@ -945,10 +949,12 @@ namespace Coordinator
             std::vector<std::int32_t> witnessRowByNode;
             std::vector<CapperWitnessCommitment> rowFirstSteps;
             std::vector<std::uint8_t> witnessCapturedNode;
+            std::vector<SequentialRowWitness> witnessRows;
         };
         std::map<std::pair<ContinuationKey, std::vector<std::uint8_t>>, SeqStockCacheEntry> m_seqStockCache;
         mutable std::vector<CapperWitnessCommitment> m_lastStockCommitments;
         mutable std::vector<std::int32_t> m_lastStockWitnessTurnByNode;
+        mutable std::vector<std::pair<TilePoint, std::int32_t>> m_lastStockStratTurnByTile;
         mutable std::vector<std::pair<int, int>> m_lastFwdCapperReadyByRow;
         std::vector<WorkerEvalResult::TransportWinEntry> m_committedTrWinTargets;
         std::vector<WorkerEvalResult::TransportWinEntry> m_lastEconTrWinEntries;

@@ -304,30 +304,72 @@ namespace Coordinator
                 auto computed = std::make_shared<std::vector<std::int32_t>>(m_cells.size(), UNREACHABLE);
                 auto &uCosts = *computed;
                 std::vector<int> reachCells;
-                using Entry = std::tuple<std::int32_t, std::int32_t, std::int32_t>;
-                std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
+                static constexpr std::int32_t DIAL_MAX_MOVEMENT = 64;
                 uCosts[startCell] = 0;
-                queue.emplace(0, pawn.tile.y, pawn.tile.x);
-                while (!queue.empty())
+                if (pawn.movement >= 0 && pawn.movement <= DIAL_MAX_MOVEMENT)
                 {
-                    auto [cost, y, x] = queue.top();
-                    queue.pop();
-                    const int curCell = static_cast<int>(y * m_terrain.width + x);
-                    if (cost != uCosts[curCell])
-                        continue;
-                    reachCells.push_back(curCell);
-                    for (const auto direction : ENTRY_DIRECTIONS)
+                    std::vector<std::vector<int>> buckets(static_cast<std::size_t>(pawn.movement) + 1);
+                    buckets[0].push_back(startCell);
+                    for (std::int32_t cost = 0; cost <= pawn.movement; ++cost)
                     {
-                        const auto step = entryStep(direction);
-                        TilePoint next{x + step.dx, y + step.dy};
-                        const auto price = grid.cost(next.x, next.y, direction);
-                        if (price < 0 || price > pawn.movement - cost)
+                        auto & b = buckets[static_cast<std::size_t>(cost)];
+                        while (!b.empty())
+                        {
+                            const int curCell = b.back();
+                            b.pop_back();
+                            if (cost != uCosts[curCell])
+                                continue;
+                            reachCells.push_back(curCell);
+                            const int x = curCell % m_terrain.width;
+                            const int y = curCell / m_terrain.width;
+                            for (const auto direction : ENTRY_DIRECTIONS)
+                            {
+                                const auto step = entryStep(direction);
+                                TilePoint next{x + step.dx, y + step.dy};
+                                const auto price = grid.cost(next.x, next.y, direction);
+                                if (price < 0 || price > pawn.movement - cost)
+                                    continue;
+                                const int slot = static_cast<int>(cell(next));
+                                const std::int32_t nextCost = cost + price;
+                                if (uCosts[slot] >= 0 && uCosts[slot] <= nextCost)
+                                    continue;
+                                uCosts[slot] = nextCost;
+                                buckets[static_cast<std::size_t>(nextCost)].push_back(slot);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    using Entry = std::pair<std::int32_t, int>;
+                    const auto cmp = [](const Entry & a, const Entry & b) { return a.first > b.first; };
+                    std::vector<Entry> heap;
+                    heap.emplace_back(0, startCell);
+                    while (!heap.empty())
+                    {
+                        std::pop_heap(heap.begin(), heap.end(), cmp);
+                        const auto [cost, curCell] = heap.back();
+                        heap.pop_back();
+                        if (cost != uCosts[curCell])
                             continue;
-                        const auto slot = cell(next);
-                        if (uCosts[slot] >= 0 && uCosts[slot] <= cost + price)
-                            continue;
-                        uCosts[slot] = cost + price;
-                        queue.emplace(uCosts[slot], next.y, next.x);
+                        reachCells.push_back(curCell);
+                        const int x = curCell % m_terrain.width;
+                        const int y = curCell / m_terrain.width;
+                        for (const auto direction : ENTRY_DIRECTIONS)
+                        {
+                            const auto step = entryStep(direction);
+                            TilePoint next{x + step.dx, y + step.dy};
+                            const auto price = grid.cost(next.x, next.y, direction);
+                            if (price < 0 || price > pawn.movement - cost)
+                                continue;
+                            const int slot = static_cast<int>(cell(next));
+                            const std::int32_t nextCost = cost + price;
+                            if (uCosts[slot] >= 0 && uCosts[slot] <= nextCost)
+                                continue;
+                            uCosts[slot] = nextCost;
+                            heap.emplace_back(nextCost, slot);
+                            std::push_heap(heap.begin(), heap.end(), cmp);
+                        }
                     }
                 }
                 uIt = cache->unblockedFields.emplace(
@@ -369,27 +411,25 @@ namespace Coordinator
         }
         auto computed = std::make_shared<std::vector<std::int32_t>>(m_cells.size(),UNREACHABLE);
         auto &costs = *computed;
-        using Entry = std::tuple<std::int32_t, std::int32_t, std::int32_t>;
-        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
         // Charge Dijkstra settlement work only on uncached boards so private worker caches never shift workUsed.
         if (!cache && !m_terrain.pay(static_cast<std::int64_t>(costs.size())))
         {
             m_exhausted = true;
             return computed;
         }
-        costs[cell(pawn.tile)] = 0;
-        queue.emplace(0, pawn.tile.y, pawn.tile.x);
-        while (!queue.empty() && !m_exhausted)
-        {
-            auto [cost, y, x] = queue.top();
-            queue.pop();
-            if (cost != costs[cell({x, y})])
-                continue;
-            if (!cache && (++m_settled > MAX_SETTLED_PER_REPLAY || !m_terrain.pay(ENTRY_DIRECTION_COUNT)))
+        static constexpr std::int32_t DIAL_MAX_MOVEMENT = 64;
+        const int startCellIdx = static_cast<int>(cell(pawn.tile));
+        costs[startCellIdx] = 0;
+        const auto relaxBlockedNeighbors = [&](std::int32_t cost, int curCell, auto && pushFn) -> bool {
+            if (cost != costs[curCell])
+                return true;
+            if (!cache && !m_terrain.pay(ENTRY_DIRECTION_COUNT))
             {
                 m_exhausted = true;
-                break;
+                return false;
             }
+            const int x = curCell % m_terrain.width;
+            const int y = curCell / m_terrain.width;
             for (const auto direction : ENTRY_DIRECTIONS)
             {
                 const auto step = entryStep(direction);
@@ -397,15 +437,57 @@ namespace Coordinator
                 const auto price = grid.cost(next.x, next.y, direction);
                 if (price < 0 || price > pawn.movement - cost)
                     continue;
-                const auto slot = cell(next);
+                const int slot = static_cast<int>(cell(next));
                 const auto occupant = m_cells[slot];
                 if (!pawn.ignoresCollision && ((occupant != NO_UNIT && !m_units[occupant].enemy) ||
                     (hasBirthSites && m_terrain.friendlyBirthSites.contains({next.x,next.y}))))
                     continue;
-                if (costs[slot] >= 0 && costs[slot] <= cost + price)
+                const std::int32_t nextCost = cost + price;
+                if (costs[slot] >= 0 && costs[slot] <= nextCost)
                     continue;
-                costs[slot] = cost + price;
-                queue.emplace(costs[slot], next.y, next.x);
+                costs[slot] = nextCost;
+                pushFn(nextCost, slot);
+            }
+            return true;
+        };
+        if (pawn.movement >= 0 && pawn.movement <= DIAL_MAX_MOVEMENT)
+        {
+            std::vector<std::vector<int>> buckets(static_cast<std::size_t>(pawn.movement) + 1);
+            buckets[0].push_back(startCellIdx);
+            for (std::int32_t cost = 0; cost <= pawn.movement && !m_exhausted; ++cost)
+            {
+                auto & b = buckets[static_cast<std::size_t>(cost)];
+                while (!b.empty() && !m_exhausted)
+                {
+                    const int curCell = b.back();
+                    b.pop_back();
+                    if (!relaxBlockedNeighbors(cost, curCell, [&](std::int32_t nc, int sl) {
+                            buckets[static_cast<std::size_t>(nc)].push_back(sl);
+                        }))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            using Entry = std::pair<std::int32_t, int>;
+            const auto cmp = [](const Entry & a, const Entry & b) { return a.first > b.first; };
+            std::vector<Entry> heap;
+            heap.emplace_back(0, startCellIdx);
+            while (!heap.empty() && !m_exhausted)
+            {
+                std::pop_heap(heap.begin(), heap.end(), cmp);
+                const auto [cost, curCell] = heap.back();
+                heap.pop_back();
+                if (!relaxBlockedNeighbors(cost, curCell, [&](std::int32_t nc, int sl) {
+                        heap.emplace_back(nc, sl);
+                        std::push_heap(heap.begin(), heap.end(), cmp);
+                    }))
+                {
+                    break;
+                }
             }
         }
         if (cache && !m_exhausted)
@@ -487,10 +569,6 @@ namespace Coordinator
             }
             counterLoad.push_back(rounds);
         }
-        // Refuse oversized pair sets before allocating or repeatedly scanning them.
-        constexpr std::size_t MAX_PAIR_CELLS = 24000;
-        if (!resolved.targets.empty() && run.pool.size() > MAX_PAIR_CELLS / resolved.targets.size())
-            return std::nullopt;
         if (!terrain.pay(static_cast<std::int64_t>(resolved.targets.size()) * (1 + run.pool.size()) * (1 + run.pool.size()) +
                          static_cast<std::int64_t>(terrain.width) * terrain.height))
             return std::nullopt;
@@ -911,26 +989,22 @@ namespace Coordinator
                 enemyReplyHp[run.pool[chosen.shooter]] = std::max(0, hp - counter);
                 if (lethalThreats && chosen.hpStepsAfter == 0 && pair.facts->direct &&
                     terrain.units[targetUnits[chosen.target]].capper &&
-                    (pair.facts->firingTiles.size()==1 || position.hasReachField(id)) &&
-                    pair.facts->firingTiles.size() <= 12 && terrain.pay(1 + pair.facts->firingTiles.size()))
+                    (pair.facts->firingTiles.size() == 1 || position.hasReachField(id)) &&
+                    terrain.pay(1 + pair.facts->firingTiles.size()))
                 {
-                    // Read the same occupied board and reach field the chosen shot used,
-                    // before that shot moves the gun and removes the victim. A focus policy's
-                    // requested firing tile is not a physical restriction on this shooter.
-                    LethalFiringThreat threat{targets[chosen.target].unitId,id,{}};
+                    LethalFiringThreat threat{targets[chosen.target].unitId, id, {}};
                     const auto targetTile = resolved.entries[chosen.target].destination;
-                    for (const auto &from : pair.facts->firingTiles)
+                    for (const auto & from : pair.facts->firingTiles)
                     {
-                        if (position.movementCost(id,from) < 0) continue;
-                        const int range = manhattanDistance(from,targetTile);
+                        if (position.movementCost(id, from) < 0) continue;
+                        const int range = manhattanDistance(from, targetTile);
                         if (from != pair.firing && range != pair.facts->distance && terrain.weapon &&
-                            terrain.weapon(id,targetUnits[chosen.target],range) <= 0)
+                            terrain.weapon(id, targetUnits[chosen.target], range) <= 0)
                             continue;
-                        if (std::find(threat.origins.begin(),threat.origins.end(),from) == threat.origins.end())
+                        if (std::find(threat.origins.begin(), threat.origins.end(), from) == threat.origins.end())
                             threat.origins.push_back(from);
-                        if (threat.origins.size()>2) break;
                     }
-                    if (!threat.origins.empty() && threat.origins.size()<=2)
+                    if (!threat.origins.empty())
                         lethalThreats->push_back(std::move(threat));
                 }
                 position.apply(run.pool[chosen.shooter], pair.firing, hp > counter,

@@ -108,6 +108,7 @@ namespace Coordinator
         std::span<const int> startingTeam, std::span<const int> stockProposed,
         std::int64_t replayTariff, std::int64_t & work,
         UnifiedHqRankFn hqRankFn, UnifiedBuildSlotsFn buildSlotsFn, UnifiedAllowedFn allowedByPrior,
-        const UnifiedProductionModel * productionModel = nullptr);
+        const UnifiedProductionModel * productionModel = nullptr,
+        UnifiedHqRankWorkerFactory hqRankWorkerFactory = {});
 
 }

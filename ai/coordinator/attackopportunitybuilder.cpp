@@ -10,6 +10,7 @@ namespace Coordinator
 {
     AttackOpportunityField buildAttackOpportunityField(GameMap & map, const BattlefieldKnowledge & knowledge, MobilityFieldCache & cache)
     {
+        const MobilityFieldCache::ScopedFreeze freeze(cache, map);
         std::vector<AttackerSpec> attackers;
         const std::vector<KnownUnit> & units = knowledge.units();
         for (std::size_t i = 0; i < units.size(); ++i)

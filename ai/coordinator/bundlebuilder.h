@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include <QPoint>
@@ -267,6 +268,8 @@ namespace Coordinator
         std::map<std::int32_t, MilliFunds> replacementCosts;
         std::map<ReachKey, DistanceField> reachFields;
         std::map<ShotKey, MilliFunds> targetBestShots;
+        std::unordered_map<std::int32_t, std::vector<TilePoint>> transportRendezvousTiles;
+        std::unordered_map<QString, bool> missileBuildingAllowed;
     };
 
     struct BundleBuildContext

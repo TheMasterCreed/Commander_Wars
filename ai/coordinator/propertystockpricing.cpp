@@ -2877,8 +2877,10 @@ namespace Coordinator
                 {
                     const auto pIdx = static_cast<std::size_t>(partial);
                     const std::int32_t finishPartial = isBlocked(pIdx) ? NO_CAPTURE_TURNS : rowPtrs[r]->ownedTurn[pIdx];
+                    const auto rClassIdx = static_cast<std::size_t>(rowPtrs[r]->classIndex);
+                    const auto & rTable = rClassIdx < m_classTables.size() ? m_classTables[rClassIdx] : table;
                     direct = finishPartial != NO_CAPTURE_TURNS
-                        ? table.continuationOwnedTurn(partial, finishPartial, fNode)
+                        ? rTable.continuationOwnedTurn(partial, finishPartial, fNode)
                         : NO_CAPTURE_TURNS;
                 }
                 if (direct != NO_CAPTURE_TURNS && direct < tc)

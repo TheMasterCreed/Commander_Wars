@@ -1878,11 +1878,28 @@ namespace
             return;
         }
         std::vector<const MoveOption*> siloOptions;
+        auto & missileCache = m_pCache->missileBuildingAllowed;
+        const QString actorUnitId = actor.pUnit->getUnitID();
         for (const MoveOption & option : options)
         {
             Terrain* pDestTerrain = m_context.map.getTerrain(option.destination.x, option.destination.y);
             Building* pBuilding = pDestTerrain != nullptr ? pDestTerrain->getBuilding() : nullptr;
-            if (pBuilding != nullptr && pBuilding->getBuildingID() == QStringLiteral("SILO_ROCKET"))
+            if (pBuilding == nullptr)
+                continue;
+            const QString cacheKey = actorUnitId + QLatin1Char('|') + pBuilding->getBuildingID();
+            const auto cacheIt = missileCache.find(cacheKey);
+            if (cacheIt != missileCache.end() && !cacheIt->second)
+                continue;
+            spGameAction pProbe = MemoryManagement::create<GameAction>(missileActionId, &m_context.map);
+            pProbe->setTarget(QPoint(actor.tile.x, actor.tile.y));
+            pProbe->setMovepath(option.enginePath, option.costs);
+            const bool legalMissile = isFollow
+                ? (option.vacatingUnit != nullptr &&
+                   pProbe->canBePerformedAfterVacating(missileActionId, m_context.player, *option.vacatingUnit))
+                : pProbe->canBePerformed(missileActionId, EMPTY_FIELD_ACTION, &m_context.player);
+            if (cacheIt == missileCache.end() && (!isFollow || legalMissile))
+                missileCache.emplace(cacheKey, legalMissile);
+            if (legalMissile)
             {
                 siloOptions.push_back(&option);
             }
@@ -2073,7 +2090,8 @@ namespace
 
     const std::vector<TilePoint> & CandidateBuilder::transportRendezvousTiles(std::int32_t transportKi, Unit & transport)
     {
-        auto [it, inserted] = m_transportRendezvousTilesCache.try_emplace(transportKi);
+        auto & rendezvousCache = m_pCache->transportRendezvousTiles;
+        auto [it, inserted] = rendezvousCache.try_emplace(transportKi);
         if (!inserted)
         {
             return it->second;

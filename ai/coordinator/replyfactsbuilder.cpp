@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 
 #include "ai/coordinator/bundlebuilder.h"
 
@@ -142,7 +143,9 @@ namespace Coordinator
           m_properties(properties),
           m_propertyStock(propertyStock),
           m_oracle(oracle),
-          m_emptyBoard(knowledge.width(), knowledge.height(), {}, {})
+          m_emptyBoard(knowledge.width(), knowledge.height(), {}, {}),
+          m_hasCombatModifiers(mapHasCombatModifiers(map, properties)),
+          m_profileTimings(std::getenv("COW_UNIFIED_PROFILE") != nullptr)
     {
     }
 
@@ -153,9 +156,10 @@ namespace Coordinator
 
     std::shared_ptr<const ReplyTileFacts> ReplyFactsBuilder::tileFacts(const TilePoint & target)
     {
-        const auto started = Clock::now();
+        const auto started = m_profileTimings ? Clock::now() : Clock::time_point{};
         std::shared_ptr<const ReplyTileFacts> facts = cachedTileFacts(target);
-        m_stats.nanos += nanosSince(started);
+        if (m_profileTimings)
+            m_stats.nanos += nanosSince(started);
         return facts;
     }
 
@@ -277,13 +281,13 @@ namespace Coordinator
         {
             return cached->second;
         }
-        const auto started = Clock::now();
+        const auto started = m_profileTimings ? Clock::now() : Clock::time_point{};
         auto facts = std::make_shared<ReplyFacts>();
         facts->tile = cachedTileFacts(destination);
         facts->terrain = projectedTerrainRule(m_map,actor, destination);
         facts->actorRealHp = actor.getHp();
         const KnownUnit & actorUnit = known(actorIndex);
-        const bool applyCoScale = mapHasCombatModifiers(m_map, m_properties);
+        const bool applyCoScale = m_hasCombatModifiers;
         const QPoint defPt(destination.x, destination.y);
         facts->shots.reserve(facts->tile->shooters.size());
         for (const ReplyShooterFacts & shooter : facts->tile->shooters)
@@ -331,7 +335,8 @@ namespace Coordinator
         }
         ++m_stats.actorFacts;
         std::shared_ptr<const ReplyFacts> result = m_actors.emplace(key, std::move(facts)).first->second;
-        m_stats.nanos += nanosSince(started);
+        if (m_profileTimings)
+            m_stats.nanos += nanosSince(started);
         return result;
     }
 }

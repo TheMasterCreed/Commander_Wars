@@ -203,9 +203,9 @@ namespace
             }
             return grid;
         }
-        for (qint32 x = 0; x < width; ++x)
+        for (qint32 y = 0; y < height; ++y)
         {
-            for (qint32 y = 0; y < height; ++y)
+            for (qint32 x = 0; x < width; ++x)
             {
                 for (const Coordinator::EntryDirection direction : Coordinator::ENTRY_DIRECTIONS)
                 {
@@ -261,7 +261,8 @@ namespace Coordinator
         {
             for (qint32 x = 0; x < width; ++x)
             {
-                Building* pBuilding = map.getTerrain(x, y)->getBuilding();
+                Terrain* pTerrain = map.getTerrain(x, y);
+                Building* pBuilding = pTerrain != nullptr ? pTerrain->getBuilding() : nullptr;
                 if (pBuilding == nullptr)
                 {
                     continue;
@@ -365,7 +366,8 @@ namespace Coordinator
         {
             for (qint32 x = 0; x < width; ++x)
             {
-                Building* pBuilding = map.getTerrain(x, y)->getBuilding();
+                Terrain* pTerrain = map.getTerrain(x, y);
+                Building* pBuilding = pTerrain != nullptr ? pTerrain->getBuilding() : nullptr;
                 if (pBuilding == nullptr)
                 {
                     continue;

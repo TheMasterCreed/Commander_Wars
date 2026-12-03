@@ -52,26 +52,30 @@ namespace
 {
 constexpr std::chrono::milliseconds COORDINATED_UI_PUMP_INTERVAL{8};
 constexpr std::uint32_t PUMP_CHECK_MASK = 7;
+std::atomic<QThread *> g_uiPumpMainThread{nullptr};
 
 // Keeps Qt/Oxygine responsive while CoordinatedAi thinks in-process, matching NormalAi.
 void pumpCoordinatedUiEvents()
 {
-    thread_local std::uint32_t pumpCheckCalls = 0;
+    QThread * const uiThread = g_uiPumpMainThread.load(std::memory_order_relaxed);
+    if (uiThread == nullptr || QThread::currentThread() != uiThread)
+    {
+        return;
+    }
+    static std::uint32_t pumpCheckCalls = 0;
     if ((++pumpCheckCalls & PUMP_CHECK_MASK) != 0)
     {
         return;
     }
-    thread_local auto lastPump = std::chrono::steady_clock::now();
+    static auto lastPump = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     if (now - lastPump < COORDINATED_UI_PUMP_INTERVAL)
     {
         return;
     }
     lastPump = now;
-    Mainapp * pApp = Mainapp::getInstance();
     Interpreter * pInterpreter = Interpreter::getInstance();
-    if (pApp != nullptr && !pApp->getNoUi() && pInterpreter != nullptr &&
-        pInterpreter->thread() == QThread::currentThread())
+    if (pInterpreter != nullptr && pInterpreter->thread() == uiThread)
     {
         pInterpreter->threadProcessEvents();
     }
@@ -366,7 +370,13 @@ CoordinatedAi::CoordinatedAi(GameMap* pMap)
 #ifdef GRAPHICSUPPORT
     setObjectName("CoordinatedAi");
 #endif
-    Coordinator::uiEventPumpHook() = &pumpCoordinatedUiEvents;
+    Mainapp * pApp = Mainapp::getInstance();
+    if (pApp != nullptr && !pApp->getNoUi())
+    {
+        if (Interpreter * pInterpreter = Interpreter::getInstance(); pInterpreter != nullptr)
+            g_uiPumpMainThread.store(pInterpreter->thread(), std::memory_order_relaxed);
+        Coordinator::uiEventPumpHook().store(&pumpCoordinatedUiEvents, std::memory_order_relaxed);
+    }
     setupJsThis(this);
 }
 
@@ -434,7 +444,8 @@ void CoordinatedAi::process()
     {
         return;
     }
-    if (unifiedSpecialActionsActive() && tryPostPlanSpecialActions())
+    const bool specialActive = unifiedSpecialActionsActive();
+    if (specialActive && tryPostPlanSpecialActions())
     {
         return;
     }
@@ -442,18 +453,18 @@ void CoordinatedAi::process()
     {
         spQmlVectorBuilding pBuildings = m_pPlayer->getSpBuildings();
         spQmlVectorUnit pUnits = m_pPlayer->getSpUnits();
-        if (useBuildingActions(pBuildings, pUnits))
+        if (!specialActive && useBuildingActions(pBuildings, pUnits))
         {
             return;
         }
         spQmlVectorUnit pEnemyUnits;
         spQmlVectorBuilding pEnemyBuildings;
-        prepareEnemieData(pUnits, pBuildings, pEnemyUnits, pEnemyBuildings);
         m_turnMode = GameEnums::AiTurnMode_DuringDay;
         if (buildUnits(pBuildings, pUnits, pEnemyUnits, pEnemyBuildings))
         {
             return;
         }
+        prepareEnemieData(pUnits, pBuildings, pEnemyUnits, pEnemyBuildings);
         m_turnMode = GameEnums::AiTurnMode_EndOfDay;
         if (useCOPower(pUnits, pEnemyUnits))
         {
@@ -1614,6 +1625,7 @@ void CoordinatedAi::invalidateSelectedTeam(qint32 actionIndex,qint32 unit,const 
     m_teamSelection = directActive ? TeamSelection::OpenTactical : TeamSelection::Ordinary;
     m_pendingExpectedFire.reset();
     m_pendingTerrainFire.reset();
+    m_pendingUnload = false;
     m_expectedFireResults.clear();
     m_assignment = Coordinator::AssignmentResult{};
     m_executionCursor = 0;
@@ -1752,18 +1764,18 @@ bool CoordinatedAi::executeNextPlannedAction()
             invalidateSelectedTeam(prevIdx, Coordinator::NO_UNIT, QStringLiteral("HIDDEN_ENEMY_REVEALED"), replanAllowed);
         }
     }
-    // Replan immediately if a previous ACTION_UNLOAD placed a refreshed unmoved friendly unit onto the map.
+    // Replan immediately if a previous ACTION_UNLOAD placed a refreshed unmoved plannable unit onto the map.
+    if (m_pendingUnload)
     {
+        m_pendingUnload = false;
         bool unloadedUnitReady = false;
-        const qint32 mapW = m_pMap->getMapWidth();
-        const qint32 mapH = m_pMap->getMapHeight();
-        for (qint32 y = 0; y < mapH && !unloadedUnitReady; ++y)
+        const spQmlVectorUnit pOwnUnits = m_pPlayer->getSpUnits();
+        if (pOwnUnits.get() != nullptr)
         {
-            for (qint32 x = 0; x < mapW; ++x)
+            for (qint32 uIdx = 0; uIdx < pOwnUnits->size(); ++uIdx)
             {
-                Terrain * pT = m_pMap->getTerrain(x, y);
-                Unit * pU = pT != nullptr ? pT->getUnit() : nullptr;
-                if (pU == nullptr || pU->getOwner() != m_pPlayer || pU->getHasMoved())
+                Unit * pU = pOwnUnits->at(uIdx);
+                if (pU == nullptr || pU->getHasMoved() || pU->getAiMode() != GameEnums::GameAi_Normal)
                     continue;
                 qint32 existingAct = Coordinator::NO_ACTION;
                 const qint32 targetUid = pU->getUniqueID();
@@ -2017,6 +2029,8 @@ bool CoordinatedAi::performPlannedAction(
         else if (Coordinator::isTerrainTargetId(finalActionRef.targetUnitId))
             m_pendingTerrainFire = ExpectedTerrainFire{finalActionRef.target, finalActionRef.unitId};
     }
+    if (actionToEmit.get() != nullptr && actionToEmit->getActionID() == QLatin1String(ACTION_UNLOAD))
+        m_pendingUnload = true;
     emit sigPerformAction(actionToEmit);
     return true;
 }
@@ -2358,6 +2372,63 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                     {"arrivalTurns", ord.arrivalTurns},
                 });
             }
+            QJsonArray openSiteArr;
+            for (const auto & st : openSites)
+            {
+                const bool builtThisSite = std::ranges::any_of(plan.orders, [&](const Coordinator::ProductionBuildOrder & o) {
+                    return o.tile == st;
+                });
+                QString bldgId;
+                Coordinator::MilliFunds minSiteCost = 0;
+                Coordinator::MilliFunds maxAffordUtil = 0;
+                for (const auto & s : model.input().sites)
+                {
+                    if (s.owner != Coordinator::OwnerSign::Ours || s.tile != st)
+                    {
+                        continue;
+                    }
+                    bldgId = s.buildingId;
+                    const bool siteBuildsCapper = std::ranges::any_of(s.buildableTemplateIndices, [&](int ti) {
+                        return ti >= 0 && static_cast<std::size_t>(ti) < model.input().templates.size() &&
+                            model.input().templates[static_cast<std::size_t>(ti)].canCapture;
+                    });
+                    const bool probeUtil = !builtThisSite && !siteBuildsCapper;
+                    for (std::size_t k = 0; k < s.buildableTemplateIndices.size(); ++k)
+                    {
+                        const int ti = s.buildableTemplateIndices[k];
+                        if (ti < 0 || static_cast<std::size_t>(ti) >= model.input().templates.size())
+                        {
+                            continue;
+                        }
+                        const Coordinator::MilliFunds c = k < s.buildableTemplateCosts.size()
+                            ? s.buildableTemplateCosts[k]
+                            : model.input().templates[static_cast<std::size_t>(ti)].cost;
+                        if (c <= 0)
+                        {
+                            continue;
+                        }
+                        if (minSiteCost == 0 || c < minSiteCost)
+                        {
+                            minSiteCost = c;
+                        }
+                        if (probeUtil && c <= plan.remainingFunds)
+                        {
+                            const Coordinator::MilliFunds u = model.zeroCostSpawnHorizonValue(st, ti) - c;
+                            if (u > maxAffordUtil)
+                            {
+                                maxAffordUtil = u;
+                            }
+                        }
+                    }
+                    break;
+                }
+                openSiteArr.append(QJsonObject{
+                    {"tile", QJsonArray{st.x, st.y}},
+                    {"buildingId", bldgId},
+                    {"minCost", qint64(minSiteCost)},
+                    {"maxAffordableUtility", qint64(maxAffordUtil)},
+                });
+            }
             const QJsonObject prodRecord{
                 {"mode", "UNIFIED_PRODUCTION"},
                 {"day", currentDay},
@@ -2365,6 +2436,7 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                 {"funds", currentFunds},
                 {"nextTurnIncome", qint64(model.nextTurnIncome())},
                 {"openSites", static_cast<qint32>(openSites.size())},
+                {"openSiteDetails", openSiteArr},
                 {"choseSave", plan.choseSave},
                 {"todayUtility", qint64(plan.todayUtility)},
                 {"tomorrowUtility", qint64(plan.tomorrowUtility)},
@@ -3866,7 +3938,11 @@ spGameAction CoordinatedAi::maybeUpgradeMoveToJoinOrStealth(
                 }
             }
         }
-        const bool canStealthAct = pActor->getActionList().contains(QLatin1String(ACTION_STEALTH));
+        const QStringList actorActions = pActor->getActionList();
+        const bool canStealthAct = actorActions.contains(QLatin1String(ACTION_STEALTH));
+        const bool canUnstealthAct = actorActions.contains(QLatin1String(ACTION_UNSTEALTH));
+        if ((!pActor->getHidden() && !canStealthAct) || (pActor->getHidden() && !canUnstealthAct))
+            return spGameAction();
         const Coordinator::DailyFuelUpkeep upkeep =
             Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *m_pPlayer, pActor->getUnitID(), canStealthAct);
         const qint32 surfDaily = std::max<qint32>(0, upkeep.baseDaily);
@@ -4045,9 +4121,12 @@ spGameAction CoordinatedAi::maybeUpgradeMoveToJoinOrStealth(
         }
         else if (pActor->getHidden() && actorActions.contains(QLatin1String(ACTION_UNSTEALTH)))
         {
-            // Staying hidden with fuelAfterMove < hideDaily guarantees fuel-starvation death before next turn.
+            // Unstealth whenever staying hidden crosses the fuel point-of-no-return while surfacing stays return-feasible.
             const bool guaranteedStarveIfHidden =
-                pActor->getMaxFuel() > 0 && hideDaily > 0 && fuelAfterMove < hideDaily && fuelAfterMove >= surfDaily;
+                pActor->getMaxFuel() > 0 && hideDaily > 0 &&
+                ((fuelAfterMove < hideDaily && fuelAfterMove >= surfDaily) ||
+                 (hasRefuelSource && (fuelAfterMove - hideDaily) < minPadFuelNeed &&
+                  (fuelAfterMove - surfDaily) >= minPadFuelNeed));
             const bool normalUnstealth =
                 (!hasFuelBuffer || !enemyThreatOrSpotInE0E1) &&
                 m_attackOpportunities.attackerSlotsAt(dest.x, dest.y).empty();
@@ -4471,7 +4550,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
                 matchedExisting = true;
                 break;
             }
-            if (matchedExisting || unexplainedVictims.size() > 2)
+            if (matchedExisting)
                 continue;
 
             // Synthesize a remembered stealth entry strictly from public buildable ACTION_STEALTH templates matching terrain and weapon.
