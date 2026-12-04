@@ -689,7 +689,7 @@ namespace Coordinator
                 workers->durations[i] += durations[i];
         }
 
-        void write(int evals, int pruned) const
+        void write(int evals, int pruned, bool repairReplacementBudgetExhausted) const
         {
             QFile file(path);
             if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
@@ -716,7 +716,8 @@ namespace Coordinator
             QTextStream out(&file);
             // Worker columns are attributed to worker evaluators, including clone setup on
             // the dispatch thread. Evaluation intervals can overlap and include discarded trials.
-            out << "profile_version=2 accepted_evals=" << evals << " accepted_pruned=" << pruned;
+            out << "profile_version=2 accepted_evals=" << evals << " accepted_pruned=" << pruned
+                << " repair_replacement_budget_exhausted=" << static_cast<int>(repairReplacementBudgetExhausted);
             for (const auto & [phase, name] : phases)
             {
                 const auto index = static_cast<std::size_t>(phase);
@@ -980,9 +981,10 @@ namespace Coordinator
 
         auto mutableStatic = std::make_shared<StaticCache>();
         initStaticCache(*mutableStatic);
-        m_static = std::move(mutableStatic);
+        m_static = mutableStatic;
         prewarmCombatTables();
         prewarmSharedPathTables();
+        prewarmRepairReplacementPaths(*mutableStatic);
     }
 
     UnifiedTeamEvaluator::UnifiedTeamEvaluator(const UnifiedTeamEvaluator & master, WorkerCloneTag)
@@ -1067,8 +1069,8 @@ namespace Coordinator
             return;
         if (m_isWorkerClone)
             m_evaluationProfile->mergeWorker();
-        else if (m_evals > 0)
-            m_evaluationProfile->write(m_evals, m_pruned);
+        else if (m_evals > 0 || repairReplacementBudgetExhausted())
+            m_evaluationProfile->write(m_evals, m_pruned, repairReplacementBudgetExhausted());
     }
 
     void UnifiedTeamEvaluator::ensureFastCache() const
@@ -2840,7 +2842,7 @@ namespace Coordinator
             *hasGeoOut = false;
         m_lastEconTrWinEntries.clear();
         m_lastEconConcededMask.clear();
-        if (!m_static)
+        if (!m_static || !m_static->repairReplacementFieldsComplete)
             return worstScore;
 
         std::vector<CombatFireOrder> defaultOrders;

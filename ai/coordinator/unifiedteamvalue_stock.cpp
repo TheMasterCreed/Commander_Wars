@@ -3661,7 +3661,6 @@ namespace Coordinator
 
         MilliFunds total = 0;
         const auto & overmatch = m_fast ? &m_fast->overmatch : nullptr;
-        const auto & sideFactories = forEnemy ? m_static->enemyFactories : m_static->friendlyFactories;
         for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
         {
             const auto & pawn = m_local.units[ki];
@@ -3678,10 +3677,9 @@ namespace Coordinator
             const double clampedAfter = state.aliveAfterReply[ki] == 0
                 ? 0.0
                 : std::max(0.0, state.hpAfterReply[ki]);
-            if (!sideFactories.empty() && pawn.tile != INVALID_TILE && clampedAfter < hpStartReal)
+            if (pawn.tile != INVALID_TILE && clampedAfter < hpStartReal)
             {
-                const int deployTurns = deployTurnsFromFactories(
-                    static_cast<int>(ki), pawn.tile, sideFactories, horizon);
+                const int deployTurns = deployTurnsFromFactories(static_cast<int>(ki), pawn.tile, horizon);
                 if (deployTurns > 0)
                 {
                     const MilliFunds embodiedCap =
@@ -3826,11 +3824,9 @@ namespace Coordinator
                 (static_cast<double>(cost) * static_cast<double>(billedSteps) * pawn.repairCostModifier) /
                 UNIFIED_HP_STEPS_DOUBLE));
             int tReplace = turnsToRepair;
-            if (!sideFactories.empty() && bestPadTile != INVALID_TILE)
+            if (bestPadTile != INVALID_TILE)
             {
-                const int deployToPad = deployTurnsFromFactories(
-                    static_cast<int>(ki), bestPadTile, sideFactories, horizon);
-                tReplace = std::min(effH, turnsToRepair + std::max(1, deployToPad));
+                tReplace += deployTurnsFromFactories(static_cast<int>(ki), bestPadTile, effH - turnsToRepair);
             }
             const MilliFunds disc =
                 (capitalRestored * static_cast<MilliFunds>(effH - turnsToRepair) -

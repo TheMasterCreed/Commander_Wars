@@ -59,6 +59,7 @@ namespace Coordinator
         UnifiedTeamScore bestScore;
         UnifiedTeamScore baselineScore;
         bool improved{false};
+        bool repairReplacementBudgetExhausted{false};
         int sweeps{0};
         int evals{0};
         int pruned{0};

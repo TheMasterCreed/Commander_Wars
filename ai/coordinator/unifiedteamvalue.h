@@ -335,6 +335,7 @@ namespace Coordinator
 
         static int pawnTravelGrid(const CombatPawn & pawn);
 
+        bool repairReplacementBudgetExhausted() const;
         std::span<const TilePoint> enemyPositionsFor(int ki) const;
         std::span<const TilePoint> alternateFrontAnchorsFor(int ki) const;
         std::vector<TilePoint> liveEnemyPositionsFor(int ki, std::span<const int> choices) const;
@@ -819,6 +820,15 @@ namespace Coordinator
             std::vector<TilePoint> enemyCapperFactories;
             std::vector<TilePoint> friendlyFactories;
             std::vector<TilePoint> friendlyCapperFactories;
+            struct RepairReplacementField
+            {
+                int movement{0};
+                std::vector<std::size_t> factoryCells;
+                std::vector<std::int32_t> movementStates;
+            };
+            std::vector<RepairReplacementField> repairReplacementFields;
+            std::vector<std::optional<std::size_t>> repairReplacementFieldByUnit;
+            bool repairReplacementFieldsComplete{true};
             std::vector<TilePoint> friendlyRepairSites;
             std::vector<TilePoint> enemyRepairSites;
             std::vector<OwnCapturableProperty> ownCapturableProperties;
@@ -928,6 +938,8 @@ namespace Coordinator
         const std::vector<std::int32_t> * reverseTileDistField(int effGrid, TilePoint goal, bool allowAdjacent) const;
         const std::vector<std::int32_t> * reverseRingDistField(int effGrid, TilePoint target, int effMin, int effMax) const;
         std::vector<std::int32_t> buildForwardTurnSteppedTurns(int effGrid, TilePoint from, int movePoints) const;
+        std::vector<std::int32_t> buildForwardTurnSteppedTurns(
+            int effGrid, std::span<const TilePoint> sources, int movePoints, std::int64_t * workLeft) const;
         const std::vector<std::int32_t> * forwardTurnSteppedField(int effGrid, TilePoint from, int movePoints) const;
 
         int attackRingPathCost(int ki, TilePoint from, TilePoint target, int minR, int maxR) const;
@@ -1092,8 +1104,8 @@ namespace Coordinator
         std::vector<SurvivingStealthFriendly> collectSurvivingStealthFriendlies(
             const ReplyPassEvaluation & eval, std::span<const int> vacateKills,
             std::span<const int> deterredShooters) const;
-        int deployTurnsFromFactory(int ki, TilePoint tile) const;
-        int deployTurnsFromFactories(int ki, TilePoint tile, std::span<const TilePoint> factories, int horizon) const;
+        void prewarmRepairReplacementPaths(StaticCache & cache);
+        int deployTurnsFromFactories(int ki, TilePoint tile, int horizon) const;
 
         UnifiedTeamScore evaluateCore(std::span<const int> choices, const UnifiedTeamScore * pruneFloor,
                                       ReplyPassEvaluation * economicOut,

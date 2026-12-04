@@ -3039,6 +3039,11 @@ namespace Coordinator
         UnifiedTeamEvaluator evaluator(
             problem, knowledge, field, properties, local, actingBoard, replayTariff, work,
             std::move(hqRankFn), std::move(buildSlotsFn), productionModel, std::move(hqRankWorkerFactory));
+        if (evaluator.repairReplacementBudgetExhausted())
+        {
+            out.repairReplacementBudgetExhausted = true;
+            return out;
+        }
         UnifiedSearchContext ctx(
             problem, knowledge, field, properties, local, actingBoard,
             startingTeam, stockProposed, replayTariff, work, evaluator,

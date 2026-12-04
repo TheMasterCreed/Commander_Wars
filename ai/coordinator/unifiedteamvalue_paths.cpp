@@ -1,9 +1,11 @@
 #include "ai/coordinator/unifiedteamvalue.h"
 #include "ai/coordinator/coordinatorcommon.h"
 #include "ai/coordinator/unifiedthreadpool.h"
+#include <QHash>
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -19,7 +21,6 @@ namespace Coordinator
         constexpr int SUPPORT_ESCORT_TAG_BASE = -1500;
         constexpr int SUPPORT_PROP_TAG_BASE = -2000;
         constexpr int BREAKABLE_OPEN_GRID_TAG_BASE = -2;
-        constexpr int DEFAULT_OPEN_ADJ_SLOTS = UNIFIED_PROD_OPEN_ADJACENT_SLOTS;
 
         struct PathDistKey
         {
@@ -468,24 +469,39 @@ namespace Coordinator
     std::vector<std::int32_t> UnifiedTeamEvaluator::buildForwardTurnSteppedTurns(
         int effGrid, TilePoint from, int movePoints) const
     {
+        return buildForwardTurnSteppedTurns(effGrid, std::span{&from, 1}, movePoints, nullptr);
+    }
+
+    std::vector<std::int32_t> UnifiedTeamEvaluator::buildForwardTurnSteppedTurns(
+        int effGrid, std::span<const TilePoint> sources, int movePoints, std::int64_t * workLeft) const
+    {
+        if (workLeft != nullptr && *workLeft <= 0)
+            return {};
         std::vector<std::int32_t> turnsOut(m_cellCount, UNIFIED_UNREACHABLE_COST);
         if (effGrid < 0 || effGrid >= static_cast<int>(m_local.grids.size()) || movePoints <= 0 ||
-            m_local.width <= 0 || m_local.height <= 0 ||
-            from.x < 0 || from.x >= m_local.width || from.y < 0 || from.y >= m_local.height)
+            m_local.width <= 0 || m_local.height <= 0 || sources.empty())
             return turnsOut;
         const auto & grid = m_local.grids[static_cast<std::size_t>(effGrid)];
         const int w = m_local.width;
         const int h = m_local.height;
-        const std::int32_t mp = std::max(1, movePoints);
+        const std::int32_t mp = movePoints;
         std::vector<std::int32_t> bestState(m_cellCount, std::numeric_limits<std::int32_t>::max());
-        const std::int32_t startIdx = from.y * w + from.x;
-        bestState[static_cast<std::size_t>(startIdx)] = 0;
 
         // Dial buckets of stride (2 * mp + 1) preserve exact monotonic turn-quantized state in O(V + E).
         const std::size_t bucketCount = static_cast<std::size_t>(mp) * 2 + 1;
         std::vector<std::vector<std::int32_t>> buckets(bucketCount);
-        buckets[0].push_back(startIdx);
-        std::size_t remaining = 1;
+        for (const TilePoint source : sources)
+        {
+            if (source.x < 0 || source.x >= w || source.y < 0 || source.y >= h)
+                continue;
+            const std::int32_t cell = source.y * w + source.x;
+            if (bestState[static_cast<std::size_t>(cell)] != 0)
+            {
+                bestState[static_cast<std::size_t>(cell)] = 0;
+                buckets[0].push_back(cell);
+            }
+        }
+        std::size_t remaining = buckets[0].size();
         std::int32_t curState = 0;
         while (remaining > 0)
         {
@@ -499,6 +515,12 @@ namespace Coordinator
                 --remaining;
                 if (curState > bestState[static_cast<std::size_t>(curIdx)])
                     continue;
+                if (workLeft != nullptr)
+                {
+                    if (*workLeft <= 0)
+                        return {};
+                    --*workLeft;
+                }
                 const int cx = curIdx % w;
                 const int cy = curIdx / w;
                 const std::int32_t curTurns = curState / mp;
@@ -3501,33 +3523,109 @@ namespace Coordinator
         PathsHelper::flushGridJobs(*this, cache, pendingGridJobs);
     }
 
-    int UnifiedTeamEvaluator::deployTurnsFromFactories(
-        int ki, TilePoint tile, std::span<const TilePoint> factories, int horizon) const
+    bool UnifiedTeamEvaluator::repairReplacementBudgetExhausted() const
     {
-        if (!m_static || ki < 0 || ki >= static_cast<int>(m_local.units.size()) || factories.empty() || tile == INVALID_TILE)
-            return 0;
-        const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
-        const int mv = std::max(1, pawn.movement);
-        int best = std::numeric_limits<int>::max();
-        for (const TilePoint fac : factories)
-        {
-            if (fac == tile)
-                return 1;
-            const int t = unitTurnSteppedTurns(ki, fac, tile, mv, false);
-            if (t < UNIFIED_UNREACHABLE_COST)
-                best = std::min(best, 1 + t);
-        }
-        return best < std::numeric_limits<int>::max() ? std::min(horizon, best) : 0;
+        return m_static && !m_static->repairReplacementFieldsComplete;
     }
 
-    int UnifiedTeamEvaluator::deployTurnsFromFactory(int ki, TilePoint tile) const
+    void UnifiedTeamEvaluator::prewarmRepairReplacementPaths(StaticCache & cache)
     {
-        if (!m_static || ki < 0 || ki >= static_cast<int>(m_local.units.size()) || m_static->friendlyFactories.empty())
-            return DEFAULT_OPEN_ADJ_SLOTS;
-        const int horizon = m_stockField.horizonTurns() > 0
-            ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-        const int turns = deployTurnsFromFactories(ki, tile, m_static->friendlyFactories, horizon);
-        return turns > 0 ? turns : DEFAULT_OPEN_ADJ_SLOTS;
+        QHash<qint32, QHash<QString, std::vector<std::size_t>>> factoriesByOwnerAndUnit;
+        const auto width = static_cast<std::size_t>(m_local.width);
+        for (const auto & property : m_properties)
+        {
+            if (!property.canProduce || property.ownerId == NO_OWNER || property.productionList.isEmpty() ||
+                property.x < 0 || property.x >= m_local.width || property.y < 0 || property.y >= m_local.height)
+            {
+                continue;
+            }
+            auto & factoriesByUnit = factoriesByOwnerAndUnit[property.ownerId];
+            const auto cell = static_cast<std::size_t>(property.y) * width + static_cast<std::size_t>(property.x);
+            for (const QString & id : property.productionList)
+                factoriesByUnit[id].push_back(cell);
+        }
+        if (factoriesByOwnerAndUnit.isEmpty())
+            return;
+        for (auto & factoriesByUnit : factoriesByOwnerAndUnit)
+        {
+            for (auto & cells : factoriesByUnit)
+            {
+                std::ranges::sort(cells);
+                cells.erase(std::ranges::unique(cells).begin(), cells.end());
+            }
+        }
+
+        const auto & knownUnits = m_knowledge.units();
+        const std::size_t unitCount = std::min(knownUnits.size(), m_local.units.size());
+        cache.repairReplacementFieldByUnit.resize(unitCount);
+        using FieldKey = std::tuple<int, int, std::vector<std::size_t>>;
+        std::map<FieldKey, std::size_t> fieldByProfile;
+        for (std::size_t ki = 0; ki < unitCount; ++ki)
+        {
+            const auto & pawn = m_local.units[ki];
+            if (!pawn.present)
+                continue;
+            const auto owner = factoriesByOwnerAndUnit.constFind(knownUnits[ki].ownerId);
+            if (owner == factoriesByOwnerAndUnit.constEnd())
+                continue;
+            const auto factories = owner->constFind(knownUnits[ki].unitId);
+            if (factories == owner->constEnd())
+                continue;
+            const int rawGrid = pawnTravelGrid(pawn);
+            const bool hasGrid = rawGrid >= 0 && static_cast<std::size_t>(rawGrid) < m_local.grids.size();
+            const int grid = hasGrid ? rawGrid : -1;
+            const int move = pawn.movementBeforeFuel >= 0 ? pawn.movementBeforeFuel : pawn.movement;
+            const auto [field, inserted] = fieldByProfile.try_emplace(
+                FieldKey{grid, move, *factories}, cache.repairReplacementFields.size());
+            if (inserted)
+            {
+                StaticCache::RepairReplacementField deployment;
+                deployment.movement = move;
+                deployment.factoryCells = *factories;
+                // One multi-source field gives the earliest terrain ETA across all compatible sites.
+                if (grid >= 0 && move > 0)
+                {
+                    std::vector<TilePoint> sources;
+                    sources.reserve(factories->size());
+                    for (const std::size_t cell : *factories)
+                    {
+                        sources.push_back({static_cast<int>(cell % width), static_cast<int>(cell / width)});
+                    }
+                    deployment.movementStates = buildForwardTurnSteppedTurns(grid, sources, move, &m_work);
+                    if (deployment.movementStates.empty())
+                    {
+                        cache.repairReplacementFieldsComplete = false;
+                        return;
+                    }
+                }
+                cache.repairReplacementFields.push_back(std::move(deployment));
+            }
+            cache.repairReplacementFieldByUnit[ki] = field->second;
+        }
+    }
+
+    int UnifiedTeamEvaluator::deployTurnsFromFactories(int ki, TilePoint tile, int horizon) const
+    {
+        if (!m_static || ki < 0 || horizon <= 0 || tile.x < 0 || tile.x >= m_local.width ||
+            tile.y < 0 || tile.y >= m_local.height)
+        {
+            return 0;
+        }
+        const auto unit = static_cast<std::size_t>(ki);
+        if (unit >= m_static->repairReplacementFieldByUnit.size())
+            return 0;
+        const auto index = m_static->repairReplacementFieldByUnit[unit];
+        if (!index.has_value())
+            return 0;
+        const auto & field = m_static->repairReplacementFields[*index];
+        const auto target = static_cast<std::size_t>(tile.y) * static_cast<std::size_t>(m_local.width) +
+            static_cast<std::size_t>(tile.x);
+        if (std::ranges::binary_search(field.factoryCells, target))
+            return 1;
+        if (field.movementStates.empty() || field.movementStates[target] >= UNIFIED_UNREACHABLE_COST)
+            return 0;
+        const int travel = TeamValueDetail::turnSteppedTurns(field.movementStates[target], field.movement);
+        return std::min(horizon, 1 + std::max(1, travel));
     }
 
     std::shared_ptr<UnifiedTeamEvaluator::OccReachState> UnifiedTeamEvaluator::createOccReachState(std::size_t unitCount)

@@ -444,11 +444,14 @@ namespace Coordinator
                 problem, knowledge, field, properties, *local, actingBoard,
                 replayTariff, unifiedWork, hqRankFor, buildSlotsFor, prodModel ? &*prodModel : nullptr);
             const UnifiedTeamScore zeroScore = zeroEval.evaluate(std::span<const int>{});
-            result["openTacticalHearing"] = QJsonObject{
+            QJsonObject receipt{
                 {"mode", "UNIFIED_VALUE_OVER_TIME"},
                 {"status", "EMPTY_TEAM"},
                 {"baseline", unifiedScoreToJson(zeroScore)},
                 {"selected", unifiedScoreToJson(zeroScore)}};
+            if (zeroEval.repairReplacementBudgetExhausted())
+                receipt["repairReplacementBudgetExhausted"] = true;
+            result["openTacticalHearing"] = receipt;
             result["status"] = "EMPTY_TEAM";
             return result;
         }
@@ -473,6 +476,8 @@ namespace Coordinator
         if (!search.bestScore.valid)
         {
             unifiedReceipt["status"] = "UNIFIED_NO_VALID_PLAN";
+            if (search.repairReplacementBudgetExhausted)
+                unifiedReceipt["repairReplacementBudgetExhausted"] = true;
             result["openTacticalHearing"] = unifiedReceipt;
             result["status"] = "UNIFIED_NO_VALID_PLAN";
             return result;
