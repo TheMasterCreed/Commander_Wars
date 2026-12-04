@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdlib>
 #include <limits>
 #include <queue>
@@ -10,6 +11,100 @@ namespace Coordinator
 {
     namespace
     {
+        constexpr std::size_t GRID_WORD_BITS = std::numeric_limits<std::uint64_t>::digits;
+        constexpr std::uint8_t ALL_ENTRY_BITS = (std::uint8_t{1} << ENTRY_DIRECTION_COUNT) - 1;
+
+        struct GridBitFrontier
+        {
+            explicit GridBitFrontier(std::size_t wordCount) : words(wordCount) {}
+
+            void add(std::size_t word, std::uint64_t bits)
+            {
+                if (words[word] == 0)
+                    activeWords.push_back(word);
+                words[word] |= bits;
+            }
+
+            void clear()
+            {
+                for (const auto word : activeWords)
+                    words[word] = 0;
+                activeWords.clear();
+            }
+
+            std::vector<std::uint64_t> words;
+            std::vector<std::size_t> activeWords;
+        };
+
+        template<bool Reverse>
+        void runUniformGridDistances(const MobilityCostGrid & grid, std::int32_t stepCost,
+                                     std::vector<std::int32_t> & dist, std::span<const std::int32_t> seedIndices)
+        {
+            const auto width = static_cast<std::size_t>(grid.width());
+            const auto wordsPerRow = grid.rowWordCount();
+            const auto open = grid.openTileWords();
+            const auto tailBits = width % GRID_WORD_BITS;
+            const auto tailMask = tailBits == 0
+                ? std::numeric_limits<std::uint64_t>::max() : (std::uint64_t{1} << tailBits) - 1;
+            std::vector<std::uint64_t> seen(open.size());
+            GridBitFrontier current(open.size());
+            GridBitFrontier next(open.size());
+            for (const auto cell : seedIndices)
+            {
+                const auto index = static_cast<std::size_t>(cell);
+                const auto x = index % width;
+                const auto word = index / width * wordsPerRow + x / GRID_WORD_BITS;
+                const auto bit = std::uint64_t{1} << (x % GRID_WORD_BITS);
+                seen[word] |= bit;
+                current.add(word, bit);
+            }
+            std::int64_t nextDistance = stepCost;
+            const auto discover = [&](std::size_t word, std::uint64_t bits) {
+                const auto column = word % wordsPerRow;
+                if (column + 1 == wordsPerRow)
+                    bits &= tailMask;
+                if constexpr (!Reverse)
+                    bits &= open[word];
+                bits &= ~seen[word];
+                if (bits == 0)
+                    return;
+                seen[word] |= bits;
+                next.add(word, bits);
+                const auto cellBase = word / wordsPerRow * width + column * GRID_WORD_BITS;
+                while (bits != 0)
+                {
+                    const auto offset = static_cast<std::size_t>(std::countr_zero(bits));
+                    dist[cellBase + offset] = static_cast<std::int32_t>(nextDistance);
+                    bits &= bits - 1;
+                }
+            };
+            while (!current.activeWords.empty())
+            {
+                for (const auto word : current.activeWords)
+                {
+                    auto bits = current.words[word];
+                    // Reverse traversal tests the tile entered by the forward edge.
+                    if constexpr (Reverse)
+                        bits &= open[word];
+                    if (bits == 0)
+                        continue;
+                    const auto column = word % wordsPerRow;
+                    discover(word, (bits << 1) | (bits >> 1));
+                    if (column > 0)
+                        discover(word - 1, bits << (GRID_WORD_BITS - 1));
+                    if (column + 1 < wordsPerRow)
+                        discover(word + 1, bits >> (GRID_WORD_BITS - 1));
+                    if (word >= wordsPerRow)
+                        discover(word - wordsPerRow, bits);
+                    if (word + wordsPerRow < open.size())
+                        discover(word + wordsPerRow, bits);
+                }
+                current.clear();
+                std::swap(current, next);
+                nextDistance += stepCost;
+            }
+        }
+
         template<bool Reverse, typename PushNext>
         void relaxGridNeighbors(const MobilityCostGrid & grid,
                                 std::int32_t w,
@@ -39,9 +134,10 @@ namespace Coordinator
                 {
                     continue;
                 }
-                const std::int32_t nd = curDist + c;
-                if (nd < dist[nextIdx])
+                const auto nextDistance = static_cast<std::int64_t>(curDist) + c;
+                if (nextDistance < dist[nextIdx])
                 {
+                    const auto nd = static_cast<std::int32_t>(nextDistance);
                     dist[nextIdx] = nd;
                     pushNext(static_cast<std::int32_t>(nextIdx), nd, c);
                 }
@@ -92,6 +188,13 @@ namespace Coordinator
         {
             const std::int32_t w = grid.width();
             const std::int32_t h = grid.height();
+            const auto uniformCost = grid.uniformStepCost();
+            if (uniformCost > 0 && dist.size() <=
+                static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max() - 1) / uniformCost) + 1)
+            {
+                runUniformGridDistances<Reverse>(grid, uniformCost, dist, seedIndices);
+                return;
+            }
             if (grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST)
             {
                 const std::size_t numBuckets =
@@ -150,46 +253,12 @@ namespace Coordinator
         }
     }
 
-    MobilityCostGrid MobilityCostGrid::withBlockedTiles(const std::vector<TilePoint> & tiles) const
+    std::vector<std::int32_t> seedReverseMobilityTargets(
+        const MobilityCostGrid & grid, std::span<const TilePoint> targets,
+        std::int32_t minRange, std::int32_t maxRange, std::span<std::int32_t> dist)
     {
-        MobilityCostGrid grid = *this;
-        for (const TilePoint & tile : tiles)
-        {
-            grid.setTileCost(tile.x, tile.y, IMPASSABLE_COST);
-        }
-        return grid;
-    }
-
-    std::vector<std::int32_t> computeForwardDistances(const MobilityCostGrid & grid, TilePoint origin)
-    {
-        const std::int32_t w = grid.width();
-        const std::int32_t h = grid.height();
-        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
-        if (!grid.onGrid(origin.x, origin.y))
-        {
-            return dist;
-        }
-        const std::int32_t originIdx = origin.y * w + origin.x;
-        dist[static_cast<std::size_t>(originIdx)] = 0;
-        const std::array<std::int32_t, 1> seed{originIdx};
-        runGridDijkstra<false>(grid, dist, seed);
-        return dist;
-    }
-
-    std::vector<std::int32_t> computeReverseDistances(const MobilityCostGrid & grid,
-                                                      std::span<const TilePoint> targets,
-                                                      std::int32_t minRange,
-                                                      std::int32_t maxRange)
-    {
-        const std::int32_t w = grid.width();
-        const std::int32_t h = grid.height();
-        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
-        if (targets.empty() || w <= 0 || h <= 0)
-        {
-            return dist;
-        }
+        const auto w = grid.width();
+        const auto h = grid.height();
         std::vector<std::int32_t> seeds;
         seeds.reserve(targets.size());
         const auto seedCell = [&](std::int32_t x, std::int32_t y) {
@@ -230,11 +299,166 @@ namespace Coordinator
                 }
             }
         }
+        return seeds;
+    }
+
+    MobilityCostGrid::MobilityCostGrid(std::int32_t width, std::int32_t height)
+        : m_width(std::max(width, 0)),
+          m_height(std::max(height, 0)),
+          m_costs(static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height) * ENTRY_DIRECTION_COUNT,
+                  IMPASSABLE_COST),
+          m_rowWordCount((static_cast<std::size_t>(m_width) + GRID_WORD_BITS - 1) / GRID_WORD_BITS),
+          m_enterableDirections(static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height)),
+          m_openTileWords(m_rowWordCount * static_cast<std::size_t>(m_height))
+    {
+    }
+
+    void MobilityCostGrid::setCost(std::int32_t x, std::int32_t y, EntryDirection direction, std::int32_t value)
+    {
+        if (!onGrid(x, y))
+            return;
+        auto & slot = m_costs[index(x, y, direction)];
+        if (slot == value)
+            return;
+        if (slot == 0)
+            --m_zeroCostCount;
+        if (value == 0)
+            ++m_zeroCostCount;
+        if (slot < IMPASSABLE_COST)
+            --m_otherNegativeEntries;
+        if (value < IMPASSABLE_COST)
+            ++m_otherNegativeEntries;
+        if (slot >= 0)
+        {
+            const auto cost = static_cast<std::uint64_t>(slot);
+            --m_passableEntries;
+            m_entryCostSum -= cost;
+            m_entryCostSquareSum -= cost * cost;
+        }
+        if (value >= 0)
+        {
+            const auto cost = static_cast<std::uint64_t>(value);
+            ++m_passableEntries;
+            m_entryCostSum += cost;
+            m_entryCostSquareSum += cost * cost;
+        }
+        if ((slot >= 0) != (value >= 0))
+        {
+            const auto col = static_cast<std::size_t>(x);
+            const auto row = static_cast<std::size_t>(y);
+            auto & directions = m_enterableDirections[row * static_cast<std::size_t>(m_width) + col];
+            const bool wasDirectional = directions != 0 && directions != ALL_ENTRY_BITS;
+            directions ^= static_cast<std::uint8_t>(std::uint8_t{1} << static_cast<int>(direction));
+            const bool isDirectional = directions != 0 && directions != ALL_ENTRY_BITS;
+            if (wasDirectional)
+                --m_directionalTiles;
+            if (isDirectional)
+                ++m_directionalTiles;
+            auto & word = m_openTileWords[row * m_rowWordCount + col / GRID_WORD_BITS];
+            const auto bit = std::uint64_t{1} << (col % GRID_WORD_BITS);
+            if (directions == 0)
+                word &= ~bit;
+            else
+                word |= bit;
+        }
+        slot = value;
+        m_maxCost = std::max(m_maxCost, value);
+    }
+
+    std::int32_t MobilityCostGrid::uniformStepCost() const
+    {
+        if (hasZeroCost() || m_directionalTiles != 0 || m_otherNegativeEntries != 0 || m_passableEntries == 0)
+            return IMPASSABLE_COST;
+        const auto mean = static_cast<std::uint64_t>(m_entryCostSum / m_passableEntries);
+        const auto count = static_cast<unsigned __int128>(m_passableEntries);
+        // Equality of both moments proves that every traversable entry has the same cost.
+        if (m_entryCostSum != count * mean || m_entryCostSquareSum != count * mean * mean)
+            return IMPASSABLE_COST;
+        return static_cast<std::int32_t>(mean);
+    }
+
+    std::span<const std::uint64_t> MobilityCostGrid::openTileWords() const
+    {
+        return m_openTileWords;
+    }
+
+    std::size_t MobilityCostGrid::rowWordCount() const
+    {
+        return m_rowWordCount;
+    }
+
+    MobilityCostGrid MobilityCostGrid::withBlockedTiles(const std::vector<TilePoint> & tiles) const
+    {
+        MobilityCostGrid grid = *this;
+        for (const TilePoint & tile : tiles)
+        {
+            grid.setTileCost(tile.x, tile.y, IMPASSABLE_COST);
+        }
+        return grid;
+    }
+
+    std::vector<std::int32_t> computeForwardDistances(const MobilityCostGrid & grid, TilePoint origin)
+    {
+        const std::int32_t w = grid.width();
+        const std::int32_t h = grid.height();
+        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
+        if (!grid.onGrid(origin.x, origin.y))
+        {
+            return dist;
+        }
+        const std::int32_t originIdx = origin.y * w + origin.x;
+        dist[static_cast<std::size_t>(originIdx)] = 0;
+        const std::array<std::int32_t, 1> seed{originIdx};
+        runGridDijkstra<false>(grid, dist, seed);
+        return dist;
+    }
+
+    std::vector<std::int32_t> computeReverseDistances(const MobilityCostGrid & grid,
+                                                      std::span<const TilePoint> targets,
+                                                      std::int32_t minRange,
+                                                      std::int32_t maxRange)
+    {
+        const std::int32_t w = grid.width();
+        const std::int32_t h = grid.height();
+        const std::size_t cells = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+        std::vector<std::int32_t> dist(cells, std::numeric_limits<std::int32_t>::max());
+        if (targets.empty() || w <= 0 || h <= 0)
+        {
+            return dist;
+        }
+        const auto seeds = seedReverseMobilityTargets(grid, targets, minRange, maxRange, dist);
         if (!seeds.empty())
         {
             runGridDijkstra<true>(grid, dist, seeds);
         }
         return dist;
+    }
+
+    std::vector<std::int32_t> computeUniformForwardSteps(const MobilityCostGrid & grid, TilePoint origin)
+    {
+        const auto width = grid.width();
+        std::vector<std::int32_t> steps(static_cast<std::size_t>(width) * static_cast<std::size_t>(grid.height()),
+                                        std::numeric_limits<std::int32_t>::max());
+        if (grid.onGrid(origin.x, origin.y))
+        {
+            const auto index = origin.y * width + origin.x;
+            steps[static_cast<std::size_t>(index)] = 0;
+            const std::array<std::int32_t, 1> seed{index};
+            runUniformGridDistances<false>(grid, 1, steps, seed);
+        }
+        return steps;
+    }
+
+    std::vector<std::int32_t> computeUniformReverseSteps(const MobilityCostGrid & grid, std::span<const TilePoint> targets,
+                                                        std::int32_t minRange, std::int32_t maxRange)
+    {
+        std::vector<std::int32_t> steps(static_cast<std::size_t>(grid.width()) * static_cast<std::size_t>(grid.height()),
+                                        std::numeric_limits<std::int32_t>::max());
+        const auto seeds = seedReverseMobilityTargets(grid, targets, minRange, maxRange, steps);
+        if (!seeds.empty())
+            runUniformGridDistances<true>(grid, 1, steps, seeds);
+        return steps;
     }
 
     DistanceField DistanceField::build(const MobilityCostGrid & grid, const std::vector<TilePoint> & sources,

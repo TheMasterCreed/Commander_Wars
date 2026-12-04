@@ -90,43 +90,6 @@ namespace Coordinator
         }
 
         template <typename PushFn>
-        void seedReverseTurnTargets(
-            const MobilityCostGrid & grid, int w, int h, std::span<const TilePoint> targets,
-            std::int32_t minRange, std::int32_t maxRange, std::vector<std::int32_t> & bestState, PushFn && pushFn)
-        {
-            const auto seedCell = [&](int x, int y) {
-                const std::int32_t idx = y * w + x;
-                if (bestState[static_cast<std::size_t>(idx)] > 0)
-                {
-                    bestState[static_cast<std::size_t>(idx)] = 0;
-                    pushFn(0, idx);
-                }
-            };
-            for (const TilePoint t : targets)
-            {
-                if (!grid.onGrid(t.x, t.y))
-                    continue;
-                if (minRange == 0)
-                    seedCell(t.x, t.y);
-                if (maxRange < 1)
-                    continue;
-                const int x0 = std::max(0, t.x - maxRange);
-                const int x1 = std::min(w - 1, t.x + maxRange);
-                const int y0 = std::max(0, t.y - maxRange);
-                const int y1 = std::min(h - 1, t.y + maxRange);
-                for (int y = y0; y <= y1; ++y)
-                {
-                    for (int x = x0; x <= x1; ++x)
-                    {
-                        const int d = std::abs(x - t.x) + std::abs(y - t.y);
-                        if (d >= minRange && d <= maxRange && grid.tileEnterable(x, y))
-                            seedCell(x, y);
-                    }
-                }
-            }
-        }
-
-        template <typename PushFn>
         void relaxReverseTurnNeighbors(
             const MobilityCostGrid & grid, int w, int h, std::int32_t mp,
             std::int32_t curState, std::int32_t curIdx, std::vector<std::int32_t> & bestState, PushFn && pushFn)
@@ -531,17 +494,44 @@ namespace Coordinator
         return grid.tileEnterable(t.x, t.y);
     }
 
+    namespace
+    {
+        void convertUniformStepsToTurns(std::span<std::int32_t> steps, std::int32_t stepsPerTurn)
+        {
+            for (auto & distance : steps)
+            {
+                if (distance == std::numeric_limits<std::int32_t>::max())
+                    distance = UNIFIED_PROD_UNREACHABLE_TURNS;
+                else if (distance > 0)
+                    distance = 1 + (distance - 1) / stepsPerTurn;
+            }
+        }
+    }
+
     // Exact turn-stepped Dijkstra matching pathfindingsystem.cpp:183 (unused MP cannot carry across turn boundaries).
     std::vector<std::int32_t> buildTurnSteppedTurns(const MobilityCostGrid & grid, TilePoint origin, std::int32_t mp)
     {
         const int w = grid.width();
         const int h = grid.height();
         const std::size_t n = static_cast<std::size_t>(std::max(0, w)) * static_cast<std::size_t>(std::max(0, h));
-        std::vector<std::int32_t> turnsOut(n, UNIFIED_PROD_UNREACHABLE_TURNS);
         if (n == 0 || mp <= 0 || !grid.onGrid(origin.x, origin.y))
+            return std::vector<std::int32_t>(n, UNIFIED_PROD_UNREACHABLE_TURNS);
+        if (const auto uniformCost = grid.uniformStepCost(); uniformCost > 0)
+        {
+            if (mp >= uniformCost)
+            {
+                auto steps = computeUniformForwardSteps(grid, origin);
+                convertUniformStepsToTurns(steps, mp / uniformCost);
+                return steps;
+            }
+            std::vector<std::int32_t> turnsOut(n, UNIFIED_PROD_UNREACHABLE_TURNS);
+            turnsOut[static_cast<std::size_t>(origin.y) * static_cast<std::size_t>(w) +
+                     static_cast<std::size_t>(origin.x)] = 0;
             return turnsOut;
+        }
         if (grid.maxEdgeCost() <= 1)
         {
+            std::vector<std::int32_t> turnsOut(n, UNIFIED_PROD_UNREACHABLE_TURNS);
             const std::vector<std::int32_t> dist = computeForwardDistances(grid, origin);
             for (std::size_t i = 0; i < n && i < dist.size(); ++i)
             {
@@ -596,11 +586,23 @@ namespace Coordinator
         const int w = grid.width();
         const int h = grid.height();
         const std::size_t n = static_cast<std::size_t>(std::max(0, w)) * static_cast<std::size_t>(std::max(0, h));
-        std::vector<std::int32_t> turnsOut(n, UNIFIED_PROD_UNREACHABLE_TURNS);
         if (n == 0 || mp <= 0 || targets.empty())
+            return std::vector<std::int32_t>(n, UNIFIED_PROD_UNREACHABLE_TURNS);
+        if (const auto uniformCost = grid.uniformStepCost(); uniformCost > 0)
+        {
+            if (mp >= uniformCost)
+            {
+                auto steps = computeUniformReverseSteps(grid, targets, minRange, maxRange);
+                convertUniformStepsToTurns(steps, mp / uniformCost);
+                return steps;
+            }
+            std::vector<std::int32_t> turnsOut(n, UNIFIED_PROD_UNREACHABLE_TURNS);
+            seedReverseMobilityTargets(grid, targets, minRange, maxRange, turnsOut);
             return turnsOut;
+        }
         if (grid.maxEdgeCost() <= 1)
         {
+            std::vector<std::int32_t> turnsOut(n, UNIFIED_PROD_UNREACHABLE_TURNS);
             const std::vector<std::int32_t> dist = computeReverseDistances(grid, targets, minRange, maxRange);
             for (std::size_t i = 0; i < n && i < dist.size(); ++i)
             {
@@ -611,12 +613,14 @@ namespace Coordinator
         }
         constexpr std::int32_t INF_STATE = std::numeric_limits<std::int32_t>::max();
         std::vector<std::int32_t> bestState(n, INF_STATE);
+        const auto seeds = seedReverseMobilityTargets(grid, targets, minRange, maxRange, bestState);
 
         if (mp <= MAX_DIAL_MP)
         {
             DialBucketQueue dial(mp);
             auto pushDial = [&](std::int32_t st, std::int32_t idx) { dial.push(st, idx); };
-            seedReverseTurnTargets(grid, w, h, targets, minRange, maxRange, bestState, pushDial);
+            for (const auto index : seeds)
+                pushDial(0, index);
             std::int32_t curState = 0;
             std::int32_t curIdx = 0;
             while (dial.pop(curState, curIdx))
@@ -632,7 +636,8 @@ namespace Coordinator
                 heap.emplace_back(st, idx);
                 std::push_heap(heap.begin(), heap.end(), qCmp);
             };
-            seedReverseTurnTargets(grid, w, h, targets, minRange, maxRange, bestState, pushHeap);
+            for (const auto index : seeds)
+                pushHeap(0, index);
             while (!heap.empty())
             {
                 std::pop_heap(heap.begin(), heap.end(), qCmp);

@@ -85,13 +85,7 @@ namespace Coordinator
     public:
         MobilityCostGrid() = default;
 
-        MobilityCostGrid(std::int32_t width, std::int32_t height)
-            : m_width(std::max(width, 0)),
-              m_height(std::max(height, 0)),
-              m_costs(static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height) * ENTRY_DIRECTION_COUNT,
-                      IMPASSABLE_COST)
-        {
-        }
+        MobilityCostGrid(std::int32_t width, std::int32_t height);
 
         std::int32_t width() const
         {
@@ -140,26 +134,11 @@ namespace Coordinator
             return false;
         }
 
-        void setCost(std::int32_t x, std::int32_t y, EntryDirection direction, std::int32_t value)
-        {
-            if (onGrid(x, y))
-            {
-                std::int32_t & slot = m_costs[index(x, y, direction)];
-                if (slot == 0 && value != 0)
-                {
-                    --m_zeroCostCount;
-                }
-                else if (slot != 0 && value == 0)
-                {
-                    ++m_zeroCostCount;
-                }
-                slot = value;
-                if (value > m_maxCost)
-                {
-                    m_maxCost = value;
-                }
-            }
-        }
+        void setCost(std::int32_t x, std::int32_t y, EntryDirection direction, std::int32_t value);
+
+        std::int32_t uniformStepCost() const;
+        std::span<const std::uint64_t> openTileWords() const;
+        std::size_t rowWordCount() const;
 
         bool hasZeroCost() const
         {
@@ -198,9 +177,26 @@ namespace Coordinator
         std::vector<std::int32_t> m_costs;
         std::int32_t m_zeroCostCount{0};
         std::int32_t m_maxCost{0};
+        std::size_t m_rowWordCount{0};
+        std::vector<std::uint8_t> m_enterableDirections;
+        std::vector<std::uint64_t> m_openTileWords;
+        std::size_t m_directionalTiles{0};
+        std::size_t m_otherNegativeEntries{0};
+        std::size_t m_passableEntries{0};
+        unsigned __int128 m_entryCostSum{0};
+        unsigned __int128 m_entryCostSquareSum{0};
     };
 
     std::vector<std::int32_t> computeForwardDistances(const MobilityCostGrid & grid, TilePoint origin);
+
+    // Hop-count helpers require a positive uniformStepCost() on the input grid.
+    std::vector<std::int32_t> computeUniformForwardSteps(const MobilityCostGrid & grid, TilePoint origin);
+    std::vector<std::int32_t> computeUniformReverseSteps(const MobilityCostGrid & grid, std::span<const TilePoint> targets,
+                                                        std::int32_t minRange, std::int32_t maxRange);
+
+    std::vector<std::int32_t> seedReverseMobilityTargets(
+        const MobilityCostGrid & grid, std::span<const TilePoint> targets,
+        std::int32_t minRange, std::int32_t maxRange, std::span<std::int32_t> distances);
 
     std::vector<std::int32_t> computeReverseDistances(const MobilityCostGrid & grid,
                                                       std::span<const TilePoint> targets,
