@@ -105,10 +105,39 @@ namespace Coordinator
             }
         }
 
+        void indexDisplacementOccupants(
+            const MasterAssignmentProblem & problem, std::span<const int> baseTeam,
+            std::vector<DisplacementTileOccupant> & index)
+        {
+            index.clear();
+            index.reserve(problem.actors().size());
+            for (const auto & actor : problem.actors())
+            {
+                const int slot = actor.canonicalSlot;
+                if (slot < 0 || static_cast<std::size_t>(slot) >= baseTeam.size())
+                    continue;
+                const int choice = baseTeam[static_cast<std::size_t>(slot)];
+                if (choice < 0 || static_cast<std::size_t>(choice) >= actor.candidates.size())
+                    continue;
+                const auto & candidate = actor.candidates[static_cast<std::size_t>(choice)];
+                if (isTransportLoadBundle(candidate.source.bundle))
+                    continue;
+                const auto recordTile = [&](TilePoint tile) {
+                    index.push_back({{tile.x, tile.y}, slot});
+                };
+                recordTile(candidate.destination);
+                if (isMultiOrSingleUnloadBundle(candidate.source.bundle))
+                    forEachUnloadTile(candidate, recordTile);
+            }
+            // Preserve the original actor order among holders of the same tile.
+            std::ranges::stable_sort(index, {}, &DisplacementTileOccupant::coordinates);
+        }
+
         void inspectDisplacementTileOcc(
-            UnifiedSearchContext & ctx,
-            const std::vector<int> & outTeam,
-            const std::vector<std::uint8_t> & locked,
+            const UnifiedSearchContext & ctx,
+            std::span<const int> trialTeam,
+            const std::vector<DisplacementTileOccupant> * index,
+            std::span<const std::uint8_t> locked,
             std::span<const TilePoint> ancestorVacated,
             int skipSlot,
             TilePoint checkT,
@@ -116,17 +145,35 @@ namespace Coordinator
             TilePoint & vTile,
             bool & multiOccConflict)
         {
-            const int occ = ctx.occupantSlotInTeam(outTeam, checkT, skipSlot, locked);
-            if (occ < 0 || tileInVec(ancestorVacated, checkT))
-            {
+            if (tileInVec(ancestorVacated, checkT))
                 return;
+            int slot = NO_REPLY_PASS_ACTOR;
+            if (index == nullptr)
+            {
+                slot = ctx.occupantSlotInTeam(trialTeam, checkT, skipSlot, locked);
             }
+            else
+            {
+                const auto coordinates = std::pair{checkT.x, checkT.y};
+                auto occupant = std::ranges::lower_bound(*index, coordinates, {}, &DisplacementTileOccupant::coordinates);
+                for (; occupant != index->end() && occupant->coordinates == coordinates; ++occupant)
+                {
+                    const auto slotIndex = static_cast<std::size_t>(occupant->slot);
+                    if (occupant->slot != skipSlot && (slotIndex >= locked.size() || locked[slotIndex] == 0))
+                    {
+                        slot = occupant->slot;
+                        break;
+                    }
+                }
+            }
+            if (slot < 0)
+                return;
             if (nextV < 0)
             {
-                nextV = occ;
+                nextV = slot;
                 vTile = checkT;
             }
-            else if (nextV != occ)
+            else if (nextV != slot)
             {
                 multiOccConflict = true;
             }
@@ -765,6 +812,19 @@ namespace Coordinator
             }
         }
 
+        const std::vector<DisplacementTileOccupant> * occupiedTiles = nullptr;
+        if (!displacedSlots.empty() && &baseTeam == &out.bestTeam)
+        {
+            // Outgoing choices change only when a slot becomes locked. Occupancy
+            // queries ignore locked slots, so the base index remains authoritative.
+            if (displacementOccupancyVersion != bestTeamVersion)
+            {
+                indexDisplacementOccupants(problem, baseTeam, displacementOccupants);
+                displacementOccupancyVersion = bestTeamVersion;
+            }
+            occupiedTiles = &displacementOccupants;
+        }
+
         for (const int startSlot : displacedSlots)
         {
             if (locked[static_cast<std::size_t>(startSlot)] != 0)
@@ -858,7 +918,7 @@ namespace Coordinator
                         TilePoint vTile = INVALID_TILE;
                         bool multiOccConflict = false;
                         inspectDisplacementTileOcc(
-                            *const_cast<UnifiedSearchContext *>(this), outTeam, locked, ancestorVacated,
+                            *this, outTeam, occupiedTiles, locked, ancestorVacated,
                             u, c.destination, nextV, vTile, multiOccConflict);
                         if (isUnload)
                         {
@@ -873,7 +933,7 @@ namespace Coordinator
                                     return;
                                 }
                                 inspectDisplacementTileOcc(
-                                    *const_cast<UnifiedSearchContext *>(this), outTeam, locked, ancestorVacated,
+                                    *this, outTeam, occupiedTiles, locked, ancestorVacated,
                                     u, uTile, nextV, vTile, multiOccConflict);
                             });
                         }

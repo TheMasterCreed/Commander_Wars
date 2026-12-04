@@ -225,6 +225,12 @@ namespace Coordinator
         bool breakthroughDepsMet(int skipSlot, const MasterCandidate & c) const;
     };
 
+    struct DisplacementTileOccupant
+    {
+        std::pair<std::int32_t, std::int32_t> coordinates;
+        int slot;
+    };
+
     using CaptureRankTuple = std::tuple<int, int, int, int, int, qint32, int, MilliFunds>;
     using VacateRankKey = std::tuple<int, int, int, int, int, int, int, int>;
     using PosRankTuple = std::tuple<int, int, int, int, int>;
@@ -365,6 +371,8 @@ namespace Coordinator
         std::vector<int> order;
         std::vector<SlotPrioKey> prioBySlot;
         std::uint64_t bestTeamVersion{1};
+        mutable std::uint64_t displacementOccupancyVersion{0};
+        mutable std::vector<DisplacementTileOccupant> displacementOccupants;
         std::uint64_t lastDescentVersion{0};
         std::uint64_t lastVacateVersion{0};
         std::uint64_t lastCoupledVersion{0};
