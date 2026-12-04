@@ -1053,9 +1053,15 @@ namespace Coordinator
             // Capture requires the destination to be vacant. F0/E0 casualties are absent from this snapshot.
             if (unavailableStop(cell, target))
                 return UNIFIED_UNREACHABLE_COST;
-            if (self.gridMinStepCost(capper.grid) >= 1 &&
-                static_cast<std::int64_t>(manhattanDistance(from, target)) >
-                    static_cast<std::int64_t>(capper.move) * turnWindow)
+            const int minimumStep = self.gridMinStepCost(capper.grid);
+            const bool hasStepFloor = minimumStep > 0 && terrain.width() == self.m_local.width &&
+                terrain.height() == self.m_local.height;
+            const int maxStepsPerTurn = hasStepFloor ? capper.move / minimumStep : capper.move;
+            const auto outsideTurnReach = [&](TilePoint tile, int turns) {
+                return static_cast<std::int64_t>(manhattanDistance(from, tile)) >
+                    static_cast<std::int64_t>(maxStepsPerTurn) * turns;
+            };
+            if (minimumStep > 0 && outsideTurnReach(target, turnWindow))
                 return UNIFIED_UNREACHABLE_COST;
             const auto targetIt = fields.targetIndexByCell.find(cell);
             Q_ASSERT(targetIt != fields.targetIndexByCell.end());
@@ -1091,6 +1097,7 @@ namespace Coordinator
                     for (const TilePoint tile : fields.targets)
                     {
                         if (terrain.onGrid(tile.x, tile.y) &&
+                            (!hasStepFloor || fieldWindow == UNBOUNDED_ACTIVATIONS || !outsideTurnReach(tile, fieldWindow)) &&
                             !unavailableStop(StrategicTravelFields::cellOf(tile, self.m_local.width), tile) &&
                             (tile == from || UnifiedTeamEvaluator::tileEnterable(terrain, tile)))
                             readTiles.push_back(tile);
