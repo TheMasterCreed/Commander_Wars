@@ -3011,15 +3011,24 @@ namespace Coordinator
                 stopBuf[ei] = st;
             }
         }
-        if (isIndirect && stKey < snap.indirectZoneTargets.size() && !snap.indirectZoneTargets[stKey].empty())
+        const auto zoneArrivalTurn = [&](const FastCache::IndirectZoneEntry & zone) {
+            const auto moveTurn = indirectProtectedByScreen ? zone.bestTurnsScreened : zone.bestTurnsUnscreened;
+            if (moveTurn >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                return horizon;
+            const auto arrival = static_cast<std::int64_t>(spawnTurn) + 1 + moveTurn + 1;
+            return arrival < horizon ? static_cast<std::int32_t>(arrival) : horizon;
+        };
+        if (isIndirect && stKey < snap.indirectZoneTargets.size())
         {
-            for (const auto & zt : snap.indirectZoneTargets[stKey])
+            for (const auto & zone : snap.indirectZoneTargets[stKey])
             {
-                const std::int32_t claimT = (zt.propIdx >= 0 &&
-                    static_cast<std::size_t>(zt.propIdx) < state.claimedTurns.size())
-                    ? state.claimedTurns[static_cast<std::size_t>(zt.propIdx)]
-                    : horizon;
-                stopBuf.push_back(std::clamp<std::int32_t>(claimT, 0, horizon));
+                const auto earliest = zoneArrivalTurn(zone);
+                if (zone.propIdx < 0 || earliest >= horizon)
+                    continue;
+                const auto property = static_cast<std::size_t>(zone.propIdx);
+                const auto claim = property < state.claimedTurns.size() ? state.claimedTurns[property] : horizon;
+                // Both denial checks compare the claim against a turn in [earliest, horizon).
+                stopBuf.push_back(std::clamp(claim, earliest - 1, horizon - 1));
             }
         }
         combatView.coverageBits = covBits;
@@ -3609,11 +3618,7 @@ namespace Coordinator
                 const double postCombatHpFrac = curHp > 0.0 ? (curHp / UNIFIED_PROD_FULL_HP) : 0.0;
                 for (const auto & zt : snap.indirectZoneTargets[stKey])
                 {
-                    const std::int32_t moveT =
-                        indirectProtectedByScreen ? zt.bestTurnsScreened : zt.bestTurnsUnscreened;
-                    if (moveT >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                        continue;
-                    const std::int32_t zoneTurn = spawnTurn + 1 + moveT + 1;
+                    const auto zoneTurn = zoneArrivalTurn(zt);
                     if (zoneTurn >= horizon)
                         continue;
                     if (zt.propIdx >= 0 && static_cast<std::size_t>(zt.propIdx) < state.claimedTurns.size() &&
