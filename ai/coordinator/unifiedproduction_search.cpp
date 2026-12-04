@@ -27,10 +27,18 @@ namespace Coordinator
                                     std::int32_t horizon, std::int32_t wave, std::size_t property,
                                     std::int32_t claim) noexcept
         {
-            // Indirect denial can arrive before the cheapest capper.
-            if (fast.indirectZoneClaimProps.test(property))
-                return claim;
-            return clampCarryoverPropClaim(fast, snap, horizon, wave, wave + 1, property, claim);
+            const auto captureClaim = clampCarryoverPropClaim(fast, snap, horizon, wave, wave + 1, property, claim);
+            if (property >= fast.indirectZoneMinMoveByProp.size())
+                return captureClaim;
+            const auto moveTurn = fast.indirectZoneMinMoveByProp[property];
+            if (moveTurn >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                return captureClaim;
+            const auto zoneArrival = static_cast<std::int64_t>(wave) + 1 + moveTurn + 1;
+            if (zoneArrival >= horizon)
+                return captureClaim;
+            // A claim before the earliest zone arrival prevents every indirect denial.
+            const auto zoneClaim = std::max(claim, static_cast<std::int32_t>(zoneArrival) - 1);
+            return std::min(captureClaim, zoneClaim);
         }
 
         constexpr std::size_t PROD_EXACT_CACHE_MAX_ENTRIES = 8192;

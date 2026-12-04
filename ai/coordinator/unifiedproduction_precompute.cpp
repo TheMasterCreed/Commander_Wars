@@ -1538,7 +1538,12 @@ namespace Coordinator
                                 zoneList.push_back({stake, neutralInc, bestScreened, bestUnscreened,
                                                     rt.occupyingEnemies, rt.propIdx});
                                 if (rt.propIdx >= 0)
-                                    fast->indirectZoneClaimProps.set(static_cast<std::size_t>(rt.propIdx));
+                                {
+                                    if (fast->indirectZoneMinMoveByProp.empty())
+                                        fast->indirectZoneMinMoveByProp.resize(propCount, UNIFIED_PROD_UNREACHABLE_TURNS);
+                                    auto & earliestMove = fast->indirectZoneMinMoveByProp[static_cast<std::size_t>(rt.propIdx)];
+                                    earliestMove = std::min({earliestMove, bestScreened, bestUnscreened});
+                                }
                             }
                         }
                     }
@@ -1547,7 +1552,7 @@ namespace Coordinator
         }
 
         fast->futureMemoClaimProps = FastCache::buildFutureMemoClaimProps(
-            fast->activeCapperProps, m_input.properties, fast->indirectZoneClaimProps);
+            fast->activeCapperProps, m_input.properties, fast->indirectZoneMinMoveByProp);
 
         // Precompute static own-site capper walk-floor base (offset by spawnTurn inside evaluateTransportGain).
         fast->ownSiteCapperWalkFloorBase.assign(propCount, UNIFIED_PROD_UNREACHABLE_TURNS);

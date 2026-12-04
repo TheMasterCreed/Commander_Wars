@@ -600,7 +600,7 @@ namespace Coordinator
 
     std::vector<int> UnifiedProductionModel::FastCache::buildFutureMemoClaimProps(
         std::span<const int> activeCapperProps, std::span<const ProductionCapturableProperty> properties,
-        const DynamicBitMask & indirectZoneClaimProps)
+        std::span<const std::int32_t> indirectZoneMinMoveByProp)
     {
         std::vector<int> projected;
         projected.reserve(activeCapperProps.size());
@@ -613,7 +613,9 @@ namespace Coordinator
                 ++active;
             // An existing claim can affect scheduled income or indirect zone
             // value even when the property is blocked for a new capture.
-            if (isActive || properties[p].income > 0 || indirectZoneClaimProps.test(p))
+            const bool hasZone = p < indirectZoneMinMoveByProp.size() &&
+                indirectZoneMinMoveByProp[p] < UNIFIED_PROD_UNREACHABLE_TURNS;
+            if (isActive || properties[p].income > 0 || hasZone)
                 projected.push_back(index);
         }
         return projected;
@@ -673,9 +675,9 @@ namespace Coordinator
         fast->enemyDefendsProp = m_fast->enemyDefendsProp;
         fast->enemyContestsNeutralProp = m_fast->enemyContestsNeutralProp;
         fast->activeCapperProps = m_fast->activeCapperProps;
-        fast->indirectZoneClaimProps = m_fast->indirectZoneClaimProps;
+        fast->indirectZoneMinMoveByProp = m_fast->indirectZoneMinMoveByProp;
         fast->futureMemoClaimProps = FastCache::buildFutureMemoClaimProps(
-            fast->activeCapperProps, out.m_input.properties, fast->indirectZoneClaimProps);
+            fast->activeCapperProps, out.m_input.properties, fast->indirectZoneMinMoveByProp);
         fast->siteMinDirectVehicleCost = m_fast->siteMinDirectVehicleCost;
         fast->siteMinBuildableCost = m_fast->siteMinBuildableCost;
         fast->siteMaxBuildableCost = m_fast->siteMaxBuildableCost;
@@ -766,7 +768,7 @@ namespace Coordinator
         fast->enemyContestsNeutralProp = m_fast->enemyContestsNeutralProp;
         fast->activeCapperProps = m_fast->activeCapperProps;
         fast->futureMemoClaimProps = m_fast->futureMemoClaimProps;
-        fast->indirectZoneClaimProps = m_fast->indirectZoneClaimProps;
+        fast->indirectZoneMinMoveByProp = m_fast->indirectZoneMinMoveByProp;
         fast->siteMinDirectVehicleCost = m_fast->siteMinDirectVehicleCost;
         fast->siteMinBuildableCost = m_fast->siteMinBuildableCost;
         fast->siteMaxBuildableCost = m_fast->siteMaxBuildableCost;
