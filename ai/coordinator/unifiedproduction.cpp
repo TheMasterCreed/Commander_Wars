@@ -533,12 +533,11 @@ namespace Coordinator
         ent.key.effDirectVehicles = view.effDirectVehicles;
         ent.key.effIndirectCap = view.effIndirectCap;
         ent.key.effIndirectCount = view.effIndirectCount;
-        ent.key.effAntiAirRank = view.effAntiAirRank;
         ent.key.effAntiSubRank = view.effAntiSubRank;
         ent.key.effGroundAntiFlakRank = view.effGroundAntiFlakRank;
         ent.key.effStealthAntiSubRank = view.effStealthAntiSubRank;
         ent.key.effFrontBoughtCap = view.effFrontBoughtCap;
-        ent.key.effAntiAirCapital = view.effAntiAirCapital;
+        ent.key.effAntiAirState = view.effAntiAirState;
         ent.key.effDomainFrontSlots = view.effDomainFrontSlots;
         ent.key.effNavalState = view.effNavalState;
         ent.key.covSpan = appendToArena(combatCovArena, view.coverageBits);

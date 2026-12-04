@@ -402,12 +402,11 @@ namespace Coordinator
             std::int32_t effDirectVehicles{0};
             std::int32_t effIndirectCap{0};
             std::int32_t effIndirectCount{0};
-            std::int32_t effAntiAirRank{0};
             std::int32_t effAntiSubRank{0};
             std::int32_t effGroundAntiFlakRank{0};
             std::int32_t effStealthAntiSubRank{0};
             MilliFunds effFrontBoughtCap{0};
-            MilliFunds effAntiAirCapital{0};
+            MilliFunds effAntiAirState{0};
             std::int32_t effDomainFrontSlots{0};
             UnifiedProductionModel::NavalState effNavalState;
             ArenaSpan covSpan;
@@ -427,12 +426,11 @@ namespace Coordinator
             std::int32_t effDirectVehicles{0};
             std::int32_t effIndirectCap{0};
             std::int32_t effIndirectCount{0};
-            std::int32_t effAntiAirRank{0};
             std::int32_t effAntiSubRank{0};
             std::int32_t effGroundAntiFlakRank{0};
             std::int32_t effStealthAntiSubRank{0};
             MilliFunds effFrontBoughtCap{0};
-            MilliFunds effAntiAirCapital{0};
+            MilliFunds effAntiAirState{0};
             std::int32_t effDomainFrontSlots{0};
             UnifiedProductionModel::NavalState effNavalState;
             std::span<const std::uint64_t> coverageBits;
@@ -475,12 +473,11 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.effDirectVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCap));
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.effAntiAirRank));
                 prodHashCombine(h, static_cast<std::size_t>(k.effAntiSubRank));
                 prodHashCombine(h, static_cast<std::size_t>(k.effGroundAntiFlakRank));
                 prodHashCombine(h, static_cast<std::size_t>(k.effStealthAntiSubRank));
                 prodHashCombine(h, static_cast<std::size_t>(k.effFrontBoughtCap));
-                prodHashCombine(h, static_cast<std::size_t>(k.effAntiAirCapital));
+                prodHashCombine(h, static_cast<std::size_t>(k.effAntiAirState));
                 prodHashCombine(h, static_cast<std::size_t>(k.effDomainFrontSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.effNavalState.directCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.effNavalState.directCount));
@@ -529,12 +526,11 @@ namespace Coordinator
                     a.effDirectVehicles == b.effDirectVehicles &&
                     a.effIndirectCap == b.effIndirectCap &&
                     a.effIndirectCount == b.effIndirectCount &&
-                    a.effAntiAirRank == b.effAntiAirRank &&
                     a.effAntiSubRank == b.effAntiSubRank &&
                     a.effGroundAntiFlakRank == b.effGroundAntiFlakRank &&
                     a.effStealthAntiSubRank == b.effStealthAntiSubRank &&
                     a.effFrontBoughtCap == b.effFrontBoughtCap &&
-                    a.effAntiAirCapital == b.effAntiAirCapital &&
+                    a.effAntiAirState == b.effAntiAirState &&
                     a.effDomainFrontSlots == b.effDomainFrontSlots &&
                     a.effNavalState == b.effNavalState &&
                     spanEqual<std::uint64_t>(covOf(a), covOf(b)) &&
@@ -1262,6 +1258,7 @@ namespace Coordinator
             std::vector<std::size_t> stopRelevantEnemies;
             DynamicBitMask covRelevantMask;
             std::int32_t maxFrontSlots{1};
+            std::vector<MilliFunds> factoryAntiAirThresholds;
             bool hasAirAaFactoryCounter{false};
             bool hasSubAntiSubFactoryCounter{false};
             bool hasGroundAntiFlakFactoryCounter{false};

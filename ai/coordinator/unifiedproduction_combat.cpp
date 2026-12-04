@@ -422,6 +422,18 @@ namespace Coordinator
             }
             if (stKey < sc.siteTmplCombatMeta.size())
             {
+                auto & thresholds = sc.siteTmplCombatMeta[stKey].factoryAntiAirThresholds;
+                thresholds.clear();
+                if (hasAa)
+                {
+                    for (const auto & entry : entries)
+                    {
+                        if (entry.airAaThreshold >= 0)
+                            thresholds.push_back(entry.airAaThreshold);
+                    }
+                    std::ranges::sort(thresholds);
+                    thresholds.erase(std::ranges::unique(thresholds).begin(), thresholds.end());
+                }
                 sc.siteTmplCombatMeta[stKey].hasAirAaFactoryCounter = hasAa;
                 sc.siteTmplCombatMeta[stKey].hasSubAntiSubFactoryCounter = hasSub;
                 sc.siteTmplCombatMeta[stKey].hasGroundAntiFlakFactoryCounter = hasGroundAntiFlak;
@@ -2801,23 +2813,12 @@ namespace Coordinator
             }
         }
 
-        std::int32_t effAntiAirRank = 0;
         std::int32_t effAntiSubRank = 0;
         std::int32_t effGroundAntiFlakRank = 0;
         std::int32_t effStealthAntiSubRank = 0;
         if (stKey < sc.factoryCounters.size())
         {
             const auto & fcs = sc.factoryCounters[stKey];
-            if (meta.hasAirAaFactoryCounter && m_input.enemyAirCapital > 0 && !isAirTmpl)
-            {
-                for (const auto & fc : fcs)
-                {
-                    if (1 + fc.sReachTurns >= horizon)
-                        continue;
-                    if (fc.airAaThreshold >= 0 && friendlyAntiAirCapital >= fc.airAaThreshold)
-                        ++effAntiAirRank;
-                }
-            }
             if (meta.hasSubAntiSubFactoryCounter && m_input.enemySubCapital > 0)
             {
                 for (const auto & fc : fcs)
@@ -2890,11 +2891,14 @@ namespace Coordinator
             ? groundAhead : 0;
         combatView.effIndirectCap = (isIndirect && !isAirTmpl) ? indirectTargetCap : 0;
         combatView.effIndirectCount = isIndirect ? domainIndirectCount : 0;
-        combatView.effAntiAirRank = effAntiAirRank;
         combatView.effAntiSubRank = effAntiSubRank;
         combatView.effGroundAntiFlakRank = effGroundAntiFlakRank;
         combatView.effStealthAntiSubRank = effStealthAntiSubRank;
-        combatView.effAntiAirCapital = friendlyAntiAirCapital;
+        // Without boarding, anti-air capital only changes which static factory
+        // thresholds are met. Boarding can uncover additional counters at runtime.
+        const auto & aaThresholds = meta.factoryAntiAirThresholds;
+        combatView.effAntiAirState = canUseCombatBoard ? friendlyAntiAirCapital :
+            static_cast<MilliFunds>(std::ranges::upper_bound(aaThresholds, friendlyAntiAirCapital) - aaThresholds.begin());
         combatView.effDomainFrontSlots = domainFrontSlots;
         combatView.effNavalState = effNaval;
         const bool siteHasOvermatch = static_cast<std::size_t>(siteIdx) < snap.siteHasOvermatchFront.size() &&

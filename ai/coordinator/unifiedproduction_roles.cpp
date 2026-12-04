@@ -2947,8 +2947,9 @@ namespace Coordinator
                 const bool isIndirect = !tmpl.canMoveAndFire && tmpl.maxRange > 1;
                 const bool isGroundDirect = tmpl.canMoveAndFire && tmpl.minRange == 1 && !isNaval &&
                     ProdInternal::isGroundDomainUnit(tmpl.unitType, tmpl.bypassesGroundDefense);
-                const bool aaHit = dirty.aaChanged && meta.hasAirAaFactoryCounter &&
-                    m_input.enemyAirCapital > 0 && !ProdInternal::isAirUnitType(tmpl.unitType, tmpl.bypassesGroundDefense);
+                const bool aaHit = dirty.aaChanged && m_input.enemyAirCapital > 0 &&
+                    !ProdInternal::isAirUnitType(tmpl.unitType, tmpl.bypassesGroundDefense) &&
+                    (meta.hasAirAaFactoryCounter || (hasBoardLegs && combatBoardMask.any()));
                 const bool antiSubHit = dirty.navalChanged && meta.hasSubAntiSubFactoryCounter &&
                     m_input.enemySubCapital > 0;
                 const bool groundAntiFlakHit = dirty.directCapChanged && meta.hasGroundAntiFlakFactoryCounter &&
