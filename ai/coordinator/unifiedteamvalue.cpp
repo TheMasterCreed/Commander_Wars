@@ -2086,23 +2086,43 @@ namespace Coordinator
                     const std::uint64_t allMask = m_static->friendlyFactories.size() == OPEN_SITE_PREWARM_BITS
                         ? ~std::uint64_t{0}
                         : ((std::uint64_t{1} << m_static->friendlyFactories.size()) - 1ULL);
+                    const auto factoryBitAt = [&](TilePoint tile) -> std::uint64_t {
+                        if (tile.x < 0 || tile.x >= m_local.width || tile.y < 0 || tile.y >= m_local.height)
+                            return 0;
+                        const std::size_t cell = static_cast<std::size_t>(tile.y) * static_cast<std::size_t>(m_local.width) +
+                            static_cast<std::size_t>(tile.x);
+                        const auto & factoryByCell = m_static->friendlyFactoryIdxByCell;
+                        const auto site = cell < factoryByCell.size() ? factoryByCell[cell] : -1;
+                        return site < 0 ? 0 : std::uint64_t{1} << static_cast<std::size_t>(site);
+                    };
+                    std::uint64_t possibleOccupancy = 0;
                     std::uint64_t fixedOccMask = 0;
                     for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
                     {
-                        if (m_static->isOwnActorKi[ki] != 0)
+                        const auto & pawn = m_local.units[ki];
+                        if (!pawn.present)
                             continue;
-                        const auto & up = m_local.units[ki];
-                        if (!up.present || up.enemy || up.tile.x < 0 || up.tile.x >= m_local.width ||
-                            up.tile.y < 0 || up.tile.y >= m_local.height)
+                        const auto bit = factoryBitAt(pawn.tile);
+                        possibleOccupancy |= bit;
+                        if (!pawn.enemy && m_static->isOwnActorKi[ki] == 0)
+                            fixedOccMask |= bit;
+                    }
+                    // Before reply, positions can only come from the existing units,
+                    // selected destinations, or transported units' unload tiles.
+                    for (const auto & actor : m_problem.actors())
+                    {
+                        for (const auto & candidate : actor.candidates)
                         {
-                            continue;
+                            possibleOccupancy |= factoryBitAt(candidate.destination);
+                            for (const auto & component : candidate.source.bundle.components)
+                            {
+                                if (component.kind == ComponentKind::Service &&
+                                    component.service.serviceKind == ServiceActionKind::Unload)
+                                    possibleOccupancy |= factoryBitAt(component.service.unloadTile);
+                            }
                         }
-                        const std::size_t cIdx = static_cast<std::size_t>(up.tile.y) * static_cast<std::size_t>(m_local.width) +
-                            static_cast<std::size_t>(up.tile.x);
-                        const std::int32_t fi = cIdx < m_static->friendlyFactoryIdxByCell.size()
-                            ? m_static->friendlyFactoryIdxByCell[cIdx] : -1;
-                        if (fi >= 0)
-                            fixedOccMask |= (std::uint64_t{1} << static_cast<std::size_t>(fi));
+                        if (possibleOccupancy == allMask)
+                            break;
                     }
                     const std::uint64_t baseMask = allMask & ~fixedOccMask;
                     if (baseMask != 0ULL && m_work > 0)
@@ -2115,7 +2135,7 @@ namespace Coordinator
                         {
                             const std::uint64_t bit = std::uint64_t{1} << i;
                             const std::uint64_t subMask = baseMask & ~bit;
-                            if ((baseMask & bit) == 0ULL || subMask == 0ULL)
+                            if ((baseMask & possibleOccupancy & bit) == 0ULL || subMask == 0ULL)
                                 continue;
                             const FastCache::OpenSiteCacheKey subKey{subMask, spendable, false};
                             if (m_fast->openSiteValueCache.contains(subKey))
