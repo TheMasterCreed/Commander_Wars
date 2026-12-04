@@ -25,7 +25,6 @@ namespace Coordinator
 
         constexpr std::size_t PROD_EXACT_CACHE_MAX_ENTRIES = 8192;
         constexpr std::int32_t MIN_HORIZON_FOR_WAVE2_SPAWN = 3;
-        constexpr std::int32_t MIN_HORIZON_FOR_WAVE2_BANK_UNLOCK = 4;
         constexpr std::int64_t UNBOUNDED_PROD_WORK_BUDGET = std::numeric_limits<std::int64_t>::max() / 4;
         constexpr std::uint64_t ZOBRIST_MIX_C1 = 0xbf58476d1ce4e5b9ULL;
         constexpr std::uint64_t ZOBRIST_MIX_C2 = 0x94d049bb133111ebULL;
@@ -1221,6 +1220,20 @@ namespace Coordinator
             return hullToSlopeSegments(hull);
         }
 
+        bool carryBankMayUnlock(const ProductionModelInput & input, std::int32_t firstWave,
+                                MilliFunds maxBuildableCost) noexcept
+        {
+            if (maxBuildableCost <= 0 || static_cast<std::int64_t>(firstWave) + 1 >= static_cast<std::int64_t>(input.horizonTurns) - 1)
+                return false;
+            const auto minimumIncome = [&](std::int32_t wave) -> __int128 {
+                const MilliFunds repair = wave == 2 ? input.wave2RepairBill : 0;
+                return std::max<__int128>(0, static_cast<__int128>(input.nextTurnIncome) - repair);
+            };
+            // Property claims only add income. A banking plan stops before testing
+            // an unlock once the income-only bank reaches the existing stop threshold.
+            return minimumIncome(firstWave) + minimumIncome(firstWave + 1) < maxBuildableCost;
+        }
+
         std::vector<LpSlopeSeg> dropLeadingSlopeCapacity(
             std::span<const LpSlopeSeg> segs, MilliFunds leadBudget, MilliFunds & baseCeilingOut)
         {
@@ -1541,7 +1554,7 @@ namespace Coordinator
                         carryFutureTail = replicateSlopeSegmentsUpToBudget(
                             nextSlopes, remWaves, ctx.emptyOut.remainingFunds);
                         const MilliFunds maxSingleCost = fastPtr != nullptr ? fastPtr->maxOwnBuildableCost : 0;
-                        if (nextW + 1 < input.horizonTurns - 1 && maxSingleCost > 0)
+                        if (carryBankMayUnlock(input, nextW, maxSingleCost))
                         {
                             hasCarryUnlock = true;
                             carryUnlockTail = dropLeadingSlopeCapacity(nextSlopes, maxSingleCost, carryUnlockBase);
@@ -3731,7 +3744,7 @@ namespace Coordinator
             }
             localCarryTailBound = replicateSlopeSegmentsUpToBudget(nextSlopes, remWaves, budget);
             const MilliFunds maxSingleCost = m_fast ? m_fast->maxOwnBuildableCost : 0;
-            if (nextW + 1 < m_input.horizonTurns - 1 && maxSingleCost > 0)
+            if (carryBankMayUnlock(m_input, nextW, maxSingleCost))
             {
                 hasCarryUnlock = true;
                 carryUnlockTail = dropLeadingSlopeCapacity(nextSlopes, maxSingleCost, carryUnlockBase);
@@ -4119,7 +4132,7 @@ namespace Coordinator
         }
         MilliFunds bestValue = seqValue;
 
-        if (nextWave + 1 < m_input.horizonTurns - 1 && m_fast && m_fast->maxOwnBuildableCost > 0)
+        if (m_fast && carryBankMayUnlock(m_input, nextWave, m_fast->maxOwnBuildableCost))
         {
             const MilliFunds initRepair = (nextWave == 2) ? m_input.wave2RepairBill : 0;
             const MilliFunds initIncome = std::max<MilliFunds>(0, scheduledIncomeForWave(nextWave, postWave.claims) - initRepair);
@@ -4720,7 +4733,7 @@ namespace Coordinator
                             std::max<std::int32_t>(1, m_input.horizonTurns - MIN_HORIZON_FOR_WAVE2_SPAWN),
                             maxW1Spend);
                         seqFutureMerged = mergeTwoSlopeLists(optWave1Slopes, repWave2);
-                        if (m_input.horizonTurns > MIN_HORIZON_FOR_WAVE2_BANK_UNLOCK && maxSingleTmplCost > 0)
+                        if (carryBankMayUnlock(m_input, 2, maxSingleTmplCost))
                         {
                             boundTableStorage.hasUnlockBranch = true;
                             const auto unlockMerged = mergeTwoSlopeLists(optWave1Slopes, optWave2Slopes);
