@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace Coordinator
 {
@@ -65,73 +66,6 @@ namespace Coordinator
             return best;
         }
 
-        void collectDialReachableUnoccupied(
-            const MobilityCostGrid & grid, int width, int height,
-            TilePoint origin, int moveBudget, bool ignoresCollision,
-            std::uint32_t oppGen, const std::vector<std::uint32_t> & oppGenGrid,
-            std::uint32_t sameGen, const std::vector<std::uint32_t> & sameGenGrid,
-            int maxFiniteCost, std::vector<TilePoint> & out)
-        {
-            out.clear();
-            if (moveBudget <= 0 || width <= 0 || height <= 0 || !grid.onGrid(origin.x, origin.y))
-                return;
-            const std::size_t cellCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-            std::vector<int> bestCost(cellCount, moveBudget + 1);
-            const std::size_t bucketCount = static_cast<std::size_t>(std::clamp(maxFiniteCost, 1, moveBudget)) + 1;
-            std::vector<std::vector<std::size_t>> buckets(bucketCount);
-            const std::size_t startIdx = static_cast<std::size_t>(origin.y) * static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(origin.x);
-            bestCost[startIdx] = 0;
-            buckets[0].push_back(startIdx);
-            std::size_t remaining = 1;
-            int curD = 0;
-            while (remaining > 0 && curD <= moveBudget)
-            {
-                while (curD <= moveBudget && buckets[static_cast<std::size_t>(curD) % bucketCount].empty())
-                    ++curD;
-                if (curD > moveBudget)
-                    break;
-                const std::size_t curB = static_cast<std::size_t>(curD) % bucketCount;
-                while (!buckets[curB].empty())
-                {
-                    const std::size_t curIdx = buckets[curB].back();
-                    buckets[curB].pop_back();
-                    --remaining;
-                    if (curD > bestCost[curIdx])
-                        continue;
-                    const int cx = static_cast<int>(curIdx % static_cast<std::size_t>(width));
-                    const int cy = static_cast<int>(curIdx / static_cast<std::size_t>(width));
-                    if (cx != origin.x || cy != origin.y)
-                    {
-                        if ((oppGen == 0 || oppGenGrid[curIdx] != oppGen) && (sameGen == 0 || sameGenGrid[curIdx] != sameGen))
-                            out.push_back({cx, cy});
-                    }
-                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                    {
-                        const StepVector sv = entryStep(dir);
-                        const int nx = cx + sv.dx;
-                        const int ny = cy + sv.dy;
-                        if (nx < 0 || nx >= width || ny < 0 || ny >= height || !grid.onGrid(nx, ny))
-                            continue;
-                        const std::size_t nIdx = static_cast<std::size_t>(ny) * static_cast<std::size_t>(width) +
-                            static_cast<std::size_t>(nx);
-                        if (!ignoresCollision && oppGen != 0 && oppGenGrid[nIdx] == oppGen)
-                            continue;
-                        const std::int32_t stepC = grid.cost(nx, ny, dir);
-                        if (stepC == IMPASSABLE_COST || stepC < 0)
-                            continue;
-                        const int nd = curD + stepC;
-                        if (nd <= moveBudget && nd < bestCost[nIdx])
-                        {
-                            bestCost[nIdx] = nd;
-                            buckets[static_cast<std::size_t>(nd) % bucketCount].push_back(nIdx);
-                            ++remaining;
-                        }
-                    }
-                }
-                ++curD;
-            }
-        }
     } // namespace
 
     void UnifiedTeamEvaluator::precomputeForwardEnemies(StaticCache & cache, bool forEnemy)
@@ -229,6 +163,90 @@ namespace Coordinator
 
     struct ForwardCombatHelper
     {
+        static void collectDialReachableUnoccupied(
+            const UnifiedTeamEvaluator & self, const MobilityCostGrid & grid,
+            TilePoint origin, int moveBudget, bool ignoresCollision,
+            std::uint32_t oppGen, const std::vector<std::uint32_t> & oppGenGrid,
+            std::uint32_t sameGen, const std::vector<std::uint32_t> & sameGenGrid,
+            int maxFiniteCost, std::vector<TilePoint> & out)
+        {
+            out.clear();
+            const int width = self.m_local.width;
+            const int height = self.m_local.height;
+            if (moveBudget <= 0 || width <= 0 || height <= 0 || !grid.onGrid(origin.x, origin.y))
+                return;
+            const std::uint32_t gen = self.nextBfsGen();
+            const std::size_t bucketCount = static_cast<std::size_t>(std::clamp(maxFiniteCost, 1, moveBudget)) + 1;
+            const std::size_t startIdx = static_cast<std::size_t>(origin.y) * static_cast<std::size_t>(width) +
+                static_cast<std::size_t>(origin.x);
+            self.m_bfsGen[startIdx] = gen;
+            self.m_bfsDist[startIdx] = 0;
+            const auto run = [&](auto & buckets) {
+                using Cell = typename std::remove_reference_t<decltype(buckets[0])>::value_type;
+                buckets[0].push_back(static_cast<Cell>(startIdx));
+                std::size_t remaining = 1;
+                int curD = 0;
+                while (remaining > 0)
+                {
+                    const std::size_t curB = static_cast<std::size_t>(curD) % bucketCount;
+                    while (!buckets[curB].empty())
+                    {
+                        const std::size_t curIdx = buckets[curB].back();
+                        buckets[curB].pop_back();
+                        --remaining;
+                        if (curD > self.m_bfsDist[curIdx])
+                            continue;
+                        const int cx = static_cast<int>(curIdx % static_cast<std::size_t>(width));
+                        const int cy = static_cast<int>(curIdx / static_cast<std::size_t>(width));
+                        if (cx != origin.x || cy != origin.y)
+                        {
+                            if ((oppGen == 0 || oppGenGrid[curIdx] != oppGen) && (sameGen == 0 || sameGenGrid[curIdx] != sameGen))
+                                out.push_back({cx, cy});
+                        }
+                        for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                        {
+                            const StepVector sv = entryStep(dir);
+                            const int nx = cx + sv.dx;
+                            const int ny = cy + sv.dy;
+                            if (nx < 0 || nx >= width || ny < 0 || ny >= height || !grid.onGrid(nx, ny))
+                                continue;
+                            const std::size_t nIdx = static_cast<std::size_t>(ny) * static_cast<std::size_t>(width) +
+                                static_cast<std::size_t>(nx);
+                            if (!ignoresCollision && oppGen != 0 && oppGenGrid[nIdx] == oppGen)
+                                continue;
+                            const std::int32_t stepC = grid.cost(nx, ny, dir);
+                            if (stepC < 0 || stepC > moveBudget - curD)
+                                continue;
+                            const int nd = curD + stepC;
+                            if (self.m_bfsGen[nIdx] != gen || nd < self.m_bfsDist[nIdx])
+                            {
+                                self.m_bfsGen[nIdx] = gen;
+                                self.m_bfsDist[nIdx] = nd;
+                                buckets[static_cast<std::size_t>(nd) % bucketCount].push_back(static_cast<Cell>(nIdx));
+                                ++remaining;
+                            }
+                        }
+                    }
+                    if (curD == moveBudget)
+                        break;
+                    ++curD;
+                }
+            };
+            if (self.m_fast && bucketCount <= self.m_fast->floodDialBuckets.size() &&
+                self.m_cellCount <= std::numeric_limits<std::uint32_t>::max())
+            {
+                auto & buckets = self.m_fast->floodDialBuckets;
+                for (std::size_t b = 0; b < bucketCount; ++b)
+                    buckets[b].clear();
+                run(buckets);
+            }
+            else
+            {
+                std::vector<std::vector<std::size_t>> buckets(bucketCount);
+                run(buckets);
+            }
+        }
+
         static int repairStepsAt(const UnifiedTeamEvaluator & self, int ki, TilePoint t)
         {
             if (!self.m_local.repairStepsOnTerrain)
@@ -442,9 +460,9 @@ namespace Coordinator
             const auto & grid = self.m_local.grids[static_cast<std::size_t>(tgt.grid)];
             const int maxStep = std::max(1, self.gridMaxFiniteCost(tgt.grid));
             std::vector<TilePoint> escTiles;
-            const std::vector<std::uint32_t> emptyOpp(self.m_cellCount, 0);
+            const std::vector<std::uint32_t> emptyOpp;
             collectDialReachableUnoccupied(
-                grid, self.m_local.width, self.m_local.height,
+                self, grid,
                 tgt.pos, tgt.move, tgt.ignoresCollision,
                 0, emptyOpp, defOccGen, defOccGrid, maxStep, escTiles);
             if (escTiles.empty())
@@ -1231,8 +1249,7 @@ namespace Coordinator
                 if (threateningU == nullptr)
                     continue;
                 collectDialReachableUnoccupied(
-                    self.m_local.grids[static_cast<std::size_t>(le.grid)],
-                    self.m_local.width, self.m_local.height,
+                    self, self.m_local.grids[static_cast<std::size_t>(le.grid)],
                     le.pos, le.move, le.ignoresCollision,
                     occOurGen, occOurGenGrid, occOppGen, occOppGenGrid,
                     self.gridMaxFiniteCost(le.grid), escapeTiles);
@@ -1322,8 +1339,7 @@ namespace Coordinator
             }
             std::vector<TilePoint> escTiles;
             collectDialReachableUnoccupied(
-                self.m_local.grids[static_cast<std::size_t>(effGrid)],
-                self.m_local.width, self.m_local.height,
+                self, self.m_local.grids[static_cast<std::size_t>(effGrid)],
                 pos, up.movement, up.ignoresCollision,
                 oppGen, self.m_occFriendlyGen,
                 pinnedSameGen, self.m_occEnemyGen,
