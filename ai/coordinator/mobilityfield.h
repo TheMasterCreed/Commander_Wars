@@ -320,9 +320,27 @@ namespace Coordinator
     class ActivationField
     {
     public:
+        struct Limits
+        {
+            // Empty occupancy represents unhindered travel.
+            std::span<const std::uint32_t> occupancy;
+            std::uint32_t generation{0};
+            std::int64_t * workLeft{nullptr};
+            // Legal pass-through tiles occupied by allies cannot be used as turn endpoints.
+            std::span<const std::uint32_t> occupiedStops;
+            std::uint32_t stopGeneration{0};
+            TilePoint moverSnapshotTile{INVALID_TILE};
+            // A collision bypass allows enemy transit while preserving the occupied endpoint rule.
+            std::span<const std::uint32_t> transitOnlyOpponents;
+        };
+
         // An empty read set settles at once, since nothing is read from the result.
         void build(const MobilityCostGrid & grid, const TilePoint & origin, std::int32_t movementPoints,
                    std::int32_t activationLimit, const std::vector<TilePoint> & readTiles);
+        // False marks an incomplete field whose labels must not be used as a quote.
+        bool build(const MobilityCostGrid & grid, const TilePoint & origin, std::int32_t movementPoints,
+                   std::int32_t activationLimit, std::span<const TilePoint> readTiles,
+                   const Limits & limits);
 
         // UNREACHABLE also covers a tile the activation limit cut off, which books the same exact zero.
         std::int32_t activations(std::int32_t x, std::int32_t y,
@@ -337,6 +355,10 @@ namespace Coordinator
         std::int64_t settledTiles(std::int32_t activationLimit) const;
 
     private:
+        bool buildWithOccupiedStops(const MobilityCostGrid & grid, std::int32_t movementPoints,
+                                    std::int32_t activationLimit, std::int32_t unsettledReadTiles,
+                                    const Limits & limits);
+
         struct ActivationLabel
         {
             std::int32_t boundaries;
@@ -432,6 +454,15 @@ namespace Coordinator
         std::int32_t m_width{0};
         std::int32_t m_height{0};
         TilePoint m_origin{INVALID_TILE};
+        struct StopDistance
+        {
+            std::uint64_t generation{0};
+            std::int32_t spent{0};
+        };
+        std::uint64_t m_stopGeneration{0};
+        std::vector<StopDistance> m_stopDistance;
+        std::vector<TilePoint> m_stopFrontier;
+        std::vector<TilePoint> m_nextStopFrontier;
         std::int64_t m_generation{0};
         std::vector<TileState> m_states;
         std::vector<HeapEntry> m_heap;

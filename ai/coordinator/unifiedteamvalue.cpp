@@ -843,11 +843,16 @@ namespace Coordinator
             const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false);
 
             profile.next(Profile::Phase::Stock);
+            self.m_strategicTravelBudgetExhausted = false;
             const MilliFunds postStock = self.cachedPostReplyStock(eval, vacateKills, deterredShooters);
+            if (self.m_strategicTravelBudgetExhausted)
+                return {};
             profile.next(Profile::Phase::StrategicRisk);
             MilliFunds enemyDenialTelemetry = 0;
             const auto [hqSafe, enemyStratRisk] = self.computeEnemyStrategicPropertyRisk(
                 eval, state, vacateKills, &enemyDenialTelemetry);
+            if (self.m_strategicTravelBudgetExhausted)
+                return {};
             profile.next(Profile::Phase::Headquarters);
             score.worstHqRank = {TerminalClass::Unresolved, 0, 0, 0};
             if (deterredShooters.empty() && self.m_hqRankFn)

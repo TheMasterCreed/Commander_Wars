@@ -421,13 +421,31 @@ namespace Coordinator
     void ActivationField::build(const MobilityCostGrid & grid, const TilePoint & origin, std::int32_t movementPoints,
                                 std::int32_t activationLimit, const std::vector<TilePoint> & readTiles)
     {
+        build(grid, origin, movementPoints, activationLimit, readTiles, {});
+    }
+
+    bool ActivationField::build(const MobilityCostGrid & grid, const TilePoint & origin, std::int32_t movementPoints,
+                                std::int32_t activationLimit, std::span<const TilePoint> readTiles,
+                                const Limits & limits)
+    {
+        const auto spendSettlement = [&] {
+            if (limits.workLeft == nullptr)
+                return true;
+            if (*limits.workLeft <= 0)
+                return false;
+            --*limits.workLeft;
+            return true;
+        };
+        const auto blocked = [&](std::size_t cell) {
+            return cell < limits.occupancy.size() && limits.occupancy[cell] == limits.generation;
+        };
         resize(grid.width(), grid.height());
         ++m_generation;
         m_heap.clear();
         m_origin = origin;
         if (!grid.onGrid(origin.x, origin.y))
         {
-            return;
+            return true;
         }
         std::int32_t unsettledReadTiles = 0;
         for (const TilePoint & tile : readTiles)
@@ -445,6 +463,8 @@ namespace Coordinator
             ++unsettledReadTiles;
         }
         freshState(index(origin.x, origin.y)).label = ActivationLabel{0, 0, 0};
+        if (!limits.occupiedStops.empty() || !limits.transitOnlyOpponents.empty())
+            return buildWithOccupiedStops(grid, movementPoints, activationLimit, unsettledReadTiles, limits);
         if (movementPoints > 0 && movementPoints <= ACTIVATION_DIAL_MAX_MP)
         {
             const std::int32_t stride = movementPoints + 1;
@@ -484,6 +504,8 @@ namespace Coordinator
                     {
                         continue;
                     }
+                    if (!spendSettlement())
+                        return false;
                     settled.settled = true;
                     if (settled.read)
                     {
@@ -499,6 +521,8 @@ namespace Coordinator
                             continue;
                         }
                         const std::size_t neighbourIdx = index(neighbourX, neighbourY);
+                        if (blocked(neighbourIdx))
+                            continue;
                         const std::int32_t cost = grid.uncheckedCost(neighbourIdx, direction);
                         if (cost < 0 || cost > movementPoints)
                         {
@@ -534,7 +558,7 @@ namespace Coordinator
                 }
                 bucket.clear();
             }
-            return;
+            return true;
         }
         std::int64_t sequence = 0;
         push(HeapEntry{0, 0, 0, sequence, origin.x, origin.y});
@@ -546,6 +570,8 @@ namespace Coordinator
             {
                 continue;
             }
+            if (!spendSettlement())
+                return false;
             settled.settled = true;
             if (settled.read)
             {
@@ -560,13 +586,16 @@ namespace Coordinator
                 {
                     continue;
                 }
+                const std::size_t neighbourIdx = index(neighbourX, neighbourY);
+                if (blocked(neighbourIdx))
+                    continue;
                 const std::int32_t cost = grid.cost(neighbourX, neighbourY, direction);
                 // A tile costing more than a whole allowance is never enterable, at any turn count.
                 if (cost < 0 || cost > movementPoints)
                 {
                     continue;
                 }
-                TileState & neighbour = freshState(index(neighbourX, neighbourY));
+                TileState & neighbour = freshState(neighbourIdx);
                 if (neighbour.settled)
                 {
                     continue;
@@ -588,6 +617,91 @@ namespace Coordinator
                                neighbourY});
             }
         }
+        return true;
+    }
+
+    bool ActivationField::buildWithOccupiedStops(const MobilityCostGrid & grid, std::int32_t movementPoints,
+                                                  std::int32_t activationLimit, std::int32_t unsettledReadTiles,
+                                                  const Limits & limits)
+    {
+        auto & origin = freshState(index(m_origin.x, m_origin.y));
+        if (origin.read)
+            --unsettledReadTiles;
+        origin.settled = true;
+        m_stopFrontier.assign(1, m_origin);
+        m_stopDistance.resize(m_states.size());
+        // Starting from each newly reached legal endpoint covers every earliest arrival. A unit can
+        // resume immediately from that endpoint instead of spending an intervening activation waiting.
+        for (std::int32_t turn = 1; !beyondActivationLimit(turn, activationLimit) &&
+             unsettledReadTiles > 0 && !m_stopFrontier.empty(); ++turn)
+        {
+            if (++m_stopGeneration == 0)
+            {
+                std::ranges::fill(m_stopDistance, StopDistance{});
+                ++m_stopGeneration;
+            }
+            m_nextStopFrontier.clear();
+            m_heap.clear();
+            std::int64_t sequence = 0;
+            for (const TilePoint tile : m_stopFrontier)
+            {
+                const std::size_t cell = index(tile.x, tile.y);
+                m_stopDistance[cell] = {m_stopGeneration, 0};
+                push(HeapEntry{0, 0, m_states[cell].label.cost, sequence++, tile.x, tile.y});
+            }
+            while (!m_heap.empty() && unsettledReadTiles > 0)
+            {
+                const HeapEntry current = pop();
+                const std::size_t cell = index(current.x, current.y);
+                if (current.spent != m_stopDistance[cell].spent)
+                    continue;
+                if (limits.workLeft != nullptr)
+                {
+                    if (*limits.workLeft <= 0)
+                        return false;
+                    --*limits.workLeft;
+                }
+                TileState & state = freshState(cell);
+                const TilePoint tile{current.x, current.y};
+                const bool occupiedByAlly = cell < limits.occupiedStops.size() &&
+                    limits.occupiedStops[cell] == limits.stopGeneration && tile != limits.moverSnapshotTile;
+                const bool occupiedByOpponent = cell < limits.transitOnlyOpponents.size() &&
+                    limits.transitOnlyOpponents[cell] == limits.generation;
+                const bool occupied = occupiedByAlly || occupiedByOpponent;
+                if (!occupied && !state.settled)
+                {
+                    state.label = {turn - 1, current.spent, current.cost};
+                    state.settled = true;
+                    m_nextStopFrontier.push_back(tile);
+                    if (state.read && --unsettledReadTiles == 0)
+                        break;
+                }
+                for (const EntryDirection direction : EXPANSION_ORDER)
+                {
+                    const StepVector step = entryStep(direction);
+                    const int x = current.x + step.dx;
+                    const int y = current.y + step.dy;
+                    if (!grid.onGrid(x, y))
+                        continue;
+                    const std::size_t next = index(x, y);
+                    if (next < limits.occupancy.size() && limits.occupancy[next] == limits.generation)
+                        continue;
+                    const std::int32_t cost = grid.uncheckedCost(next, direction);
+                    if (cost < 0 || cost > movementPoints - current.spent)
+                        continue;
+                    const std::int32_t spent = current.spent + cost;
+                    auto & visited = m_stopDistance[next];
+                    if (visited.generation == m_stopGeneration && visited.spent <= spent)
+                        continue;
+                    visited = {m_stopGeneration, spent};
+                    const ActivationLabel nextLabel = enteredLabel(
+                        {0, current.spent, current.cost}, cost, movementPoints);
+                    push(HeapEntry{0, spent, nextLabel.cost, sequence++, x, y});
+                }
+            }
+            m_stopFrontier.swap(m_nextStopFrontier);
+        }
+        return true;
     }
 
     std::int32_t ActivationField::activations(std::int32_t x, std::int32_t y, std::int32_t readLimit) const

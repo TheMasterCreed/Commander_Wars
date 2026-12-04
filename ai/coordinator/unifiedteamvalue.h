@@ -1122,6 +1122,7 @@ namespace Coordinator
         bool m_isWorkerClone{false};
         bool m_allowMainThreadCallbacks{true};
         mutable bool m_workerNeedsMainThread{false};
+        mutable bool m_strategicTravelBudgetExhausted{false};
         const UnifiedTeamEvaluator * m_masterOwner{nullptr};
         std::uint64_t m_syncedBaselineVersion{0};
         std::size_t m_syncedUnblockedCount{0};
@@ -1261,6 +1262,7 @@ namespace Coordinator
 
         struct FastCache
         {
+            ActivationField strategicTravel;
             std::array<std::vector<std::uint32_t>, TeamValueDetail::DIAL_BUCKET_COUNT> revDialBuckets;
             std::array<std::vector<std::uint32_t>, TeamValueDetail::DIAL_BUCKET_COUNT> floodDialBuckets;
             std::uint32_t curVacIdxGen{0};
