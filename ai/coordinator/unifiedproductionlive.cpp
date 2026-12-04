@@ -721,8 +721,8 @@ namespace Coordinator
                 return;
             }
             const QByteArray line = QStringLiteral(
-                "pl_s1=%.1f pl_s2=%.1f pl_s3_prep=%.1f pl_s3_em0=%.1f pl_s3_em1=%.1f pl_s3_blk=%.1f "
-                "pl_s45=%.1f pl_s6=%.1f pl_s7=%.1f pl_s8=%.1f pl_pre=%.1f\n")
+                "pl_s1=%1 pl_s2=%2 pl_s3_prep=%3 pl_s3_em0=%4 pl_s3_em1=%5 pl_s3_blk=%6 "
+                "pl_s45=%7 pl_s6=%8 pl_s7=%9 pl_s8=%10 pl_pre=%11\n")
                                         .arg(plS1, 0, 'f', 1)
                                         .arg(plS2, 0, 'f', 1)
                                         .arg(plS3Prep, 0, 'f', 1)
