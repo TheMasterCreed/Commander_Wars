@@ -347,16 +347,13 @@ namespace Coordinator
             std::vector<std::vector<int>> & batchTrials,
             bool & compWon)
         {
-            if (compWon || ctx.work < ctx.replayTariff)
+            if (compWon || ctx.work < ctx.replayTariff ||
+                lockedComp.size() + (component.size() - idx) <= COUPLED_PAIR_MIN_SIZE)
             {
                 return;
             }
             if (idx == component.size())
             {
-                if (lockedComp.size() <= COUPLED_PAIR_MIN_SIZE)
-                {
-                    return;
-                }
                 std::vector<int> resolvedTeam;
                 if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, lockedComp, resolvedTeam) &&
                     (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(resolvedTeam)) &&
@@ -2406,6 +2403,34 @@ namespace Coordinator
         // Generalize to K >= 3 connected coupled components bounded by live work.
         if (!hitBudgetStop && work >= replayTariff)
         {
+            // A fixed actor's destination and unload tiles cannot be claimed by any locked move.
+            // The displacement resolver would reject every such completion.
+            std::vector<TilePoint> fixedTiles;
+            for (const auto & actor : problem.actors())
+            {
+                if (unifiedCanChangeSlot(problem, actor))
+                    continue;
+                const int choice = out.bestTeam[static_cast<std::size_t>(actor.canonicalSlot)];
+                if (choice < 0 || choice >= static_cast<int>(actor.candidates.size()))
+                    continue;
+                const auto & chosen = actor.candidates[static_cast<std::size_t>(choice)];
+                if (isTransportLoadBundle(chosen.source.bundle))
+                    continue;
+                fixedTiles.push_back(chosen.destination);
+                forEachUnloadTile(chosen, [&](TilePoint tile) { fixedTiles.push_back(tile); });
+            }
+            if (!fixedTiles.empty())
+            {
+                for (const int slot : order)
+                {
+                    const auto & actor = problem.actors()[static_cast<std::size_t>(slot)];
+                    auto & options = regimeOpts[static_cast<std::size_t>(slot)];
+                    std::erase_if(options, [&](int option) {
+                        const auto & candidate = actor.candidates[static_cast<std::size_t>(option)];
+                        return tileInVec(fixedTiles, candidate.destination);
+                    });
+                }
+            }
             std::vector<std::uint8_t> compVisited(nActors, 0);
             for (const int seedSlot : order)
             {
@@ -2427,7 +2452,8 @@ namespace Coordinator
                 {
                     const int u = bfs.front();
                     bfs.pop();
-                    component.push_back(u);
+                    if (!regimeOpts[static_cast<std::size_t>(u)].empty())
+                        component.push_back(u);
                     for (const int v : adj[static_cast<std::size_t>(u)])
                     {
                         if (compVisited[static_cast<std::size_t>(v)] == 0)
