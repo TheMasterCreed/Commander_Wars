@@ -415,6 +415,27 @@ namespace Coordinator
                                  .arg(static_cast<double>(prof.preStNs) / PROD_PROF_NS_TO_MS, 0, 'f', 2)
                                  .arg(static_cast<double>(prof.preDynNs) / PROD_PROF_NS_TO_MS, 0, 'f', 2);
         appendUnifiedProfileLine(prof.profilePath, line.toUtf8());
+        if (prof.exactCalls > 0)
+        {
+            const auto ms = [](std::int64_t ns) {
+                return QByteArray::number(static_cast<double>(ns) / PROD_PROF_NS_TO_MS, 'f', 2);
+            };
+            // Branch tasks can run inline. Work includes retried branches.
+            const QByteArray exactLine = "UNIFIED_EXACT_PROF sites=" + QByteArray::number(siteCount) +
+                " own=" + QByteArray::number(ownSiteCount) +
+                " exactCalls=" + QByteArray::number(prof.exactCalls) +
+                " prepareMs=" + ms(prof.exactPreparationNs) +
+                " seedMs=" + ms(prof.exactSeedNs) +
+                " rootMs=" + ms(prof.exactRootNs) +
+                " prewarmMs=" + ms(prof.exactPrewarmNs) +
+                " taskSetupMs=" + ms(prof.exactTaskSetupNs) +
+                " taskDispatchMs=" + ms(prof.exactTaskDispatchNs) +
+                " taskReductionMs=" + ms(prof.exactTaskReductionNs) +
+                " branchBatches=" + QByteArray::number(prof.exactBranchBatches) +
+                " branchTasks=" + QByteArray::number(prof.exactBranchTasks) +
+                " branchWork=" + QByteArray::number(prof.exactBranchWork) + '\n';
+            appendUnifiedProfileLine(prof.profilePath, exactLine);
+        }
     }
 
     void UnifiedProductionModel::FastCache::resetCombatCache()

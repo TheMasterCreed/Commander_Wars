@@ -588,6 +588,14 @@ namespace Coordinator
         enum class Phase
         {
             Construct,
+            InitFastCache,
+            InitStaticCache,
+            CombatCallbacks,
+            OwnFireWarm,
+            CombatTableFinish,
+            ProductionWarm,
+            PathCachePublish,
+            ReplacementPaths,
             WorkerConstruct,
             Reply,
             Realized,
@@ -699,7 +707,12 @@ namespace Coordinator
                 return;
             }
             static constexpr std::array phases{
-                std::pair{Phase::Construct, "ctor_body"}, std::pair{Phase::WorkerConstruct, "clone_setup"},
+                std::pair{Phase::Construct, "ctor_body_inclusive"},
+                std::pair{Phase::InitFastCache, "ctor_fast_cache"}, std::pair{Phase::InitStaticCache, "ctor_static_cache"},
+                std::pair{Phase::CombatCallbacks, "warm_callbacks"}, std::pair{Phase::OwnFireWarm, "warm_own_fire"},
+                std::pair{Phase::CombatTableFinish, "warm_combat_finish"}, std::pair{Phase::ProductionWarm, "warm_production"},
+                std::pair{Phase::PathCachePublish, "warm_path_publish"}, std::pair{Phase::ReplacementPaths, "warm_replacement_paths"},
+                std::pair{Phase::WorkerConstruct, "clone_setup"},
                 std::pair{Phase::Reply, "reply"}, std::pair{Phase::Realized, "realized"},
                 std::pair{Phase::Vacate, "vacate"}, std::pair{Phase::F1, "f1"},
                 std::pair{Phase::Forward, "fwd"}, std::pair{Phase::Stock, "stock"},
@@ -716,7 +729,7 @@ namespace Coordinator
             QTextStream out(&file);
             // Worker columns are attributed to worker evaluators, including clone setup on
             // the dispatch thread. Evaluation intervals can overlap and include discarded trials.
-            out << "profile_version=2 accepted_evals=" << evals << " accepted_pruned=" << pruned
+            out << "profile_version=3 accepted_evals=" << evals << " accepted_pruned=" << pruned
                 << " repair_replacement_budget_exhausted=" << static_cast<int>(repairReplacementBudgetExhausted);
             for (const auto & [phase, name] : phases)
             {
@@ -981,14 +994,19 @@ namespace Coordinator
         m_occFriendlyKi.assign(m_cellCount, NO_UNIT);
         m_occEnemyGen.assign(m_cellCount, 0);
         m_occEnemyKi.assign(m_cellCount, NO_UNIT);
+        EvaluationProfile::Timer prepProfile(m_evaluationProfile.get(), EvaluationProfile::Phase::InitFastCache);
         initSharedPathCache();
         ensureFastCache();
 
+        prepProfile.next(EvaluationProfile::Phase::InitStaticCache);
         auto mutableStatic = std::make_shared<StaticCache>();
         initStaticCache(*mutableStatic);
         m_static = mutableStatic;
+        prepProfile.finish();
         prewarmCombatTables();
+        EvaluationProfile::Timer pathsProfile(m_evaluationProfile.get(), EvaluationProfile::Phase::PathCachePublish);
         prewarmSharedPathTables();
+        pathsProfile.next(EvaluationProfile::Phase::ReplacementPaths);
         prewarmRepairReplacementPaths(*mutableStatic);
     }
 
@@ -1640,6 +1658,7 @@ namespace Coordinator
     {
         if (m_combatTablesPrewarmed || !m_static)
             return;
+        EvaluationProfile::Timer profile(m_evaluationProfile.get(), EvaluationProfile::Phase::CombatCallbacks);
         auto tables = std::make_shared<PrewarmedCombatTables>();
         tables->unitCount = m_unitCount;
         tables->cellCount = m_cellCount;
@@ -1835,6 +1854,7 @@ namespace Coordinator
                 }
             }
         }
+        profile.next(EvaluationProfile::Phase::OwnFireWarm);
         if (m_local.ownFire)
         {
             struct PostShot1State
@@ -1976,6 +1996,7 @@ namespace Coordinator
                             [](const auto & a, const auto & b) { return a.first == b.first; }),
                 tables->prewarmedOwnFire.end());
         }
+        profile.next(EvaluationProfile::Phase::CombatTableFinish);
         if (m_fast)
         {
             tables->gridMinStepCost = m_fast->gridMinStepCost;
@@ -2015,6 +2036,7 @@ namespace Coordinator
                 return computed;
             };
         }
+        profile.next(EvaluationProfile::Phase::ProductionWarm);
         if (m_productionModel != nullptr && m_productionModel->valid())
         {
             m_productionModel->prewarmForParallelEval(true, &m_work);

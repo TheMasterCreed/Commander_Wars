@@ -1760,6 +1760,16 @@ namespace Coordinator
             std::int64_t exactLeaves{0};
             std::int64_t submaskHits{0};
             std::int64_t exactNs{0};
+            std::int64_t exactPreparationNs{0};
+            std::int64_t exactSeedNs{0};
+            std::int64_t exactRootNs{0};
+            std::int64_t exactPrewarmNs{0};
+            std::int64_t exactTaskSetupNs{0};
+            std::int64_t exactTaskDispatchNs{0};
+            std::int64_t exactTaskReductionNs{0};
+            std::int64_t exactBranchBatches{0};
+            std::int64_t exactBranchTasks{0};
+            std::int64_t exactBranchWork{0};
             std::int64_t bigCalls{0};
             std::int64_t bigEvals{0};
             std::int64_t bigNs{0};

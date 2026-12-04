@@ -4598,6 +4598,16 @@ namespace Coordinator
         if (profOn)
             ++m_fast->prof.exactCalls;
         FastCache::ScopedTimer exactTimer(profOn, m_fast ? &m_fast->prof.exactNs : nullptr);
+        // Early budget exits still contribute to total exact wall time.
+        auto phaseStart = profOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto finishPhase = [&](std::int64_t FastCache::ProdProfileStats::* duration) {
+            if (profOn)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                m_fast->prof.*duration += std::chrono::duration_cast<std::chrono::nanoseconds>(now - phaseStart).count();
+                phaseStart = now;
+            }
+        };
         const GreedyTurnOutcome rootState = initialProductionState(funds, coverage, claims);
         const std::size_t nSites = sites.size();
 
@@ -4724,6 +4734,7 @@ namespace Coordinator
                 boundTablePtr = &boundTableStorage;
             }
 
+            finishPhase(&FastCache::ProdProfileStats::exactPreparationNs);
             // Seed a pre-fork greedy incumbent floor so root branches prune deterministically across thread counts.
             GreedyTurnOutcome greedySeed = rootState;
             std::vector<ProductionBuildOrder> seedOrders;
@@ -4783,6 +4794,11 @@ namespace Coordinator
                 }
             }
             best.workUsed += seedTmrwWork;
+            finishPhase(&FastCache::ProdProfileStats::exactSeedNs);
+        }
+        else
+        {
+            finishPhase(&FastCache::ProdProfileStats::exactPreparationNs);
         }
         greedyFallback.workUsed = 0;
 
@@ -4902,8 +4918,10 @@ namespace Coordinator
                     activeBranches.push_back(bIdx);
                 std::vector<std::int64_t> prevLimits(static_cast<std::size_t>(branchCount), 0);
 
+                finishPhase(&FastCache::ProdProfileStats::exactRootNs);
                 if (!activeBranches.empty())
                     prewarmFutureSitesBeforeFreeze(*this, futureSites);
+                finishPhase(&FastCache::ProdProfileStats::exactPrewarmNs);
 
                 while (!activeBranches.empty())
                 {
@@ -4938,6 +4956,7 @@ namespace Coordinator
                         taskModels.push_back(cloneForParallelWorker());
                         Access::bindWorkerMasterReadCaches(taskModels.back(), *this);
                     }
+                    finishPhase(&FastCache::ProdProfileStats::exactTaskSetupNs);
                     const auto runOneTask = [&](std::size_t k) {
                         const int bIdx = activeBranches[k];
                         const auto & br = rootBranches[static_cast<std::size_t>(bIdx)];
@@ -4961,11 +4980,19 @@ namespace Coordinator
                         for (std::size_t k = 0; k < actCount; ++k)
                             runOneTask(k);
                     }
+                    finishPhase(&FastCache::ProdProfileStats::exactTaskDispatchNs);
+                    if (profOn)
+                    {
+                        ++m_fast->prof.exactBranchBatches;
+                        m_fast->prof.exactBranchTasks += static_cast<std::int64_t>(actCount);
+                    }
                     std::vector<int> stillExhausted;
                     for (std::size_t k = 0; k < actCount; ++k)
                     {
                         if (taskModels[k].m_fast)
                             mergeWorkerTomorrowCache(*m_fast, *taskModels[k].m_fast);
+                        if (profOn)
+                            m_fast->prof.exactBranchWork += taskWorkUsed[k];
                         remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - taskWorkUsed[k]);
                         const int bIdx = activeBranches[k];
                         const bool taskExh = taskOuts[k].budgetExhausted;
@@ -4981,6 +5008,7 @@ namespace Coordinator
                         }
                     }
                     activeBranches = std::move(stillExhausted);
+                    finishPhase(&FastCache::ProdProfileStats::exactTaskReductionNs);
                 }
             }
             else
@@ -5008,6 +5036,7 @@ namespace Coordinator
             std::int64_t rootWork = 0;
             runExactSubtree(ctx, *this, 0, rootState, {}, {}, false, false, best, &rootWork);
         }
+        finishPhase(&FastCache::ProdProfileStats::exactRootNs);
         mergePlanByValue(best, greedyFallback);
 
         if (m_fast && m_fast->exactSubsetPlanCache.size() >= PROD_EXACT_CACHE_MAX_ENTRIES)
