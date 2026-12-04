@@ -2367,7 +2367,7 @@ namespace Coordinator
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const std::vector<std::size_t> & openEarlier, std::size_t idx,
             const GreedyTurnOutcome & st, std::vector<ProductionBuildOrder> & ord,
-            std::size_t mask, bool addedAny, std::int64_t & workSpent, ProductionPlan & localBest)
+            bool addedAny, std::int64_t & workSpent, ProductionPlan & localBest)
         {
             if (workSpent >= ctx.branchWorkBudget)
             {
@@ -2381,7 +2381,7 @@ namespace Coordinator
                 return;
             }
             ++workSpent;
-            refillEarlierExactSites(ctx, mdl, openEarlier, idx + 1, st, ord, mask, addedAny, workSpent, localBest);
+            refillEarlierExactSites(ctx, mdl, openEarlier, idx + 1, st, ord, addedAny, workSpent, localBest);
             const std::size_t p = openEarlier[idx];
             const int fillSite = ctx.sites[p];
             const auto & input = Access::input(mdl);
@@ -2424,8 +2424,7 @@ namespace Coordinator
                 Access::advancePurchase(mdl, nextSt, committed, fillSite);
                 ord.push_back(Access::purchaseOrder(mdl, fillSite, committed));
                 refillEarlierExactSites(
-                    ctx, mdl, openEarlier, idx + 1, nextSt, ord, mask | (std::size_t{1} << p),
-                    true, workSpent, localBest);
+                    ctx, mdl, openEarlier, idx + 1, nextSt, ord, true, workSpent, localBest);
                 ord.pop_back();
             }
         }
@@ -2433,7 +2432,7 @@ namespace Coordinator
         void evaluateExactLeafClosure(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const GreedyTurnOutcome & state, const std::vector<ProductionBuildOrder> & localOrders,
-            const std::vector<std::pair<int, int>> & localOrderSiteTmpl, std::size_t usedMask,
+            const std::vector<std::pair<int, int>> & localOrderSiteTmpl, std::span<const std::uint8_t> usedSites,
             bool hasStagedCapper, bool stagedCapTrPending, std::int64_t & workSpent, ProductionPlan & localBest)
         {
             if (localOrders.empty())
@@ -2532,13 +2531,13 @@ namespace Coordinator
             std::size_t maxUsedPos = 0;
             for (std::size_t p = 0; p < nSites; ++p)
             {
-                if ((usedMask & (std::size_t{1} << p)) != 0)
+                if (usedSites[p] != 0)
                     maxUsedPos = p;
             }
             std::vector<std::size_t> openEarlier;
             for (std::size_t p = 0; p < maxUsedPos; ++p)
             {
-                if ((usedMask & (std::size_t{1} << p)) != 0)
+                if (usedSites[p] != 0)
                     continue;
                 const int sIdx = ctx.sites[p];
                 if (static_cast<std::size_t>(sIdx) < fast.siteMinBuildableCost.size() &&
@@ -2575,26 +2574,25 @@ namespace Coordinator
             {
                 std::vector<ProductionBuildOrder> fillOrders = *bestLeafOrders;
                 refillEarlierExactSites(
-                    ctx, mdl, openEarlier, 0, *bestLeafState, fillOrders, usedMask, false, workSpent, localBest);
+                    ctx, mdl, openEarlier, 0, *bestLeafState, fillOrders, false, workSpent, localBest);
             }
         }
 
         using ExactScoreFrame = std::vector<std::vector<CachedTemplateScore>>;
 
         MilliFunds evalWave0SubtreeUpperBound(
-            const ExactSearchCtx & ctx, std::size_t pos, std::size_t usedMask, MilliFunds remFunds)
+            const ExactSearchCtx & ctx, std::size_t pos, std::span<const std::uint8_t> usedSites,
+            bool skippedEarlierSite, MilliFunds remFunds)
         {
             const auto & bt = *ctx.boundTable;
-            const std::size_t nSites = ctx.sites.size();
-            const std::size_t skippedEarlierMask = usedMask ^ ((std::size_t{1} << pos) - 1);
             std::vector<LpSlopeSeg> mergedSkipped;
             std::span<const LpSlopeSeg> activeToday = bt.suffixSlopeHulls[pos];
-            if (skippedEarlierMask != 0)
+            if (skippedEarlierSite)
             {
                 mergedSkipped.assign(activeToday.begin(), activeToday.end());
-                for (std::size_t p = 0; p < pos && p < nSites; ++p)
+                for (std::size_t p = 0; p < pos; ++p)
                 {
-                    if ((usedMask & (std::size_t{1} << p)) == 0 && !bt.siteSlopeHulls[p].empty())
+                    if (usedSites[p] == 0 && !bt.siteSlopeHulls[p].empty())
                         mergedSkipped = mergeTwoSlopeLists(mergedSkipped, bt.siteSlopeHulls[p]);
                 }
                 activeToday = mergedSkipped;
@@ -2607,7 +2605,7 @@ namespace Coordinator
 
         void runExactSubtreeVisit(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
-            std::size_t pos, const GreedyTurnOutcome & state, std::size_t usedMask,
+            std::size_t pos, const GreedyTurnOutcome & state, std::span<std::uint8_t> usedSites,
             std::size_t frameDepth, bool hasStagedCapper, bool stagedCapTrPending,
             std::int64_t & workSpent,
             std::vector<ExactScoreFrame> & scoreStack,
@@ -2627,14 +2625,15 @@ namespace Coordinator
             if (pos == nSites)
             {
                 evaluateExactLeafClosure(
-                    ctx, mdl, state, localOrders, localOrderSiteTmpl, usedMask,
+                    ctx, mdl, state, localOrders, localOrderSiteTmpl, usedSites,
                     hasStagedCapper, stagedCapTrPending, workSpent, localBest);
                 return;
             }
             const MilliFunds bestFloor = std::max(localBest.totalValue, ctx.seedFloor);
             if (ctx.boundTable != nullptr && bestFloor > 0 && !hasStagedCapper && !stagedCapTrPending)
             {
-                const MilliFunds ubRem = evalWave0SubtreeUpperBound(ctx, pos, usedMask, state.remainingFunds);
+                const MilliFunds ubRem = evalWave0SubtreeUpperBound(
+                    ctx, pos, usedSites, localOrders.size() < pos, state.remainingFunds);
                 if (state.utility + ubRem < bestFloor)
                     return;
             }
@@ -2646,7 +2645,7 @@ namespace Coordinator
                 state.remainingFunds >= fast.siteMinBuildableCost[static_cast<std::size_t>(site)];
             if (canAffordSite)
             {
-                const std::size_t nextUsedMask = usedMask | (std::size_t{1} << pos);
+                usedSites[pos] = 1;
                 const auto combined = buildExactSiteCandidates(
                     ctx, mdl, pos, site, state, &scoreStack[frameDepth][pos], workSpent);
                 for (const auto & preSc : combined)
@@ -2707,16 +2706,17 @@ namespace Coordinator
                     const bool nextStagedCapTrPending =
                         (stagedCapTrPending || stagedCapTr) && !committedSc.usedBoughtCapperTransport;
                     runExactSubtreeVisit(
-                        ctx, mdl, pos + 1, next, nextUsedMask, childDepth,
+                        ctx, mdl, pos + 1, next, usedSites, childDepth,
                         hasStagedCapper || stagedCap, nextStagedCapTrPending,
                         workSpent, scoreStack,
                         localOrders, localOrderSiteTmpl, localBest);
                     localOrderSiteTmpl.pop_back();
                     localOrders.pop_back();
                 }
+                usedSites[pos] = 0;
             }
             runExactSubtreeVisit(
-                ctx, mdl, pos + 1, state, usedMask, frameDepth, hasStagedCapper,
+                ctx, mdl, pos + 1, state, usedSites, frameDepth, hasStagedCapper,
                 stagedCapTrPending, workSpent, scoreStack,
                 localOrders, localOrderSiteTmpl, localBest);
         }
@@ -2726,7 +2726,7 @@ namespace Coordinator
             std::size_t startPos, const GreedyTurnOutcome & startState,
             std::vector<ProductionBuildOrder> initOrders,
             std::vector<std::pair<int, int>> initOrderSiteTmpl,
-            std::size_t initUsedMask, bool initStagedCapper, bool initStagedCapTrPending,
+            bool initStagedCapper, bool initStagedCapTrPending,
             ProductionPlan & localBest, std::int64_t * workUsedOut = nullptr)
         {
             const std::size_t nSites = ctx.sites.size();
@@ -2742,11 +2742,20 @@ namespace Coordinator
                     scoreStack[d][p].resize(bSz);
                 }
             }
+            std::vector<std::uint8_t> usedSites(nSites, 0);
+            const auto prefix = ctx.sites.first(startPos);
+            for (const auto & order : initOrderSiteTmpl)
+            {
+                const auto hit = std::ranges::find(prefix, order.first);
+                Q_ASSERT(hit != prefix.end());
+                if (hit != prefix.end())
+                    usedSites[static_cast<std::size_t>(hit - prefix.begin())] = 1;
+            }
             std::vector<ProductionBuildOrder> localOrders = std::move(initOrders);
             std::vector<std::pair<int, int>> localOrderSiteTmpl = std::move(initOrderSiteTmpl);
             std::int64_t workSpent = 0;
             runExactSubtreeVisit(
-                ctx, mdl, startPos, startState, initUsedMask, 0,
+                ctx, mdl, startPos, startState, usedSites, 0,
                 initStagedCapper, initStagedCapTrPending, workSpent,
                 scoreStack, localOrders, localOrderSiteTmpl, localBest);
             localBest.workUsed += workSpent;
@@ -4805,7 +4814,6 @@ namespace Coordinator
                 GreedyTurnOutcome state;
                 std::vector<ProductionBuildOrder> orders;
                 std::vector<std::pair<int, int>> orderSiteTmpl;
-                std::size_t usedMask{0};
                 bool stagedCapper{false};
                 bool stagedCapTrPending{false};
             };
@@ -4851,7 +4859,6 @@ namespace Coordinator
                     br.state = std::move(next);
                     br.orders.push_back(purchaseOrder(site0, committedSc));
                     br.orderSiteTmpl.emplace_back(site0, ti);
-                    br.usedMask = std::size_t{1};
                     br.stagedCapper = stagedCap;
                     br.stagedCapTrPending = stagedCapTr;
                     rootBranches.push_back(std::move(br));
@@ -4882,7 +4889,7 @@ namespace Coordinator
                     std::int64_t b0Work = 0;
                     runExactSubtree(
                         ctx, *this, 1, rootBranches[0].state, rootBranches[0].orders, rootBranches[0].orderSiteTmpl,
-                        rootBranches[0].usedMask, rootBranches[0].stagedCapper, rootBranches[0].stagedCapTrPending,
+                        rootBranches[0].stagedCapper, rootBranches[0].stagedCapTrPending,
                         b0Out, &b0Work);
                     mergePlanByValue(best, b0Out);
                     ctx.seedFloor = std::max(ctx.seedFloor, best.totalValue);
@@ -4938,7 +4945,7 @@ namespace Coordinator
                         taskCtx.branchWorkBudget = taskBudgets[k];
                         runExactSubtree(
                             taskCtx, taskModels[k], 1, br.state, br.orders, br.orderSiteTmpl,
-                            br.usedMask, br.stagedCapper, br.stagedCapTrPending,
+                            br.stagedCapper, br.stagedCapTrPending,
                             taskOuts[k], &taskWorkUsed[k]);
                     };
                     const FastCache::StaticCache::ScopedFreeze scFreeze(m_fast->sc.get());
@@ -4990,7 +4997,7 @@ namespace Coordinator
                     std::int64_t brWork = 0;
                     runExactSubtree(
                         ctx, *this, 1, br.state, std::move(br.orders), std::move(br.orderSiteTmpl),
-                        br.usedMask, br.stagedCapper, br.stagedCapTrPending, best, &brWork);
+                        br.stagedCapper, br.stagedCapTrPending, best, &brWork);
                     ctx.seedFloor = std::max(ctx.seedFloor, best.totalValue);
                     remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - brWork);
                 }
@@ -4999,7 +5006,7 @@ namespace Coordinator
         if (!ranParallel)
         {
             std::int64_t rootWork = 0;
-            runExactSubtree(ctx, *this, 0, rootState, {}, {}, 0, false, false, best, &rootWork);
+            runExactSubtree(ctx, *this, 0, rootState, {}, {}, false, false, best, &rootWork);
         }
         mergePlanByValue(best, greedyFallback);
 
