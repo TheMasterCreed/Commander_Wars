@@ -287,6 +287,28 @@ namespace Coordinator
             std::vector<UnifiedTeamEvaluator::CapperWitnessCommitment> rowFirstSteps;
         };
 
+        enum class StrategicTravelContext { OwnCapture, EnemyCapture, EnemySiloRace, Count };
+        struct StrategicTravelInputs
+        {
+            bool hasOccupiedStops{false};
+            std::vector<std::size_t> opposing;
+            std::vector<std::size_t> allied;
+            std::vector<TilePoint> targets;
+        };
+        struct StrategicTravelRecord
+        {
+            int grid{-1};
+            TilePoint origin{INVALID_TILE};
+            int movement{0};
+            int window{0};
+            bool ignoresCollision{false};
+            std::shared_ptr<const StrategicTravelInputs> inputs;
+            std::vector<int> activations;
+            std::int64_t work{0};
+        };
+        using TravelRecords = std::vector<StrategicTravelRecord>;
+        std::array<TravelRecords, static_cast<std::size_t>(StrategicTravelContext::Count)> strategicTravel;
+
         std::unordered_map<SeqStockCacheKey, SeqStockCacheEntry, SeqStockCacheKeyHash> seqStockCache;
         std::unordered_map<ConservedEnemyEtaKey, std::vector<int>, ConservedEnemyEtaKeyHash> conservedEnemyEtaCache;
 
@@ -300,6 +322,8 @@ namespace Coordinator
         {
             seqStockCache.clear();
             conservedEnemyEtaCache.clear();
+            for (auto & records : strategicTravel)
+                records.clear();
         }
     };
 
@@ -932,8 +956,15 @@ namespace Coordinator
             return generation;
         }
 
+        using StrategicTravelContext = UnifiedTeamEvaluator::StockMemoState::StrategicTravelContext;
+        using StrategicTravelRecord = UnifiedTeamEvaluator::StockMemoState::StrategicTravelRecord;
+        using StrategicTravelInputs = UnifiedTeamEvaluator::StockMemoState::StrategicTravelInputs;
+
         struct StrategicTravelFields
         {
+            StrategicTravelContext context;
+            std::span<const StockDefUnitPair> alliedUnits;
+            std::span<const StockDefUnitPair> opposingUnits;
             std::span<const std::uint32_t> occupiedStops;
             std::uint32_t stopGeneration{0};
             std::vector<TilePoint> targets;
@@ -950,6 +981,52 @@ namespace Coordinator
                 return static_cast<std::size_t>(tile.y) * static_cast<std::size_t>(width) +
                        static_cast<std::size_t>(tile.x);
             }
+
+            static void fillOccupancy(std::span<const StockDefUnitPair> units, int width, std::vector<std::size_t> & cells)
+            {
+                cells.reserve(units.size());
+                for (const auto & unit : units)
+                    cells.push_back(cellOf(unit.pos, width));
+                std::ranges::sort(cells);
+                cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+            }
+
+            void prepareOccupancy(int width)
+            {
+                if (occupancyPrepared)
+                    return;
+                fillOccupancy(alliedUnits, width, alliedCells);
+                fillOccupancy(opposingUnits, width, opposingCells);
+                occupancyPrepared = true;
+            }
+
+            bool matchesInputs(const std::shared_ptr<const StrategicTravelInputs> & previous)
+            {
+                if (!previous)
+                    return false;
+                if (inputs == previous)
+                    return true;
+                if (previous->hasOccupiedStops != !occupiedStops.empty() || previous->targets != targets ||
+                    previous->opposing != opposingCells || previous->allied != alliedCells)
+                    return false;
+                inputs = previous;
+                return true;
+            }
+
+            const std::shared_ptr<const StrategicTravelInputs> & saveInputs()
+            {
+                if (!inputs)
+                {
+                    inputs = std::make_shared<const StrategicTravelInputs>(StrategicTravelInputs{
+                        !occupiedStops.empty(), opposingCells, alliedCells, targets});
+                }
+                return inputs;
+            }
+
+            std::vector<std::size_t> alliedCells;
+            std::vector<std::size_t> opposingCells;
+            std::shared_ptr<const StrategicTravelInputs> inputs;
+            bool occupancyPrepared{false};
 
             // Fields are scoped to one side and one post-reply occupancy generation.
             using Profile = std::tuple<int, int, int, int, bool, int, int, int>;
@@ -990,36 +1067,62 @@ namespace Coordinator
             auto pos = fields.turnsByProfile.find(profile);
             if (pos == fields.turnsByProfile.end())
             {
-                std::vector<TilePoint> readTiles;
-                readTiles.reserve(fields.targets.size());
-                for (const TilePoint tile : fields.targets)
+                StrategicTravelRecord * prior = nullptr;
+                if (from == capper.pos && self.m_fast && self.m_fast->stockMemo)
                 {
-                    if (terrain.onGrid(tile.x, tile.y) &&
-                        !unavailableStop(StrategicTravelFields::cellOf(tile, self.m_local.width), tile) &&
-                        (tile == from || UnifiedTeamEvaluator::tileEnterable(terrain, tile)))
-                        readTiles.push_back(tile);
+                    auto & records = self.m_fast->stockMemo->strategicTravel[static_cast<std::size_t>(fields.context)];
+                    if (records.empty())
+                        records.resize(self.m_unitCount);
+                    prior = &records[static_cast<std::size_t>(capper.ki)];
+                    fields.prepareOccupancy(self.m_local.width);
                 }
-                const std::span<const std::uint32_t> opposing = occGrid;
-                const std::span<const std::uint32_t> freeStops;
-                // Requests already exclude occupied destinations. A single activation needs no
-                // intermediate stopping tile, so only transit collision can affect the answer.
-                const auto occupancy = ignoresCollision ? freeStops : opposing;
-                const auto alliedStops = fieldWindow == 1 ? freeStops : fields.occupiedStops;
-                const auto transitOnlyOpponents = ignoresCollision && fieldWindow > 1 ? opposing : freeStops;
-                const ActivationField::Limits limits{occupancy, occGen, &self.m_work,
-                    alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents};
-                ActivationField localField;
-                auto & travel = self.m_fast ? self.m_fast->strategicTravel : localField;
-                if (!travel.build(terrain, from, capper.move, fieldWindow, readTiles, limits))
+                if (prior != nullptr && prior->grid == capper.grid && prior->origin == from &&
+                    prior->movement == capper.move && prior->window == fieldWindow &&
+                    prior->ignoresCollision == ignoresCollision && self.m_work >= prior->work &&
+                    fields.matchesInputs(prior->inputs))
                 {
-                    self.m_strategicTravelBudgetExhausted = true;
-                    return UNIFIED_UNREACHABLE_COST;
+                    pos = fields.turnsByProfile.emplace(profile, prior->activations).first;
+                    self.m_work -= prior->work;
                 }
-                std::vector<int> turns;
-                turns.reserve(fields.targets.size());
-                for (const TilePoint tile : fields.targets)
-                    turns.push_back(travel.activations(tile.x, tile.y));
-                pos = fields.turnsByProfile.emplace(profile, std::move(turns)).first;
+                else
+                {
+                    std::vector<TilePoint> readTiles;
+                    readTiles.reserve(fields.targets.size());
+                    for (const TilePoint tile : fields.targets)
+                    {
+                        if (terrain.onGrid(tile.x, tile.y) &&
+                            !unavailableStop(StrategicTravelFields::cellOf(tile, self.m_local.width), tile) &&
+                            (tile == from || UnifiedTeamEvaluator::tileEnterable(terrain, tile)))
+                            readTiles.push_back(tile);
+                    }
+                    const std::span<const std::uint32_t> opposing = occGrid;
+                    const std::span<const std::uint32_t> freeStops;
+                    // Requests already exclude occupied destinations. A single activation needs no
+                    // intermediate stopping tile, so only transit collision can affect the answer.
+                    const auto occupancy = ignoresCollision ? freeStops : opposing;
+                    const auto alliedStops = fieldWindow == 1 ? freeStops : fields.occupiedStops;
+                    const auto transitOnlyOpponents = ignoresCollision && fieldWindow > 1 ? opposing : freeStops;
+                    const ActivationField::Limits limits{occupancy, occGen, &self.m_work,
+                        alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents};
+                    ActivationField localField;
+                    auto & travel = self.m_fast ? self.m_fast->strategicTravel : localField;
+                    const auto workBefore = self.m_work;
+                    if (!travel.build(terrain, from, capper.move, fieldWindow, readTiles, limits))
+                    {
+                        self.m_strategicTravelBudgetExhausted = true;
+                        return UNIFIED_UNREACHABLE_COST;
+                    }
+                    std::vector<int> turns;
+                    turns.reserve(fields.targets.size());
+                    for (const TilePoint tile : fields.targets)
+                        turns.push_back(travel.activations(tile.x, tile.y));
+                    if (prior != nullptr)
+                    {
+                        *prior = StrategicTravelRecord{capper.grid, from, capper.move, fieldWindow, ignoresCollision,
+                            fields.saveInputs(), turns, workBefore - self.m_work};
+                    }
+                    pos = fields.turnsByProfile.emplace(profile, std::move(turns)).first;
+                }
             }
             const int activations = pos->second[targetIt->second];
             const int required = std::max(1, activations);
@@ -2683,7 +2786,8 @@ namespace Coordinator
 
         // Neutral Silo races use the same surviving units and collision rules as capture travel.
         std::vector<std::pair<TilePoint, int>> liveEnemySilos;
-        StockHelper::StrategicTravelFields siloRaceFields{enemyStops, occEnemyGen};
+        StockHelper::StrategicTravelFields siloRaceFields{StockHelper::StrategicTravelContext::EnemySiloRace,
+            enemyDefs, friendlyDefs, enemyStops, occEnemyGen};
         for (const auto & ep : m_static->evalStrategicProps)
         {
             if (ep.isSilo && ep.owner == OwnerSign::Neutral)
@@ -2804,7 +2908,8 @@ namespace Coordinator
             return ep.owner != OwnerSign::Ours &&
                    std::ranges::find(finishedStratTiles, ep.tile) == finishedStratTiles.end();
         };
-        StockHelper::StrategicTravelFields travelFields{ownStops, occFriendlyGen};
+        StockHelper::StrategicTravelFields travelFields{StockHelper::StrategicTravelContext::OwnCapture,
+            friendlyDefs, enemyDefs, ownStops, occFriendlyGen};
         bool includesSilo = false;
         for (const auto & ep : m_static->evalStrategicProps)
         {
@@ -3413,7 +3518,8 @@ namespace Coordinator
         MilliFunds nonHqRisk = 0;
         const std::vector<std::pair<TilePoint, int>> emptySilos;
         std::vector<TilePoint> coveredHqTiles;
-        StockHelper::StrategicTravelFields travelFields{enemyStops, occEnemyGen};
+        StockHelper::StrategicTravelFields travelFields{StockHelper::StrategicTravelContext::EnemyCapture,
+            enemyDefs, friendlyDefs, enemyStops, occEnemyGen};
         for (const auto & ep : m_static->evalStrategicProps)
         {
             if (ep.owner != OwnerSign::Enemy)
