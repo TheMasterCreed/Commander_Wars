@@ -164,7 +164,7 @@ namespace Coordinator
                     {
                         continue;
                     }
-                    candRefills.emplace_back(ctx.rankVacateCandidate(relSlot, cR), optR);
+                    candRefills.emplace_back(ctx.rankVacateCandidate(relSlot, optR), optR);
                 }
                 if (candRefills.empty())
                 {
@@ -588,11 +588,27 @@ namespace Coordinator
         return VacateRankKey{isCap, isFire, safe, offProp, offFac, inRing, defStars, -objDist};
     }
 
-    VacateRankKey UnifiedSearchContext::rankVacateCandidate(int uSlot, const MasterCandidate & c) const
+    VacateRankKey UnifiedSearchContext::rankVacateCandidate(int slot, int option) const
     {
-        const auto & uActor = problem.actors()[static_cast<std::size_t>(uSlot)];
-        const std::vector<TilePoint> enemiesU = evaluator.liveEnemyPositionsFor(uActor.knowledgeUnitIndex, out.bestTeam);
-        return rankVacateCandidateWithEnemies(uSlot, c, enemiesU);
+        if (vacateEnemyVersion != bestTeamVersion)
+        {
+            vacateEnemies = evaluator.liveEnemyPositions(out.bestTeam);
+            vacateEnemyVersion = bestTeamVersion;
+        }
+        if (vacateRanksBySlot.empty())
+            vacateRanksBySlot.resize(problem.actors().size());
+        const auto & actor = problem.actors()[static_cast<std::size_t>(slot)];
+        auto & ranks = vacateRanksBySlot[static_cast<std::size_t>(slot)];
+        if (ranks.empty())
+            ranks.resize(actor.candidates.size());
+        auto & entry = ranks[static_cast<std::size_t>(option)];
+        if (entry.teamVersion != bestTeamVersion)
+        {
+            entry.rank = rankVacateCandidateWithEnemies(
+                slot, actor.candidates[static_cast<std::size_t>(option)], vacateEnemies);
+            entry.teamVersion = bestTeamVersion;
+        }
+        return entry.rank;
     }
 
     bool UnifiedSearchContext::resolveDisplacementsForLockedTeam(
@@ -768,7 +784,7 @@ namespace Coordinator
                             {
                                 continue;
                             }
-                            const auto key = rankVacateCandidate(u, c);
+                            const auto key = rankVacateCandidate(u, opt);
                             if (termSlot < 0 || key > bestTermKey ||
                                 (key == bestTermKey && (u < termSlot || (u == termSlot && opt < termOpt))))
                             {
@@ -812,7 +828,7 @@ namespace Coordinator
                         }
                         if (nextV < 0 && !multiOccConflict)
                         {
-                            const auto key = rankVacateCandidate(u, c);
+                            const auto key = rankVacateCandidate(u, opt);
                             if (termSlot < 0 || key > bestTermKey ||
                                 (key == bestTermKey && (u < termSlot || (u == termSlot && opt < termOpt))))
                             {
@@ -839,7 +855,7 @@ namespace Coordinator
                         {
                             continue;
                         }
-                        const auto key = rankVacateCandidate(u, c);
+                        const auto key = rankVacateCandidate(u, opt);
                         auto it = bestEdgeToNext.find(nextV);
                         if (it == bestEdgeToNext.end() || key > it->second.first ||
                             (key == it->second.first && opt < it->second.second))
@@ -1547,7 +1563,7 @@ namespace Coordinator
                     {
                         continue;
                     }
-                    const auto key = rankVacateCandidate(holderSlot, cH);
+                    const auto key = rankVacateCandidate(holderSlot, optH);
                     if (cH.capture.has_value() || isEnemyFactoryTile(cH.destination))
                     {
                         holderMoveOpts.push_back(optH);
@@ -1621,7 +1637,7 @@ namespace Coordinator
                 for (const int optH : holderMoveOpts)
                 {
                     rankedHolderOpts.emplace_back(
-                        rankVacateCandidate(holderSlot, holder.candidates[static_cast<std::size_t>(optH)]),
+                        rankVacateCandidate(holderSlot, optH),
                         optH);
                 }
                 std::stable_sort(rankedHolderOpts.begin(), rankedHolderOpts.end(),

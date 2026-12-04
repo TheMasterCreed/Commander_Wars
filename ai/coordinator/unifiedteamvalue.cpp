@@ -2584,15 +2584,18 @@ namespace Coordinator
         }
     }
 
-    std::vector<TilePoint> UnifiedTeamEvaluator::liveEnemyPositionsFor(int ki, std::span<const int> choices) const
+    std::vector<TilePoint> UnifiedTeamEvaluator::liveEnemyPositionsFor(int, std::span<const int> choices) const
+    {
+        return liveEnemyPositions(choices);
+    }
+
+    std::vector<TilePoint> UnifiedTeamEvaluator::liveEnemyPositions(std::span<const int> choices) const
     {
         if (!m_static)
             return {};
         const auto killed = killedEnemiesInChoices(choices);
         std::vector<TilePoint> out;
         out.reserve(m_static->enemyUnits.size());
-        const auto & src = enemyPositionsFor(ki);
-        (void)src;
         for (const auto & [eKi, eTile] : m_static->enemyUnits)
         {
             if (eKi >= 0 && static_cast<std::size_t>(eKi) < killed.size() &&

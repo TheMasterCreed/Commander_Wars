@@ -338,6 +338,7 @@ namespace Coordinator
         bool repairReplacementBudgetExhausted() const;
         std::span<const TilePoint> enemyPositionsFor(int ki) const;
         std::span<const TilePoint> alternateFrontAnchorsFor(int ki) const;
+        std::vector<TilePoint> liveEnemyPositions(std::span<const int> choices) const;
         std::vector<TilePoint> liveEnemyPositionsFor(int ki, std::span<const int> choices) const;
 
         int enemyPathDistance(int ki, TilePoint dest) const;

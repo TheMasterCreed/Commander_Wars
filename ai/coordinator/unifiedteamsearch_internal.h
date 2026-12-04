@@ -353,6 +353,15 @@ namespace Coordinator
         std::vector<std::uint32_t> capturableDestStamp;
         std::uint32_t curCapStamp{0};
 
+        struct CachedVacateRank
+        {
+            std::uint64_t teamVersion{0};
+            VacateRankKey rank;
+        };
+        mutable std::uint64_t vacateEnemyVersion{0};
+        mutable std::vector<TilePoint> vacateEnemies;
+        mutable std::vector<std::vector<CachedVacateRank>> vacateRanksBySlot;
+
         std::vector<int> order;
         std::vector<SlotPrioKey> prioBySlot;
         std::uint64_t bestTeamVersion{1};
@@ -540,7 +549,7 @@ namespace Coordinator
         // unifiedteamsearch_vacate.cpp
         VacateRankKey rankVacateCandidateWithEnemies(int uSlot, const MasterCandidate & c,
                                                      std::span<const TilePoint> enemiesForSlot) const;
-        VacateRankKey rankVacateCandidate(int uSlot, const MasterCandidate & c) const;
+        VacateRankKey rankVacateCandidate(int slot, int option) const;
         bool resolveDisplacementsForLockedTeam(const std::vector<int> & baseTeam,
                                                std::span<const std::pair<int, int>> lockedMoves,
                                                std::vector<int> & outTeam) const;
