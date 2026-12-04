@@ -881,6 +881,15 @@ namespace Coordinator
         origin.settled = true;
         m_stopFrontier.assign(1, m_origin);
         m_stopDistance.resize(m_states.size());
+        // Equal positive costs settle in FIFO discovery order, exactly the heap's
+        // (spent, sequence) order. Preserve the final read's settlement charge.
+        const bool uniform = grid.uniformStepCost() > 0;
+        const auto queueEntry = [&](const HeapEntry & entry) {
+            if (uniform)
+                m_heap.push_back(entry);
+            else
+                push(entry);
+        };
         // Starting from each newly reached legal endpoint covers every earliest arrival. A unit can
         // resume immediately from that endpoint instead of spending an intervening activation waiting.
         for (std::int32_t turn = 1; !beyondActivationLimit(turn, activationLimit) &&
@@ -894,15 +903,16 @@ namespace Coordinator
             m_nextStopFrontier.clear();
             m_heap.clear();
             std::int64_t sequence = 0;
+            std::size_t head = 0;
             for (const TilePoint tile : m_stopFrontier)
             {
                 const std::size_t cell = index(tile.x, tile.y);
                 m_stopDistance[cell] = {m_stopGeneration, 0};
-                push(HeapEntry{0, 0, m_states[cell].label.cost, sequence++, tile.x, tile.y});
+                queueEntry(HeapEntry{0, 0, m_states[cell].label.cost, sequence++, tile.x, tile.y});
             }
-            while (!m_heap.empty() && unsettledReadTiles > 0)
+            while (head < m_heap.size() && unsettledReadTiles > 0)
             {
-                const HeapEntry current = pop();
+                const HeapEntry current = uniform ? m_heap[head++] : pop();
                 const std::size_t cell = index(current.x, current.y);
                 if (current.spent != m_stopDistance[cell].spent)
                     continue;
@@ -947,7 +957,7 @@ namespace Coordinator
                     visited = {m_stopGeneration, spent};
                     const ActivationLabel nextLabel = enteredLabel(
                         {0, current.spent, current.cost}, cost, movementPoints);
-                    push(HeapEntry{0, spent, nextLabel.cost, sequence++, x, y});
+                    queueEntry(HeapEntry{0, spent, nextLabel.cost, sequence++, x, y});
                 }
             }
             m_stopFrontier.swap(m_nextStopFrontier);
