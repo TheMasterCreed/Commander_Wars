@@ -28,9 +28,7 @@ namespace Coordinator
         {
             ContinuationKey key;
             std::vector<std::uint64_t> blockedWords;
-            std::vector<std::uint64_t> openFacWords;
-            std::vector<std::uint64_t> killedCapWords;
-            std::vector<std::uint64_t> unstartedPokeWords;
+            std::vector<std::int32_t> removedEnemyIndices;
 
             friend bool operator==(const SeqStockCacheKey &, const SeqStockCacheKey &) = default;
         };
@@ -44,12 +42,8 @@ namespace Coordinator
                     h = hashCombine(h, a.hashValue());
                 for (const std::uint64_t w : k.blockedWords)
                     h = hashCombine(h, w);
-                for (const std::uint64_t w : k.openFacWords)
-                    h = hashCombine(h, w);
-                for (const std::uint64_t w : k.killedCapWords)
-                    h = hashCombine(h, w);
-                for (const std::uint64_t w : k.unstartedPokeWords)
-                    h = hashCombine(h, w);
+                for (const auto enemy : k.removedEnemyIndices)
+                    h = hashCombine(h, static_cast<std::size_t>(enemy));
                 return h;
             }
         };
@@ -2382,7 +2376,6 @@ namespace Coordinator
             computeBlockedStockNodes(eval, vacateKills, deterredShooters, &unstartedPokedSteps);
 
         ContinuationKey key = eval.afterReply;
-        std::vector<std::int32_t> killedInF0;
         for (const auto & actor : eval.actors)
         {
             if (actor.stockRow == NO_STOCK_ROW)
@@ -2458,30 +2451,10 @@ namespace Coordinator
         }
         std::stable_sort(key.begin(), key.end());
 
-        std::vector<int> killedCapRows;
-        for (std::size_t e = 0; e < m_local.units.size(); ++e)
-        {
-            if (!m_local.units[e].enemy)
-                continue;
-            const bool alive = state.aliveAfterReply[e] != 0 && state.hpAfterReply[e] > 0.0;
-            if (!alive)
-            {
-                killedInF0.push_back(static_cast<std::int32_t>(e));
-                if (m_local.units[e].capper)
-                    killedCapRows.push_back(static_cast<int>(e));
-            }
-            else if (m_local.units[e].capper && state.firedInE0[e] != 0 && state.isDeterredShooter[e] == 0 &&
-                     e < m_knowledge.units().size() && m_knowledge.units()[e].capturePoints > 0)
-            {
-                killedCapRows.push_back(static_cast<int>(e));
-            }
-        }
-        std::stable_sort(killedCapRows.begin(), killedCapRows.end());
-
-        const std::size_t blockedWordsCount =
-            (blocked.size() + TeamValueDetail::TEAM_BITS_PER_WORD - 1) / TeamValueDetail::TEAM_BITS_PER_WORD;
         SeqStockCacheKey cacheKey;
         cacheKey.key = key;
+        const std::size_t blockedWordsCount =
+            (blocked.size() + TeamValueDetail::TEAM_BITS_PER_WORD - 1) / TeamValueDetail::TEAM_BITS_PER_WORD;
         cacheKey.blockedWords.assign(blockedWordsCount, 0ULL);
         for (std::size_t i = 0; i < blocked.size(); ++i)
         {
@@ -2489,46 +2462,15 @@ namespace Coordinator
                 cacheKey.blockedWords[i / TeamValueDetail::TEAM_BITS_PER_WORD] |=
                     (std::uint64_t{1} << (i % TeamValueDetail::TEAM_BITS_PER_WORD));
         }
-        const std::size_t facWordCount =
-            (m_static->enemyCapperFactories.size() + TeamValueDetail::TEAM_BITS_PER_WORD - 1) /
-            TeamValueDetail::TEAM_BITS_PER_WORD;
-        cacheKey.openFacWords.assign(facWordCount, 0ULL);
-        for (std::size_t fi = 0; fi < m_static->enemyCapperFactories.size(); ++fi)
+        // Only actual removals affect enemyStockLoss. An enemy capper that fired
+        // can have the same interrupted-capture status while remaining in stock.
+        for (std::size_t e = 0; e < m_local.units.size(); ++e)
         {
-            const TilePoint ef = m_static->enemyCapperFactories[fi];
-            bool blockedByUs = false;
-            for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
+            const auto index = static_cast<std::int32_t>(e);
+            const bool alive = state.aliveAfterReply[e] != 0 && state.hpAfterReply[e] > 0.0;
+            if (m_local.units[e].enemy && !alive && m_stockField.enemyRowOf(index) != NO_STOCK_ROW)
             {
-                if (!m_local.units[ki].enemy && state.aliveAfterReply[ki] != 0 &&
-                    state.isLoadBundled[ki] == 0 && state.posAfterReply[ki] == ef)
-                {
-                    blockedByUs = true;
-                    break;
-                }
-            }
-            if (!blockedByUs)
-                cacheKey.openFacWords[fi / TeamValueDetail::TEAM_BITS_PER_WORD] |=
-                    (std::uint64_t{1} << (fi % TeamValueDetail::TEAM_BITS_PER_WORD));
-        }
-        cacheKey.killedCapWords.assign(
-            (m_unitCount + TeamValueDetail::TEAM_BITS_PER_WORD - 1) / TeamValueDetail::TEAM_BITS_PER_WORD, 0ULL);
-        for (const int kKi : killedCapRows)
-        {
-            const std::size_t u = static_cast<std::size_t>(kKi);
-            if (u < m_unitCount)
-                cacheKey.killedCapWords[u / TeamValueDetail::TEAM_BITS_PER_WORD] |=
-                    (std::uint64_t{1} << (u % TeamValueDetail::TEAM_BITS_PER_WORD));
-        }
-        const std::size_t pokeWordsCount =
-            (unstartedPokedSteps.size() + HP_NIBBLES_PER_WORD - 1) / HP_NIBBLES_PER_WORD;
-        cacheKey.unstartedPokeWords.assign(pokeWordsCount, 0ULL);
-        for (std::size_t i = 0; i < unstartedPokedSteps.size(); ++i)
-        {
-            if (unstartedPokedSteps[i] > 0)
-            {
-                cacheKey.unstartedPokeWords[i / HP_NIBBLES_PER_WORD] |=
-                    (static_cast<std::uint64_t>(unstartedPokedSteps[i]) & NIBBLE_MASK)
-                    << ((i % HP_NIBBLES_PER_WORD) * HP_NIBBLE_BITS);
+                cacheKey.removedEnemyIndices.push_back(index);
             }
         }
 
@@ -2555,7 +2497,7 @@ namespace Coordinator
                 key, m_baselineFloor.status == ReplyStockStatus::Valid ? &m_baselineFloor : nullptr, blocked, true);
             const MilliFunds ownVal = (owned.status == ReplyStockStatus::Valid ? owned.owned : 0) +
                 (fl.status == ReplyStockStatus::Valid ? fl.floor : 0);
-            const MilliFunds enemyLoss = killedInF0.empty() ? 0 : m_stockField.enemyStockLoss(killedInF0);
+            const MilliFunds enemyLoss = m_stockField.enemyStockLoss(cacheKey.removedEnemyIndices);
             const MilliFunds enemyVal = std::max<MilliFunds>(0, m_stockContext.enemyOptimum() - enemyLoss);
             const MilliFunds spawnGain = (fl.status == ReplyStockStatus::Valid && !m_properties.empty())
                 ? m_stockContext.futureFactorySpawnGain(key, fl, m_properties, m_knowledge.observerId(), blocked)

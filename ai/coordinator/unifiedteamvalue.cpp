@@ -2618,15 +2618,14 @@ namespace Coordinator
     {
         if (!m_stockContext.valid())
             return;
+        // Tuning can install prices before floor verification fails.
+        ++m_stockBaselineVersion;
+        if (m_fast && m_fast->stockMemo)
+            clearStockMemoState(m_fast->stockMemo.get());
         const auto tuned = m_stockContext.tune(eval.afterReply, UNIFIED_STOCK_TUNE_ROUNDS);
         m_stockTuned = true;
-        ++m_stockBaselineVersion;
         if (tuned.status == ReplyStockStatus::Valid && tuned.floor.status == ReplyStockStatus::Valid)
-        {
             m_baselineFloor = tuned.floor;
-            if (m_fast && m_fast->stockMemo)
-                clearStockMemoState(m_fast->stockMemo.get());
-        }
     }
 
     std::vector<TilePoint> UnifiedTeamEvaluator::liveEnemyPositionsFor(int, std::span<const int> choices) const
