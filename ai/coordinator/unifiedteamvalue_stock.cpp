@@ -3643,11 +3643,11 @@ namespace Coordinator
 
         const auto queryPadBestTurns = [&](int ki, TilePoint dest, int move, bool & onPadOut,
                                            int & minTurnsOut, std::int32_t & bestStepsOut,
-                                           int & reqFuelOut, TilePoint & bestSiteOut, bool forFuel) {
+                                           std::int64_t & reqFuelOut, TilePoint & bestSiteOut, bool forFuel) {
             onPadOut = false;
             minTurnsOut = UNIFIED_UNREACHABLE_COST;
             bestStepsOut = 0;
-            reqFuelOut = std::numeric_limits<int>::max();
+            reqFuelOut = std::numeric_limits<std::int64_t>::max();
             bestSiteOut = INVALID_TILE;
             const bool ignoreCol = m_local.units[static_cast<std::size_t>(ki)].ignoresCollision;
             for (const TilePoint site : repairSites)
@@ -3688,17 +3688,21 @@ namespace Coordinator
                     continue;
                 }
                 const int t = unitTurnSteppedTurns(ki, dest, site, move, false);
-                if (t < UNIFIED_UNREACHABLE_COST && t < minTurnsOut)
-                {
-                    minTurnsOut = t;
-                    bestStepsOut = steps;
-                    bestSiteOut = site;
-                    const int d = tilePathDistance(ki, dest, site, false);
-                    const int minDaily = std::max(0, m_local.units[static_cast<std::size_t>(ki)].dailyFuelCost -
-                                                 (m_local.units[static_cast<std::size_t>(ki)].isStealthed
-                                                      ? m_local.units[static_cast<std::size_t>(ki)].stealthFuelExtra : 0));
-                    reqFuelOut = d + std::max(0, std::max(1, t) - 1) * minDaily;
-                }
+                if (t >= UNIFIED_UNREACHABLE_COST || t > minTurnsOut || (t == minTurnsOut && !forFuel))
+                    continue;
+
+                const int routeFuel = tilePathDistance(ki, dest, site, false);
+                const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
+                const int minDaily = std::max(0, pawn.dailyFuelCost - (pawn.isStealthed ? pawn.stealthFuelExtra : 0));
+                const std::int64_t required = static_cast<std::int64_t>(routeFuel) +
+                    static_cast<std::int64_t>(std::max(0, t - 1)) * minDaily;
+                if (t == minTurnsOut && required >= reqFuelOut)
+                    continue;
+
+                minTurnsOut = t;
+                bestStepsOut = steps;
+                bestSiteOut = site;
+                reqFuelOut = required;
             }
         };
 
@@ -3743,7 +3747,7 @@ namespace Coordinator
             bool onFuelPad = false;
             int minFuelTurns = UNIFIED_UNREACHABLE_COST;
             std::int32_t fuelSteps = 0;
-            int reqFuel = std::numeric_limits<int>::max();
+            std::int64_t reqFuel = std::numeric_limits<std::int64_t>::max();
             TilePoint unusedFuelSite = INVALID_TILE;
             const int futureMove = std::max(1, std::max(pawn.movement, pawn.movementBeforeFuel));
             if (hasFuelUpkeep)
@@ -3793,7 +3797,7 @@ namespace Coordinator
                     starveT = 1 + fuelNext / minDaily;
                 // Fix L23964: if no refuel pad exists, a unit starving inside < horizon IS doomed!
                 const bool doomed = fuelNext < 0 ||
-                    (reqFuel < std::numeric_limits<int>::max() ? fuelNext < reqFuel : starveT < horizon);
+                    (reqFuel < std::numeric_limits<std::int64_t>::max() ? fuelNext < reqFuel : starveT < horizon);
                 if (doomed && starveT < horizon)
                 {
                     // Fix enemy cargo scaling bug: cargo loss is full cargoCost, never multiplied by transport HP fraction!
@@ -3810,7 +3814,7 @@ namespace Coordinator
             bool onHealPad = false;
             int turnsToRepair = horizon;
             std::int32_t chosenSteps = 0;
-            int unusedReq = 0;
+            std::int64_t unusedReq = 0;
             TilePoint bestPadTile = INVALID_TILE;
             queryPadBestTurns(static_cast<int>(ki), dest, std::max(1, pawn.movement), onHealPad, turnsToRepair, chosenSteps, unusedReq, bestPadTile, false);
             if (!onHealPad && turnsToRepair < UNIFIED_UNREACHABLE_COST)
