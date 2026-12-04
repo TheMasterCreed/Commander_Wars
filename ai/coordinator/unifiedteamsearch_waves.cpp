@@ -2915,29 +2915,35 @@ namespace Coordinator
         }
     }
 
-    void UnifiedSearchContext::runPostPairConvergenceLoop()
+    void UnifiedSearchContext::runPostPairConvergenceLoop(const SearchPhaseProfile * profile)
     {
         if (out.pairImprovements <= 0 || evaluator.evalCount() >= maxEvals || work < replayTariff)
         {
             return;
         }
+        const auto runPhase = [&](const char * name, const auto & run) {
+            if (profile != nullptr)
+                (*profile)(name, run);
+            else
+                run();
+        };
         while (evaluator.evalCount() < maxEvals && work >= replayTariff)
         {
             const std::uint64_t verBefore = bestTeamVersion;
             const UnifiedTeamScore scoreBefore = out.bestScore;
             if (bestTeamVersion != lastDescentVersion)
             {
-                runCoordinateDescent(false);
+                runPhase("post_pair_descent", [&] { runCoordinateDescent(false); });
             }
             int escImp = 0;
             if (bestTeamVersion != lastVacateVersion && evaluator.evalCount() < maxEvals && work >= replayTariff)
             {
-                escImp += runGeneralVacateAndCyclePass();
+                runPhase("post_pair_general_vacate", [&] { escImp += runGeneralVacateAndCyclePass(); });
             }
             if (escImp == 0 && bestTeamVersion != lastCoupledVersion &&
                 evaluator.evalCount() < maxEvals && work >= replayTariff)
             {
-                escImp += runCoupledComponentEscapePass();
+                runPhase("post_pair_coupled_component_escape", [&] { escImp += runCoupledComponentEscapePass(); });
             }
             const bool improved = out.bestScore.strictlyBetterThan(scoreBefore) ||
                 bestTeamVersion != verBefore || escImp > 0;
@@ -3370,7 +3376,7 @@ namespace Coordinator
         }
     }
 
-    void UnifiedSearchContext::runPostPairConvergenceAndPolish()
+    void UnifiedSearchContext::runPostPairConvergenceAndPolish(const SearchPhaseProfile * profile)
     {
         // Same-tile polish before firing-tile swaps & convergence loop.
         polishSameTileWaitCandidates(false, false);
@@ -3379,7 +3385,7 @@ namespace Coordinator
         runSameTargetFireTileSwapPass();
 
         // Post-pair convergence loop.
-        runPostPairConvergenceLoop();
+        runPostPairConvergenceLoop(profile);
 
         // Relay Capture Preservation Pass (B17).
         runRelayCapturePreservationPass();

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <queue>
@@ -42,6 +43,8 @@ namespace Coordinator
     inline constexpr unsigned REGIME_SHIFT_SAFE = 12U;
     inline constexpr unsigned BLOCKED_FIRE_KEY_SHIFT = 32U;
     inline constexpr std::size_t REGIME_HASH_TARGET_PRIME = 83492791U;
+
+    using SearchPhaseProfile = std::function<void(const char *, const std::function<void()> &)>;
 
     bool isMultiOrSingleUnloadBundle(const ActionBundle & b);
 
@@ -561,10 +564,10 @@ namespace Coordinator
         void runWallbreakPass();
         void polishSameTileWaitCandidates(bool allowUnloadAndMissile, bool testFireOrders);
         void runSameTargetFireTileSwapPass();
-        void runPostPairConvergenceLoop();
+        void runPostPairConvergenceLoop(const SearchPhaseProfile * profile);
         void runRelayCapturePreservationPass();
         void runOpenTilePositiveFirePolishPass();
         void runFireOrderPolishPass();
-        void runPostPairConvergenceAndPolish();
+        void runPostPairConvergenceAndPolish(const SearchPhaseProfile * profile);
     };
 }

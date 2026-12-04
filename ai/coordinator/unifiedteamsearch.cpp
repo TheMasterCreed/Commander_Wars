@@ -3126,7 +3126,18 @@ namespace Coordinator
         profilePass("fire_handoff", [&] { ctx.runFireHandoffPass(); });
         profilePass("focus_fire_wave", [&] { ctx.runFocusFireWavePass(); });
         profilePass("wallbreak", [&] { ctx.runWallbreakPass(); });
-        profilePass("post_pair_convergence_and_polish", [&] { ctx.runPostPairConvergenceAndPolish(); });
+        SearchPhaseProfile convergenceProfile;
+        if (profile.isOpen())
+        {
+            convergenceProfile = [&](const char * name, const std::function<void()> & run) {
+                if (profile.isOpen())
+                    writeProfile(QByteArray("post_pair_phase_start phase=") + name + '\n');
+                profilePass(name, run);
+            };
+        }
+        profilePass("post_pair_convergence_and_polish_inclusive", [&] {
+            ctx.runPostPairConvergenceAndPolish(convergenceProfile ? &convergenceProfile : nullptr);
+        });
 
         out.evals = evaluator.evalCount();
         out.pruned = evaluator.prunedCount();
