@@ -1614,6 +1614,15 @@ namespace Coordinator
             std::array<std::vector<std::size_t>, PROD_WAVE_BUCKETS> ownStopRelevantEnemiesByWave;
         };
 
+        struct SiteTemplatePrice
+        {
+            MilliFunds today{0};
+            MilliFunds future{0};
+        };
+        using SitePriceIndex = std::vector<std::vector<SiteTemplatePrice>>;
+        static std::shared_ptr<const SitePriceIndex> buildSitePriceIndex(const ProductionModelInput & input);
+        std::shared_ptr<const SitePriceIndex> sitePrices;
+
         std::shared_ptr<StaticCache> sc{std::make_shared<StaticCache>()};
         std::shared_ptr<const DynamicSnapshot> dynSnap{std::make_shared<const DynamicSnapshot>()};
         std::shared_ptr<DynamicSnapshot> mutableDynSnap;

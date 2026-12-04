@@ -624,6 +624,7 @@ namespace Coordinator
         out.m_liveNavalEnemyCount = m_liveNavalEnemyCount;
 
         auto fast = std::make_shared<FastCache>();
+        fast->sitePrices = FastCache::buildSitePriceIndex(out.m_input);
         fast->sc = m_fast->sc;
         fast->siteCount = m_fast->siteCount;
         fast->tmplCount = m_fast->tmplCount;
@@ -710,6 +711,7 @@ namespace Coordinator
         auto fast = std::make_shared<FastCache>();
         fast->isParallelWorker = true;
         fast->prof.enabled = false;
+        fast->sitePrices = m_fast->sitePrices;
         fast->sc = m_fast->sc;
         fast->dynSnap = m_fast->dynSnap;
         fast->siteCount = m_fast->siteCount;
@@ -1537,6 +1539,44 @@ namespace Coordinator
             useAw4, defensePerStarPct, hpDefenseReduction);
     }
 
+    std::shared_ptr<const UnifiedProductionModel::FastCache::SitePriceIndex>
+    UnifiedProductionModel::FastCache::buildSitePriceIndex(const ProductionModelInput & input)
+    {
+        auto index = std::make_shared<SitePriceIndex>(input.sites.size());
+        for (std::size_t siteIndex = 0; siteIndex < input.sites.size(); ++siteIndex)
+        {
+            const auto & site = input.sites[siteIndex];
+            const auto & buildable = site.buildableTemplateIndices;
+            if (buildable.empty())
+                continue;
+            auto & prices = (*index)[siteIndex];
+            const auto indexOverrides = [&](std::span<const MilliFunds> overrides,
+                                            MilliFunds SiteTemplatePrice::* value) {
+                if (overrides.size() != buildable.size())
+                    return;
+                for (std::size_t choice = 0; choice < buildable.size(); ++choice)
+                {
+                    const int templateIndex = buildable[choice];
+                    const MilliFunds overrideCost = overrides[choice];
+                    if (templateIndex < 0 || static_cast<std::size_t>(templateIndex) >= input.templates.size() ||
+                        overrideCost <= 0)
+                        continue;
+                    if (prices.empty())
+                        prices.resize(input.templates.size());
+                    auto & entry = prices[static_cast<std::size_t>(templateIndex)].*value;
+                    // Older/modded data may list a template more than once. The first positive override wins.
+                    if (entry == 0)
+                        entry = overrideCost;
+                }
+            };
+            indexOverrides(site.buildableTemplateCosts, &SiteTemplatePrice::today);
+            indexOverrides(site.buildableTemplateFutureCosts.empty()
+                               ? site.buildableTemplateCosts : site.buildableTemplateFutureCosts,
+                           &SiteTemplatePrice::future);
+        }
+        return index;
+    }
+
     MilliFunds UnifiedProductionModel::templateCostFor(int siteIdx, int tmplIdx, std::int32_t spawnTurn) const
     {
         if (tmplIdx < 0 || static_cast<std::size_t>(tmplIdx) >= m_input.templates.size())
@@ -1544,16 +1584,30 @@ namespace Coordinator
         const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
         if (siteIdx >= 0 && static_cast<std::size_t>(siteIdx) < m_input.sites.size())
         {
-            const auto & site = m_input.sites[static_cast<std::size_t>(siteIdx)];
-            const auto & costVec = (spawnTurn > 0 && !site.buildableTemplateFutureCosts.empty())
-                ? site.buildableTemplateFutureCosts
-                : site.buildableTemplateCosts;
-            if (costVec.size() == site.buildableTemplateIndices.size())
+            const auto siteIndex = static_cast<std::size_t>(siteIdx);
+            if (m_fast != nullptr && m_fast->sitePrices != nullptr)
             {
-                for (std::size_t bi = 0; bi < site.buildableTemplateIndices.size(); ++bi)
+                const auto & prices = (*m_fast->sitePrices)[siteIndex];
+                if (!prices.empty())
                 {
-                    if (site.buildableTemplateIndices[bi] == tmplIdx && costVec[bi] > 0)
-                        return costVec[bi];
+                    const auto & price = prices[static_cast<std::size_t>(tmplIdx)];
+                    const MilliFunds overrideCost = spawnTurn > 0 ? price.future : price.today;
+                    if (overrideCost > 0)
+                        return overrideCost;
+                }
+            }
+            else
+            {
+                const auto & site = m_input.sites[siteIndex];
+                const auto & costVec = (spawnTurn > 0 && !site.buildableTemplateFutureCosts.empty())
+                    ? site.buildableTemplateFutureCosts : site.buildableTemplateCosts;
+                if (costVec.size() == site.buildableTemplateIndices.size())
+                {
+                    for (std::size_t bi = 0; bi < site.buildableTemplateIndices.size(); ++bi)
+                    {
+                        if (site.buildableTemplateIndices[bi] == tmplIdx && costVec[bi] > 0)
+                            return costVec[bi];
+                    }
                 }
             }
         }
