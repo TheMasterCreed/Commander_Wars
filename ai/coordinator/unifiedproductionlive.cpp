@@ -210,24 +210,6 @@ namespace Coordinator
             return std::max<MilliFunds>(0, ePlan1.totalValue - withoutVal);
         }
 
-        bool enemyCrossesHigherTier(const ProductionModelInput & eInp, MilliFunds prevB, MilliFunds nextB)
-        {
-            for (const auto & es : eInp.sites)
-            {
-                if (es.owner != OwnerSign::Ours)
-                    continue;
-                for (const int ti : es.buildableTemplateIndices)
-                {
-                    if (ti < 0 || static_cast<std::size_t>(ti) >= eInp.templates.size())
-                        continue;
-                    const MilliFunds c = eInp.templates[static_cast<std::size_t>(ti)].cost;
-                    if (c > prevB && c <= nextB)
-                        return true;
-                }
-            }
-            return false;
-        }
-
         void runEnemyBlockDenialForSide(
             LiveBoardFactCache & ctx, const SideUnitRoster & ownRoster, const SideUnitRoster & enemyRoster,
             const UnifiedProductionModel & eModel0, const UnifiedProductionModel * eModel1,
@@ -454,18 +436,6 @@ namespace Coordinator
             }
             eRolledCap[0] = eAccCap;
 
-            MilliFunds eMaxCost = 0;
-            for (const auto & es : eInp.sites)
-            {
-                if (es.owner != OwnerSign::Ours)
-                    continue;
-                for (const int ti : es.buildableTemplateIndices)
-                {
-                    if (ti >= 0 && static_cast<std::size_t>(ti) < eInp.templates.size())
-                        eMaxCost = std::max(eMaxCost, eInp.templates[static_cast<std::size_t>(ti)].cost);
-                }
-            }
-
             std::optional<UnifiedProductionModel> eModel1;
             ProductionPlan ePlan1;
             const MilliFunds eWave1Budget = std::max<MilliFunds>(0, ePlan0.remainingFunds + eIncome - eInp.nextTurnRepairBill);
@@ -474,7 +444,6 @@ namespace Coordinator
                 const UnifiedProductionModel * curModelPtr = &eModel0;
                 std::optional<UnifiedProductionModel> rollingModel;
                 ProductionPlan prevPlan = ePlan0;
-                MilliFunds prevBudget = eWave0Budget;
                 std::int32_t rolledUpTo = 0;
                 for (std::int32_t tau = 1; tau < eRollH - 1; ++tau)
                 {
@@ -484,7 +453,11 @@ namespace Coordinator
                     curModelPtr->carryPurchasesForward(curEInp, prevPlan, true);
                     const MilliFunds waveBudget = std::max<MilliFunds>(
                         0, prevPlan.remainingFunds + curEInp.nextTurnIncome - repairTau);
-                    if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0)
+                    const bool hasPendingClaimIncome = std::ranges::any_of(
+                        curEInp.properties, [&](const ProductionCapturableProperty & cp) {
+                            return cp.income > 0 && cp.claimedTurn > 0 && cp.claimedTurn < curEInp.horizonTurns;
+                        });
+                    if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0 && !hasPendingClaimIncome)
                         break;
                     curEInp.currentFunds = waveBudget;
                     UnifiedProductionModel nextMdl = curModelPtr->cloneForNextWave(curEInp);
@@ -506,20 +479,11 @@ namespace Coordinator
                     eRolledCap[static_cast<std::size_t>(tau)] = eAccCap;
                     rolledUpTo = tau;
                     prevPlan = tauPlan;
-                    prevBudget = waveBudget;
                     rollingModel.emplace(std::move(nextMdl));
                     curModelPtr = &(*rollingModel);
-                    if (tauPlan.orders.empty() && waveBudget >= eMaxCost)
-                        break;
                 }
-                const MilliFunds steadyStep = eSiteMaxCapSum > 0
-                    ? std::min(std::max<MilliFunds>(0, eIncome), eSiteMaxCapSum)
-                    : std::max<MilliFunds>(0, eIncome);
                 for (std::int32_t tau = rolledUpTo + 1; tau < eRollH; ++tau)
-                {
-                    eAccCap += steadyStep;
                     eRolledCap[static_cast<std::size_t>(tau)] = eAccCap;
-                }
             }
             for (std::size_t tau = 0; tau < totalEnemyFutureCombatCap.size() && tau < eRolledCap.size(); ++tau)
                 totalEnemyFutureCombatCap[tau] += std::max<MilliFunds>(0, eRolledCap[tau] - eLiveBase);

@@ -260,8 +260,6 @@ namespace Coordinator
 
     namespace
     {
-        static constexpr std::int32_t MAX_SURPLUS_ROLLOUT_WAVES = 3;
-
         void appendProjectedEnemySpawnOrder(
             ProductionModelInput & targetInp, const ProductionModelInput & mirrorInp,
             const ProductionBuildOrder & ord, std::int32_t delayWave,
@@ -385,17 +383,11 @@ namespace Coordinator
         curEInp.currentFunds = enemyWave0Funds;
 
         std::vector<TilePoint> enemySiteTiles;
-        MilliFunds eMaxCost = 0;
         for (const auto & ms : curEInp.sites)
         {
             if (ms.owner != OwnerSign::Ours || ms.tile == INVALID_TILE)
                 continue;
             enemySiteTiles.push_back(ms.tile);
-            for (const int ti : ms.buildableTemplateIndices)
-            {
-                if (ti >= 0 && static_cast<std::size_t>(ti) < curEInp.templates.size())
-                    eMaxCost = std::max(eMaxCost, curEInp.templates[static_cast<std::size_t>(ti)].cost);
-            }
         }
         if (enemySiteTiles.empty())
             return;
@@ -427,7 +419,10 @@ namespace Coordinator
             curEInp.computeOwnSiteSurpluses = false;
             curRef.carryPurchasesForward(curEInp, prevPlan, true);
             const MilliFunds waveBudget = std::max<MilliFunds>(0, prevPlan.remainingFunds + curEInp.nextTurnIncome - repairTau);
-            if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0)
+            const bool hasPendingClaimIncome = std::ranges::any_of(curEInp.properties, [&](const ProductionCapturableProperty & cp) {
+                return cp.income > 0 && cp.claimedTurn > 0 && cp.claimedTurn < curEInp.horizonTurns;
+            });
+            if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0 && !hasPendingClaimIncome)
                 break;
             curEInp.currentFunds = waveBudget;
             UnifiedProductionModel nextMdl = curRef.cloneForNextWave(curEInp);
@@ -436,8 +431,6 @@ namespace Coordinator
                 appendProjectedEnemySpawnOrder(m_input, curEInp, ord, tau, existingWave0Tiles);
             prevPlan = tauPlan;
             rollingModel.emplace(std::move(nextMdl));
-            if (tauPlan.orders.empty() && waveBudget >= eMaxCost)
-                break;
         }
         m_input.enemyRolloutPreprojected = true;
     }
@@ -6223,7 +6216,7 @@ namespace Coordinator
             return 0;
         const auto initOutcome = m.initialProductionState(budget, cov, claims);
         const auto st = m.searchStateFromOutcome(initOutcome);
-        return m.evaluateSingleTurnGreedy(sites, budget, 0, st, true, true, true).utility;
+        return m.evaluateSingleTurnGreedy(sites, budget, 0, st, true, true, true, false).utility;
     }
 
     MilliFunds UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
@@ -6242,7 +6235,9 @@ namespace Coordinator
             const std::int32_t remTurns = std::max<std::int32_t>(1, H - w);
             const MilliFunds budgetW = outcome.remainingFunds + waveBudget;
             const auto st = m.searchStateFromOutcome(outcome);
-            auto waveOut = m.evaluateSingleTurnGreedy(sites, budgetW, w, st, false, true, false);
+            auto waveOut = m.evaluateSingleTurnGreedy(sites, budgetW, w, st, false, true, false, true);
+            if (w > 0 && waveOut.utility <= 0 && m.m_fast && budgetW >= m.m_fast->maxOwnBuildableCost)
+                break;
             weightedSum += waveOut.utility;
             weightSum += remTurns;
             outcome = std::move(waveOut);
@@ -6259,7 +6254,7 @@ namespace Coordinator
         const std::size_t tmplCount = m.m_fast->tmplCount;
         const std::size_t propCount = input.properties.size();
         const std::int32_t H = std::max<std::int32_t>(1, input.horizonTurns);
-        const std::int32_t rolloutWaves = std::min<std::int32_t>(MAX_SURPLUS_ROLLOUT_WAVES, ctx.incWaves);
+        const std::int32_t rolloutWaves = ctx.incWaves;
         const auto & candSite = input.sites[static_cast<std::size_t>(si)];
         const bool isOwnSite = candSite.owner == OwnerSign::Ours;
         MilliFunds liveSurplus = 0;
@@ -6277,18 +6272,21 @@ namespace Coordinator
             const MilliFunds withoutLive =
                 evaluateSitesSurplusWith(m, refSites, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed);
             liveSurplus = std::max<MilliFunds>(0, ctx.baselineLive - withoutLive);
-            const MilliFunds withoutFuture = evaluateSitesMultiWavePerWaveSurplus(
-                m, refSites, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
-            futureSurplus = std::max<MilliFunds>(0, ctx.baselineFuture - withoutFuture);
-            if (ctx.growthBudget > ctx.steadyBudget)
+            if (ctx.growthBudget > 0)
             {
-                const MilliFunds withoutGrowth = evaluateSitesMultiWavePerWaveSurplus(
-                    m, refSites, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
-                growthFutureSurplus = std::max<MilliFunds>(0, ctx.baselineGrowth - withoutGrowth);
-            }
-            else
-            {
-                growthFutureSurplus = futureSurplus;
+                const MilliFunds withoutFuture = evaluateSitesMultiWavePerWaveSurplus(
+                    m, refSites, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
+                futureSurplus = std::max<MilliFunds>(0, ctx.baselineFuture - withoutFuture);
+                if (ctx.growthBudget > ctx.steadyBudget)
+                {
+                    const MilliFunds withoutGrowth = evaluateSitesMultiWavePerWaveSurplus(
+                        m, refSites, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
+                    growthFutureSurplus = std::max<MilliFunds>(0, ctx.baselineGrowth - withoutGrowth);
+                }
+                else
+                {
+                    growthFutureSurplus = futureSurplus;
+                }
             }
         }
         else
@@ -6368,18 +6366,21 @@ namespace Coordinator
                     liveSurplus = std::max(liveSurplus, std::max<MilliFunds>(0, withSiteProbe - baselineProbe));
                 }
             }
-            const MilliFunds withSiteFuture = evaluateSitesMultiWavePerWaveSurplus(
-                m, augmented, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
-            futureSurplus = std::max<MilliFunds>(0, withSiteFuture - ctx.baselineFuture);
-            if (ctx.growthBudget > ctx.steadyBudget)
+            if (ctx.growthBudget > 0)
             {
-                const MilliFunds withSiteGrowth = evaluateSitesMultiWavePerWaveSurplus(
-                    m, augmented, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
-                growthFutureSurplus = std::max<MilliFunds>(0, withSiteGrowth - ctx.baselineGrowth);
-            }
-            else
-            {
-                growthFutureSurplus = futureSurplus;
+                const MilliFunds withSiteFuture = evaluateSitesMultiWavePerWaveSurplus(
+                    m, augmented, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
+                futureSurplus = std::max<MilliFunds>(0, withSiteFuture - ctx.baselineFuture);
+                if (ctx.growthBudget > ctx.steadyBudget)
+                {
+                    const MilliFunds withSiteGrowth = evaluateSitesMultiWavePerWaveSurplus(
+                        m, augmented, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
+                    growthFutureSurplus = std::max<MilliFunds>(0, withSiteGrowth - ctx.baselineGrowth);
+                }
+                else
+                {
+                    growthFutureSurplus = futureSurplus;
+                }
             }
         }
         MilliFunds recurringSiteWave = std::max(futureSurplus, growthFutureSurplus);
@@ -6526,8 +6527,10 @@ namespace Coordinator
         // Conserve recurring Class-3 production surplus against future income without current-cash leakage.
         const MilliFunds steadyBudget = std::max(netOwnIncome, avgHorizonIncome);
         const MilliFunds growthBudget = std::max(steadyBudget, peakHorizonIncome);
-        if (growthBudget <= 0)
+        const bool strandedInitialFunds = growthBudget <= 0 && ownSites.empty() && m_input.currentFunds > 0;
+        if (growthBudget <= 0 && !strandedInitialFunds)
             return;
+        const MilliFunds liveProbeBudget = strandedInitialFunds ? m_input.currentFunds : steadyBudget;
 
         if (m_input.horizonTurns > 1)
         {
@@ -6549,7 +6552,7 @@ namespace Coordinator
         FastCache::StaticCache::ScopedFreeze scFreeze(fast.sc.get());
 
         const MilliFunds baselineLive =
-            UnifiedProductionInternalAccess::evaluateSitesSurplusWith(*this, ownSites, steadyBudget, baseCoverage, baseClaimed);
+            UnifiedProductionInternalAccess::evaluateSitesSurplusWith(*this, ownSites, liveProbeBudget, baseCoverage, baseClaimed);
         std::vector<std::int32_t> futureClaimed(propCount, H);
         for (std::size_t pi = 0; pi < propCount && pi < futureClaimed.size(); ++pi)
         {
@@ -6587,7 +6590,7 @@ namespace Coordinator
             if (reachableFromOwn)
                 futureCoverage[ei] = 1.0;
         }
-        const std::int32_t rolloutWaves = std::min<std::int32_t>(MAX_SURPLUS_ROLLOUT_WAVES, incWaves);
+        const std::int32_t rolloutWaves = incWaves;
         const MilliFunds baselineFuture = UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
             *this, ownSites, steadyBudget, rolloutWaves, futureCoverage, futureClaimed);
         const MilliFunds baselineGrowth = growthBudget > steadyBudget
@@ -6601,7 +6604,7 @@ namespace Coordinator
         std::vector<MilliFunds> computedOwnOneTime(siteCount, 0);
 
         const UnifiedProductionInternalAccess::SiteCaptureSurplusContext surplusCtx{
-            ownSites, steadyBudget, growthBudget, incWaves, baseCoverage, futureCoverage, baseClaimed, futureClaimed,
+            ownSites, liveProbeBudget, growthBudget, incWaves, baseCoverage, futureCoverage, baseClaimed, futureClaimed,
             baselineLive, baselineFuture, baselineGrowth,
             computedSurplus, computedOneTime, computedOwnLoss, computedOwnOneTime,
         };

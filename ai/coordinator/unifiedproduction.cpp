@@ -534,7 +534,10 @@ namespace Coordinator
 
     void UnifiedProductionModel::FastCache::clearDynamicCaches()
     {
-        bigOpenSitePlanCache.clear();
+        exactSubsetPlanCache.clear();
+        cachedBoundFutureReady = false;
+        cachedOptWave1Slopes.clear();
+        cachedOptWave2Slopes.clear();
         greedyMemo.clear();
         greedyMemoSiteArena.clear();
         greedyMemoCovArena.clear();
@@ -558,7 +561,6 @@ namespace Coordinator
         transportCache.clear();
         screenCache.clear();
         screenCovArena.clear();
-        exactSubsetPlanCache.clear();
         baseT1Cache.clear();
         resetCombatCache();
     }
@@ -737,6 +739,9 @@ namespace Coordinator
         fast->tileToProp = m_fast->tileToProp;
         fast->tileToNonOwnSite = m_fast->tileToNonOwnSite;
         fast->tileToOwnSite = m_fast->tileToOwnSite;
+        fast->cachedBoundFutureReady = m_fast->cachedBoundFutureReady;
+        fast->cachedOptWave1Slopes = m_fast->cachedOptWave1Slopes;
+        fast->cachedOptWave2Slopes = m_fast->cachedOptWave2Slopes;
         out.m_fast = std::move(fast);
         out.m_marginalCacheMutex = nullptr;
         return out;
@@ -872,6 +877,10 @@ namespace Coordinator
             mirror.currentFunds = enemyFunds;
             mirror.nextTurnIncome = enemyIncome > 0 ? enemyIncome : src.nextTurnIncome;
 
+            const bool hasFriendlyLiveCappers = src.friendlyCapperCount > 0 ||
+                std::ranges::any_of(src.friendlyCombatUnits, [](const ProductionFriendlyCombatUnit & fu) {
+                    return fu.liveCapital > 0 && fu.canCapture;
+                });
             mirror.properties.reserve(src.properties.size());
             for (const auto & p : src.properties)
             {
@@ -880,8 +889,12 @@ namespace Coordinator
                     mp.owner = OwnerSign::Enemy;
                 else if (p.owner == OwnerSign::Enemy)
                     mp.owner = OwnerSign::Ours;
-                mp.claimedTurn = src.horizonTurns;
-                mp.enemyCapperTurn = src.horizonTurns;
+                mp.claimedTurn = p.enemyCapperTurn < src.horizonTurns
+                    ? std::max<std::int32_t>(0, p.enemyCapperTurn)
+                    : src.horizonTurns;
+                mp.enemyCapperTurn = (hasFriendlyLiveCappers && p.claimedTurn < src.horizonTurns)
+                    ? std::max<std::int32_t>(0, p.claimedTurn)
+                    : UNIFIED_PROD_UNREACHABLE_TURNS;
                 mirror.properties.push_back(std::move(mp));
             }
 
@@ -912,10 +925,20 @@ namespace Coordinator
             }
             if (mirror.enemies.empty())
             {
+                const bool hasExplicitDirectRoster = src.friendlyDirectVehicleCount > 0 && src.friendlyDirectCapital > 0;
+                MilliFunds remDirectCap = std::max<MilliFunds>(0, src.friendlyDirectCapital);
+                std::int32_t remDirectVeh = std::max<std::int32_t>(0, src.friendlyDirectVehicleCount);
+                MilliFunds remCapperCap = std::max<MilliFunds>(0, src.totalFriendlyCombatCapital);
                 const MilliFunds oppBudget = std::max<MilliFunds>(mirror.nextTurnIncome, src.currentFunds);
                 for (const auto & ms : mirror.sites)
                 {
                     if (ms.owner != OwnerSign::Enemy || ms.tile == INVALID_TILE)
+                        continue;
+                    const bool placeDirect = hasExplicitDirectRoster && remDirectVeh > 0 && remDirectCap > 0;
+                    const MilliFunds slotCap = hasExplicitDirectRoster
+                        ? (placeDirect ? remDirectCap : remCapperCap)
+                        : oppBudget;
+                    if (hasExplicitDirectRoster && slotCap <= 0)
                         continue;
                     int bestTi = -1;
                     MilliFunds bestCost = 0;
@@ -924,7 +947,13 @@ namespace Coordinator
                         if (ti < 0 || static_cast<std::size_t>(ti) >= src.templates.size())
                             continue;
                         const auto & t = src.templates[static_cast<std::size_t>(ti)];
-                        if (!t.hasWeapons || t.cost <= 0 || (oppBudget > 0 && t.cost > oppBudget))
+                        if (!t.hasWeapons || t.cost <= 0 || (slotCap > 0 && t.cost > slotCap))
+                            continue;
+                        if (!t.canMoveAndFire && src.friendlyIndirectCount <= 0)
+                            continue;
+                        if (placeDirect && (!t.canMoveAndFire || t.canCapture))
+                            continue;
+                        if (hasExplicitDirectRoster && !placeDirect && !t.canCapture)
                             continue;
                         if (bestTi < 0 || t.cost > bestCost)
                         {
@@ -952,6 +981,15 @@ namespace Coordinator
                         eu.unitType = t.unitType;
                         mirror.enemies.push_back(eu);
                         enemyTmplIndices.push_back(bestTi);
+                        if (placeDirect)
+                        {
+                            remDirectCap = std::max<MilliFunds>(0, remDirectCap - t.cost);
+                            --remDirectVeh;
+                        }
+                        else if (hasExplicitDirectRoster)
+                        {
+                            remCapperCap = std::max<MilliFunds>(0, remCapperCap - t.cost);
+                        }
                     }
                 }
             }
@@ -1000,6 +1038,16 @@ namespace Coordinator
                 fu.liveCapital = static_cast<MilliFunds>(std::llround(
                     (static_cast<double>(e.replacementCost) * e.hp) / UNIFIED_PROD_FULL_HP));
                 mirror.friendlyCombatUnits.push_back(fu);
+                ++mirror.friendlyCombatUnitCount;
+                if (e.canCapture)
+                    ++mirror.friendlyCapperCount;
+                if (!e.canMoveAndFire && e.maxRange > 1 && !ProdInternal::isNavalUnitType(e.unitType))
+                    ++mirror.friendlyIndirectCount;
+                if (!e.ignoresCollision && e.canMoveAndFire && e.movementPoints > 0 &&
+                    (e.canCapture || e.bypassesGroundScreen))
+                {
+                    ++mirror.friendlyScreenBodies;
+                }
             }
             return mirror;
         }

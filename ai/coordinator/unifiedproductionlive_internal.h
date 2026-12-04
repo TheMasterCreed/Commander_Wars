@@ -249,7 +249,7 @@ namespace Coordinator::ProdLiveInternal
         const std::vector<std::int32_t> & getLiveFwd(int canonId, TilePoint origin);
         const std::vector<std::int32_t> & getLiveTurnStepped(int canonId, TilePoint origin, std::int32_t mp);
         std::vector<UnifiedProductionModel::PrecomputedForwardGrid> collectPrecomputedForward(
-            const std::vector<int> & canonToLocal, bool moveEntries);
+            std::span<const int> canonToLocal, bool moveEntries);
         std::int32_t lookupGridCost(const std::vector<std::int32_t> & d, TilePoint t) const noexcept;
         std::int32_t liveMoveTurnsBetween(int canonId, TilePoint origin, std::int32_t mp, TilePoint target,
                                           const std::vector<std::int32_t> * linearFwd = nullptr);
@@ -400,7 +400,8 @@ namespace Coordinator::ProdLiveInternal
         const std::vector<std::uint8_t> * threatMask, bool hasCombat,
         const std::vector<std::int32_t> * propEnemyStrikeTurn,
         const std::vector<std::int32_t> * propEnemyCapperTurn,
-        std::vector<std::uint8_t> * claimedAnyOut);
+        std::vector<std::uint8_t> * claimedAnyOut,
+        std::span<const int> canonToLocal = {});
 
     void runThreatAndTerritoryPassForSide(
         LiveBoardFactCache & ctx, SideUnitRoster & roster,

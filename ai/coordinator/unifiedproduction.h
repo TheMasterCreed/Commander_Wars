@@ -277,6 +277,8 @@ namespace Coordinator
         std::vector<std::uint8_t> unitCanAttackStealthedMeKi;
     };
 
+    static constexpr std::int64_t UNIFIED_PROD_DEFAULT_PLAN_WORK_BUDGET = 16'384;
+
     struct ProductionModelInput
     {
         std::int32_t width{0};
@@ -342,6 +344,8 @@ namespace Coordinator
         bool computeEnemySiteSurpluses{true};
         bool computeOwnSiteSurpluses{true};
         bool enemyRolloutPreprojected{false};
+        std::int64_t * workLeft{nullptr};
+        std::int64_t planWorkBudget{UNIFIED_PROD_DEFAULT_PLAN_WORK_BUDGET};
     };
 
     struct ProductionBuildOrder
@@ -997,18 +1001,11 @@ namespace Coordinator
 
         ProductionBuildOrder purchaseOrder(int site, const CandidateScore & sc) const;
 
-        // Bound search work by affordable portfolios, including the choice to defer each site.
-        bool affordableSearchFits(std::span<const int> sites, MilliFunds funds) const;
-
         void searchExactToday(std::span<const int> sites, std::span<const int> futureSites,
                               MilliFunds funds, const std::vector<double> & coverage,
-                              const std::vector<std::int32_t> & claims, ProductionPlan & best, bool exhaustive,
+                              const std::vector<std::int32_t> & claims, ProductionPlan & best,
+                              bool projectActiveClaims = true,
                               bool cacheSubsets = false) const;
-
-        void searchGreedyWithBigAlternatives(std::span<const int> sites, std::span<const int> futureSites,
-                                             MilliFunds funds, const std::vector<double> & coverage,
-                                             const std::vector<std::int32_t> & claims, ProductionPlan & best,
-                                             bool projectActiveClaims = true) const;
 
         struct StaticTransportPrepCtx;
         struct CombatDropOption;

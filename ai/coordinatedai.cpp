@@ -1930,8 +1930,7 @@ bool CoordinatedAi::executeNextPlannedAction()
         const auto index=*m_pendingExpectedFire;
         const auto outcome=m_expectedFireResults.at(index);
         m_pendingExpectedFire.reset();
-        // Native fire and counterfire can realize a different draw while every
-        // later order remains legal. Only replan when alive/dead or rounded HP steps diverge.
+        // Only replan when alive/dead or rounded HP steps diverge while later orders stay legal.
         const auto observed=[&](qint32 id){
             auto *unit=m_pMap->getUnit(id);
             return unit?std::max(0.0,double(unit->getHp())):0.0;
@@ -2411,6 +2410,7 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
         if (pAction.get() != nullptr)
         {
             m_unifiedProductionFunds = std::max<qint32>(0, m_pPlayer->getFunds() - matchedCost);
+            std::erase(m_unifiedOpenSites, order.tile);
             emit sigPerformAction(pAction);
             return true;
         }

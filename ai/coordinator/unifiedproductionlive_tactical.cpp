@@ -311,30 +311,23 @@ namespace Coordinator::ProdLiveInternal
 
         MilliFunds propHorizonValue(const LiveBoardFactCache & ctx, std::int32_t horizon,
                                     const ProductionModelInput & modelInp,
-                                    std::span<const MilliFunds> propOneWaveSiteVal,
+                                    const UnifiedProductionModel * siteSurplusModel,
                                     MilliFunds armyScale, std::size_t pi, std::int32_t ownTurn)
         {
             if (ownTurn < 0 || ownTurn >= horizon || pi >= modelInp.properties.size())
                 return 0;
             const auto & cp = modelInp.properties[pi];
             const std::int32_t remTurns = std::max<std::int32_t>(0, horizon - ownTurn);
+            const std::int32_t denomH = std::max<std::int32_t>(1, horizon);
             const MilliFunds enemyLost = cp.enemyLostIncome >= 0 ? cp.enemyLostIncome : cp.income;
             const MilliFunds swing = cp.owner == OwnerSign::Enemy ? (cp.income + enemyLost) : cp.income;
             MilliFunds total = swing > 0
                 ? scalePaybackToRelevanceHorizon(swing * static_cast<MilliFunds>(remTurns), horizon)
                 : 0;
             if (cp.hqEliminationValue > 0)
-            {
-                const MilliFunds rawHq = (cp.hqEliminationValue * static_cast<MilliFunds>(remTurns)) /
-                    std::max<std::int32_t>(1, horizon);
-                total += scalePaybackToRelevanceHorizon(rawHq, horizon);
-            }
+                total += (cp.hqEliminationValue * static_cast<MilliFunds>(remTurns)) / denomH;
             if (cp.oneShotStrategicSwing > 0)
-            {
-                const MilliFunds rawSwing = (cp.oneShotStrategicSwing * static_cast<MilliFunds>(remTurns)) /
-                    std::max<std::int32_t>(1, horizon);
-                total += scalePaybackToRelevanceHorizon(rawSwing, horizon);
-            }
+                total += (cp.oneShotStrategicSwing * static_cast<MilliFunds>(remTurns)) / denomH;
             const std::int32_t bonusPctInt =
                 std::max<std::int32_t>(0, cp.offensiveBonus) +
                 std::max<std::int32_t>(0, cp.defensiveBonus);
@@ -349,15 +342,8 @@ namespace Coordinator::ProdLiveInternal
                                           modelInp.enemyFutureCombatCapByTurn, armyScale, bonusFrac);
                 }
             }
-            if (pi < propOneWaveSiteVal.size() && propOneWaveSiteVal[pi] > 0 && ownTurn < horizon - 1)
-            {
-                const std::int32_t active = std::max<std::int32_t>(0, horizon - ownTurn - 1);
-                const std::int32_t waveDenom = std::max<std::int32_t>(1, horizon - 1);
-                const MilliFunds multiWave = static_cast<MilliFunds>(
-                    (static_cast<__int128>(propOneWaveSiteVal[pi]) * active * (active + 1)) /
-                    (static_cast<__int128>(UNIT_COST_MOD_SHIFT) * waveDenom));
-                total += scalePaybackToRelevanceHorizon(multiWave, horizon);
-            }
+            if (siteSurplusModel != nullptr && ownTurn < horizon - 1)
+                total += siteSurplusModel->siteCaptureProductionSurplus(cp.tile, ownTurn, horizon);
             return total;
         }
 
@@ -1852,62 +1838,46 @@ namespace Coordinator::ProdLiveInternal
         const std::vector<std::uint8_t> * threatMask, bool hasCombat,
         const std::vector<std::int32_t> * propEnemyStrikeTurn,
         const std::vector<std::int32_t> * propEnemyCapperTurn,
-        std::vector<std::uint8_t> * claimedAnyOut)
+        std::vector<std::uint8_t> * claimedAnyOut,
+        std::span<const int> canonToLocal)
     {
-        std::size_t ownSiteCnt = 0;
-        for (const auto & s : modelInp.sites)
-        {
-            if (s.owner == OwnerSign::Ours)
-                ++ownSiteCnt;
-        }
-        MilliFunds typicalPropInc = 0;
-        for (const auto & pr : props)
-        {
-            if (!pr.blocked && pr.income > 0 && (typicalPropInc == 0 || pr.income < typicalPropInc))
-                typicalPropInc = pr.income;
-        }
-        const MilliFunds slotShare = std::max(modelInp.currentFunds, modelInp.nextTurnIncome) /
-            static_cast<MilliFunds>(ownSiteCnt + 1);
         const MilliFunds armyScale = std::max(
             modelInp.totalFriendlyCombatCapital,
             modelInp.nextTurnIncome * static_cast<MilliFunds>(std::max<std::int32_t>(1, horizon / UNIT_COST_MOD_SHIFT)));
-        const std::int32_t capPtsLocal = std::max<std::int32_t>(1, modelInp.capturePointsToCapture);
-        std::vector<MilliFunds> propOneWaveSiteVal(props.size(), 0);
-        for (const auto & s : modelInp.sites)
+        bool hasCapturableSite = false;
+        if (!cappers.empty())
         {
-            if (s.owner == OwnerSign::Ours || s.buildableTemplateIndices.empty() ||
-                s.tile.x < 0 || s.tile.y < 0 || s.tile.x >= ctx.width || s.tile.y >= ctx.height)
+            for (const auto & s : modelInp.sites)
             {
-                continue;
-            }
-            for (std::size_t pi = 0; pi < props.size(); ++pi)
-            {
-                if (props[pi].tile != s.tile)
-                    continue;
-                MilliFunds minCost = 0;
-                MilliFunds capperWave = 0;
-                for (const int ti : s.buildableTemplateIndices)
+                if (s.owner == OwnerSign::Ours || s.buildableTemplateIndices.empty() ||
+                    !(s.owner == OwnerSign::Neutral || (hasCombat && s.owner == OwnerSign::Enemy)))
                 {
-                    if (ti < 0 || static_cast<std::size_t>(ti) >= modelInp.templates.size())
-                        continue;
-                    const auto & t = modelInp.templates[static_cast<std::size_t>(ti)];
-                    if (t.cost > 0 && (minCost == 0 || t.cost < minCost))
-                        minCost = t.cost;
-                    if (t.canCapture && t.captureRate > 0 && t.movementPoints > 0 && typicalPropInc > 0)
+                    continue;
+                }
+                for (const auto & cp : props)
+                {
+                    if (!cp.blocked && cp.claimedTurn >= horizon && cp.tile == s.tile)
                     {
-                        const std::int32_t ct = (capPtsLocal + t.captureRate - 1) / t.captureRate;
-                        if (ct + 1 < horizon)
-                        {
-                            const std::int32_t activeCapTurns = horizon - 1 - ct;
-                            const MilliFunds scaledCap = scalePaybackToRelevanceHorizon(
-                                typicalPropInc * static_cast<MilliFunds>(activeCapTurns), horizon);
-                            capperWave = std::max(capperWave, scaledCap);
-                        }
+                        hasCapturableSite = true;
+                        break;
                     }
                 }
-                propOneWaveSiteVal[pi] = std::max({propOneWaveSiteVal[pi], slotShare, minCost, capperWave});
-                break;
+                if (hasCapturableSite)
+                    break;
             }
+        }
+        std::optional<UnifiedProductionModel> siteSurplusModel;
+        if (hasCapturableSite)
+        {
+            ProductionModelInput probeInp = modelInp;
+            probeInp.properties = props;
+            probeInp.computeEnemySiteSurpluses = false;
+            probeInp.enemyRolloutPreprojected = true;
+            probeInp.computeOwnSiteSurpluses = true;
+            siteSurplusModel.emplace(
+                std::move(probeInp),
+                canonToLocal.empty() ? std::vector<UnifiedProductionModel::PrecomputedForwardGrid>{}
+                                     : ctx.collectPrecomputedForward(canonToLocal, false));
         }
 
         std::vector<std::uint8_t> localClaimed(cappers.size(), 0);
@@ -1966,7 +1936,8 @@ namespace Coordinator::ProdLiveInternal
                     if (ownTurn >= horizon)
                         continue;
                     const MilliFunds val = propHorizonValue(
-                        ctx, horizon, modelInp, propOneWaveSiteVal, armyScale, static_cast<std::size_t>(p), ownTurn);
+                        ctx, horizon, modelInp, siteSurplusModel ? &(*siteSurplusModel) : nullptr,
+                        armyScale, static_cast<std::size_t>(p), ownTurn);
                     if (val > bestVal ||
                         (val == bestVal &&
                          (ownTurn < bestOwnTurn ||
@@ -2372,8 +2343,9 @@ namespace Coordinator::ProdLiveInternal
                     const MilliFunds lostEnemy = cp.enemyLostIncome >= 0 ? cp.enemyLostIncome : cp.income;
                     const MilliFunds swing = cp.owner == OwnerSign::Enemy ? (cp.income + lostEnemy) : cp.income;
                     const std::int32_t remTurns = std::max<std::int32_t>(0, horizon - capFinish);
+                    const std::int32_t denomH = std::max<std::int32_t>(1, horizon);
                     const MilliFunds stake = scalePaybackToRelevanceHorizon(swing * remTurns, horizon) +
-                        cp.hqEliminationValue + cp.oneShotStrategicSwing;
+                        ((cp.hqEliminationValue + cp.oneShotStrategicSwing) * static_cast<MilliFunds>(remTurns)) / denomH;
                     const bool isProdSite = std::ranges::any_of(inp.sites, [&](const UnifiedProductionSite & s) {
                         return s.tile == cp.tile && !s.buildableTemplateIndices.empty();
                     });
@@ -2642,7 +2614,7 @@ namespace Coordinator::ProdLiveInternal
         std::vector<std::uint8_t> ownClaimedOnFoot;
         const std::int32_t busyOwnCappers = claimLiveCappersSimultaneously(
             ctx, horizon, inp, ownLiveCappers, inp.properties, nullptr, hasCombatPresence,
-            &propEnemyStrikeTurn, &propEnemyCapperTurn, &ownClaimedOnFoot);
+            &propEnemyStrikeTurn, &propEnemyCapperTurn, &ownClaimedOnFoot, roster.canonToLocal);
         std::vector<std::uint8_t> committedCapperMask(ctx.knowledge.units().size(), 0);
         for (std::size_t ci = 0; ci < ownLiveCappers.size() && ci < ownClaimedOnFoot.size(); ++ci)
         {

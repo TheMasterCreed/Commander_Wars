@@ -49,11 +49,9 @@ namespace Coordinator
         constexpr std::size_t PROD_CAPPER_CACHE_MAX_ENTRIES = 65536;
         constexpr std::size_t PROD_TRANSPORT_CACHE_MAX_ENTRIES = 32768;
         constexpr std::size_t PROD_GREEDY_MEMO_MAX_ENTRIES = 65536;
-        constexpr double PROD_UNSET_EFFICIENCY = -1.0;
         constexpr std::size_t PROD_PARALLEL_PRECOMPUTE_MIN_PAIRS = 8;
         constexpr std::size_t PROD_PARALLEL_EXACT_MIN_SITES = 3;
         constexpr int PROD_PARALLEL_EXACT_MIN_BRANCHES = 3;
-        constexpr std::size_t PROD_PARALLEL_BIG_MIN_JOBS = 4;
         constexpr std::size_t PROD_COMBAT_CLAIMED_ARENA_MAX_ELEMS = 4'194'304;
         constexpr std::size_t PROD_HASH_TAG_SHIFT = 32;
         constexpr std::int32_t LOADED_TRANSPORT_DISCHARGE_TURNS = 2;
@@ -609,6 +607,7 @@ namespace Coordinator
         struct ExactSubsetPlanKey
         {
             MilliFunds funds{0};
+            bool projectActiveClaims{true};
             std::vector<int> sites;
             std::vector<std::int32_t> claimedTurns;
             friend bool operator==(const ExactSubsetPlanKey &, const ExactSubsetPlanKey &) = default;
@@ -618,6 +617,7 @@ namespace Coordinator
             std::size_t operator()(const ExactSubsetPlanKey & k) const noexcept
             {
                 std::size_t h = static_cast<std::size_t>(k.funds) * PROD_HASH_MIX;
+                prodHashCombine(h, static_cast<std::size_t>(k.projectActiveClaims));
                 prodHashCombine(h, k.sites.size());
                 for (const int s : k.sites)
                     prodHashCombine(h, static_cast<std::size_t>(s));
@@ -628,10 +628,8 @@ namespace Coordinator
         };
         struct ExactSubsetPlanVal
         {
-            bool hasExh{false};
-            bool hasPareto{false};
-            ProductionPlan exhPlan;
-            ProductionPlan paretoPlan;
+            bool ready{false};
+            ProductionPlan plan;
         };
 
         struct BaseT1Key
@@ -706,30 +704,6 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.x));
                 prodHashCombine(h, static_cast<std::size_t>(k.y));
                 prodHashCombine(h, static_cast<std::size_t>(k.mp));
-                return h;
-            }
-        };
-
-        struct BigOpenPlanKey
-        {
-            MilliFunds funds{0};
-            bool projectActiveClaims{true};
-            std::vector<int> sites;
-            std::vector<std::int32_t> claimedTurns;
-            friend bool operator==(const BigOpenPlanKey &, const BigOpenPlanKey &) = default;
-        };
-
-        struct BigOpenPlanKeyHash
-        {
-            std::size_t operator()(const BigOpenPlanKey & k) const noexcept
-            {
-                std::size_t h = static_cast<std::size_t>(k.funds) * PROD_HASH_MIX;
-                prodHashCombine(h, static_cast<std::size_t>(k.projectActiveClaims));
-                prodHashCombine(h, k.sites.size());
-                for (const int s : k.sites)
-                    prodHashCombine(h, static_cast<std::size_t>(s));
-                for (const std::int32_t c : k.claimedTurns)
-                    prodHashCombine(h, static_cast<std::size_t>(c));
                 return h;
             }
         };
@@ -1075,6 +1049,13 @@ namespace Coordinator
             MilliFunds unitCost{0};
         };
 
+        struct CarryoverLpSiteHullItem
+        {
+            int tmplIdx{-1};
+            MilliFunds cost{0};
+            MilliFunds util{0};
+        };
+
         struct CarryoverLpCurve
         {
             std::vector<CarryoverLpSegment> segments;
@@ -1083,6 +1064,8 @@ namespace Coordinator
             std::vector<int> curTmpl;
             std::vector<MilliFunds> curCost;
             std::vector<MilliFunds> curUtil;
+            std::vector<std::vector<CarryoverLpSiteHullItem>> siteHulls;
+            std::vector<std::size_t> siteHullPos;
             int activeSiteCount{0};
             MilliFunds spent{0};
         };
@@ -1668,7 +1651,6 @@ namespace Coordinator
         std::vector<std::vector<std::size_t>> siteE0Strikers;
         std::vector<std::vector<std::size_t>> siteE0Cappers;
         std::vector<std::vector<std::size_t>> siteE1Cappers;
-        std::unordered_map<BigOpenPlanKey, ProductionPlan, BigOpenPlanKeyHash> bigOpenSitePlanCache;
         std::vector<std::uint8_t> siteBuildsOnlyAir;
         std::vector<std::int32_t> siteMinArrival;
         std::vector<std::uint8_t> tmplAntiAirCapable;
@@ -1759,6 +1741,10 @@ namespace Coordinator
                                std::span<const ClaimedEnemyCoverage> claimed,
                                bool usedCombatTransport = false,
                                bool usedBoughtCombatTransport = false);
+
+        bool cachedBoundFutureReady{false};
+        std::vector<std::pair<MilliFunds, MilliFunds>> cachedOptWave1Slopes;
+        std::vector<std::pair<MilliFunds, MilliFunds>> cachedOptWave2Slopes;
 
         static constexpr double PROD_PROF_NS_TO_MS = 1'000'000.0;
         struct ProdProfileStats
@@ -2065,6 +2051,11 @@ namespace Coordinator
         {
             return m.computeE0PadOutcome(siteIdx, tmplIdx, spawnTurn, coverage, absorbedE0StrikerMask);
         }
+        static MilliFunds scheduledIncomeForWave(
+            const UnifiedProductionModel & m, std::int32_t wave, std::span<const std::int32_t> claims)
+        {
+            return m.scheduledIncomeForWave(wave, claims);
+        }
         static std::int32_t templateMovePointsFor(const UnifiedProductionModel & m, int tmplIdx, std::int32_t spawnTurn)
         {
             return m.templateMovePointsFor(tmplIdx, spawnTurn);
@@ -2085,6 +2076,15 @@ namespace Coordinator
         static void ensureDynSiteTmplCombat(const UnifiedProductionModel & m, int siteIdx, int tmplIdx)
         {
             m.ensureDynSiteTmplCombat(siteIdx, tmplIdx);
+        }
+        static std::vector<double> buildInitialCoverage(const UnifiedProductionModel & m)
+        {
+            return m.buildInitialCoverage();
+        }
+        static std::vector<std::int32_t> buildClaimedTurns(
+            const UnifiedProductionModel & m, std::span<const std::int32_t> overrideTurns)
+        {
+            return m.buildClaimedTurns(overrideTurns);
         }
         static UnifiedProductionModel::GreedyTurnOutcome initialProductionState(
             const UnifiedProductionModel & m, MilliFunds funds, const std::vector<double> & coverage,

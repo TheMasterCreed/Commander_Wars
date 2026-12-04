@@ -788,7 +788,7 @@ namespace Coordinator::ProdLiveInternal
     }
 
     std::vector<UnifiedProductionModel::PrecomputedForwardGrid> LiveBoardFactCache::collectPrecomputedForward(
-        const std::vector<int> & canonToLocal, bool moveEntries)
+        std::span<const int> canonToLocal, bool moveEntries)
     {
         std::vector<UnifiedProductionModel::PrecomputedForwardGrid> out;
         out.reserve(liveFwdCache.size());
