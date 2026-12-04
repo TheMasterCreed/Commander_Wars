@@ -72,6 +72,49 @@ namespace Coordinator
             return false;
         }
 
+        struct CapperWalkDomain
+        {
+            std::span<const std::int32_t> minimumCosts;
+            std::int64_t lastMovementTurn;
+            std::int64_t captureTurns;
+            std::int64_t movementPoints;
+
+            bool includes(std::size_t property, bool singleTurnActivation) const
+            {
+                const auto availableTurns = lastMovementTurn - (singleTurnActivation ? 0 : captureTurns);
+                if (availableTurns < 1)
+                    return false;
+                if (property >= minimumCosts.size())
+                    return true;
+                const auto cost = minimumCosts[property];
+                // Even a route with perfect movement-point packing must pay at
+                // least the cheapest terrain cost from the spawn to the property.
+                return cost == std::numeric_limits<std::int32_t>::max() || cost <= availableTurns * movementPoints;
+            }
+        };
+
+        CapperWalkDomain capperWalkDomain(const UnifiedProductionModel & model, int siteIdx,
+                                         int tmplIdx, std::int32_t spawnTurn, std::int32_t capTurns)
+        {
+            const auto & input = Access::input(model);
+            const auto & tmpl = input.templates[static_cast<std::size_t>(tmplIdx)];
+            const auto * fast = Access::fastPtr(model);
+            std::span<const std::int32_t> costs;
+            if (fast != nullptr && fast->hasFreshCapperTerrain && tmpl.gridId >= 0)
+            {
+                const auto gridIdx = static_cast<std::size_t>(tmpl.gridId);
+                if (gridIdx < input.grids.size() && gridIdx < fast->sc->siteToPropByGrid.size() &&
+                    input.grids[gridIdx].width() == input.width && input.grids[gridIdx].height() == input.height)
+                {
+                    const auto & bySite = fast->sc->siteToPropByGrid[gridIdx];
+                    if (siteIdx >= 0 && static_cast<std::size_t>(siteIdx) < bySite.size())
+                        costs = bySite[static_cast<std::size_t>(siteIdx)];
+                }
+            }
+            return {costs, static_cast<std::int64_t>(input.horizonTurns) - 1 - spawnTurn,
+                    capTurns, Access::templateMovePointsFor(model, tmplIdx, spawnTurn)};
+        }
+
         struct CapPropMeta
         {
             int p{-1};
@@ -84,8 +127,8 @@ namespace Coordinator
 
         void appendCapPropMeta(
             const UnifiedProductionModel & model, int p,
-            std::int32_t startTurn, std::int32_t capTurns, bool hasCombatPresence, bool hasDirectArmor,
-            std::span<const std::int32_t> claims, std::span<const double> coverage,
+            std::int32_t startTurn, std::int32_t capTurns, const CapperWalkDomain & walkDomain,
+            bool hasCombatPresence, bool hasDirectArmor, std::span<const std::int32_t> claims, std::span<const double> coverage,
             std::span<const std::size_t> deadlyEnemies,
             std::vector<CapPropMeta> & metas, bool & anySingleTurnProp)
         {
@@ -100,6 +143,8 @@ namespace Coordinator
                 return;
             if (prop.singleTurnStepActivate)
                 anySingleTurnProp = true;
+            if (!walkDomain.includes(static_cast<std::size_t>(p), prop.singleTurnStepActivate))
+                return;
             const bool enemyDefendsProp =
                 (fastPtr != nullptr && static_cast<std::size_t>(p) < fastPtr->enemyDefendsProp.size())
                 ? (fastPtr->enemyDefendsProp[static_cast<std::size_t>(p)] != 0)
@@ -1132,11 +1177,42 @@ namespace Coordinator
                 }
             }
             auto & activeClaims = fast->scratchCapClaims;
-            activeClaims.resize(fast->activeCapperProps.size());
-            for (std::size_t i = 0; i < fast->activeCapperProps.size(); ++i)
+            activeClaims.clear();
+            const auto claimAt = [&](std::size_t property) {
+                return property < state.claimedTurns.size() ? state.claimedTurns[property] : input.horizonTurns;
+            };
+            if (checkWaitingTr)
             {
-                const std::size_t pi = static_cast<std::size_t>(fast->activeCapperProps[i]);
-                activeClaims[i] = pi < state.claimedTurns.size() ? state.claimedTurns[pi] : input.horizonTurns;
+                activeClaims.reserve(fast->activeCapperProps.size());
+                for (const int p : fast->activeCapperProps)
+                    activeClaims.push_back(claimAt(static_cast<std::size_t>(p)));
+            }
+            else
+            {
+                auto [ruleIt, inserted] = fast->walkingCapperClaimRules.try_emplace(std::pair{stKey, spawnTurn});
+                auto & rules = ruleIt->second;
+                if (inserted)
+                {
+                    const std::int32_t capTurns =
+                        (input.capturePointsToCapture + tmpl.captureRate - 1) / tmpl.captureRate;
+                    const auto walkDomain = capperWalkDomain(model, siteIdx, tmplIdx, spawnTurn, capTurns);
+                    for (const int p : fast->activeCapperProps)
+                    {
+                        const auto pi = static_cast<std::size_t>(p);
+                        const auto & prop = input.properties[pi];
+                        if (prop.owner == OwnerSign::Ours ||
+                            (!prop.singleTurnStepActivate && !walkDomain.includes(pi, false)))
+                        {
+                            continue;
+                        }
+                        // Even an unreachable step-activation target can change
+                        // the walk bound if it has not already been claimed.
+                        rules.push_back({pi, spawnTurn + (prop.singleTurnStepActivate ? 1 : capTurns)});
+                    }
+                }
+                activeClaims.reserve(rules.size());
+                for (const auto & rule : rules)
+                    activeClaims.push_back(std::max(claimAt(rule.property), rule.cutoff));
             }
             const DynamicBitMaskView keyLiveTrView = checkLiveTr ? usedLiveTrMask.view() : emptyLiveTrMask.view();
             const ProdInternal::CapperCacheKeyView cView{
@@ -1707,6 +1783,7 @@ namespace Coordinator
         MilliFunds totalGain = 0;
         if (startTurn < horizon)
         {
+            const auto walkDomain = capperWalkDomain(*this, siteIdx, tmplIdx, spawnTurn, capTurns);
             std::vector<CapPropMeta> metas;
             const bool checkDoomed = snapPtr != nullptr && !snapPtr->enemyLocalEnemyCap.empty() &&
                 (!m_input.friendlyCombatUnits.empty() || !m_input.friendlyPassengers.empty());
@@ -1737,7 +1814,7 @@ namespace Coordinator
                 for (const int p : m_fast->activeCapperProps)
                 {
                     appendCapPropMeta(
-                        *this, p, startTurn, capTurns, hasCombatPresence, hasDirectArmor,
+                        *this, p, startTurn, capTurns, walkDomain, hasCombatPresence, hasDirectArmor,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }
@@ -1747,7 +1824,7 @@ namespace Coordinator
                 for (int p = 0; p < static_cast<int>(m_input.properties.size()); ++p)
                 {
                     appendCapPropMeta(
-                        *this, p, startTurn, capTurns, hasCombatPresence, hasDirectArmor,
+                        *this, p, startTurn, capTurns, walkDomain, hasCombatPresence, hasDirectArmor,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }

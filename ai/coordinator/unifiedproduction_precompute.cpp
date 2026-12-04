@@ -472,6 +472,7 @@ namespace Coordinator
         fast->tmplCount = tmplCount;
         fast->enemyCount = m_input.enemies.size();
         fast->sitePrices = FastCache::buildSitePriceIndex(m_input);
+        fast->hasFreshCapperTerrain = precomputedForward.empty();
         sc.tileForwardCost.reserve(PROD_PATH_CACHE_INITIAL_BUCKETS + precomputedForward.size());
         sc.target2MoveCache.reserve(PROD_TILE_ENEMY_CACHE_BUCKETS);
         sc.hardCounterAtSqCache.reserve(PROD_HARD_COUNTER_SQ_CACHE_BUCKETS);

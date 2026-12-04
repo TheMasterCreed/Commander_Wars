@@ -709,6 +709,7 @@ namespace Coordinator
 
         auto fast = std::make_shared<FastCache>();
         fast->isParallelWorker = true;
+        fast->hasFreshCapperTerrain = m_fast->hasFreshCapperTerrain;
         fast->prof.enabled = false;
         fast->sitePrices = m_fast->sitePrices;
         fast->sc = m_fast->sc;

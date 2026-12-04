@@ -17,6 +17,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 
@@ -1684,6 +1685,12 @@ namespace Coordinator
         std::vector<std::uint64_t> scratchCoverageBits;
         std::vector<std::int32_t> scratchStopTurns;
         std::vector<std::uint64_t> scratchQuantizedCov;
+        struct CapperClaimRule
+        {
+            std::size_t property;
+            std::int32_t cutoff;
+        };
+        std::map<std::pair<std::size_t, std::int32_t>, std::vector<CapperClaimRule>> walkingCapperClaimRules;
         std::vector<std::int32_t> scratchCapClaims;
         std::vector<std::int32_t> scratchWaveClaims;
         std::vector<std::uint8_t> scratchEngaged;
@@ -1732,6 +1739,8 @@ namespace Coordinator
         std::unordered_map<ScreenCacheKey, MilliFunds, ScreenCacheKeyHash, ScreenCacheKeyEq> screenCache;
         std::unordered_map<ExactSubsetPlanKey, ExactSubsetPlanVal, ExactSubsetPlanKeyHash> exactSubsetPlanCache;
         bool isParallelWorker{false};
+        // Imported distances and shared next-wave rows lack current terrain provenance.
+        bool hasFreshCapperTerrain{false};
         const FastCache * masterTomorrowReadCache{nullptr};
         const FastCache * masterCarryReadCache{nullptr};
         std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> workerTileForwardCost;
