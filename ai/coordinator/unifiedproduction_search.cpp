@@ -2573,12 +2573,7 @@ namespace Coordinator
                     }
                     if (allValid && !canonStagedCapTrPending)
                     {
-                        const bool sameAsLeaf = bestLeafState != nullptr &&
-                            canonStateStorage.utility == state.utility &&
-                            canonStateStorage.remainingFunds == state.remainingFunds &&
-                            canonStateStorage.directCapital == state.directCapital &&
-                            canonStateStorage.claims == state.claims &&
-                            canonStateStorage.coverage == state.coverage;
+                        const bool sameAsLeaf = bestLeafState != nullptr && canonStateStorage == state;
                         if (!sameAsLeaf)
                             considerExactLeaf(ctx, mdl, canonStateStorage, canonOrdersStorage, workSpent, localBest);
                         if (bestLeafState == nullptr || canonStateStorage.utility >= bestLeafState->utility)

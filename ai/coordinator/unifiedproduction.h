@@ -551,6 +551,7 @@ namespace Coordinator
             // Vehicles already contribute a physical body through directVehicles.
             std::int32_t additionalBodies{0};
             std::int32_t assignedVehicles{0};
+            friend bool operator==(const ScreenInventory &, const ScreenInventory &) = default;
         };
 
         enum class ProductionRole { None, Capture, Combat, Screen, Transport, Resupply };
@@ -857,6 +858,7 @@ namespace Coordinator
             std::int32_t boughtCombatTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
             DynamicBitMask usedLiveCapperTrSlotMask;
+            friend bool operator==(const GreedyTurnOutcome &, const GreedyTurnOutcome &) = default;
         };
 
         struct GreedyScalarSnapshot
