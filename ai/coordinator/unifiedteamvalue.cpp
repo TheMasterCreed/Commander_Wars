@@ -696,28 +696,18 @@ namespace Coordinator
             MilliFunds enemyDenialTelemetry = 0;
             const auto [hqSafe, enemyStratRisk] = self.computeEnemyStrategicPropertyRisk(
                 eval, state, vacateKills, &enemyDenialTelemetry);
-            bool engineHqSafe = hqSafe;
-            std::optional<std::tuple<TerminalClass, int, int, MilliFunds>> hqRank;
+            score.worstHqRank = {TerminalClass::Unresolved, 0, 0, 0};
             if (deterredShooters.empty() && self.m_hqRankFn)
             {
-                hqRank = self.m_hqRankFn(eval);
+                const auto hqRank = self.m_hqRankFn(eval);
                 if (hqRank.has_value())
-                    engineHqSafe = std::get<0>(*hqRank) != TerminalClass::ForcedLoss;
+                    score.worstHqRank = *hqRank;
             }
-            const TerminalClass finalTerm = (hqSafe && engineHqSafe)
-                ? (hqRank.has_value() && std::get<0>(*hqRank) == TerminalClass::ForcedWin
-                       ? TerminalClass::ForcedWin
-                       : TerminalClass::Unresolved)
-                : TerminalClass::ForcedLoss;
-            if (hqRank.has_value())
-            {
-                score.worstHqRank = *hqRank;
-                std::get<0>(score.worstHqRank) = finalTerm;
-            }
-            else
-            {
-                score.worstHqRank = {finalTerm, 0, 0, 0};
-            }
+            auto & terminal = std::get<0>(score.worstHqRank);
+            if (!hqSafe)
+                terminal = TerminalClass::ForcedLoss;
+            else if (terminal != TerminalClass::ForcedLoss && terminal != TerminalClass::ForcedWin)
+                terminal = TerminalClass::Unresolved;
 
             const MilliFunds openSites = self.computeSideOpenSiteValue(eval, state, false) -
                 self.computeSideOpenSiteValue(eval, state, true);

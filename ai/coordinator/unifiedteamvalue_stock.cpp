@@ -3670,11 +3670,11 @@ namespace Coordinator
             const MilliFunds cost = pawn.replacementCost;
             if (cost <= 0)
                 continue;
-            const double hpStartReal = pawn.realHp >= 0.0
-                ? pawn.realHp
-                : (ki < m_knowledge.units().size()
-                       ? static_cast<double>(m_knowledge.units()[ki].hpRounded)
-                       : UNIFIED_HP_STEPS_DOUBLE);
+            double hpStartReal = UNIFIED_HP_STEPS_DOUBLE;
+            if (pawn.realHp >= 0.0)
+                hpStartReal = pawn.realHp;
+            else if (ki < m_knowledge.units().size())
+                hpStartReal = static_cast<double>(m_knowledge.units()[ki].hpRounded);
             const double clampedAfter = state.aliveAfterReply[ki] == 0
                 ? 0.0
                 : std::max(0.0, state.hpAfterReply[ki]);
