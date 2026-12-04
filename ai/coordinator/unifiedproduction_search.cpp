@@ -1712,13 +1712,13 @@ namespace Coordinator
                 const auto & input = Access::input(mdl);
                 const std::size_t siteCount = allOwnSites.size();
                 const std::size_t tmplCount = input.templates.size();
-                ++siteHullGen[k];
-                curve.siteHulls[k].clear();
-                curve.siteHullPos[k] = 1;
                 const int site = allOwnSites[k];
                 if (fast != nullptr && static_cast<std::size_t>(site) < fast->siteMaxBuildableCost.size() &&
                     curve.curCost[k] >= fast->siteMaxBuildableCost[static_cast<std::size_t>(site)])
                 {
+                    ++siteHullGen[k];
+                    curve.siteHulls[k].clear();
+                    curve.siteHullPos[k] = 1;
                     return;
                 }
                 const auto & buildables = input.sites[static_cast<std::size_t>(site)].buildableTemplateIndices;
@@ -1780,6 +1780,11 @@ namespace Coordinator
                         siteHasPrevBase[k] = 1;
                         sitePrevWasCur[k] = 0;
                     }
+                    // Clean quotes give the same hull. If this site previously
+                    // advanced, the remaining hull is its suffix at the selected
+                    // vertex, which is also the hull rooted at that vertex.
+                    if (!anyDirtyOrCold)
+                        return;
                     const bool prevSkip = fast->skipClaimedCopy;
                     fast->skipClaimedCopy = true;
                     for (std::size_t bi = 0; bi < buildables.size(); ++bi)
@@ -1791,7 +1796,7 @@ namespace Coordinator
                         if (c <= curve.curCost[k])
                             continue;
                         auto & slot = siteSlots[k][bi];
-                        if (anyDirtyOrCold && slot.validMask != CachedTemplateScore::VALID_ALL)
+                        if (slot.validMask != CachedTemplateScore::VALID_ALL)
                         {
                             chargeOneEval();
                             Access::scoreSiteTemplateIncremental(mdl, site, ti, wave, *baseForK, slot);
@@ -1816,6 +1821,8 @@ namespace Coordinator
                             candBuf.push_back({ti, c, u});
                     }
                 }
+                ++siteHullGen[k];
+                curve.siteHullPos[k] = 1;
                 buildCarrySiteConcaveHull(curve.curCost[k], curve.curUtil[k], candBuf, curve.siteHulls[k]);
                 pushSiteHead(k);
             }
