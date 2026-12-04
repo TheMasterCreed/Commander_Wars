@@ -304,6 +304,7 @@ namespace Coordinator
         std::vector<MobilityCostGrid> m_grids;
         ActivationField m_reach;
         AssignmentSolver m_scratchSolver;
+        AssignmentSolver m_enemyScratchSolver;
         std::vector<std::int32_t> m_ourRowByKnowledge;
         std::size_t m_ourRowIndexCount{0};
         std::vector<std::int32_t> m_enemyRowByKnowledge;

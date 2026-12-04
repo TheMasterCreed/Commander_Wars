@@ -180,6 +180,8 @@ namespace Coordinator
     {
     public:
         void solve(std::int32_t rowCount, std::int32_t columnCount, std::span<const MilliFunds> weights);
+        // Reuses duals for value queries. Use solve() when consuming a canonical witness.
+        MilliFunds solveValue(std::int32_t rowCount, std::int32_t columnCount, std::span<const MilliFunds> weights);
         MilliFunds optimum() const;
 
         bool isColumnMatched(std::int32_t columnSlot) const
@@ -221,6 +223,8 @@ namespace Coordinator
         std::vector<std::uint8_t> m_columnAvailable;
         std::vector<MilliFunds> m_reduced;
         std::vector<std::uint8_t> m_visited;
+        std::vector<std::uint8_t> m_changedRows;
+        bool m_assignmentReady{false};
         std::int64_t m_augmentations{0};
     };
 

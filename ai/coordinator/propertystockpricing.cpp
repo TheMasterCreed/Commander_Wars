@@ -503,11 +503,11 @@ namespace Coordinator
                 weights.push_back(acting[static_cast<std::size_t>(column)]);
             }
         }
-        m_scratchSolver.solve(m_ours.rowCount(), static_cast<std::int32_t>(openColumns.size()), weights);
-        if (pColumnOfRow != nullptr)
-        {
-            *pColumnOfRow = m_scratchSolver.positiveMatching(openColumns);
-        }
+        const auto columnCount = static_cast<std::int32_t>(openColumns.size());
+        if (pColumnOfRow == nullptr)
+            return m_scratchSolver.solveValue(m_ours.rowCount(), columnCount, weights);
+        m_scratchSolver.solve(m_ours.rowCount(), columnCount, weights);
+        *pColumnOfRow = m_scratchSolver.positiveMatching(openColumns);
         return m_scratchSolver.optimum();
     }
 
@@ -591,8 +591,7 @@ namespace Coordinator
             return known->second;
         }
         const AssignmentSubInstance sub = subInstanceWithout(m_theirs, removedRow, NO_STOCK_COLUMN);
-        m_scratchSolver.solve(sub.rowCount, sub.columnCount, sub.weights);
-        const MilliFunds optimum = m_scratchSolver.optimum();
+        const MilliFunds optimum = m_enemyScratchSolver.solveValue(sub.rowCount, sub.columnCount, sub.weights);
         m_enemyOptimaWithoutRow.emplace(removedRow, optimum);
         return optimum;
     }
@@ -648,8 +647,8 @@ namespace Coordinator
             }
             if (ownershipChanged)
             {
-                m_scratchSolver.solve(m_theirs.rowCount(), m_theirs.columnCount(), updatedWeights);
-                result.jointEnemyOptimum = m_scratchSolver.optimum();
+                result.jointEnemyOptimum =
+                    m_enemyScratchSolver.solveValue(m_theirs.rowCount(), m_theirs.columnCount(), updatedWeights);
             }
         }
         result.stockAbsolute =
@@ -738,8 +737,8 @@ namespace Coordinator
         }
         else
         {
-            m_scratchSolver.solve(static_cast<std::int32_t>(keptRows), static_cast<std::int32_t>(colCount), subWeights);
-            const MilliFunds after = m_scratchSolver.optimum();
+            const MilliFunds after = m_enemyScratchSolver.solveValue(
+                static_cast<std::int32_t>(keptRows), static_cast<std::int32_t>(colCount), subWeights);
             loss = m_enemyOptimum > after ? m_enemyOptimum - after : 0;
         }
         if (useMask)

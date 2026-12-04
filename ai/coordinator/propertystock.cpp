@@ -6,6 +6,7 @@ namespace Coordinator
 {
     void AssignmentSolver::solve(std::int32_t rowCount, std::int32_t columnCount, std::span<const MilliFunds> weights)
     {
+        m_assignmentReady = false;
         m_rowCount = rowCount;
         m_columnCount = columnCount;
         m_paddedColumnCount = columnCount + rowCount;
@@ -20,6 +21,81 @@ namespace Coordinator
         {
             augmentFrom(row);
         }
+        m_assignmentReady = true;
+    }
+
+    MilliFunds AssignmentSolver::solveValue(std::int32_t rowCount, std::int32_t columnCount,
+                                            std::span<const MilliFunds> weights)
+    {
+        if (!m_assignmentReady || rowCount != m_rowCount || columnCount != m_columnCount ||
+            weights.size() != m_weights.size())
+        {
+            solve(rowCount, columnCount, weights);
+            return optimum();
+        }
+
+        m_changedRows.assign(static_cast<std::size_t>(m_rowCount) + 1, 0);
+        const auto columns = static_cast<std::size_t>(m_columnCount);
+        std::int32_t changes = 0;
+        for (std::int32_t row = 1; row <= m_rowCount; ++row)
+        {
+            const auto offset = static_cast<std::size_t>(row - 1) * columns;
+            if (!std::ranges::equal(weights.subspan(offset, columns),
+                                    std::span<const MilliFunds>(m_weights).subspan(offset, columns)))
+            {
+                m_changedRows[static_cast<std::size_t>(row)] = 1;
+                ++changes;
+            }
+        }
+        m_augmentations = 0;
+        if (changes == 0)
+            return optimum();
+        if (changes == m_rowCount)
+        {
+            solve(rowCount, columnCount, weights);
+            return optimum();
+        }
+
+        m_assignmentReady = false;
+        for (std::int32_t col = 1; col <= m_paddedColumnCount; ++col)
+        {
+            auto & matched = m_columnRow[static_cast<std::size_t>(col)];
+            if (m_changedRows[static_cast<std::size_t>(matched)] != 0)
+                matched = FREE_COLUMN;
+        }
+        for (std::int32_t row = 1; row <= m_rowCount; ++row)
+        {
+            const auto rowIndex = static_cast<std::size_t>(row);
+            if (m_changedRows[rowIndex] == 0)
+                continue;
+            const auto offset = static_cast<std::size_t>(row - 1) * columns;
+            std::ranges::copy(weights.subspan(offset, columns), m_weights.begin() + offset);
+            // Repair feasibility for this row. Unchanged rows keep tight matches.
+            MilliFunds potential = ASSIGNMENT_INFINITY;
+            for (std::int32_t col = 1; col <= m_paddedColumnCount; ++col)
+            {
+                potential = std::min(potential, costOf(row, col) - m_columnPotential[static_cast<std::size_t>(col)]);
+            }
+            m_rowPotential[rowIndex] = potential;
+        }
+        for (std::int32_t row = 1; row <= m_rowCount; ++row)
+        {
+            if (m_changedRows[static_cast<std::size_t>(row)] != 0)
+                augmentFrom(row);
+        }
+
+        // A rectangular optimum also requires free columns to have zero duals.
+        for (std::int32_t col = 1; col <= m_paddedColumnCount; ++col)
+        {
+            const auto index = static_cast<std::size_t>(col);
+            if (m_columnRow[index] == FREE_COLUMN && m_columnPotential[index] != 0)
+            {
+                solve(rowCount, columnCount, weights);
+                return optimum();
+            }
+        }
+        m_assignmentReady = true;
+        return optimum();
     }
 
     MilliFunds AssignmentSolver::optimum() const
