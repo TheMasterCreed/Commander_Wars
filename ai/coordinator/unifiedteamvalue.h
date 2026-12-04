@@ -1354,25 +1354,8 @@ namespace Coordinator
 
         int m_evals{0};
         int m_pruned{0};
-        QString m_profilePath;
-        bool m_profileEnabled{false};
-        mutable std::int64_t m_profScored{0};
-        mutable std::int64_t m_profReused{0};
-        mutable std::int64_t m_profReplyNs{0};
-        mutable std::int64_t m_profHqNs{0};
-        mutable std::int64_t m_profRealizedNs{0};
-        mutable std::int64_t m_profVacateNs{0};
-        mutable std::int64_t m_profF1Ns{0};
-        mutable std::int64_t m_profStockNs{0};
-        mutable std::int64_t m_profFwdCovNs{0};
-        mutable std::int64_t m_profDenialNs{0};
-        mutable std::int64_t m_profOwnRiskNs{0};
-        mutable std::int64_t m_profTrapNs{0};
-        mutable std::int64_t m_profFactoryNs{0};
-        mutable std::int64_t m_profRepairBrkNs{0};
-        mutable std::int64_t m_profTransportNs{0};
-        mutable std::int64_t m_profGeoNs{0};
-        mutable std::int64_t m_profCtorNs{0};
+        struct EvaluationProfile;
+        std::unique_ptr<EvaluationProfile> m_evaluationProfile;
 
         mutable std::shared_ptr<FastCache> m_fast;
         std::shared_ptr<const PrewarmedCombatTables> m_prewarmed;

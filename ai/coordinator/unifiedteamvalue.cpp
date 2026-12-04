@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <tuple>
 
@@ -24,13 +25,6 @@ namespace Coordinator
         constexpr double NS_PER_MS = 1'000'000.0;
         constexpr std::size_t DEFAULT_ARENA_WORK_DECREMENT = 1;
         constexpr std::size_t MIN_POLICIES_RESERVED = 12;
-
-        std::uint64_t nowSteadyNs() noexcept
-        {
-            return static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch()).count());
-        }
 
         struct ScopedReplyModeGuard
         {
@@ -589,6 +583,157 @@ namespace Coordinator
         }
     } // namespace TeamValueDetail
 
+    struct UnifiedTeamEvaluator::EvaluationProfile
+    {
+        enum class Phase
+        {
+            Construct,
+            WorkerConstruct,
+            Reply,
+            Realized,
+            Vacate,
+            F1,
+            Forward,
+            Stock,
+            StrategicRisk,
+            Headquarters,
+            Factory,
+            Repair,
+            Transport,
+            Breakable,
+            Stealth,
+            Count
+        };
+
+        using Clock = std::chrono::steady_clock;
+        using Durations = std::array<std::int64_t, static_cast<std::size_t>(Phase::Count)>;
+
+        struct WorkerTotals
+        {
+            std::mutex mutex;
+            Durations durations{};
+        };
+
+        struct Timer
+        {
+            Timer(EvaluationProfile * profile, Phase phase)
+                : m_profile(profile), m_phase(phase)
+            {
+                if (m_profile != nullptr)
+                    m_start = Clock::now();
+            }
+
+            ~Timer()
+            {
+                finish();
+            }
+
+            Timer(const Timer &) = delete;
+            Timer & operator=(const Timer &) = delete;
+
+            void next(Phase phase)
+            {
+                if (m_profile == nullptr)
+                    return;
+                const auto now = Clock::now();
+                record(now);
+                m_phase = phase;
+                m_start = now;
+            }
+
+            void finish()
+            {
+                if (m_profile == nullptr)
+                    return;
+                record(Clock::now());
+                m_profile = nullptr;
+            }
+
+        private:
+            void record(Clock::time_point now) const
+            {
+                m_profile->record(m_phase, now - m_start);
+            }
+
+            EvaluationProfile * m_profile;
+            Phase m_phase;
+            Clock::time_point m_start{};
+        };
+
+        struct UnprofiledTimer
+        {
+            void next(Phase) const noexcept {}
+            void finish() const noexcept {}
+        };
+
+        explicit EvaluationProfile(QString outputPath)
+            : path(std::move(outputPath)), workers(std::make_shared<WorkerTotals>())
+        {
+        }
+
+        explicit EvaluationProfile(std::shared_ptr<WorkerTotals> totals)
+            : workers(std::move(totals))
+        {
+        }
+
+        void record(Phase phase, Clock::duration time)
+        {
+            durations[static_cast<std::size_t>(phase)] +=
+                std::chrono::duration_cast<std::chrono::nanoseconds>(time).count();
+        }
+
+        void mergeWorker() const
+        {
+            const std::lock_guard lock(workers->mutex);
+            for (std::size_t i = 0; i < durations.size(); ++i)
+                workers->durations[i] += durations[i];
+        }
+
+        void write(int evals, int pruned) const
+        {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+            {
+                qWarning("Failed to open unified evaluator profile file %s: %s",
+                         qPrintable(path), qPrintable(file.errorString()));
+                return;
+            }
+            static constexpr std::array phases{
+                std::pair{Phase::Construct, "ctor_body"}, std::pair{Phase::WorkerConstruct, "clone_setup"},
+                std::pair{Phase::Reply, "reply"}, std::pair{Phase::Realized, "realized"},
+                std::pair{Phase::Vacate, "vacate"}, std::pair{Phase::F1, "f1"},
+                std::pair{Phase::Forward, "fwd"}, std::pair{Phase::Stock, "stock"},
+                std::pair{Phase::StrategicRisk, "strategic_risk"}, std::pair{Phase::Headquarters, "hq"},
+                std::pair{Phase::Factory, "factory"}, std::pair{Phase::Repair, "repair"},
+                std::pair{Phase::Transport, "transport"}, std::pair{Phase::Breakable, "breakable"},
+                std::pair{Phase::Stealth, "stealth"}};
+            static_assert(phases.size() == std::tuple_size_v<Durations>);
+            Durations workerDurations;
+            {
+                const std::lock_guard lock(workers->mutex);
+                workerDurations = workers->durations;
+            }
+            QTextStream out(&file);
+            // Worker columns are attributed to worker evaluators, including clone setup on
+            // the dispatch thread. Evaluation intervals can overlap and include discarded trials.
+            out << "profile_version=2 accepted_evals=" << evals << " accepted_pruned=" << pruned;
+            for (const auto & [phase, name] : phases)
+            {
+                const auto index = static_cast<std::size_t>(phase);
+                out << " main_" << name << "_elapsed_ms="
+                    << static_cast<double>(durations[index]) / NS_PER_MS;
+                out << " worker_" << name << "_elapsed_sum_ms="
+                    << static_cast<double>(workerDurations[index]) / NS_PER_MS;
+            }
+            out << '\n';
+            file.flush();
+        }
+
+        QString path;
+        std::shared_ptr<WorkerTotals> workers;
+        Durations durations{};
+    };
+
     struct EvalCoreHelper
     {
         static std::optional<MilliFunds> realizedUnderDeterrence(
@@ -668,7 +813,9 @@ namespace Coordinator
             return best;
         }
 
-        static UnifiedTeamScore evaluateOutcome(
+        template <typename PhaseTimer>
+        static UnifiedTeamScore evaluateOutcomeWithTiming(
+            PhaseTimer & profile,
             UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills,
@@ -680,6 +827,7 @@ namespace Coordinator
         {
             UnifiedTeamScore score;
             score.valid = true;
+            using Profile = UnifiedTeamEvaluator::EvaluationProfile;
 
             const auto realizedOpt = realizedUnderDeterrence(self, eval, vacate, f1Res, deterredShooters);
             if (!realizedOpt.has_value())
@@ -687,15 +835,19 @@ namespace Coordinator
                 score.valid = false;
                 return score;
             }
+            profile.next(Profile::Phase::Forward);
             const auto state = self.buildPostReplyBoardState(eval, vacateKills, deterredShooters);
             const F1RetaliationResult * fwdF1 = deterredShooters.empty() ? &f1Res : nullptr;
             // Compute forward combat first so m_fast->overmatch reflects the current outcome for stock/risk/transport.
             const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false);
 
+            profile.next(Profile::Phase::Stock);
             const MilliFunds postStock = self.cachedPostReplyStock(eval, vacateKills, deterredShooters);
+            profile.next(Profile::Phase::StrategicRisk);
             MilliFunds enemyDenialTelemetry = 0;
             const auto [hqSafe, enemyStratRisk] = self.computeEnemyStrategicPropertyRisk(
                 eval, state, vacateKills, &enemyDenialTelemetry);
+            profile.next(Profile::Phase::Headquarters);
             score.worstHqRank = {TerminalClass::Unresolved, 0, 0, 0};
             if (deterredShooters.empty() && self.m_hqRankFn)
             {
@@ -709,14 +861,20 @@ namespace Coordinator
             else if (terminal != TerminalClass::ForcedLoss && terminal != TerminalClass::ForcedWin)
                 terminal = TerminalClass::Unresolved;
 
+            profile.next(Profile::Phase::Factory);
             const MilliFunds openSites = self.computeSideOpenSiteValue(eval, state, false) -
                 self.computeSideOpenSiteValue(eval, state, true);
+            profile.next(Profile::Phase::Repair);
             const MilliFunds repFuel = self.computeSideRepairAndFuelValue(eval, state, false) -
                 self.computeSideRepairAndFuelValue(eval, state, true);
+            profile.next(Profile::Phase::Transport);
             const MilliFunds transportVal = self.computeTransportContinuationValue(eval, vacateKills, deterredShooters);
+            profile.next(Profile::Phase::Breakable);
             const MilliFunds breakableVal = self.computeBreakableTerrainValue(eval);
+            profile.next(Profile::Phase::Stealth);
             const MilliFunds stealthVal = self.computeSideStealthUncertainty(eval, state, false) -
                 self.computeSideStealthUncertainty(eval, state, true);
+            profile.finish();
             if (self.m_workerNeedsMainThread)
                 return UnifiedTeamScore{};
 
@@ -741,6 +899,37 @@ namespace Coordinator
             score.enemyDenial = enemyDenialTelemetry;
             score.ownCaptureRisk = enemyStratRisk;
             return score;
+        }
+
+        static UnifiedTeamScore evaluateOutcome(
+            UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
+            std::span<const int> vacateKills,
+            const VacateRetaliationResult & vacate,
+            const F1RetaliationResult & f1Res,
+            std::span<const int> deterredShooters,
+            std::int32_t abandonedCapPts,
+            std::int64_t geoProgress)
+        {
+            using Profile = UnifiedTeamEvaluator::EvaluationProfile;
+            if (self.m_evaluationProfile != nullptr)
+            {
+                Profile::Timer profile(self.m_evaluationProfile.get(), Profile::Phase::Realized);
+                return evaluateOutcomeWithTiming(profile, self, eval, vacateKills, vacate, f1Res,
+                                                 deterredShooters, abandonedCapPts, geoProgress);
+            }
+            Profile::UnprofiledTimer profile;
+            return evaluateOutcomeWithTiming(profile, self, eval, vacateKills, vacate, f1Res,
+                                             deterredShooters, abandonedCapPts, geoProgress);
+        }
+
+        static VacateRetaliationResult evaluateVacate(
+            UnifiedTeamEvaluator & self, const ReplyPassEvaluation & eval,
+            std::span<const int> deterredShooters)
+        {
+            using Profile = UnifiedTeamEvaluator::EvaluationProfile;
+            Profile::Timer profile(self.m_evaluationProfile.get(), Profile::Phase::Vacate);
+            return self.computeVacateRetaliationLoss(eval, deterredShooters, false);
         }
     };
 
@@ -775,9 +964,10 @@ namespace Coordinator
                           ? static_cast<std::size_t>(local.width) * static_cast<std::size_t>(local.height)
                           : 0)
     {
-        const std::uint64_t ctorStartNs = nowSteadyNs();
-        m_profilePath = qEnvironmentVariable("COW_UNIFIED_EVAL_PROFILE");
-        m_profileEnabled = !m_profilePath.isEmpty();
+        const QString profilePath = qEnvironmentVariable("COW_UNIFIED_EVAL_PROFILE");
+        if (!profilePath.isEmpty())
+            m_evaluationProfile = std::make_unique<EvaluationProfile>(profilePath);
+        EvaluationProfile::Timer profile(m_evaluationProfile.get(), EvaluationProfile::Phase::Construct);
 
         m_bfsDist.assign(m_cellCount, -1);
         m_bfsGen.assign(m_cellCount, 0);
@@ -793,8 +983,6 @@ namespace Coordinator
         m_static = std::move(mutableStatic);
         prewarmCombatTables();
         prewarmSharedPathTables();
-
-        m_profCtorNs = static_cast<std::int64_t>(nowSteadyNs() - ctorStartNs);
     }
 
     UnifiedTeamEvaluator::UnifiedTeamEvaluator(const UnifiedTeamEvaluator & master, WorkerCloneTag)
@@ -824,6 +1012,8 @@ namespace Coordinator
           m_combatTablesPrewarmed(master.m_combatTablesPrewarmed),
           m_stockBaselineVersion(master.m_stockBaselineVersion)
     {
+        if (master.m_evaluationProfile != nullptr)
+            m_evaluationProfile = std::make_unique<EvaluationProfile>(master.m_evaluationProfile->workers);
         m_workerOwnedLocal->workLeft = &m_workerOwnedWork;
         m_workerOwnedBoard->combat = m_workerOwnedLocal;
         if (master.m_local.movementCache)
@@ -873,29 +1063,12 @@ namespace Coordinator
 
     UnifiedTeamEvaluator::~UnifiedTeamEvaluator()
     {
-        if (m_isWorkerClone || !m_profileEnabled || m_evals <= 0)
+        if (m_evaluationProfile == nullptr)
             return;
-        QFile file(m_profilePath);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
-        {
-            qWarning("Failed to open unified evaluator profile file %s: %s",
-                     qPrintable(m_profilePath), qPrintable(file.errorString()));
-            return;
-        }
-        QTextStream out(&file);
-        const auto toMs = [](std::int64_t ns) { return static_cast<double>(ns) / NS_PER_MS; };
-        out << "evals=" << m_evals << " pruned=" << m_pruned
-            << " ctor_ms=" << toMs(m_profCtorNs)
-            << " reply_ms=" << toMs(m_profReplyNs)
-            << " realized_ms=" << toMs(m_profRealizedNs)
-            << " vacate_ms=" << toMs(m_profVacateNs)
-            << " f1_ms=" << toMs(m_profF1Ns)
-            << " stock_ms=" << toMs(m_profStockNs)
-            << " fwd_ms=" << toMs(m_profFwdCovNs)
-            << " factory_ms=" << toMs(m_profFactoryNs)
-            << " repair_ms=" << toMs(m_profRepairBrkNs)
-            << " transport_ms=" << toMs(m_profTransportNs) << "\n";
-        file.flush();
+        if (m_isWorkerClone)
+            m_evaluationProfile->mergeWorker();
+        else if (m_evals > 0)
+            m_evaluationProfile->write(m_evals, m_pruned);
     }
 
     void UnifiedTeamEvaluator::ensureFastCache() const
@@ -2146,9 +2319,17 @@ namespace Coordinator
 
     UnifiedTeamEvaluator::WorkerEvalScratch UnifiedTeamEvaluator::createWorkerScratch() const
     {
+        EvaluationProfile::Clock::time_point start{};
+        if (m_evaluationProfile != nullptr)
+            start = EvaluationProfile::Clock::now();
         WorkerEvalScratch s;
         s.owner = this;
         s.worker = std::unique_ptr<UnifiedTeamEvaluator>(new UnifiedTeamEvaluator(*this, WorkerCloneTag{}));
+        if (s.worker->m_evaluationProfile != nullptr)
+        {
+            s.worker->m_evaluationProfile->record(
+                EvaluationProfile::Phase::WorkerConstruct, EvaluationProfile::Clock::now() - start);
+        }
         return s;
     }
 
@@ -2720,9 +2901,9 @@ namespace Coordinator
             m_work -= m_replayTariff;
             ++m_evals;
 
-            const std::uint64_t tReply0 = nowSteadyNs();
             ReplyPassEvaluation eval;
             {
+                EvaluationProfile::Timer profile(m_evaluationProfile.get(), EvaluationProfile::Phase::Reply);
                 ScopedReplyModeGuard modeGuard(m_local, pol, tgt, &m_work);
                 if (!hasPrepared)
                 {
@@ -2738,7 +2919,6 @@ namespace Coordinator
                 }
                 eval = finishReplyPassPlan(sharedPrep, m_problem, m_actingBoard, true);
             }
-            m_profReplyNs += static_cast<std::int64_t>(nowSteadyNs() - tReply0);
             if (!eval.valued())
                 return worstScore;
 
@@ -2762,13 +2942,10 @@ namespace Coordinator
             seenOutcomes.push_back(eval);
             populateEvalSnapshot(eval);
 
-            const std::uint64_t tVac0 = nowSteadyNs();
-            const VacateRetaliationResult vacRes = computeVacateRetaliationLoss(eval, {}, false);
-            m_profVacateNs += static_cast<std::int64_t>(nowSteadyNs() - tVac0);
-
-            const std::uint64_t tF10 = nowSteadyNs();
+            const VacateRetaliationResult vacRes = EvalCoreHelper::evaluateVacate(*this, eval, {});
+            EvaluationProfile::Timer profile(m_evaluationProfile.get(), EvaluationProfile::Phase::F1);
             const F1RetaliationResult f1Res = computeF1RetaliationValue(eval, vacRes.kills, vacRes.strikes, false);
-            m_profF1Ns += static_cast<std::int64_t>(nowSteadyNs() - tF10);
+            profile.finish();
 
             // Evaluate Execute outcome under unified single-owner ledger.
             UnifiedTeamScore polScore = EvalCoreHelper::evaluateOutcome(
@@ -2777,7 +2954,7 @@ namespace Coordinator
             // P0-4: if any enemy E0 shooter is deterred, re-evaluate full deterred counterfactual preserving HQ safety & all caches.
             if (polScore.valid && !f1Res.deterredShooters.empty())
             {
-                const VacateRetaliationResult detVac = computeVacateRetaliationLoss(eval, f1Res.deterredShooters, false);
+                const VacateRetaliationResult detVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredShooters);
                 const UnifiedTeamScore detScore = EvalCoreHelper::evaluateOutcome(
                     *this, eval, detVac.kills, detVac, f1Res, f1Res.deterredShooters, abandonedCapPts, 0);
                 if (m_workerNeedsMainThread)
@@ -2788,7 +2965,7 @@ namespace Coordinator
             if (polScore.valid && !f1Res.deterredCapShooters.empty() &&
                 f1Res.deterredCapShooters.size() < f1Res.deterredShooters.size())
             {
-                const VacateRetaliationResult detCapVac = computeVacateRetaliationLoss(eval, f1Res.deterredCapShooters, false);
+                const VacateRetaliationResult detCapVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredCapShooters);
                 const UnifiedTeamScore detCapScore = EvalCoreHelper::evaluateOutcome(
                     *this, eval, detCapVac.kills, detCapVac, f1Res, f1Res.deterredCapShooters, abandonedCapPts, 0);
                 if (m_workerNeedsMainThread)
