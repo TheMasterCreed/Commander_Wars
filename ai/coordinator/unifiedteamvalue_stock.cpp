@@ -3791,14 +3791,10 @@ namespace Coordinator
                 {
                     turnsToRepair = padT;
                     chosenSteps = pSteps;
-                    onHealPad = (padT == 0);
                     bestPadTile = pad.tile;
                 }
             }
             if (turnsToRepair >= horizon || chosenSteps <= 0)
-                continue;
-            // Units dropped below 1.0 HP away from a repair pad rarely survive retreat to repair.
-            if (!onHealPad && hpAfter < 1.0 && hpAfter < hpStartReal)
                 continue;
             int effH = horizon;
             if (overmatch != nullptr)
