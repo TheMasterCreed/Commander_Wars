@@ -1601,15 +1601,17 @@ namespace Coordinator
             {
                 return it->second;
             }
+            ScopedProdWorkAdapter prodWork(&m_work, UNIFIED_OPEN_SITE_WORK_DIVISOR);
             const MilliFunds openVal = forEnemy
-                ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable)
-                : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable);
+                ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable, &prodWork.prodLeft)
+                : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable, {}, &prodWork.prodLeft);
             m_fast->openSiteValueCache.emplace(cacheKey, openVal);
             return openVal;
         }
+        ScopedProdWorkAdapter prodWork(&m_work, UNIFIED_OPEN_SITE_WORK_DIVISOR);
         return forEnemy
-            ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable)
-            : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable);
+            ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable, &prodWork.prodLeft)
+            : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable, {}, &prodWork.prodLeft);
     }
 
     MilliFunds UnifiedTeamEvaluator::computeProductionOpenSiteValue(

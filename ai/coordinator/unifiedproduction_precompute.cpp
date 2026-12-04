@@ -405,7 +405,7 @@ namespace Coordinator
         prevPlan.remainingFunds = enemyWave0Funds;
         if (enemyWave0Funds > 0)
         {
-            prevPlan = eModel0.planBuilds(enemySiteTiles, enemyWave0Funds);
+            prevPlan = eModel0.planBuilds(enemySiteTiles, enemyWave0Funds, {}, m_input.workLeft);
             for (const auto & ord : prevPlan.orders)
                 appendProjectedEnemySpawnOrder(m_input, curEInp, ord, 0, existingWave0Tiles);
         }
@@ -426,7 +426,7 @@ namespace Coordinator
                 break;
             curEInp.currentFunds = waveBudget;
             UnifiedProductionModel nextMdl = curRef.cloneForNextWave(curEInp);
-            const ProductionPlan tauPlan = nextMdl.planBuilds(enemySiteTiles, waveBudget);
+            const ProductionPlan tauPlan = nextMdl.planBuilds(enemySiteTiles, waveBudget, {}, m_input.workLeft);
             for (const auto & ord : tauPlan.orders)
                 appendProjectedEnemySpawnOrder(m_input, curEInp, ord, tau, existingWave0Tiles);
             prevPlan = tauPlan;

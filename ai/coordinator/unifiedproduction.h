@@ -32,6 +32,35 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_PROD_REPAIR_STEPS = 2;
     inline constexpr double UNIFIED_PROD_DEFAULT_REPAIR_STEPS_SENTINEL = -1.0;
     inline constexpr double UNIFIED_PROD_UNCOMPUTED_DAMAGE = -1.0;
+    inline constexpr std::int64_t UNIFIED_PROD_TACTICAL_WORK_TARIFF = 1'000;
+    inline constexpr std::int64_t UNIFIED_PROD_TURN_WORK_BUDGET = 240'000;
+
+    struct ScopedProdWorkAdapter
+    {
+        std::int64_t * tacticalWork{nullptr};
+        std::int64_t startProd{0};
+        std::int64_t prodLeft{0};
+
+        explicit ScopedProdWorkAdapter(std::int64_t * tw, int divisor = 1) noexcept
+            : tacticalWork(tw),
+              startProd(tw != nullptr
+                            ? std::max<std::int64_t>(
+                                  0, *tw / (UNIFIED_PROD_TACTICAL_WORK_TARIFF * std::max(1, divisor)))
+                            : 0),
+              prodLeft(startProd)
+        {
+        }
+
+        ~ScopedProdWorkAdapter() noexcept
+        {
+            if (tacticalWork != nullptr && startProd > prodLeft)
+            {
+                const std::int64_t spent = (startProd - std::max<std::int64_t>(0, prodLeft)) *
+                    UNIFIED_PROD_TACTICAL_WORK_TARIFF;
+                *tacticalWork = std::max<std::int64_t>(0, *tacticalWork - spent);
+            }
+        }
+    };
 
     enum class TeamSide : std::uint8_t
     {
@@ -277,8 +306,6 @@ namespace Coordinator
         std::vector<std::uint8_t> unitCanAttackStealthedMeKi;
     };
 
-    static constexpr std::int64_t UNIFIED_PROD_DEFAULT_PLAN_WORK_BUDGET = 16'384;
-
     struct ProductionModelInput
     {
         std::int32_t width{0};
@@ -344,8 +371,9 @@ namespace Coordinator
         bool computeEnemySiteSurpluses{true};
         bool computeOwnSiteSurpluses{true};
         bool enemyRolloutPreprojected{false};
+        bool disableSearchBounds{false};
         std::int64_t * workLeft{nullptr};
-        std::int64_t planWorkBudget{UNIFIED_PROD_DEFAULT_PLAN_WORK_BUDGET};
+        std::int64_t planWorkBudget{0};
     };
 
     struct ProductionBuildOrder
@@ -373,7 +401,9 @@ namespace Coordinator
         MilliFunds saveOnlyValue{0};
         MilliFunds spentFunds{0};
         MilliFunds remainingFunds{0};
+        std::int64_t workUsed{0};
         bool choseSave{false};
+        bool budgetExhausted{false};
     };
 
     struct DynamicBitMaskView
@@ -463,7 +493,8 @@ namespace Coordinator
 
         ProductionPlan planBuilds(std::span<const TilePoint> openFriendlySites,
                                   MilliFunds spendableFunds,
-                                  std::span<const std::int32_t> claimedTurnOverride = {}) const;
+                                  std::span<const std::int32_t> claimedTurnOverride = {},
+                                  std::int64_t * liveWorkLeft = nullptr) const;
 
         // Start the mirrored second wave with exactly the claims and surviving roster of the first.
         void carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan,
@@ -471,11 +502,13 @@ namespace Coordinator
 
         MilliFunds marginalOpenSitesValue(std::span<const TilePoint> openFriendlySites,
                                           MilliFunds spendableFunds,
-                                          std::span<const std::int32_t> claimedTurnOverride = {}) const;
+                                          std::span<const std::int32_t> claimedTurnOverride = {},
+                                          std::int64_t * liveWorkLeft = nullptr) const;
 
         MilliFunds enemySpendableFunds() const;
         MilliFunds enemyMarginalOpenSitesValue(std::span<const TilePoint> openEnemySites,
-                                               MilliFunds spendableFunds = -1) const;
+                                               MilliFunds spendableFunds = -1,
+                                               std::int64_t * liveWorkLeft = nullptr) const;
         void prewarmForParallelEval(bool includeMirroredEnemy = true) const;
 
         // Exact horizon utility of placing a free unit of templateIndex at siteTile (evaluated at its true replacementCost).
@@ -948,6 +981,8 @@ namespace Coordinator
 
         void populateScalarDirtyFlags(const GreedyScalarSnapshot & before, const GreedyTurnOutcome & after,
                                       IncrementalDirtyFlags & d) const;
+        void populateScalarDirtyFlags(const GreedyTurnOutcome & before, const GreedyTurnOutcome & after,
+                                      IncrementalDirtyFlags & d) const;
 
         bool canStageCapperFerryBase(int siteIdx, int tmplIdx, const GreedyTurnOutcome & st,
                                      const CandidateScore & sc, std::int32_t additionalCappers) const;
@@ -981,23 +1016,33 @@ namespace Coordinator
         GreedyTurnOutcome evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
                                                    std::int32_t spawnTurn, const ProductionSearchState & initState,
                                                    bool trySeeds = true, bool projectActiveClaims = true,
-                                                   bool exactIfSmall = false, bool allowCarryTail = true) const;
+                                                   bool exactIfSmall = false, bool allowCarryTail = true,
+                                                   std::int64_t workBudgetOverride = 0,
+                                                   bool * budgetExhaustedOut = nullptr,
+                                                   std::int64_t * workUsedOut = nullptr) const;
 
         MilliFunds evaluateWaveCarryoverLp(std::span<const int> allOwnSites,
                                            const GreedyTurnOutcome & postWave,
                                            std::int32_t nextWave,
-                                           bool projectActiveClaims = true) const;
+                                           bool projectActiveClaims = true,
+                                           std::int64_t * workUsedOut = nullptr) const;
 
         MilliFunds evaluateTomorrowBest(std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
                                         const ProductionSearchState & state,
                                         std::int32_t startWave = 1,
-                                        bool projectActiveClaims = true) const;
+                                        bool projectActiveClaims = true,
+                                        std::int64_t workBudgetOverride = 0,
+                                        bool * budgetExhaustedOut = nullptr,
+                                        std::int64_t * workUsedOut = nullptr) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;
 
         MilliFunds tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state,
-                                 bool projectActiveClaims = true) const;
+                                 bool projectActiveClaims = true,
+                                 std::int64_t workBudgetOverride = 0,
+                                 bool * budgetExhaustedOut = nullptr,
+                                 std::int64_t * workUsedOut = nullptr) const;
 
         ProductionBuildOrder purchaseOrder(int site, const CandidateScore & sc) const;
 
@@ -1005,7 +1050,8 @@ namespace Coordinator
                               MilliFunds funds, const std::vector<double> & coverage,
                               const std::vector<std::int32_t> & claims, ProductionPlan & best,
                               bool projectActiveClaims = true,
-                              bool cacheSubsets = false) const;
+                              bool cacheSubsets = false,
+                              std::int64_t workBudgetOverride = 0) const;
 
         struct StaticTransportPrepCtx;
         struct CombatDropOption;

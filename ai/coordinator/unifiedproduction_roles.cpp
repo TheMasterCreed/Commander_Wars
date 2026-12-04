@@ -2697,53 +2697,70 @@ namespace Coordinator
         return ids;
     }
 
+    namespace
+    {
+        template <typename BeforeState, typename OutcomeT, typename FlagsT>
+        void populateScalarDirtyFlagsCommon(
+            const ProductionModelInput & input, std::int32_t totalFrontDirectSlots, bool hasFast,
+            const BeforeState & before, const OutcomeT & after, FlagsT & d)
+        {
+            d.directCapChanged = (after.directCapital != before.directCapital);
+            d.directVehChanged = (after.directVehicles != before.directVehicles);
+            d.hasDirectArmorChanged =
+                input.friendlyDirectCapital == 0 && input.friendlyNavalDirectCapital == 0 &&
+                ((before.directCapital > 0 || before.naval.directCapital > 0) !=
+                 (after.directCapital > 0 || after.naval.directCapital > 0));
+            const bool hadCombat =
+                before.directCapital > 0 || before.combatCount > 0 || input.totalFriendlyCombatCapital > 0;
+            const bool hasCombat =
+                after.directCapital > 0 || after.combatCount > 0 || input.totalFriendlyCombatCapital > 0;
+            d.combatPresenceChanged = (hadCombat != hasCombat);
+            d.screensChanged = (after.screens.additionalBodies != before.screens.additionalBodies ||
+                                after.screens.assignedVehicles != before.screens.assignedVehicles);
+            d.indirectChanged = (after.indirectCount != before.indirectCount);
+            d.directChokeChanged = totalFrontDirectSlots > 0 &&
+                (d.directVehChanged || d.directCapChanged || d.screensChanged || d.indirectChanged);
+            if (d.directChokeChanged && hasFast)
+            {
+                const std::int32_t maxGroundBefore = before.directVehicles +
+                    before.screens.additionalBodies + before.screens.assignedVehicles + before.indirectCount;
+                const std::int32_t maxGroundAfter = after.directVehicles +
+                    after.screens.additionalBodies + after.screens.assignedVehicles + after.indirectCount;
+                if (maxGroundBefore <= totalFrontDirectSlots && maxGroundAfter <= totalFrontDirectSlots)
+                    d.directChokeChanged = false;
+            }
+            d.capperCountChanged = (after.capperCount != before.capperCount);
+            d.aaChanged = (after.antiAirCapital != before.antiAirCapital);
+            d.navalChanged = !(after.naval == before.naval);
+            d.combatTransportSlotsChanged = (after.combatTransportSlots != before.combatTransportSlots ||
+                                             after.boughtCombatTransportSlots != before.boughtCombatTransportSlots ||
+                                             after.boughtCombatTrSiteMask != before.boughtCombatTrSiteMask);
+            d.rescuedFuelChanged = (after.rescuedFuelMask != before.rescuedFuelMask);
+            d.capperTransportSlotsChanged = (after.boughtCapperTransportSlots != before.boughtCapperTransportSlots ||
+                                             after.boughtTotalCapperTransportSlots != before.boughtTotalCapperTransportSlots);
+            d.liveCapperTrSlotsChanged = (after.usedLiveCapperTrSlotMask != before.usedLiveCapperTrSlotMask);
+            d.absorbedE0Changed = (after.absorbedE0StrikerMask != before.absorbedE0StrikerMask);
+            const std::size_t nComps = std::max(before.frontBoughtCap.size(), after.frontBoughtCap.size());
+            for (std::size_t c = 0; c < nComps; ++c)
+            {
+                const MilliFunds bCap = c < before.frontBoughtCap.size() ? before.frontBoughtCap[c] : 0;
+                const MilliFunds aCap = c < after.frontBoughtCap.size() ? after.frontBoughtCap[c] : 0;
+                if (aCap != bCap)
+                    d.frontCapChangedMask.set(c);
+            }
+        }
+    } // namespace
+
     void UnifiedProductionModel::populateScalarDirtyFlags(
         const GreedyScalarSnapshot & before, const GreedyTurnOutcome & after, IncrementalDirtyFlags & d) const
     {
-        d.directCapChanged = (after.directCapital != before.directCapital);
-        d.directVehChanged = (after.directVehicles != before.directVehicles);
-        d.hasDirectArmorChanged =
-            m_input.friendlyDirectCapital == 0 && m_input.friendlyNavalDirectCapital == 0 &&
-            ((before.directCapital > 0 || before.naval.directCapital > 0) !=
-             (after.directCapital > 0 || after.naval.directCapital > 0));
-        const bool hadCombat =
-            before.directCapital > 0 || before.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0;
-        const bool hasCombat =
-            after.directCapital > 0 || after.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0;
-        d.combatPresenceChanged = (hadCombat != hasCombat);
-        d.screensChanged = (after.screens.additionalBodies != before.screens.additionalBodies ||
-                            after.screens.assignedVehicles != before.screens.assignedVehicles);
-        d.indirectChanged = (after.indirectCount != before.indirectCount);
-        d.directChokeChanged = m_totalFrontDirectSlots > 0 &&
-            (d.directVehChanged || d.directCapChanged || d.screensChanged || d.indirectChanged);
-        if (d.directChokeChanged && m_fast)
-        {
-            const std::int32_t maxGroundBefore = before.directVehicles +
-                before.screens.additionalBodies + before.screens.assignedVehicles + before.indirectCount;
-            const std::int32_t maxGroundAfter = after.directVehicles +
-                after.screens.additionalBodies + after.screens.assignedVehicles + after.indirectCount;
-            if (maxGroundBefore <= m_totalFrontDirectSlots && maxGroundAfter <= m_totalFrontDirectSlots)
-                d.directChokeChanged = false;
-        }
-        d.capperCountChanged = (after.capperCount != before.capperCount);
-        d.aaChanged = (after.antiAirCapital != before.antiAirCapital);
-        d.navalChanged = !(after.naval == before.naval);
-        d.combatTransportSlotsChanged = (after.combatTransportSlots != before.combatTransportSlots ||
-                                         after.boughtCombatTransportSlots != before.boughtCombatTransportSlots ||
-                                         after.boughtCombatTrSiteMask != before.boughtCombatTrSiteMask);
-        d.rescuedFuelChanged = (after.rescuedFuelMask != before.rescuedFuelMask);
-        d.capperTransportSlotsChanged = (after.boughtCapperTransportSlots != before.boughtCapperTransportSlots ||
-                                         after.boughtTotalCapperTransportSlots != before.boughtTotalCapperTransportSlots);
-        d.liveCapperTrSlotsChanged = (after.usedLiveCapperTrSlotMask != before.usedLiveCapperTrSlotMask);
-        d.absorbedE0Changed = (after.absorbedE0StrikerMask != before.absorbedE0StrikerMask);
-        const std::size_t nComps = std::max(before.frontBoughtCap.size(), after.frontBoughtCap.size());
-        for (std::size_t c = 0; c < nComps; ++c)
-        {
-            const MilliFunds bCap = c < before.frontBoughtCap.size() ? before.frontBoughtCap[c] : 0;
-            const MilliFunds aCap = c < after.frontBoughtCap.size() ? after.frontBoughtCap[c] : 0;
-            if (aCap != bCap)
-                d.frontCapChangedMask.set(c);
-        }
+        populateScalarDirtyFlagsCommon(m_input, m_totalFrontDirectSlots, m_fast != nullptr, before, after, d);
+    }
+
+    void UnifiedProductionModel::populateScalarDirtyFlags(
+        const GreedyTurnOutcome & before, const GreedyTurnOutcome & after, IncrementalDirtyFlags & d) const
+    {
+        populateScalarDirtyFlagsCommon(m_input, m_totalFrontDirectSlots, m_fast != nullptr, before, after, d);
     }
 
     bool UnifiedProductionModel::canStageCapperFerryBase(int siteIdx, int tmplIdx, const GreedyTurnOutcome & st,
@@ -2836,7 +2853,7 @@ namespace Coordinator
                 d.covOrStopChangedMask.set(ei);
         }
         d.claimsChanged = (before.claims != after.claims);
-        populateScalarDirtyFlags(snapshotScalars(before), after, d);
+        populateScalarDirtyFlags(before, after, d);
         return d;
     }
 

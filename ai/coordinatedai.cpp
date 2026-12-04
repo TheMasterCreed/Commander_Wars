@@ -29,6 +29,7 @@
 #include "ai/coordinator/replyfactsbuilder.h"
 #include "ai/coordinator/unifiedproductionlive.h"
 #include "ai/coordinator/unifiedspecialactions.h"
+#include "ai/coordinator/unifiedteamvalue.h"
 
 #include "coreengine/globalutils.h"
 #include "coreengine/interpreter.h"
@@ -2278,20 +2279,24 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                 profStart = now;
             }
             const auto rememberedStealth = rememberedStealthEnemies();
+            std::int64_t liveProdWork = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedStealth);
+                rememberedStealth, &liveProdWork);
             if (profileEnabled)
             {
                 const auto now = ProfileClock::now();
                 profModelMs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - profStart).count() / PROFILE_NS_TO_MS;
                 profStart = now;
             }
-            const auto plan = model.planBuilds(openSites, Coordinator::toMilliFunds(currentFunds));
+            const auto planStart = ProfileClock::now();
+            Coordinator::ScopedProdWorkAdapter planWorkAdapter(&liveProdWork);
+            const auto plan = model.planBuilds(
+                openSites, Coordinator::toMilliFunds(currentFunds), {}, &planWorkAdapter.prodLeft);
+            profPlanMs = std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - planStart).count() /
+                PROFILE_NS_TO_MS;
             if (profileEnabled)
             {
-                profPlanMs = std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - profStart).count() /
-                    PROFILE_NS_TO_MS;
                 appendProfileLine(
                     profilePath,
                     QStringLiteral("ai_build_prep=%1 ai_build_model=%2 ai_build_plan=%3")
@@ -2387,6 +2392,9 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                     {"totalValue", qint64(plan.totalValue)},
                     {"saveOnlyValue", qint64(plan.saveOnlyValue)},
                     {"spentFunds", qint64(plan.spentFunds)},
+                    {"planMs", profPlanMs},
+                    {"workUsed", qint64(plan.workUsed)},
+                    {"budgetExhausted", plan.budgetExhausted},
                     {"orders", orderArr},
                 };
                 const QString prodPath = combatJsonlPath();
@@ -2666,6 +2674,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
     const GameRules* pRules = m_pMap->getGameRules();
     const bool specialDestruction = pRules != nullptr && pRules->getSpecialDestruction();
     Interpreter* pInterpreter = Interpreter::getInstance();
+    std::int64_t buildingProdWork = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
     std::optional<Coordinator::UnifiedProductionModel> cachedProdModel;
     const auto ensureProdModel = [&]() -> const Coordinator::UnifiedProductionModel & {
         if (!cachedProdModel.has_value())
@@ -2676,7 +2685,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
             const auto rememberedStealth = rememberedStealthEnemies();
             cachedProdModel.emplace(Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, true,
-                rememberedStealth));
+                rememberedStealth, &buildingProdWork));
         }
         return *cachedProdModel;
     };
@@ -4675,10 +4684,13 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
             Coordinator::DamageOracle liveOracle(*m_pMap);
             const auto rememberedStealth = rememberedStealthEnemies();
+            std::int64_t snapProdWork = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedStealth);
-            snap.productionPlan = model.planBuilds(snap.openProductionSites, Coordinator::toMilliFunds(snap.funds));
+                rememberedStealth, &snapProdWork);
+            Coordinator::ScopedProdWorkAdapter snapPlanAdapter(&snapProdWork);
+            snap.productionPlan = model.planBuilds(
+                snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapPlanAdapter.prodLeft);
             snap.productionValid = true;
             snap.nextTurnIncome = model.nextTurnIncome();
         }

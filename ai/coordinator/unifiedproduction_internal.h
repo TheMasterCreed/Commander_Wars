@@ -2111,15 +2111,19 @@ namespace Coordinator
         }
         static MilliFunds tomorrowAfter(const UnifiedProductionModel & m, std::span<const int> sites,
                                         const UnifiedProductionModel::GreedyTurnOutcome & state,
-                                        bool projectActiveClaims = true)
+                                        bool projectActiveClaims = true,
+                                        std::int64_t workBudgetOverride = 0,
+                                        bool * budgetExhaustedOut = nullptr,
+                                        std::int64_t * workUsedOut = nullptr)
         {
-            return m.tomorrowAfter(sites, state, projectActiveClaims);
+            return m.tomorrowAfter(sites, state, projectActiveClaims, workBudgetOverride, budgetExhaustedOut, workUsedOut);
         }
         static MilliFunds evaluateWaveCarryoverLp(const UnifiedProductionModel & m, std::span<const int> allOwnSites,
                                                   const UnifiedProductionModel::GreedyTurnOutcome & postWave,
-                                                  std::int32_t nextWave, bool projectActiveClaims = true)
+                                                  std::int32_t nextWave, bool projectActiveClaims = true,
+                                                  std::int64_t * workUsedOut = nullptr)
         {
-            return m.evaluateWaveCarryoverLp(allOwnSites, postWave, nextWave, projectActiveClaims);
+            return m.evaluateWaveCarryoverLp(allOwnSites, postWave, nextWave, projectActiveClaims, workUsedOut);
         }
         static UnifiedProductionModel::CandidateScore scoreSiteTemplate(
             const UnifiedProductionModel & m, int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -2211,20 +2215,6 @@ namespace Coordinator
         static UnifiedProductionModel::GreedyScalarSnapshot snapshotScalars(const UnifiedProductionModel::GreedyTurnOutcome & s)
         {
             return UnifiedProductionModel::snapshotScalars(s);
-        }
-        static std::array<MilliFunds, 6> debugWave1Breakdown(
-            const UnifiedProductionModel & m, std::span<const int> sites,
-            const UnifiedProductionModel::GreedyTurnOutcome & state)
-        {
-            const MilliFunds w1Funds = std::max<MilliFunds>(
-                0, state.remainingFunds + m.scheduledIncomeForWave(1, state.claims) - m.m_input.nextTurnRepairBill);
-            const auto ss = m.searchStateFromOutcome(state);
-            const auto out = m.evaluateSingleTurnGreedy(sites, w1Funds, 1, ss, sites.size() <= 2, true, false, true);
-            const MilliFunds lp2 = m.evaluateWaveCarryoverLp(sites, out, 2, true);
-            return {out.utility, lp2, out.remainingFunds,
-                    static_cast<MilliFunds>(out.directVehicles - state.directVehicles),
-                    static_cast<MilliFunds>(out.indirectCount - state.indirectCount),
-                    static_cast<MilliFunds>(out.capperCount - state.capperCount)};
         }
     };
 

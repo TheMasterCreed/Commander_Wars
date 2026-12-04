@@ -674,6 +674,14 @@ namespace Coordinator
     {
         UnifiedProductionModel out;
         out.m_input = m_input;
+        if (out.m_input.workLeft != nullptr)
+        {
+            const std::int64_t snapWork = std::max<std::int64_t>(0, *out.m_input.workLeft);
+            out.m_input.planWorkBudget = out.m_input.planWorkBudget > 0
+                ? std::min(out.m_input.planWorkBudget, snapWork)
+                : snapWork;
+            out.m_input.workLeft = nullptr;
+        }
         if (!out.valid() || !m_fast)
             return out;
         out.m_combatMoveTurns = m_combatMoveTurns;
@@ -841,6 +849,11 @@ namespace Coordinator
             mirror.hpDefenseReduction = src.hpDefenseReduction;
             mirror.computeEnemySiteSurpluses = false;
             mirror.enemyRolloutPreprojected = true;
+            mirror.disableSearchBounds = src.disableSearchBounds;
+            mirror.planWorkBudget = src.planWorkBudget > 0
+                ? src.planWorkBudget
+                : (src.workLeft != nullptr ? std::max<std::int64_t>(1, *src.workLeft) : 0);
+            mirror.workLeft = nullptr;
             mirror.grids = src.grids;
             mirror.templates = src.templates;
             mirror.totalFriendlyCombatCapital = src.totalEnemyCombatCapital;
@@ -935,9 +948,9 @@ namespace Coordinator
                     if (ms.owner != OwnerSign::Enemy || ms.tile == INVALID_TILE)
                         continue;
                     const bool placeDirect = hasExplicitDirectRoster && remDirectVeh > 0 && remDirectCap > 0;
-                    const MilliFunds slotCap = hasExplicitDirectRoster
-                        ? (placeDirect ? remDirectCap : remCapperCap)
-                        : oppBudget;
+                    MilliFunds slotCap = oppBudget;
+                    if (hasExplicitDirectRoster)
+                        slotCap = placeDirect ? remDirectCap : remCapperCap;
                     if (hasExplicitDirectRoster && slotCap <= 0)
                         continue;
                     int bestTi = -1;
@@ -1234,7 +1247,7 @@ namespace Coordinator
     }
 
     MilliFunds UnifiedProductionModel::enemyMarginalOpenSitesValue(
-        std::span<const TilePoint> openEnemySites, MilliFunds spendableFunds) const
+        std::span<const TilePoint> openEnemySites, MilliFunds spendableFunds, std::int64_t * liveWorkLeft) const
     {
         if (openEnemySites.empty() || !valid())
             return 0;
@@ -1248,7 +1261,7 @@ namespace Coordinator
             if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
             {
                 const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
-                return tbl->mirroredModel->marginalOpenSitesValue(openEnemySites, effFunds);
+                return tbl->mirroredModel->marginalOpenSitesValue(openEnemySites, effFunds, {}, liveWorkLeft);
             }
         }
         MilliFunds sum = 0;
@@ -1755,7 +1768,7 @@ namespace Coordinator
     {
         std::vector<double> cov(m_input.enemies.size(), 0.0);
         for (std::size_t i = 0; i < m_input.enemies.size(); ++i)
-            cov[i] = std::max(0.0, m_input.enemies[i].initialFriendlyCoverage);
+            cov[i] = std::clamp(m_input.enemies[i].initialFriendlyCoverage, 0.0, 1.0);
         return cov;
     }
 

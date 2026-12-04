@@ -16,6 +16,8 @@ namespace Coordinator
 {
     namespace
     {
+        static_assert(UNIFIED_PROD_TURN_WORK_BUDGET * UNIFIED_PROD_TACTICAL_WORK_TARIFF ==
+                      UNIFIED_SEARCH_WORK_BUDGET);
         constexpr double NO_SURVIVE_ZERO_HP = 0.0;
         constexpr std::size_t PREWARM_MAX_FLAT_DEFENSE_CELLS = 100'000;
         constexpr int MAX_WALLBREAK_FLOOR_TICKS = 1;
@@ -1845,6 +1847,10 @@ namespace Coordinator
         {
             m_productionModel->prewarmForParallelEval();
             static constexpr std::size_t OPEN_SITE_PREWARM_BITS = 64;
+            static constexpr int OPEN_SITE_PREWARM_DIVISOR = 8;
+            ScopedProdWorkAdapter prewarmBudget(&m_work, OPEN_SITE_PREWARM_DIVISOR);
+            std::int64_t remPrewarmMasks = static_cast<std::int64_t>(
+                (1 + m_static->friendlyFactories.size()) + (1 + m_static->enemyFactories.size()));
             if (m_fast && !m_static->friendlyFactories.empty() &&
                 m_static->friendlyFactories.size() <= OPEN_SITE_PREWARM_BITS)
             {
@@ -1883,8 +1889,13 @@ namespace Coordinator
                             if ((mask & (std::uint64_t{1} << i)) != 0ULL)
                                 openSites.push_back(m_static->friendlyFactories[i]);
                         }
+                        std::int64_t maskSlice = std::max<std::int64_t>(
+                            1, prewarmBudget.prodLeft / std::max<std::int64_t>(1, remPrewarmMasks));
+                        const std::int64_t startSlice = maskSlice;
                         m_fast->openSiteValueCache.emplace(
-                            key, m_productionModel->marginalOpenSitesValue(openSites, spendable));
+                            key, m_productionModel->marginalOpenSitesValue(openSites, spendable, {}, &maskSlice));
+                        prewarmBudget.prodLeft = std::max<std::int64_t>(0, prewarmBudget.prodLeft - (startSlice - maskSlice));
+                        remPrewarmMasks = std::max<std::int64_t>(1, remPrewarmMasks - 1);
                     };
                     const std::uint64_t baseMask = allMask & ~fixedOccMask;
                     prewarmFriendlyMask(baseMask);
@@ -1932,8 +1943,13 @@ namespace Coordinator
                         if ((mask & (std::uint64_t{1} << i)) != 0ULL)
                             openSites.push_back(m_static->enemyFactories[i]);
                     }
+                    std::int64_t maskSlice = std::max<std::int64_t>(
+                        1, prewarmBudget.prodLeft / std::max<std::int64_t>(1, remPrewarmMasks));
+                    const std::int64_t startSlice = maskSlice;
                     m_fast->openSiteValueCache.emplace(
-                        eKey, m_productionModel->enemyMarginalOpenSitesValue(openSites, eSpendable));
+                        eKey, m_productionModel->enemyMarginalOpenSitesValue(openSites, eSpendable, &maskSlice));
+                    prewarmBudget.prodLeft = std::max<std::int64_t>(0, prewarmBudget.prodLeft - (startSlice - maskSlice));
+                    remPrewarmMasks = std::max<std::int64_t>(1, remPrewarmMasks - 1);
                 };
                 const std::uint64_t eBaseMask = eAllMask & ~eFixedOccMask;
                 prewarmEnemyMask(eBaseMask);

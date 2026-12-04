@@ -1,4 +1,5 @@
 #include "ai/coordinator/unifiedproduction_internal.h"
+#include <QtGlobal>
 
 namespace Coordinator
 {
@@ -22,6 +23,9 @@ namespace Coordinator
         MilliFunds sumBuildableMaxCost(const FastCache * fast, std::span<const int> sites) noexcept;
 
         constexpr std::size_t PROD_EXACT_CACHE_MAX_ENTRIES = 8192;
+        constexpr std::int32_t MIN_HORIZON_FOR_WAVE2_SPAWN = 3;
+        constexpr std::int32_t MIN_HORIZON_FOR_WAVE2_BANK_UNLOCK = 4;
+        constexpr std::int64_t UNBOUNDED_PROD_WORK_BUDGET = std::numeric_limits<std::int64_t>::max() / 4;
 
         bool bitMaskContainsAll(const DynamicBitMask & superMask, const DynamicBitMask & subMask) noexcept
         {
@@ -530,15 +534,33 @@ namespace Coordinator
             MilliFunds emptyOutScore{-1};
             std::span<const LpSlopeSeg> carryTailBound{};
             bool hasCarryTailBound{false};
+            bool hasCarryUnlock{false};
+            MilliFunds carryUnlockBase{0};
+            std::span<const LpSlopeSeg> carryUnlockTail{};
+            bool boundsDisabled{false};
             std::int64_t & workRemaining;
+            bool & budgetExhausted;
         };
 
-        MilliFunds scoreGreedyStateValue(const GreedySearchCtx & ctx, const GreedyTurnOutcome & st)
+        MilliFunds evalCarryTailUpperBound(const GreedySearchCtx & ctx, MilliFunds remFunds)
+        {
+            if (remFunds <= 0)
+                return 0;
+            MilliFunds ub = evalLpSlopeCeiling(ctx.carryTailBound, remFunds);
+            if (ctx.hasCarryUnlock)
+                ub = std::max(ub, ctx.carryUnlockBase + evalLpSlopeCeiling(ctx.carryUnlockTail, remFunds));
+            return ub;
+        }
+
+        MilliFunds scoreGreedyStateValue(GreedySearchCtx & ctx, const GreedyTurnOutcome & st)
         {
             if (ctx.useCarryTail && st.remainingFunds > 0)
             {
-                return st.utility + Access::evaluateWaveCarryoverLp(
-                    ctx.mdl, ctx.siteIndices, st, ctx.spawnTurn + 1, ctx.projectActiveClaims);
+                std::int64_t carryWork = 0;
+                const MilliFunds val = st.utility + Access::evaluateWaveCarryoverLp(
+                    ctx.mdl, ctx.siteIndices, st, ctx.spawnTurn + 1, ctx.projectActiveClaims, &carryWork);
+                ctx.workRemaining = std::max<std::int64_t>(0, ctx.workRemaining - carryWork);
+                return val;
             }
             return st.utility;
         }
@@ -604,6 +626,7 @@ namespace Coordinator
             const bool allowMemo = ctx.useGreedyMemo && !packByRawUtility && fast != nullptr;
             std::vector<std::pair<FastCache::GreedyMemoArenaKey, MilliFunds>> pendingMemo;
 
+            ctx.workRemaining = std::max<std::int64_t>(0, ctx.workRemaining - static_cast<std::int64_t>(nSites));
             MilliFunds bestRunScore = ctx.emptyOutScore >= 0 ? ctx.emptyOutScore : scoreGreedyStateValue(ctx, out);
             MilliFunds lastOutScore = bestRunScore;
             int lastScoredPickCount = 0;
@@ -824,7 +847,7 @@ namespace Coordinator
                 ++pickCount;
                 const MilliFunds floorToBeat = std::max(bestRunScore, ctx.bestScore);
                 const bool canBeatWithCarry = !ctx.hasCarryTailBound || out.remainingFunds <= 0 ||
-                    out.utility + evalLpSlopeCeiling(ctx.carryTailBound, out.remainingFunds) > floorToBeat;
+                    out.utility + evalCarryTailUpperBound(ctx, out.remainingFunds) > floorToBeat;
                 if (canBeatWithCarry)
                 {
                     const MilliFunds postPickScore = scoreGreedyStateValue(ctx, out);
@@ -873,7 +896,7 @@ namespace Coordinator
                 ? lastOutScore
                 : scoreGreedyStateValue(ctx, out);
             const MilliFunds carryTail = finalScore - out.utility;
-            if (allowMemo)
+            if (allowMemo && !ctx.budgetExhausted)
                 storeGreedyMemoEntries(*fast, pendingMemo, out, out.utility, carryTail, outChoices);
             if (bestRunScore > finalScore ||
                 (bestRunScore == finalScore &&
@@ -1261,7 +1284,7 @@ namespace Coordinator
             for (const auto & s : w1)
                 fast->cachedOptWave1Slopes.emplace_back(s.dU, s.dC);
             fast->cachedOptWave2Slopes.clear();
-            if (input.horizonTurns > 3)
+            if (input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
             {
                 const auto w2 = buildWaveSitesSlopeHull(mdl, allOwnSites, 2, fullSpendCap, rootBase);
                 fast->cachedOptWave2Slopes.reserve(w2.size());
@@ -1279,7 +1302,10 @@ namespace Coordinator
             GreedyTurnOutcome & exactBest, MilliFunds & exactBestScore)
         {
             if (ctx.workRemaining <= 0)
+            {
+                ctx.budgetExhausted = true;
                 return;
+            }
             --ctx.workRemaining;
             const std::size_t nSites = ctx.siteIndices.size();
             if (pos >= nSites)
@@ -1293,18 +1319,21 @@ namespace Coordinator
                 }
                 return;
             }
-            if (exactBestScore > 0)
+            if (!ctx.boundsDisabled && exactBestScore >= 0)
             {
                 MilliFunds ubRem = carryFutureBase +
                     evalCombinedLpCeiling(suffixTodaySlopes[pos], carryFutureTail, state.remainingFunds);
-                if (hasCarryUnlock)
+                if (hasCarryUnlock && state.remainingFunds > 0)
                 {
                     ubRem = std::max(
                         ubRem,
                         carryUnlockBase + evalCombinedLpCeiling(suffixTodaySlopes[pos], carryUnlockTail, state.remainingFunds));
                 }
-                if (state.utility + ubRem < exactBestScore)
+                if (state.utility + ubRem < exactBestScore ||
+                    (ubRem <= 0 && state.utility == exactBestScore && state.remainingFunds <= exactBest.remainingFunds))
+                {
                     return;
+                }
             }
             const int siteIdx = ctx.siteIndices[pos];
             const auto & input = Access::input(ctx.mdl);
@@ -1340,6 +1369,7 @@ namespace Coordinator
                 {
                     const auto & buildables = input.sites[static_cast<std::size_t>(siteIdx)].buildableTemplateIndices;
                     scored.reserve(buildables.size());
+                    ctx.workRemaining -= static_cast<std::int64_t>(buildables.size());
                     for (const int ti : buildables)
                     {
                         if (ti < 0 || static_cast<std::size_t>(ti) >= input.templates.size() ||
@@ -1398,14 +1428,20 @@ namespace Coordinator
             GreedySearchCtx & ctx, GreedyTurnOutcome & exactBest, MilliFunds & exactBestScore)
         {
             const std::size_t nSites = ctx.siteIndices.size();
-            if (nSites == 0 || ctx.workRemaining <= 0)
+            if (nSites == 0)
                 return;
+            if (ctx.workRemaining <= 0)
+            {
+                ctx.budgetExhausted = true;
+                return;
+            }
             std::vector<std::vector<LpSlopeSeg>> suffixTodaySlopes(nSites + 1);
             MilliFunds carryFutureBase = 0;
             std::vector<LpSlopeSeg> carryFutureTail;
             bool hasCarryUnlock = false;
             MilliFunds carryUnlockBase = 0;
             std::vector<LpSlopeSeg> carryUnlockTail;
+            if (!ctx.boundsDisabled)
             {
                 const auto corners = buildOptimisticCornerStates(
                     ctx.mdl, ctx.siteIndices, ctx.emptyOut.remainingFunds, ctx.emptyOut);
@@ -1416,28 +1452,36 @@ namespace Coordinator
                         ctx.emptyOut.remainingFunds, ctx.emptyOut, corners);
                     suffixTodaySlopes[p] = mergeTwoSlopeLists(siteSegs, suffixTodaySlopes[p + 1]);
                 }
+                const FastCache * fastCheck = Access::fastPtr(ctx.mdl);
+                if (suffixTodaySlopes[0].empty() && (fastCheck == nullptr || !fastCheck->anyCombatTransportTemplate))
+                    return;
                 if (ctx.useCarryTail)
                 {
                     if (ctx.hasCarryTailBound)
                     {
                         carryFutureTail.assign(ctx.carryTailBound.begin(), ctx.carryTailBound.end());
+                        hasCarryUnlock = ctx.hasCarryUnlock;
+                        carryUnlockBase = ctx.carryUnlockBase;
+                        carryUnlockTail.assign(ctx.carryUnlockTail.begin(), ctx.carryUnlockTail.end());
                     }
                     else
                     {
                         const auto & input = Access::input(ctx.mdl);
+                        const FastCache * fastPtr = Access::fastPtr(ctx.mdl);
                         const std::int32_t nextW = ctx.spawnTurn + 1;
                         const std::int32_t remWaves = std::max<std::int32_t>(1, input.horizonTurns - 1 - nextW);
-                        const MilliFunds sumMaxCost = sumBuildableMaxCost(Access::fastPtr(ctx.mdl), ctx.siteIndices);
+                        const MilliFunds sumMaxCost = sumBuildableMaxCost(fastPtr, ctx.siteIndices);
                         const auto nextSlopes = buildWaveSitesSlopeHull(
                             ctx.mdl, ctx.siteIndices, nextW,
                             sumMaxCost + ctx.emptyOut.remainingFunds, ctx.emptyOut);
-                        const MilliFunds minRep = (nextW == 2) ? input.wave2RepairBill : 0;
-                        const MilliFunds minNextInc = std::max<MilliFunds>(
-                            0, Access::scheduledIncomeForWave(ctx.mdl, nextW, ctx.emptyOut.claims) - minRep);
-                        MilliFunds droppedBase = 0;
-                        const auto tailSingle = dropLeadingSlopeCapacity(nextSlopes, minNextInc, droppedBase);
                         carryFutureTail = replicateSlopeSegmentsUpToBudget(
-                            tailSingle, remWaves, ctx.emptyOut.remainingFunds);
+                            nextSlopes, remWaves, ctx.emptyOut.remainingFunds);
+                        const MilliFunds maxSingleCost = fastPtr != nullptr ? fastPtr->maxOwnBuildableCost : 0;
+                        if (nextW + 1 < input.horizonTurns - 1 && maxSingleCost > 0)
+                        {
+                            hasCarryUnlock = true;
+                            carryUnlockTail = dropLeadingSlopeCapacity(nextSlopes, maxSingleCost, carryUnlockBase);
+                        }
                     }
                 }
             }
@@ -2045,11 +2089,15 @@ namespace Coordinator
 
         void mergePlanByValue(ProductionPlan & dst, const ProductionPlan & cand)
         {
+            const bool anyExhausted = dst.budgetExhausted || cand.budgetExhausted;
+            const std::int64_t combinedWork = dst.workUsed + cand.workUsed;
             if (std::tie(cand.totalValue, cand.remainingFunds, cand.todayUtility) >
                 std::tie(dst.totalValue, dst.remainingFunds, dst.todayUtility))
             {
                 dst = cand;
             }
+            dst.budgetExhausted = anyExhausted;
+            dst.workUsed = combinedWork;
         }
 
         struct MckpWave0BoundTable
@@ -2078,7 +2126,7 @@ namespace Coordinator
             const std::vector<MilliFunds> & rootUtilBySiteTmpl;
             const MckpWave0BoundTable * boundTable{nullptr};
             MilliFunds seedFloor{0};
-            std::int64_t branchWorkBudget{UNIFIED_PROD_DEFAULT_PLAN_WORK_BUDGET};
+            std::int64_t branchWorkBudget{UNBOUNDED_PROD_WORK_BUDGET};
         };
 
         bool canStageExactCapperFerry(const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
@@ -2174,8 +2222,13 @@ namespace Coordinator
         void considerExactLeaf(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const GreedyTurnOutcome & leafState, const std::vector<ProductionBuildOrder> & leafOrders,
-            ProductionPlan & localBest)
+            std::int64_t & workSpent, ProductionPlan & localBest)
         {
+            if (workSpent >= ctx.branchWorkBudget)
+            {
+                localBest.budgetExhausted = true;
+                return;
+            }
             const MilliFunds bestFloor = std::max(localBest.totalValue, ctx.seedFloor);
             if (ctx.boundTable != nullptr && bestFloor > 0)
             {
@@ -2191,10 +2244,18 @@ namespace Coordinator
                 if (leafState.utility + ubTomorrow < bestFloor)
                     return;
             }
+            ++workSpent;
             const auto & fast = Access::fast(mdl);
             if (fast.prof.enabled)
                 ++const_cast<FastCache &>(fast).prof.exactLeaves;
-            const MilliFunds tomorrow = Access::tomorrowAfter(mdl, ctx.futureSites, leafState, ctx.projectActiveClaims);
+            const std::int64_t remSubBudget = std::max<std::int64_t>(1, ctx.branchWorkBudget - workSpent);
+            bool tmrwExhausted = false;
+            std::int64_t tmrwWork = 0;
+            const MilliFunds tomorrow = Access::tomorrowAfter(
+                mdl, ctx.futureSites, leafState, ctx.projectActiveClaims, remSubBudget, &tmrwExhausted, &tmrwWork);
+            workSpent += tmrwWork;
+            if (tmrwExhausted)
+                localBest.budgetExhausted = true;
             const MilliFunds total = leafState.utility + tomorrow;
             if (std::tie(total, leafState.remainingFunds, leafState.utility) >
                 std::tie(localBest.totalValue, localBest.remainingFunds, localBest.todayUtility))
@@ -2212,15 +2273,21 @@ namespace Coordinator
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const std::vector<std::size_t> & openEarlier, std::size_t idx,
             const GreedyTurnOutcome & st, std::vector<ProductionBuildOrder> & ord,
-            std::size_t mask, bool addedAny, ProductionPlan & localBest)
+            std::size_t mask, bool addedAny, std::int64_t & workSpent, ProductionPlan & localBest)
         {
+            if (workSpent >= ctx.branchWorkBudget)
+            {
+                localBest.budgetExhausted = true;
+                return;
+            }
             if (idx >= openEarlier.size())
             {
                 if (addedAny)
-                    considerExactLeaf(ctx, mdl, st, ord, localBest);
+                    considerExactLeaf(ctx, mdl, st, ord, workSpent, localBest);
                 return;
             }
-            refillEarlierExactSites(ctx, mdl, openEarlier, idx + 1, st, ord, mask, addedAny, localBest);
+            ++workSpent;
+            refillEarlierExactSites(ctx, mdl, openEarlier, idx + 1, st, ord, mask, addedAny, workSpent, localBest);
             const std::size_t p = openEarlier[idx];
             const int fillSite = ctx.sites[p];
             const auto & input = Access::input(mdl);
@@ -2249,6 +2316,11 @@ namespace Coordinator
             pruneExactDominatedCandidates(mdl, fillSite, candidates);
             for (const auto & preSc : candidates)
             {
+                if (workSpent >= ctx.branchWorkBudget)
+                {
+                    localBest.budgetExhausted = true;
+                    return;
+                }
                 GreedyTurnOutcome nextSt = st;
                 const CandidateScore committed = Access::quotePurchase(mdl, fillSite, preSc.templateIndex, 0, nextSt, true);
                 if (committed.utility <= 0)
@@ -2257,7 +2329,7 @@ namespace Coordinator
                 ord.push_back(Access::purchaseOrder(mdl, fillSite, committed));
                 refillEarlierExactSites(
                     ctx, mdl, openEarlier, idx + 1, nextSt, ord, mask | (std::size_t{1} << p),
-                    true, localBest);
+                    true, workSpent, localBest);
                 ord.pop_back();
             }
         }
@@ -2266,12 +2338,12 @@ namespace Coordinator
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const GreedyTurnOutcome & state, const std::vector<ProductionBuildOrder> & localOrders,
             const std::vector<std::pair<int, int>> & localOrderSiteTmpl, std::size_t usedMask,
-            bool hasStagedCapper, bool stagedCapTrPending, ProductionPlan & localBest)
+            bool hasStagedCapper, bool stagedCapTrPending, std::int64_t & workSpent, ProductionPlan & localBest)
         {
             if (localOrders.empty())
                 return;
             if (!hasStagedCapper && !stagedCapTrPending)
-                considerExactLeaf(ctx, mdl, state, localOrders, localBest);
+                considerExactLeaf(ctx, mdl, state, localOrders, workSpent, localBest);
             const auto & input = Access::input(mdl);
             const auto & fast = Access::fast(mdl);
             const std::size_t nSites = ctx.sites.size();
@@ -2338,7 +2410,7 @@ namespace Coordinator
                             canonStateStorage.claims == state.claims &&
                             canonStateStorage.coverage == state.coverage;
                         if (!sameAsLeaf)
-                            considerExactLeaf(ctx, mdl, canonStateStorage, canonOrdersStorage, localBest);
+                            considerExactLeaf(ctx, mdl, canonStateStorage, canonOrdersStorage, workSpent, localBest);
                         if (bestLeafState == nullptr || canonStateStorage.utility >= bestLeafState->utility)
                         {
                             bestLeafState = &canonStateStorage;
@@ -2379,7 +2451,7 @@ namespace Coordinator
             {
                 std::vector<ProductionBuildOrder> fillOrders = *bestLeafOrders;
                 refillEarlierExactSites(
-                    ctx, mdl, openEarlier, 0, *bestLeafState, fillOrders, usedMask, false, localBest);
+                    ctx, mdl, openEarlier, 0, *bestLeafState, fillOrders, usedMask, false, workSpent, localBest);
             }
         }
 
@@ -2420,18 +2492,19 @@ namespace Coordinator
             ProductionPlan & localBest)
         {
             if (workSpent >= ctx.branchWorkBudget)
+            {
+                localBest.budgetExhausted = true;
                 return;
+            }
             ++workSpent;
             if (!detail::threadLocalInUnifiedPool())
                 pumpUiEventsIfDue();
             const std::size_t nSites = ctx.sites.size();
             if (pos == nSites)
             {
-                const std::size_t nTmpls = std::max<std::size_t>(1, Access::input(mdl).templates.size());
-                workSpent += static_cast<std::int64_t>(ctx.futureSites.size() * nTmpls);
                 evaluateExactLeafClosure(
                     ctx, mdl, state, localOrders, localOrderSiteTmpl, usedMask,
-                    hasStagedCapper, stagedCapTrPending, localBest);
+                    hasStagedCapper, stagedCapTrPending, workSpent, localBest);
                 return;
             }
             const MilliFunds bestFloor = std::max(localBest.totalValue, ctx.seedFloor);
@@ -2551,12 +2624,13 @@ namespace Coordinator
                 ctx, mdl, startPos, startState, initUsedMask, 0,
                 initStagedCapper, initStagedCapTrPending, workSpent,
                 scoreStack, localOrders, localOrderSiteTmpl, localBest);
+            localBest.workUsed += workSpent;
             if (workUsedOut != nullptr)
                 *workUsedOut = workSpent;
         }
 
         MilliFunds replaySingleTurnChoices(
-            const GreedySearchCtx & ctx, std::span<const int> siteIndices, std::int32_t spawnTurn,
+            GreedySearchCtx & ctx, std::span<const int> siteIndices, std::int32_t spawnTurn,
             const GreedyTurnOutcome & emptyOut, const std::vector<int> & ch, GreedyTurnOutcome & outState)
         {
             outState = emptyOut;
@@ -2575,7 +2649,7 @@ namespace Coordinator
                 Access::advancePurchase(ctx.mdl, outState, sc, sIdx);
             }
             if (ctx.hasCarryTailBound && outState.remainingFunds > 0 &&
-                outState.utility + evalLpSlopeCeiling(ctx.carryTailBound, outState.remainingFunds) <= ctx.bestScore)
+                outState.utility + evalCarryTailUpperBound(ctx, outState.remainingFunds) <= ctx.bestScore)
             {
                 return outState.utility;
             }
@@ -2702,12 +2776,27 @@ namespace Coordinator
 
     ProductionPlan UnifiedProductionModel::planBuilds(std::span<const TilePoint> openFriendlySites,
                           MilliFunds spendableFunds,
-                          std::span<const std::int32_t> claimedTurnOverride) const
+                          std::span<const std::int32_t> claimedTurnOverride,
+                          std::int64_t * liveWorkLeft) const
     {
         ProductionPlan result;
         result.remainingFunds = std::max<MilliFunds>(0, spendableFunds);
         if (!valid() || m_input.templates.empty() || m_input.horizonTurns <= 1)
             return result;
+
+        std::int64_t * effWorkPtr = liveWorkLeft != nullptr
+            ? liveWorkLeft
+            : (!detail::threadLocalInUnifiedPool() ? m_input.workLeft : nullptr);
+        const bool hasCallerBudget = m_input.planWorkBudget > 0 || effWorkPtr != nullptr;
+        std::int64_t effWorkBudget = hasCallerBudget ? UNBOUNDED_PROD_WORK_BUDGET : UNIFIED_PROD_TURN_WORK_BUDGET;
+        if (m_input.planWorkBudget > 0)
+            effWorkBudget = std::min(effWorkBudget, m_input.planWorkBudget);
+        if (effWorkPtr != nullptr)
+            effWorkBudget = std::min(effWorkBudget, std::max<std::int64_t>(0, *effWorkPtr));
+        const auto deductEffWork = [&](std::int64_t used) {
+            if (effWorkPtr != nullptr && !detail::threadLocalInUnifiedPool() && used > 0)
+                *effWorkPtr = std::max<std::int64_t>(0, *effWorkPtr - used);
+        };
 
         std::vector<int> openSiteIndices;
         openSiteIndices.reserve(openFriendlySites.size());
@@ -2832,14 +2921,16 @@ namespace Coordinator
                         std::tuple{siteMinArrival(b), siteBuildsOnlyAir(b), b};
                 });
             }
-            if (canCacheExact && m_marginalCacheMutex)
+            if (canCacheExact && m_marginalCacheMutex && effWorkBudget > 0)
             {
                 const ExactSubsetPlanKey key =
                     makeExactPlanKey(spendableFunds, projectClaimsFlag, openSiteIndices, baseClaimed);
                 std::shared_lock<std::shared_mutex> readLock(*m_marginalCacheMutex);
                 if (const auto it = m_fast->exactSubsetPlanCache.find(key);
-                    it != m_fast->exactSubsetPlanCache.end() && it->second.ready)
+                    it != m_fast->exactSubsetPlanCache.end() && it->second.ready &&
+                    it->second.plan.workUsed <= effWorkBudget)
                 {
+                    deductEffWork(it->second.plan.workUsed);
                     return it->second.plan;
                 }
             }
@@ -2852,7 +2943,13 @@ namespace Coordinator
                 std::shared_lock<std::shared_mutex> readLock(*m_marginalCacheMutex);
                 worker = cloneForParallelWorker();
             }
-            result = worker.planBuilds(openFriendlySites, spendableFunds, claimedTurnOverride);
+            if (effWorkBudget < UNBOUNDED_PROD_WORK_BUDGET)
+            {
+                worker.m_input.planWorkBudget = worker.m_input.planWorkBudget > 0
+                    ? std::min(worker.m_input.planWorkBudget, effWorkBudget)
+                    : effWorkBudget;
+            }
+            result = worker.planBuilds(openFriendlySites, spendableFunds, claimedTurnOverride, liveWorkLeft);
             if (canCacheExact && !openSiteIndices.empty() && spendableFunds > 0 && worker.m_fast)
             {
                 std::unique_lock<std::shared_mutex> writeLock(*m_marginalCacheMutex);
@@ -2888,38 +2985,49 @@ namespace Coordinator
                 allOwnSiteIndices.push_back(i);
         }
 
-        if (!openSiteIndices.empty() && spendableFunds > 0 && canCacheExact)
+        if (!openSiteIndices.empty() && spendableFunds > 0 && canCacheExact && effWorkBudget > 0)
         {
             const ExactSubsetPlanKey key =
                 makeExactPlanKey(spendableFunds, projectClaimsFlag, openSiteIndices, baseClaimed);
             if (const auto it = m_fast->exactSubsetPlanCache.find(key);
-                it != m_fast->exactSubsetPlanCache.end() && it->second.ready)
+                it != m_fast->exactSubsetPlanCache.end() && it->second.ready &&
+                it->second.plan.workUsed <= effWorkBudget)
             {
                 if (profOn)
                     ++m_fast->prof.submaskHits;
+                deductEffWork(it->second.plan.workUsed);
                 return it->second.plan;
             }
         }
 
         const std::vector<double> baseCoverage = buildInitialCoverage();
         const GreedyTurnOutcome saveBaseState = initialProductionState(spendableFunds, baseCoverage, baseClaimed);
+        bool saveExhausted = false;
         const MilliFunds saveOnlyTomorrow = (m_input.horizonTurns <= 2)
             ? 0
             : evaluateTomorrowBest(
                   allOwnSiteIndices,
                   std::max<MilliFunds>(0, spendableFunds + scheduledIncomeForWave(1, baseClaimed) - m_input.nextTurnRepairBill),
-                  searchStateFromOutcome(saveBaseState), 1, projectClaimsFlag);
+                  searchStateFromOutcome(saveBaseState), 1, projectClaimsFlag, effWorkBudget, &saveExhausted);
         result.saveOnlyValue = saveOnlyTomorrow;
         result.tomorrowUtility = saveOnlyTomorrow;
         result.totalValue = saveOnlyTomorrow;
         result.choseSave = true;
+        result.budgetExhausted = saveExhausted;
 
         if (openSiteIndices.empty() || spendableFunds <= 0)
             return result;
 
         searchExactToday(openSiteIndices, allOwnSiteIndices, spendableFunds, baseCoverage, baseClaimed,
-                         result, projectClaimsFlag, canCacheExact);
+                         result, projectClaimsFlag, canCacheExact, effWorkBudget);
         result.choseSave = result.orders.empty() && result.saveOnlyValue > 0;
+        deductEffWork(result.workUsed);
+        if (result.budgetExhausted)
+        {
+            qWarning("UnifiedProductionModel::planBuilds exhausted work budget (openSites=%zu, spendable=%lld, workUsed=%lld)",
+                     openSiteIndices.size(), static_cast<long long>(spendableFunds),
+                     static_cast<long long>(result.workUsed));
+        }
         return result;
     }
 
@@ -3060,11 +3168,12 @@ namespace Coordinator
 
     MilliFunds UnifiedProductionModel::marginalOpenSitesValue(std::span<const TilePoint> openFriendlySites,
                                   MilliFunds spendableFunds,
-                                  std::span<const std::int32_t> claimedTurnOverride) const
+                                  std::span<const std::int32_t> claimedTurnOverride,
+                                  std::int64_t * liveWorkLeft) const
     {
         if (openFriendlySites.empty() || spendableFunds <= 0 || !valid())
             return 0;
-        const ProductionPlan plan = planBuilds(openFriendlySites, spendableFunds, claimedTurnOverride);
+        const ProductionPlan plan = planBuilds(openFriendlySites, spendableFunds, claimedTurnOverride, liveWorkLeft);
         return std::max<MilliFunds>(0, plan.totalValue - plan.saveOnlyValue);
     }
 
@@ -3261,7 +3370,9 @@ namespace Coordinator
     UnifiedProductionModel::GreedyTurnOutcome UnifiedProductionModel::evaluateSingleTurnGreedy(
         std::span<const int> siteIndices, MilliFunds budget,
         std::int32_t spawnTurn, const ProductionSearchState & initState,
-        bool trySeeds, bool projectActiveClaims, bool exactIfSmall, bool allowCarryTail) const
+        bool trySeeds, bool projectActiveClaims, bool exactIfSmall, bool allowCarryTail,
+        std::int64_t workBudgetOverride, bool * budgetExhaustedOut,
+        std::int64_t * workUsedOut) const
     {
         const bool profOn = m_fast && m_fast->prof.enabled;
         if (profOn)
@@ -3345,13 +3456,24 @@ namespace Coordinator
             curSlots.resize(nSites);
         GreedyTurnOutcome best;
         MilliFunds bestScore = -1;
-        std::int64_t workRemaining = m_input.planWorkBudget > 0
-            ? m_input.planWorkBudget
-            : UNIFIED_PROD_DEFAULT_PLAN_WORK_BUDGET;
-        if (m_input.workLeft != nullptr)
+        const bool hasCallerWork = workBudgetOverride > 0 || m_input.planWorkBudget > 0 ||
+            (m_input.workLeft != nullptr && !detail::threadLocalInUnifiedPool());
+        std::int64_t workRemaining = workBudgetOverride > 0
+            ? workBudgetOverride
+            : (hasCallerWork ? UNBOUNDED_PROD_WORK_BUDGET : UNIFIED_PROD_TURN_WORK_BUDGET);
+        if (m_input.planWorkBudget > 0)
+            workRemaining = std::min(workRemaining, m_input.planWorkBudget);
+        if (m_input.workLeft != nullptr && !detail::threadLocalInUnifiedPool())
             workRemaining = std::min<std::int64_t>(workRemaining, std::max<std::int64_t>(0, *m_input.workLeft));
+        const std::int64_t initialWork = workRemaining;
+        workRemaining = std::max<std::int64_t>(0, workRemaining - static_cast<std::int64_t>(nSites));
+        bool localExhausted = false;
+        const bool enableTailBounds = useCarryTail && !m_input.disableSearchBounds;
         std::vector<LpSlopeSeg> localCarryTailBound;
-        if (useCarryTail)
+        bool hasCarryUnlock = false;
+        MilliFunds carryUnlockBase = 0;
+        std::vector<LpSlopeSeg> carryUnlockTail;
+        if (enableTailBounds)
         {
             const std::int32_t nextW = spawnTurn + 1;
             const std::int32_t remWaves = std::max<std::int32_t>(1, m_input.horizonTurns - 1 - nextW);
@@ -3373,12 +3495,13 @@ namespace Coordinator
                 const MilliFunds sumMaxCost = sumBuildableMaxCost(m_fast.get(), siteIndices);
                 nextSlopes = buildWaveSitesSlopeHull(*this, siteIndices, nextW, sumMaxCost + budget, emptyOut);
             }
-            const MilliFunds minRep = (nextW == 2) ? m_input.wave2RepairBill : 0;
-            const MilliFunds minNextInc = std::max<MilliFunds>(
-                0, scheduledIncomeForWave(nextW, emptyOut.claims) - minRep);
-            MilliFunds droppedBase = 0;
-            const auto tailSingle = dropLeadingSlopeCapacity(nextSlopes, minNextInc, droppedBase);
-            localCarryTailBound = replicateSlopeSegmentsUpToBudget(tailSingle, remWaves, budget);
+            localCarryTailBound = replicateSlopeSegmentsUpToBudget(nextSlopes, remWaves, budget);
+            const MilliFunds maxSingleCost = m_fast ? m_fast->maxOwnBuildableCost : 0;
+            if (nextW + 1 < m_input.horizonTurns - 1 && maxSingleCost > 0)
+            {
+                hasCarryUnlock = true;
+                carryUnlockTail = dropLeadingSlopeCapacity(nextSlopes, maxSingleCost, carryUnlockBase);
+            }
         }
         GreedySearchCtx ctx{
             *this, siteIndices, budget, spawnTurn, projectActiveClaims, useCarryTail,
@@ -3386,7 +3509,9 @@ namespace Coordinator
             GreedyMemoHelperState{*this, siteIndices, spawnTurn, trySeeds, projectActiveClaims,
                                   exactIfSmall, waveBkt, hasFrontOvermatch},
             emptyOut, initScores, initSlots, curSlots, used, best, bestScore, -1,
-            localCarryTailBound, useCarryTail, workRemaining};
+            localCarryTailBound, enableTailBounds,
+            hasCarryUnlock, carryUnlockBase, carryUnlockTail,
+            m_input.disableSearchBounds, workRemaining, localExhausted};
         const MilliFunds saveWaveScore = scoreGreedyStateValue(ctx, emptyOut);
         ctx.emptyOutScore = saveWaveScore;
 
@@ -3425,6 +3550,10 @@ namespace Coordinator
         {
             if (exactIfSmall)
                 runSingleTurnExactMckp(ctx, best, bestScore);
+            if (budgetExhaustedOut != nullptr && localExhausted)
+                *budgetExhaustedOut = true;
+            if (workUsedOut != nullptr)
+                *workUsedOut += std::max<std::int64_t>(0, initialWork - std::max<std::int64_t>(0, workRemaining));
             return best;
         }
 
@@ -3531,9 +3660,7 @@ namespace Coordinator
             const auto choiceCost = [&](std::size_t s, int ti) -> MilliFunds {
                 return ti < 0 ? 0 : templateCostFor(siteIndices[s], ti, spawnTurn);
             };
-            const std::int64_t trialWorkCost = static_cast<std::int64_t>(
-                nSites * std::max<std::size_t>(1, nTmpls) *
-                static_cast<std::size_t>(std::max<std::int32_t>(1, m_input.horizonTurns - spawnTurn)));
+            const std::int64_t trialWorkCost = static_cast<std::int64_t>(std::max<std::size_t>(1, nSites));
             bool hitTrialCap = false;
             for (; !hitTrialCap;)
             {
@@ -3550,6 +3677,7 @@ namespace Coordinator
                     {
                         if (workRemaining <= 0)
                         {
+                            localExhausted = true;
                             hitTrialCap = true;
                             break;
                         }
@@ -3587,6 +3715,7 @@ namespace Coordinator
                             {
                                 if (workRemaining <= 0)
                                 {
+                                    localExhausted = true;
                                     hitTrialCap = true;
                                     break;
                                 }
@@ -3620,12 +3749,16 @@ namespace Coordinator
         }
         if (exactIfSmall)
             runSingleTurnExactMckp(ctx, best, bestScore);
+        if (budgetExhaustedOut != nullptr && localExhausted)
+            *budgetExhaustedOut = true;
+        if (workUsedOut != nullptr)
+            *workUsedOut += std::max<std::int64_t>(0, initialWork - std::max<std::int64_t>(0, workRemaining));
         return best;
     }
 
     MilliFunds UnifiedProductionModel::evaluateWaveCarryoverLp(
         std::span<const int> allOwnSites, const GreedyTurnOutcome & postWave, std::int32_t nextWave,
-        bool projectActiveClaims) const
+        bool projectActiveClaims, std::int64_t * workUsedOut) const
     {
         const bool profOn = m_fast && m_fast->prof.enabled;
         FastCache::ScopedTimer carryTimer(profOn, m_fast ? &m_fast->prof.carryNs : nullptr);
@@ -3668,6 +3801,8 @@ namespace Coordinator
             if (profOn)
                 ++m_fast->prof.tmrwMiss;
         }
+        if (workUsedOut != nullptr)
+            *workUsedOut += static_cast<std::int64_t>(allOwnSites.size());
 
         MilliFunds remCarry = postWave.remainingFunds;
         MilliFunds seqValue = 0;
@@ -3832,7 +3967,8 @@ namespace Coordinator
     MilliFunds UnifiedProductionModel::evaluateTomorrowBest(
         std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
         const ProductionSearchState & state, std::int32_t startWave,
-        bool projectActiveClaims) const
+        bool projectActiveClaims, std::int64_t workBudgetOverride,
+        bool * budgetExhaustedOut, std::int64_t * workUsedOut) const
     {
         const bool profOn = m_fast && m_fast->prof.enabled;
         const bool outerTmrw = profOn && m_fast->prof.tmrwDepth == 0;
@@ -3988,9 +4124,12 @@ namespace Coordinator
         }
 
         const bool canAffordAny = waveFunds > 0 && (!m_fast || waveFunds >= m_fast->sc->minOwnBuildableCost);
+        bool subExhausted = false;
+        std::int64_t subWork = 0;
         GreedyTurnOutcome out = canAffordAny
             ? evaluateSingleTurnGreedy(allOwnSites, waveFunds, startWave, state,
-                                       startWave == 1, projectActiveClaims, false, true)
+                                       startWave == 1, projectActiveClaims, false, true,
+                                       workBudgetOverride, &subExhausted, &subWork)
             : GreedyTurnOutcome{0, waveFunds,
                                 std::vector<double>(state.coverage.begin(), state.coverage.end()),
                                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
@@ -4016,17 +4155,26 @@ namespace Coordinator
                 const MilliFunds nextFunds = std::max<MilliFunds>(0, out.remainingFunds + nextIncome);
                 if (nextWave <= 1)
                 {
+                    const std::int64_t remW = workBudgetOverride > 0
+                        ? std::max<std::int64_t>(1, workBudgetOverride - subWork) : 0;
                     totalFuture += evaluateTomorrowBest(
-                        allOwnSites, nextFunds, searchStateFromOutcome(out), nextWave, projectActiveClaims);
+                        allOwnSites, nextFunds, searchStateFromOutcome(out), nextWave, projectActiveClaims,
+                        remW, &subExhausted, &subWork);
                 }
                 else if (out.remainingFunds > 0 && nextFunds > 0)
                 {
-                    totalFuture += evaluateWaveCarryoverLp(allOwnSites, out, nextWave, projectActiveClaims);
+                    std::int64_t carryWork = 0;
+                    totalFuture += evaluateWaveCarryoverLp(allOwnSites, out, nextWave, projectActiveClaims, &carryWork);
+                    subWork += carryWork;
                 }
             }
         }
+        if (workUsedOut != nullptr)
+            *workUsedOut += subWork;
+        if (budgetExhaustedOut != nullptr && subExhausted)
+            *budgetExhaustedOut = true;
 
-        if (m_fast)
+        if (m_fast && !subExhausted)
         {
             const auto & sc = *m_fast->sc;
             const auto & snap = m_fast->snap();
@@ -4134,13 +4282,16 @@ namespace Coordinator
     }
 
     MilliFunds UnifiedProductionModel::tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state,
-                                                     bool projectActiveClaims) const
+                                                     bool projectActiveClaims, std::int64_t workBudgetOverride,
+                                                     bool * budgetExhaustedOut, std::int64_t * workUsedOut) const
     {
         if (m_input.horizonTurns <= 2)
             return 0;
         const MilliFunds tomorrowFunds = std::max<MilliFunds>(
             0, state.remainingFunds + scheduledIncomeForWave(1, state.claims) - m_input.nextTurnRepairBill);
-        return evaluateTomorrowBest(sites, tomorrowFunds, searchStateFromOutcome(state), 1, projectActiveClaims);
+        return evaluateTomorrowBest(
+            sites, tomorrowFunds, searchStateFromOutcome(state), 1, projectActiveClaims,
+            workBudgetOverride, budgetExhaustedOut, workUsedOut);
     }
 
     ProductionBuildOrder UnifiedProductionModel::purchaseOrder(int site, const CandidateScore & sc) const
@@ -4155,7 +4306,7 @@ namespace Coordinator
         std::span<const int> sites, std::span<const int> futureSites,
         MilliFunds funds, const std::vector<double> & coverage,
         const std::vector<std::int32_t> & claims, ProductionPlan & best,
-        bool projectActiveClaims, bool cacheSubsets) const
+        bool projectActiveClaims, bool cacheSubsets, std::int64_t workBudgetOverride) const
     {
         const bool profOn = m_fast && m_fast->prof.enabled;
         if (profOn)
@@ -4226,86 +4377,66 @@ namespace Coordinator
         MilliFunds seedFloor = best.totalValue;
         if (nSites >= 1)
         {
-            boundTableStorage.siteSlopeHulls.resize(nSites);
-            boundTableStorage.suffixSlopeHulls.resize(nSites + 1);
-            const auto corners = buildOptimisticCornerStates(*this, sites, funds, rootState);
-            for (std::size_t p = nSites; p-- > 0;)
+            if (!m_input.disableSearchBounds)
             {
-                boundTableStorage.siteSlopeHulls[p] = buildOptimisticSiteSlopeHull(
-                    *this, sites[p], 0, funds, rootState, corners);
-                boundTableStorage.suffixSlopeHulls[p] = mergeTwoSlopeLists(
-                    boundTableStorage.siteSlopeHulls[p], boundTableStorage.suffixSlopeHulls[p + 1]);
-            }
-            if (m_input.horizonTurns > 2 && !futureSites.empty())
-            {
-                GreedyTurnOutcome optW1Claims = rootState;
-                GreedyTurnOutcome optW2Claims = rootState;
-                for (std::size_t pi = 0; pi < m_input.properties.size() && pi < optW1Claims.claims.size(); ++pi)
+                boundTableStorage.siteSlopeHulls.resize(nSites);
+                boundTableStorage.suffixSlopeHulls.resize(nSites + 1);
+                const auto corners = buildOptimisticCornerStates(*this, sites, funds, rootState);
+                for (std::size_t p = nSites; p-- > 0;)
                 {
-                    if (m_input.properties[pi].blocked)
-                        continue;
-                    const std::int32_t w0Floor = m_fast
-                        ? clampCarryoverPropClaim(*m_fast, m_fast->snap(), m_input.horizonTurns, 0, 1, pi, 0)
-                        : 1;
-                    optW1Claims.claims[pi] = std::min<std::int32_t>(optW1Claims.claims[pi], w0Floor);
-                    const std::int32_t w1Floor = m_fast
-                        ? clampCarryoverPropClaim(*m_fast, m_fast->snap(), m_input.horizonTurns, 1, 2, pi, 0)
-                        : 2;
-                    optW2Claims.claims[pi] = std::min<std::int32_t>(optW2Claims.claims[pi], std::min(w0Floor, w1Floor));
+                    boundTableStorage.siteSlopeHulls[p] = buildOptimisticSiteSlopeHull(
+                        *this, sites[p], 0, funds, rootState, corners);
+                    boundTableStorage.suffixSlopeHulls[p] = mergeTwoSlopeLists(
+                        boundTableStorage.siteSlopeHulls[p], boundTableStorage.suffixSlopeHulls[p + 1]);
                 }
-                const MilliFunds maxWave1Inc = std::max<MilliFunds>(
-                    0, scheduledIncomeForWave(1, optW1Claims.claims) - m_input.nextTurnRepairBill);
-                const MilliFunds maxW1Spend = funds + maxWave1Inc;
-                const bool useCachedFutSlopes = m_fast && projectActiveClaims &&
-                    futureSites.size() == static_cast<std::size_t>(m_fast->ownSiteCount);
-                if (useCachedFutSlopes)
-                    ensureCachedFutureWaveSlopes(*this, futureSites);
-                const auto optWave1Slopes = useCachedFutSlopes
-                    ? unpackCachedSlopePairs(m_fast->cachedOptWave1Slopes)
-                    : buildWaveSitesSlopeHull(*this, futureSites, 1, maxW1Spend, rootState);
-                std::vector<LpSlopeSeg> seqFutureMerged = optWave1Slopes;
-                if (m_input.horizonTurns > 3)
+                if (m_input.horizonTurns > 2 && !futureSites.empty())
                 {
-                    const MilliFunds maxSingleTmplCost = m_fast ? m_fast->maxOwnBuildableCost : 0;
-                    const MilliFunds sumFutMaxCost = sumBuildableMaxCost(m_fast.get(), futureSites);
-                    const auto optWave2Slopes = useCachedFutSlopes
-                        ? unpackCachedSlopePairs(m_fast->cachedOptWave2Slopes)
-                        : buildWaveSitesSlopeHull(*this, futureSites, 2, sumFutMaxCost + maxW1Spend, rootState);
-                    const MilliFunds minWave2Inc = std::max<MilliFunds>(
-                        0, scheduledIncomeForWave(2, rootState.claims) - m_input.wave2RepairBill);
-                    MilliFunds droppedW2Base = 0;
-                    const auto tailWave2Single = dropLeadingSlopeCapacity(optWave2Slopes, minWave2Inc, droppedW2Base);
-                    const auto repWave2 = replicateSlopeSegmentsUpToBudget(
-                        tailWave2Single, std::max<std::int32_t>(1, m_input.horizonTurns - 3), maxW1Spend);
-                    seqFutureMerged = mergeTwoSlopeLists(optWave1Slopes, repWave2);
-                    MilliFunds maxUnlockBank = 0;
-                    if (m_input.horizonTurns > 4 && maxSingleTmplCost > 0)
+                    GreedyTurnOutcome optW1Claims = rootState;
+                    for (std::size_t pi = 0; pi < m_input.properties.size() && pi < optW1Claims.claims.size(); ++pi)
                     {
-                        MilliFunds bankInc = std::max<MilliFunds>(
-                            0, scheduledIncomeForWave(2, optW2Claims.claims) - m_input.wave2RepairBill);
-                        for (std::int32_t tau = 3; tau < m_input.horizonTurns - 1; ++tau)
+                        if (m_input.properties[pi].blocked)
+                            continue;
+                        const std::int32_t w0Floor = m_fast
+                            ? clampCarryoverPropClaim(*m_fast, m_fast->snap(), m_input.horizonTurns, 0, 1, pi, 0)
+                            : 1;
+                        optW1Claims.claims[pi] = std::min<std::int32_t>(optW1Claims.claims[pi], w0Floor);
+                    }
+                    const MilliFunds maxWave1Inc = std::max<MilliFunds>(
+                        0, scheduledIncomeForWave(1, optW1Claims.claims) - m_input.nextTurnRepairBill);
+                    const MilliFunds maxW1Spend = funds + maxWave1Inc;
+                    const bool useCachedFutSlopes = m_fast && projectActiveClaims &&
+                        futureSites.size() == static_cast<std::size_t>(m_fast->ownSiteCount);
+                    if (useCachedFutSlopes)
+                        ensureCachedFutureWaveSlopes(*this, futureSites);
+                    const auto optWave1Slopes = useCachedFutSlopes
+                        ? unpackCachedSlopePairs(m_fast->cachedOptWave1Slopes)
+                        : buildWaveSitesSlopeHull(*this, futureSites, 1, maxW1Spend, rootState);
+                    std::vector<LpSlopeSeg> seqFutureMerged = optWave1Slopes;
+                    if (m_input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
+                    {
+                        const MilliFunds maxSingleTmplCost = m_fast ? m_fast->maxOwnBuildableCost : 0;
+                        const MilliFunds sumFutMaxCost = sumBuildableMaxCost(m_fast.get(), futureSites);
+                        const auto optWave2Slopes = useCachedFutSlopes
+                            ? unpackCachedSlopePairs(m_fast->cachedOptWave2Slopes)
+                            : buildWaveSitesSlopeHull(*this, futureSites, 2, sumFutMaxCost + maxW1Spend, rootState);
+                        const auto repWave2 = replicateSlopeSegmentsUpToBudget(
+                            optWave2Slopes,
+                            std::max<std::int32_t>(1, m_input.horizonTurns - MIN_HORIZON_FOR_WAVE2_SPAWN),
+                            maxW1Spend);
+                        seqFutureMerged = mergeTwoSlopeLists(optWave1Slopes, repWave2);
+                        if (m_input.horizonTurns > MIN_HORIZON_FOR_WAVE2_BANK_UNLOCK && maxSingleTmplCost > 0)
                         {
-                            const MilliFunds wInc = std::max<MilliFunds>(0, scheduledIncomeForWave(tau, optW2Claims.claims));
-                            if (wInc <= 0)
-                                break;
-                            bankInc += wInc;
-                            if (bankInc >= maxSingleTmplCost)
-                                break;
-                            maxUnlockBank = bankInc;
+                            boundTableStorage.hasUnlockBranch = true;
+                            const auto unlockMerged = mergeTwoSlopeLists(optWave1Slopes, optWave2Slopes);
+                            boundTableStorage.unlockFutureTail = dropLeadingSlopeCapacity(
+                                unlockMerged, maxWave1Inc + maxSingleTmplCost, boundTableStorage.unlockFutureBase);
                         }
                     }
-                    if (maxUnlockBank > 0)
-                    {
-                        boundTableStorage.hasUnlockBranch = true;
-                        const auto unlockMerged = mergeTwoSlopeLists(optWave1Slopes, optWave2Slopes);
-                        boundTableStorage.unlockFutureTail = dropLeadingSlopeCapacity(
-                            unlockMerged, maxWave1Inc + maxUnlockBank, boundTableStorage.unlockFutureBase);
-                    }
+                    boundTableStorage.seqFutureTail = dropLeadingSlopeCapacity(
+                        seqFutureMerged, maxWave1Inc, boundTableStorage.seqFutureBase);
                 }
-                boundTableStorage.seqFutureTail = dropLeadingSlopeCapacity(
-                    seqFutureMerged, maxWave1Inc, boundTableStorage.seqFutureBase);
+                boundTablePtr = &boundTableStorage;
             }
-            boundTablePtr = &boundTableStorage;
 
             // Seed a pre-fork greedy incumbent floor so root branches prune deterministically across thread counts.
             GreedyTurnOutcome greedySeed = rootState;
@@ -4344,9 +4475,14 @@ namespace Coordinator
                     }
                 }
             }
+            std::int64_t seedTmrwWork = 0;
             if (!seedOrders.empty())
             {
-                const MilliFunds seedTmrw = tomorrowAfter(futureSites, greedySeed, projectActiveClaims);
+                bool seedExhausted = false;
+                const MilliFunds seedTmrw = tomorrowAfter(
+                    futureSites, greedySeed, projectActiveClaims, workBudgetOverride, &seedExhausted, &seedTmrwWork);
+                if (seedExhausted)
+                    greedyFallback.budgetExhausted = true;
                 const MilliFunds seedTotal = greedySeed.utility + seedTmrw;
                 if (std::tie(seedTotal, greedySeed.remainingFunds, greedySeed.utility) >
                     std::tie(greedyFallback.totalValue, greedyFallback.remainingFunds, greedyFallback.todayUtility))
@@ -4360,13 +4496,24 @@ namespace Coordinator
                     seedFloor = seedTotal;
                 }
             }
+            best.workUsed += seedTmrwWork;
         }
+        greedyFallback.workUsed = 0;
 
-        std::int64_t totalPlanBudget = m_input.planWorkBudget > 0
-            ? m_input.planWorkBudget
-            : UNIFIED_PROD_DEFAULT_PLAN_WORK_BUDGET;
-        if (m_input.workLeft != nullptr)
+        const bool hasCallerPlanWork = workBudgetOverride > 0 || m_input.planWorkBudget > 0 ||
+            (m_input.workLeft != nullptr && !detail::threadLocalInUnifiedPool());
+        std::int64_t totalPlanBudget = workBudgetOverride > 0
+            ? workBudgetOverride
+            : (hasCallerPlanWork ? UNBOUNDED_PROD_WORK_BUDGET : UNIFIED_PROD_TURN_WORK_BUDGET);
+        if (m_input.planWorkBudget > 0)
+            totalPlanBudget = std::min(totalPlanBudget, m_input.planWorkBudget);
+        if (m_input.workLeft != nullptr && !detail::threadLocalInUnifiedPool())
             totalPlanBudget = std::min<std::int64_t>(totalPlanBudget, std::max<std::int64_t>(0, *m_input.workLeft));
+        if (totalPlanBudget <= 0)
+        {
+            best.budgetExhausted = true;
+            return;
+        }
         ExactSearchCtx ctx{
             *this, sites, futureSites, funds, rootState, projectActiveClaims, cacheSubsets,
             laterSiteHasCapperTransport, laterMinEmbarkCapperCost, laterEmbarkCapperSites,
@@ -4442,7 +4589,9 @@ namespace Coordinator
             if (branchCount >= PROD_PARALLEL_EXACT_MIN_BRANCHES)
             {
                 ranParallel = true;
-                std::vector<ProductionPlan> branchOuts(static_cast<std::size_t>(branchCount), best);
+                ProductionPlan branchInit = best;
+                branchInit.workUsed = 0;
+                std::vector<ProductionPlan> branchOuts(static_cast<std::size_t>(branchCount), branchInit);
                 std::vector<std::int64_t> branchWorkUsed(static_cast<std::size_t>(branchCount), 0);
                 if (exactThreads > 1 && !detail::threadLocalInUnifiedPool())
                 {
@@ -4485,11 +4634,7 @@ namespace Coordinator
                     }
                 }
                 for (int bIdx = 0; bIdx < branchCount; ++bIdx)
-                {
                     mergePlanByValue(best, branchOuts[static_cast<std::size_t>(bIdx)]);
-                    if (m_input.workLeft != nullptr && !detail::threadLocalInUnifiedPool())
-                        *m_input.workLeft = std::max<std::int64_t>(0, *m_input.workLeft - branchWorkUsed[static_cast<std::size_t>(bIdx)]);
-                }
             }
             else
             {
@@ -4500,8 +4645,6 @@ namespace Coordinator
                     runExactSubtree(
                         ctx, *this, 1, br.state, std::move(br.orders), std::move(br.orderSiteTmpl),
                         br.usedMask, br.stagedCapper, br.stagedCapTrPending, best, &brWork);
-                    if (m_input.workLeft != nullptr && !detail::threadLocalInUnifiedPool())
-                        *m_input.workLeft = std::max<std::int64_t>(0, *m_input.workLeft - brWork);
                 }
             }
         }
@@ -4509,14 +4652,12 @@ namespace Coordinator
         {
             std::int64_t rootWork = 0;
             runExactSubtree(ctx, *this, 0, rootState, {}, {}, 0, false, false, best, &rootWork);
-            if (m_input.workLeft != nullptr && !detail::threadLocalInUnifiedPool())
-                *m_input.workLeft = std::max<std::int64_t>(0, *m_input.workLeft - rootWork);
         }
         mergePlanByValue(best, greedyFallback);
 
         if (m_fast && m_fast->exactSubsetPlanCache.size() >= PROD_EXACT_CACHE_MAX_ENTRIES)
             m_fast->exactSubsetPlanCache.clear();
-        if (cacheSubsets && m_fast && !sites.empty())
+        if (!best.budgetExhausted && cacheSubsets && m_fast && !sites.empty())
         {
             const ExactSubsetPlanKey key = makeExactPlanKey(funds, projectActiveClaims, sites, claims);
             ProductionPlan cachedPlan = best;

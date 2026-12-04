@@ -20,5 +20,6 @@ namespace Coordinator
         MobilityFieldCache & mobilityFields, DamageOracle & oracle,
         std::span<const PropertyFacts> properties, const PropertyStockField & stockField,
         bool computeEnemyBlockDenial = true,
-        std::span<const RememberedStealthEnemy> rememberedStealthEnemies = {});
+        std::span<const RememberedStealthEnemy> rememberedStealthEnemies = {},
+        std::int64_t * workLeft = nullptr);
 }

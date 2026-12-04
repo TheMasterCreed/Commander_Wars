@@ -29,7 +29,6 @@ namespace Coordinator
 {
     namespace
     {
-        constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
         constexpr std::int64_t ACTOR_REPLAY_WEIGHT = 16;
         constexpr std::int64_t UNIT_REPLAY_WEIGHT = 8;
 
@@ -345,6 +344,12 @@ namespace Coordinator
         actingBoard.combat = local;
         profiler.markTerrain();
 
+        const std::size_t ownedUnits = countOwnedLiveUnits(knowledge);
+        const std::int64_t replayTariff = std::max<std::int64_t>(
+            1, static_cast<std::int64_t>(problem.actors().size()) * ACTOR_REPLAY_WEIGHT +
+                   static_cast<std::int64_t>(local->units.size()) * UNIT_REPLAY_WEIGHT);
+        std::int64_t unifiedWork = unifiedDynamicWorkBudget(ownedUnits, problem.actors().size(), replayTariff, allowance);
+
         PurchaseWindow purchaseWindow;
         std::optional<UnifiedProductionModel> prodModel;
         if (Player * pObserver = map.getPlayer(knowledge.observerId()))
@@ -356,7 +361,8 @@ namespace Coordinator
             purchaseWindow.treasury = toMilliFunds(std::max<qint32>(0, pObserver->getFunds()));
             DamageOracle prodOracle(map);
             prodModel = buildLiveUnifiedProductionModel(
-                map, *pObserver, knowledge, mobility, prodOracle, properties, field, true, rememberedStealth);
+                map, *pObserver, knowledge, mobility, prodOracle, properties, field, true,
+                rememberedStealth, &unifiedWork);
             if (prodModel && prodModel->valid())
             {
                 for (const auto & site : prodModel->input().sites)
@@ -377,11 +383,6 @@ namespace Coordinator
         }
         profiler.markProd();
 
-        const std::size_t ownedUnits = countOwnedLiveUnits(knowledge);
-        const std::int64_t replayTariff = std::max<std::int64_t>(
-            1, static_cast<std::int64_t>(problem.actors().size()) * ACTOR_REPLAY_WEIGHT +
-                   static_cast<std::int64_t>(local->units.size()) * UNIT_REPLAY_WEIGHT);
-        std::int64_t unifiedWork = unifiedDynamicWorkBudget(ownedUnits, problem.actors().size(), replayTariff, allowance);
         std::int64_t refWork = std::max(unifiedWork, replayTariff * 2 + UNIFIED_FINAL_REPLAY_WORK_FLOOR);
         local->workLeft = &refWork;
         const auto sourceReference = evaluateReplyPassPlan(problem, handoff.choices, actingBoard);

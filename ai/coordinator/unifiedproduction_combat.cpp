@@ -3739,7 +3739,7 @@ namespace Coordinator
             if (liveCap <= 0.0)
                 continue;
             if (frac > 0.0)
-                coverage[ei] += frac;
+                coverage[ei] = std::min(1.0, coverage[ei] + frac);
             if (ei < threatStopTurns.size() && stopTurn > 0 && stopTurn < threatStopTurns[ei])
                 threatStopTurns[ei] = stopTurn;
         }

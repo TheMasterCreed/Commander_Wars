@@ -184,20 +184,26 @@ namespace Coordinator
         MilliFunds evalEnemyBlockJob(
             const BlkJob & job, const UnifiedProductionModel & mdl0, const UnifiedProductionModel * mdl1,
             const ProductionPlan & ePlan0, const ProductionPlan & ePlan1,
-            std::span<const TilePoint> openWave0Tiles, MilliFunds eWave0Budget, MilliFunds eWave1Budget)
+            std::span<const TilePoint> openWave0Tiles, MilliFunds eWave0Budget, MilliFunds eWave1Budget,
+            std::int64_t jobBudget, std::int64_t & jobWorkUsedOut)
         {
             const auto tileBuilt = [](const ProductionPlan & plan, TilePoint t) {
                 return std::ranges::any_of(plan.orders, [t](const ProductionBuildOrder & o) { return o.tile == t; });
             };
+            std::int64_t jobWork = jobBudget;
             if (job.kind == BlkJobKind::OpenWave0Without)
             {
-                const MilliFunds withoutVal = job.siteList.empty()
-                    ? ePlan0.saveOnlyValue : mdl0.planBuilds(job.siteList, eWave0Budget).totalValue;
-                return std::max<MilliFunds>(0, ePlan0.totalValue - withoutVal);
+                if (job.siteList.empty())
+                    return std::max<MilliFunds>(0, ePlan0.totalValue - ePlan0.saveOnlyValue);
+                const ProductionPlan p = mdl0.planBuilds(job.siteList, eWave0Budget, {}, jobBudget > 0 ? &jobWork : nullptr);
+                jobWorkUsedOut = p.workUsed;
+                return std::max<MilliFunds>(0, ePlan0.totalValue - p.totalValue);
             }
             if (job.kind == BlkJobKind::OccupiedWave0With)
             {
-                const ProductionPlan planWith = mdl0.planBuilds(job.siteList, eWave0Budget);
+                const ProductionPlan planWith = mdl0.planBuilds(
+                    job.siteList, eWave0Budget, {}, jobBudget > 0 ? &jobWork : nullptr);
+                jobWorkUsedOut = planWith.workUsed;
                 if (!tileBuilt(planWith, job.sTile))
                     return 0;
                 const MilliFunds baseVal = openWave0Tiles.empty() ? planWith.saveOnlyValue : ePlan0.totalValue;
@@ -205,9 +211,11 @@ namespace Coordinator
             }
             if (mdl1 == nullptr)
                 return 0;
-            const MilliFunds withoutVal = job.siteList.empty()
-                ? ePlan1.saveOnlyValue : mdl1->planBuilds(job.siteList, eWave1Budget).totalValue;
-            return std::max<MilliFunds>(0, ePlan1.totalValue - withoutVal);
+            if (job.siteList.empty())
+                return std::max<MilliFunds>(0, ePlan1.totalValue - ePlan1.saveOnlyValue);
+            const ProductionPlan p1 = mdl1->planBuilds(job.siteList, eWave1Budget, {}, jobBudget > 0 ? &jobWork : nullptr);
+            jobWorkUsedOut = p1.workUsed;
+            return std::max<MilliFunds>(0, ePlan1.totalValue - p1.totalValue);
         }
 
         void runEnemyBlockDenialForSide(
@@ -271,6 +279,11 @@ namespace Coordinator
                 return;
 
             std::vector<MilliFunds> blkVals(blkJobs.size(), 0);
+            std::vector<std::int64_t> blkWorkUsed(blkJobs.size(), 0);
+            std::int64_t * parentWork = eModel0.input().workLeft;
+            const std::int64_t perJobBudget = parentWork != nullptr
+                ? std::max<std::int64_t>(1, *parentWork / static_cast<std::int64_t>(blkJobs.size()))
+                : 0;
             const int blkThreads = resolvedUnifiedThreadCount();
             if (blkJobs.size() >= 2 && blkThreads > 1 && !detail::threadLocalInUnifiedPool())
             {
@@ -294,7 +307,8 @@ namespace Coordinator
                                 ? &wModels1[static_cast<std::size_t>(workerIdx)] : nullptr;
                         blkVals[static_cast<std::size_t>(jIdx)] = evalEnemyBlockJob(
                             blkJobs[static_cast<std::size_t>(jIdx)], wModels0[static_cast<std::size_t>(workerIdx)],
-                            m1Ptr, ePlan0, ePlan1, enemyRoster.openWave0Tiles, eWave0Budget, eWave1Budget);
+                            m1Ptr, ePlan0, ePlan1, enemyRoster.openWave0Tiles, eWave0Budget, eWave1Budget,
+                            perJobBudget, blkWorkUsed[static_cast<std::size_t>(jIdx)]);
                     });
             }
             else
@@ -303,8 +317,16 @@ namespace Coordinator
                 {
                     blkVals[jIdx] = evalEnemyBlockJob(
                         blkJobs[jIdx], eModel0, eModel1, ePlan0, ePlan1,
-                        enemyRoster.openWave0Tiles, eWave0Budget, eWave1Budget);
+                        enemyRoster.openWave0Tiles, eWave0Budget, eWave1Budget,
+                        perJobBudget, blkWorkUsed[jIdx]);
                 }
+            }
+            if (parentWork != nullptr)
+            {
+                std::int64_t sumUsed = 0;
+                for (const std::int64_t u : blkWorkUsed)
+                    sumUsed += u;
+                *parentWork = std::max<std::int64_t>(0, *parentWork - sumUsed);
             }
             for (std::size_t jIdx = 0; jIdx < blkJobs.size(); ++jIdx)
             {
@@ -347,6 +369,11 @@ namespace Coordinator
             eInp.hpDefenseReduction = ownRoster.input.hpDefenseReduction;
             eInp.currentFunds = eRawWave0Budget;
             eInp.nextTurnIncome = eIncome;
+            eInp.enemyRolloutPreprojected = true;
+            eInp.computeEnemySiteSurpluses = false;
+            eInp.computeOwnSiteSurpluses = false;
+            eInp.workLeft = ownRoster.input.workLeft;
+            eInp.planWorkBudget = ownRoster.input.planWorkBudget;
 
             SideUnitRoster enemyRoster{.viewer = enemyPlayer, .input = eInp};
             collectSitesForSide(ctx, enemyRoster, &ownRoster.input);
@@ -461,7 +488,15 @@ namespace Coordinator
                         break;
                     curEInp.currentFunds = waveBudget;
                     UnifiedProductionModel nextMdl = curModelPtr->cloneForNextWave(curEInp);
-                    const ProductionPlan tauPlan = nextMdl.planBuilds(enemyRoster.ownSiteTiles, waveBudget);
+                    const std::int64_t wavesLeft = std::max<std::int64_t>(1, eRollH - 1 - tau + 1);
+                    std::int64_t waveWorkSlice = curEInp.workLeft != nullptr
+                        ? std::max<std::int64_t>(1, *curEInp.workLeft / wavesLeft)
+                        : 0;
+                    const ProductionPlan tauPlan = nextMdl.planBuilds(
+                        enemyRoster.ownSiteTiles, waveBudget, {},
+                        curEInp.workLeft != nullptr ? &waveWorkSlice : nullptr);
+                    if (curEInp.workLeft != nullptr)
+                        *curEInp.workLeft = std::max<std::int64_t>(0, *curEInp.workLeft - tauPlan.workUsed);
                     if (tau == 1)
                     {
                         ePlan1 = tauPlan;
@@ -729,7 +764,8 @@ namespace Coordinator
         MobilityFieldCache & mobilityFields, DamageOracle & oracle,
         std::span<const PropertyFacts> properties, const PropertyStockField & stockField,
         bool computeEnemyBlockDenial,
-        std::span<const RememberedStealthEnemy> rememberedStealthEnemies)
+        std::span<const RememberedStealthEnemy> rememberedStealthEnemies,
+        std::int64_t * workLeft)
     {
         const MobilityFieldCache::ScopedFreeze freezeMobility(mobilityFields, map);
         const QString profilePath = qEnvironmentVariable("COW_UNIFIED_PROFILE");
@@ -737,10 +773,14 @@ namespace Coordinator
         double plS1 = 0.0, plS2 = 0.0, plS3Prep = 0.0, plS3Em0 = 0.0, plS3Em1 = 0.0, plS3Blk = 0.0;
         double plS45 = 0.0, plS6 = 0.0, plS7 = 0.0, plS8 = 0.0, plPre = 0.0;
 
+        ScopedProdWorkAdapter liveProdAdapter(workLeft, 2);
+        std::int64_t * buildWorkPtr = workLeft != nullptr ? &liveProdAdapter.prodLeft : nullptr;
+
         ProductionModelInput input;
         input.width = knowledge.width();
         input.height = knowledge.height();
         input.enemyRolloutPreprojected = true;
+        input.workLeft = buildWorkPtr;
         resolveHorizonAndRules(map, stockField, input);
 
         LiveBoardFactCache ctx(map, player, knowledge, mobilityFields, oracle, properties, stockField);
@@ -827,13 +867,15 @@ namespace Coordinator
             friendlyOrder, friendlyPositiveTrades);
         plS8 += timer.lapMs();
 
+        input.workLeft = nullptr;
         UnifiedProductionModel builtModel(input, ctx.collectPrecomputedForward(ownRoster.canonToLocal, true));
         if (computeEnemyBlockDenial && !ownRoster.ownSiteTiles.empty())
         {
             const qint32 ownUnitLimit = ctx.pRules != nullptr ? ctx.pRules->getUnitLimit() : 0;
             if (ownUnitLimit <= 0 || ctx.ownerUnitCount(player) < ownUnitLimit)
             {
-                const ProductionPlan ownPlan0 = builtModel.planBuilds(ownRoster.ownSiteTiles, builtModel.currentFunds());
+                const ProductionPlan ownPlan0 = builtModel.planBuilds(
+                    ownRoster.ownSiteTiles, builtModel.currentFunds(), {}, buildWorkPtr);
                 builtModel.setProjectedOwnSpawns(buildProjectedSpawnsForOrders(
                     ctx, player, builtModel.input(), ownPlan0, ownRoster.templateProbes,
                     ownRoster.hostileLiveUnits, ownRoster.hostileLiveUnitKis, true));
