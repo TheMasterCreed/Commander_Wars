@@ -1059,6 +1059,7 @@ namespace Coordinator
         struct CarryoverLpCurve
         {
             std::vector<CarryoverLpSegment> segments;
+            std::optional<std::size_t> pendingRepriceSite;
             MilliFunds solvedUpTo{0};
             bool exhausted{false};
             std::vector<int> curTmpl;

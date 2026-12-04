@@ -1977,6 +1977,7 @@ namespace Coordinator
                     curve.curUtil.assign(siteCount, 0);
                     curve.siteHulls.clear();
                     curve.siteHullPos.clear();
+                    curve.pendingRepriceSite.reset();
                     curve.activeSiteCount = 0;
                     curve.spent = 0;
                 }
@@ -2021,6 +2022,21 @@ namespace Coordinator
                     for (std::size_t k = 0; k < siteCount; ++k)
                         builder.buildSiteHullAt(k, nullptr);
                 }
+                else if (curve.pendingRepriceSite.has_value())
+                {
+                    // The previous budget stopped after this choice. Reprice its
+                    // peers against the committed prefix before extending the curve.
+                    const std::size_t chosenSite = *curve.pendingRepriceSite;
+                    builder.ensureScratchReady();
+                    for (std::size_t k = 0; k < siteCount; ++k)
+                    {
+                        if (k == chosenSite)
+                            builder.pushSiteHead(k);
+                        else
+                            builder.buildSiteHullAt(k, nullptr);
+                    }
+                    curve.pendingRepriceSite.reset();
+                }
                 else
                 {
                     for (std::size_t k = 0; k < siteCount; ++k)
@@ -2060,9 +2076,12 @@ namespace Coordinator
                     curve.curUtil[bk] = chosen.util;
                     curve.spent = nextSpent;
                     curve.solvedUpTo = nextSpent;
-                    builder.pushSiteHead(bk);
                     if (nextSpent >= targetFunds)
+                    {
+                        curve.pendingRepriceSite = bk;
                         break;
+                    }
+                    builder.pushSiteHead(bk);
                     builder.ensureScratchReady();
                     if (fast != nullptr)
                     {
