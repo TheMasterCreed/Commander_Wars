@@ -288,13 +288,12 @@ namespace Coordinator
                 std::int64_t initCap{0};
                 MilliFunds unitProfitFull{0};
             };
-            std::vector<int> deg;
-            std::vector<int> head;
-            std::vector<int> cur;
+            std::vector<std::size_t> adjacencyOffsets;
+            std::vector<std::size_t> adjacencyCursor;
+            std::vector<int> adjacencyEdges;
             std::vector<ResidualEdge> edges;
             std::vector<TrackedArc> tracked;
             std::vector<std::int64_t> pot;
-            std::vector<std::size_t> sinkEdgeIdx;
             std::vector<std::int64_t> dist;
             std::vector<int> parentNode;
             std::vector<int> parentEdge;

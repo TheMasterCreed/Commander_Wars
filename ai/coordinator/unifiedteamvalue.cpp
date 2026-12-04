@@ -351,6 +351,138 @@ namespace Coordinator
             return cap;
         }
 
+        namespace
+        {
+            void prepareBipartiteFlowGraph(std::size_t leftCount, std::size_t rightCount,
+                                           std::span<const BipartiteFlowArc> arcs, BipartiteFlowScratch & scratch)
+            {
+                constexpr int source = 0;
+                constexpr int leftBase = 1;
+                const int rightBase = leftBase + static_cast<int>(leftCount);
+                const int sink = rightBase + static_cast<int>(rightCount);
+                const auto nodeCount = static_cast<std::size_t>(sink) + 1;
+                scratch.adjacencyOffsets.assign(nodeCount + 1, 0);
+                scratch.edges.clear();
+                scratch.tracked.clear();
+                scratch.pot.assign(nodeCount, BIPARTITE_FLOW_INF);
+                scratch.pot[source] = 0;
+                const auto pushArc = [&](int u, int v, std::int64_t cap, std::int64_t cost) {
+                    const int fwd = static_cast<int>(scratch.edges.size());
+                    const int rev = fwd + 1;
+                    scratch.edges.push_back({v, rev, cap, cost});
+                    scratch.edges.push_back({u, fwd, 0, -cost});
+                    ++scratch.adjacencyOffsets[static_cast<std::size_t>(u) + 1];
+                    ++scratch.adjacencyOffsets[static_cast<std::size_t>(v) + 1];
+                    return static_cast<std::size_t>(fwd);
+                };
+                // The initial positive-capacity graph is a DAG ordered by layer.
+                // Its shortest-path potentials take one pass over the forward arcs.
+                for (std::size_t li = 0; li < leftCount; ++li)
+                {
+                    const int left = leftBase + static_cast<int>(li);
+                    pushArc(source, left, BIPARTITE_FLOW_SCALE, 0);
+                    scratch.pot[static_cast<std::size_t>(left)] = 0;
+                }
+                for (const auto & a : arcs)
+                {
+                    if (a.left >= leftCount || a.right >= rightCount || a.cap <= 0 || a.unitProfitFull <= 0)
+                        continue;
+                    const int right = rightBase + static_cast<int>(a.right);
+                    const auto edge = pushArc(leftBase + static_cast<int>(a.left), right, a.cap, -a.unitProfitFull);
+                    scratch.tracked.push_back({edge, a.left, a.right, a.cap, a.unitProfitFull});
+                    auto & potential = scratch.pot[static_cast<std::size_t>(right)];
+                    potential = std::min(potential, -a.unitProfitFull);
+                }
+                auto & sinkPotential = scratch.pot[static_cast<std::size_t>(sink)];
+                for (std::size_t ri = 0; ri < rightCount; ++ri)
+                {
+                    const int right = rightBase + static_cast<int>(ri);
+                    pushArc(right, sink, BIPARTITE_FLOW_SCALE, 0);
+                    sinkPotential = std::min(sinkPotential, scratch.pot[static_cast<std::size_t>(right)]);
+                }
+                for (auto & potential : scratch.pot)
+                {
+                    if (potential >= BIPARTITE_FLOW_INF)
+                        potential = 0;
+                }
+                std::partial_sum(scratch.adjacencyOffsets.begin(), scratch.adjacencyOffsets.end(),
+                                 scratch.adjacencyOffsets.begin());
+                scratch.adjacencyCursor = scratch.adjacencyOffsets;
+                scratch.adjacencyEdges.resize(scratch.edges.size());
+                // The old adjacency lists visited each node's edges in insertion order.
+                for (std::size_t i = 0; i < scratch.edges.size(); ++i)
+                {
+                    const auto reverse = static_cast<std::size_t>(scratch.edges[i].rev);
+                    const auto sourceNode = static_cast<std::size_t>(scratch.edges[reverse].to);
+                    scratch.adjacencyEdges[scratch.adjacencyCursor[sourceNode]++] = static_cast<int>(i);
+                }
+            }
+
+            constexpr std::size_t FLOW_FRONTIER_WORD_BITS = std::numeric_limits<std::uint64_t>::digits;
+
+            int takeBipartiteFrontierNode(BipartiteFlowScratch & scratch)
+            {
+                std::int64_t nearest = BIPARTITE_FLOW_INF;
+                std::size_t next = scratch.dist.size();
+                for (std::size_t word = 0; word < scratch.frontierWords.size(); ++word)
+                {
+                    auto active = scratch.frontierWords[word];
+                    while (active != 0)
+                    {
+                        const auto node = word * FLOW_FRONTIER_WORD_BITS + static_cast<std::size_t>(std::countr_zero(active));
+                        if (scratch.dist[node] < nearest)
+                        {
+                            nearest = scratch.dist[node];
+                            next = node;
+                        }
+                        active &= active - 1;
+                    }
+                }
+                if (next == scratch.dist.size())
+                    return -1;
+                scratch.frontierWords[next / FLOW_FRONTIER_WORD_BITS] &=
+                    ~(std::uint64_t{1} << (next % FLOW_FRONTIER_WORD_BITS));
+                return static_cast<int>(next);
+            }
+
+            void findBipartiteShortestPaths(BipartiteFlowScratch & scratch)
+            {
+                const auto nodeCount = scratch.pot.size();
+                scratch.dist.assign(nodeCount, BIPARTITE_FLOW_INF);
+                scratch.parentNode.assign(nodeCount, -1);
+                scratch.parentEdge.assign(nodeCount, -1);
+                scratch.visited.assign(nodeCount, 0);
+                scratch.frontierWords.assign((nodeCount + FLOW_FRONTIER_WORD_BITS - 1) / FLOW_FRONTIER_WORD_BITS, 0);
+                scratch.dist.front() = 0;
+                scratch.frontierWords.front() = 1;
+                // Visit only discovered, unsettled nodes in their original tie order.
+                for (int next = takeBipartiteFrontierNode(scratch); next >= 0;
+                     next = takeBipartiteFrontierNode(scratch))
+                {
+                    const auto u = static_cast<std::size_t>(next);
+                    const auto distance = scratch.dist[u];
+                    scratch.visited[u] = 1;
+                    for (auto i = scratch.adjacencyOffsets[u]; i < scratch.adjacencyOffsets[u + 1]; ++i)
+                    {
+                        const auto edgeIndex = scratch.adjacencyEdges[i];
+                        const auto & edge = scratch.edges[static_cast<std::size_t>(edgeIndex)];
+                        const auto target = static_cast<std::size_t>(edge.to);
+                        if (edge.cap <= 0 || scratch.visited[target] != 0)
+                            continue;
+                        const auto reduced = distance + edge.cost + scratch.pot[u] - scratch.pot[target];
+                        if (reduced < scratch.dist[target])
+                        {
+                            scratch.dist[target] = reduced;
+                            scratch.parentNode[target] = next;
+                            scratch.parentEdge[target] = edgeIndex;
+                            scratch.frontierWords[target / FLOW_FRONTIER_WORD_BITS] |=
+                                std::uint64_t{1} << (target % FLOW_FRONTIER_WORD_BITS);
+                        }
+                    }
+                }
+            }
+        }
+
         MilliFunds solveMaxWeightBipartiteFlowWithScratch(
             std::size_t leftCount,
             std::size_t rightCount,
@@ -366,123 +498,14 @@ namespace Coordinator
             if (leftCount == 0 || rightCount == 0 || arcs.empty())
                 return 0;
 
-            const int source = 0;
-            const int leftBase = 1;
-            const int rightBase = leftBase + static_cast<int>(leftCount);
-            const int sink = rightBase + static_cast<int>(rightCount);
+            constexpr int source = 0;
+            const int sink = 1 + static_cast<int>(leftCount) + static_cast<int>(rightCount);
             const int nodeCount = sink + 1;
-
-            scratch.head.assign(static_cast<std::size_t>(nodeCount), -1);
-            scratch.edges.clear();
-            scratch.tracked.clear();
-            scratch.sinkEdgeIdx.assign(rightCount, std::numeric_limits<std::size_t>::max());
-
-            std::vector<std::vector<int>> adj(static_cast<std::size_t>(nodeCount));
-            const auto pushArc = [&](int u, int v, std::int64_t cap, std::int64_t cost) -> std::size_t {
-                const int fwd = static_cast<int>(scratch.edges.size());
-                const int rev = fwd + 1;
-                scratch.edges.push_back({v, rev, cap, cost});
-                scratch.edges.push_back({u, fwd, 0, -cost});
-                adj[static_cast<std::size_t>(u)].push_back(fwd);
-                adj[static_cast<std::size_t>(v)].push_back(rev);
-                return static_cast<std::size_t>(fwd);
-            };
-
-            for (std::size_t li = 0; li < leftCount; ++li)
-                pushArc(source, leftBase + static_cast<int>(li), BIPARTITE_FLOW_SCALE, 0);
-            for (const auto & a : arcs)
-            {
-                if (a.left >= leftCount || a.right >= rightCount || a.cap <= 0 || a.unitProfitFull <= 0)
-                    continue;
-                const std::size_t eIdx = pushArc(
-                    leftBase + static_cast<int>(a.left), rightBase + static_cast<int>(a.right), a.cap, -a.unitProfitFull);
-                scratch.tracked.push_back({eIdx, a.left, a.right, a.cap, a.unitProfitFull});
-            }
-            for (std::size_t ri = 0; ri < rightCount; ++ri)
-            {
-                scratch.sinkEdgeIdx[ri] = pushArc(
-                    rightBase + static_cast<int>(ri), sink, BIPARTITE_FLOW_SCALE, 0);
-            }
-
-            scratch.pot.assign(static_cast<std::size_t>(nodeCount), 0);
-            scratch.dist.assign(static_cast<std::size_t>(nodeCount), BIPARTITE_FLOW_INF);
-            scratch.parentNode.assign(static_cast<std::size_t>(nodeCount), -1);
-            scratch.parentEdge.assign(static_cast<std::size_t>(nodeCount), -1);
-            scratch.visited.assign(static_cast<std::size_t>(nodeCount), 0);
-
-            // Single SPFA pass initializes Johnson potentials cleanly for negative-cost forward edges in the DAG.
-            std::vector<int> spfaQ;
-            spfaQ.reserve(static_cast<std::size_t>(nodeCount) * 2);
-            std::vector<std::uint8_t> inQ(static_cast<std::size_t>(nodeCount), 0);
-            scratch.pot.assign(static_cast<std::size_t>(nodeCount), BIPARTITE_FLOW_INF);
-            scratch.pot[static_cast<std::size_t>(source)] = 0;
-            spfaQ.push_back(source);
-            inQ[static_cast<std::size_t>(source)] = 1;
-            for (std::size_t qh = 0; qh < spfaQ.size(); ++qh)
-            {
-                const int u = spfaQ[qh];
-                inQ[static_cast<std::size_t>(u)] = 0;
-                const std::int64_t pu = scratch.pot[static_cast<std::size_t>(u)];
-                for (const int ei : adj[static_cast<std::size_t>(u)])
-                {
-                    const auto & e = scratch.edges[static_cast<std::size_t>(ei)];
-                    if (e.cap > 0 && pu + e.cost < scratch.pot[static_cast<std::size_t>(e.to)])
-                    {
-                        scratch.pot[static_cast<std::size_t>(e.to)] = pu + e.cost;
-                        if (inQ[static_cast<std::size_t>(e.to)] == 0)
-                        {
-                            inQ[static_cast<std::size_t>(e.to)] = 1;
-                            spfaQ.push_back(e.to);
-                        }
-                    }
-                }
-            }
-            for (std::int64_t & p : scratch.pot)
-            {
-                if (p >= BIPARTITE_FLOW_INF)
-                    p = 0;
-            }
-
+            prepareBipartiteFlowGraph(leftCount, rightCount, arcs, scratch);
             MilliFunds totalProfit = 0;
             for (;;)
             {
-                std::fill(scratch.dist.begin(), scratch.dist.end(), BIPARTITE_FLOW_INF);
-                std::fill(scratch.parentNode.begin(), scratch.parentNode.end(), -1);
-                std::fill(scratch.parentEdge.begin(), scratch.parentEdge.end(), -1);
-                std::fill(scratch.visited.begin(), scratch.visited.end(), 0);
-                scratch.dist[static_cast<std::size_t>(source)] = 0;
-
-                for (;;)
-                {
-                    int bestU = -1;
-                    std::int64_t bestD = BIPARTITE_FLOW_INF;
-                    for (int u = 0; u < nodeCount; ++u)
-                    {
-                        if (scratch.visited[static_cast<std::size_t>(u)] == 0 &&
-                            scratch.dist[static_cast<std::size_t>(u)] < bestD)
-                        {
-                            bestD = scratch.dist[static_cast<std::size_t>(u)];
-                            bestU = u;
-                        }
-                    }
-                    if (bestU < 0)
-                        break;
-                    scratch.visited[static_cast<std::size_t>(bestU)] = 1;
-                    const std::int64_t pU = scratch.pot[static_cast<std::size_t>(bestU)];
-                    for (const int ei : adj[static_cast<std::size_t>(bestU)])
-                    {
-                        const auto & e = scratch.edges[static_cast<std::size_t>(ei)];
-                        if (e.cap <= 0 || scratch.visited[static_cast<std::size_t>(e.to)] != 0)
-                            continue;
-                        const std::int64_t rc = bestD + e.cost + pU - scratch.pot[static_cast<std::size_t>(e.to)];
-                        if (rc < scratch.dist[static_cast<std::size_t>(e.to)])
-                        {
-                            scratch.dist[static_cast<std::size_t>(e.to)] = rc;
-                            scratch.parentNode[static_cast<std::size_t>(e.to)] = bestU;
-                            scratch.parentEdge[static_cast<std::size_t>(e.to)] = ei;
-                        }
-                    }
-                }
+                findBipartiteShortestPaths(scratch);
                 if (scratch.parentNode[static_cast<std::size_t>(sink)] < 0)
                     break;
                 for (int u = 0; u < nodeCount; ++u)
