@@ -47,6 +47,7 @@ namespace Coordinator
         bool carrying{false};
         int availableShots{0};
         MilliFunds replacementCost{0};
+        double repairCostModifier{1.0};
         double realHp{-1};
         std::array<int,2> ammoByWeapon{-1,-1};
         std::array<int,2> maxAmmoByWeapon{-1,-1};

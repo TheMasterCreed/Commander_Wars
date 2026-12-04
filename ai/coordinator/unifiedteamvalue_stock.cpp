@@ -3600,11 +3600,12 @@ namespace Coordinator
 
         const auto queryPadBestTurns = [&](int ki, TilePoint dest, int move, bool & onPadOut,
                                            int & minTurnsOut, std::int32_t & bestStepsOut,
-                                           int & reqFuelOut, bool forFuel) {
+                                           int & reqFuelOut, TilePoint & bestSiteOut, bool forFuel) {
             onPadOut = false;
             minTurnsOut = UNIFIED_UNREACHABLE_COST;
             bestStepsOut = 0;
             reqFuelOut = std::numeric_limits<int>::max();
+            bestSiteOut = INVALID_TILE;
             const bool ignoreCol = m_local.units[static_cast<std::size_t>(ki)].ignoresCollision;
             for (const TilePoint site : repairSites)
             {
@@ -3637,6 +3638,8 @@ namespace Coordinator
                 {
                     onPadOut = true;
                     minTurnsOut = 0;
+                    if (steps > bestStepsOut || bestSiteOut == INVALID_TILE)
+                        bestSiteOut = site;
                     bestStepsOut = std::max(bestStepsOut, steps);
                     reqFuelOut = 0;
                     continue;
@@ -3646,6 +3649,7 @@ namespace Coordinator
                 {
                     minTurnsOut = t;
                     bestStepsOut = steps;
+                    bestSiteOut = site;
                     const int d = tilePathDistance(ki, dest, site, false);
                     const int minDaily = std::max(0, m_local.units[static_cast<std::size_t>(ki)].dailyFuelCost -
                                                  (m_local.units[static_cast<std::size_t>(ki)].isStealthed
@@ -3657,13 +3661,37 @@ namespace Coordinator
 
         MilliFunds total = 0;
         const auto & overmatch = m_fast ? &m_fast->overmatch : nullptr;
+        const auto & sideFactories = forEnemy ? m_static->enemyFactories : m_static->friendlyFactories;
         for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
         {
             const auto & pawn = m_local.units[ki];
-            if (!pawn.present || pawn.enemy != forEnemy || state.aliveAfterReply[ki] == 0 || state.isLoadBundled[ki] != 0)
+            if (!pawn.present || pawn.enemy != forEnemy || state.isLoadBundled[ki] != 0)
                 continue;
             const MilliFunds cost = pawn.replacementCost;
             if (cost <= 0)
+                continue;
+            const double hpStartReal = pawn.realHp >= 0.0
+                ? pawn.realHp
+                : (ki < m_knowledge.units().size()
+                       ? static_cast<double>(m_knowledge.units()[ki].hpRounded)
+                       : UNIFIED_HP_STEPS_DOUBLE);
+            const double clampedAfter = state.aliveAfterReply[ki] == 0
+                ? 0.0
+                : std::max(0.0, state.hpAfterReply[ki]);
+            if (!sideFactories.empty() && pawn.tile != INVALID_TILE && clampedAfter < hpStartReal)
+            {
+                const int deployTurns = deployTurnsFromFactories(
+                    static_cast<int>(ki), pawn.tile, sideFactories, horizon);
+                if (deployTurns > 0)
+                {
+                    const MilliFunds embodiedCap =
+                        (cost * static_cast<MilliFunds>(std::min(deployTurns, horizon))) / horizon;
+                    const MilliFunds embodiedLoss = combatCapitalLoss(embodiedCap, hpStartReal, clampedAfter);
+                    if (embodiedLoss > 0)
+                        checkedSubtract(total, embodiedLoss);
+                }
+            }
+            if (state.aliveAfterReply[ki] == 0)
                 continue;
             const double hpAfter = state.hpAfterReply[ki];
             const TilePoint dest = state.posAfterReply[ki];
@@ -3675,9 +3703,10 @@ namespace Coordinator
             int minFuelTurns = UNIFIED_UNREACHABLE_COST;
             std::int32_t fuelSteps = 0;
             int reqFuel = std::numeric_limits<int>::max();
+            TilePoint unusedFuelSite = INVALID_TILE;
             const int futureMove = std::max(1, std::max(pawn.movement, pawn.movementBeforeFuel));
             if (hasFuelUpkeep)
-                queryPadBestTurns(static_cast<int>(ki), dest, futureMove, onFuelPad, minFuelTurns, fuelSteps, reqFuel, true);
+                queryPadBestTurns(static_cast<int>(ki), dest, futureMove, onFuelPad, minFuelTurns, fuelSteps, reqFuel, unusedFuelSite, true);
 
             // Check support adjacency & dawn auto-ration symmetrically.
             bool refilledBySupport = false;
@@ -3741,7 +3770,8 @@ namespace Coordinator
             int turnsToRepair = horizon;
             std::int32_t chosenSteps = 0;
             int unusedReq = 0;
-            queryPadBestTurns(static_cast<int>(ki), dest, std::max(1, pawn.movement), onHealPad, turnsToRepair, chosenSteps, unusedReq, false);
+            TilePoint bestPadTile = INVALID_TILE;
+            queryPadBestTurns(static_cast<int>(ki), dest, std::max(1, pawn.movement), onHealPad, turnsToRepair, chosenSteps, unusedReq, bestPadTile, false);
             if (!onHealPad && turnsToRepair < UNIFIED_UNREACHABLE_COST)
                 turnsToRepair += 1;
             for (const auto & pad : capturingPads)
@@ -3764,9 +3794,13 @@ namespace Coordinator
                     turnsToRepair = padT;
                     chosenSteps = pSteps;
                     onHealPad = (padT == 0);
+                    bestPadTile = pad.tile;
                 }
             }
             if (turnsToRepair >= horizon || chosenSteps <= 0)
+                continue;
+            // Units dropped below 1.0 HP away from a repair pad rarely survive retreat to repair.
+            if (!onHealPad && hpAfter < 1.0 && hpAfter < hpStartReal)
                 continue;
             int effH = horizon;
             if (overmatch != nullptr)
@@ -3781,11 +3815,27 @@ namespace Coordinator
                     effH = std::min(horizon, ovT);
                 }
             }
-            // Fix L24237 1/H^2 leak: use pure replacement cost (not embodiedCap/H) so discount divides by H once.
-            const double healSteps = std::min(static_cast<double>(chosenSteps), UNIFIED_HP_STEPS_DOUBLE - hpAfter);
-            const MilliFunds gross = static_cast<MilliFunds>(std::llround(
-                (static_cast<double>(cost) * healSteps) / UNIFIED_HP_STEPS_DOUBLE));
-            const MilliFunds disc = (gross * (effH - turnsToRepair)) / horizon;
+            const int hpRounded = std::clamp(static_cast<int>(std::ceil(hpAfter)), 1, UNIT_HP_STEPS);
+            const int billedSteps = std::min(static_cast<int>(chosenSteps), UNIT_HP_STEPS - hpRounded);
+            if (billedSteps <= 0)
+                continue;
+            const double newHp = std::min(UNIFIED_HP_STEPS_DOUBLE, static_cast<double>(hpRounded + billedSteps));
+            const double hpHealed = std::max(0.0, newHp - hpAfter);
+            const MilliFunds capitalRestored = combatCapitalLoss(cost, hpAfter + hpHealed, hpAfter);
+            const MilliFunds repairCost = static_cast<MilliFunds>(std::llround(
+                (static_cast<double>(cost) * static_cast<double>(billedSteps) * pawn.repairCostModifier) /
+                UNIFIED_HP_STEPS_DOUBLE));
+            int tReplace = turnsToRepair;
+            if (!sideFactories.empty() && bestPadTile != INVALID_TILE)
+            {
+                const int deployToPad = deployTurnsFromFactories(
+                    static_cast<int>(ki), bestPadTile, sideFactories, horizon);
+                tReplace = std::min(effH, turnsToRepair + std::max(1, deployToPad));
+            }
+            const MilliFunds disc =
+                (capitalRestored * static_cast<MilliFunds>(effH - turnsToRepair) -
+                 repairCost * static_cast<MilliFunds>(effH - tReplace)) /
+                horizon;
             const MilliFunds liveCap = combatCapitalLoss(cost, hpAfter, 0.0);
             const MilliFunds offlineCost = (liveCap * turnsToRepair) / horizon;
             const MilliFunds netRepair = disc - offlineCost;

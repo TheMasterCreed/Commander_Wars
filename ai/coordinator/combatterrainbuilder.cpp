@@ -756,6 +756,7 @@ namespace Coordinator
                                          live->getMaxAmmo2() < 0 ? -1 : live->getAmmo2()};
                     pawn.maxAmmoByWeapon = {live->getMaxAmmo1(), live->getMaxAmmo2()};
                     pawn.replacementCost = toMilliFunds(live->getUnitCosts());
+                    pawn.repairCostModifier = std::max(0.0, static_cast<double>(live->getRepairCostModifier()));
                     pawn.availableShots = std::numeric_limits<int>::max();
                     if (!live->getWeapon1ID().isEmpty() && live->getMaxAmmo1() > 0 && live->hasAmmo1())
                         pawn.availableShots = live->getAmmo1();
@@ -791,6 +792,7 @@ namespace Coordinator
                         pawn.movementBeforeFuel = static_cast<int>(
                             std::clamp<std::int64_t>(cargoUntrimmed, 0, std::numeric_limits<int>::max()));
                         pawn.replacementCost = toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
+                        pawn.repairCostModifier = std::max(0.0, static_cast<double>(pCargo->getRepairCostModifier()));
                         pawn.cargoHasMoved = pCargo->getHasMoved();
                         pawn.loadingPlace = pCargo->getLoadingPlace();
                         pawn.loadedUnitCount = pCargo->getLoadedUnitCount();

@@ -30,12 +30,19 @@ namespace Coordinator
     }
 
     // Odd symmetry preserves the player mirror invariant; denominator must be positive.
+    constexpr std::int64_t divideRoundHalfAwayFromZero128(__int128 numerator, std::int64_t denominator)
+    {
+        const __int128 den = denominator;
+        const __int128 half = den / 2;
+        return static_cast<std::int64_t>(
+            numerator >= 0
+                ? (numerator + half) / den
+                : -((-numerator + half) / den));
+    }
+
     constexpr std::int64_t divideRoundHalfAwayFromZero(std::int64_t numerator, std::int64_t denominator)
     {
-        const std::int64_t half = denominator / 2;
-        return numerator >= 0
-                   ? (numerator + half) / denominator
-                   : -((-numerator + half) / denominator);
+        return divideRoundHalfAwayFromZero128(static_cast<__int128>(numerator), denominator);
     }
 
     // Signed our-minus-enemy funds.
@@ -115,7 +122,8 @@ namespace Coordinator
     public:
         constexpr MilliFunds bookValue(MilliFunds replacementCost, std::int64_t hpSteps) const override
         {
-            return divideRoundHalfAwayFromZero(replacementCost * hpSteps, UNIT_HP_STEPS);
+            return divideRoundHalfAwayFromZero128(
+                static_cast<__int128>(replacementCost) * static_cast<__int128>(hpSteps), UNIT_HP_STEPS);
         }
     };
 

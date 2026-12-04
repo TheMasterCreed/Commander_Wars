@@ -1948,24 +1948,7 @@ namespace Coordinator
                 worker.m_fast->masterCarryReadCache = master.m_fast.get();
             }
         }
-        static void resetWorkerSearchCaches(UnifiedProductionModel & worker)
-        {
-            if (!worker.m_fast)
-                return;
-            worker.m_fast->tomorrowCache.clear();
-            worker.m_fast->tomorrowSiteArena.clear();
-            worker.m_fast->tomorrowQcovArena.clear();
-            worker.m_fast->tomorrowClaimsArena.clear();
-            worker.m_fast->tomorrowStopArena.clear();
-            worker.m_fast->tomorrowFrontCapArena.clear();
-            worker.m_fast->carryoverLpCache.clear();
-            worker.m_fast->carrySiteArena.clear();
-            worker.m_fast->carryCovArena.clear();
-            worker.m_fast->carryClaimsArena.clear();
-            worker.m_fast->carryStopArena.clear();
-            worker.m_fast->carryFrontCapArena.clear();
-            worker.m_fast->exactSubsetPlanCache.clear();
-        }
+        static void resetWorkerSearchCaches(UnifiedProductionModel & worker);
         static std::int32_t effectiveDirectVehicles(const UnifiedProductionModel & m)
         {
             return m.effectiveDirectVehicles();

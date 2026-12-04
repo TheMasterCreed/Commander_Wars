@@ -60,17 +60,12 @@ namespace Coordinator
                 ? explicitWorkLeft
                 : (!detail::threadLocalInUnifiedPool() ? input.workLeft : nullptr);
             const bool hasCaller = overrideBudget > 0 || input.planWorkBudget > 0 || effPtr != nullptr;
-#ifndef COW_COORDINATED_REFINEMENT_TESTING
             Q_ASSERT(hasCaller);
             if (!hasCaller)
             {
                 missingBudgetOut = true;
                 return 0;
             }
-#else
-            if (!hasCaller)
-                return UNIFIED_SEARCH_WORK_BUDGET;
-#endif
             std::int64_t budget = UNBOUNDED_PROD_WORK_BUDGET;
             if (overrideBudget > 0)
                 budget = std::min(budget, overrideBudget);
@@ -304,13 +299,22 @@ namespace Coordinator
         {
             const auto & ka = *a.key;
             const auto & kb = *b.key;
-            if (ka.startWave != kb.startWave) return ka.startWave < kb.startWave;
-            if (ka.tomorrowFunds != kb.tomorrowFunds) return ka.tomorrowFunds < kb.tomorrowFunds;
-            if (ka.directCapital != kb.directCapital) return ka.directCapital < kb.directCapital;
-            if (ka.directVehicles != kb.directVehicles) return ka.directVehicles < kb.directVehicles;
-            if (ka.combatCount != kb.combatCount) return ka.combatCount < kb.combatCount;
-            if (ka.capperCount != kb.capperCount) return ka.capperCount < kb.capperCount;
-            if (a.sites.size() != b.sites.size()) return a.sites.size() < b.sites.size();
+            const auto keyFields = [](const FastCache::TomorrowArenaKey & k) noexcept {
+                return std::tie(
+                    k.startWave, k.tomorrowFunds, k.directCapital, k.directVehicles,
+                    k.combatCount, k.screenBodies, k.screenVehicles, k.indirectCount,
+                    k.capperCount, k.antiAirCapital, k.naval, k.projectedClaims,
+                    k.combatTransportSlots, k.boughtCombatTransportSlots,
+                    k.boughtCapperTransportSlots, k.boughtTotalCapperTransportSlots,
+                    k.boughtCombatTrSiteMask.lo, k.boughtCombatTrSiteMask.hi,
+                    k.rescuedFuelMask.lo, k.rescuedFuelMask.hi,
+                    k.usedLiveCapperTrSlotMask.lo, k.usedLiveCapperTrSlotMask.hi,
+                    k.absorbedE0StrikerMask.lo, k.absorbedE0StrikerMask.hi);
+            };
+            const auto ta = keyFields(ka);
+            const auto tb = keyFields(kb);
+            if (ta != tb)
+                return ta < tb;
             if (!std::ranges::equal(a.sites, b.sites))
                 return std::ranges::lexicographical_compare(a.sites, b.sites);
             if (!std::ranges::equal(a.claims, b.claims))
@@ -2663,6 +2667,7 @@ namespace Coordinator
                         (preSc.role == ProductionRole::Combat && !snap.guardedFerryEnemyList.empty()))
                     {
                         committedSc = Access::quotePurchase(mdl, site, ti, 0, next, true);
+                        workSpent += elementaryProdEvalCost(input);
                         stagedCap = committedSc.utility <= 0 && canStageWave0Capper(ctx, mdl, pos, site, ti, state, committedSc);
                         const bool stagedCombatTr =
                             committedSc.utility <= 0 && canStageCombatFerryHelper(mdl, site, ti, 0, state, committedSc);
@@ -3622,6 +3627,7 @@ namespace Coordinator
         const bool useIncremental = m_fast != nullptr;
         std::vector<std::vector<CandidateScore>> initScores(nSites);
         std::vector<std::vector<CachedTemplateScore>> initSlots(nSites);
+        std::int64_t scoredAffordableTemplates = 0;
         for (std::size_t s = 0; s < nSites; ++s)
         {
             const int siteIdx = siteIndices[s];
@@ -3641,6 +3647,7 @@ namespace Coordinator
                     continue;
                 if (templateCostFor(siteIdx, ti, spawnTurn) > budget)
                     continue;
+                ++scoredAffordableTemplates;
                 const CandidateScore sc = useIncremental
                     ? scoreSiteTemplateIncremental(siteIdx, ti, spawnTurn, emptyOut, initSlots[s][bi])
                     : scoreSiteTemplate(siteIdx, ti, spawnTurn, searchStateFromOutcome(emptyOut, siteIdx), nullptr);
@@ -3681,10 +3688,9 @@ namespace Coordinator
             return emptyOut;
         }
         const std::int64_t initialWork = workRemaining;
-        std::int64_t initScanWork = static_cast<std::int64_t>(nSites);
         const std::int64_t initEvalCost = elementaryProdEvalCost(m_input);
-        for (std::size_t s = 0; s < nSites; ++s)
-            initScanWork += static_cast<std::int64_t>(initScores[s].size()) * initEvalCost;
+        const std::int64_t initScanWork =
+            static_cast<std::int64_t>(nSites) + scoredAffordableTemplates * initEvalCost;
         workRemaining = std::max<std::int64_t>(0, workRemaining - initScanWork);
         bool localExhausted = false;
         const bool enableTailBounds = useCarryTail && !m_input.disableSearchBounds;
@@ -4935,9 +4941,9 @@ namespace Coordinator
                             br.usedMask, br.stagedCapper, br.stagedCapTrPending,
                             taskOuts[k], &taskWorkUsed[k]);
                     };
+                    const FastCache::StaticCache::ScopedFreeze scFreeze(m_fast->sc.get());
                     if (exactThreads > 1 && actCount > 1 && !detail::threadLocalInUnifiedPool())
                     {
-                        FastCache::StaticCache::ScopedFreeze scFreeze(m_fast->sc.get());
                         const int numWorkers = std::min(exactThreads, static_cast<int>(actCount));
                         UnifiedThreadPool::instance().parallelFor(
                             static_cast<int>(actCount), numWorkers,

@@ -3501,20 +3501,33 @@ namespace Coordinator
         PathsHelper::flushGridJobs(*this, cache, pendingGridJobs);
     }
 
+    int UnifiedTeamEvaluator::deployTurnsFromFactories(
+        int ki, TilePoint tile, std::span<const TilePoint> factories, int horizon) const
+    {
+        if (!m_static || ki < 0 || ki >= static_cast<int>(m_local.units.size()) || factories.empty() || tile == INVALID_TILE)
+            return 0;
+        const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
+        const int mv = std::max(1, pawn.movement);
+        int best = std::numeric_limits<int>::max();
+        for (const TilePoint fac : factories)
+        {
+            if (fac == tile)
+                return 1;
+            const int t = unitTurnSteppedTurns(ki, fac, tile, mv, false);
+            if (t < UNIFIED_UNREACHABLE_COST)
+                best = std::min(best, 1 + t);
+        }
+        return best < std::numeric_limits<int>::max() ? std::min(horizon, best) : 0;
+    }
+
     int UnifiedTeamEvaluator::deployTurnsFromFactory(int ki, TilePoint tile) const
     {
         if (!m_static || ki < 0 || ki >= static_cast<int>(m_local.units.size()) || m_static->friendlyFactories.empty())
             return DEFAULT_OPEN_ADJ_SLOTS;
-        const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
-        const int mv = std::max(1, pawn.movement);
-        int best = std::numeric_limits<int>::max();
-        for (const TilePoint fac : m_static->friendlyFactories)
-        {
-            const int d = tilePathDistance(ki, fac, tile, false);
-            if (d < UNIFIED_UNREACHABLE_COST)
-                best = std::min(best, 1 + (d + mv - 1) / mv);
-        }
-        return best < std::numeric_limits<int>::max() ? best : DEFAULT_OPEN_ADJ_SLOTS;
+        const int horizon = m_stockField.horizonTurns() > 0
+            ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+        const int turns = deployTurnsFromFactories(ki, tile, m_static->friendlyFactories, horizon);
+        return turns > 0 ? turns : DEFAULT_OPEN_ADJ_SLOTS;
     }
 
     std::shared_ptr<UnifiedTeamEvaluator::OccReachState> UnifiedTeamEvaluator::createOccReachState(std::size_t unitCount)

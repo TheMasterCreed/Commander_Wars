@@ -704,7 +704,11 @@ namespace Coordinator
                 if (hqRank.has_value())
                     engineHqSafe = std::get<0>(*hqRank) != TerminalClass::ForcedLoss;
             }
-            const TerminalClass finalTerm = (hqSafe && engineHqSafe) ? TerminalClass::Unresolved : TerminalClass::ForcedLoss;
+            const TerminalClass finalTerm = (hqSafe && engineHqSafe)
+                ? (hqRank.has_value() && std::get<0>(*hqRank) == TerminalClass::ForcedWin
+                       ? TerminalClass::ForcedWin
+                       : TerminalClass::Unresolved)
+                : TerminalClass::ForcedLoss;
             if (hqRank.has_value())
             {
                 score.worstHqRank = *hqRank;

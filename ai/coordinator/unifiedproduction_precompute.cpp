@@ -6266,7 +6266,7 @@ namespace Coordinator
     {
         std::int64_t remainingSurplusShare(std::int64_t share, std::int64_t used) noexcept
         {
-            return share > 0 ? std::max<std::int64_t>(1, share - used) : 0;
+            return share > used ? (share - used) : 0;
         }
 
         void buildCandidateCaptureProbeClaims(
@@ -6354,9 +6354,29 @@ namespace Coordinator
         const std::int32_t rolloutWaves = ctx.incWaves;
         const auto & candSite = input.sites[static_cast<std::size_t>(si)];
         const bool isOwnSite = candSite.owner == OwnerSign::Ours;
+        const bool hasPool = !ctx.siteWorkShares.empty();
         const std::int64_t siteShare = static_cast<std::size_t>(si) < ctx.siteWorkShares.size()
             ? ctx.siteWorkShares[static_cast<std::size_t>(si)] : 0;
+        if (hasPool && siteShare <= 0)
+            return;
         std::int64_t localUsed = 0;
+        const auto probeSingle = [&](std::span<const int> sites, MilliFunds budget,
+                                     const std::vector<double> & cov,
+                                     const std::vector<std::int32_t> & claims) -> MilliFunds {
+            const std::int64_t rem = remainingSurplusShare(siteShare, localUsed);
+            if (hasPool && rem <= 0)
+                return 0;
+            return evaluateSitesSurplusWith(m, sites, budget, cov, claims, rem, &localUsed);
+        };
+        const auto probeMulti = [&](std::span<const int> sites, MilliFunds budget,
+                                    const std::vector<double> & cov,
+                                    const std::vector<std::int32_t> & claims) -> MilliFunds {
+            const std::int64_t rem = remainingSurplusShare(siteShare, localUsed);
+            if (hasPool && rem <= 0)
+                return 0;
+            return evaluateSitesMultiWavePerWaveSurplus(
+                m, sites, budget, rolloutWaves, cov, claims, rem, &localUsed);
+        };
         MilliFunds liveSurplus = 0;
         MilliFunds futureSurplus = 0;
         MilliFunds growthFutureSurplus = 0;
@@ -6369,20 +6389,16 @@ namespace Coordinator
                 if (osi != si)
                     refSites.push_back(osi);
             }
-            const MilliFunds withoutLive = evaluateSitesSurplusWith(
-                m, refSites, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed,
-                remainingSurplusShare(siteShare, localUsed), &localUsed);
+            const MilliFunds withoutLive = probeSingle(refSites, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed);
             liveSurplus = std::max<MilliFunds>(0, ctx.baselineLive - withoutLive);
             if (ctx.growthBudget > 0)
             {
-                const MilliFunds withoutFuture = evaluateSitesMultiWavePerWaveSurplus(
-                    m, refSites, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
-                    remainingSurplusShare(siteShare, localUsed), &localUsed);
+                const MilliFunds withoutFuture = probeMulti(
+                    refSites, ctx.steadyBudget, ctx.futureCoverage, ctx.futureClaimed);
                 futureSurplus = std::max<MilliFunds>(0, ctx.baselineFuture - withoutFuture);
                 growthFutureSurplus = ctx.growthBudget > ctx.steadyBudget
-                    ? std::max<MilliFunds>(0, ctx.baselineGrowth - evaluateSitesMultiWavePerWaveSurplus(
-                          m, refSites, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
-                          remainingSurplusShare(siteShare, localUsed), &localUsed))
+                    ? std::max<MilliFunds>(0, ctx.baselineGrowth - probeMulti(
+                          refSites, ctx.growthBudget, ctx.futureCoverage, ctx.futureClaimed))
                     : futureSurplus;
             }
         }
@@ -6390,9 +6406,7 @@ namespace Coordinator
         {
             std::vector<int> augmented = ctx.ownSites;
             augmented.push_back(si);
-            const MilliFunds withSiteLive = evaluateSitesSurplusWith(
-                m, augmented, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed,
-                remainingSurplusShare(siteShare, localUsed), &localUsed);
+            const MilliFunds withSiteLive = probeSingle(augmented, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed);
             liveSurplus = std::max<MilliFunds>(0, withSiteLive - ctx.baselineLive);
             if (candSite.tile != INVALID_TILE && propCount > 0)
             {
@@ -6401,25 +6415,21 @@ namespace Coordinator
                 buildCandidateCaptureProbeClaims(m, si, ctx, candProbeClaims, anyRestored);
                 if (anyRestored)
                 {
-                    const MilliFunds baselineProbe = evaluateSitesSurplusWith(
-                        m, ctx.ownSites, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims,
-                        remainingSurplusShare(siteShare, localUsed), &localUsed);
-                    const MilliFunds withSiteProbe = evaluateSitesSurplusWith(
-                        m, augmented, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims,
-                        remainingSurplusShare(siteShare, localUsed), &localUsed);
+                    const MilliFunds baselineProbe = probeSingle(
+                        ctx.ownSites, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims);
+                    const MilliFunds withSiteProbe = probeSingle(
+                        augmented, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims);
                     liveSurplus = std::max(liveSurplus, std::max<MilliFunds>(0, withSiteProbe - baselineProbe));
                 }
             }
             if (ctx.growthBudget > 0)
             {
-                const MilliFunds withSiteFuture = evaluateSitesMultiWavePerWaveSurplus(
-                    m, augmented, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
-                    remainingSurplusShare(siteShare, localUsed), &localUsed);
+                const MilliFunds withSiteFuture = probeMulti(
+                    augmented, ctx.steadyBudget, ctx.futureCoverage, ctx.futureClaimed);
                 futureSurplus = std::max<MilliFunds>(0, withSiteFuture - ctx.baselineFuture);
                 growthFutureSurplus = ctx.growthBudget > ctx.steadyBudget
-                    ? std::max<MilliFunds>(0, evaluateSitesMultiWavePerWaveSurplus(
-                          m, augmented, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
-                          remainingSurplusShare(siteShare, localUsed), &localUsed) - ctx.baselineGrowth)
+                    ? std::max<MilliFunds>(0, probeMulti(
+                          augmented, ctx.growthBudget, ctx.futureCoverage, ctx.futureClaimed) - ctx.baselineGrowth)
                     : futureSurplus;
             }
         }
@@ -6442,12 +6452,8 @@ namespace Coordinator
                     altSites = ctx.ownSites;
                     altSites.push_back(si);
                 }
-                const MilliFunds ownBank = evaluateSitesSurplusWith(
-                    m, ctx.ownSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed,
-                    remainingSurplusShare(siteShare, localUsed), &localUsed);
-                const MilliFunds altBank = evaluateSitesSurplusWith(
-                    m, altSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed,
-                    remainingSurplusShare(siteShare, localUsed), &localUsed);
+                const MilliFunds ownBank = probeSingle(ctx.ownSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed);
+                const MilliFunds altBank = probeSingle(altSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed);
                 const MilliFunds bankDelta = isOwnSite
                     ? std::max<MilliFunds>(0, ownBank - altBank)
                     : std::max<MilliFunds>(0, altBank - ownBank);
@@ -6670,8 +6676,11 @@ namespace Coordinator
         {
             const std::int64_t availPool = currentAvailPool();
             siteWorkShares.resize(siteCount, 0);
-            for (std::size_t si = 0; si < siteCount; ++si)
-                siteWorkShares[si] = std::max<std::int64_t>(1, deterministicTaskWorkShare(availPool, si, siteCount));
+            if (availPool > 0)
+            {
+                for (std::size_t si = 0; si < siteCount; ++si)
+                    siteWorkShares[si] = deterministicTaskWorkShare(availPool, si, siteCount);
+            }
         }
 
         const UnifiedProductionInternalAccess::SiteCaptureSurplusContext surplusCtx{

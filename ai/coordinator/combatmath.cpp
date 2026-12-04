@@ -1,4 +1,5 @@
 #include "ai/coordinator/combatmath.h"
+#include "ai/coordinator/economicledger.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,22 +82,17 @@ namespace Coordinator
                         0.0);
     }
 
-    // Unit::getUnitValue values a living unit at whole-fund cost * real HP / 10, truncating to funds.
+    // Keep continuous HP valuations aligned with ReplacementCostPolicy sub-fund MilliFunds rounding.
     MilliFunds liveCombatCapital(MilliFunds cost, double hp)
     {
-        if (hp <= 0 || cost <= 0)
+        if (hp <= 0.0 || cost <= 0)
         {
             return 0;
         }
-        constexpr MilliFunds scale = MILLI_FUNDS_PER_FUND;
-        if (cost % scale == 0 && cost / scale <= std::numeric_limits<int>::max())
-        {
-            return static_cast<MilliFunds>((cost / scale) * hp / UNIT_HP_STEPS) * scale;
-        }
-        // Synthetic/fixed-point prices may exceed engine prices; split to preserve truncation without overflow.
         const auto hundredths = std::clamp<MilliFunds>(std::llround(hp * HP_HUNDREDTHS_SCALE),
                                                        0, UNIT_HP_STEPS * HP_HUNDREDTHS_SCALE);
-        constexpr MilliFunds denominator = scale * UNIT_HP_STEPS * HP_HUNDREDTHS_SCALE;
-        return ((cost / denominator) * hundredths + (cost % denominator) * hundredths / denominator) * scale;
+        constexpr std::int64_t denominator = UNIT_HP_STEPS * HP_HUNDREDTHS_SCALE;
+        return divideRoundHalfAwayFromZero128(
+            static_cast<__int128>(cost) * static_cast<__int128>(hundredths), denominator);
     }
 }

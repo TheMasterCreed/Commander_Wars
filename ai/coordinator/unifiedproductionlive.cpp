@@ -795,9 +795,7 @@ namespace Coordinator
         ProfTimer timer{!profilePath.isEmpty()};
         double plS1 = 0.0, plS2 = 0.0, plS3Prep = 0.0, plS3Em0 = 0.0, plS3Em1 = 0.0, plS3Blk = 0.0;
         double plS45 = 0.0, plS6 = 0.0, plS7 = 0.0, plS8 = 0.0, plPre = 0.0;
-#ifndef COW_COORDINATED_REFINEMENT_TESTING
         Q_ASSERT(workLeft != nullptr);
-#endif
 
         ProductionModelInput input;
         input.width = knowledge.width();

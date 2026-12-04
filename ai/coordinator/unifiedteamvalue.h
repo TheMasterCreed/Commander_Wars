@@ -1093,6 +1093,7 @@ namespace Coordinator
             const ReplyPassEvaluation & eval, std::span<const int> vacateKills,
             std::span<const int> deterredShooters) const;
         int deployTurnsFromFactory(int ki, TilePoint tile) const;
+        int deployTurnsFromFactories(int ki, TilePoint tile, std::span<const TilePoint> factories, int horizon) const;
 
         UnifiedTeamScore evaluateCore(std::span<const int> choices, const UnifiedTeamScore * pruneFloor,
                                       ReplyPassEvaluation * economicOut,
