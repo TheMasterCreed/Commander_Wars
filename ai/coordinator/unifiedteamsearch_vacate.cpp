@@ -336,26 +336,88 @@ namespace Coordinator
             return false;
         }
 
+        struct CoupledLockOption
+        {
+            int choice;
+            std::size_t destinationId;
+        };
+
+        struct CoupledComponentLocks
+        {
+            std::vector<std::vector<CoupledLockOption>> optionsByIndex;
+            std::vector<std::size_t> lastIndexByDestination;
+            std::vector<std::size_t> distinctSuffixDestinations;
+            std::vector<std::uint8_t> claimedDestinations;
+            std::vector<std::size_t> lockedDestinations;
+            std::vector<std::pair<int, int>> lockedMoves;
+
+            CoupledComponentLocks(const UnifiedSearchContext & ctx,
+                                  std::span<const int> component,
+                                  const std::vector<std::vector<int>> & regimeOpts)
+                : optionsByIndex(component.size()), distinctSuffixDestinations(component.size() + 1)
+            {
+                // Intern complete tile coordinates so equality is identical even for off-grid tiles.
+                std::map<std::pair<std::int32_t, std::int32_t>, std::size_t> destinationIds;
+                for (std::size_t end = component.size(); end > 0; --end)
+                {
+                    const std::size_t idx = end - 1;
+                    const auto slot = static_cast<std::size_t>(component[idx]);
+                    const auto & actor = ctx.problem.actors()[slot];
+                    auto & options = optionsByIndex[idx];
+                    options.reserve(regimeOpts[slot].size());
+                    for (const int choice : regimeOpts[slot])
+                    {
+                        const TilePoint tile = actor.candidates[static_cast<std::size_t>(choice)].destination;
+                        const auto [it, inserted] = destinationIds.try_emplace({tile.x, tile.y}, destinationIds.size());
+                        if (inserted)
+                            lastIndexByDestination.push_back(idx);
+                        options.push_back({choice, it->second});
+                    }
+                    distinctSuffixDestinations[idx] = destinationIds.size();
+                }
+                claimedDestinations.resize(destinationIds.size());
+                lockedDestinations.reserve(component.size());
+                lockedMoves.reserve(component.size());
+            }
+
+            bool canReachCoupledSize(std::size_t idx) const
+            {
+                if (lockedMoves.size() > COUPLED_PAIR_MIN_SIZE ||
+                    distinctSuffixDestinations[idx] > COUPLED_PAIR_MIN_SIZE)
+                {
+                    return true;
+                }
+                // Each additional lock needs a distinct tile. Only subtract existing
+                // claims that still occur among the remaining options.
+                auto freeDestinations = distinctSuffixDestinations[idx];
+                for (const auto destination : lockedDestinations)
+                {
+                    if (lastIndexByDestination[destination] >= idx)
+                        --freeDestinations;
+                }
+                return lockedMoves.size() + freeDestinations > COUPLED_PAIR_MIN_SIZE;
+            }
+        };
+
         void searchCoupledComponentTrials(
             UnifiedSearchContext & ctx,
-            const std::vector<int> & component,
-            const std::vector<std::vector<int>> & regimeOpts,
+            std::span<const int> component,
             std::size_t idx,
-            std::vector<TilePoint> & usedCompDests,
-            std::vector<std::pair<int, int>> & lockedComp,
+            CoupledComponentLocks & locks,
             std::unordered_set<std::vector<int>, TeamVectorHash> & seenComp,
             std::vector<std::vector<int>> & batchTrials,
             bool & compWon)
         {
             if (compWon || ctx.work < ctx.replayTariff ||
-                lockedComp.size() + (component.size() - idx) <= COUPLED_PAIR_MIN_SIZE)
+                locks.lockedMoves.size() + (component.size() - idx) <= COUPLED_PAIR_MIN_SIZE ||
+                !locks.canReachCoupledSize(idx))
             {
                 return;
             }
             if (idx == component.size())
             {
                 std::vector<int> resolvedTeam;
-                if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, lockedComp, resolvedTeam) &&
+                if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, locks.lockedMoves, resolvedTeam) &&
                     (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(resolvedTeam)) &&
                     seenComp.insert(resolvedTeam).second)
                 {
@@ -368,27 +430,23 @@ namespace Coordinator
                 }
                 return;
             }
-            const int s = component[idx];
-            searchCoupledComponentTrials(ctx, component, regimeOpts, idx + 1, usedCompDests,
-                                         lockedComp, seenComp, batchTrials, compWon);
+            const int slot = component[idx];
+            searchCoupledComponentTrials(ctx, component, idx + 1, locks, seenComp, batchTrials, compWon);
             if (compWon || ctx.work < ctx.replayTariff)
             {
                 return;
             }
-            const auto & act = ctx.problem.actors()[static_cast<std::size_t>(s)];
-            for (const int opt : regimeOpts[static_cast<std::size_t>(s)])
+            for (const auto & [choice, destination] : locks.optionsByIndex[idx])
             {
-                const TilePoint d = act.candidates[static_cast<std::size_t>(opt)].destination;
-                if (tileInVec(usedCompDests, d))
-                {
+                if (locks.claimedDestinations[destination])
                     continue;
-                }
-                usedCompDests.push_back(d);
-                lockedComp.emplace_back(s, opt);
-                searchCoupledComponentTrials(ctx, component, regimeOpts, idx + 1, usedCompDests,
-                                             lockedComp, seenComp, batchTrials, compWon);
-                lockedComp.pop_back();
-                usedCompDests.pop_back();
+                locks.claimedDestinations[destination] = 1;
+                locks.lockedDestinations.push_back(destination);
+                locks.lockedMoves.emplace_back(slot, choice);
+                searchCoupledComponentTrials(ctx, component, idx + 1, locks, seenComp, batchTrials, compWon);
+                locks.lockedMoves.pop_back();
+                locks.lockedDestinations.pop_back();
+                locks.claimedDestinations[destination] = 0;
                 if (compWon || ctx.work < ctx.replayTariff)
                 {
                     return;
@@ -2467,13 +2525,11 @@ namespace Coordinator
                 {
                     continue;
                 }
-                std::vector<std::pair<int, int>> lockedComp;
+                CoupledComponentLocks locks(*this, component, regimeOpts);
                 std::vector<std::vector<int>> batchTrials;
                 std::unordered_set<std::vector<int>, TeamVectorHash> seenComp;
                 bool compWon = false;
-                std::vector<TilePoint> usedCompDests;
-                searchCoupledComponentTrials(*this, component, regimeOpts, 0, usedCompDests,
-                                             lockedComp, seenComp, batchTrials, compWon);
+                searchCoupledComponentTrials(*this, component, 0, locks, seenComp, batchTrials, compWon);
                 if (!compWon && runBatchFirstImprovement(batchTrials))
                 {
                     compWon = true;
