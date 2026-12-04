@@ -763,9 +763,30 @@ namespace Coordinator
             return std::min(arcNet, uncoveredNet);
         }
 
+        static MilliFunds solveSideFlow(
+            std::size_t leftCount, std::size_t rightCount, std::vector<TeamValueDetail::BipartiteFlowArc> arcs,
+            TeamValueDetail::BipartiteFlowScratch & scratch, UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo)
+        {
+            if (memo != nullptr && memo->total.has_value() && scratch.leftProfit.size() == leftCount &&
+                scratch.rightProfit.size() == rightCount && memo->arcs == arcs)
+            {
+                return *memo->total;
+            }
+            if (memo != nullptr)
+                memo->total.reset();
+            const MilliFunds total = TeamValueDetail::solveMaxWeightBipartiteFlowWithScratch(
+                leftCount, rightCount, arcs, scratch);
+            if (memo != nullptr)
+            {
+                memo->arcs = std::move(arcs);
+                memo->total = total;
+            }
+            return total;
+        }
+
         static MilliFunds buildSideFlow(
             const UnifiedTeamEvaluator & self,
-            int horizon,
+            UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo, int horizon,
             std::span<const FwdUnitEntry> shooters,
             std::span<const FwdUnitEntry> defenders,
             std::span<const std::int32_t> attMinStrikeTurn,
@@ -1043,9 +1064,8 @@ namespace Coordinator
             }
 
             TeamValueDetail::BipartiteFlowScratch localScratch;
-            auto & scratch = self.m_fast ? self.m_fast->bipartiteScratch : localScratch;
-            const MilliFunds flowTotal = TeamValueDetail::solveMaxWeightBipartiteFlowWithScratch(
-                totalLeft, dCount, flowArcs, scratch);
+            auto & scratch = memo != nullptr ? memo->scratch : localScratch;
+            const MilliFunds flowTotal = solveSideFlow(totalLeft, dCount, std::move(flowArcs), scratch, memo);
             rightProfitOut = scratch.rightProfit;
             rightUsedOut = scratch.rightUsedFlow;
             leftProfitOut.assign(scratch.leftProfit.begin(), scratch.leftProfit.begin() + static_cast<std::ptrdiff_t>(sCount));
@@ -1445,7 +1465,8 @@ namespace Coordinator
         std::vector<std::int32_t> oppCausalTurn;
         std::vector<double> oppCausalPostHp;
         const MilliFunds dOurs = ForwardCombatHelper::buildSideFlow(
-            *this, horizon, ours, opps, {}, {}, {}, occOppGen, occOppGenGrid, occOppKiGrid,
+            *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, ours, opps, {}, {}, {},
+            occOppGen, occOppGenGrid, occOppKiGrid,
             ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
             t1HitOnOpp, oppCausalTurn, oppCausalPostHp);
 
@@ -1467,7 +1488,7 @@ namespace Coordinator
         std::vector<std::int32_t> dummyOurCausalT;
         std::vector<double> dummyOurPostHp;
         const MilliFunds dOpps = ForwardCombatHelper::buildSideFlow(
-            *this, horizon, opps, ours, oppCausalTurn, oppCausalPostHp, oppRemFlow,
+            *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, opps, ours, oppCausalTurn, oppCausalPostHp, oppRemFlow,
             occOurGen, occOurGenGrid, occOurKiGrid,
             oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
             t1HitOnOur, dummyOurCausalT, dummyOurPostHp);

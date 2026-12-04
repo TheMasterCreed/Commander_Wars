@@ -269,6 +269,7 @@ namespace Coordinator
             std::size_t right{0};
             std::int64_t cap{0};
             MilliFunds unitProfitFull{0};
+            friend bool operator==(const BipartiteFlowArc &, const BipartiteFlowArc &) = default;
         };
 
         struct BipartiteFlowScratch
@@ -1308,7 +1309,14 @@ namespace Coordinator
             std::shared_ptr<OccReachState> enemyReach;
             std::shared_ptr<TransportMemoState> transportMemo;
             std::shared_ptr<StockMemoState> stockMemo;
-            TeamValueDetail::BipartiteFlowScratch bipartiteScratch;
+            struct ForwardFlowMemo
+            {
+                TeamValueDetail::BipartiteFlowScratch scratch;
+                std::vector<TeamValueDetail::BipartiteFlowArc> arcs;
+                std::optional<MilliFunds> total;
+            };
+            ForwardFlowMemo openingFlow;
+            ForwardFlowMemo replyFlow;
             struct OpenSiteCacheKey
             {
                 std::uint64_t openMask{0};
