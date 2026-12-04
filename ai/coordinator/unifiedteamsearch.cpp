@@ -1,5 +1,10 @@
 #include "ai/coordinator/unifiedteamsearch_internal.h"
 
+#include <QByteArray>
+#include <QDebug>
+#include <QElapsedTimer>
+#include <QFile>
+
 namespace Coordinator
 {
     namespace
@@ -3049,7 +3054,46 @@ namespace Coordinator
             startingTeam, stockProposed, replayTariff, work, evaluator,
             std::move(allowedByPrior), out);
 
-        ctx.initializeBaselineAndSeeds();
+        QFile profile(qEnvironmentVariable("COW_UNIFIED_SEARCH_PROFILE"));
+        const auto reportProfileError = [&] {
+            qWarning().noquote() << "Unified search profile" << profile.fileName() << profile.errorString();
+        };
+        if (!profile.fileName().isEmpty() && !profile.open(QIODevice::WriteOnly | QIODevice::Append))
+        {
+            reportProfileError();
+        }
+        const auto writeProfile = [&](const QByteArray & line) {
+            if (profile.write(line) != line.size() || !profile.flush())
+            {
+                reportProfileError();
+                profile.close();
+            }
+        };
+        if (profile.isOpen())
+        {
+            writeProfile("search_start actors=" + QByteArray::number(problem.actors().size()) + '\n');
+        }
+        const auto profilePass = [&](const char * name, auto && run) {
+            if (!profile.isOpen())
+            {
+                run();
+                return;
+            }
+            const auto beforeWork = work;
+            const int beforeEvals = evaluator.evalCount();
+            const int beforePruned = evaluator.prunedCount();
+            QElapsedTimer timer;
+            timer.start();
+            run();
+            const double ms = timer.nsecsElapsed() / 1'000'000.0;
+            writeProfile(QByteArray(name) + " ms=" + QByteArray::number(ms, 'f', 3) +
+                         " evals=" + QByteArray::number(evaluator.evalCount() - beforeEvals) +
+                         " pruned=" + QByteArray::number(evaluator.prunedCount() - beforePruned) +
+                         " work_before=" + QByteArray::number(beforeWork) +
+                         " work_after=" + QByteArray::number(work) + '\n');
+        };
+
+        profilePass("seeds", [&] { ctx.initializeBaselineAndSeeds(); });
         if (!out.bestScore.valid)
         {
             out.evals = evaluator.evalCount();
@@ -3057,28 +3101,32 @@ namespace Coordinator
             return out;
         }
 
-        ctx.runCoordinateDescent(true);
-        ctx.runUnownedPropertyBlockerVacatePass();
-        if (ctx.runGeneralVacateAndCyclePass() > 0 && work >= replayTariff)
-        {
-            ctx.runCoordinateDescent(false);
-        }
-        ctx.runEnemyFactoryRefillPass();
-        ctx.runTransportChainPass();
-        ctx.runEmbarkVacateDockPass();
-        ctx.runOpenCaptureHelperPass();
-        ctx.runE0RetreatAndPlugSwapPass();
-        if (out.pairImprovements == 0 && work >= replayTariff)
-        {
-            if (ctx.runCoupledComponentEscapePass() > 0 && work >= replayTariff)
+        profilePass("descent", [&] { ctx.runCoordinateDescent(true); });
+        profilePass("unowned_property_vacate", [&] { ctx.runUnownedPropertyBlockerVacatePass(); });
+        profilePass("general_vacate_with_followup_descent", [&] {
+            if (ctx.runGeneralVacateAndCyclePass() > 0 && work >= replayTariff)
             {
                 ctx.runCoordinateDescent(false);
             }
+        });
+        profilePass("enemy_factory_refill", [&] { ctx.runEnemyFactoryRefillPass(); });
+        profilePass("transport_chain", [&] { ctx.runTransportChainPass(); });
+        profilePass("embark_vacate_dock", [&] { ctx.runEmbarkVacateDockPass(); });
+        profilePass("capture_helper", [&] { ctx.runOpenCaptureHelperPass(); });
+        profilePass("retreat_and_plug_swap", [&] { ctx.runE0RetreatAndPlugSwapPass(); });
+        if (out.pairImprovements == 0 && work >= replayTariff)
+        {
+            profilePass("coupled_component_escape_with_followup_descent", [&] {
+                if (ctx.runCoupledComponentEscapePass() > 0 && work >= replayTariff)
+                {
+                    ctx.runCoordinateDescent(false);
+                }
+            });
         }
-        ctx.runFireHandoffPass();
-        ctx.runFocusFireWavePass();
-        ctx.runWallbreakPass();
-        ctx.runPostPairConvergenceAndPolish();
+        profilePass("fire_handoff", [&] { ctx.runFireHandoffPass(); });
+        profilePass("focus_fire_wave", [&] { ctx.runFocusFireWavePass(); });
+        profilePass("wallbreak", [&] { ctx.runWallbreakPass(); });
+        profilePass("post_pair_convergence_and_polish", [&] { ctx.runPostPairConvergenceAndPolish(); });
 
         out.evals = evaluator.evalCount();
         out.pruned = evaluator.prunedCount();
