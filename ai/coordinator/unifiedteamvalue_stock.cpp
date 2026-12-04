@@ -3811,28 +3811,29 @@ namespace Coordinator
             }
             const int hpRounded = std::clamp(static_cast<int>(std::ceil(hpAfter)), 1, UNIT_HP_STEPS);
             const int billedSteps = std::min(static_cast<int>(chosenSteps), UNIT_HP_STEPS - hpRounded);
-            if (billedSteps <= 0)
-                continue;
             const double newHp = std::min(UNIFIED_HP_STEPS_DOUBLE, static_cast<double>(hpRounded + billedSteps));
             const double hpHealed = std::max(0.0, newHp - hpAfter);
             const MilliFunds capitalRestored = combatCapitalLoss(cost, hpAfter + hpHealed, hpAfter);
-            const MilliFunds repairCost = static_cast<MilliFunds>(std::llround(
-                (static_cast<double>(cost) * static_cast<double>(billedSteps) * pawn.repairCostModifier) /
-                UNIFIED_HP_STEPS_DOUBLE));
-            int tReplace = turnsToRepair;
-            if (bestPadTile != INVALID_TILE)
+            MilliFunds repairCost = 0;
+            if (billedSteps > 0)
             {
-                tReplace += deployTurnsFromFactories(static_cast<int>(ki), bestPadTile, effH - turnsToRepair);
+                repairCost = static_cast<MilliFunds>(std::llround(
+                    (static_cast<double>(cost) * static_cast<double>(billedSteps) * pawn.repairCostModifier) /
+                    UNIFIED_HP_STEPS_DOUBLE));
             }
-            const MilliFunds disc =
-                (capitalRestored * static_cast<MilliFunds>(effH - turnsToRepair) -
-                 repairCost * static_cast<MilliFunds>(effH - tReplace)) /
-                horizon;
+            const int repairedTurns = effH - turnsToRepair;
+            const int deploymentTurnsSaved = deployTurnsFromFactories(static_cast<int>(ki), bestPadTile, repairedTurns);
+            // Restoration and its cash bill both occur on the repair dawn. Losing the unit
+            // later shortens its capital lifetime, while the funds already spent stay spent.
+            const __int128 capitalTime = static_cast<__int128>(capitalRestored) * repairedTurns;
+            const __int128 cashTime = static_cast<__int128>(repairCost) * (horizon - turnsToRepair);
+            // Restore the same embodied deployment value that lost HP debits above, at the repair pad.
+            const __int128 deploymentTime = static_cast<__int128>(capitalRestored) * deploymentTurnsSaved;
             const MilliFunds liveCap = combatCapitalLoss(cost, hpAfter, 0.0);
-            const MilliFunds offlineCost = (liveCap * turnsToRepair) / horizon;
-            const MilliFunds netRepair = disc - offlineCost;
-            if (netRepair > 0)
-                checkedAdd(total, netRepair);
+            const __int128 offlineCost = (static_cast<__int128>(liveCap) * turnsToRepair) / horizon;
+            const __int128 netRepair = (capitalTime - cashTime + deploymentTime) / horizon - offlineCost;
+            if (netRepair > 0 && netRepair <= std::numeric_limits<MilliFunds>::max())
+                checkedAdd(total, static_cast<MilliFunds>(netRepair));
         }
 
         // Price explicit ally heal service actions (Black Boat repair, zero fabricated non-doomed refill pricing).
