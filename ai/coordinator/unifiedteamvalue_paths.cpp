@@ -477,14 +477,52 @@ namespace Coordinator
     {
         if (workLeft != nullptr && *workLeft <= 0)
             return {};
-        std::vector<std::int32_t> turnsOut(m_cellCount, UNIFIED_UNREACHABLE_COST);
         if (effGrid < 0 || effGrid >= static_cast<int>(m_local.grids.size()) || movePoints <= 0 ||
             m_local.width <= 0 || m_local.height <= 0 || sources.empty())
-            return turnsOut;
+            return std::vector<std::int32_t>(m_cellCount, UNIFIED_UNREACHABLE_COST);
         const auto & grid = m_local.grids[static_cast<std::size_t>(effGrid)];
         const int w = m_local.width;
         const int h = m_local.height;
         const std::int32_t mp = movePoints;
+        const auto uniformCost = grid.uniformStepCost();
+        if (uniformCost > 0 && uniformCost <= mp && grid.width() == w && grid.height() == h &&
+            m_cellCount <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) &&
+            (workLeft == nullptr || static_cast<std::uint64_t>(*workLeft) >= m_cellCount))
+        {
+            auto states = computeUniformForwardSteps(grid, sources);
+            const std::int32_t stepsPerTurn = mp / uniformCost;
+            std::int64_t reached = 0;
+            for (auto & state : states)
+            {
+                if (state == std::numeric_limits<std::int32_t>::max())
+                {
+                    state = UNIFIED_UNREACHABLE_COST;
+                    continue;
+                }
+                if (state == 0)
+                {
+                    ++reached;
+                    continue;
+                }
+                // Consume whole movement batches before the final entered tile.
+                const auto precedingSteps = state - 1;
+                const std::int64_t encoded = static_cast<std::int64_t>(precedingSteps / stepsPerTurn) * mp +
+                    static_cast<std::int64_t>(precedingSteps % stepsPerTurn + 1) * uniformCost;
+                if (encoded < std::numeric_limits<std::int32_t>::max())
+                {
+                    state = static_cast<std::int32_t>(encoded);
+                    ++reached;
+                }
+                else
+                {
+                    state = UNIFIED_UNREACHABLE_COST;
+                }
+            }
+            if (workLeft != nullptr)
+                *workLeft -= reached;
+            return states;
+        }
+        std::vector<std::int32_t> turnsOut(m_cellCount, UNIFIED_UNREACHABLE_COST);
         std::vector<std::int32_t> bestState(m_cellCount, std::numeric_limits<std::int32_t>::max());
 
         // Dial buckets of stride (2 * mp + 1) preserve exact monotonic turn-quantized state in O(V + E).

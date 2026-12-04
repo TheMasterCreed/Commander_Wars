@@ -450,6 +450,33 @@ namespace Coordinator
         return steps;
     }
 
+    std::vector<std::int32_t> computeUniformForwardSteps(const MobilityCostGrid & grid,
+                                                        std::span<const TilePoint> sources)
+    {
+        if (sources.size() == 1)
+            return computeUniformForwardSteps(grid, sources.front());
+        const auto width = grid.width();
+        std::vector<std::int32_t> steps(static_cast<std::size_t>(width) * static_cast<std::size_t>(grid.height()),
+                                        std::numeric_limits<std::int32_t>::max());
+        std::vector<std::int32_t> seeds;
+        seeds.reserve(sources.size());
+        for (const TilePoint source : sources)
+        {
+            if (!grid.onGrid(source.x, source.y))
+                continue;
+            const auto index = source.y * width + source.x;
+            auto & distance = steps[static_cast<std::size_t>(index)];
+            if (distance != 0)
+            {
+                distance = 0;
+                seeds.push_back(index);
+            }
+        }
+        if (!seeds.empty())
+            runUniformGridDistances<false>(grid, 1, steps, seeds);
+        return steps;
+    }
+
     std::vector<std::int32_t> computeUniformReverseSteps(const MobilityCostGrid & grid, std::span<const TilePoint> targets,
                                                         std::int32_t minRange, std::int32_t maxRange)
     {

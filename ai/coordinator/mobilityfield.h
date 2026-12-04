@@ -191,6 +191,8 @@ namespace Coordinator
 
     // Hop-count helpers require a positive uniformStepCost() on the input grid.
     std::vector<std::int32_t> computeUniformForwardSteps(const MobilityCostGrid & grid, TilePoint origin);
+    std::vector<std::int32_t> computeUniformForwardSteps(const MobilityCostGrid & grid,
+                                                        std::span<const TilePoint> sources);
     std::vector<std::int32_t> computeUniformReverseSteps(const MobilityCostGrid & grid, std::span<const TilePoint> targets,
                                                         std::int32_t minRange, std::int32_t maxRange);
 
