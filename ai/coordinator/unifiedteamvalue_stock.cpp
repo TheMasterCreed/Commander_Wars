@@ -1039,15 +1039,8 @@ namespace Coordinator
                             if (sTile == ep.tile && eTurn < minEnemySiloTurn)
                                 minEnemySiloTurn = eTurn;
                         }
-                        if (minEnemySiloTurn < baseHorizon)
-                        {
-                            if (arrivalTurn < minEnemySiloTurn)
-                                checkedAdd(val, (liveSiloValue * 2 * (h - arrivalTurn)) / h);
-                        }
-                        else
-                        {
+                        if (arrivalTurn < minEnemySiloTurn)
                             checkedAdd(val, (liveSiloValue * (h - arrivalTurn)) / h);
-                        }
                     }
                     else
                     {
@@ -1056,10 +1049,17 @@ namespace Coordinator
                 }
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid() && ep.isFromProductionModel)
                 {
-                    const MilliFunds prod = self.m_productionModel->siteCaptureProductionSurplus(ep.tile, arrivalTurn, h);
+                    const MilliFunds prod = self.m_productionModel->siteCaptureProductionSurplus(ep.tile, arrivalTurn, h, TeamSide::Own);
                     if (prod > 0)
                         checkedAdd(val, prod);
-                    const MilliFunds cb = self.m_productionModel->combatBonusCaptureValue(ep.tile, arrivalTurn, h, false, true);
+                    if (ep.owner == OwnerSign::Enemy)
+                    {
+                        const MilliFunds eLoss = self.m_productionModel->enemySiteProductionLoss(ep.tile, arrivalTurn, h);
+                        if (eLoss > 0)
+                            checkedAdd(val, eLoss);
+                    }
+                    const MilliFunds cb = self.m_productionModel->combatBonusCaptureValue(
+                        ep.tile, arrivalTurn, h, false, !ep.isHq && !ep.isSilo);
                     if (cb > 0)
                         checkedAdd(val, cb);
                 }
@@ -1068,16 +1068,36 @@ namespace Coordinator
             {
                 if (ep.enemyHqStrategicBonus > 0)
                     checkedAdd(val, (ep.enemyHqStrategicBonus * (h - arrivalTurn)) / h);
-                if (ep.isSilo && !ep.isFromProductionModel && ep.enemySiloBonus > 0)
-                    checkedAdd(val, (ep.enemySiloBonus * (h - arrivalTurn)) / h);
+                if (ep.isSilo && !ep.isFromProductionModel)
+                {
+                    const MilliFunds siloVal = liveSiloValue > 0 ? liveSiloValue : ep.enemySiloBonus;
+                    if (siloVal > 0)
+                        checkedAdd(val, (siloVal * (h - arrivalTurn)) / h);
+                }
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid() && ep.isFromProductionModel)
                 {
-                    const MilliFunds cb = self.m_productionModel->combatBonusCaptureValue(ep.tile, arrivalTurn, h, true, true);
-                    if (cb > 0)
-                        checkedAdd(val, cb);
-                    const MilliFunds denial = self.m_productionModel->enemyCaptureInterruptStrategicValue(ep.tile, 0, arrivalTurn, h);
-                    if (denial > 0)
-                        checkedAdd(val, denial);
+                    if (ep.owner == OwnerSign::Ours)
+                    {
+                        const MilliFunds ownLoss = self.m_productionModel->ownStrategicCaptureLoss(
+                            ep.tile, arrivalTurn, h, !ep.isHq || ep.enemyHqStrategicBonus <= 0);
+                        if (ownLoss > 0)
+                            checkedAdd(val, ownLoss);
+                        const MilliFunds eGain = self.m_productionModel->siteCaptureProductionSurplus(
+                            ep.tile, arrivalTurn, h, TeamSide::Enemy);
+                        if (eGain > 0)
+                            checkedAdd(val, eGain);
+                    }
+                    else
+                    {
+                        const MilliFunds eGain = self.m_productionModel->siteCaptureProductionSurplus(
+                            ep.tile, arrivalTurn, h, TeamSide::Enemy);
+                        if (eGain > 0)
+                            checkedAdd(val, eGain);
+                        const MilliFunds cb = self.m_productionModel->combatBonusCaptureValue(
+                            ep.tile, arrivalTurn, h, true, !ep.isHq && !ep.isSilo);
+                        if (cb > 0)
+                            checkedAdd(val, cb);
+                    }
                 }
             }
             return val;
@@ -1522,6 +1542,10 @@ namespace Coordinator
                     checkedAdd(denialVal, deniedIncome);
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid())
                 {
+                    const MilliFunds deniedProd =
+                        self.m_productionModel->siteCaptureProductionSurplus(cn.tile, eEta, hDelay, TeamSide::Enemy);
+                    if (deniedProd > 0)
+                        checkedAdd(denialVal, deniedProd);
                     const MilliFunds deniedBonus =
                         self.m_productionModel->combatBonusCaptureValue(cn.tile, eEta, hDelay, true, false);
                     if (deniedBonus > 0)
@@ -2293,7 +2317,12 @@ namespace Coordinator
         std::span<const int> deterredShooters)
     {
         if (!m_static)
+        {
+            m_lastStockCommitments.clear();
+            m_lastStockStratTurnByTile.clear();
+            m_lastStockWitnessTurnByNode.clear();
             return 0;
+        }
         const PostReplyBoardState state =
             (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
             ? m_fast->postReplyState
@@ -2301,9 +2330,14 @@ namespace Coordinator
 
         if (!m_stockContext.valid() || m_stockContext.nodeCount() == 0)
         {
+            m_lastStockCommitments.clear();
+            m_lastStockWitnessTurnByNode.clear();
+            std::vector<std::pair<TilePoint, std::int32_t>> matchedStratTurns;
             const std::int32_t hDelay = m_stockField.horizonTurns() > 0
                 ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-            MilliFunds noCtxVal = computeStrategicCaptureBonus(eval, {}, nullptr, vacateKills, deterredShooters);
+            MilliFunds noCtxVal = computeStrategicCaptureBonus(
+                eval, {}, nullptr, vacateKills, deterredShooters, {}, {}, &matchedStratTurns);
+            m_lastStockStratTurnByTile = std::move(matchedStratTurns);
             for (const auto & actor : eval.actors)
             {
                 const auto & mem = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
@@ -3410,20 +3444,36 @@ namespace Coordinator
         MilliFunds maxHqRisk = 0;
         MilliFunds nonHqRisk = 0;
         const std::vector<std::pair<TilePoint, int>> emptySilos;
-        std::vector<TilePoint> coveredStratTiles;
-        coveredStratTiles.reserve(m_static->evalStrategicProps.size());
+        std::vector<TilePoint> coveredHqTiles;
         for (const auto & ep : m_static->evalStrategicProps)
         {
-            if (ep.owner != OwnerSign::Ours)
+            if (ep.owner == OwnerSign::Enemy)
                 continue;
-            coveredStratTiles.push_back(ep.tile);
+            if (ep.owner == OwnerSign::Ours && ep.isHq)
+                coveredHqTiles.push_back(ep.tile);
             const int minFinish = StockHelper::computeEnemyCapperThreatFinish(
                 *this, state, friendlyDefs, enemyEscorts, enemyCappers,
                 occFriendlyGen, hasConcededMask, capPts, baseHorizon, ep.tile);
             if (minFinish >= baseHorizon)
                 continue;
+            if (ep.owner == OwnerSign::Neutral)
+            {
+                int ourBestTurn = baseHorizon;
+                for (const auto & [mtTile, mtTurn] : m_lastStockStratTurnByTile)
+                {
+                    if (mtTile == ep.tile && mtTurn < ourBestTurn)
+                        ourBestTurn = mtTurn;
+                }
+                for (std::size_t nIdx = 0; nIdx < m_lastStockWitnessTurnByNode.size(); ++nIdx)
+                {
+                    if (m_stockContext.nodeTile(nIdx) == ep.tile && m_lastStockWitnessTurnByNode[nIdx] < ourBestTurn)
+                        ourBestTurn = m_lastStockWitnessTurnByNode[nIdx];
+                }
+                if (ourBestTurn <= minFinish)
+                    continue;
+            }
             const MilliFunds risk = StockHelper::strategicPropNetAtTurn(
-                *this, ep, true, minFinish, baseHorizon, emptySilos, 0);
+                *this, ep, true, minFinish, baseHorizon, emptySilos, m_static->siloLaunchValueEnemy);
             if (ep.isHq)
                 maxHqRisk = std::max(maxHqRisk, risk);
             else
@@ -3431,7 +3481,7 @@ namespace Coordinator
         }
         for (const auto & ownProp : m_static->ownCapturableProperties)
         {
-            if (std::ranges::find(coveredStratTiles, ownProp.tile) != coveredStratTiles.end())
+            if (std::ranges::find(coveredHqTiles, ownProp.tile) != coveredHqTiles.end())
                 continue;
             const int minFinish = StockHelper::computeEnemyCapperThreatFinish(
                 *this, state, friendlyDefs, enemyEscorts, enemyCappers,

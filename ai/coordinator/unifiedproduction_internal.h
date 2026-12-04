@@ -1565,8 +1565,11 @@ namespace Coordinator
 
         struct EnemySurplusTable
         {
+            std::shared_ptr<const UnifiedProductionModel> mirroredModel;
             std::vector<MilliFunds> surplusByIdx;
             std::vector<MilliFunds> oneTimeByIdx;
+            std::vector<MilliFunds> ownLossByIdx;
+            std::vector<MilliFunds> ownLossOneTimeByIdx;
         };
 
         struct DynamicSnapshot

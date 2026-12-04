@@ -3,17 +3,21 @@
 #include "ai/coordinator/opentacticalrefinement.h"
 #include "ai/coordinator/propertystockfield.h"
 #include "ai/coordinator/replystockcontext.h"
+#include "ai/coordinator/townnativebindings.h"
 #include "ai/coordinator/unifiedproduction.h"
 #include <QString>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <tuple>
@@ -1141,8 +1145,44 @@ namespace Coordinator
                 int movePoints{1};
                 friend bool operator==(const StepProfile &, const StepProfile &) = default;
             };
+            struct IndirectSpan
+            {
+                int minR{0};
+                int maxR{-1};
+                std::size_t offset{0};
+            };
+            struct OwnFireCacheKey
+            {
+                int actor{0};
+                int fromX{0};
+                int fromY{0};
+                int target{0};
+                std::uint64_t actorHpBits{0};
+                std::uint64_t targetHpBits{0};
+                int targetAmmo0{0};
+                int targetAmmo1{0};
 
+                auto operator<=>(const OwnFireCacheKey &) const = default;
+            };
+            struct OwnFireCacheKeyHash
+            {
+                std::size_t operator()(const OwnFireCacheKey & k) const noexcept
+                {
+                    std::size_t h = hashCombine(0, static_cast<std::size_t>(k.actor));
+                    h = hashCombine(h, static_cast<std::size_t>(k.fromX));
+                    h = hashCombine(h, static_cast<std::size_t>(k.fromY));
+                    h = hashCombine(h, static_cast<std::size_t>(k.target));
+                    h = hashCombine(h, static_cast<std::size_t>(k.actorHpBits));
+                    h = hashCombine(h, static_cast<std::size_t>(k.targetHpBits));
+                    h = hashCombine(h, static_cast<std::size_t>(k.targetAmmo0));
+                    return hashCombine(h, static_cast<std::size_t>(k.targetAmmo1));
+                }
+            };
+
+            std::size_t unitCount{0};
             std::size_t cellCount{0};
+            int width{0};
+            int height{0};
             std::size_t flatGridCount{0};
             std::vector<int> gridMinStepCost;
             std::vector<int> gridMaxFiniteCost;
@@ -1157,6 +1197,48 @@ namespace Coordinator
             std::vector<double> envWeaponByAttackerTerrain;
             std::vector<int> terrainDefFlat;
             std::vector<std::uint8_t> enemyCoastTileMask;
+            std::shared_ptr<const TownDefenseGrid> defenseGrid;
+            std::vector<TerrainDefenseRule> flatDefense;
+            bool hasFlatDefense{false};
+            std::vector<std::int32_t> propIdxByCell;
+            std::size_t propCount{0};
+            std::vector<std::uint8_t> canRepairByUnitProp;
+            bool hasCanRepairTable{false};
+            std::vector<std::uint8_t> repairStepsByUnitProp;
+            bool hasRepairStepsTable{false};
+            std::vector<double> weaponRange1;
+            std::vector<std::uint8_t> weaponRange1Valid;
+            std::vector<std::array<double, 2>> weaponSlotsRange1;
+            std::vector<std::uint8_t> weaponSlotsRange1Valid;
+            std::vector<IndirectSpan> indirectSpans;
+            std::vector<double> weaponIndirect;
+            std::vector<std::uint8_t> weaponIndirectValid;
+            std::vector<std::array<double, 2>> weaponSlotsIndirect;
+            std::vector<std::uint8_t> weaponSlotsIndirectValid;
+            std::vector<std::pair<OwnFireCacheKey, OwnFireReport>> prewarmedOwnFire;
+            mutable std::shared_mutex ownFireMutex;
+            mutable std::unordered_map<OwnFireCacheKey, OwnFireReport, OwnFireCacheKeyHash> ownFireCache;
+
+            static OwnFireCacheKey makeOwnFireKey(int a, TilePoint from, int b, double actorHp,
+                                                  double targetHp, std::array<int, 2> targetAmmo) noexcept
+            {
+                return OwnFireCacheKey{
+                    a, from.x, from.y, b,
+                    std::bit_cast<std::uint64_t>(actorHp),
+                    std::bit_cast<std::uint64_t>(targetHp),
+                    targetAmmo[0], targetAmmo[1]};
+            }
+
+            bool tryDefense(int ki, TilePoint at, TerrainDefenseRule & out) const;
+            bool tryCanRepair(int ki, TilePoint tile, bool & out) const;
+            bool tryRepairSteps(int ki, TilePoint tile, std::int32_t & out) const;
+            bool tryWeapon(int a, int b, int dist, double & out) const;
+            bool tryWeaponSlots(int a, int b, int dist, std::array<double, 2> & out) const;
+            bool tryEnvWeapon(int ki, TilePoint tile, double & out) const;
+            bool tryOwnFire(int a, TilePoint from, int b, double actorHp,
+                            double targetHp, std::array<int, 2> targetAmmo, OwnFireReport & out) const;
+            void storeOwnFire(int a, TilePoint from, int b, double actorHp,
+                              double targetHp, std::array<int, 2> targetAmmo, const OwnFireReport & report) const;
         };
 
         struct OccReachState;
@@ -1211,6 +1293,23 @@ namespace Coordinator
             std::shared_ptr<TransportMemoState> transportMemo;
             std::shared_ptr<StockMemoState> stockMemo;
             TeamValueDetail::BipartiteFlowScratch bipartiteScratch;
+            struct OpenSiteCacheKey
+            {
+                std::uint64_t openMask{0};
+                MilliFunds spendable{0};
+                bool forEnemy{false};
+                friend bool operator==(const OpenSiteCacheKey &, const OpenSiteCacheKey &) = default;
+            };
+            struct OpenSiteCacheKeyHash
+            {
+                std::size_t operator()(const OpenSiteCacheKey & k) const noexcept
+                {
+                    const std::size_t h = hashCombine(
+                        static_cast<std::size_t>(k.openMask), static_cast<std::size_t>(k.spendable));
+                    return hashCombine(h, static_cast<std::size_t>(k.forEnemy ? 1U : 0U));
+                }
+            };
+            std::unordered_map<OpenSiteCacheKey, MilliFunds, OpenSiteCacheKeyHash> openSiteValueCache;
             PostReplyBoardState postReplyState;
 
             struct OvermatchState

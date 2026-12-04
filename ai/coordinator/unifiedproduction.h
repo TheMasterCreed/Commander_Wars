@@ -444,12 +444,12 @@ namespace Coordinator
 
         MilliFunds enemySiteBlockDenial(TilePoint enemySite) const;
 
-        // Exact strategic loss if an enemy captures our own Com Tower, Power Plant, Factory, Airport, or Port.
-        MilliFunds ownStrategicCaptureLoss(TilePoint ownTile, std::int32_t captureTurn, std::int32_t horizon) const;
+        MilliFunds ownStrategicCaptureLoss(TilePoint ownTile, std::int32_t captureTurn, std::int32_t horizon,
+                                           bool includeScalarLoss = true) const;
         MilliFunds ownStrategicCaptureLoss(TilePoint ownTile, std::int32_t horizon) const;
 
-        // Exact multi-wave marginal production loss from losing an owned Factory, Airport, or Port at captureTurn.
         MilliFunds ownSiteProductionLoss(TilePoint ownTile, std::int32_t captureTurn, std::int32_t horizon) const;
+        MilliFunds enemySiteProductionLoss(TilePoint enemyTile, std::int32_t captureTurn, std::int32_t horizon) const;
 
         // Exact strategic denial credit when interrupting an enemy capper on a Com Tower, Power Plant, or production site.
         MilliFunds enemyCaptureInterruptStrategicValue(TilePoint tile, std::int32_t baseTurn,
@@ -468,6 +468,11 @@ namespace Coordinator
         MilliFunds marginalOpenSitesValue(std::span<const TilePoint> openFriendlySites,
                                           MilliFunds spendableFunds,
                                           std::span<const std::int32_t> claimedTurnOverride = {}) const;
+
+        MilliFunds enemySpendableFunds() const;
+        MilliFunds enemyMarginalOpenSitesValue(std::span<const TilePoint> openEnemySites,
+                                               MilliFunds spendableFunds = -1) const;
+        void prewarmForParallelEval(bool includeMirroredEnemy = true) const;
 
         // Exact horizon utility of placing a free unit of templateIndex at siteTile (evaluated at its true replacementCost).
         MilliFunds zeroCostSpawnHorizonValue(TilePoint siteTile, int templateIndex) const;

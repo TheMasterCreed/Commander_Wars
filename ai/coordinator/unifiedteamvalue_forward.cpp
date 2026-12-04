@@ -1281,28 +1281,54 @@ namespace Coordinator
             }
         }
 
-        static void markSiteTile(
-            TilePoint pos, bool unitIsOurs,
-            std::span<const TilePoint> ownSites,
-            std::span<const TilePoint> oppSites,
-            std::vector<std::uint8_t> & occOwn,
-            std::vector<std::uint8_t> & blockedOpp)
+        static bool enemyUnitPinnedOnOwnFactoryAtE0End(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            std::size_t ki,
+            TilePoint pos)
         {
-            if (pos == INVALID_TILE)
-                return;
-            for (std::size_t i = 0; i < ownSites.size(); ++i)
+            const auto & up = self.m_local.units[ki];
+            if (up.movement <= 0 || state.firedInE0[ki] != 0)
+                return true;
+            if (self.m_local.grids.empty())
+                return false;
+            const int effGrid = self.effectiveGridId(UnifiedTeamEvaluator::pawnTravelGrid(up));
+            if (effGrid < 0)
+                return false;
+            const std::uint32_t oppGen = self.nextOccFriendlyGen();
+            const std::uint32_t pinnedSameGen = self.nextOccEnemyGen();
+            for (std::size_t oKi = 0; oKi < self.m_local.units.size(); ++oKi)
             {
-                if (ownSites[i] == pos)
-                    occOwn[i] = 1;
-            }
-            if (unitIsOurs)
-            {
-                for (std::size_t i = 0; i < oppSites.size(); ++i)
+                if (oKi == ki || state.aliveAfterReply[oKi] == 0)
+                    continue;
+                const auto & op = self.m_local.units[oKi];
+                if (!op.enemy && state.isLoadBundled[oKi] != 0)
+                    continue;
+                const TilePoint opPos = state.posAfterReply[oKi];
+                if (opPos.x < 0 || opPos.x >= self.m_local.width || opPos.y < 0 || opPos.y >= self.m_local.height)
+                    continue;
+                const std::size_t c = static_cast<std::size_t>(opPos.y) * static_cast<std::size_t>(self.m_local.width) +
+                    static_cast<std::size_t>(opPos.x);
+                if (!op.enemy)
                 {
-                    if (oppSites[i] == pos)
-                        blockedOpp[i] = 1;
+                    self.m_occFriendlyGen[c] = oppGen;
+                    self.m_occFriendlyKi[c] = static_cast<int>(oKi);
+                }
+                else if (op.movement <= 0 || state.firedInE0[oKi] != 0)
+                {
+                    self.m_occEnemyGen[c] = pinnedSameGen;
+                    self.m_occEnemyKi[c] = static_cast<int>(oKi);
                 }
             }
+            std::vector<TilePoint> escTiles;
+            collectDialReachableUnoccupied(
+                self.m_local.grids[static_cast<std::size_t>(effGrid)],
+                self.m_local.width, self.m_local.height,
+                pos, up.movement, up.ignoresCollision,
+                oppGen, self.m_occFriendlyGen,
+                pinnedSameGen, self.m_occEnemyGen,
+                std::max(1, self.gridMaxFiniteCost(effGrid)), escTiles);
+            return escTiles.empty();
         }
     };
 
@@ -1493,9 +1519,6 @@ namespace Coordinator
         if (m_productionModel == nullptr || !m_productionModel->valid() || !m_static)
             return 0;
         const auto & prodIn = m_productionModel->input();
-        const int prodH = prodIn.horizonTurns > 0 ? prodIn.horizonTurns : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-        const int stockH = m_stockField.horizonTurns() > 0
-            ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
 
         MilliFunds spentOnServices = 0;
         if (!forEnemy)
@@ -1515,73 +1538,78 @@ namespace Coordinator
         }
 
         const auto & ownSites = forEnemy ? m_static->enemyFactories : m_static->friendlyFactories;
-        const auto & oppSites = forEnemy ? m_static->friendlyFactories : m_static->enemyFactories;
+        if (ownSites.empty())
+            return 0;
+        const auto & siteIdxByCell = forEnemy ? m_static->enemyFactoryIdxByCell : m_static->friendlyFactoryIdxByCell;
         std::vector<std::uint8_t> occOwn(ownSites.size(), 0);
-        std::vector<std::uint8_t> blockedOpp(oppSites.size(), 0);
-        std::vector<MilliFunds> sacrificeCredit(oppSites.size(), 0);
 
         for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
         {
             const auto & up = m_local.units[ki];
-            const bool unitIsOurs = (up.enemy == forEnemy);
             if (!up.enemy && state.isLoadBundled[ki] != 0)
                 continue;
-            if (state.aliveAfterReply[ki] == 0)
+            const bool aliveAtBuild = forEnemy ? (state.aliveAfterReply[ki] != 0) : (state.aliveAfterOwn[ki] != 0);
+            if (!aliveAtBuild)
+                continue;
+            const TilePoint pos = forEnemy ? state.posAfterReply[ki] : state.posAfterOwn[ki];
+            if (pos.x < 0 || pos.x >= m_local.width || pos.y < 0 || pos.y >= m_local.height)
+                continue;
+            const std::size_t cell = static_cast<std::size_t>(pos.y) * static_cast<std::size_t>(m_local.width) +
+                static_cast<std::size_t>(pos.x);
+            if (cell < siteIdxByCell.size())
             {
-                if (!forEnemy && unitIsOurs && state.aliveAfterOwn[ki] != 0 && state.posAfterOwn[ki] != INVALID_TILE)
+                const std::int32_t sIdx = siteIdxByCell[cell];
+                if (sIdx >= 0 && static_cast<std::size_t>(sIdx) < occOwn.size())
                 {
-                    for (std::size_t oi = 0; oi < oppSites.size(); ++oi)
+                    if (!forEnemy || !up.enemy ||
+                        ForwardCombatHelper::enemyUnitPinnedOnOwnFactoryAtE0End(*this, state, ki, pos))
                     {
-                        if (oppSites[oi] != state.posAfterOwn[ki])
-                            continue;
-                        const MilliFunds rawDenial = m_productionModel->enemySiteBlockDenial(oppSites[oi]);
-                        const MilliFunds scaledDenial =
-                            scalePaybackToRelevanceHorizon((rawDenial * std::max(0, prodH - 1)) / std::max(1, prodH), stockH);
-                        sacrificeCredit[oi] = std::max(sacrificeCredit[oi], scaledDenial);
+                        occOwn[static_cast<std::size_t>(sIdx)] = 1;
                     }
                 }
-                continue;
             }
-            ForwardCombatHelper::markSiteTile(state.posAfterReply[ki], unitIsOurs, ownSites, oppSites, occOwn, blockedOpp);
         }
 
+        static constexpr std::size_t MAX_OPEN_SITE_MASK_BITS = 64;
+        std::uint64_t openMask = 0;
         std::vector<TilePoint> openOwnSites;
         openOwnSites.reserve(ownSites.size());
         for (std::size_t i = 0; i < ownSites.size(); ++i)
         {
             if (occOwn[i] == 0)
+            {
                 openOwnSites.push_back(ownSites[i]);
+                if (i < MAX_OPEN_SITE_MASK_BITS)
+                    openMask |= (std::uint64_t{1} << i);
+            }
         }
+        if (openOwnSites.empty())
+            return 0;
 
-        MilliFunds openVal = 0;
-        if (!forEnemy)
+        MilliFunds baseFunds = prodIn.currentFunds;
+        if (forEnemy)
         {
-            const MilliFunds spendable = std::max<MilliFunds>(0, prodIn.currentFunds - spentOnServices);
-            openVal = m_productionModel->marginalOpenSitesValue(openOwnSites, spendable);
+            const MilliFunds enemyModelFunds = m_productionModel->enemySpendableFunds();
+            baseFunds = enemyModelFunds > 0 ? enemyModelFunds : std::max<MilliFunds>(0, m_local.enemyFunds);
         }
-        else
+        const MilliFunds spendable = std::max<MilliFunds>(0, baseFunds - spentOnServices);
+        if (m_fast != nullptr && ownSites.size() <= MAX_OPEN_SITE_MASK_BITS)
         {
-            for (const TilePoint os : openOwnSites)
+            const FastCache::OpenSiteCacheKey cacheKey{openMask, spendable, forEnemy};
+            if (const auto it = m_fast->openSiteValueCache.find(cacheKey);
+                it != m_fast->openSiteValueCache.end())
             {
-                const MilliFunds siteVal = m_productionModel->enemySiteBlockDenial(os);
-                checkedAdd(openVal, scalePaybackToRelevanceHorizon(siteVal, stockH));
+                return it->second;
             }
+            const MilliFunds openVal = forEnemy
+                ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable)
+                : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable);
+            m_fast->openSiteValueCache.emplace(cacheKey, openVal);
+            return openVal;
         }
-        MilliFunds oppDenial = 0;
-        for (std::size_t i = 0; i < oppSites.size(); ++i)
-        {
-            if (blockedOpp[i] != 0)
-            {
-                const MilliFunds d = scalePaybackToRelevanceHorizon(
-                    m_productionModel->enemySiteBlockDenial(oppSites[i]), stockH);
-                checkedAdd(oppDenial, d);
-            }
-            else if (sacrificeCredit[i] > 0)
-            {
-                checkedAdd(oppDenial, sacrificeCredit[i]);
-            }
-        }
-        return openVal + oppDenial;
+        return forEnemy
+            ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable)
+            : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable);
     }
 
     MilliFunds UnifiedTeamEvaluator::computeProductionOpenSiteValue(
@@ -1591,6 +1619,7 @@ namespace Coordinator
             (m_fast && m_fast->postReplyState.sourceEval == &eval && deterredShooters.empty())
             ? m_fast->postReplyState
             : buildPostReplyBoardState(eval, {}, deterredShooters);
-        return computeSideOpenSiteValue(eval, state, false);
+        return computeSideOpenSiteValue(eval, state, false) -
+            computeSideOpenSiteValue(eval, state, true);
     }
 } // namespace Coordinator

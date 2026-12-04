@@ -1752,24 +1752,31 @@ namespace Coordinator
         TilePoint tile, bool canProduce, MilliFunds linearStratBonus,
         int ownTurn, int horizon, bool isOwnProp, bool forEnemy) const
     {
+        (void)canProduce;
         if (ownTurn >= horizon || horizon <= 0)
             return 0;
         MilliFunds total = linearStratBonus > 0
             ? (linearStratBonus * static_cast<MilliFunds>(horizon - ownTurn)) / horizon
             : 0;
-        if (m_productionModel != nullptr && m_productionModel->valid() && canProduce)
+        if (m_productionModel != nullptr && m_productionModel->valid())
         {
+            const bool includeScalar = (linearStratBonus <= 0);
             if (isOwnProp)
-                checkedAdd(
-                    total, m_productionModel->enemyCaptureInterruptStrategicValue(tile, 0, ownTurn, horizon));
+            {
+                checkedAdd(total, m_productionModel->ownStrategicCaptureLoss(tile, ownTurn, horizon, includeScalar));
+                checkedAdd(total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Enemy));
+            }
             else if (!forEnemy)
-                checkedAdd(
-                    total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon));
+            {
+                checkedAdd(total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Own));
+                checkedAdd(total, m_productionModel->enemySiteProductionLoss(tile, ownTurn, horizon));
+                checkedAdd(total, m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, false, includeScalar));
+            }
             else
-                checkedAdd(
-                    total, m_productionModel->enemyCaptureInterruptStrategicValue(tile, 0, ownTurn, horizon));
-            checkedAdd(
-                total, m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, forEnemy, true));
+            {
+                checkedAdd(total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Enemy));
+                checkedAdd(total, m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, true, includeScalar));
+            }
         }
         return total;
     }

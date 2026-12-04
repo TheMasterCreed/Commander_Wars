@@ -763,13 +763,36 @@ namespace Coordinator
         return std::max<MilliFunds>(0, it->second);
     }
 
+    namespace
+    {
+        MilliFunds scaleSiteSurplusWaves(MilliFunds surplus, MilliFunds oneTime,
+                                         std::int32_t captureTurn, std::int32_t horizon)
+        {
+            if (surplus <= 0 && oneTime <= 0)
+                return 0;
+            const std::int32_t activeProductionTurns = std::max<std::int32_t>(0, horizon - captureTurn - 1);
+            if (activeProductionTurns <= 0)
+                return 0;
+            const std::int32_t waveDenom = std::max<std::int32_t>(1, horizon - 1);
+            const MilliFunds multiWave = surplus > 0
+                ? static_cast<MilliFunds>(
+                      (static_cast<__int128>(surplus) * activeProductionTurns * (activeProductionTurns + 1)) /
+                      (static_cast<__int128>(2) * waveDenom))
+                : 0;
+            const MilliFunds oneTimeScaled = oneTime > 0
+                ? static_cast<MilliFunds>((static_cast<__int128>(oneTime) * activeProductionTurns) / waveDenom)
+                : 0;
+            return scalePaybackToRelevanceHorizon(multiWave, horizon) + oneTimeScaled;
+        }
+    } // namespace
+
     MilliFunds UnifiedProductionModel::ownSiteProductionLoss(TilePoint ownTile, std::int32_t captureTurn,
                                                              std::int32_t horizon) const
     {
-        if (!valid() || captureTurn < 0 || captureTurn >= horizon - 1)
+        if (!valid() || captureTurn < 0 || captureTurn >= horizon - 1 || !m_fast)
             return 0;
         int siteIdx = -1;
-        if (m_fast && !m_fast->tileToOwnSite.empty() &&
+        if (!m_fast->tileToOwnSite.empty() &&
             ownTile.x >= 0 && ownTile.x < m_input.width &&
             ownTile.y >= 0 && ownTile.y < m_input.height)
         {
@@ -796,21 +819,7 @@ namespace Coordinator
         const MilliFunds surplus = snap.ownSiteLossSurplusByIdx[static_cast<std::size_t>(siteIdx)];
         const MilliFunds oneTime = (static_cast<std::size_t>(siteIdx) < snap.ownSiteLossOneTimeSurplusByIdx.size())
             ? snap.ownSiteLossOneTimeSurplusByIdx[static_cast<std::size_t>(siteIdx)] : 0;
-        if (surplus <= 0 && oneTime <= 0)
-            return 0;
-        const std::int32_t activeProductionTurns = std::max<std::int32_t>(0, horizon - captureTurn - 1);
-        if (activeProductionTurns <= 0)
-            return 0;
-        const std::int32_t waveDenom = std::max<std::int32_t>(1, horizon - 1);
-        const MilliFunds multiWaveLoss = surplus > 0
-            ? static_cast<MilliFunds>(
-                  (static_cast<__int128>(surplus) * activeProductionTurns * (activeProductionTurns + 1)) /
-                  (static_cast<__int128>(2) * waveDenom))
-            : 0;
-        const MilliFunds oneTimeLoss = oneTime > 0
-            ? static_cast<MilliFunds>((static_cast<__int128>(oneTime) * activeProductionTurns) / waveDenom)
-            : 0;
-        return scalePaybackToRelevanceHorizon(multiWaveLoss, horizon) + oneTimeLoss;
+        return scaleSiteSurplusWaves(surplus, oneTime, captureTurn, horizon);
     }
 
     namespace
@@ -842,6 +851,7 @@ namespace Coordinator
             mirror.futureCombatCapByTurn = src.enemyFutureCombatCapByTurn;
             mirror.enemyFutureCombatCapByTurn = src.futureCombatCapByTurn;
 
+            MilliFunds enemyFunds = 0;
             MilliFunds enemyIncome = 0;
             mirror.sites.reserve(src.sites.size());
             for (const auto & s : src.sites)
@@ -854,10 +864,12 @@ namespace Coordinator
                 else if (s.owner == OwnerSign::Enemy)
                 {
                     ms.owner = OwnerSign::Ours;
+                    enemyFunds = std::max({enemyFunds, s.ownerLiquidFunds, s.ownerAvailableFunds, s.ownerIncome});
                     enemyIncome = std::max({enemyIncome, s.ownerIncome, s.ownerNetPerTurnIncome});
                 }
                 mirror.sites.push_back(std::move(ms));
             }
+            mirror.currentFunds = enemyFunds;
             mirror.nextTurnIncome = enemyIncome > 0 ? enemyIncome : src.nextTurnIncome;
 
             mirror.properties.reserve(src.properties.size());
@@ -1027,16 +1039,19 @@ namespace Coordinator
     }
 
     MilliFunds UnifiedProductionModel::ownStrategicCaptureLoss(TilePoint ownTile, std::int32_t captureTurn,
-                                                               std::int32_t horizon) const
+                                                               std::int32_t horizon, bool includeScalarLoss) const
     {
         if (captureTurn < 0 || horizon <= 0 || captureTurn >= horizon)
             return 0;
         MilliFunds total = 0;
-        if (const auto it = m_input.ownStrategicLoss.find({ownTile.x, ownTile.y});
-            it != m_input.ownStrategicLoss.end() && it->second > 0)
+        if (includeScalarLoss)
         {
-            total += (it->second * static_cast<MilliFunds>(horizon - captureTurn)) /
-                std::max<std::int32_t>(1, horizon);
+            if (const auto it = m_input.ownStrategicLoss.find({ownTile.x, ownTile.y});
+                it != m_input.ownStrategicLoss.end() && it->second > 0)
+            {
+                total += (it->second * static_cast<MilliFunds>(horizon - captureTurn)) /
+                    std::max<std::int32_t>(1, horizon);
+            }
         }
         if (const auto ait = m_input.ownStrategicAuraBonusPct.find({ownTile.x, ownTile.y});
             ait != m_input.ownStrategicAuraBonusPct.end() && ait->second > 0)
@@ -1106,6 +1121,120 @@ namespace Coordinator
         return unitCost + sc.utility;
     }
 
+    namespace
+    {
+        std::shared_ptr<const UnifiedProductionInternalAccess::FastCache::EnemySurplusTable> ensureEnemySurplusTable(
+            const ProductionModelInput & input,
+            const UnifiedProductionInternalAccess::FastCache::DynamicSnapshot & snap)
+        {
+            std::lock_guard<std::mutex> lock(*snap.enemySurplusMutex);
+            if (!snap.enemySurplusSnap)
+            {
+                auto enemyMdl = std::make_shared<UnifiedProductionModel>(buildMirroredEnemyProductionInput(input));
+                enemyMdl->prewarmForParallelEval(false);
+                auto built = std::make_shared<UnifiedProductionInternalAccess::FastCache::EnemySurplusTable>();
+                if (const auto * eFast = UnifiedProductionInternalAccess::fastPtr(*enemyMdl); eFast != nullptr)
+                {
+                    const auto & eSnap = eFast->snap();
+                    built->surplusByIdx = eSnap.siteCaptureSurplusByIdx;
+                    built->oneTimeByIdx = eSnap.siteCaptureOneTimeSurplusByIdx;
+                    built->ownLossByIdx = eSnap.ownSiteLossSurplusByIdx;
+                    built->ownLossOneTimeByIdx = eSnap.ownSiteLossOneTimeSurplusByIdx;
+                }
+                built->mirroredModel = std::move(enemyMdl);
+                snap.enemySurplusSnap = std::move(built);
+            }
+            return snap.enemySurplusSnap;
+        }
+    } // namespace
+
+    void UnifiedProductionModel::prewarmForParallelEval(bool includeMirroredEnemy) const
+    {
+        if (!valid() || !m_fast)
+            return;
+        for (int sIdx = 0; sIdx < static_cast<int>(m_input.sites.size()); ++sIdx)
+        {
+            if (m_input.sites[static_cast<std::size_t>(sIdx)].owner != OwnerSign::Ours)
+                continue;
+            for (const int ti : m_input.sites[static_cast<std::size_t>(sIdx)].buildableTemplateIndices)
+            {
+                if (ti >= 0 && static_cast<std::size_t>(ti) < m_input.templates.size())
+                {
+                    ensureSiteTmplPrecomputed(sIdx, ti);
+                    ensureDynSiteTmplCombat(sIdx, ti);
+                }
+            }
+        }
+        if (!includeMirroredEnemy)
+            return;
+        const bool hasEnemyBuildable = std::ranges::any_of(m_input.sites, [](const UnifiedProductionSite & s) {
+            return s.owner == OwnerSign::Enemy && !s.buildableTemplateIndices.empty();
+        });
+        if ((m_input.computeEnemySiteSurpluses || hasEnemyBuildable) && !m_input.templates.empty())
+            static_cast<void>(ensureEnemySurplusTable(m_input, m_fast->snap()));
+    }
+
+    MilliFunds UnifiedProductionModel::enemySpendableFunds() const
+    {
+        MilliFunds best = 0;
+        for (const auto & s : m_input.sites)
+        {
+            if (s.owner == OwnerSign::Enemy)
+                best = std::max({best, s.ownerLiquidFunds, s.ownerAvailableFunds, s.ownerIncome});
+        }
+        return best;
+    }
+
+    MilliFunds UnifiedProductionModel::enemyMarginalOpenSitesValue(
+        std::span<const TilePoint> openEnemySites, MilliFunds spendableFunds) const
+    {
+        if (openEnemySites.empty() || !valid())
+            return 0;
+        const bool hasEnemyBuildable = !m_input.templates.empty() &&
+            std::ranges::any_of(m_input.sites, [](const UnifiedProductionSite & s) {
+                return s.owner == OwnerSign::Enemy && !s.buildableTemplateIndices.empty();
+            });
+        if (hasEnemyBuildable && m_fast)
+        {
+            const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap());
+            if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
+            {
+                const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
+                return tbl->mirroredModel->marginalOpenSitesValue(openEnemySites, effFunds);
+            }
+        }
+        MilliFunds sum = 0;
+        for (const TilePoint os : openEnemySites)
+            checkedAdd(sum, enemySiteBlockDenial(os));
+        return sum;
+    }
+
+    MilliFunds UnifiedProductionModel::enemySiteProductionLoss(TilePoint enemyTile, std::int32_t captureTurn,
+                                                               std::int32_t horizon) const
+    {
+        if (!valid() || captureTurn < 0 || captureTurn >= horizon - 1 || !m_fast || !m_input.computeEnemySiteSurpluses)
+            return 0;
+        int siteIdx = -1;
+        for (int i = 0; i < static_cast<int>(m_input.sites.size()); ++i)
+        {
+            const auto & s = m_input.sites[static_cast<std::size_t>(i)];
+            if (s.tile == enemyTile && s.owner == OwnerSign::Enemy)
+            {
+                siteIdx = i;
+                break;
+            }
+        }
+        if (siteIdx < 0)
+            return 0;
+        const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap());
+        if (!tbl || static_cast<std::size_t>(siteIdx) >= tbl->ownLossByIdx.size())
+            return 0;
+        const MilliFunds surplus = tbl->ownLossByIdx[static_cast<std::size_t>(siteIdx)];
+        const MilliFunds oneTime = static_cast<std::size_t>(siteIdx) < tbl->ownLossOneTimeByIdx.size()
+            ? tbl->ownLossOneTimeByIdx[static_cast<std::size_t>(siteIdx)] : 0;
+        return scaleSiteSurplusWaves(surplus, oneTime, captureTurn, horizon);
+    }
+
     MilliFunds UnifiedProductionModel::siteCaptureProductionSurplus(TilePoint siteTile, std::int32_t captureTurn,
                                         std::int32_t horizon, TeamSide side) const
     {
@@ -1143,23 +1272,7 @@ namespace Coordinator
         {
             if (!m_input.computeEnemySiteSurpluses)
                 return 0;
-            std::shared_ptr<const FastCache::EnemySurplusTable> tbl;
-            {
-                std::lock_guard<std::mutex> lock(*snap.enemySurplusMutex);
-                if (!snap.enemySurplusSnap)
-                {
-                    UnifiedProductionModel enemyMdl(buildMirroredEnemyProductionInput(m_input));
-                    auto built = std::make_shared<FastCache::EnemySurplusTable>();
-                    if (enemyMdl.m_fast)
-                    {
-                        const auto & eSnap = enemyMdl.m_fast->snap();
-                        built->surplusByIdx = eSnap.siteCaptureSurplusByIdx;
-                        built->oneTimeByIdx = eSnap.siteCaptureOneTimeSurplusByIdx;
-                    }
-                    snap.enemySurplusSnap = std::move(built);
-                }
-                tbl = snap.enemySurplusSnap;
-            }
+            const auto tbl = ensureEnemySurplusTable(m_input, snap);
             if (!tbl || static_cast<std::size_t>(siteIdx) >= tbl->surplusByIdx.size())
                 return 0;
             surplus = tbl->surplusByIdx[static_cast<std::size_t>(siteIdx)];
@@ -1174,22 +1287,7 @@ namespace Coordinator
             oneTime = (static_cast<std::size_t>(siteIdx) < snap.siteCaptureOneTimeSurplusByIdx.size())
                 ? snap.siteCaptureOneTimeSurplusByIdx[static_cast<std::size_t>(siteIdx)] : 0;
         }
-        if (surplus <= 0 && oneTime <= 0)
-            return 0;
-        const std::int32_t activeProductionTurns = std::max<std::int32_t>(0, horizon - captureTurn - 1);
-        if (activeProductionTurns <= 0)
-            return 0;
-        // Sum recurring Class-3 waves over tau = captureTurn..H-2 plus Class-1 one-time neutral windfall once.
-        const std::int32_t waveDenom = std::max<std::int32_t>(1, horizon - 1);
-        const MilliFunds multiWaveSurplus = surplus > 0
-            ? static_cast<MilliFunds>(
-                  (static_cast<__int128>(surplus) * activeProductionTurns * (activeProductionTurns + 1)) /
-                  (static_cast<__int128>(2) * waveDenom))
-            : 0;
-        const MilliFunds oneTimeSurplus = oneTime > 0
-            ? static_cast<MilliFunds>((static_cast<__int128>(oneTime) * activeProductionTurns) / waveDenom)
-            : 0;
-        return scalePaybackToRelevanceHorizon(multiWaveSurplus, horizon) + oneTimeSurplus;
+        return scaleSiteSurplusWaves(surplus, oneTime, captureTurn, horizon);
     }
 
     MilliFunds UnifiedProductionModel::combatBonusCaptureValue(TilePoint tile, std::int32_t ownTurn,
