@@ -30,7 +30,6 @@ namespace Coordinator
     inline constexpr MilliFunds UNIFIED_NEUTRAL_PROPERTY_INCOME = 1'000'000;
     inline constexpr std::int64_t UNIFIED_SEARCH_WORK_BUDGET = 240'000'000;
     inline constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
-    inline constexpr int UNIFIED_OPEN_SITE_WORK_DIVISOR = 16;
     inline constexpr std::int64_t UNIFIED_SEARCH_WORK_PER_ACTOR = 40'000'000;
     inline constexpr std::int64_t UNIFIED_FINAL_REPLAY_WORK_FLOOR = 2'000'000;
     inline constexpr std::int32_t UNIFIED_STOCK_TUNE_ROUNDS = 40;

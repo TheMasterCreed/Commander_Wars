@@ -674,14 +674,7 @@ namespace Coordinator
     {
         UnifiedProductionModel out;
         out.m_input = m_input;
-        if (out.m_input.workLeft != nullptr)
-        {
-            const std::int64_t snapWork = std::max<std::int64_t>(0, *out.m_input.workLeft);
-            out.m_input.planWorkBudget = out.m_input.planWorkBudget > 0
-                ? std::min(out.m_input.planWorkBudget, snapWork)
-                : snapWork;
-            out.m_input.workLeft = nullptr;
-        }
+        out.m_input.workLeft = nullptr;
         if (!out.valid() || !m_fast)
             return out;
         out.m_combatMoveTurns = m_combatMoveTurns;
@@ -837,7 +830,8 @@ namespace Coordinator
 
     namespace
     {
-        ProductionModelInput buildMirroredEnemyProductionInput(const ProductionModelInput & src)
+        ProductionModelInput buildMirroredEnemyProductionInput(
+            const ProductionModelInput & src, std::int64_t * workLeft = nullptr)
         {
             ProductionModelInput mirror;
             mirror.width = src.width;
@@ -850,10 +844,8 @@ namespace Coordinator
             mirror.computeEnemySiteSurpluses = false;
             mirror.enemyRolloutPreprojected = true;
             mirror.disableSearchBounds = src.disableSearchBounds;
-            mirror.planWorkBudget = src.planWorkBudget > 0
-                ? src.planWorkBudget
-                : (src.workLeft != nullptr ? std::max<std::int64_t>(1, *src.workLeft) : 0);
-            mirror.workLeft = nullptr;
+            mirror.planWorkBudget = src.planWorkBudget;
+            mirror.workLeft = workLeft;
             mirror.grids = src.grids;
             mirror.templates = src.templates;
             mirror.totalFriendlyCombatCapital = src.totalEnemyCombatCapital;
@@ -1066,9 +1058,10 @@ namespace Coordinator
         }
     } // namespace
 
-    ProductionModelInput UnifiedProductionInternalAccess::buildMirroredEnemyInput(const ProductionModelInput & src)
+    ProductionModelInput UnifiedProductionInternalAccess::buildMirroredEnemyInput(
+        const ProductionModelInput & src, std::int64_t * workLeft)
     {
-        return buildMirroredEnemyProductionInput(src);
+        return buildMirroredEnemyProductionInput(src, workLeft);
     }
 
     MilliFunds UnifiedProductionModel::auraCaptureSideValue(MilliFunds liveCap,
@@ -1186,13 +1179,19 @@ namespace Coordinator
     {
         std::shared_ptr<const UnifiedProductionInternalAccess::FastCache::EnemySurplusTable> ensureEnemySurplusTable(
             const ProductionModelInput & input,
-            const UnifiedProductionInternalAccess::FastCache::DynamicSnapshot & snap)
+            const UnifiedProductionInternalAccess::FastCache::DynamicSnapshot & snap,
+            std::int64_t * liveWorkLeft = nullptr)
         {
             std::lock_guard<std::mutex> lock(*snap.enemySurplusMutex);
             if (!snap.enemySurplusSnap)
             {
-                auto enemyMdl = std::make_shared<UnifiedProductionModel>(buildMirroredEnemyProductionInput(input));
-                enemyMdl->prewarmForParallelEval(false);
+                std::int64_t * initWork = liveWorkLeft != nullptr
+                    ? liveWorkLeft
+                    : (!detail::threadLocalInUnifiedPool() ? input.workLeft : nullptr);
+                auto enemyMdl = std::make_shared<UnifiedProductionModel>(
+                    buildMirroredEnemyProductionInput(input, initWork));
+                enemyMdl->prewarmForParallelEval(false, initWork);
+                enemyMdl->clearStoredWorkPointer();
                 auto built = std::make_shared<UnifiedProductionInternalAccess::FastCache::EnemySurplusTable>();
                 if (const auto * eFast = UnifiedProductionInternalAccess::fastPtr(*enemyMdl); eFast != nullptr)
                 {
@@ -1209,7 +1208,8 @@ namespace Coordinator
         }
     } // namespace
 
-    void UnifiedProductionModel::prewarmForParallelEval(bool includeMirroredEnemy) const
+    void UnifiedProductionModel::prewarmForParallelEval(bool includeMirroredEnemy,
+                                                        std::int64_t * liveWorkLeft) const
     {
         if (!valid() || !m_fast)
             return;
@@ -1232,7 +1232,7 @@ namespace Coordinator
             return s.owner == OwnerSign::Enemy && !s.buildableTemplateIndices.empty();
         });
         if ((m_input.computeEnemySiteSurpluses || hasEnemyBuildable) && !m_input.templates.empty())
-            static_cast<void>(ensureEnemySurplusTable(m_input, m_fast->snap()));
+            static_cast<void>(ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft));
     }
 
     MilliFunds UnifiedProductionModel::enemySpendableFunds() const
@@ -1246,6 +1246,29 @@ namespace Coordinator
         return best;
     }
 
+    ProductionPlan UnifiedProductionModel::enemyPlanBuilds(
+        std::span<const TilePoint> openEnemySites, MilliFunds spendableFunds, std::int64_t * liveWorkLeft) const
+    {
+        ProductionPlan empty;
+        empty.remainingFunds = std::max<MilliFunds>(0, spendableFunds);
+        if (openEnemySites.empty() || !valid())
+            return empty;
+        const bool hasEnemyBuildable = !m_input.templates.empty() &&
+            std::ranges::any_of(m_input.sites, [](const UnifiedProductionSite & s) {
+                return s.owner == OwnerSign::Enemy && !s.buildableTemplateIndices.empty();
+            });
+        if (hasEnemyBuildable && m_fast)
+        {
+            const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft);
+            if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
+            {
+                const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
+                return tbl->mirroredModel->planBuilds(openEnemySites, effFunds, {}, liveWorkLeft);
+            }
+        }
+        return empty;
+    }
+
     MilliFunds UnifiedProductionModel::enemyMarginalOpenSitesValue(
         std::span<const TilePoint> openEnemySites, MilliFunds spendableFunds, std::int64_t * liveWorkLeft) const
     {
@@ -1257,7 +1280,7 @@ namespace Coordinator
             });
         if (hasEnemyBuildable && m_fast)
         {
-            const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap());
+            const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft);
             if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
             {
                 const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();

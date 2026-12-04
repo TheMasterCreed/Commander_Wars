@@ -271,7 +271,9 @@ namespace Coordinator
                                 std::int64_t allowance,
                                 ReplyFactsBuilder * replyFacts,
                                 std::optional<quint32> turnLuckNonce,
-                                std::span<const RememberedStealthEnemy> rememberedStealth)
+                                std::span<const RememberedStealthEnemy> rememberedStealth,
+                                std::int64_t * turnWorkPool,
+                                bool seedTurnPoolFromDynamic)
     {
         QJsonObject result{{"schema", 1},
                            {"day", identity.day},
@@ -285,8 +287,20 @@ namespace Coordinator
         const auto & problem = handoff.problem;
         MobilityFieldCache::ScopedFreeze mobilityFreeze(mobility, map);
         ScopedProfileLogger profiler(std::getenv("COW_UNIFIED_PROFILE"));
-        std::int64_t geometry = std::max<std::int64_t>(UNIFIED_SEARCH_WORK_BUDGET, allowance);
-        auto terrain = buildCombatTerrain(map, knowledge, mobility, geometry, turnLuckNonce, rememberedStealth);
+        const std::size_t ownedUnits = countOwnedLiveUnits(knowledge);
+        const std::size_t approxUnits = knowledge.units().size();
+        const std::int64_t approxTariff = std::max<std::int64_t>(
+            1, static_cast<std::int64_t>(problem.actors().size()) * ACTOR_REPLAY_WEIGHT +
+                   static_cast<std::int64_t>(approxUnits) * UNIT_REPLAY_WEIGHT);
+        std::int64_t localWorkPool = unifiedDynamicWorkBudget(
+            ownedUnits, problem.actors().size(), approxTariff, allowance);
+        if (turnWorkPool != nullptr && seedTurnPoolFromDynamic)
+        {
+            *turnWorkPool = unifiedDynamicWorkBudget(
+                ownedUnits, problem.actors().size(), approxTariff, *turnWorkPool);
+        }
+        std::int64_t & unifiedWork = turnWorkPool != nullptr ? *turnWorkPool : localWorkPool;
+        auto terrain = buildCombatTerrain(map, knowledge, mobility, unifiedWork, turnLuckNonce, rememberedStealth);
         if (!terrain)
         {
             profiler.markTerrain();
@@ -303,7 +317,7 @@ namespace Coordinator
         local->containShooter = NO_UNIT;
         const auto hq = buildHeadquartersWatch(map, knowledge, *local);
         local->guardedHQ = hq.home;
-        local->workLeft = &geometry;
+        local->workLeft = &unifiedWork;
         if (replyFacts != nullptr)
         {
             for (int i = 0; i < static_cast<int>(knowledge.units().size()); ++i)
@@ -344,11 +358,21 @@ namespace Coordinator
         actingBoard.combat = local;
         profiler.markTerrain();
 
-        const std::size_t ownedUnits = countOwnedLiveUnits(knowledge);
         const std::int64_t replayTariff = std::max<std::int64_t>(
             1, static_cast<std::int64_t>(problem.actors().size()) * ACTOR_REPLAY_WEIGHT +
                    static_cast<std::int64_t>(local->units.size()) * UNIT_REPLAY_WEIGHT);
-        std::int64_t unifiedWork = unifiedDynamicWorkBudget(ownedUnits, problem.actors().size(), replayTariff, allowance);
+        if (turnWorkPool == nullptr)
+        {
+            const std::int64_t refinedPool =
+                unifiedDynamicWorkBudget(ownedUnits, problem.actors().size(), replayTariff, allowance);
+            unifiedWork = std::max(unifiedWork, refinedPool);
+        }
+        else if (seedTurnPoolFromDynamic)
+        {
+            const std::int64_t refinedPool =
+                unifiedDynamicWorkBudget(ownedUnits, problem.actors().size(), replayTariff, *turnWorkPool);
+            *turnWorkPool = std::max(*turnWorkPool, refinedPool);
+        }
 
         PurchaseWindow purchaseWindow;
         std::optional<UnifiedProductionModel> prodModel;
@@ -384,8 +408,10 @@ namespace Coordinator
         profiler.markProd();
 
         std::int64_t refWork = std::max(unifiedWork, replayTariff * 2 + UNIFIED_FINAL_REPLAY_WORK_FLOOR);
+        const std::int64_t refWorkStart = refWork;
         local->workLeft = &refWork;
         const auto sourceReference = evaluateReplyPassPlan(problem, handoff.choices, actingBoard);
+        unifiedWork = std::max<std::int64_t>(0, unifiedWork - std::max<std::int64_t>(0, refWorkStart - refWork));
         profiler.markRef();
         if (!sourceReference.valued())
         {
@@ -451,7 +477,8 @@ namespace Coordinator
             result["status"] = "UNIFIED_NO_VALID_PLAN";
             return result;
         }
-        std::int64_t finalWork = std::max(allowance, replayTariff + UNIFIED_FINAL_REPLAY_WORK_FLOOR);
+        std::int64_t finalWork = std::max(unifiedWork, replayTariff + UNIFIED_FINAL_REPLAY_WORK_FLOOR);
+        const std::int64_t finalWorkStart = finalWork;
         local->policy = TacticalReply::Economic;
         local->replyTarget = NO_UNIT;
         local->containShooter = NO_UNIT;
@@ -460,6 +487,7 @@ namespace Coordinator
         const auto mapAtStart = map.getMapHash();
         auto finalTeam = evaluateReplyPassPlan(
             problem, search.bestTeam, actingBoard, {}, search.bestFireOrders);
+        unifiedWork = std::max<std::int64_t>(0, unifiedWork - std::max<std::int64_t>(0, finalWorkStart - finalWork));
         applyStealthSpotterOrdering(problem, *local, finalTeam);
         const bool teamOk = finalTeam.valued() && finalTeam.replay.valid() && finalTeam.replay.complete();
         const auto mismatch = std::mismatch(search.bestTeam.begin(), search.bestTeam.end(), handoff.choices.begin());

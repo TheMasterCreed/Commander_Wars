@@ -148,6 +148,7 @@ private:
     bool tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash);
     bool tryExecuteUnifiedCoBoarding();
     bool tryExecuteUnifiedUnitSpecialActions();
+    std::int64_t & ensureTurnWorkPool(bool * freshlySeededOut = nullptr);
     void recordEndOfTurnFriendlies();
     struct StealthUpdateWorkspace;
     void collectStealthSnapshotUnits(StealthUpdateWorkspace & ws);
@@ -224,6 +225,8 @@ private:
     bool m_pendingUnload{false};
     qint32 m_factLayersDay{UNBUILT_DAY};
     qint32 m_planDay{UNBUILT_DAY};
+    qint32 m_turnWorkDay{UNBUILT_DAY};
+    std::int64_t m_turnWorkRemaining{0};
     qint32 m_turnLuckDay{UNBUILT_DAY};
     quint32 m_turnLuckNonce{0};
     bool m_directUnifiedTurnActive{false};

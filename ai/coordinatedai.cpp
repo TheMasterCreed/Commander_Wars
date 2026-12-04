@@ -580,6 +580,8 @@ void CoordinatedAi::deserializeObject(QDataStream & pStream)
     resetTurnPlanState();
     m_factLayersDay = UNBUILT_DAY;
     m_planDay = UNBUILT_DAY;
+    m_turnWorkDay = UNBUILT_DAY;
+    m_turnWorkRemaining = 0;
     m_coPowerDay = UNBUILT_DAY;
     m_coBoardCheckedDay = UNBUILT_DAY;
     m_unifiedProductionDay = UNBUILT_DAY;
@@ -587,6 +589,20 @@ void CoordinatedAi::deserializeObject(QDataStream & pStream)
     m_unifiedOpenSites.clear();
     m_unifiedBuildQueue.clear();
     m_unifiedBuildCursor = 0;
+}
+
+std::int64_t & CoordinatedAi::ensureTurnWorkPool(bool * freshlySeededOut)
+{
+    const qint32 curDay = m_pMap != nullptr ? m_pMap->getCurrentDay() : UNBUILT_DAY;
+    const bool fresh = m_turnWorkDay != curDay;
+    if (fresh)
+    {
+        m_turnWorkDay = curDay;
+        m_turnWorkRemaining = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
+    }
+    if (freshlySeededOut != nullptr)
+        *freshlySeededOut = fresh;
+    return m_turnWorkRemaining;
 }
 
 void CoordinatedAi::resetTurnPlanState()
@@ -1274,8 +1290,9 @@ void CoordinatedAi::seedAndSolveUnifiedAssignment(TurnPlanWorkspace & ws)
             built.valid() && built.problem ? &*built.problem : nullptr, m_assignment);
         if (handoff.status == Coordinator::MasterPlanHandoffStatus::Ready && handoff.handoff && ws.replyBoard)
         {
-            static constexpr std::int64_t UNIFIED_FULL_SEARCH_WORK_BUDGET = 1'000'000'000;
-            const std::int64_t combatAllowance = UNIFIED_FULL_SEARCH_WORK_BUDGET;
+            bool seedTurnPool = false;
+            std::int64_t & turnWork = ensureTurnWorkPool(&seedTurnPool);
+            const std::int64_t combatAllowance = turnWork;
             const auto rememberedStealth = rememberedStealthEnemies();
             const bool logCombat = isCombatJsonlEnabled();
             const bool timeCombat = ws.timed || logCombat || ws.profileEnabled;
@@ -1283,13 +1300,14 @@ void CoordinatedAi::seedAndSolveUnifiedAssignment(TurnPlanWorkspace & ws)
             auto evidence = Coordinator::planUnifiedTurn(
                 ws.traceIdentity, *m_pMap, m_dayStartKnowledge, m_mobilityFields, *handoff.handoff,
                 *ws.replyBoard, m_propertyStock, m_assignment, m_properties, combatAllowance,
-                &ws.replyFacts, m_turnLuckNonce, rememberedStealth);
+                &ws.replyFacts, m_turnLuckNonce, rememberedStealth, &turnWork, seedTurnPool);
             ws.combatCompareNanos = planningNanosSince(combatStart, timeCombat);
             if (timeCombat)
             {
                 evidence["elapsedNanos"] = static_cast<qint64>(ws.combatCompareNanos);
             }
             evidence["allocatedCombatWork"] = static_cast<qint64>(combatAllowance);
+            evidence["remainingTurnWork"] = static_cast<qint64>(turnWork);
 #ifdef COW_CREEDFISH_COACH
             if (m_coachQuietMode)
             {
@@ -2279,10 +2297,11 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                 profStart = now;
             }
             const auto rememberedStealth = rememberedStealthEnemies();
-            std::int64_t liveProdWork = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
+            std::int64_t & turnWork = ensureTurnWorkPool();
+            const std::int64_t prodAllowanceBefore = turnWork;
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedStealth, &liveProdWork);
+                rememberedStealth, &turnWork);
             if (profileEnabled)
             {
                 const auto now = ProfileClock::now();
@@ -2290,9 +2309,8 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                 profStart = now;
             }
             const auto planStart = ProfileClock::now();
-            Coordinator::ScopedProdWorkAdapter planWorkAdapter(&liveProdWork);
             const auto plan = model.planBuilds(
-                openSites, Coordinator::toMilliFunds(currentFunds), {}, &planWorkAdapter.prodLeft);
+                openSites, Coordinator::toMilliFunds(currentFunds), {}, &turnWork);
             profPlanMs = std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - planStart).count() /
                 PROFILE_NS_TO_MS;
             if (profileEnabled)
@@ -2393,6 +2411,8 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                     {"saveOnlyValue", qint64(plan.saveOnlyValue)},
                     {"spentFunds", qint64(plan.spentFunds)},
                     {"planMs", profPlanMs},
+                    {"prodAllowanceBefore", qint64(prodAllowanceBefore)},
+                    {"remainingTurnWork", qint64(turnWork)},
                     {"workUsed", qint64(plan.workUsed)},
                     {"budgetExhausted", plan.budgetExhausted},
                     {"orders", orderArr},
@@ -2674,7 +2694,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
     const GameRules* pRules = m_pMap->getGameRules();
     const bool specialDestruction = pRules != nullptr && pRules->getSpecialDestruction();
     Interpreter* pInterpreter = Interpreter::getInstance();
-    std::int64_t buildingProdWork = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
+    std::int64_t & buildingProdWork = ensureTurnWorkPool();
     std::optional<Coordinator::UnifiedProductionModel> cachedProdModel;
     const auto ensureProdModel = [&]() -> const Coordinator::UnifiedProductionModel & {
         if (!cachedProdModel.has_value())
@@ -4684,13 +4704,16 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
             Coordinator::DamageOracle liveOracle(*m_pMap);
             const auto rememberedStealth = rememberedStealthEnemies();
-            std::int64_t snapProdWork = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
+            std::int64_t snapProdWork =
+                (m_pMap != nullptr && pPlayer == m_pPlayer && m_turnWorkDay == m_pMap->getCurrentDay() &&
+                 m_turnWorkRemaining > 0)
+                    ? m_turnWorkRemaining
+                    : Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
                 rememberedStealth, &snapProdWork);
-            Coordinator::ScopedProdWorkAdapter snapPlanAdapter(&snapProdWork);
             snap.productionPlan = model.planBuilds(
-                snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapPlanAdapter.prodLeft);
+                snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapProdWork);
             snap.productionValid = true;
             snap.nextTurnIncome = model.nextTurnIncome();
         }

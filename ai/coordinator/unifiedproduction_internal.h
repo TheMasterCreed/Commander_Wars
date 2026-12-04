@@ -44,8 +44,8 @@ namespace Coordinator
         constexpr std::size_t PROD_COMBAT_CACHE_MAX_SLOTS = 1048576;
         constexpr std::size_t PROD_COMBAT_ARENA_MAX_ELEMS = 16'777'216;
         constexpr std::size_t PROD_SCREEN_CACHE_MAX_ENTRIES = 65536;
-        constexpr std::size_t PROD_CARRY_CACHE_MAX_ENTRIES = 32768;
-        constexpr std::size_t PROD_TMRW_CACHE_MAX_ENTRIES = 32768;
+        constexpr std::size_t PROD_CARRY_CACHE_MAX_ENTRIES = 262144;
+        constexpr std::size_t PROD_TMRW_CACHE_MAX_ENTRIES = 262144;
         constexpr std::size_t PROD_CAPPER_CACHE_MAX_ENTRIES = 65536;
         constexpr std::size_t PROD_TRANSPORT_CACHE_MAX_ENTRIES = 32768;
         constexpr std::size_t PROD_GREEDY_MEMO_MAX_ENTRIES = 65536;
@@ -1721,6 +1721,7 @@ namespace Coordinator
         std::unordered_map<ExactSubsetPlanKey, ExactSubsetPlanVal, ExactSubsetPlanKeyHash> exactSubsetPlanCache;
         bool isParallelWorker{false};
         const FastCache * masterTomorrowReadCache{nullptr};
+        const FastCache * masterCarryReadCache{nullptr};
         std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> workerTileForwardCost;
         std::unordered_map<TurnSteppedKey, std::vector<std::int32_t>, TurnSteppedKeyHash> workerTurnSteppedTurns;
         std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> workerTarget2MoveCache;
@@ -1936,7 +1937,35 @@ namespace Coordinator
         {
             return m.enemyRemainingShare(enemy, coveredFrac);
         }
-        static ProductionModelInput buildMirroredEnemyInput(const ProductionModelInput & src);
+        static ProductionModelInput buildMirroredEnemyInput(const ProductionModelInput & src,
+                                                            std::int64_t * workLeft = nullptr);
+        static void bindWorkerMasterReadCaches(UnifiedProductionModel & worker,
+                                               const UnifiedProductionModel & master) noexcept
+        {
+            if (worker.m_fast && master.m_fast)
+            {
+                worker.m_fast->masterTomorrowReadCache = master.m_fast.get();
+                worker.m_fast->masterCarryReadCache = master.m_fast.get();
+            }
+        }
+        static void resetWorkerSearchCaches(UnifiedProductionModel & worker)
+        {
+            if (!worker.m_fast)
+                return;
+            worker.m_fast->tomorrowCache.clear();
+            worker.m_fast->tomorrowSiteArena.clear();
+            worker.m_fast->tomorrowQcovArena.clear();
+            worker.m_fast->tomorrowClaimsArena.clear();
+            worker.m_fast->tomorrowStopArena.clear();
+            worker.m_fast->tomorrowFrontCapArena.clear();
+            worker.m_fast->carryoverLpCache.clear();
+            worker.m_fast->carrySiteArena.clear();
+            worker.m_fast->carryCovArena.clear();
+            worker.m_fast->carryClaimsArena.clear();
+            worker.m_fast->carryStopArena.clear();
+            worker.m_fast->carryFrontCapArena.clear();
+            worker.m_fast->exactSubsetPlanCache.clear();
+        }
         static std::int32_t effectiveDirectVehicles(const UnifiedProductionModel & m)
         {
             return m.effectiveDirectVehicles();
@@ -2191,6 +2220,8 @@ namespace Coordinator
             MilliFunds baselineLive{0};
             MilliFunds baselineFuture{0};
             MilliFunds baselineGrowth{0};
+            std::span<const std::int64_t> siteWorkShares{};
+            std::vector<std::int64_t> * siteWorkUsed{nullptr};
             std::vector<MilliFunds> & computedSurplus;
             std::vector<MilliFunds> & computedOneTime;
             std::vector<MilliFunds> & computedOwnLoss;
@@ -2201,13 +2232,17 @@ namespace Coordinator
                                                    std::span<const int> sites,
                                                    MilliFunds budget,
                                                    const std::vector<double> & cov,
-                                                   const std::vector<std::int32_t> & claims);
+                                                   const std::vector<std::int32_t> & claims,
+                                                   std::int64_t workBudget = 0,
+                                                   std::int64_t * workUsedOut = nullptr);
         static MilliFunds evaluateSitesMultiWavePerWaveSurplus(const UnifiedProductionModel & m,
                                                                std::span<const int> sites,
                                                                MilliFunds waveBudget,
                                                                std::int32_t maxWaves,
                                                                const std::vector<double> & cov,
-                                                               const std::vector<std::int32_t> & claims);
+                                                               const std::vector<std::int32_t> & claims,
+                                                               std::int64_t workBudget = 0,
+                                                               std::int64_t * workUsedOut = nullptr);
         static void evaluateSingleSiteCaptureSurplus(const UnifiedProductionModel & m, int si,
                                                      const SiteCaptureSurplusContext & ctx);
 

@@ -376,7 +376,7 @@ namespace Coordinator
         if (!hasEnemySite || (enemyWave0Funds <= 0 && enemySiteIncome <= 0))
             return;
 
-        ProductionModelInput curEInp = UnifiedProductionInternalAccess::buildMirroredEnemyInput(m_input);
+        ProductionModelInput curEInp = UnifiedProductionInternalAccess::buildMirroredEnemyInput(m_input, m_input.workLeft);
         curEInp.enemyRolloutPreprojected = true;
         curEInp.computeEnemySiteSurpluses = false;
         curEInp.nextTurnIncome = enemySiteIncome;
@@ -401,6 +401,7 @@ namespace Coordinator
 
         const std::int32_t eRollH = std::max<std::int32_t>(2, m_input.horizonTurns);
         UnifiedProductionModel eModel0(curEInp);
+        eModel0.clearStoredWorkPointer();
         ProductionPlan prevPlan;
         prevPlan.remainingFunds = enemyWave0Funds;
         if (enemyWave0Funds > 0)
@@ -425,7 +426,9 @@ namespace Coordinator
             if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0 && !hasPendingClaimIncome)
                 break;
             curEInp.currentFunds = waveBudget;
+            curEInp.workLeft = m_input.workLeft;
             UnifiedProductionModel nextMdl = curRef.cloneForNextWave(curEInp);
+            nextMdl.clearStoredWorkPointer();
             const ProductionPlan tauPlan = nextMdl.planBuilds(enemySiteTiles, waveBudget, {}, m_input.workLeft);
             for (const auto & ord : tauPlan.orders)
                 appendProjectedEnemySpawnOrder(m_input, curEInp, ord, tau, existingWave0Tiles);
@@ -6210,18 +6213,22 @@ namespace Coordinator
 
     MilliFunds UnifiedProductionInternalAccess::evaluateSitesSurplusWith(
         const UnifiedProductionModel & m, std::span<const int> sites, MilliFunds budget,
-        const std::vector<double> & cov, const std::vector<std::int32_t> & claims)
+        const std::vector<double> & cov, const std::vector<std::int32_t> & claims,
+        std::int64_t workBudget, std::int64_t * workUsedOut)
     {
         if (sites.empty() || budget <= 0)
             return 0;
         const auto initOutcome = m.initialProductionState(budget, cov, claims);
         const auto st = m.searchStateFromOutcome(initOutcome);
-        return m.evaluateSingleTurnGreedy(sites, budget, 0, st, true, true, true, false).utility;
+        return m.evaluateSingleTurnGreedy(
+                    sites, budget, 0, st, true, true, true, false, workBudget, nullptr, workUsedOut)
+            .utility;
     }
 
     MilliFunds UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
         const UnifiedProductionModel & m, std::span<const int> sites, MilliFunds waveBudget,
-        std::int32_t maxWaves, const std::vector<double> & cov, const std::vector<std::int32_t> & claims)
+        std::int32_t maxWaves, const std::vector<double> & cov, const std::vector<std::int32_t> & claims,
+        std::int64_t workBudget, std::int64_t * workUsedOut)
     {
         if (sites.empty() || waveBudget <= 0 || maxWaves <= 0)
             return 0;
@@ -6230,33 +6237,126 @@ namespace Coordinator
         auto outcome = m.initialProductionState(0, cov, claims);
         MilliFunds weightedSum = 0;
         MilliFunds weightSum = 0;
+        std::int64_t localUsed = 0;
         for (std::int32_t w = 0; w < numWaves; ++w)
         {
             const std::int32_t remTurns = std::max<std::int32_t>(1, H - w);
             const MilliFunds budgetW = outcome.remainingFunds + waveBudget;
             const auto st = m.searchStateFromOutcome(outcome);
-            auto waveOut = m.evaluateSingleTurnGreedy(sites, budgetW, w, st, false, true, false, true);
+            const std::int64_t waveShare = workBudget > 0
+                ? std::max<std::int64_t>(0, workBudget - localUsed) : 0;
+            if (workBudget > 0 && waveShare <= 0)
+                break;
+            auto waveOut = m.evaluateSingleTurnGreedy(
+                sites, budgetW, w, st, false, true, false, true, waveShare, nullptr, &localUsed);
             if (w > 0 && waveOut.utility <= 0 && m.m_fast && budgetW >= m.m_fast->maxOwnBuildableCost)
                 break;
             weightedSum += waveOut.utility;
             weightSum += remTurns;
             outcome = std::move(waveOut);
         }
+        if (workUsedOut != nullptr)
+            *workUsedOut += localUsed;
         if (weightSum <= 0)
             return 0;
         return static_cast<MilliFunds>((static_cast<__int128>(weightedSum) * H) / weightSum);
     }
 
+    namespace
+    {
+        std::int64_t remainingSurplusShare(std::int64_t share, std::int64_t used) noexcept
+        {
+            return share > 0 ? std::max<std::int64_t>(1, share - used) : 0;
+        }
+
+        void buildCandidateCaptureProbeClaims(
+            const UnifiedProductionModel & m, int si,
+            const UnifiedProductionInternalAccess::SiteCaptureSurplusContext & ctx,
+            std::vector<std::int32_t> & candProbeClaims, bool & anyRestored)
+        {
+            const auto & input = UnifiedProductionInternalAccess::input(m);
+            const std::size_t tmplCount = UnifiedProductionInternalAccess::fast(m).tmplCount;
+            const std::size_t propCount = input.properties.size();
+            const std::int32_t H = std::max<std::int32_t>(1, input.horizonTurns);
+            const auto & candSite = input.sites[static_cast<std::size_t>(si)];
+            std::int32_t sitePropIdx = -1;
+            for (std::size_t pi = 0; pi < propCount; ++pi)
+            {
+                if (input.properties[pi].tile == candSite.tile)
+                {
+                    sitePropIdx = static_cast<std::int32_t>(pi);
+                    break;
+                }
+            }
+            candProbeClaims = ctx.baseClaimed;
+            std::int32_t candClaimT = 1;
+            anyRestored = false;
+            if (sitePropIdx >= 0)
+            {
+                const std::size_t spi = static_cast<std::size_t>(sitePropIdx);
+                if (candProbeClaims[spi] > 0 && candProbeClaims[spi] < H)
+                    candClaimT = candProbeClaims[spi];
+                if (candProbeClaims[spi] != 0)
+                {
+                    candProbeClaims[spi] = 0;
+                    anyRestored = true;
+                }
+            }
+            const std::int32_t capPtsProbe = std::max<std::int32_t>(1, input.capturePointsToCapture);
+            for (std::size_t pi = 0; pi < propCount; ++pi)
+            {
+                if (static_cast<std::int32_t>(pi) == sitePropIdx || input.properties[pi].blocked ||
+                    input.properties[pi].owner != OwnerSign::Neutral ||
+                    candProbeClaims[pi] <= candClaimT || candProbeClaims[pi] >= H)
+                {
+                    continue;
+                }
+                for (const int ti : candSite.buildableTemplateIndices)
+                {
+                    if (ti < 0 || static_cast<std::size_t>(ti) >= tmplCount)
+                        continue;
+                    const auto & t = input.templates[static_cast<std::size_t>(ti)];
+                    if (!t.canCapture || t.captureRate <= 0 || t.movementPoints <= 0)
+                        continue;
+                    const std::int32_t candWalkT =
+                        UnifiedProductionInternalAccess::travelTurnsSiteToProp(m, si, static_cast<int>(pi), t);
+                    if (candWalkT >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                        continue;
+                    std::int32_t bestOwnWalkT = UNIFIED_PROD_UNREACHABLE_TURNS;
+                    for (const int osi : ctx.ownSites)
+                    {
+                        bestOwnWalkT = std::min(
+                            bestOwnWalkT,
+                            UnifiedProductionInternalAccess::travelTurnsSiteToProp(m, osi, static_cast<int>(pi), t));
+                    }
+                    if (candWalkT < bestOwnWalkT)
+                    {
+                        const std::int32_t capT = (capPtsProbe + t.captureRate - 1) / t.captureRate;
+                        const std::int32_t homeClaimT = bestOwnWalkT >= UNIFIED_PROD_UNREACHABLE_TURNS
+                            ? H
+                            : std::min<std::int32_t>(H, 1 + std::max<std::int32_t>(1, bestOwnWalkT) + capT - 1);
+                        if (homeClaimT > candProbeClaims[pi])
+                        {
+                            candProbeClaims[pi] = homeClaimT;
+                            anyRestored = true;
+                        }
+                    }
+                }
+            }
+        }
+    } // namespace
+
     void UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(
         const UnifiedProductionModel & m, int si, const SiteCaptureSurplusContext & ctx)
     {
         const auto & input = m.m_input;
-        const std::size_t tmplCount = m.m_fast->tmplCount;
         const std::size_t propCount = input.properties.size();
-        const std::int32_t H = std::max<std::int32_t>(1, input.horizonTurns);
         const std::int32_t rolloutWaves = ctx.incWaves;
         const auto & candSite = input.sites[static_cast<std::size_t>(si)];
         const bool isOwnSite = candSite.owner == OwnerSign::Ours;
+        const std::int64_t siteShare = static_cast<std::size_t>(si) < ctx.siteWorkShares.size()
+            ? ctx.siteWorkShares[static_cast<std::size_t>(si)] : 0;
+        std::int64_t localUsed = 0;
         MilliFunds liveSurplus = 0;
         MilliFunds futureSurplus = 0;
         MilliFunds growthFutureSurplus = 0;
@@ -6269,160 +6369,94 @@ namespace Coordinator
                 if (osi != si)
                     refSites.push_back(osi);
             }
-            const MilliFunds withoutLive =
-                evaluateSitesSurplusWith(m, refSites, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed);
+            const MilliFunds withoutLive = evaluateSitesSurplusWith(
+                m, refSites, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed,
+                remainingSurplusShare(siteShare, localUsed), &localUsed);
             liveSurplus = std::max<MilliFunds>(0, ctx.baselineLive - withoutLive);
             if (ctx.growthBudget > 0)
             {
                 const MilliFunds withoutFuture = evaluateSitesMultiWavePerWaveSurplus(
-                    m, refSites, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
+                    m, refSites, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
+                    remainingSurplusShare(siteShare, localUsed), &localUsed);
                 futureSurplus = std::max<MilliFunds>(0, ctx.baselineFuture - withoutFuture);
-                if (ctx.growthBudget > ctx.steadyBudget)
-                {
-                    const MilliFunds withoutGrowth = evaluateSitesMultiWavePerWaveSurplus(
-                        m, refSites, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
-                    growthFutureSurplus = std::max<MilliFunds>(0, ctx.baselineGrowth - withoutGrowth);
-                }
-                else
-                {
-                    growthFutureSurplus = futureSurplus;
-                }
+                growthFutureSurplus = ctx.growthBudget > ctx.steadyBudget
+                    ? std::max<MilliFunds>(0, ctx.baselineGrowth - evaluateSitesMultiWavePerWaveSurplus(
+                          m, refSites, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
+                          remainingSurplusShare(siteShare, localUsed), &localUsed))
+                    : futureSurplus;
             }
         }
         else
         {
             std::vector<int> augmented = ctx.ownSites;
             augmented.push_back(si);
-            const MilliFunds withSiteLive =
-                evaluateSitesSurplusWith(m, augmented, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed);
+            const MilliFunds withSiteLive = evaluateSitesSurplusWith(
+                m, augmented, ctx.steadyBudget, ctx.baseCoverage, ctx.baseClaimed,
+                remainingSurplusShare(siteShare, localUsed), &localUsed);
             liveSurplus = std::max<MilliFunds>(0, withSiteLive - ctx.baselineLive);
             if (candSite.tile != INVALID_TILE && propCount > 0)
             {
-                std::int32_t sitePropIdx = -1;
-                for (std::size_t pi = 0; pi < propCount; ++pi)
-                {
-                    if (input.properties[pi].tile == candSite.tile)
-                    {
-                        sitePropIdx = static_cast<std::int32_t>(pi);
-                        break;
-                    }
-                }
-                std::vector<std::int32_t> candProbeClaims = ctx.baseClaimed;
-                std::int32_t candClaimT = 1;
+                std::vector<std::int32_t> candProbeClaims;
                 bool anyRestored = false;
-                if (sitePropIdx >= 0)
-                {
-                    const std::size_t spi = static_cast<std::size_t>(sitePropIdx);
-                    if (candProbeClaims[spi] > 0 && candProbeClaims[spi] < H)
-                        candClaimT = candProbeClaims[spi];
-                    if (candProbeClaims[spi] != 0)
-                    {
-                        candProbeClaims[spi] = 0;
-                        anyRestored = true;
-                    }
-                }
-                const std::int32_t capPtsProbe = std::max<std::int32_t>(1, input.capturePointsToCapture);
-                for (std::size_t pi = 0; pi < propCount; ++pi)
-                {
-                    if (static_cast<std::int32_t>(pi) == sitePropIdx || input.properties[pi].blocked ||
-                        input.properties[pi].owner != OwnerSign::Neutral ||
-                        candProbeClaims[pi] <= candClaimT || candProbeClaims[pi] >= H)
-                    {
-                        continue;
-                    }
-                    for (const int ti : candSite.buildableTemplateIndices)
-                    {
-                        if (ti < 0 || static_cast<std::size_t>(ti) >= tmplCount)
-                            continue;
-                        const auto & t = input.templates[static_cast<std::size_t>(ti)];
-                        if (!t.canCapture || t.captureRate <= 0 || t.movementPoints <= 0)
-                            continue;
-                        const std::int32_t candWalkT = m.travelTurnsSiteToProp(si, static_cast<int>(pi), t);
-                        if (candWalkT >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                            continue;
-                        std::int32_t bestOwnWalkT = UNIFIED_PROD_UNREACHABLE_TURNS;
-                        for (const int osi : ctx.ownSites)
-                            bestOwnWalkT = std::min(bestOwnWalkT, m.travelTurnsSiteToProp(osi, static_cast<int>(pi), t));
-                        if (candWalkT < bestOwnWalkT)
-                        {
-                            const std::int32_t capT = (capPtsProbe + t.captureRate - 1) / t.captureRate;
-                            const std::int32_t homeClaimT = bestOwnWalkT >= UNIFIED_PROD_UNREACHABLE_TURNS
-                                ? H
-                                : std::min<std::int32_t>(H, 1 + std::max<std::int32_t>(1, bestOwnWalkT) + capT - 1);
-                            if (homeClaimT > candProbeClaims[pi])
-                            {
-                                candProbeClaims[pi] = homeClaimT;
-                                anyRestored = true;
-                            }
-                        }
-                    }
-                }
+                buildCandidateCaptureProbeClaims(m, si, ctx, candProbeClaims, anyRestored);
                 if (anyRestored)
                 {
-                    const MilliFunds baselineProbe =
-                        evaluateSitesSurplusWith(m, ctx.ownSites, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims);
-                    const MilliFunds withSiteProbe =
-                        evaluateSitesSurplusWith(m, augmented, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims);
+                    const MilliFunds baselineProbe = evaluateSitesSurplusWith(
+                        m, ctx.ownSites, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims,
+                        remainingSurplusShare(siteShare, localUsed), &localUsed);
+                    const MilliFunds withSiteProbe = evaluateSitesSurplusWith(
+                        m, augmented, ctx.steadyBudget, ctx.baseCoverage, candProbeClaims,
+                        remainingSurplusShare(siteShare, localUsed), &localUsed);
                     liveSurplus = std::max(liveSurplus, std::max<MilliFunds>(0, withSiteProbe - baselineProbe));
                 }
             }
             if (ctx.growthBudget > 0)
             {
                 const MilliFunds withSiteFuture = evaluateSitesMultiWavePerWaveSurplus(
-                    m, augmented, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
+                    m, augmented, ctx.steadyBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
+                    remainingSurplusShare(siteShare, localUsed), &localUsed);
                 futureSurplus = std::max<MilliFunds>(0, withSiteFuture - ctx.baselineFuture);
-                if (ctx.growthBudget > ctx.steadyBudget)
-                {
-                    const MilliFunds withSiteGrowth = evaluateSitesMultiWavePerWaveSurplus(
-                        m, augmented, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed);
-                    growthFutureSurplus = std::max<MilliFunds>(0, withSiteGrowth - ctx.baselineGrowth);
-                }
-                else
-                {
-                    growthFutureSurplus = futureSurplus;
-                }
+                growthFutureSurplus = ctx.growthBudget > ctx.steadyBudget
+                    ? std::max<MilliFunds>(0, evaluateSitesMultiWavePerWaveSurplus(
+                          m, augmented, ctx.growthBudget, rolloutWaves, ctx.futureCoverage, ctx.futureClaimed,
+                          remainingSurplusShare(siteShare, localUsed), &localUsed) - ctx.baselineGrowth)
+                    : futureSurplus;
             }
         }
         MilliFunds recurringSiteWave = std::max(futureSurplus, growthFutureSurplus);
         // Multi-turn banked income unlocks sites whose cheapest build exceeds single-wave income.
-        if (recurringSiteWave <= 0 &&
-            static_cast<std::size_t>(si) < m.m_fast->siteMinBuildableCost.size())
+        if (recurringSiteWave <= 0 && static_cast<std::size_t>(si) < m.m_fast->siteMinBuildableCost.size())
         {
             const MilliFunds candMinCost = m.m_fast->siteMinBuildableCost[static_cast<std::size_t>(si)];
             if (candMinCost > ctx.growthBudget &&
                 static_cast<__int128>(candMinCost) <= static_cast<__int128>(ctx.growthBudget) * ctx.incWaves)
             {
+                std::vector<int> altSites;
                 if (isOwnSite)
                 {
-                    std::vector<int> refSites;
-                    refSites.reserve(ctx.ownSites.size());
                     for (const int osi : ctx.ownSites)
-                    {
-                        if (osi != si)
-                            refSites.push_back(osi);
-                    }
-                    const MilliFunds withBank =
-                        evaluateSitesSurplusWith(m, ctx.ownSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed);
-                    const MilliFunds withoutBank =
-                        evaluateSitesSurplusWith(m, refSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed);
-                    const MilliFunds bankDelta = std::max<MilliFunds>(0, withBank - withoutBank);
-                    recurringSiteWave = static_cast<MilliFunds>(
-                        (static_cast<__int128>(bankDelta) * ctx.growthBudget) / candMinCost);
+                        if (osi != si) altSites.push_back(osi);
                 }
                 else
                 {
-                    std::vector<int> augmented = ctx.ownSites;
-                    augmented.push_back(si);
-                    const MilliFunds baseBank =
-                        evaluateSitesSurplusWith(m, ctx.ownSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed);
-                    const MilliFunds withBank =
-                        evaluateSitesSurplusWith(m, augmented, candMinCost, ctx.futureCoverage, ctx.futureClaimed);
-                    const MilliFunds bankDelta = std::max<MilliFunds>(0, withBank - baseBank);
-                    recurringSiteWave = static_cast<MilliFunds>(
-                        (static_cast<__int128>(bankDelta) * ctx.growthBudget) / candMinCost);
+                    altSites = ctx.ownSites;
+                    altSites.push_back(si);
                 }
+                const MilliFunds ownBank = evaluateSitesSurplusWith(
+                    m, ctx.ownSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed,
+                    remainingSurplusShare(siteShare, localUsed), &localUsed);
+                const MilliFunds altBank = evaluateSitesSurplusWith(
+                    m, altSites, candMinCost, ctx.futureCoverage, ctx.futureClaimed,
+                    remainingSurplusShare(siteShare, localUsed), &localUsed);
+                const MilliFunds bankDelta = isOwnSite
+                    ? std::max<MilliFunds>(0, ownBank - altBank)
+                    : std::max<MilliFunds>(0, altBank - ownBank);
+                recurringSiteWave = static_cast<MilliFunds>(
+                    (static_cast<__int128>(bankDelta) * ctx.growthBudget) / candMinCost);
             }
         }
+        if (ctx.siteWorkUsed != nullptr && static_cast<std::size_t>(si) < ctx.siteWorkUsed->size())
+            (*ctx.siteWorkUsed)[static_cast<std::size_t>(si)] = localUsed;
         const MilliFunds oneTimeCapperWave = std::max<MilliFunds>(0, liveSurplus - recurringSiteWave);
         if (isOwnSite)
         {
@@ -6551,8 +6585,23 @@ namespace Coordinator
         fast.dynSnap = fast.mutableDynSnap;
         FastCache::StaticCache::ScopedFreeze scFreeze(fast.sc.get());
 
-        const MilliFunds baselineLive =
-            UnifiedProductionInternalAccess::evaluateSitesSurplusWith(*this, ownSites, liveProbeBudget, baseCoverage, baseClaimed);
+        std::int64_t * parentSurplusWork = !detail::threadLocalInUnifiedPool() ? m_input.workLeft : nullptr;
+        const bool hasExplicitPool = parentSurplusWork != nullptr || m_input.planWorkBudget > 0;
+        const auto currentAvailPool = [&]() noexcept -> std::int64_t {
+            std::int64_t p = parentSurplusWork != nullptr
+                ? std::max<std::int64_t>(0, *parentSurplusWork) : m_input.planWorkBudget;
+            if (m_input.planWorkBudget > 0)
+                p = std::min(p, m_input.planWorkBudget);
+            return p;
+        };
+        std::int64_t baseSurplusUsed = 0;
+        const std::int64_t liveShare = currentAvailPool();
+        const MilliFunds baselineLive = (!hasExplicitPool || liveShare > 0)
+            ? UnifiedProductionInternalAccess::evaluateSitesSurplusWith(
+                  *this, ownSites, liveProbeBudget, baseCoverage, baseClaimed, liveShare, &baseSurplusUsed)
+            : 0;
+        if (parentSurplusWork != nullptr)
+            *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - baseSurplusUsed);
         std::vector<std::int32_t> futureClaimed(propCount, H);
         for (std::size_t pi = 0; pi < propCount && pi < futureClaimed.size(); ++pi)
         {
@@ -6591,21 +6640,44 @@ namespace Coordinator
                 futureCoverage[ei] = 1.0;
         }
         const std::int32_t rolloutWaves = incWaves;
-        const MilliFunds baselineFuture = UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
-            *this, ownSites, steadyBudget, rolloutWaves, futureCoverage, futureClaimed);
-        const MilliFunds baselineGrowth = growthBudget > steadyBudget
+        std::int64_t futSurplusUsed = 0;
+        const std::int64_t futShare = currentAvailPool();
+        const MilliFunds baselineFuture = (!hasExplicitPool || futShare > 0)
             ? UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
-                  *this, ownSites, growthBudget, rolloutWaves, futureCoverage, futureClaimed)
+                  *this, ownSites, steadyBudget, rolloutWaves, futureCoverage, futureClaimed, futShare, &futSurplusUsed)
+            : 0;
+        if (parentSurplusWork != nullptr)
+            *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - futSurplusUsed);
+        std::int64_t growthSurplusUsed = 0;
+        const std::int64_t growthShare = currentAvailPool();
+        const MilliFunds baselineGrowth = growthBudget > steadyBudget
+            ? ((!hasExplicitPool || growthShare > 0)
+                   ? UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
+                         *this, ownSites, growthBudget, rolloutWaves, futureCoverage, futureClaimed, growthShare,
+                         &growthSurplusUsed)
+                   : 0)
             : baselineFuture;
+        if (parentSurplusWork != nullptr)
+            *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - growthSurplusUsed);
 
         std::vector<MilliFunds> computedSurplus(siteCount, 0);
         std::vector<MilliFunds> computedOneTime(siteCount, 0);
         std::vector<MilliFunds> computedOwnLoss(siteCount, 0);
         std::vector<MilliFunds> computedOwnOneTime(siteCount, 0);
+        std::vector<std::int64_t> siteWorkShares;
+        std::vector<std::int64_t> siteWorkUsed(siteCount, 0);
+        if (hasExplicitPool && siteCount > 0)
+        {
+            const std::int64_t availPool = currentAvailPool();
+            siteWorkShares.resize(siteCount, 0);
+            for (std::size_t si = 0; si < siteCount; ++si)
+                siteWorkShares[si] = std::max<std::int64_t>(1, deterministicTaskWorkShare(availPool, si, siteCount));
+        }
 
         const UnifiedProductionInternalAccess::SiteCaptureSurplusContext surplusCtx{
             ownSites, liveProbeBudget, growthBudget, incWaves, baseCoverage, futureCoverage, baseClaimed, futureClaimed,
             baselineLive, baselineFuture, baselineGrowth,
+            siteWorkShares, &siteWorkUsed,
             computedSurplus, computedOneTime, computedOwnLoss, computedOwnOneTime,
         };
 
@@ -6616,20 +6688,42 @@ namespace Coordinator
             std::vector<UnifiedProductionModel> workers;
             workers.reserve(workerCount);
             for (std::size_t wi = 0; wi < workerCount; ++wi)
+            {
                 workers.push_back(cloneForParallelWorker());
+                UnifiedProductionInternalAccess::bindWorkerMasterReadCaches(workers.back(), *this);
+            }
             UnifiedThreadPool::instance().parallelFor(
                 static_cast<int>(siteCount), poolThreads, [&](int wi, int idx) {
-                    UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(
-                        workers[static_cast<std::size_t>(wi)], idx, surplusCtx);
+                    auto & w = workers[static_cast<std::size_t>(wi)];
+                    UnifiedProductionInternalAccess::resetWorkerSearchCaches(w);
+                    UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(w, idx, surplusCtx);
                 });
+        }
+        else if (!fast.isParallelWorker && siteCount > 1)
+        {
+            UnifiedProductionModel seqWorker = cloneForParallelWorker();
+            UnifiedProductionInternalAccess::bindWorkerMasterReadCaches(seqWorker, *this);
+            for (int si = 0; si < static_cast<int>(siteCount); ++si)
+            {
+                if (!detail::threadLocalInUnifiedPool())
+                    pumpUiEventsIfDue();
+                UnifiedProductionInternalAccess::resetWorkerSearchCaches(seqWorker);
+                UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(seqWorker, si, surplusCtx);
+            }
         }
         else
         {
             for (int si = 0; si < static_cast<int>(siteCount); ++si)
             {
-                pumpUiEventsIfDue();
+                if (!detail::threadLocalInUnifiedPool())
+                    pumpUiEventsIfDue();
                 UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(*this, si, surplusCtx);
             }
+        }
+        if (parentSurplusWork != nullptr)
+        {
+            for (const std::int64_t u : siteWorkUsed)
+                *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - u);
         }
 
         dyn.siteCaptureSurplusByIdx = std::move(computedSurplus);

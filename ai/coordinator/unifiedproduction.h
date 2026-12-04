@@ -32,35 +32,16 @@ namespace Coordinator
     inline constexpr std::int32_t UNIFIED_PROD_REPAIR_STEPS = 2;
     inline constexpr double UNIFIED_PROD_DEFAULT_REPAIR_STEPS_SENTINEL = -1.0;
     inline constexpr double UNIFIED_PROD_UNCOMPUTED_DAMAGE = -1.0;
-    inline constexpr std::int64_t UNIFIED_PROD_TACTICAL_WORK_TARIFF = 1'000;
-    inline constexpr std::int64_t UNIFIED_PROD_TURN_WORK_BUDGET = 240'000;
 
-    struct ScopedProdWorkAdapter
+    constexpr std::int64_t deterministicTaskWorkShare(
+        std::int64_t pool, std::size_t idx, std::size_t count) noexcept
     {
-        std::int64_t * tacticalWork{nullptr};
-        std::int64_t startProd{0};
-        std::int64_t prodLeft{0};
-
-        explicit ScopedProdWorkAdapter(std::int64_t * tw, int divisor = 1) noexcept
-            : tacticalWork(tw),
-              startProd(tw != nullptr
-                            ? std::max<std::int64_t>(
-                                  0, *tw / (UNIFIED_PROD_TACTICAL_WORK_TARIFF * std::max(1, divisor)))
-                            : 0),
-              prodLeft(startProd)
-        {
-        }
-
-        ~ScopedProdWorkAdapter() noexcept
-        {
-            if (tacticalWork != nullptr && startProd > prodLeft)
-            {
-                const std::int64_t spent = (startProd - std::max<std::int64_t>(0, prodLeft)) *
-                    UNIFIED_PROD_TACTICAL_WORK_TARIFF;
-                *tacticalWork = std::max<std::int64_t>(0, *tacticalWork - spent);
-            }
-        }
-    };
+        if (pool <= 0 || count == 0 || idx >= count)
+            return 0;
+        const std::int64_t base = pool / static_cast<std::int64_t>(count);
+        const std::int64_t rem = pool % static_cast<std::int64_t>(count);
+        return base + (static_cast<std::int64_t>(idx) < rem ? 1 : 0);
+    }
 
     enum class TeamSide : std::uint8_t
     {
@@ -464,6 +445,7 @@ namespace Coordinator
         const std::vector<ProjectedProductionSpawn> & projectedEnemySpawns() const { return m_input.projectedEnemySpawns; }
         const std::vector<ProjectedProductionSpawn> & projectedOwnSpawns() const { return m_input.projectedOwnSpawns; }
         void setProjectedOwnSpawns(std::vector<ProjectedProductionSpawn> spawns) { m_input.projectedOwnSpawns = std::move(spawns); }
+        void clearStoredWorkPointer() noexcept { m_input.workLeft = nullptr; }
 
         MilliFunds currentFunds() const { return m_input.currentFunds; }
         MilliFunds nextTurnIncome() const { return m_input.nextTurnIncome; }
@@ -506,10 +488,14 @@ namespace Coordinator
                                           std::int64_t * liveWorkLeft = nullptr) const;
 
         MilliFunds enemySpendableFunds() const;
+        ProductionPlan enemyPlanBuilds(std::span<const TilePoint> openEnemySites,
+                                       MilliFunds spendableFunds = -1,
+                                       std::int64_t * liveWorkLeft = nullptr) const;
         MilliFunds enemyMarginalOpenSitesValue(std::span<const TilePoint> openEnemySites,
                                                MilliFunds spendableFunds = -1,
                                                std::int64_t * liveWorkLeft = nullptr) const;
-        void prewarmForParallelEval(bool includeMirroredEnemy = true) const;
+        void prewarmForParallelEval(bool includeMirroredEnemy = true,
+                                    std::int64_t * liveWorkLeft = nullptr) const;
 
         // Exact horizon utility of placing a free unit of templateIndex at siteTile (evaluated at its true replacementCost).
         MilliFunds zeroCostSpawnHorizonValue(TilePoint siteTile, int templateIndex) const;

@@ -16,8 +16,6 @@ namespace Coordinator
 {
     namespace
     {
-        static_assert(UNIFIED_PROD_TURN_WORK_BUDGET * UNIFIED_PROD_TACTICAL_WORK_TARIFF ==
-                      UNIFIED_SEARCH_WORK_BUDGET);
         constexpr double NO_SURVIVE_ZERO_HP = 0.0;
         constexpr std::size_t PREWARM_MAX_FLAT_DEFENSE_CELLS = 100'000;
         constexpr int MAX_WALLBREAK_FLOOR_TICKS = 1;
@@ -1845,12 +1843,21 @@ namespace Coordinator
         }
         if (m_productionModel != nullptr && m_productionModel->valid())
         {
-            m_productionModel->prewarmForParallelEval();
+            m_productionModel->prewarmForParallelEval(true, &m_work);
             static constexpr std::size_t OPEN_SITE_PREWARM_BITS = 64;
-            static constexpr int OPEN_SITE_PREWARM_DIVISOR = 8;
-            ScopedProdWorkAdapter prewarmBudget(&m_work, OPEN_SITE_PREWARM_DIVISOR);
-            std::int64_t remPrewarmMasks = static_cast<std::int64_t>(
-                (1 + m_static->friendlyFactories.size()) + (1 + m_static->enemyFactories.size()));
+            const auto buildMaskSites = [](const std::vector<TilePoint> & factories, std::uint64_t mask) {
+                std::vector<TilePoint> openSites;
+                openSites.reserve(factories.size());
+                for (std::size_t i = 0; i < factories.size(); ++i)
+                {
+                    if ((mask & (std::uint64_t{1} << i)) != 0ULL)
+                        openSites.push_back(factories[i]);
+                }
+                return openSites;
+            };
+            const auto planBuiltAtTile = [](const ProductionPlan & p, TilePoint t) {
+                return std::ranges::any_of(p.orders, [t](const ProductionBuildOrder & o) { return o.tile == t; });
+            };
             if (m_fast && !m_static->friendlyFactories.empty() &&
                 m_static->friendlyFactories.size() <= OPEN_SITE_PREWARM_BITS)
             {
@@ -1878,32 +1885,33 @@ namespace Coordinator
                         if (fi >= 0)
                             fixedOccMask |= (std::uint64_t{1} << static_cast<std::size_t>(fi));
                     }
-                    const auto prewarmFriendlyMask = [&](std::uint64_t mask) {
-                        const FastCache::OpenSiteCacheKey key{mask, spendable, false};
-                        if (mask == 0ULL || m_fast->openSiteValueCache.contains(key))
-                            return;
-                        std::vector<TilePoint> openSites;
-                        openSites.reserve(m_static->friendlyFactories.size());
-                        for (std::size_t i = 0; i < m_static->friendlyFactories.size(); ++i)
-                        {
-                            if ((mask & (std::uint64_t{1} << i)) != 0ULL)
-                                openSites.push_back(m_static->friendlyFactories[i]);
-                        }
-                        std::int64_t maskSlice = std::max<std::int64_t>(
-                            1, prewarmBudget.prodLeft / std::max<std::int64_t>(1, remPrewarmMasks));
-                        const std::int64_t startSlice = maskSlice;
-                        m_fast->openSiteValueCache.emplace(
-                            key, m_productionModel->marginalOpenSitesValue(openSites, spendable, {}, &maskSlice));
-                        prewarmBudget.prodLeft = std::max<std::int64_t>(0, prewarmBudget.prodLeft - (startSlice - maskSlice));
-                        remPrewarmMasks = std::max<std::int64_t>(1, remPrewarmMasks - 1);
-                    };
                     const std::uint64_t baseMask = allMask & ~fixedOccMask;
-                    prewarmFriendlyMask(baseMask);
-                    for (std::size_t i = 0; i < m_static->friendlyFactories.size(); ++i)
+                    if (baseMask != 0ULL && m_work > 0)
                     {
-                        const std::uint64_t bit = std::uint64_t{1} << i;
-                        if ((baseMask & bit) != 0ULL)
-                            prewarmFriendlyMask(baseMask & ~bit);
+                        const ProductionPlan basePlan = m_productionModel->planBuilds(
+                            buildMaskSites(m_static->friendlyFactories, baseMask), spendable, {}, &m_work);
+                        const MilliFunds baseVal = std::max<MilliFunds>(0, basePlan.totalValue - basePlan.saveOnlyValue);
+                        m_fast->openSiteValueCache.emplace(FastCache::OpenSiteCacheKey{baseMask, spendable, false}, baseVal);
+                        for (std::size_t i = 0; i < m_static->friendlyFactories.size() && m_work > 0; ++i)
+                        {
+                            const std::uint64_t bit = std::uint64_t{1} << i;
+                            const std::uint64_t subMask = baseMask & ~bit;
+                            if ((baseMask & bit) == 0ULL || subMask == 0ULL)
+                                continue;
+                            const FastCache::OpenSiteCacheKey subKey{subMask, spendable, false};
+                            if (m_fast->openSiteValueCache.contains(subKey))
+                                continue;
+                            // Exact monotonicity: an untruncated optimum that skips site i stays optimal without site i.
+                            if (!basePlan.budgetExhausted && !planBuiltAtTile(basePlan, m_static->friendlyFactories[i]))
+                            {
+                                m_fast->openSiteValueCache.emplace(subKey, baseVal);
+                                continue;
+                            }
+                            m_fast->openSiteValueCache.emplace(
+                                subKey,
+                                m_productionModel->marginalOpenSitesValue(
+                                    buildMaskSites(m_static->friendlyFactories, subMask), spendable, {}, &m_work));
+                        }
                     }
                 }
             }
@@ -1932,32 +1940,58 @@ namespace Coordinator
                     if (fi >= 0)
                         eFixedOccMask |= (std::uint64_t{1} << static_cast<std::size_t>(fi));
                 }
-                const auto prewarmEnemyMask = [&](std::uint64_t mask) {
-                    const FastCache::OpenSiteCacheKey eKey{mask, eSpendable, true};
-                    if (mask == 0ULL || m_fast->openSiteValueCache.contains(eKey))
-                        return;
-                    std::vector<TilePoint> openSites;
-                    openSites.reserve(m_static->enemyFactories.size());
-                    for (std::size_t i = 0; i < m_static->enemyFactories.size(); ++i)
-                    {
-                        if ((mask & (std::uint64_t{1} << i)) != 0ULL)
-                            openSites.push_back(m_static->enemyFactories[i]);
-                    }
-                    std::int64_t maskSlice = std::max<std::int64_t>(
-                        1, prewarmBudget.prodLeft / std::max<std::int64_t>(1, remPrewarmMasks));
-                    const std::int64_t startSlice = maskSlice;
-                    m_fast->openSiteValueCache.emplace(
-                        eKey, m_productionModel->enemyMarginalOpenSitesValue(openSites, eSpendable, &maskSlice));
-                    prewarmBudget.prodLeft = std::max<std::int64_t>(0, prewarmBudget.prodLeft - (startSlice - maskSlice));
-                    remPrewarmMasks = std::max<std::int64_t>(1, remPrewarmMasks - 1);
-                };
+                const bool hasEnemyBuildable = !m_productionModel->input().templates.empty() &&
+                    std::ranges::any_of(m_productionModel->input().sites, [](const UnifiedProductionSite & s) {
+                        return s.owner == OwnerSign::Enemy && !s.buildableTemplateIndices.empty();
+                    });
                 const std::uint64_t eBaseMask = eAllMask & ~eFixedOccMask;
-                prewarmEnemyMask(eBaseMask);
-                for (std::size_t i = 0; i < m_static->enemyFactories.size(); ++i)
+                if (eBaseMask != 0ULL && m_work > 0)
                 {
-                    const std::uint64_t bit = std::uint64_t{1} << i;
-                    if ((eBaseMask & bit) != 0ULL)
-                        prewarmEnemyMask(eBaseMask & ~bit);
+                    if (hasEnemyBuildable)
+                    {
+                        const ProductionPlan eBasePlan = m_productionModel->enemyPlanBuilds(
+                            buildMaskSites(m_static->enemyFactories, eBaseMask), eSpendable, &m_work);
+                        const MilliFunds eBaseVal = std::max<MilliFunds>(0, eBasePlan.totalValue - eBasePlan.saveOnlyValue);
+                        m_fast->openSiteValueCache.emplace(FastCache::OpenSiteCacheKey{eBaseMask, eSpendable, true}, eBaseVal);
+                        for (std::size_t i = 0; i < m_static->enemyFactories.size() && m_work > 0; ++i)
+                        {
+                            const std::uint64_t bit = std::uint64_t{1} << i;
+                            const std::uint64_t subMask = eBaseMask & ~bit;
+                            if ((eBaseMask & bit) == 0ULL || subMask == 0ULL)
+                                continue;
+                            const FastCache::OpenSiteCacheKey subKey{subMask, eSpendable, true};
+                            if (m_fast->openSiteValueCache.contains(subKey))
+                                continue;
+                            if (!eBasePlan.budgetExhausted && !planBuiltAtTile(eBasePlan, m_static->enemyFactories[i]))
+                            {
+                                m_fast->openSiteValueCache.emplace(subKey, eBaseVal);
+                                continue;
+                            }
+                            m_fast->openSiteValueCache.emplace(
+                                subKey,
+                                m_productionModel->enemyMarginalOpenSitesValue(
+                                    buildMaskSites(m_static->enemyFactories, subMask), eSpendable, &m_work));
+                        }
+                    }
+                    else
+                    {
+                        const auto prewarmStaticEnemyMask = [&](std::uint64_t mask) {
+                            const FastCache::OpenSiteCacheKey eKey{mask, eSpendable, true};
+                            if (mask == 0ULL || m_work <= 0 || m_fast->openSiteValueCache.contains(eKey))
+                                return;
+                            m_fast->openSiteValueCache.emplace(
+                                eKey,
+                                m_productionModel->enemyMarginalOpenSitesValue(
+                                    buildMaskSites(m_static->enemyFactories, mask), eSpendable, &m_work));
+                        };
+                        prewarmStaticEnemyMask(eBaseMask);
+                        for (std::size_t i = 0; i < m_static->enemyFactories.size(); ++i)
+                        {
+                            const std::uint64_t bit = std::uint64_t{1} << i;
+                            if ((eBaseMask & bit) != 0ULL)
+                                prewarmStaticEnemyMask(eBaseMask & ~bit);
+                        }
+                    }
                 }
             }
         }
