@@ -1234,6 +1234,29 @@ namespace Coordinator
             return minimumIncome(firstWave) + minimumIncome(firstWave + 1) < maxBuildableCost;
         }
 
+        bool incomeFundsAllFutureSites(const UnifiedProductionModel & model,
+                                       std::span<const int> sites, std::int32_t firstWave)
+        {
+            const auto * fast = Access::fastPtr(model);
+            if (fast == nullptr || fast->sitePrices == nullptr)
+                return false;
+            const auto & input = Access::input(model);
+            const MilliFunds repair = firstWave <= 2 && input.horizonTurns > 3
+                ? std::max<MilliFunds>(0, input.wave2RepairBill) : 0;
+            __int128 funds = std::max<__int128>(0, static_cast<__int128>(input.nextTurnIncome) - repair);
+            for (const int site : sites)
+            {
+                if (site < 0 || static_cast<std::size_t>(site) >= fast->sitePrices->size())
+                    return false;
+                funds -= (*fast->sitePrices)[static_cast<std::size_t>(site)].maxFutureBuildCost;
+                if (funds < 0)
+                    return false;
+            }
+            // A slope segment ends at the sum of the current purchase costs.
+            // Income covers that sum, so extra carry cannot fund any segment.
+            return true;
+        }
+
         std::vector<LpSlopeSeg> dropLeadingSlopeCapacity(
             std::span<const LpSlopeSeg> segs, MilliFunds leadBudget, MilliFunds & baseCeilingOut)
         {
@@ -3697,8 +3720,9 @@ namespace Coordinator
             }
         }
 
-        const bool useCarryTail =
-            allowCarryTail && (trySeeds || spawnTurn >= 1) && (spawnTurn + 1 < m_input.horizonTurns - 1);
+        const bool useCarryTail = allowCarryTail && (trySeeds || spawnTurn >= 1) &&
+            (spawnTurn + 1 < m_input.horizonTurns - 1) &&
+            !incomeFundsAllFutureSites(*this, siteIndices, spawnTurn + 1);
         const bool useGreedyMemo = trySeeds && m_fast != nullptr;
         if (useGreedyMemo)
         {
@@ -4479,7 +4503,8 @@ namespace Coordinator
                         allOwnSites, nextFunds, searchStateFromOutcome(out), nextWave, projectActiveClaims,
                         remW, &subExhausted, &subWork);
                 }
-                else if (out.remainingFunds > 0 && nextFunds > 0)
+                else if (out.remainingFunds > 0 && nextFunds > 0 &&
+                         !incomeFundsAllFutureSites(*this, allOwnSites, nextWave))
                 {
                     std::int64_t carryWork = 0;
                     totalFuture += evaluateWaveCarryoverLp(allOwnSites, out, nextWave, projectActiveClaims, &carryWork);
@@ -4740,7 +4765,8 @@ namespace Coordinator
                         ? unpackCachedSlopePairs(m_fast->cachedOptWave1Slopes)
                         : buildWaveSitesSlopeHull(*this, futureSites, 1, maxW1Spend, rootState);
                     std::vector<LpSlopeSeg> seqFutureMerged = optWave1Slopes;
-                    if (m_input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
+                    if (m_input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN &&
+                        !incomeFundsAllFutureSites(*this, futureSites, 2))
                     {
                         const MilliFunds maxSingleTmplCost = m_fast ? m_fast->maxOwnBuildableCost : 0;
                         const MilliFunds sumFutMaxCost = sumBuildableMaxCost(m_fast.get(), futureSites);

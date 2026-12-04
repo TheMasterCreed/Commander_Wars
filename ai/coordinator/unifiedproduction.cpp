@@ -1549,7 +1549,8 @@ namespace Coordinator
             const auto & buildable = site.buildableTemplateIndices;
             if (buildable.empty())
                 continue;
-            auto & prices = (*index)[siteIndex];
+            auto & row = (*index)[siteIndex];
+            auto & prices = row.overrides;
             const auto indexOverrides = [&](std::span<const MilliFunds> overrides,
                                             MilliFunds SiteTemplatePrice::* value) {
                 if (overrides.size() != buildable.size())
@@ -1573,6 +1574,17 @@ namespace Coordinator
             indexOverrides(site.buildableTemplateFutureCosts.empty()
                                ? site.buildableTemplateCosts : site.buildableTemplateFutureCosts,
                            &SiteTemplatePrice::future);
+            for (const int templateIndex : buildable)
+            {
+                if (templateIndex < 0 || static_cast<std::size_t>(templateIndex) >= input.templates.size())
+                    continue;
+                const auto ti = static_cast<std::size_t>(templateIndex);
+                const auto & tmpl = input.templates[ti];
+                const MilliFunds overrideCost = prices.empty() ? 0 : prices[ti].future;
+                const MilliFunds cost = overrideCost > 0 ? overrideCost :
+                    (tmpl.futureCost > 0 ? tmpl.futureCost : tmpl.cost);
+                row.maxFutureBuildCost = std::max(row.maxFutureBuildCost, cost);
+            }
         }
         return index;
     }
@@ -1587,7 +1599,7 @@ namespace Coordinator
             const auto siteIndex = static_cast<std::size_t>(siteIdx);
             if (m_fast != nullptr && m_fast->sitePrices != nullptr)
             {
-                const auto & prices = (*m_fast->sitePrices)[siteIndex];
+                const auto & prices = (*m_fast->sitePrices)[siteIndex].overrides;
                 if (!prices.empty())
                 {
                     const auto & price = prices[static_cast<std::size_t>(tmplIdx)];

@@ -1620,7 +1620,12 @@ namespace Coordinator
             MilliFunds today{0};
             MilliFunds future{0};
         };
-        using SitePriceIndex = std::vector<std::vector<SiteTemplatePrice>>;
+        struct SitePriceRow
+        {
+            std::vector<SiteTemplatePrice> overrides;
+            MilliFunds maxFutureBuildCost{0};
+        };
+        using SitePriceIndex = std::vector<SitePriceRow>;
         static std::shared_ptr<const SitePriceIndex> buildSitePriceIndex(const ProductionModelInput & input);
         std::shared_ptr<const SitePriceIndex> sitePrices;
 
