@@ -1537,12 +1537,17 @@ namespace Coordinator
                             {
                                 zoneList.push_back({stake, neutralInc, bestScreened, bestUnscreened,
                                                     rt.occupyingEnemies, rt.propIdx});
+                                if (rt.propIdx >= 0)
+                                    fast->indirectZoneClaimProps.set(static_cast<std::size_t>(rt.propIdx));
                             }
                         }
                     }
                 }
             }
         }
+
+        fast->futureMemoClaimProps = FastCache::buildFutureMemoClaimProps(
+            fast->activeCapperProps, m_input.properties, fast->indirectZoneClaimProps);
 
         // Precompute static own-site capper walk-floor base (offset by spawnTurn inside evaluateTransportGain).
         fast->ownSiteCapperWalkFloorBase.assign(propCount, UNIFIED_PROD_UNREACHABLE_TURNS);

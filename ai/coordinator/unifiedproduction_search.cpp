@@ -23,6 +23,16 @@ namespace Coordinator
             std::size_t pi, std::int32_t rawC) noexcept;
         MilliFunds sumBuildableMaxCost(const FastCache * fast, std::span<const int> sites) noexcept;
 
+        std::int32_t carryCurveClaim(const FastCache & fast, const FastCache::DynamicSnapshot & snap,
+                                    std::int32_t horizon, std::int32_t wave, std::size_t property,
+                                    std::int32_t claim) noexcept
+        {
+            // Indirect denial can arrive before the cheapest capper.
+            if (fast.indirectZoneClaimProps.test(property))
+                return claim;
+            return clampCarryoverPropClaim(fast, snap, horizon, wave, wave + 1, property, claim);
+        }
+
         constexpr std::size_t PROD_EXACT_CACHE_MAX_ENTRIES = 8192;
         constexpr std::int32_t MIN_HORIZON_FOR_WAVE2_SPAWN = 3;
         constexpr std::int64_t UNBOUNDED_PROD_WORK_BUDGET = std::numeric_limits<std::int64_t>::max() / 4;
@@ -412,18 +422,6 @@ namespace Coordinator
                 covBits[i] = std::bit_cast<std::uint64_t>(c);
             }
             const std::int32_t horizon = input.horizonTurns;
-            std::span<const std::int32_t> claimsSpan = st.claims;
-            if (h.projectActiveClaims)
-            {
-                auto & activeClaims = fast.scratchWaveClaims;
-                activeClaims.resize(fast.activeCapperProps.size());
-                for (std::size_t i = 0; i < fast.activeCapperProps.size(); ++i)
-                {
-                    const std::size_t pi = static_cast<std::size_t>(fast.activeCapperProps[i]);
-                    activeClaims[i] = pi < st.claims.size() ? st.claims[pi] : horizon;
-                }
-                claimsSpan = activeClaims;
-            }
             const auto & threat = Access::enemyPerTurnThreat(h.mdl);
             auto & stopBuf = fast.scratchStopTurns;
             stopBuf.resize(waveStopEnemies.size());
@@ -471,7 +469,8 @@ namespace Coordinator
                 (h.spawnTurn == 0) ? st.absorbedE0StrikerMask.view() : emptyMask.view(),
                 h.siteIndices,
                 covBits,
-                claimsSpan,
+                // A memo hit restores the entire winning outcome, including its claims.
+                st.claims,
                 stopBuf,
                 frontCapSpan};
         }
@@ -1882,23 +1881,22 @@ namespace Coordinator
                     const double c = (ei < postWave.coverage.size() && postWave.coverage[ei] > 0.0) ? postWave.coverage[ei] : 0.0;
                     covBits[i] = std::bit_cast<std::uint64_t>(c);
                 }
-                const std::int32_t minMeaningfulClaim = wave + 1;
                 auto & activeClaims = fast->scratchWaveClaims;
                 if (projectActiveClaims)
                 {
-                    activeClaims.resize(fast->activeCapperProps.size());
-                    for (std::size_t i = 0; i < fast->activeCapperProps.size(); ++i)
+                    activeClaims.resize(fast->futureMemoClaimProps.size());
+                    for (std::size_t i = 0; i < fast->futureMemoClaimProps.size(); ++i)
                     {
-                        const std::size_t pi = static_cast<std::size_t>(fast->activeCapperProps[i]);
+                        const std::size_t pi = static_cast<std::size_t>(fast->futureMemoClaimProps[i]);
                         const std::int32_t rawC = pi < postWave.claims.size() ? postWave.claims[pi] : horizon;
-                        activeClaims[i] = clampCarryoverPropClaim(*fast, snap, horizon, wave, minMeaningfulClaim, pi, rawC);
+                        activeClaims[i] = carryCurveClaim(*fast, snap, horizon, wave, pi, rawC);
                     }
                 }
                 else
                 {
                     activeClaims.resize(postWave.claims.size());
                     for (std::size_t i = 0; i < postWave.claims.size(); ++i)
-                        activeClaims[i] = clampCarryoverPropClaim(*fast, snap, horizon, wave, minMeaningfulClaim, i, postWave.claims[i]);
+                        activeClaims[i] = carryCurveClaim(*fast, snap, horizon, wave, i, postWave.claims[i]);
                 }
                 const auto & threat = Access::enemyPerTurnThreat(mdl);
                 auto & stopBuf = fast->scratchStopTurns;
@@ -3003,10 +3001,10 @@ namespace Coordinator
             }
             if (projectActiveClaims)
             {
-                claimsOut.resize(fast.activeCapperProps.size());
-                for (std::size_t i = 0; i < fast.activeCapperProps.size(); ++i)
+                claimsOut.resize(fast.futureMemoClaimProps.size());
+                for (std::size_t i = 0; i < fast.futureMemoClaimProps.size(); ++i)
                 {
-                    const std::size_t pi = static_cast<std::size_t>(fast.activeCapperProps[i]);
+                    const std::size_t pi = static_cast<std::size_t>(fast.futureMemoClaimProps[i]);
                     claimsOut[i] = pi < postWave.claims.size() ? postWave.claims[pi] : horizon;
                 }
             }
@@ -4405,10 +4403,10 @@ namespace Coordinator
             if (projectActiveClaims)
             {
                 auto & activeClaims = m_fast->scratchWaveClaims;
-                activeClaims.resize(m_fast->activeCapperProps.size());
-                for (std::size_t i = 0; i < m_fast->activeCapperProps.size(); ++i)
+                activeClaims.resize(m_fast->futureMemoClaimProps.size());
+                for (std::size_t i = 0; i < m_fast->futureMemoClaimProps.size(); ++i)
                 {
-                    const std::size_t pi = static_cast<std::size_t>(m_fast->activeCapperProps[i]);
+                    const std::size_t pi = static_cast<std::size_t>(m_fast->futureMemoClaimProps[i]);
                     activeClaims[i] = pi < state.claimedTurns.size() ? state.claimedTurns[pi] : horizon;
                 }
                 claimsSpan = activeClaims;
@@ -4581,10 +4579,10 @@ namespace Coordinator
             if (projectActiveClaims)
             {
                 auto & activeClaims = m_fast->scratchWaveClaims;
-                activeClaims.resize(m_fast->activeCapperProps.size());
-                for (std::size_t i = 0; i < m_fast->activeCapperProps.size(); ++i)
+                activeClaims.resize(m_fast->futureMemoClaimProps.size());
+                for (std::size_t i = 0; i < m_fast->futureMemoClaimProps.size(); ++i)
                 {
-                    const std::size_t pi = static_cast<std::size_t>(m_fast->activeCapperProps[i]);
+                    const std::size_t pi = static_cast<std::size_t>(m_fast->futureMemoClaimProps[i]);
                     activeClaims[i] = pi < state.claimedTurns.size() ? state.claimedTurns[pi] : horizon;
                 }
                 cacheKey.claimsSpan = appendToArena(

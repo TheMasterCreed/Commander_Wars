@@ -1657,6 +1657,11 @@ namespace Coordinator
         std::vector<std::uint8_t> enemyDefendsProp;
         std::vector<std::uint8_t> enemyContestsNeutralProp;
         std::vector<int> activeCapperProps;
+        std::vector<int> futureMemoClaimProps;
+        DynamicBitMask indirectZoneClaimProps;
+        static std::vector<int> buildFutureMemoClaimProps(
+            std::span<const int> activeCapperProps, std::span<const ProductionCapturableProperty> properties,
+            const DynamicBitMask & indirectZoneClaimProps);
         std::vector<MilliFunds> siteMinDirectVehicleCost;
         std::vector<MilliFunds> siteMinBuildableCost;
         std::vector<MilliFunds> siteMaxBuildableCost;
