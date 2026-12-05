@@ -110,6 +110,7 @@ namespace Coordinator
             int retKi{NO_UNIT};
             TilePoint retDest{INVALID_TILE};
             double afterE{0.0};
+            double afterCounter{0.0};
             MilliFunds net{0};
             bool ambush{false};
         };
@@ -705,7 +706,8 @@ namespace Coordinator
             F1RetaliationCtx & ctx, int e, const CombatPawn & ep, TilePoint firingTile,
             const TerrainDefenseRule & eDef, double simShooterHp, std::size_t ri, const ReadyRetaliator & r,
             double baseDmg, TilePoint sq, int dist,
-            MilliFunds & bestNet, int & bestIdx, double & bestAfterE, TilePoint & bestFireSq)
+            MilliFunds & bestNet, int & bestIdx, double & bestAfterE, double & bestAfterCounter,
+            TilePoint & bestFireSq)
         {
             const double rawHit = terrainReducedDamage(eDef, baseDmg, r.hp, ceilHpSteps(simShooterHp));
             const double hit = engineShotDamage(rawHit);
@@ -742,6 +744,7 @@ namespace Coordinator
                 bestNet = eLoss - rLoss - e1Exp;
                 bestIdx = static_cast<int>(ri);
                 bestAfterE = eAfter;
+                bestAfterCounter = rAfterCtr;
                 bestFireSq = (sq == r.pos) ? INVALID_TILE : sq;
             }
         }
@@ -775,6 +778,7 @@ namespace Coordinator
                 int bestIdx = -1;
                 MilliFunds bestNet = 0;
                 double bestAfterE = simShooterHp;
+                double bestAfterCounter = 0.0;
                 TilePoint bestFireSq = INVALID_TILE;
                 const MilliFunds remForBlindSpot = std::max<MilliFunds>(0, initialRemRealized - waveVisibleNet);
                 for (std::size_t ri = 0; ri < ctx.readyUnits.size(); ++ri)
@@ -820,6 +824,7 @@ namespace Coordinator
                         const double eAfter = engineHpAfterReply(simShooterHp, hit);
                         const MilliFunds eLoss = combatCapitalLoss(ep.replacementCost, simShooterHp, eAfter);
                         MilliFunds rLoss = 0;
+                        double rAfterCounter = r.hp;
                         if (eAfter > 0.0 && self.unitCanCounterAtDistance(e, dist))
                         {
                             const double cBase = self.maxWeaponBaseDamage(e, r.ki, dist);
@@ -829,7 +834,8 @@ namespace Coordinator
                                     ? self.m_local.defense(r.ki, r.pos) : TerrainDefenseRule{};
                                 const double rawC = sameActionCounterDamage(
                                     rDef, cBase, simShooterHp, rawHit, ceilHpSteps(r.hp));
-                                rLoss = combatCapitalLoss(r.cost, r.hp, engineHpAfterReply(r.hp, engineShotDamage(rawC)));
+                                rAfterCounter = engineHpAfterReply(r.hp, engineShotDamage(rawC));
+                                rLoss = combatCapitalLoss(r.cost, r.hp, rAfterCounter);
                             }
                         }
                         if (eLoss - rLoss > bestNet)
@@ -837,6 +843,7 @@ namespace Coordinator
                             bestNet = eLoss - rLoss;
                             bestIdx = static_cast<int>(ri);
                             bestAfterE = eAfter;
+                            bestAfterCounter = rAfterCounter;
                             bestFireSq = INVALID_TILE;
                         }
                         continue;
@@ -851,7 +858,7 @@ namespace Coordinator
                         if (curDist >= r.minR && curDist <= r.maxR)
                         {
                             evalRangedSquare(ctx, e, ep, firingTile, eDef, simShooterHp, ri, r, baseDmg,
-                                             r.pos, curDist, bestNet, bestIdx, bestAfterE, bestFireSq);
+                                             r.pos, curDist, bestNet, bestIdx, bestAfterE, bestAfterCounter, bestFireSq);
                         }
                         else if (r.move > 0)
                         {
@@ -873,7 +880,7 @@ namespace Coordinator
                                                                        ctx.occOppGenGrid, ctx.occOppKiGrid))
                                     {
                                         evalRangedSquare(ctx, e, ep, firingTile, eDef, simShooterHp, ri, r, baseDmg,
-                                                         sq, d, bestNet, bestIdx, bestAfterE, bestFireSq);
+                                                         sq, d, bestNet, bestIdx, bestAfterE, bestAfterCounter, bestFireSq);
                                     }
                                 }
                             }
@@ -938,6 +945,7 @@ namespace Coordinator
                             bestNet = eLoss - rLoss - facBlockCost - e1Exposure;
                             bestIdx = static_cast<int>(ri);
                             bestAfterE = eAfter;
+                            bestAfterCounter = rAfterCtr;
                             bestFireSq = adj;
                         }
                     }
@@ -974,7 +982,7 @@ namespace Coordinator
                     }
                     hiddenUnspottedAmbush = !spottedAtF0;
                 }
-                waveShots.push_back(WaveRetShot{retKi, retDest, bestAfterE, bestNet, hiddenUnspottedAmbush});
+                waveShots.push_back(WaveRetShot{retKi, retDest, bestAfterE, bestAfterCounter, bestNet, hiddenUnspottedAmbush});
                 checkedAdd(waveTotalNet, bestNet);
                 if (!hiddenUnspottedAmbush)
                     checkedAdd(waveVisibleNet, bestNet);
@@ -1011,6 +1019,7 @@ namespace Coordinator
                     {
                         ctx.res.usedFriendlies.push_back(ws.retKi);
                         ctx.res.friendlyNextPos[ws.retKi] = ws.retDest;
+                        ctx.res.friendlyAfterF1[ws.retKi] = ws.afterCounter;
                     }
                     checkedAdd(ctx.res.minimaxTotal, waveTotalNet);
                 }

@@ -275,8 +275,13 @@ namespace Coordinator
                 return;
             double hp = state.hpAfterReply[ki];
             TilePoint pos = state.posAfterReply[ki];
-            if (!p.enemy && f1Res != nullptr && f1UsedMask[ki] != 0 && f1MovedPos[ki] != INVALID_TILE)
-                pos = f1MovedPos[ki];
+            if (!p.enemy && f1Res != nullptr && f1UsedMask[ki] != 0)
+            {
+                if (f1MovedPos[ki] != INVALID_TILE)
+                    pos = f1MovedPos[ki];
+                if (const auto outcome = f1Res->friendlyAfterF1.find(static_cast<int>(ki)); outcome != f1Res->friendlyAfterF1.end())
+                    hp = outcome->second;
+            }
             if (p.enemy && f1Res != nullptr && enemyDetMask[ki] == 0)
             {
                 if (const auto itF1 = f1Res->enemyAfterF1.find(static_cast<int>(ki)); itF1 != f1Res->enemyAfterF1.end())

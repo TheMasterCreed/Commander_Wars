@@ -209,6 +209,7 @@ namespace Coordinator
         FlatIntMap<double> enemyAfterF1;
         std::vector<int> usedFriendlies;
         FlatIntMap<TilePoint> friendlyNextPos;
+        FlatIntMap<double> friendlyAfterF1;
         std::vector<int> deterredShooters;
         std::vector<int> deterredCapShooters;
         FlatIntMap<MilliFunds> deterredF1NetByShooter;
