@@ -334,7 +334,6 @@ namespace Coordinator
             std::vector<int> offFacByPos(positionals.size(), 0);
             std::vector<int> safeByPos(positionals.size(), 0);
             std::vector<int> starsByPos(positionals.size(), 0);
-            std::vector<int> contactsByPos(positionals.size(), 0);
             std::vector<std::uint8_t> jammedByPos(positionals.size(), 0);
             for (std::size_t pi = 0; pi < positionals.size(); ++pi)
             {
@@ -357,17 +356,17 @@ namespace Coordinator
                 offFacByPos[pi] = isFriendlyFactoryTile(c.destination) ? 0 : 1;
                 safeByPos[pi] = isSafeCand(c) ? 1 : 0;
                 starsByPos[pi] = local.defense ? local.defense(ki, c.destination).stars : 0;
-                contactsByPos[pi] = evaluator.indirectScreenContactCount(ki, c.destination, out.bestTeam);
             }
+            std::vector<int> bestCovers;
+            std::vector<int> bestSafeCovers;
             for (const TilePoint ft : cachedUniqueFiringTiles)
             {
-                int bestCoverOpt = NO_CANDIDATE;
+                bestCovers.clear();
+                bestSafeCovers.clear();
                 auto bestCoverKey = std::tuple{std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
-                                               std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
-                                               std::numeric_limits<int>::min()};
-                int bestSafeCoverOpt = NO_CANDIDATE;
+                                               std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
                 auto bestSafeCoverKey = std::tuple{std::numeric_limits<int>::min(), std::numeric_limits<int>::min(),
-                                                   std::numeric_limits<int>::min(), std::numeric_limits<int>::min()};
+                                                   std::numeric_limits<int>::min()};
                 for (std::size_t pi = 0; pi < positionals.size(); ++pi)
                 {
                     if (jammedByPos[pi] != 0)
@@ -382,31 +381,31 @@ namespace Coordinator
                         continue;
                     }
                     const auto key = std::tuple{
-                        offFacByPos[pi], coveredCountByPos[pi], safeByPos[pi], starsByPos[pi], contactsByPos[pi]};
+                        offFacByPos[pi], coveredCountByPos[pi], safeByPos[pi], starsByPos[pi]};
                     if (key > bestCoverKey)
                     {
                         bestCoverKey = key;
-                        bestCoverOpt = opt;
+                        bestCovers.clear();
                     }
+                    if (key == bestCoverKey)
+                        bestCovers.push_back(opt);
                     if (safeByPos[pi] != 0)
                     {
                         const auto safeKey = std::tuple{
-                            offFacByPos[pi], coveredCountByPos[pi], starsByPos[pi], contactsByPos[pi]};
+                            offFacByPos[pi], coveredCountByPos[pi], starsByPos[pi]};
                         if (safeKey > bestSafeCoverKey)
                         {
                             bestSafeCoverKey = safeKey;
-                            bestSafeCoverOpt = opt;
+                            bestSafeCovers.clear();
                         }
+                        if (safeKey == bestSafeCoverKey)
+                            bestSafeCovers.push_back(opt);
                     }
                 }
-                if (bestCoverOpt != NO_CANDIDATE)
-                {
-                    addOpt(bestCoverOpt);
-                }
-                if (bestSafeCoverOpt != NO_CANDIDATE)
-                {
-                    addOpt(bestSafeCoverOpt);
-                }
+                for (const int opt : bestCovers)
+                    addOpt(opt);
+                for (const int opt : bestSafeCovers)
+                    addOpt(opt);
             }
         }
     }
@@ -924,7 +923,6 @@ namespace Coordinator
         const auto & c = member.candidates[static_cast<std::size_t>(opt)];
         const int offFactory = isFriendlyFactoryTile(c.destination) ? 0 : 1;
         int inRing = 0;
-        int screenContacts = 0;
         if (indirectActor && !liveActorEnemies.empty())
         {
             const bool ring = std::ranges::any_of(liveActorEnemies, [&](TilePoint e) {
@@ -943,10 +941,6 @@ namespace Coordinator
             else
             {
                 inRing = 0;
-            }
-            if (!jammed)
-            {
-                screenContacts = evaluator.indirectScreenContactCount(ki, c.destination, out.bestTeam);
             }
         }
         int minDist = 0;
@@ -1009,7 +1003,7 @@ namespace Coordinator
             }
         }
         const int stars = actorDefenseStars(ki, c.destination);
-        return PosRankTuple{offFactory, inRing, screenContacts, -minDist, stars};
+        return PosRankTuple{offFactory, inRing, -minDist, stars};
     }
 
     void UnifiedSearchContext::sortShortlistPositionals(
@@ -1171,11 +1165,11 @@ namespace Coordinator
             {
                 const int opt = exposedPositionals[ei];
                 const auto & c = member.candidates[static_cast<std::size_t>(opt)];
-                const auto [offF, inRingR, screenR, negMinDistR, starsR] = exposedRanks[ei];
+                const auto [offF, inRingR, negMinDistR, starsR] = exposedRanks[ei];
                 const int liveShooters = teamIndex.countLiveShooters(c);
                 const MilliFunds expVal = c.source.valuation.valid ? c.source.valuation.continuation.exposure : 0;
                 slStagingRanked.emplace_back(
-                    StagingKeyTuple{offF, expVal, -liveShooters, inRingR, screenR, negMinDistR, starsR},
+                    StagingKeyTuple{offF, expVal, -liveShooters, inRingR, negMinDistR, starsR},
                     opt);
             }
             std::stable_sort(slStagingRanked.begin(), slStagingRanked.end(),

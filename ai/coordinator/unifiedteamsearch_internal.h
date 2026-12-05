@@ -233,8 +233,8 @@ namespace Coordinator
 
     using CaptureRankTuple = std::tuple<int, int, int, int, int, qint32, int, MilliFunds>;
     using VacateRankKey = std::tuple<int, int, int, int, int, int, int, int>;
-    using PosRankTuple = std::tuple<int, int, int, int, int>;
-    using StagingKeyTuple = std::tuple<int, MilliFunds, int, int, int, int, int>;
+    using PosRankTuple = std::tuple<int, int, int, int>;
+    using StagingKeyTuple = std::tuple<int, MilliFunds, int, int, int, int>;
 
     CaptureRankTuple captureSeedRank(const MasterCandidate & c,
                                      std::span<const PropertyFacts> properties,

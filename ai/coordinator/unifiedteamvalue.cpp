@@ -109,6 +109,11 @@ namespace Coordinator
         return sum;
     }
 
+    std::tuple<TerminalClass, MilliFunds, std::int32_t> UnifiedTeamScore::primaryRankingKey() const
+    {
+        return {std::get<0>(worstHqRank), worstEconomicValue, -abandonedCapturePoints};
+    }
+
     std::tuple<TerminalClass, MilliFunds, std::int32_t, std::int64_t> UnifiedTeamScore::rankingKey() const
     {
         return {std::get<0>(worstHqRank), worstEconomicValue, -abandonedCapturePoints, geodesicProgress};
@@ -120,14 +125,17 @@ namespace Coordinator
             return valid;
         if (!valid)
             return false;
-        return rankingKey() > other.rankingKey();
+        if (const auto order = primaryRankingKey() <=> other.primaryRankingKey(); order != 0)
+            return order > 0;
+        return geodesicProgress != UnknownGeodesicProgress && other.geodesicProgress != UnknownGeodesicProgress &&
+            geodesicProgress > other.geodesicProgress;
     }
 
     bool UnifiedTeamScore::notBetterThan(const UnifiedTeamScore & floor) const
     {
         if (!valid || !floor.valid)
             return false;
-        return rankingKey() <= floor.rankingKey();
+        return !strictlyBetterThan(floor);
     }
 
     std::vector<PlanRowAction> buildPostReplyStockActions(
@@ -1109,7 +1117,6 @@ namespace Coordinator
         fc->stratWitnessTurn.assign(m_cellCount, 0);
         fc->stratWitnessRow.assign(m_cellCount, NO_STOCK_ROW);
         fc->stratEnemyOccGen.assign(m_cellCount, 0);
-        fc->indSeenActor.assign(m_unitCount, 0);
         fc->geoKilledScratch.assign(m_unitCount, 0);
         fc->geoLoadGen.assign(m_unitCount, 0);
         fc->geoUnloadGen.assign(m_unitCount, 0);
@@ -2290,10 +2297,11 @@ namespace Coordinator
         std::vector<WorkerEvalResult::PolicyStep> trace;
         bool hasGeo = false;
         std::int64_t geoVal = 0;
+        std::int64_t geoWork = 0;
 
         res.score = w.evaluateCore(
             choices, pruneFloor, econPtr, fireOrdersOverride, useDefaultFireOrders,
-            recordPolicyTrace ? &trace : nullptr, &hasGeo, &geoVal);
+            recordPolicyTrace ? &trace : nullptr, &hasGeo, &geoVal, &geoWork);
         res.needsMainThreadEval = w.m_workerNeedsMainThread;
         if (!res.needsMainThreadEval)
         {
@@ -2302,6 +2310,7 @@ namespace Coordinator
             res.prunedUsed = w.m_pruned;
             res.hasGeodesicProgress = hasGeo;
             res.geodesicProgress = geoVal;
+            res.geodesicWorkUsed = geoWork;
             res.policyTrace = std::move(trace);
             if (captureEconomicEval)
                 res.economicEval = std::move(econEval);
@@ -2379,10 +2388,9 @@ namespace Coordinator
         UnifiedTeamScore summary;
         bool hasAny = false;
         std::int64_t accWork = 0;
+        bool chargedGeometry = false;
         int accEvals = 0;
-        const auto floorPrefix = std::tuple{
-            std::get<0>(currentFloor->worstHqRank), currentFloor->worstEconomicValue,
-            -currentFloor->abandonedCapturePoints};
+        const auto floorPrefix = currentFloor->primaryRankingKey();
         for (const std::size_t rIdx : replayOrder)
         {
             const auto & step = res.policyTrace[rIdx];
@@ -2397,9 +2405,9 @@ namespace Coordinator
                 outPrunedUsed = 0;
                 return true;
             }
-            const auto pointPrefix = std::tuple{
-                std::get<0>(pt.worstHqRank), pt.worstEconomicValue, -pt.abandonedCapturePoints};
-            if (pointPrefix < floorPrefix)
+            const auto pointPrefix = pt.primaryRankingKey();
+            if (pointPrefix < floorPrefix || (pointPrefix == floorPrefix &&
+                currentFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress))
             {
                 outScore = UnifiedTeamScore{};
                 outWorkUsed = accWork;
@@ -2411,6 +2419,13 @@ namespace Coordinator
             {
                 if (!res.hasGeodesicProgress)
                     return false;
+                if (!chargedGeometry)
+                {
+                    if (res.geodesicWorkUsed > m_work - accWork)
+                        return false;
+                    accWork += res.geodesicWorkUsed;
+                    chargedGeometry = true;
+                }
                 if (res.geodesicProgress <= currentFloor->geodesicProgress)
                 {
                     outScore = UnifiedTeamScore{};
@@ -2722,7 +2737,7 @@ namespace Coordinator
         std::span<const CombatFireOrder> fireOrdersOverride,
         bool useDefaultFireOrders)
     {
-        return evaluateCore(choices, pruneFloor, economicOut, fireOrdersOverride, useDefaultFireOrders, nullptr, nullptr, nullptr);
+        return evaluateCore(choices, pruneFloor, economicOut, fireOrdersOverride, useDefaultFireOrders, nullptr, nullptr, nullptr, nullptr);
     }
 
     UnifiedTeamScore UnifiedTeamEvaluator::evaluateCore(
@@ -2733,7 +2748,8 @@ namespace Coordinator
         bool useDefaultFireOrders,
         std::vector<WorkerEvalResult::PolicyStep> * policyTraceOut,
         bool * hasGeoOut,
-        std::int64_t * geoOut)
+        std::int64_t * geoOut,
+        std::int64_t * geoWorkOut)
     {
         UnifiedTeamScore worstScore;
         if (hasGeoOut != nullptr)
@@ -2900,30 +2916,40 @@ namespace Coordinator
             }
             if (pruneFloor != nullptr && pruneFloor->valid)
             {
-                const auto pointPrefix = std::tuple{
-                    std::get<0>(polScore.worstHqRank), polScore.worstEconomicValue, -polScore.abandonedCapturePoints};
-                const auto floorPrefix = std::tuple{
-                    std::get<0>(pruneFloor->worstHqRank), pruneFloor->worstEconomicValue, -pruneFloor->abandonedCapturePoints};
-                if (pointPrefix < floorPrefix ||
-                    (pointPrefix == floorPrefix &&
-                     resolveGeoProgress(choices, hasEconGeoSnapshot, hasComputedGeo, cachedGeo, hasGeoOut, geoOut) <=
-                         pruneFloor->geodesicProgress))
+                const auto pointPrefix = polScore.primaryRankingKey();
+                const auto floorPrefix = pruneFloor->primaryRankingKey();
+                if (pointPrefix < floorPrefix || (pointPrefix == floorPrefix &&
+                    pruneFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress))
                 {
                     ++m_pruned;
                     return worstScore;
                 }
+                if (pointPrefix == floorPrefix)
+                {
+                    const auto geo = resolveGeoProgress(choices, &seenOutcomes.front(), hasEconGeoSnapshot,
+                                                        hasComputedGeo, cachedGeo, hasGeoOut, geoOut, geoWorkOut);
+                    if (!geo)
+                        return worstScore;
+                    if (*geo <= pruneFloor->geodesicProgress)
+                    {
+                        ++m_pruned;
+                        return worstScore;
+                    }
+                }
             }
         }
-        if (hasEconomic)
-            bestPolicyWorst.geodesicProgress = resolveGeoProgress(
-                choices, hasEconGeoSnapshot, hasComputedGeo, cachedGeo, hasGeoOut, geoOut);
-        return hasEconomic ? bestPolicyWorst : worstScore;
+        if (!hasEconomic)
+            return worstScore;
+        const auto geo = resolveGeoProgress(choices, &seenOutcomes.front(), hasEconGeoSnapshot,
+                                            hasComputedGeo, cachedGeo, hasGeoOut, geoOut, geoWorkOut);
+        bestPolicyWorst.geodesicProgress = geo.value_or(UnifiedTeamScore::UnknownGeodesicProgress);
+        return bestPolicyWorst;
     }
 
-    std::int64_t UnifiedTeamEvaluator::resolveGeoProgress(
-        std::span<const int> choices, bool hasEconGeoSnapshot,
+    std::optional<std::int64_t> UnifiedTeamEvaluator::resolveGeoProgress(
+        std::span<const int> choices, const ReplyPassEvaluation * economicReplay, bool hasEconGeoSnapshot,
         bool & hasComputedGeo, std::int64_t & cachedGeo,
-        bool * hasGeoOut, std::int64_t * geoOut) const
+        bool * hasGeoOut, std::int64_t * geoOut, std::int64_t * geoWorkOut) const
     {
         if (!hasComputedGeo)
         {
@@ -2934,9 +2960,15 @@ namespace Coordinator
                 m_activeGeoConcededOverride = &m_lastEconConcededMask;
                 m_activeGeoTrWinOverride = &m_lastEconTrWinEntries;
             }
-            cachedGeo = computeGeodesicProgress(choices);
+            const auto workBefore = m_work;
+            const auto geo = quoteGeodesicProgress(choices, economicReplay);
+            if (geoWorkOut != nullptr)
+                *geoWorkOut = workBefore - m_work;
             m_activeGeoConcededOverride = prevConceded;
             m_activeGeoTrWinOverride = prevTrWin;
+            if (!geo)
+                return std::nullopt;
+            cachedGeo = *geo;
             hasComputedGeo = true;
             if (hasGeoOut != nullptr)
                 *hasGeoOut = true;

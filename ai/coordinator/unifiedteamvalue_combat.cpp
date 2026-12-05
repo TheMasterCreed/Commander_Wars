@@ -120,79 +120,10 @@ namespace Coordinator
             std::stable_sort(outFis.begin(), outFis.begin() + static_cast<std::ptrdiff_t>(cnt));
         }
 
-        int minEnemyManhIn(std::span<const TilePoint> activeEnemies, TilePoint t)
-        {
-            int best = std::numeric_limits<int>::max();
-            for (const TilePoint ep : activeEnemies)
-                best = std::min(best, manhattanDistance(t, ep));
-            return best;
-        }
     } // namespace
 
     struct CombatHelper
     {
-        static bool sameScreeningDomain(const UnifiedTeamEvaluator & self, int aKi, int bKi)
-        {
-            if (aKi < 0 || aKi >= static_cast<int>(self.m_local.units.size()) ||
-                bKi < 0 || bKi >= static_cast<int>(self.m_local.units.size()))
-                return false;
-            const auto & a = self.m_local.units[static_cast<std::size_t>(aKi)];
-            const auto & b = self.m_local.units[static_cast<std::size_t>(bKi)];
-            if (a.ignoresCollision || b.ignoresCollision)
-                return false;
-            if (a.unitType != 0 && b.unitType != 0)
-                return ((a.unitType & GameEnums::UnitType_Naval) != 0) ==
-                    ((b.unitType & GameEnums::UnitType_Naval) != 0);
-            return true;
-        }
-
-        static void scoreScreener(
-            const UnifiedTeamEvaluator & self,
-            std::span<const TilePoint> activeEnemies,
-            int ownKi, TilePoint ownPos, int minR, int maxR, int ownEnemyManh,
-            int sKi, TilePoint sPos, int & bestCovered)
-        {
-            if (sKi == ownKi || sPos == INVALID_TILE || sPos == ownPos)
-                return;
-            if (!sameScreeningDomain(self, ownKi, sKi))
-                return;
-            const auto [sMinR, sMaxR] = self.unitAttackRange(sKi);
-            (void)sMaxR;
-            if (sMinR > 1)
-                return;
-            const int sEnemyManh = minEnemyManhIn(activeEnemies, sPos);
-            if (sEnemyManh >= ownEnemyManh)
-                return;
-            for (const EntryDirection dir : ENTRY_DIRECTIONS)
-            {
-                const StepVector step = entryStep(dir);
-                const TilePoint adj{sPos.x + step.dx, sPos.y + step.dy};
-                if (adj.x < 0 || adj.x >= self.m_local.width || adj.y < 0 || adj.y >= self.m_local.height)
-                    continue;
-                if (manhattanDistance(ownPos, adj) < minR && minEnemyManhIn(activeEnemies, adj) <= sEnemyManh)
-                    return;
-            }
-            const int reachAhead = maxR - minR + 1;
-            int covered = 0;
-            for (int dy = -reachAhead; dy <= reachAhead; ++dy)
-            {
-                for (int dx = -reachAhead; dx <= reachAhead; ++dx)
-                {
-                    if (std::abs(dx) + std::abs(dy) == 0 || std::abs(dx) + std::abs(dy) > reachAhead)
-                        continue;
-                    const TilePoint q{sPos.x + dx, sPos.y + dy};
-                    if (q.x < 0 || q.x >= self.m_local.width || q.y < 0 || q.y >= self.m_local.height)
-                        continue;
-                    const int d = manhattanDistance(ownPos, q);
-                    if (d < minR || d > maxR)
-                        continue;
-                    if (minEnemyManhIn(activeEnemies, q) <= sEnemyManh)
-                        ++covered;
-                }
-            }
-            bestCovered = std::max(bestCovered, covered);
-        }
-
         static std::size_t collectAdjVictims(
             const UnifiedTeamEvaluator & self, std::uint32_t vacIdxGen, TilePoint center,
             std::array<std::size_t, ENTRY_DIRECTIONS.size()> & outFis)
@@ -1830,102 +1761,203 @@ namespace Coordinator
             if (pos == ft)
                 return true;
         }
-        if (helperKi >= 0 && helperKi < static_cast<int>(m_local.units.size()) && sampleCapperKi >= 0)
-        {
-            const auto & helper = m_local.units[static_cast<std::size_t>(helperKi)];
-            const auto & capper = m_local.units[static_cast<std::size_t>(sampleCapperKi)];
-            if (helper.unitType != 0 && capper.unitType != 0 &&
-                ((helper.unitType & GameEnums::UnitType_Naval) != 0) !=
-                ((capper.unitType & GameEnums::UnitType_Naval) != 0))
-            {
-                return false;
-            }
-        }
-        const int move = (helperKi >= 0 && helperKi < static_cast<int>(m_local.units.size()))
-            ? std::max(1, m_local.units[static_cast<std::size_t>(helperKi)].movement) : 1;
-        return tilePathDistance(helperKi, pos, capDest, true) <= move;
+        if (helperKi < 0 || static_cast<std::size_t>(helperKi) >= m_local.units.size())
+            return false;
+        const int movement = m_local.units[static_cast<std::size_t>(helperKi)].movement;
+        return unitTurnSteppedTurns(helperKi, pos, capDest, movement, true) <= 1;
     }
 
-    int UnifiedTeamEvaluator::indirectScreenContactCountWithKilled(
-        int ownKi, TilePoint ownPos, std::span<const int> choices,
-        std::span<const std::uint8_t> killed, bool anyKilled) const
+    std::vector<TilePoint> UnifiedTeamEvaluator::screenFootprint(
+        std::span<const int> choices, const ReplyPassEvaluation * replay) const
     {
-        if (!m_static)
-            return 0;
-        const auto [minR, maxR] = unitAttackRange(ownKi);
-        if (minR <= 1 || maxR < minR || m_static->enemyPositions.empty() ||
-            (!m_local.grids.empty() &&
-             (ownPos.x < 0 || ownPos.x >= m_local.width || ownPos.y < 0 || ownPos.y >= m_local.height)))
-            return 0;
-        std::vector<TilePoint> localLiveEnemies;
-        auto & liveEnemies = m_fast ? m_fast->indLiveEnemies : localLiveEnemies;
-        liveEnemies.clear();
-        std::span<const TilePoint> activeEnemies = m_static->enemyPositions;
-        if (!choices.empty() && anyKilled)
+        std::vector<TilePoint> tiles(m_unitCount, INVALID_TILE);
+        for (std::size_t ki = 0; ki < m_unitCount; ++ki)
         {
-            liveEnemies.reserve(m_static->enemyUnits.size());
-            for (const auto & [eKi, eTile] : m_static->enemyUnits)
-            {
-                if (eKi >= 0 && static_cast<std::size_t>(eKi) < killed.size() &&
-                    killed[static_cast<std::size_t>(eKi)] != 0)
-                    continue;
-                liveEnemies.push_back(eTile);
-            }
-            if (!liveEnemies.empty())
-                activeEnemies = liveEnemies;
+            const auto & unit = m_local.units[ki];
+            if (unit.present && !unit.enemy)
+                tiles[ki] = unit.tile;
         }
-        const int ownEnemyManh = minEnemyManhIn(activeEnemies, ownPos);
-        int bestCovered = 0;
-        if (!choices.empty())
-        {
-            std::vector<std::uint8_t> localSeen;
-            auto & seenActor = m_fast ? m_fast->indSeenActor : localSeen;
-            seenActor.assign(m_local.units.size(), 0);
-            for (const auto & m : m_problem.actors())
+        const auto setActorTile = [&](const MasterActor & actor, const MasterCandidate & candidate, bool alive) {
+            if (actor.knowledgeUnitIndex < 0 || static_cast<std::size_t>(actor.knowledgeUnitIndex) >= tiles.size())
+                return;
+            tiles[static_cast<std::size_t>(actor.knowledgeUnitIndex)] = alive && !isTransportLoadBundle(candidate.source.bundle)
+                ? candidate.destination : INVALID_TILE;
+            if (!alive)
+                return;
+            for (const auto & component : candidate.source.bundle.components)
             {
-                if (m.knowledgeUnitIndex >= 0 && m.knowledgeUnitIndex < static_cast<int>(seenActor.size()))
-                    seenActor[static_cast<std::size_t>(m.knowledgeUnitIndex)] = 1;
-                if (m.canonicalSlot < 0 || m.canonicalSlot >= static_cast<int>(choices.size()))
+                if (component.kind != ComponentKind::Service || component.service.serviceKind != ServiceActionKind::Unload)
                     continue;
-                const int opt = choices[static_cast<std::size_t>(m.canonicalSlot)];
-                if (opt < 0 || opt >= static_cast<int>(m.candidates.size()))
-                    continue;
-                CombatHelper::scoreScreener(
-                    *this, activeEnemies, ownKi, ownPos, minR, maxR, ownEnemyManh,
-                    m.knowledgeUnitIndex, m.candidates[static_cast<std::size_t>(opt)].destination, bestCovered);
+                const auto & service = component.service;
+                if (service.cargoKnowledgeIndex >= 0 && static_cast<std::size_t>(service.cargoKnowledgeIndex) < tiles.size())
+                    tiles[static_cast<std::size_t>(service.cargoKnowledgeIndex)] = service.unloadTile;
             }
-            for (int uKi = 0; uKi < static_cast<int>(m_local.units.size()); ++uKi)
+        };
+        if (replay != nullptr)
+        {
+            // The replay supplies execution order, including unloads followed by a passenger action.
+            for (const auto & action : replay->actors)
             {
-                if (seenActor[static_cast<std::size_t>(uKi)] != 0)
-                    continue;
-                const auto & fp = m_local.units[static_cast<std::size_t>(uKi)];
-                if (fp.present && !fp.enemy)
-                    CombatHelper::scoreScreener(
-                        *this, activeEnemies, ownKi, ownPos, minR, maxR, ownEnemyManh, uKi, fp.tile, bestCovered);
+                const auto & actor = m_problem.actors()[static_cast<std::size_t>(action.actorSlot)];
+                setActorTile(actor, actor.candidates[static_cast<std::size_t>(action.candidateIndex)], action.stepsAfterOwnActions > 0);
             }
         }
         else
         {
-            for (int uKi = 0; uKi < static_cast<int>(m_local.units.size()); ++uKi)
+            for (const auto & actor : m_problem.actors())
             {
-                const auto & fp = m_local.units[static_cast<std::size_t>(uKi)];
-                if (fp.present && !fp.enemy)
-                    CombatHelper::scoreScreener(
-                        *this, activeEnemies, ownKi, ownPos, minR, maxR, ownEnemyManh, uKi, fp.tile, bestCovered);
+                if (actor.canonicalSlot < 0 || static_cast<std::size_t>(actor.canonicalSlot) >= choices.size())
+                    continue;
+                const int pick = choices[static_cast<std::size_t>(actor.canonicalSlot)];
+                if (pick >= 0 && static_cast<std::size_t>(pick) < actor.candidates.size())
+                    setActorTile(actor, actor.candidates[static_cast<std::size_t>(pick)], true);
             }
         }
-        return bestCovered;
+        return tiles;
+    }
+
+    std::optional<int> UnifiedTeamEvaluator::indirectScreenContactCountWithKilled(
+        int ownKi, TilePoint ownPos, std::span<const TilePoint> placement,
+        std::span<const std::uint8_t> killed, bool anyKilled) const
+    {
+        if (!m_static || ownKi < 0 || static_cast<std::size_t>(ownKi) >= m_unitCount ||
+            ownPos.x < 0 || ownPos.x >= m_local.width || ownPos.y < 0 || ownPos.y >= m_local.height ||
+            unitAttackRange(ownKi).first <= 1 || m_static->enemyUnits.empty())
+            return 0;
+        if (m_work <= 0)
+            return std::nullopt;
+        const auto onBoard = [&](TilePoint tile) {
+            return tile.x >= 0 && tile.x < m_local.width && tile.y >= 0 && tile.y < m_local.height;
+        };
+        const auto cell = [&](TilePoint tile) {
+            return static_cast<std::size_t>(tile.y) * m_local.width + tile.x;
+        };
+        const auto friendlyGen = nextOccFriendlyGen();
+        const auto enemyGen = nextOccEnemyGen();
+        m_occFriendlyGen[cell(ownPos)] = friendlyGen;
+        bool hasScreen = false;
+        for (std::size_t ki = 0; ki < placement.size(); ++ki)
+        {
+            const TilePoint pos = placement[ki];
+            if (ki != static_cast<std::size_t>(ownKi) && onBoard(pos) && pos != ownPos)
+            {
+                m_occFriendlyGen[cell(pos)] = friendlyGen;
+                hasScreen = true;
+            }
+        }
+        if (!hasScreen)
+            return 0;
+
+        const auto killedInPlan = [&](int ki) {
+            return anyKilled && static_cast<std::size_t>(ki) < killed.size() && killed[static_cast<std::size_t>(ki)] != 0;
+        };
+        for (const auto & [ki, position] : m_static->enemyUnits)
+            if (!killedInPlan(ki) && onBoard(position))
+                m_occEnemyGen[cell(position)] = enemyGen;
+        const int horizon = m_stockField.horizonTurns() > 0
+            ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+        std::vector<std::uint32_t> localUnscreened;
+        auto & unscreened = m_fast ? m_fast->unscreenedApproachOccupancy : localUnscreened;
+        if (unscreened.size() != m_cellCount || friendlyGen == 1)
+            unscreened.assign(m_cellCount, 0);
+        unscreened[cell(ownPos)] = friendlyGen;
+        ActivationField arrival;
+        std::vector<TilePoint> firingTiles;
+        int delayedShooters = 0;
+        for (const auto & [ki, position] : m_static->enemyUnits)
+        {
+            if (killedInPlan(ki) || !onBoard(position) || !unitHasNativeWeapon(ki))
+                continue;
+            const auto & enemy = m_local.units[static_cast<std::size_t>(ki)];
+            const auto [minRange, maxRange] = unitAttackRange(ki);
+            const int standingRange = manhattanDistance(position, ownPos);
+            if (standingRange >= minRange && standingRange <= maxRange && maxWeaponBaseDamage(ki, ownKi, standingRange) > 0.0)
+                continue;
+            const int gridIndex = effectiveGridId(pawnTravelGrid(enemy));
+            if (enemy.movement <= 0 || gridIndex < 0)
+                continue;
+            const bool moveAndFire = static_cast<std::size_t>(ki) < m_knowledge.units().size() &&
+                m_knowledge.units()[static_cast<std::size_t>(ki)].canMoveAndFire;
+            const int activationLimit = moveAndFire ? horizon : horizon - 1;
+            if (activationLimit <= 0)
+                continue;
+            const auto & grid = m_local.grids[static_cast<std::size_t>(gridIndex)];
+            if (grid.width() != m_local.width || grid.height() != m_local.height)
+                continue;
+            firingTiles.clear();
+            std::map<int, bool> canDamage;
+            const int xLo = std::max(0, ownPos.x - maxRange);
+            const int yLo = std::max(0, ownPos.y - maxRange);
+            const int xHi = ownPos.x + std::min(maxRange, m_local.width - 1 - ownPos.x);
+            const int yHi = ownPos.y + std::min(maxRange, m_local.height - 1 - ownPos.y);
+            for (int y = yLo; y <= yHi; ++y)
+            {
+                for (int x = xLo; x <= xHi; ++x)
+                {
+                    if (m_work <= 0)
+                        return std::nullopt;
+                    --m_work;
+                    const TilePoint tile{x, y};
+                    const int range = manhattanDistance(tile, ownPos);
+                    if (range < minRange || range > maxRange || !tileEnterable(grid, tile) ||
+                        (tile != position && m_occEnemyGen[cell(tile)] == enemyGen))
+                        continue;
+                    const auto [damage, inserted] = canDamage.try_emplace(range);
+                    if (inserted)
+                        damage->second = maxWeaponBaseDamage(ki, ownKi, range) > 0.0;
+                    if (damage->second)
+                        firingTiles.push_back(tile);
+                }
+            }
+            if (firingTiles.empty())
+                continue;
+            const auto earliest = [&](std::span<const std::uint32_t> blockers, int limit) -> std::optional<int> {
+                ActivationField::Limits limits{
+                    .occupancy = enemy.ignoresCollision ? std::span<const std::uint32_t>{} : blockers,
+                    .generation = friendlyGen,
+                    .workLeft = &m_work,
+                    .occupiedStops = m_occEnemyGen,
+                    .stopGeneration = enemyGen,
+                    .moverSnapshotTile = position,
+                    .transitOnlyOpponents = enemy.ignoresCollision ? blockers : std::span<const std::uint32_t>{},
+                };
+                if (!arrival.build(grid, position, enemy.movement, limit, firingTiles, limits))
+                    return std::nullopt;
+                int best = UNIFIED_UNREACHABLE_COST;
+                for (TilePoint tile : firingTiles)
+                {
+                    if (blockers[cell(tile)] == friendlyGen)
+                        continue;
+                    const int activations = arrival.activations(tile.x, tile.y, limit);
+                    if (activations != UNREACHABLE)
+                        best = std::min(best, activations);
+                }
+                return best < UNIFIED_UNREACHABLE_COST ? best : UNREACHABLE;
+            };
+            const auto withoutScreen = earliest(unscreened, activationLimit);
+            if (!withoutScreen)
+                return std::nullopt;
+            if (*withoutScreen == UNREACHABLE)
+                continue;
+            const auto withScreen = earliest(m_occFriendlyGen, *withoutScreen);
+            if (!withScreen)
+                return std::nullopt;
+            if (*withScreen == UNREACHABLE)
+                ++delayedShooters;
+        }
+        return delayedShooters;
     }
 
     int UnifiedTeamEvaluator::indirectScreenContactCount(
         int ownKi, TilePoint ownPos, std::span<const int> choices) const
     {
+        const auto placement = screenFootprint(choices, nullptr);
         if (choices.empty())
-            return indirectScreenContactCountWithKilled(ownKi, ownPos, choices, {}, false);
+            return indirectScreenContactCountWithKilled(ownKi, ownPos, placement, {}, false).value_or(0);
         std::vector<std::uint8_t> killed;
         bool anyKilled = false;
         fillKilledEnemiesInChoices(choices, killed, anyKilled);
-        return indirectScreenContactCountWithKilled(ownKi, ownPos, choices, killed, anyKilled);
+        return indirectScreenContactCountWithKilled(ownKi, ownPos, placement, killed, anyKilled).value_or(0);
     }
 
     bool UnifiedTeamEvaluator::isJammedInReachableBlindSpot(

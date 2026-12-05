@@ -2268,13 +2268,33 @@ namespace Coordinator
 
     std::int64_t UnifiedTeamEvaluator::computeGeodesicProgress(std::span<const int> choices) const
     {
+        return quoteGeodesicProgress(choices, nullptr).value_or(0);
+    }
+
+    std::optional<std::int64_t> UnifiedTeamEvaluator::quoteGeodesicProgress(
+        std::span<const int> choices, const ReplyPassEvaluation * replay) const
+    {
         if (!m_static)
             return 0;
         std::int64_t progress = 0;
+        std::optional<std::vector<TilePoint>> screenPlacement;
         std::vector<std::uint8_t> localKilled;
         auto & killed = m_fast ? m_fast->geoKilledScratch : localKilled;
         bool anyKilled = false;
-        fillKilledEnemiesInChoices(choices, killed, anyKilled);
+        if (replay != nullptr)
+        {
+            killed.assign(m_unitCount, 0);
+            for (const auto & [ki, hp] : replay->enemyAfterOwn)
+            {
+                if (ki >= 0 && static_cast<std::size_t>(ki) < killed.size() && hp <= 0)
+                {
+                    killed[static_cast<std::size_t>(ki)] = 1;
+                    anyKilled = true;
+                }
+            }
+        }
+        else
+            fillKilledEnemiesInChoices(choices, killed, anyKilled);
 
         std::vector<GeoCapperChoiceRef> localCappers;
         auto & cappers = m_fast ? m_fast->geoCappersScratch : localCappers;
@@ -2445,9 +2465,15 @@ namespace Coordinator
             progress -= geoDist;
             if (sameTurnLoadUnload)
                 progress += (crossBarrierSameTurnUnload && geoDist < unreachableGeoCap) ? unreachableGeoCap : -1;
-            if (!targets.empty() && !isPureTransport)
-                progress += static_cast<std::int64_t>(
-                    indirectScreenContactCountWithKilled(ki, effDest, choices, killed, anyKilled));
+            if (!targets.empty() && !isPureTransport && unitAttackRange(ki).first > 1)
+            {
+                if (!screenPlacement)
+                    screenPlacement = screenFootprint(choices, replay);
+                const auto screen = indirectScreenContactCountWithKilled(ki, effDest, *screenPlacement, killed, anyKilled);
+                if (!screen)
+                    return std::nullopt;
+                progress += *screen;
+            }
         }
 
         const std::size_t ownCapperCount = cappers.size();

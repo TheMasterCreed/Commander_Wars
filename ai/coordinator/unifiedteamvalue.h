@@ -154,7 +154,8 @@ namespace Coordinator
         // Prefer preserving in-progress captures over canceling them on exact-MilliFund ties.
         std::int32_t abandonedCapturePoints{0};
         // Negative path cost sum breaks exact-MilliFund ties beyond ETA >= H.
-        std::int64_t geodesicProgress{std::numeric_limits<std::int64_t>::min()};
+        static constexpr auto UnknownGeodesicProgress = std::numeric_limits<std::int64_t>::min();
+        std::int64_t geodesicProgress{UnknownGeodesicProgress};
         MilliFunds realizedMaterial{0};
         MilliFunds postReplyStock{0};
         MilliFunds forwardCoverage{0};
@@ -168,6 +169,7 @@ namespace Coordinator
         int bindingTargetUnit{NO_UNIT};
         TeamEconomicLedger ledger{};
 
+        std::tuple<TerminalClass, MilliFunds, std::int32_t> primaryRankingKey() const;
         std::tuple<TerminalClass, MilliFunds, std::int32_t, std::int64_t> rankingKey() const;
         bool strictlyBetterThan(const UnifiedTeamScore & other) const;
         bool notBetterThan(const UnifiedTeamScore & floor) const;
@@ -426,6 +428,7 @@ namespace Coordinator
             bool needsMainThreadEval{false};
             bool hasGeodesicProgress{false};
             std::int64_t geodesicProgress{0};
+            std::int64_t geodesicWorkUsed{0};
             std::vector<PolicyStep> policyTrace;
             std::vector<TransportWinEntry> transportWinTargets;
             std::vector<std::uint8_t> econConcededMask;
@@ -479,10 +482,10 @@ namespace Coordinator
         MilliFunds testProductionOpenSiteValue(const ReplyPassEvaluation & eval) const;
         int testEnemyPathDistance(int ki, TilePoint dest) const;
         MilliFunds testBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
-        std::int64_t resolveGeoProgress(
-            std::span<const int> choices, bool hasEconGeoSnapshot,
+        std::optional<std::int64_t> resolveGeoProgress(
+            std::span<const int> choices, const ReplyPassEvaluation * economicReplay, bool hasEconGeoSnapshot,
             bool & hasComputedGeo, std::int64_t & cachedGeo,
-            bool * hasGeoOut, std::int64_t * geoOut) const;
+            bool * hasGeoOut, std::int64_t * geoOut, std::int64_t * geoWorkOut) const;
         std::vector<std::uint8_t> testComputeBlockedStockNodes(const ReplyPassEvaluation & eval) const;
         std::size_t testUnownedPropertyCount() const;
         std::size_t testEnemyFactoryCount() const;
@@ -1071,8 +1074,12 @@ namespace Coordinator
         bool canUnitReachAttack(int ki, TilePoint from, TilePoint target, int moveBudget,
                                 int minRange, int maxRange) const;
 
-        int indirectScreenContactCountWithKilled(int ownKi, TilePoint ownPos, std::span<const int> choices,
-                                                 std::span<const std::uint8_t> killed, bool anyKilled) const;
+        std::vector<TilePoint> screenFootprint(std::span<const int> choices, const ReplyPassEvaluation * replay) const;
+        std::optional<int> indirectScreenContactCountWithKilled(
+            int ownKi, TilePoint ownPos, std::span<const TilePoint> placement,
+            std::span<const std::uint8_t> killed, bool anyKilled) const;
+        std::optional<std::int64_t> quoteGeodesicProgress(
+            std::span<const int> choices, const ReplyPassEvaluation * replay) const;
         bool hasAnyExposedActiveCapper(std::span<const int> choices) const;
         void fillKilledEnemiesInChoices(std::span<const int> choices, std::vector<std::uint8_t> & killed,
                                         bool & anyKilled) const;
@@ -1115,7 +1122,8 @@ namespace Coordinator
                                       bool useDefaultFireOrders,
                                       std::vector<WorkerEvalResult::PolicyStep> * policyTraceOut,
                                       bool * hasGeoOut,
-                                      std::int64_t * geoOut);
+                                      std::int64_t * geoOut,
+                                      std::int64_t * geoWorkOut);
 
         // Worker-owned backing state must precede reference members m_local, m_actingBoard, and m_work.
         std::shared_ptr<CombatTerrain> m_workerOwnedLocal;
@@ -1281,8 +1289,7 @@ namespace Coordinator
             std::vector<std::uint32_t> stratEnemyOccGen;
             std::vector<int> gridMinStepCost;
             std::vector<int> gridMaxFiniteCost;
-            std::vector<TilePoint> indLiveEnemies;
-            std::vector<std::uint8_t> indSeenActor;
+            std::vector<std::uint32_t> unscreenedApproachOccupancy;
             std::vector<std::uint8_t> geoKilledScratch;
             std::vector<GeoCapperChoiceRef> geoCappersScratch;
             std::vector<GeoCapPropPair> geoPairsScratch;
