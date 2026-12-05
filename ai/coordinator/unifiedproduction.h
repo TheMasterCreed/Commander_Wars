@@ -618,7 +618,7 @@ namespace Coordinator
             std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
             bool usedCombatTransport{false};
             bool usedBoughtCombatTransport{false};
-            int usedLiveCapperTrSlot{-1};
+            std::ptrdiff_t usedCapperFerrySeat{-1};
             bool usedBoughtCapperTransport{false};
             bool usedResidualScreen{false};
             double coveredReliefShare{1.0};
@@ -766,8 +766,8 @@ namespace Coordinator
                                       bool hasDirectArmor = true,
                                       std::span<const double> coverage = {},
                                       std::int32_t boughtCapperTransportSlots = 0,
-                                      const DynamicBitMask & usedLiveCapperTrSlotMask = {},
-                                      int * usedLiveTrSlotOut = nullptr,
+                                      const DynamicBitMask & capperFerrySeatState = {},
+                                      std::ptrdiff_t * usedFerrySeatOut = nullptr,
                                       bool * usedBoughtTrOut = nullptr,
                                       TilePoint * lastCapTileOut = nullptr,
                                       std::int32_t * lastCapDoneTurnOut = nullptr) const;
@@ -793,7 +793,6 @@ namespace Coordinator
 
         // Exact Section 13 multi-modal ferry valuation for transports (island unlock, land acceleration, combat ferry).
         MilliFunds evaluateTransportGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-                                         std::int32_t friendlyCapperCount,
                                          std::vector<std::int32_t> & claims,
                                          std::span<const double> coverage = {},
                                          std::int32_t combatTransportSlots = 0,
@@ -842,7 +841,7 @@ namespace Coordinator
             std::int32_t boughtTotalCapperTransportSlots{0};
             std::int32_t boughtCombatTransportSlots{0};
             const DynamicBitMask * boughtCombatTrSiteMask{nullptr};
-            const DynamicBitMask * usedLiveCapperTrSlotMask{nullptr};
+            const DynamicBitMask * capperFerrySeatState{nullptr};
             std::span<const CoveredReliefBand> coveredRelief;
         };
 
@@ -891,7 +890,8 @@ namespace Coordinator
             std::int32_t boughtTotalCapperTransportSlots{0};
             std::int32_t boughtCombatTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
-            DynamicBitMask usedLiveCapperTrSlotMask;
+            // Set bits mark occupied seats and the source of each purchased Wave 0 hull.
+            DynamicBitMask capperFerrySeatState;
             std::vector<CoveredReliefBand> coveredRelief;
             friend bool operator==(const GreedyTurnOutcome &, const GreedyTurnOutcome &) = default;
         };
@@ -914,14 +914,14 @@ namespace Coordinator
             std::int32_t boughtTotalCapperTransportSlots{0};
             std::int32_t boughtCombatTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
-            DynamicBitMask usedLiveCapperTrSlotMask;
+            DynamicBitMask capperFerrySeatState;
         };
 
         static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s);
 
         ProductionSearchState searchStateFromOutcome(const GreedyTurnOutcome & s, int siteIdx = -1) const;
 
-        void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc, int siteIdx = -1) const;
+        void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc, int siteIdx, std::int32_t spawnTurn = 0) const;
 
         CandidateScore quotePurchase(int site, int ti, int wave, GreedyTurnOutcome & state, bool commit) const;
 
@@ -939,14 +939,13 @@ namespace Coordinator
             bool combatPresenceChanged{false};
             bool screensChanged{false};
             bool indirectChanged{false};
-            bool capperCountChanged{false};
             bool aaChanged{false};
             bool liveAirCoverageChanged{false};
             bool navalChanged{false};
             bool combatTransportSlotsChanged{false};
             bool supportReservationsChanged{false};
             bool capperTransportSlotsChanged{false};
-            bool liveCapperTrSlotsChanged{false};
+            bool capperFerrySeatsChanged{false};
             bool absorbedE0Changed{false};
         };
 
@@ -981,7 +980,7 @@ namespace Coordinator
             std::int32_t combatArrival{UNIFIED_PROD_UNREACHABLE_TURNS};
             bool combatUsedTransport{false};
             bool combatUsedBoughtTransport{false};
-            int capperUsedLiveTrSlot{-1};
+            std::ptrdiff_t capperUsedFerrySeat{-1};
             bool capperUsedBoughtTransport{false};
             TilePoint capperLastTile{INVALID_TILE};
             std::int32_t capperLastDoneTurn{UNIFIED_PROD_UNREACHABLE_TURNS};

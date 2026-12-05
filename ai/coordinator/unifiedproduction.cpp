@@ -364,7 +364,7 @@ namespace Coordinator
         out.boughtTotalCapperTransportSlots = s.boughtTotalCapperTransportSlots;
         out.boughtCombatTransportSlots = s.boughtCombatTransportSlots;
         out.boughtCombatTrSiteMask = s.boughtCombatTrSiteMask;
-        out.usedLiveCapperTrSlotMask = s.usedLiveCapperTrSlotMask;
+        out.capperFerrySeatState = s.capperFerrySeatState;
         return out;
     }
 
@@ -2112,7 +2112,7 @@ namespace Coordinator
         out.boughtTotalCapperTransportSlots = s.boughtTotalCapperTransportSlots;
         out.boughtCombatTransportSlots = s.boughtCombatTransportSlots;
         out.boughtCombatTrSiteMask = &s.boughtCombatTrSiteMask;
-        out.usedLiveCapperTrSlotMask = &s.usedLiveCapperTrSlotMask;
+        out.capperFerrySeatState = &s.capperFerrySeatState;
         return out;
     }
 

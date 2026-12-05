@@ -28,13 +28,16 @@ namespace Coordinator
             return std::max<MilliFunds>(0, v);
         }
 
-        int firstFreeLiveSlot(const DynamicBitMask & usedMask, std::uint16_t slotStart, std::uint16_t slotCount) noexcept
+        std::ptrdiff_t firstFreeFerrySeat(const DynamicBitMask & seatState, std::ptrdiff_t slotStart, int slotCount,
+                               bool bought = false) noexcept
         {
-            for (std::uint16_t k = 0; k < slotCount; ++k)
+            if (bought && !seatState.test(static_cast<std::size_t>(slotStart - 1)))
+                return -1;
+            for (int k = 0; k < slotCount; ++k)
             {
                 const std::size_t bit = static_cast<std::size_t>(slotStart) + static_cast<std::size_t>(k);
-                if (!usedMask.test(bit))
-                    return static_cast<int>(bit);
+                if (!seatState.test(bit))
+                    return static_cast<std::ptrdiff_t>(bit);
             }
             return -1;
         }
@@ -424,7 +427,7 @@ namespace Coordinator
             std::span<const double> coverage;
             const std::vector<std::int32_t> & origClaims;
             const std::vector<MilliFunds> & ferryBaseVal;
-            const DynamicBitMask & usedLiveCapperTrSlotMask;
+            const DynamicBitMask & capperFerrySeatState;
             const std::vector<std::vector<std::int32_t>> & p2p;
             std::vector<std::size_t> reachProps;
             std::vector<std::uint8_t> fVis;
@@ -433,7 +436,7 @@ namespace Coordinator
             bool anyFerrySingleTurn{false};
             MilliFunds & bestFerryGain;
             std::vector<std::pair<std::size_t, std::int32_t>> & bestFerryChain;
-            int & bestFerryLiveSlot;
+            std::ptrdiff_t & bestFerrySeat;
             bool & bestFerryIsBought;
         };
 
@@ -472,7 +475,7 @@ namespace Coordinator
         }
 
         void searchFerryChain(FerryChainCtx & ctx, std::size_t curPi, std::int32_t curT,
-                              MilliFunds accG, int chosenSlot, bool isBought)
+                              MilliFunds accG, std::ptrdiff_t chosenSlot, bool isBought)
         {
             if (curT + (ctx.anyFerrySingleTurn ? 0 : ctx.minFStep) >= ctx.horizon)
                 return;
@@ -520,7 +523,7 @@ namespace Coordinator
                     ctx.bestFerryGain = nextG;
                     ctx.bestFerryChain = ctx.curFChain;
                     ctx.bestFerryChain.emplace_back(st.pi, st.ownT);
-                    ctx.bestFerryLiveSlot = chosenSlot;
+                    ctx.bestFerrySeat = chosenSlot;
                     ctx.bestFerryIsBought = isBought;
                 }
                 ctx.fVis[st.ri] = 1;
@@ -540,25 +543,21 @@ namespace Coordinator
                                         std::span<const double> coverage,
                                         const std::vector<std::int32_t> & origClaims,
                                         const std::vector<MilliFunds> & ferryBaseVal,
-                                        const DynamicBitMask & usedLiveCapperTrSlotMask,
+                                        const DynamicBitMask & capperFerrySeatState,
                                         const std::vector<FastCache::WaitingTransportBoardingLeg> & legs,
                                         bool isBought, bool hasP2p,
                                         MilliFunds & bestFerryGain,
                                         std::vector<std::pair<std::size_t, std::int32_t>> & bestFerryChain,
-                                        int & bestFerryLiveSlot, bool & bestFerryIsBought)
+                                        std::ptrdiff_t & bestFerrySeat, bool & bestFerryIsBought)
         {
             const auto & input = Access::input(model);
             const auto & sc = *Access::fast(model).sc;
             const std::size_t propCnt = ferryBaseVal.size();
             for (const auto & leg : legs)
             {
-                int chosenSlot = -1;
-                if (!isBought)
-                {
-                    chosenSlot = firstFreeLiveSlot(usedLiveCapperTrSlotMask, leg.slotStart, leg.slotCount);
-                    if (chosenSlot < 0)
-                        continue;
-                }
+                const std::ptrdiff_t chosenSlot = firstFreeFerrySeat(capperFerrySeatState, leg.slotStart, leg.slotCount, isBought);
+                if (chosenSlot < 0)
+                    continue;
                 const std::size_t startPi = static_cast<std::size_t>(leg.propIdx);
                 if (startPi >= propCnt || input.properties[startPi].blocked ||
                     Access::isPropGuardedUncovered(model, startPi, coverage))
@@ -586,7 +585,7 @@ namespace Coordinator
                 {
                     bestFerryGain = startGain;
                     bestFerryChain = {{startPi, startOwn}};
-                    bestFerryLiveSlot = chosenSlot;
+                    bestFerrySeat = chosenSlot;
                     bestFerryIsBought = isBought;
                 }
                 if (!hasP2p)
@@ -596,8 +595,8 @@ namespace Coordinator
                 (void)emptyP2p;
                 FerryChainCtx fCtx{
                     model, input, tmpl, spawnTurn, horizon, capTurns, coverage, origClaims, ferryBaseVal,
-                    usedLiveCapperTrSlotMask, p2p, {}, {}, {{startPi, startOwn}},
-                    capTurns, false, bestFerryGain, bestFerryChain, bestFerryLiveSlot, bestFerryIsBought};
+                    capperFerrySeatState, p2p, {}, {}, {{startPi, startOwn}},
+                    capTurns, false, bestFerryGain, bestFerryChain, bestFerrySeat, bestFerryIsBought};
                 for (std::size_t pi = 0; pi < propCnt; ++pi)
                 {
                     if (pi == startPi || input.properties[pi].blocked ||
@@ -1082,7 +1081,7 @@ namespace Coordinator
         struct CapperComponentOut
         {
             MilliFunds gain{0};
-            int usedLiveTrSlot{-1};
+            std::ptrdiff_t usedFerrySeat{-1};
             bool usedBoughtTr{false};
             TilePoint lastTile{INVALID_TILE};
             std::int32_t lastDoneTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
@@ -1100,9 +1099,9 @@ namespace Coordinator
             const auto & tmpl = input.templates[static_cast<std::size_t>(tmplIdx)];
             if (!tmpl.canCapture || tmpl.captureRate <= 0 || tmpl.movementPoints <= 0 || input.properties.empty())
                 return out;
-            const DynamicBitMask emptyLiveTrMask;
-            const DynamicBitMask & usedLiveTrMask = state.usedLiveCapperTrSlotMask
-                ? *state.usedLiveCapperTrSlotMask : emptyLiveTrMask;
+            const DynamicBitMask emptySeatState;
+            const DynamicBitMask & ferrySeatState = state.capperFerrySeatState
+                ? *state.capperFerrySeatState : emptySeatState;
             auto * fast = const_cast<FastCache *>(&Access::fast(model));
             const bool profOn = fast != nullptr && fast->prof.enabled;
             FastCache::ScopedTimer capTimer(profOn, fast != nullptr ? &fast->prof.capNs : nullptr);
@@ -1111,8 +1110,8 @@ namespace Coordinator
                 out.localClaims.assign(state.claimedTurns.begin(), state.claimedTurns.end());
                 out.gain = Access::evaluateCapperGain(
                     model, siteIdx, tmplIdx, spawnTurn, hasCombatPresence, state.capperCount, out.localClaims,
-                    hasDirectArmor, state.coverage, state.boughtCapperTransportSlots, usedLiveTrMask,
-                    &out.usedLiveTrSlot, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn);
+                    hasDirectArmor, state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
+                    &out.usedFerrySeat, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn);
                 return out;
             }
             const auto & snap = fast->snap();
@@ -1128,19 +1127,9 @@ namespace Coordinator
                 stKey < snap.waitingTransportBySiteCapTmpl.size() &&
                 !snap.waitingTransportBySiteCapTmpl[stKey].empty())
             {
-                for (const auto & leg : snap.waitingTransportBySiteCapTmpl[stKey])
-                {
-                    for (std::uint16_t k = 0; k < leg.slotCount; ++k)
-                    {
-                        if (!usedLiveTrMask.test(static_cast<std::size_t>(leg.slotStart) + k))
-                        {
-                            checkLiveTr = true;
-                            break;
-                        }
-                    }
-                    if (checkLiveTr)
-                        break;
-                }
+                checkLiveTr = std::ranges::any_of(snap.waitingTransportBySiteCapTmpl[stKey], [&](const auto & leg) {
+                    return firstFreeFerrySeat(ferrySeatState, leg.slotStart, leg.slotCount) >= 0;
+                });
             }
             const bool checkBoughtTr = spawnTurn == 0 && snap.transportTablesReady &&
                 state.boughtCapperTransportSlots > 0 &&
@@ -1227,17 +1216,17 @@ namespace Coordinator
                 for (const auto & rule : rules)
                     activeClaims.push_back(std::max(claimAt(rule.property), rule.cutoff));
             }
-            const DynamicBitMaskView keyLiveTrView = checkLiveTr ? usedLiveTrMask.view() : emptyLiveTrMask.view();
+            const DynamicBitMaskView ferrySeatKey = checkWaitingTr ? ferrySeatState.view() : emptySeatState.view();
             const ProdInternal::CapperCacheKeyView cView{
                 siteIdx, tmplIdx, spawnTurn, hasCombatPresence, hasDirectArmor, waitingTrMode,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
-                keyLiveTrView, guardUncovMask.view(), activeClaims};
+                ferrySeatKey, guardUncovMask.view(), activeClaims};
             if (const auto it = fast->capperCache.find(cView); it != fast->capperCache.end())
             {
                 if (profOn)
                     ++fast->prof.capHit;
                 out.gain = it->second.gain;
-                out.usedLiveTrSlot = it->second.usedLiveCapperTrSlot;
+                out.usedFerrySeat = it->second.usedCapperFerrySeat;
                 out.usedBoughtTr = it->second.usedBoughtCapperTransport;
                 out.lastTile = it->second.lastCapTile;
                 out.lastDoneTurn = it->second.lastCapDoneTurn;
@@ -1249,11 +1238,11 @@ namespace Coordinator
             std::vector<std::int32_t> computedClaims(state.claimedTurns.begin(), state.claimedTurns.end());
             out.gain = Access::evaluateCapperGain(
                 model, siteIdx, tmplIdx, spawnTurn, hasCombatPresence, state.capperCount, computedClaims,
-                hasDirectArmor, state.coverage, state.boughtCapperTransportSlots, usedLiveTrMask,
-                &out.usedLiveTrSlot, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn);
+                hasDirectArmor, state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
+                &out.usedFerrySeat, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn);
             ProdInternal::CapperCacheVal cVal;
             cVal.gain = out.gain;
-            cVal.usedLiveCapperTrSlot = out.usedLiveTrSlot;
+            cVal.usedCapperFerrySeat = out.usedFerrySeat;
             cVal.usedBoughtCapperTransport = out.usedBoughtTr;
             cVal.lastCapTile = out.lastTile;
             cVal.lastCapDoneTurn = out.lastDoneTurn;
@@ -1270,7 +1259,7 @@ namespace Coordinator
             ProdInternal::CapperCacheKey cKey{
                 siteIdx, tmplIdx, spawnTurn, hasCombatPresence, hasDirectArmor, waitingTrMode,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
-                checkLiveTr ? usedLiveTrMask : DynamicBitMask{},
+                DynamicBitMask::fromView(ferrySeatKey),
                 std::move(guardUncovMask),
                 appendToArena(fast->capperClaimsArena, std::span<const std::int32_t>(activeClaims))};
             const auto [insIt, _] = fast->capperCache.emplace(std::move(cKey), std::move(cVal));
@@ -1312,14 +1301,6 @@ namespace Coordinator
             if (keyIdx >= snap.transportBySiteTmpl.size())
                 return out;
             const auto & tsd = snap.transportBySiteTmpl[keyIdx];
-            const std::int32_t boughtCappers =
-                std::max<std::int32_t>(0, state.capperCount - input.friendlyCapperCount);
-            const std::int32_t livePlusBoughtCappers =
-                (tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory)
-                    ? (tsd.compatibleLiveCappers + boughtCappers) : state.capperCount;
-            const std::int32_t totalCapperTrSlots =
-                tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, state.boughtTotalCapperTransportSlots);
-            const auto effAvailCappers = std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTrSlots);
             const std::int32_t effCombatSlots = fast->anyCombatTransportTemplate ? state.combatTransportSlots : 0;
             auto & trCovBits = fast->scratchTransportCovBits;
             trCovBits.resize(tsd.combatCovEnemies.size());
@@ -1346,8 +1327,8 @@ namespace Coordinator
                     record(index);
             }
             const ProdInternal::TransportCacheKeyView tView{
-                siteIdx, tmplIdx, spawnTurn, effAvailCappers, effCombatSlots,
-                state.boughtTotalCapperTransportSlots, state.capperCount, state.claimedTurns, trCovBits, reservedHere.view()};
+                siteIdx, tmplIdx, spawnTurn, effCombatSlots,
+                state.boughtTotalCapperTransportSlots, state.claimedTurns, trCovBits, reservedHere.view()};
             if (const auto it = fast->transportCache.find(tView); it != fast->transportCache.end())
             {
                 if (profOn)
@@ -1364,7 +1345,7 @@ namespace Coordinator
             std::vector<std::int32_t> computedClaims(state.claimedTurns.begin(), state.claimedTurns.end());
             FastCache::TransportCacheVal tVal;
             out.gain = Access::evaluateTransportGain(
-                model, siteIdx, tmplIdx, spawnTurn, state.capperCount, computedClaims,
+                model, siteIdx, tmplIdx, spawnTurn, computedClaims,
                 state.coverage, effCombatSlots, &out.localClaimed, state.boughtTotalCapperTransportSlots,
                 reservedHere, &tVal.reservedPassengers, &tVal.usedCapperSeats);
             tVal.gain = out.gain;
@@ -1377,8 +1358,8 @@ namespace Coordinator
             if (fast->transportCache.size() >= PROD_TRANSPORT_CACHE_MAX_ENTRIES)
                 fast->transportCache.clear();
             ProdInternal::TransportCacheKey tKey{
-                siteIdx, tmplIdx, spawnTurn, effAvailCappers, effCombatSlots,
-                state.boughtTotalCapperTransportSlots, state.capperCount,
+                siteIdx, tmplIdx, spawnTurn, effCombatSlots,
+                state.boughtTotalCapperTransportSlots,
                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
                 std::vector<std::uint64_t>(trCovBits.begin(), trCovBits.end()), std::move(reservedHere)};
             const auto [insIt, _] = fast->transportCache.emplace(std::move(tKey), std::move(tVal));
@@ -1757,14 +1738,14 @@ namespace Coordinator
                               bool hasDirectArmor,
                               std::span<const double> coverage,
                               std::int32_t boughtCapperTransportSlots,
-                              const DynamicBitMask & usedLiveCapperTrSlotMask,
-                              int * usedLiveTrSlotOut,
+                              const DynamicBitMask & capperFerrySeatState,
+                              std::ptrdiff_t * usedFerrySeatOut,
                               bool * usedBoughtTrOut,
                               TilePoint * lastCapTileOut,
                               std::int32_t * lastCapDoneTurnOut) const
     {
-        if (usedLiveTrSlotOut != nullptr)
-            *usedLiveTrSlotOut = -1;
+        if (usedFerrySeatOut != nullptr)
+            *usedFerrySeatOut = -1;
         if (usedBoughtTrOut != nullptr)
             *usedBoughtTrOut = false;
         if (lastCapTileOut != nullptr)
@@ -1790,7 +1771,7 @@ namespace Coordinator
         {
             for (const auto & leg : snapPtr->waitingTransportBySiteCapTmpl[bKey])
             {
-                if (firstFreeLiveSlot(usedLiveCapperTrSlotMask, leg.slotStart, leg.slotCount) >= 0)
+                if (firstFreeFerrySeat(capperFerrySeatState, leg.slotStart, leg.slotCount) >= 0)
                 {
                     checkLiveTransport = true;
                     break;
@@ -1903,21 +1884,21 @@ namespace Coordinator
             }
             MilliFunds bestFerryGain = 0;
             std::vector<std::pair<std::size_t, std::int32_t>> bestFerryChain;
-            int bestFerryLiveSlot = -1;
+            std::ptrdiff_t bestFerrySeat = -1;
             bool bestFerryIsBought = false;
             if (checkLiveTransport)
             {
                 evaluateCapperBoardingLegs(
                     *this, tmpl, spawnTurn, horizon, capTurns, coverage, origClaims, ferryBaseVal,
-                    usedLiveCapperTrSlotMask, snapPtr->waitingTransportBySiteCapTmpl[bKey], false, hasP2p,
-                    bestFerryGain, bestFerryChain, bestFerryLiveSlot, bestFerryIsBought);
+                    capperFerrySeatState, snapPtr->waitingTransportBySiteCapTmpl[bKey], false, hasP2p,
+                    bestFerryGain, bestFerryChain, bestFerrySeat, bestFerryIsBought);
             }
             if (checkBoughtTransport)
             {
                 evaluateCapperBoardingLegs(
                     *this, tmpl, spawnTurn, horizon, capTurns, coverage, origClaims, ferryBaseVal,
-                    usedLiveCapperTrSlotMask, snapPtr->boughtTransportBySiteCapTmpl[bKey], true, hasP2p,
-                    bestFerryGain, bestFerryChain, bestFerryLiveSlot, bestFerryIsBought);
+                    capperFerrySeatState, snapPtr->boughtTransportBySiteCapTmpl[bKey], true, hasP2p,
+                    bestFerryGain, bestFerryChain, bestFerrySeat, bestFerryIsBought);
             }
             if (bestFerryGain > totalGain)
             {
@@ -1925,8 +1906,8 @@ namespace Coordinator
                 claims = std::move(origClaims);
                 for (const auto & [pi, ownT] : bestFerryChain)
                     claims[pi] = ownT;
-                if (usedLiveTrSlotOut != nullptr)
-                    *usedLiveTrSlotOut = bestFerryLiveSlot;
+                if (usedFerrySeatOut != nullptr)
+                    *usedFerrySeatOut = bestFerrySeat;
                 if (usedBoughtTrOut != nullptr)
                     *usedBoughtTrOut = bestFerryIsBought;
                 if (!bestFerryChain.empty())
@@ -2211,7 +2192,6 @@ namespace Coordinator
     }
 
     MilliFunds UnifiedProductionModel::evaluateTransportGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-                                                             std::int32_t friendlyCapperCount,
                                                              std::vector<std::int32_t> & claims,
                                                              std::span<const double> coverage,
                                                              std::int32_t combatTransportSlots,
@@ -2281,12 +2261,11 @@ namespace Coordinator
         };
         const auto inheritedCapperReservations = std::ranges::count_if(tsd.compatibleLiveCapperIndices, isReserved);
         const auto liveCapperCount = tsd.compatibleLiveCappers - static_cast<std::int32_t>(inheritedCapperReservations);
-        const auto boughtCappers = std::max<std::int32_t>(0, friendlyCapperCount - m_input.friendlyCapperCount);
-        const auto livePlusBoughtCappers = tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory
-            ? liveCapperCount + boughtCappers : friendlyCapperCount;
+        const auto compatibleCappers = tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory
+            ? liveCapperCount : m_input.friendlyCapperCount;
         const auto totalCapperTransportSlots =
             tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, boughtTotalCapperTransportSlots);
-        const auto availCappers = std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTransportSlots);
+        const auto availCappers = std::max<std::int32_t>(0, compatibleCappers - totalCapperTransportSlots);
 
         const auto boughtCombatSlots = std::max<std::int32_t>(0, combatTransportSlots - snap.totalWaitingLiveCombatTransportSlots);
         const auto coveredCombatSlots = tsd.liveCombatTransportSlots + boughtCombatSlots;
@@ -2607,7 +2586,7 @@ namespace Coordinator
         CapperComponentOut capComp = computeCapperScoreComponent(
             *this, siteIdx, tmplIdx, spawnTurn, state, hasCombatPresence, hasDirectArmor, commitClaimsOut != nullptr);
         out.capperGain = capComp.gain;
-        out.usedLiveCapperTrSlot = capComp.usedLiveTrSlot;
+        out.usedCapperFerrySeat = capComp.usedFerrySeat;
         out.usedBoughtCapperTransport = capComp.usedBoughtTr;
         CombatEvalResult combatRes;
         std::vector<std::int32_t> combatUnlockClaims;
@@ -2802,7 +2781,7 @@ namespace Coordinator
         }
         if (out.role != ProductionRole::Capture)
         {
-            out.usedLiveCapperTrSlot = -1;
+            out.usedCapperFerrySeat = -1;
             out.usedBoughtCapperTransport = false;
             out.usedResidualScreen = false;
         }
@@ -2885,7 +2864,6 @@ namespace Coordinator
                 if (maxGroundBefore <= totalFrontDirectSlots && maxGroundAfter <= totalFrontDirectSlots)
                     d.directChokeChanged = false;
             }
-            d.capperCountChanged = (after.capperCount != before.capperCount);
             d.aaChanged = (after.antiAirCapital != before.antiAirCapital);
             d.navalChanged = !(after.naval == before.naval);
             d.combatTransportSlotsChanged = (after.combatTransportSlots != before.combatTransportSlots ||
@@ -2894,7 +2872,7 @@ namespace Coordinator
             d.supportReservationsChanged = (after.supportReservationMask != before.supportReservationMask);
             d.capperTransportSlotsChanged = (after.boughtCapperTransportSlots != before.boughtCapperTransportSlots ||
                                              after.boughtTotalCapperTransportSlots != before.boughtTotalCapperTransportSlots);
-            d.liveCapperTrSlotsChanged = (after.usedLiveCapperTrSlotMask != before.usedLiveCapperTrSlotMask);
+            d.capperFerrySeatsChanged = (after.capperFerrySeatState != before.capperFerrySeatState);
             d.absorbedE0Changed = (after.absorbedE0StrikerMask != before.absorbedE0StrikerMask);
             const std::size_t nComps = std::max(before.frontBoughtCap.size(), after.frontBoughtCap.size());
             for (std::size_t c = 0; c < nComps; ++c)
@@ -2923,7 +2901,7 @@ namespace Coordinator
                                                          const CandidateScore & sc, std::int32_t additionalCappers) const
     {
         if (!m_fast || !m_fast->anyTransportTemplate ||
-            st.boughtCapperTransportSlots > 0 || sc.survivingCapital <= 0 ||
+            sc.survivingCapital <= 0 ||
             tmplIdx < 0 || tmplIdx >= static_cast<int>(m_input.templates.size()))
         {
             return false;
@@ -2941,25 +2919,9 @@ namespace Coordinator
         const auto & tsd = snap.transportBySiteTmpl[stKey];
         const std::int32_t boughtCappers =
             std::max<std::int32_t>(0, st.capperCount - m_input.friendlyCapperCount);
-        const std::int32_t existingSlots =
-            tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, st.boughtTotalCapperTransportSlots);
-        if (tsd.compatibleLiveCappers + boughtCappers + additionalCappers <= existingSlots)
-            return false;
-        bool hasOffLandmassLeg = false;
-        for (const auto & leg : tsd.capperLegs)
-        {
-            const std::size_t pi = static_cast<std::size_t>(leg.propIdx);
-            if (pi >= m_fast->ownSiteCapperWalkFloorBase.size() ||
-                m_fast->ownSiteCapperWalkFloorBase[pi] >= UNIFIED_PROD_UNREACHABLE_TURNS)
-            {
-                hasOffLandmassLeg = true;
-                break;
-            }
-        }
-        if (!hasOffLandmassLeg)
-            return false;
         const MilliFunds trCost = templateCostFor(siteIdx, tmplIdx, 0);
-        return !tsd.capperLegs.empty() && trCost > 0 && tsd.maxInterceptLoss < trCost;
+        return tsd.boughtCapperSourceBit >= 0 && (boughtCappers > 0 || additionalCappers > 0) &&
+            trCost > 0 && tsd.maxInterceptLoss < trCost;
     }
 
     UnifiedProductionModel::IncrementalDirtyFlags UnifiedProductionModel::computeDirtyFlags(
@@ -3086,7 +3048,7 @@ namespace Coordinator
                 dirty.covOrStopChangedMask.intersects(snap.capperDoomEnemyMask);
             if (dirty.claimsChanged || dirty.combatPresenceChanged || dirty.hasDirectArmorChanged ||
                 dirty.capperTransportSlotsChanged ||
-                (dirty.liveCapperTrSlotsChanged && hasAnyBoardTr) ||
+                (dirty.capperFerrySeatsChanged && hasAnyBoardTr) ||
                 guardCapDirty || hqGuardCapDirty || doomCapDirty)
             {
                 dirtyMask |= CachedTemplateScore::VALID_CAP;
@@ -3100,7 +3062,7 @@ namespace Coordinator
                 const auto & tsd = snap.transportBySiteTmpl[stKey];
                 trCovDirty = tsd.combatCovMask.any() && dirty.covOrStopChangedMask.intersects(tsd.combatCovMask);
             }
-            if (dirty.claimsChanged || dirty.capperCountChanged || dirty.combatTransportSlotsChanged ||
+            if (dirty.claimsChanged || dirty.combatTransportSlotsChanged ||
                 dirty.capperTransportSlotsChanged || dirty.supportReservationsChanged || trCovDirty)
                 dirtyMask |= CachedTemplateScore::VALID_TR;
         }
@@ -3366,7 +3328,7 @@ namespace Coordinator
         out.arrivalTurns = slot.combatArrival;
         out.usedCombatTransport = false;
         out.usedBoughtCombatTransport = false;
-        out.usedLiveCapperTrSlot = -1;
+        out.usedCapperFerrySeat = -1;
         out.usedBoughtCapperTransport = false;
         out.usedResidualScreen = false;
         out.supportReservationMask.clear();
@@ -3435,7 +3397,7 @@ namespace Coordinator
         }
         out.usedCombatTransport = (out.role == ProductionRole::Combat) && slot.combatUsedTransport;
         out.usedBoughtCombatTransport = (out.role == ProductionRole::Combat) && slot.combatUsedBoughtTransport;
-        out.usedLiveCapperTrSlot = (out.role == ProductionRole::Capture) ? slot.capperUsedLiveTrSlot : -1;
+        out.usedCapperFerrySeat = (out.role == ProductionRole::Capture) ? slot.capperUsedFerrySeat : -1;
         out.usedBoughtCapperTransport = (out.role == ProductionRole::Capture) && slot.capperUsedBoughtTransport;
         out.usedResidualScreen = (out.role == ProductionRole::Capture) && (slot.rawResidualScreen > 0);
         if (!m_fast || !m_fast->skipClaimedCopy)
@@ -3484,7 +3446,7 @@ namespace Coordinator
             const CapperComponentOut capComp = computeCapperScoreComponent(
                 *this, siteIdx, tmplIdx, spawnTurn, evalState, hasCombatPresence, hasDirectArmor, false);
             slot.rawCapper = capComp.gain;
-            slot.capperUsedLiveTrSlot = capComp.usedLiveTrSlot;
+            slot.capperUsedFerrySeat = capComp.usedFerrySeat;
             slot.capperUsedBoughtTransport = capComp.usedBoughtTr;
             slot.capperLastTile = capComp.lastTile;
             slot.capperLastDoneTurn = capComp.lastDoneTurn;

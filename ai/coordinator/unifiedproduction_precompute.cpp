@@ -159,8 +159,8 @@ namespace Coordinator
             std::size_t trTmplIdx{0};
             TilePoint startTile{INVALID_TILE};
             std::int32_t startDelay{0};
-            std::uint16_t slotStart{0};
-            std::uint16_t slotCount{0};
+            std::ptrdiff_t slotStart{0};
+            int slotCount{0};
         };
         std::vector<std::int32_t> liveWalkFloor;
         std::vector<std::uint8_t> liveCapperAssigned;
@@ -2097,10 +2097,6 @@ namespace Coordinator
                             return std::tuple{a.meetTurns, a.tile.x, a.tile.y} <
                                    std::tuple{b.meetTurns, b.tile.x, b.tile.y};
                         });
-                        tsd.embarkTiles.reserve(embarks.size());
-                        for (const auto & em : embarks)
-                            tsd.embarkTiles.push_back(em.tile);
-
                         const std::int32_t trMove = std::max<std::int32_t>(1, trTmpl.movementPoints);
                         std::vector<EmbarkChoice> keptEmbarks;
                         std::vector<const std::vector<std::int32_t> *> embarkFwd;
@@ -5933,8 +5929,8 @@ namespace Coordinator
                 }
                 if (boardSlots > 0 && boardStartTile != INVALID_TILE)
                 {
-                    const std::uint16_t slotStart = static_cast<std::uint16_t>(dyn.totalWaitingLiveTransportSlots);
-                    const std::uint16_t slotCount = static_cast<std::uint16_t>(boardSlots);
+                    const int slotStart = dyn.totalWaitingLiveTransportSlots;
+                    const int slotCount = boardSlots;
                     dyn.totalWaitingLiveTransportSlots += boardSlots;
                     ctx.waitingLiveSources.push_back(LiveCapperFerryCtx::WaitingSource{
                         trTi, boardStartTile, boardStartDelay, slotStart, slotCount});
@@ -5957,15 +5953,15 @@ namespace Coordinator
                    static_cast<std::size_t>(t.x);
         };
 
-            // Populate exact per-(site, capper, waiting-transport) boarding legs whenever ferryEta < footEta.
-            for (const auto & wt : ctx.waitingLiveSources)
-            {
+            const auto quoteBoardingLegs = [&](const LiveCapperFerryCtx::WaitingSource & wt,
+                                               bool purchased, bool sourceOwned) {
+                bool added = false;
                 const auto & lTmpl = m_input.templates[wt.trTmplIdx];
                 const auto & trGrid = m_input.grids[static_cast<std::size_t>(lTmpl.gridId)];
                 const std::int32_t trMove = std::max<std::int32_t>(1, lTmpl.movementPoints);
                 const auto * trFwdPtr = getTileForward(lTmpl.gridId, wt.startTile);
                 if (trFwdPtr == nullptr || trFwdPtr->size() < cells)
-                    continue;
+                    return false;
                 const auto & trFwd = *trFwdPtr;
                 const auto canLoadCellWt = [&](TilePoint t) -> bool {
                     if (!tileEnterable(trGrid, t))
@@ -5977,7 +5973,8 @@ namespace Coordinator
                 for (std::size_t si = 0; si < siteCount; ++si)
                 {
                     const auto & ownSite = m_input.sites[si];
-                    if (ownSite.owner != OwnerSign::Ours)
+                    if ((ownSite.owner != OwnerSign::Ours && (!purchased || !sourceOwned)) ||
+                        (purchased && ownSite.tile == wt.startTile))
                         continue;
                     for (const int cti : ownSite.buildableTemplateIndices)
                     {
@@ -6032,7 +6029,7 @@ namespace Coordinator
                                 const std::int32_t boardDay = std::max(trMoveToE, capMoveToE);
                                 const bool trMovedOnBoard = (trMoveToE > 0 && trMoveToE == boardDay);
                                 const std::int32_t sailBase = boardDay + (trMovedOnBoard ? 1 : 0);
-                                if (sailBase + capTurns < H)
+                                if (sailBase + 1 < H)
                                     embarks.push_back({e, sailBase});
                             }
                         }
@@ -6067,7 +6064,8 @@ namespace Coordinator
                         }
                         if (departFwds.empty())
                             continue;
-                        auto & outLegs = dyn.waitingTransportBySiteCapTmpl[si * tmplCount + static_cast<std::size_t>(cti)];
+                        auto & boarding = purchased ? dyn.boughtTransportBySiteCapTmpl : dyn.waitingTransportBySiteCapTmpl;
+                        auto & outLegs = boarding[si * tmplCount + static_cast<std::size_t>(cti)];
                         for (std::size_t pi = 0; pi < propCount; ++pi)
                         {
                             if (m_input.properties[pi].blocked || drops[pi].empty())
@@ -6086,7 +6084,9 @@ namespace Coordinator
                                     bestArrive = std::min(bestArrive, sailBase + sailT + walkTurns);
                                 }
                             }
-                            if (bestArrive >= UNIFIED_PROD_UNREACHABLE_TURNS || bestArrive + capTurns >= H)
+                            const auto & prop = m_input.properties[pi];
+                            const auto ownTurn = bestArrive + (prop.singleTurnStepActivate ? 0 : capTurns);
+                            if (bestArrive >= UNIFIED_PROD_UNREACHABLE_TURNS || ownTurn >= H)
                                 continue;
                             const std::int32_t footMv = travelTurnsSiteToProp(static_cast<int>(si), static_cast<int>(pi), cTmpl);
                             const std::int32_t footArrive = footMv >= UNIFIED_PROD_UNREACHABLE_TURNS
@@ -6096,87 +6096,42 @@ namespace Coordinator
                                 outLegs.push_back(FastCache::WaitingTransportBoardingLeg{
                                     static_cast<std::int32_t>(pi), bestArrive, cTmpl.gridId, capMove,
                                     wt.slotStart, wt.slotCount});
+                                added = true;
                             }
                         }
                     }
                 }
-            }
-            // Precompute boarding legs for Wave-0 bought capper transports so same-turn Transport+Capper pairs score exact -1 turn acceleration.
-            for (std::size_t trSi = 0; trSi < siteCount; ++trSi)
+                return added;
+            };
+            for (const auto & source : ctx.waitingLiveSources)
+                quoteBoardingLegs(source, false, true);
+
+            // An opening purchase uses its own hull and capper paths to a shared embark tile.
+            auto nextBoughtCapperSourceBit = static_cast<std::ptrdiff_t>(dyn.totalWaitingLiveTransportSlots);
+            for (std::size_t si = 0; si < siteCount; ++si)
             {
-                const auto & trSite = m_input.sites[trSi];
-                if (trSite.owner != OwnerSign::Ours)
+                const auto & site = m_input.sites[si];
+                if (site.tile == INVALID_TILE)
                     continue;
-                for (const int trTi : trSite.buildableTemplateIndices)
+                for (const int ti : site.buildableTemplateIndices)
                 {
-                    if (trTi < 0 || trTi >= static_cast<int>(tmplCount))
+                    if (ti < 0 || static_cast<std::size_t>(ti) >= tmplCount)
                         continue;
-                    const auto & lTmpl = m_input.templates[static_cast<std::size_t>(trTi)];
-                    if (!lTmpl.isTransporter || lTmpl.loadingPlace <= 0)
+                    const auto & unit = m_input.templates[static_cast<std::size_t>(ti)];
+                    if (!unit.isTransporter || unit.loadingPlace <= 0 || unit.movementPoints <= 0 ||
+                        unit.gridId < 0 || static_cast<std::size_t>(unit.gridId) >= gridCount)
                         continue;
-                    const std::size_t tsdKey = trSi * tmplCount + static_cast<std::size_t>(trTi);
-                    if (tsdKey >= dyn.transportBySiteTmpl.size())
+                    const auto seats = static_cast<int>(std::min<std::size_t>(unit.loadingPlace, siteCount - 1));
+                    if (seats == 0)
                         continue;
-                    const auto & tsd = dyn.transportBySiteTmpl[tsdKey];
-                    if (tsd.capperLegs.empty())
+                    const LiveCapperFerryCtx::WaitingSource source{
+                        static_cast<std::size_t>(ti), site.tile, 0, nextBoughtCapperSourceBit + 1, seats};
+                    if (!quoteBoardingLegs(source, true, site.owner == OwnerSign::Ours))
                         continue;
-                    for (std::size_t si = 0; si < siteCount; ++si)
-                    {
-                        const auto & ownSite = m_input.sites[si];
-                        if (ownSite.owner != OwnerSign::Ours)
-                            continue;
-                        for (const int cti : ownSite.buildableTemplateIndices)
-                        {
-                            if (cti < 0 || cti >= static_cast<int>(tmplCount))
-                                continue;
-                            const auto & cTmpl = m_input.templates[static_cast<std::size_t>(cti)];
-                            if (!cTmpl.canCapture || cTmpl.gridId < 0 || cTmpl.movementPoints <= 0)
-                                continue;
-                            const bool compat = (!lTmpl.hasExplicitTransportList && lTmpl.transportableTemplateIndices.empty()) ||
-                                std::ranges::find(lTmpl.transportableTemplateIndices, cti) !=
-                                    lTmpl.transportableTemplateIndices.end();
-                            if (!compat)
-                                continue;
-                            const auto * cFwd = getSiteForward(cTmpl.gridId, static_cast<int>(si));
-                            if (cFwd == nullptr || cFwd->size() < cells)
-                                continue;
-                            const std::int32_t maxEmbarkTurns = std::max<std::int32_t>(1, H - 1);
-                            std::int32_t minWalkToEm = tsd.embarkTiles.empty() ? 0 : UNIFIED_PROD_UNREACHABLE_TURNS;
-                            for (const TilePoint em : tsd.embarkTiles)
-                            {
-                                const std::size_t eIdx = cellIdxOf(em);
-                                if (eIdx < cFwd->size())
-                                {
-                                    const std::int32_t wt = exactMoveTurns(
-                                        cTmpl.gridId, ownSite.tile, eIdx, cTmpl.movementPoints, cFwd);
-                                    if (wt <= maxEmbarkTurns && wt < minWalkToEm)
-                                        minWalkToEm = wt;
-                                }
-                            }
-                            if (minWalkToEm >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                                continue;
-                            const std::int32_t embarkExtraWait = std::max<std::int32_t>(0, minWalkToEm - 1);
-                            auto & outLegs = dyn.boughtTransportBySiteCapTmpl[si * tmplCount + static_cast<std::size_t>(cti)];
-                            for (const auto & leg : tsd.capperLegs)
-                            {
-                                const std::int32_t effArrive = leg.arriveTurns + embarkExtraWait;
-                                if (effArrive >= H)
-                                    continue;
-                                bool merged = false;
-                                for (auto & existing : outLegs)
-                                {
-                                    if (existing.propIdx == leg.propIdx)
-                                    {
-                                        existing.arriveTurns = std::min(existing.arriveTurns, effArrive);
-                                        merged = true;
-                                        break;
-                                    }
-                                }
-                                if (!merged)
-                                    outLegs.push_back({leg.propIdx, effArrive, cTmpl.gridId, cTmpl.movementPoints, 0, 0});
-                            }
-                        }
-                    }
+                    auto & route = dyn.transportBySiteTmpl[si * tmplCount + static_cast<std::size_t>(ti)];
+                    route.boughtCapperSourceBit = nextBoughtCapperSourceBit;
+                    route.boughtCapperSeatCount = seats;
+                    nextBoughtCapperSourceBit += 1 + static_cast<std::ptrdiff_t>(seats);
                 }
             }
     }
