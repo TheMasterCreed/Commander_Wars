@@ -108,6 +108,15 @@ namespace Coordinator
         std::vector<std::uint8_t> enemyCanAttackStealthedMe;
     };
 
+    struct CoveredReliefBand
+    {
+        std::size_t enemyIdx{};
+        double begin{};
+        double end{};
+        std::int32_t stopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+        friend bool operator==(const CoveredReliefBand &, const CoveredReliefBand &) = default;
+    };
+
     struct ProductionEnemyUnit
     {
         int knowledgeUnitIndex{NO_UNIT};
@@ -138,6 +147,7 @@ namespace Coordinator
         std::int32_t initialThreatStopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
         MilliFunds bestE0FriendlyStrikeNet{0};
+        std::vector<CoveredReliefBand> initialCoveredRelief;
     };
 
     struct ProductionDawnFinance
@@ -573,6 +583,10 @@ namespace Coordinator
             std::size_t enemyIdx{0};
             double frac{0.0};
             std::int32_t stopTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+            double reliefBegin{};
+            double reliefEnd{};
+
+            bool acceleratesCoveredRelief() const noexcept { return reliefBegin < reliefEnd; }
         };
 
         static constexpr std::size_t UNIFIED_PROD_INLINE_CLAIMED_CAP = 6;
@@ -606,6 +620,7 @@ namespace Coordinator
             int usedLiveCapperTrSlot{-1};
             bool usedBoughtCapperTransport{false};
             bool usedResidualScreen{false};
+            double coveredReliefShare{1.0};
             DynamicBitMask rescuedFuelMask;
             DynamicBitMask absorbedE0StrikerMask;
             SmallClaimedCoverage claimedCoverage;
@@ -823,6 +838,7 @@ namespace Coordinator
             std::int32_t boughtCombatTransportSlots{0};
             const DynamicBitMask * boughtCombatTrSiteMask{nullptr};
             const DynamicBitMask * usedLiveCapperTrSlotMask{nullptr};
+            std::span<const CoveredReliefBand> coveredRelief;
         };
 
         bool evaluateCombatGainCached(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -834,7 +850,8 @@ namespace Coordinator
 
         void applyClaimedCoverage(int tmplIdx, std::span<const ClaimedEnemyCoverage> claimed,
                                   std::vector<double> & coverage,
-                                  std::vector<std::int32_t> & threatStopTurns) const;
+                                  std::vector<std::int32_t> & threatStopTurns,
+                                  std::vector<CoveredReliefBand> & coveredRelief, double reliefShare) const;
 
         CandidateScore scoreSiteTemplate(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                          const ProductionSearchState & state,
@@ -870,6 +887,7 @@ namespace Coordinator
             std::int32_t boughtCombatTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
             DynamicBitMask usedLiveCapperTrSlotMask;
+            std::vector<CoveredReliefBand> coveredRelief;
             friend bool operator==(const GreedyTurnOutcome &, const GreedyTurnOutcome &) = default;
         };
 

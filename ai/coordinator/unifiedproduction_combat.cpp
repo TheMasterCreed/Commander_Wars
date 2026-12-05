@@ -880,6 +880,8 @@ namespace Coordinator
 
     namespace
     {
+        using SmallClaimedCoverage = Access::SmallClaimedCoverage;
+
         struct CombatSimContext
         {
             const UnifiedProductionModel & model;
@@ -898,6 +900,7 @@ namespace Coordinator
             const FastCache::DynSiteTmplCombat & dyn;
             std::span<const double> coverage;
             std::span<const std::int32_t> threatStopTurns;
+            std::span<const CoveredReliefBand> coveredRelief;
             TilePoint siteTile{INVALID_TILE};
             bool isNavalTmpl{false};
             bool isGroundDirect{false};
@@ -932,6 +935,7 @@ namespace Coordinator
             double bestRate{0.0};
             double bestGain{0.0};
             double bestDenialGain{0.0};
+            SmallClaimedCoverage bestRelief;
             double bestAfterHp{0.0};
             std::int32_t bestAfterScreenBodies{0};
             double bestClaimedFrac{0.0};
@@ -1316,7 +1320,61 @@ namespace Coordinator
             double denialGain{0.0};
             double afterHp{0.0};
             std::int32_t endTurn{0};
+            SmallClaimedCoverage relief;
         };
+
+        std::vector<CoveredReliefBand> availableReliefBands(std::span<const CoveredReliefBand> bands,
+                                                           std::size_t enemy, double covered,
+                                                           std::int32_t fallbackStop)
+        {
+            std::vector<CoveredReliefBand> available;
+            const auto first = std::ranges::lower_bound(bands, enemy, {}, &CoveredReliefBand::enemyIdx);
+            const auto last = std::ranges::upper_bound(bands, enemy, {}, &CoveredReliefBand::enemyIdx);
+            double cursor = 0.0;
+            for (auto it = first; it != last && cursor < covered; ++it)
+            {
+                const auto begin = std::clamp(it->begin, cursor, covered);
+                const auto end = std::clamp(it->end, begin, covered);
+                if (cursor < begin)
+                    available.push_back({enemy, cursor, begin, fallbackStop});
+                if (begin < end)
+                    available.push_back({enemy, begin, end, it->stopTurn});
+                cursor = end;
+            }
+            if (cursor < covered)
+                available.push_back({enemy, cursor, covered, fallbackStop});
+            // Coverage stores HP mass, so shots may advance the latest
+            // remaining stop before advancing a share already stopped earlier.
+            const auto latestFirst = [](const auto & a, const auto & b) { return a.stopTurn > b.stopTurn; };
+            if (!std::ranges::is_sorted(available, latestFirst))
+                std::ranges::stable_sort(available, latestFirst);
+            return available;
+        }
+
+        double bookCoveredRelief(std::span<CoveredReliefBand> available, std::size_t & nextBand,
+                                 double progress, std::int32_t turn, std::int32_t horizon,
+                                 SmallClaimedCoverage & edits)
+        {
+            const auto book = shotTimeFracAt(horizon, turn);
+            double delta = 0.0;
+            while (progress > 0.0 && nextBand < available.size())
+            {
+                auto & band = available[nextBand];
+                const auto mass = std::min(progress, band.end - band.begin);
+                const auto end = std::min(band.end, band.begin + mass);
+                const auto oldBook = shotTimeFracAt(horizon, band.stopTurn);
+                if (end > band.begin && book > oldBook)
+                {
+                    delta += (end - band.begin) * (book - oldBook);
+                    edits.push_back({band.enemyIdx, 0.0, turn, band.begin, end});
+                }
+                band.begin = end;
+                progress -= mass;
+                if (band.begin >= band.end)
+                    ++nextBand;
+            }
+            return delta;
+        }
 
         CoveredReliefResult evaluateCoveredEnemyRelief(
             const CombatSimContext & ctx, const ProductionEnemyUnit & enemy,
@@ -1325,17 +1383,18 @@ namespace Coordinator
             TilePoint bestSq, double baseDmg, double retDmg,
             bool openFieldMobile, bool fasterFleeingEnemy,
             bool speculativeUnbuiltAir, bool indirectCanBeRetaliated,
-            bool screenIntactNow, double eStrike)
+            bool screenIntactNow, double eStrike, bool useBaseCoverage = false)
         {
             CoveredReliefResult out;
             out.afterHp = curHp;
             out.endTurn = fireTurn;
-            if (cov <= 0.0 || fireTurn >= prevStopTurn || speculativeUnbuiltAir ||
+            if (cov <= 0.0 || speculativeUnbuiltAir ||
                 enemy.hp <= 0.0 || enemy.replacementCost <= 0 || baseDmg <= 0.0)
             {
                 return out;
             }
             const double coveredShare = std::min(1.0, std::max(0.0, cov));
+            const auto bands = useBaseCoverage ? std::span<const CoveredReliefBand>{} : ctx.coveredRelief;
             const auto & threatFromTurn = Access::enemyThreatFromTurn(ctx.model)[ei];
             const auto & perTurnThreats = Access::enemyPerTurnThreat(ctx.model);
             const double perTurnThreat = ei < perTurnThreats.size()
@@ -1343,6 +1402,9 @@ namespace Coordinator
             const double prevStream =
                 (prevStopTurn > 0 && static_cast<std::size_t>(prevStopTurn) < threatFromTurn.size())
                 ? static_cast<double>(threatFromTurn[static_cast<std::size_t>(prevStopTurn)]) : 0.0;
+            auto available = perTurnThreat > 0.0
+                ? availableReliefBands(bands, ei, coveredShare, prevStopTurn) : std::vector<CoveredReliefBand>{};
+            std::size_t nextBand = 0;
             const std::int32_t attackDist = bestSq != INVALID_TILE
                 ? std::max<std::int32_t>(ctx.tmpl.minRange, manhattanDistance(bestSq, enemy.tile))
                 : ctx.tmpl.minRange;
@@ -1403,20 +1465,22 @@ namespace Coordinator
                 if (fullStepNet <= 0.0)
                     break;
                 fullUncovRef += fullStepNet;
-                if (simTurn < prevStopTurn)
+                const double coveredProgress = coveredShare * (progressHp / enemyFullHp);
+                const double accelDenial = simTurn < prevStopTurn
+                    ? std::max(0.0, baseStream - prevStream) * coveredProgress : 0.0;
+                // A later quote can use only the remaining dated liability.
+                SmallClaimedCoverage stepRelief;
+                const double dKoursSaved = perTurnThreat * bookCoveredRelief(
+                    available, nextBand, coveredProgress, simTurn, ctx.horizon, stepRelief);
+                const double covStepNet = accelDenial + dKoursSaved - ourCounterLoss * bookFrac * coveredShare;
+                if (covStepNet > 0.0)
                 {
-                    const double accelDenial =
-                        std::max(0.0, baseStream - prevStream) * (progressHp / enemyFullHp);
-                    const double dKoursSaved =
-                        (perTurnThreat * (progressHp / enemyFullHp)) * bookFrac;
-                    const double covStepNet = (accelDenial + dKoursSaved) - ourCounterLoss * bookFrac;
-                    if (covStepNet > 0.0)
-                    {
-                        covReliefRaw += covStepNet;
-                        covDenialRaw += accelDenial;
-                        covAfterHp = std::max(0.0, simHp - retHp);
-                        covEndTurn = simTurn + 1;
-                    }
+                    covReliefRaw += covStepNet;
+                    covDenialRaw += accelDenial;
+                    covAfterHp = std::max(0.0, simHp - retHp);
+                    covEndTurn = simTurn + 1;
+                    for (const auto & claim : stepRelief.span())
+                        out.relief.push_back(claim);
                 }
                 simEnemyHp = afterEnemyHp;
                 simHp = std::max(0.0, simHp - retHp);
@@ -1431,9 +1495,9 @@ namespace Coordinator
             }
             if (covReliefRaw > 0.0 && fullUncovRef > 0.0)
             {
-                const double cappedRelief = std::min(covReliefRaw, fullUncovRef);
-                out.netGain = cappedRelief * coveredShare;
-                out.denialGain = std::min(covDenialRaw, cappedRelief) * coveredShare;
+                const double cappedRelief = std::min(covReliefRaw, fullUncovRef * coveredShare);
+                out.netGain = cappedRelief;
+                out.denialGain = std::min(covDenialRaw, cappedRelief);
                 out.afterHp = covAfterHp;
                 out.endTurn = covEndTurn;
             }
@@ -1475,11 +1539,11 @@ namespace Coordinator
             const bool specAir = te.speculativeUnbuiltAir ||
                 (!ctx.hasUncoveredLiveAir && enemy.isProjected &&
                  ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen));
-            const CoveredReliefResult relief = evaluateCoveredEnemyRelief(
+            auto relief = evaluateCoveredEnemyRelief(
                 ctx, enemy, static_cast<std::size_t>(ei), cov, prevStopTurn, fireTurn,
                 UNIFIED_PROD_FULL_HP, startSlotAmmo, bestSq, te.baseDmg, te.retDmg,
                 te.openFieldMobile, te.fasterFleeingEnemy, specAir,
-                false, false, te.eStrike);
+                false, false, te.eStrike, useBaseCov);
             if (remaining <= 0.0 && relief.netGain <= 0.0)
                 return false;
             const double uncovered = std::max(0.0, 1.0 - std::max(0.0, cov));
@@ -1619,6 +1683,7 @@ namespace Coordinator
                 ctx, ei, bestSq, fireTurn, targetGain, turnsUsed, false, useBaseCov);
             entryOut.gain = targetGain;
             entryOut.denialGain = targetDenialGain;
+            entryOut.relief = std::move(relief.relief);
             entryOut.afterHp = simHp;
             entryOut.claimedFrac = enemy.hp > 0.0
                 ? std::max(0.0, std::min(remaining, (startEnemyHp - minEnemyHpReached) / enemy.hp))
@@ -1938,6 +2003,7 @@ namespace Coordinator
                 pick.bestAmmoSpent = startSlotAmmo - simAmmo;
                 pick.bestEngageSq = bestSq;
                 pick.bestOpenFieldMobile = bleg.openFieldMobile;
+                pick.bestRelief.clear();
                 pick.bestFromBoard = firstTarget;
                 pick.bestFromBoughtBoard = firstTarget && fromBought;
                 pick.bestBoardScreened = boardScreened;
@@ -3031,6 +3097,7 @@ namespace Coordinator
                 stopBuf.push_back(std::clamp(claim, earliest - 1, horizon - 1));
             }
         }
+        appendCoveredReliefKey(stopBuf, state.coveredRelief);
         combatView.coverageBits = covBits;
         combatView.threatStopTurns = stopBuf;
         const bool needClaimedForUnlock = !snap.guardedFerryEnemyList.empty() &&
@@ -3088,7 +3155,7 @@ namespace Coordinator
 
         CombatSimContext simCtx{
             *this, m_input, *m_fast, snap, sc, siteIdx, tmplIdx, stKey, spawnTurn, horizon,
-            unitCost, tmpl, meta, dyn, coverage, threatStopTurns, siteTile, isNavalTmpl,
+            unitCost, tmpl, meta, dyn, coverage, threatStopTurns, state.coveredRelief, siteTile, isNavalTmpl,
             isGroundDirect, isIndirect, indirectProtectedByScreen, hasDirectParity, congestedIndirect,
             canUseCombatBoard, hasUncoveredLiveAir, domainFrontSlots, totalScreenBodies, simulAttackers, reqScreenBodies,
             minScreenUnitCost, domainIndirectCount, indirectTargetCap, combatView.effDirectVehicles,
@@ -3146,7 +3213,8 @@ namespace Coordinator
                 {
                     const std::size_t ei = static_cast<std::size_t>(meta.targetableEnemies[origIdx].ei);
                     const double c = (ei < coverage.size() && coverage[ei] > 0.0) ? coverage[ei] : 0.0;
-                    bool isDirty = (std::bit_cast<std::uint64_t>(c) != snap.baseEnemyCoverageBits[ei]);
+                    bool isDirty = std::bit_cast<std::uint64_t>(c) != snap.baseEnemyCoverageBits[ei] ||
+                        (c > 0.0 && ei < m_enemyPerTurnThreat.size() && m_enemyPerTurnThreat[ei] > 0);
                     if (!isDirty && c > 0.0 && ei < threatStopTurns.size())
                     {
                         const std::int32_t st = threatStopTurns[ei];
@@ -3168,6 +3236,7 @@ namespace Coordinator
                     pick.bestRate = e.rate;
                     pick.bestGain = e.gain;
                     pick.bestDenialGain = e.denialGain;
+                    pick.bestRelief = e.relief;
                     pick.bestAfterHp = e.afterHp;
                     pick.bestClaimedFrac = e.claimedFrac;
                     pick.bestEndTurn = e.endTurn;
@@ -3198,6 +3267,7 @@ namespace Coordinator
                             pick.bestRate = cand.rate;
                             pick.bestGain = cand.gain;
                             pick.bestDenialGain = cand.denialGain;
+                            pick.bestRelief = std::move(cand.relief);
                             pick.bestAfterHp = cand.afterHp;
                             pick.bestClaimedFrac = cand.claimedFrac;
                             pick.bestEndTurn = cand.endTurn;
@@ -3280,7 +3350,7 @@ namespace Coordinator
                         enemyBlockedByScreenWall(static_cast<std::size_t>(ei), remScreenBodies, hasDirectParity, domainFrontSlots);
                     const bool covScreenIntact = indirectProtectedByScreen && enemyBlockedAtStart &&
                         (hasDirectParity || remScreenBodies - simulAttackers >= reqScreenBodies);
-                    const CoveredReliefResult relief = evaluateCoveredEnemyRelief(
+                    auto relief = evaluateCoveredEnemyRelief(
                         simCtx, enemy, static_cast<std::size_t>(ei), cov, prevStopTurn, fireTurn,
                         curHp, startSlotAmmo, bestSq, baseDmg, retDmg,
                         te.openFieldMobile, te.fasterFleeingEnemy, te.speculativeUnbuiltAir,
@@ -3460,6 +3530,7 @@ namespace Coordinator
                         pick.bestRate = rate;
                         pick.bestGain = targetGain;
                         pick.bestDenialGain = targetDenialGain;
+                        pick.bestRelief = std::move(relief.relief);
                         pick.bestAfterHp = simHp;
                         pick.bestAfterScreenBodies = simScreenBodies;
                         const double startEnemyHp = enemy.hp * remaining;
@@ -3530,6 +3601,8 @@ namespace Coordinator
             engaged[static_cast<std::size_t>(pick.bestEi)] = 1;
             if (pick.bestClaimedFrac > 0.0 || pick.bestDenialGain > 0.0)
                 claimedCoverage.push_back({static_cast<std::size_t>(pick.bestEi), pick.bestClaimedFrac, pick.bestFireTurn});
+            for (const auto & claim : pick.bestRelief.span())
+                claimedCoverage.push_back(claim);
             totalOffense += pick.bestGain;
             if (targetsEngaged >= 2 && pendingT1FocusPenalty > 0.0)
             {
@@ -3736,21 +3809,94 @@ namespace Coordinator
 
     void UnifiedProductionModel::applyClaimedCoverage(int tmplIdx, std::span<const ClaimedEnemyCoverage> claimed,
                           std::vector<double> & coverage,
-                          std::vector<std::int32_t> & threatStopTurns) const
+                          std::vector<std::int32_t> & threatStopTurns,
+                          std::vector<CoveredReliefBand> & coveredRelief, double reliefShare) const
     {
         (void)tmplIdx;
-        for (const auto [ei, frac, stopTurn] : claimed)
+        std::vector<ClaimedEnemyCoverage> edits;
+        std::vector<std::size_t> touched;
+        for (const auto & claim : claimed)
         {
-            if (ei >= coverage.size() || ei >= m_input.enemies.size() || frac < 0.0)
+            const auto ei = claim.enemyIdx;
+            if (ei >= coverage.size() || ei >= m_input.enemies.size() || claim.frac < 0.0)
                 continue;
             const auto & enemy = m_input.enemies[ei];
-            const double liveCap = (static_cast<double>(enemy.replacementCost) * enemy.hp) / UNIFIED_PROD_FULL_HP;
-            if (liveCap <= 0.0)
+            if (enemy.replacementCost <= 0 || enemy.hp <= 0.0)
                 continue;
-            if (frac > 0.0)
-                coverage[ei] = std::min(1.0, coverage[ei] + frac);
-            if (ei < threatStopTurns.size() && stopTurn > 0 && stopTurn < threatStopTurns[ei])
-                threatStopTurns[ei] = stopTurn;
+            if (claim.acceleratesCoveredRelief())
+            {
+                auto edit = claim;
+                edit.reliefEnd = std::lerp(edit.reliefBegin, edit.reliefEnd, reliefShare);
+                if (edit.acceleratesCoveredRelief())
+                {
+                    edits.push_back(edit);
+                    touched.push_back(ei);
+                }
+                continue;
+            }
+            const auto before = coverage[ei];
+            const auto after = std::min(1.0, before + claim.frac);
+            if (before < after)
+            {
+                const auto first = std::ranges::lower_bound(coveredRelief, ei, {}, &CoveredReliefBand::enemyIdx);
+                auto last = std::ranges::upper_bound(coveredRelief, ei, {}, &CoveredReliefBand::enemyIdx);
+                if (first == last && before > 0.0)
+                {
+                    const auto stop = ei < threatStopTurns.size() ? threatStopTurns[ei] : m_input.horizonTurns;
+                    last = std::next(coveredRelief.insert(last, {ei, 0.0, before, stop}));
+                }
+                coveredRelief.insert(last, {ei, before, after, claim.stopTurn});
+                coverage[ei] = after;
+                touched.push_back(ei);
+            }
+            if (ei < threatStopTurns.size() && claim.stopTurn > 0 && claim.stopTurn < threatStopTurns[ei])
+                threatStopTurns[ei] = claim.stopTurn;
+        }
+        if (touched.empty())
+            return;
+        std::ranges::sort(touched);
+        touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+        std::ranges::sort(edits, [](const auto & a, const auto & b) {
+            return std::tie(a.enemyIdx, a.reliefBegin) < std::tie(b.enemyIdx, b.reliefBegin);
+        });
+        auto edit = edits.begin();
+        for (const auto ei : touched)
+        {
+            auto first = std::ranges::lower_bound(coveredRelief, ei, {}, &CoveredReliefBand::enemyIdx);
+            auto last = std::ranges::upper_bound(coveredRelief, ei, {}, &CoveredReliefBand::enemyIdx);
+            if (first == last && coverage[ei] > 0.0)
+            {
+                const auto stop = ei < threatStopTurns.size() ? threatStopTurns[ei] : m_input.horizonTurns;
+                first = coveredRelief.insert(first, {ei, 0.0, coverage[ei], stop});
+                last = std::next(first);
+            }
+            std::vector<CoveredReliefBand> updated;
+            updated.reserve(static_cast<std::size_t>(last - first));
+            const auto add = [&](double begin, double end, std::int32_t stop) {
+                if (begin < end)
+                    updated.push_back({ei, begin, end, stop});
+            };
+            for (auto it = first; it != last; ++it)
+            {
+                auto cursor = it->begin;
+                while (edit != edits.end() && edit->enemyIdx == ei && edit->reliefEnd <= cursor)
+                    ++edit;
+                while (edit != edits.end() && edit->enemyIdx == ei && edit->reliefBegin < it->end)
+                {
+                    const auto lo = std::max(cursor, edit->reliefBegin);
+                    const auto hi = std::min(it->end, edit->reliefEnd);
+                    add(cursor, lo, it->stopTurn);
+                    add(lo, hi, std::min(it->stopTurn, edit->stopTurn));
+                    cursor = hi;
+                    if (edit->reliefEnd <= cursor)
+                        ++edit;
+                    if (cursor >= it->end)
+                        break;
+                }
+                add(cursor, it->end, it->stopTurn);
+            }
+            canonicalizeCoveredReliefDates(updated, coverage[ei]);
+            coveredRelief.insert(coveredRelief.erase(first, last), updated.begin(), updated.end());
         }
     }
 

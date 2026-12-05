@@ -2621,7 +2621,7 @@ namespace Coordinator
             }
             out.absorbedE0StrikerMask = e0.absorbedKillerMask;
             out.survivingCapital = unitCost - e0.ourSpawnLoss;
-            if (e0.remHp <= 0.0)
+            if (e0.remHp <= 0.0 || out.survivingCapital <= 0)
             {
                 out.survivingCapital = 0;
                 out.screenGain = 0;
@@ -2637,6 +2637,7 @@ namespace Coordinator
             else
             {
                 const double frac = e0.remHp / UNIFIED_PROD_FULL_HP;
+                out.coveredReliefShare = frac;
                 out.capperGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.capperGain) * frac));
                 out.combatGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.combatGain) * frac));
                 out.screenGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.screenGain) * frac));
@@ -2899,10 +2900,10 @@ namespace Coordinator
             {
                 for (const auto & c : sc.effectiveClaimedCoverage())
                 {
-                    if (c.frac > 0.0)
+                    if (c.frac > 0.0 || c.acceleratesCoveredRelief() || c.stopTurn > 0)
                     {
                         d.covOrStopChangedMask.set(c.enemyIdx);
-                        if (c.enemyIdx < m_input.enemies.size() && c.enemyIdx < after.coverage.size() &&
+                        if (c.frac > 0.0 && c.enemyIdx < m_input.enemies.size() && c.enemyIdx < after.coverage.size() &&
                             after.coverage[c.enemyIdx] >= 1.0)
                         {
                             const auto & enemy = m_input.enemies[c.enemyIdx];
@@ -2942,6 +2943,27 @@ namespace Coordinator
                 const auto & enemy = m_input.enemies[ei];
                 d.liveAirCoverageChanged |= !enemy.isProjected && enemy.hp > 0.0 &&
                     ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen);
+            }
+        }
+        auto oldBand = before.coveredRelief.begin();
+        auto newBand = after.coveredRelief.begin();
+        while (oldBand != before.coveredRelief.end() || newBand != after.coveredRelief.end())
+        {
+            if (newBand == after.coveredRelief.end() ||
+                (oldBand != before.coveredRelief.end() && oldBand->enemyIdx < newBand->enemyIdx))
+            {
+                d.covOrStopChangedMask.set((oldBand++)->enemyIdx);
+            }
+            else if (oldBand == before.coveredRelief.end() || newBand->enemyIdx < oldBand->enemyIdx)
+            {
+                d.covOrStopChangedMask.set((newBand++)->enemyIdx);
+            }
+            else
+            {
+                if (*oldBand != *newBand)
+                    d.covOrStopChangedMask.set(oldBand->enemyIdx);
+                ++oldBand;
+                ++newBand;
             }
         }
         d.claimsChanged = (before.claims != after.claims);
@@ -3281,7 +3303,7 @@ namespace Coordinator
                 : 0;
             out.absorbedE0StrikerMask = slot.e0.absorbedKillerMask;
             out.survivingCapital = unitCost - slot.e0.ourSpawnLoss;
-            if (slot.e0.remHp <= 0.0)
+            if (slot.e0.remHp <= 0.0 || out.survivingCapital <= 0)
             {
                 out.survivingCapital = 0;
                 out.screenGain = 0;
@@ -3297,6 +3319,7 @@ namespace Coordinator
             else
             {
                 const double frac = slot.e0.remHp / UNIFIED_PROD_FULL_HP;
+                out.coveredReliefShare = frac;
                 out.capperGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.capperGain) * frac));
                 out.combatGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.combatGain) * frac));
                 out.screenGain = static_cast<MilliFunds>(std::llround(static_cast<double>(out.screenGain) * frac));

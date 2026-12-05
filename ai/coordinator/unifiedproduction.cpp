@@ -4,6 +4,51 @@
 
 namespace Coordinator
 {
+    void canonicalizeCoveredReliefDates(std::vector<CoveredReliefBand> & bands, double covered)
+    {
+        if (bands.empty())
+            return;
+        // The simulation tracks HP mass without persistent body-part identity.
+        // One bucket per physical stop date is enough for latest-stop booking.
+        std::ranges::sort(bands, [](const auto & a, const auto & b) {
+            return a.stopTurn != b.stopTurn ? a.stopTurn > b.stopTurn : a.begin < b.begin;
+        });
+        const auto enemy = bands.front().enemyIdx;
+        std::size_t write = 0;
+        long double coveredMass = 0.0L;
+        double begin = 0.0;
+        for (std::size_t i = 0; i < bands.size();)
+        {
+            const auto stop = bands[i].stopTurn;
+            do
+            {
+                coveredMass += static_cast<long double>(bands[i].end) - bands[i].begin;
+                ++i;
+            } while (i < bands.size() && bands[i].stopTurn == stop);
+            const auto end = i == bands.size() ? covered : std::clamp(static_cast<double>(coveredMass), begin, covered);
+            if (end > begin)
+                bands[write++] = {enemy, begin, end, stop};
+            begin = end;
+        }
+        bands.resize(write);
+    }
+
+    void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands)
+    {
+        if (bands.empty())
+            return;
+        // Ordinary clock prefixes use the native turn/date fields. A negative
+        // separator and fixed-width records preserve their exact boundary.
+        words.push_back(std::numeric_limits<std::int32_t>::min());
+        for (const auto & band : bands)
+        {
+            const auto enemy = std::bit_cast<std::array<std::int32_t, 2>>(static_cast<std::uint64_t>(band.enemyIdx));
+            const auto begin = std::bit_cast<std::array<std::int32_t, 2>>(band.begin);
+            const auto end = std::bit_cast<std::array<std::int32_t, 2>>(band.end);
+            words.insert(words.end(), {enemy[0], enemy[1], begin[0], begin[1], end[0], end[1], band.stopTurn});
+        }
+    }
+
     namespace
     {
         std::size_t combatSlotMask(const std::vector<std::uint32_t> & hashes) noexcept
@@ -2049,6 +2094,7 @@ namespace Coordinator
         out.capperCount = s.capperCount;
         out.antiAirCapital = s.antiAirCapital;
         out.threatStopTurns = s.threatStopTurns;
+        out.coveredRelief = s.coveredRelief;
         out.navalState = &s.naval;
         out.combatTransportSlots = s.combatTransportSlots;
         out.rescuedFuelMask = &s.rescuedFuelMask;

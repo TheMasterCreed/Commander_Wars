@@ -1,6 +1,7 @@
 #include "ai/coordinator/unifiedproduction_internal.h"
 #include "ai/coordinator/unifiedteamvalue.h"
 #include <QtGlobal>
+#include <set>
 
 namespace Coordinator
 {
@@ -194,18 +195,17 @@ namespace Coordinator
             {
                 const auto covA = a.effectiveClaimedCoverage();
                 const auto covB = b.effectiveClaimedCoverage();
-                for (const auto & [eiB, fracB, stopB] : covB)
+                const auto hasRelief = [](const auto & claims) {
+                    return std::ranges::any_of(claims, [](const auto & claim) { return claim.acceleratesCoveredRelief(); });
+                };
+                if (hasRelief(covA) || hasRelief(covB))
+                    return false;
+                for (const auto & bClaim : covB)
                 {
-                    bool coveredByA = false;
-                    for (const auto & [eiA, fracA, stopA] : covA)
-                    {
-                        if (eiA == eiB && fracA >= fracB && stopA <= stopB)
-                        {
-                            coveredByA = true;
-                            break;
-                        }
-                    }
-                    if (!coveredByA)
+                    if (!std::ranges::any_of(covA, [&](const auto & aClaim) {
+                        return aClaim.enemyIdx == bClaim.enemyIdx && aClaim.frac >= bClaim.frac &&
+                               aClaim.stopTurn <= bClaim.stopTurn;
+                    }))
                         return false;
                 }
                 return true;
@@ -417,6 +417,7 @@ namespace Coordinator
                 stopBuf[i] = (c > 0.0 && hasThreat && ei < st.threatStopTurns.size())
                     ? st.threatStopTurns[ei] : horizon;
             }
+            appendCoveredReliefKey(stopBuf, st.coveredRelief);
             NavalState effNaval = fast.hasOwnNavalSite ? st.naval : NavalState{};
             effNaval.stealthCapital = fast.hasAnyStealthTemplate ? st.naval.stealthCapital : 0;
             if (input.enemySubCapital <= 0 || scRef.maxOwnSubAntiSubThreshold <= 0)
@@ -1751,6 +1752,9 @@ namespace Coordinator
                     });
                     datedClaims = normalized;
                 }
+                auto & stopKey = fast->scratchStopTurns;
+                stopKey.assign(datedStops.begin(), datedStops.end());
+                appendCoveredReliefKey(stopKey, postWave.coveredRelief);
                 const FastCache::CarryoverLpKeyView view{
                     wave, postWave.directCapital, postWave.directVehicles, postWave.combatCount,
                     postWave.screens.additionalBodies, postWave.screens.assignedVehicles,
@@ -1759,7 +1763,7 @@ namespace Coordinator
                     postWave.boughtCapperTransportSlots, postWave.boughtTotalCapperTransportSlots,
                     postWave.boughtCombatTrSiteMask.view(), postWave.rescuedFuelMask.view(),
                     postWave.usedLiveCapperTrSlotMask.view(), postWave.absorbedE0StrikerMask.view(),
-                    allOwnSites, covBits, datedClaims, datedStops, {}};
+                    allOwnSites, covBits, datedClaims, stopKey, {}};
                 auto it = fast->carryoverLpCache.find(view);
                 if (it == fast->carryoverLpCache.end() && fast->masterCarryReadCache != nullptr)
                 {
@@ -2855,12 +2859,15 @@ namespace Coordinator
 
         void populateCarryTomorrowKeyView(const GreedyTurnOutcome & state, std::span<const int> sites,
                                           std::int32_t cacheWave, std::vector<std::uint64_t> & coverageBits,
+                                          std::vector<std::int32_t> & stopKey,
                                           FastCache::TomorrowCacheKeyView & view)
         {
             coverageBits.resize(state.coverage.size());
             std::ranges::transform(state.coverage, coverageBits.begin(), [](double coverage) {
                 return std::bit_cast<std::uint64_t>(coverage);
             });
+            stopKey.assign(state.threatStopTurns.begin(), state.threatStopTurns.end());
+            appendCoveredReliefKey(stopKey, state.coveredRelief);
             view = FastCache::TomorrowCacheKeyView{
                 cacheWave, state.remainingFunds, state.directCapital, state.directVehicles,
                 state.combatCount, state.screens.additionalBodies, state.screens.assignedVehicles,
@@ -2869,7 +2876,7 @@ namespace Coordinator
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 state.boughtCombatTrSiteMask.view(), state.rescuedFuelMask.view(),
                 state.usedLiveCapperTrSlotMask.view(), state.absorbedE0StrikerMask.view(),
-                sites, coverageBits, state.claims, state.threatStopTurns, state.frontBoughtCap};
+                sites, coverageBits, state.claims, stopKey, state.frontBoughtCap};
         }
 
     } // namespace
@@ -3183,7 +3190,15 @@ namespace Coordinator
         next.friendlyAntiSubCapital = state.naval.antiSubCapital;
         next.friendlyStealthCapital = state.naval.stealthCapital;
         for (std::size_t i = 0; i < state.coverage.size() && i < next.enemies.size(); ++i)
+        {
             next.enemies[i].initialFriendlyCoverage = state.coverage[i];
+            if (i < state.threatStopTurns.size())
+                next.enemies[i].initialThreatStopTurn = state.threatStopTurns[i];
+            next.enemies[i].initialCoveredRelief.clear();
+        }
+        for (const auto & band : state.coveredRelief)
+            if (band.enemyIdx < next.enemies.size())
+                next.enemies[band.enemyIdx].initialCoveredRelief.push_back(band);
         const std::int32_t prevH = std::max<std::int32_t>(1, m_input.horizonTurns);
         if (advanceWaveHorizon)
             next.horizonTurns = std::max<std::int32_t>(1, std::min<std::int32_t>(next.horizonTurns, prevH - 1));
@@ -3236,6 +3251,9 @@ namespace Coordinator
                 e.initialThreatStopTurn = (e.initialThreatStopTurn >= prevH)
                     ? next.horizonTurns
                     : std::max<std::int32_t>(1, e.initialThreatStopTurn - 1);
+                for (auto & band : e.initialCoveredRelief)
+                    band.stopTurn = band.stopTurn >= prevH ? next.horizonTurns
+                                                           : std::max<std::int32_t>(1, band.stopTurn - 1);
             }
             if (next.futureCombatCapByTurn.size() > 1)
                 next.futureCombatCapByTurn.erase(next.futureCombatCapByTurn.begin());
@@ -3289,15 +3307,16 @@ namespace Coordinator
         if ((sc.role == ProductionRole::Combat || sc.role == ProductionRole::Transport) &&
             !sc.effectiveClaimedCoverage().empty())
         {
-            applyClaimedCoverage(sc.templateIndex, sc.effectiveClaimedCoverage(), state.coverage, state.threatStopTurns);
-            for (const auto & [ei, frac, stopTurn] : sc.effectiveClaimedCoverage())
+            applyClaimedCoverage(sc.templateIndex, sc.effectiveClaimedCoverage(), state.coverage,
+                                 state.threatStopTurns, state.coveredRelief, sc.coveredReliefShare);
+            for (const auto & claim : sc.effectiveClaimedCoverage())
             {
-                if (ei >= m_input.enemies.size() || frac <= 0.0)
+                if (claim.enemyIdx >= m_input.enemies.size() || claim.frac <= 0.0)
                     continue;
-                const auto & enemy = m_input.enemies[ei];
+                const auto & enemy = m_input.enemies[claim.enemyIdx];
                 const double liveCap = (static_cast<double>(enemy.replacementCost) * enemy.hp) / UNIFIED_PROD_FULL_HP;
                 if (liveCap > 0.0)
-                    claimedCap += static_cast<MilliFunds>(std::llround(frac * liveCap));
+                    claimedCap += static_cast<MilliFunds>(std::llround(claim.frac * liveCap));
             }
         }
         const auto * snapPtr = m_fast ? &m_fast->snap() : nullptr;
@@ -3495,7 +3514,8 @@ namespace Coordinator
             initState.absorbedE0StrikerMask ? *initState.absorbedE0StrikerMask : emptyBitMask,
             initState.boughtTotalCapperTransportSlots, initState.boughtCombatTransportSlots,
             initState.boughtCombatTrSiteMask ? *initState.boughtCombatTrSiteMask : emptyBitMask,
-            initState.usedLiveCapperTrSlotMask ? *initState.usedLiveCapperTrSlotMask : emptyBitMask};
+            initState.usedLiveCapperTrSlotMask ? *initState.usedLiveCapperTrSlotMask : emptyBitMask,
+            {initState.coveredRelief.begin(), initState.coveredRelief.end()}};
         if (siteIndices.empty() || budget <= 0)
             return emptyOut;
 
@@ -3882,10 +3902,11 @@ namespace Coordinator
         const bool reuseCashRange = !m_input.disableSearchBounds;
         const auto openingCash = postWave.remainingFunds;
         std::vector<std::uint64_t> coverageBits;
+        std::vector<std::int32_t> stopKey;
         FastCache::TomorrowCacheKeyView view;
         if (m_fast != nullptr)
         {
-            populateCarryTomorrowKeyView(postWave, allOwnSites, -nextWave, coverageBits, view);
+            populateCarryTomorrowKeyView(postWave, allOwnSites, -nextWave, coverageBits, stopKey, view);
             if (reuseCashRange)
                 view.tomorrowFunds = 0;
             const auto cachedAt = [&](const FastCache & source) -> std::optional<MilliFunds> {
@@ -4089,9 +4110,12 @@ namespace Coordinator
         const auto & usedLiveTrMask = state.usedLiveCapperTrSlotMask ? *state.usedLiveCapperTrSlotMask : emptyTmrwMask;
         const auto & absorbedE0Mask = state.absorbedE0StrikerMask ? *state.absorbedE0StrikerMask : emptyTmrwMask;
         std::vector<std::uint64_t> coverageBits;
+        std::vector<std::int32_t> stopKey;
         FastCache::TomorrowCacheKeyView view;
         if (m_fast)
         {
+            stopKey.assign(initStopTurns.begin(), initStopTurns.end());
+            appendCoveredReliefKey(stopKey, state.coveredRelief);
             coverageBits.resize(state.coverage.size());
             std::ranges::transform(state.coverage, coverageBits.begin(), [](double value) {
                 return std::bit_cast<std::uint64_t>(value);
@@ -4102,7 +4126,7 @@ namespace Coordinator
                 state.capperCount, initAntiAir, initNaval, projectActiveClaims, state.combatTransportSlots,
                 state.boughtCombatTransportSlots, state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 boughtCombatSiteMask.view(), rescuedFuelMask.view(), usedLiveTrMask.view(), absorbedE0Mask.view(),
-                allOwnSites, coverageBits, state.claimedTurns, initStopTurns, {}};
+                allOwnSites, coverageBits, state.claimedTurns, stopKey, {}};
             if (const auto it = m_fast->tomorrowCache.find(view); it != m_fast->tomorrowCache.end())
             {
                 if (profOn)
@@ -4139,7 +4163,7 @@ namespace Coordinator
                 std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
                 initNaval, state.combatTransportSlots, rescuedFuelMask, {}, state.boughtCapperTransportSlots,
                 absorbedE0Mask, state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
-                boughtCombatSiteMask, usedLiveTrMask};
+                boughtCombatSiteMask, usedLiveTrMask, {state.coveredRelief.begin(), state.coveredRelief.end()}};
             const auto compare = [&](const GreedyTurnOutcome & out) {
                 if (subWork >= budget)
                 {
@@ -4209,7 +4233,7 @@ namespace Coordinator
                                     initNaval, state.combatTransportSlots, rescuedFuelMask,
                                     {}, state.boughtCapperTransportSlots, absorbedE0Mask,
                                     state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
-                                    boughtCombatSiteMask, usedLiveTrMask};
+                                    boughtCombatSiteMask, usedLiveTrMask, {state.coveredRelief.begin(), state.coveredRelief.end()}};
 
             totalFuture = out.utility;
             const std::int32_t nextWave = startWave + 1;
@@ -4241,10 +4265,59 @@ namespace Coordinator
         MilliFunds funds, const std::vector<double> & coverage, const std::vector<std::int32_t> & claims) const
     {
         std::vector<std::int32_t> initStops(m_input.enemies.size(), m_input.horizonTurns);
+        std::vector<CoveredReliefBand> relief;
         for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
         {
-            if (m_input.enemies[ei].initialThreatStopTurn < initStops[ei])
-                initStops[ei] = std::max<std::int32_t>(1, m_input.enemies[ei].initialThreatStopTurn);
+            const auto & enemy = m_input.enemies[ei];
+            if (enemy.initialThreatStopTurn < initStops[ei])
+                initStops[ei] = std::max<std::int32_t>(1, enemy.initialThreatStopTurn);
+            if (ei >= coverage.size() || coverage[ei] <= 0.0)
+                continue;
+            const auto covered = coverage[ei];
+            if (enemy.initialCoveredRelief.empty())
+            {
+                relief.push_back({ei, 0.0, covered, initStops[ei]});
+                continue;
+            }
+            struct Event
+            {
+                double at;
+                std::int32_t stop;
+                bool opens;
+            };
+            std::vector<Event> events;
+            for (const auto & band : enemy.initialCoveredRelief)
+            {
+                if (!std::isfinite(band.begin) || !std::isfinite(band.end))
+                    continue;
+                const auto begin = std::clamp(band.begin, 0.0, covered);
+                const auto end = std::clamp(band.end, begin, covered);
+                if (begin == end)
+                    continue;
+                const auto stop = std::clamp(band.stopTurn, 1, m_input.horizonTurns);
+                events.push_back({begin, stop, true});
+                events.push_back({end, stop, false});
+            }
+            std::ranges::sort(events, {}, &Event::at);
+            std::multiset<std::int32_t> active;
+            std::vector<CoveredReliefBand> imported;
+            double cursor = 0.0;
+            const auto add = [&](double end) {
+                if (cursor < end)
+                    imported.push_back({ei, cursor, end, active.empty() ? initStops[ei] : *active.begin()});
+                cursor = end;
+            };
+            for (const auto & event : events)
+            {
+                add(event.at);
+                if (event.opens)
+                    active.insert(event.stop);
+                else
+                    active.erase(active.find(event.stop));
+            }
+            add(covered);
+            canonicalizeCoveredReliefDates(imported, covered);
+            relief.insert(relief.end(), imported.begin(), imported.end());
         }
         const std::int32_t liveSlots = m_fast ? m_fast->snap().totalWaitingLiveCombatTransportSlots : 0;
         return {0, funds, coverage, claims, m_input.friendlyDirectCapital, effectiveDirectVehicles(),
@@ -4253,7 +4326,7 @@ namespace Coordinator
                 std::move(initStops),
                 initialNavalState(),
                 liveSlots,
-                {}, {}, 0, {}, 0, 0, {}, {}};
+                {}, {}, 0, {}, 0, 0, {}, {}, std::move(relief)};
     }
 
     MilliFunds UnifiedProductionModel::tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state,

@@ -23,6 +23,11 @@
 
 namespace Coordinator
 {
+    // Cache stop streams share their arena with a serialized dated relief suffix.
+    // Scoring and replay retain the typed, enemy-indexed bands.
+    void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands);
+    void canonicalizeCoveredReliefDates(std::vector<CoveredReliefBand> & bands, double covered);
+
     namespace ProdInternal
     {
         constexpr std::size_t PROD_HASH_MIX = 0x9e3779b97f4a7c15ULL;
@@ -1321,6 +1326,7 @@ namespace Coordinator
             std::int32_t ammoSpent{0};
             TilePoint engageSq{INVALID_TILE};
             bool openFieldMobile{false};
+            SmallClaimedCoverage relief;
         };
 
         struct FlatCombatEntry
