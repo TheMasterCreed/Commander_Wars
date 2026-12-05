@@ -1033,7 +1033,7 @@ namespace Coordinator
             const PostReplyBoardState & state,
             bool forEnemy) const;
         MilliFunds computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
-        MilliFunds computeTransportContinuationValue(const ReplyPassEvaluation & eval,
+        std::optional<MilliFunds> computeTransportContinuationValue(const ReplyPassEvaluation & eval,
                                                      std::span<const int> vacateKills = {},
                                                      std::span<const int> deterredShooters = {}) const;
 

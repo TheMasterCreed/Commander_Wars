@@ -893,7 +893,9 @@ namespace Coordinator
             const MilliFunds repFuel = self.computeSideRepairAndFuelValue(eval, state, false) -
                 self.computeSideRepairAndFuelValue(eval, state, true);
             profile.next(Profile::Phase::Transport);
-            const MilliFunds transportVal = self.computeTransportContinuationValue(eval, vacateKills, deterredShooters);
+            const auto transportVal = self.computeTransportContinuationValue(eval, vacateKills, deterredShooters);
+            if (!transportVal)
+                return {};
             profile.next(Profile::Phase::Breakable);
             const MilliFunds breakableVal = self.computeBreakableTerrainValue(eval);
             profile.next(Profile::Phase::Stealth);
@@ -908,7 +910,7 @@ namespace Coordinator
             score.ledger.forwardCombatPhi = fwdCov;
             score.ledger.productionOpenSitePhi = openSites;
             score.ledger.repairAndFuelPhi = repFuel;
-            score.ledger.transportMarginalPhi = transportVal;
+            score.ledger.transportMarginalPhi = *transportVal;
             score.ledger.breakableTerrainPhi = breakableVal;
             score.ledger.stealthUncertaintyPhi = stealthVal;
 
@@ -919,7 +921,7 @@ namespace Coordinator
             score.postReplyStock = postStock - enemyStratRisk;
             score.forwardCoverage = fwdCov;
             score.factoryValue = openSites;
-            score.transportValue = transportVal;
+            score.transportValue = *transportVal;
             // WAVE1-TEST-SHIM: telemetry mirrors for test visibility without altering worstEconomicValue.
             score.enemyDenial = enemyDenialTelemetry;
             score.ownCaptureRisk = enemyStratRisk;
@@ -3106,7 +3108,7 @@ namespace Coordinator
 
     MilliFunds UnifiedTeamEvaluator::testTransportContinuationValue(const ReplyPassEvaluation & eval) const
     {
-        return computeTransportContinuationValue(eval);
+        return computeTransportContinuationValue(eval).value_or(0);
     }
 
     MilliFunds UnifiedTeamEvaluator::testStealthRevealValue(const ReplyPassEvaluation & eval) const
