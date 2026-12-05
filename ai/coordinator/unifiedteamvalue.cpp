@@ -571,8 +571,7 @@ namespace Coordinator
                     continue;
                 if (p.objective == ObjectiveKind::Headquarters)
                     ++ownerHqs;
-                if (p.buildingId != QLatin1String(SILO_ROCKET_BUILDING_ID))
-                    checkedAdd(ownerPropIncome, std::max<MilliFunds>(0, toMilliFunds(p.rawIncomePerTurn)));
+                checkedAdd(ownerPropIncome, std::max<MilliFunds>(0, toMilliFunds(p.rawIncomePerTurn)));
             }
             if (ownerHqs != 1)
                 return 0;
