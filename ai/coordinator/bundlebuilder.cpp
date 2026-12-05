@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <tuple>
 #include <utility>
@@ -9,6 +11,7 @@
 #include <QPoint>
 #include <QSet>
 
+#include "ai/coordinator/combatmath.h"
 #include "ai/coordinator/mobilityfieldcache.h"
 #include "ai/coordinator/propertystockfield.h"
 #include "ai/coordinator/decisiontrace.h"
@@ -1159,32 +1162,25 @@ namespace
                         QJSValue(target.y()),
                         QJSValue(static_cast<qint32>(GameEnums::LuckDamageMode_Average)),
                     })).toVariant().toRectF();
-                if (envReport.x() <= 0.0)
+                const double damage = Coordinator::engineShotDamage(envReport.x());
+                if (!std::isfinite(damage) || damage <= 0.0 || damage > std::numeric_limits<qint32>::max())
                 {
                     continue;
                 }
                 const TilePoint targetTile{target.x(), target.y()};
-                const double terrainRealHp = std::min<double>(
-                    Coordinator::UNIT_HP_STEPS,
-                    static_cast<double>(targetRawHp) / Coordinator::TERRAIN_HP_PER_STEP);
-                const std::int32_t targetHpSteps = Coordinator::ceilHpSteps(terrainRealHp);
-                const std::int32_t dmgSteps = Coordinator::damageStepsFrom(terrainRealHp, envReport.x());
-                if (targetHpSteps <= 0 || dmgSteps <= 0)
-                {
-                    continue;
-                }
                 const Coordinator::FireFacts fire{
                     .targetUnitId = Coordinator::encodeTerrainTargetId(targetTile),
                     .targetTile = targetTile,
                     .targetReplacementCost = 0,
-                    .targetHpSteps = targetHpSteps,
-                    .damageSteps = dmgSteps,
+                    .targetHpSteps = targetRawHp,
+                    .damageSteps = static_cast<qint32>(damage),
                     .counterSteps = 0,
                     .targetBestShotBefore = 0,
                     .targetBestShotAfter = 0,
-                    .targetRealHp = terrainRealHp,
+                    .targetRealHp = static_cast<double>(targetRawHp) / Coordinator::TERRAIN_HP_PER_STEP,
                     .targetAmmo = {-1, -1},
                     .isolated = Coordinator::OwnFireReport{envReport.x(), -1.0, static_cast<int>(envReport.y()), -1},
+                    .reservesTerrainHp = true,
                 };
                 Coordinator::CandidateBundle candidate = makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
                 candidate.bundle.components.push_back(Coordinator::fireComponent(fire));

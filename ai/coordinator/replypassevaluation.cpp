@@ -511,8 +511,17 @@ namespace Coordinator
             if (!resolved.own.ownShots.empty() && resolved.own.ownShots[index].target != NO_UNIT)
             {
                 entry.ownShot = resolved.own.ownShots[index];
-                entry.grantedDamage = ceilHpSteps(entry.ownShot.targetBefore) - ceilHpSteps(entry.ownShot.targetAfter);
                 const auto & fire = candidate.bundle.components.front().fire;
+                if (fire.reservesTerrainHp)
+                {
+                    const auto before = std::llround(entry.ownShot.targetBefore * TERRAIN_HP_PER_STEP);
+                    const auto after = std::llround(entry.ownShot.targetAfter * TERRAIN_HP_PER_STEP);
+                    entry.grantedDamage = static_cast<std::int32_t>(before - after);
+                }
+                else
+                {
+                    entry.grantedDamage = ceilHpSteps(entry.ownShot.targetBefore) - ceilHpSteps(entry.ownShot.targetAfter);
+                }
                 entry.ownShot.targetCost = fire.targetReplacementCost;
                 entry.ownShot.actorCost = candidate.actor.replacementCost;
                 entry.ownShot.targetCapital = combatCapitalLoss(fire.targetReplacementCost, entry.ownShot.targetBefore,

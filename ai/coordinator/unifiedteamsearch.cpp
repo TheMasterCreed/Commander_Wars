@@ -259,6 +259,12 @@ namespace Coordinator
             targetHpByKi[ki] = clamped;
             targetHpByEngineId[pawn.engineUnitId] = clamped;
         }
+        for (const auto & tile : terrain.breakableTerrains)
+        {
+            const auto hp = tile.rawHp.value_or(tile.hpSteps);
+            if (hp > 0)
+                targetHpByEngineId.try_emplace(encodeTerrainTargetId(tile.tile), hp);
+        }
         rebuild(initialTeam);
     }
 
@@ -468,7 +474,7 @@ namespace Coordinator
         {
             return false;
         }
-        std::int32_t dmg = teamDmgByKi[static_cast<std::size_t>(enemyKi)];
+        std::int64_t dmg = teamDmgByKi[static_cast<std::size_t>(enemyKi)];
         if (skipSlot >= 0 && skipSlot < static_cast<int>(slotTargetKi.size()) &&
             slotTargetKi[static_cast<std::size_t>(skipSlot)] == enemyKi)
         {
@@ -510,10 +516,10 @@ namespace Coordinator
         return live;
     }
 
-    std::int32_t IncrementalTeamIndex::totalDmgOn(std::int32_t engineId, int skipSlot) const
+    std::int64_t IncrementalTeamIndex::totalDmgOn(std::int32_t engineId, int skipSlot) const
     {
         const int tKi = findKiByEngineId(engineId);
-        std::int32_t dmg = 0;
+        std::int64_t dmg = 0;
         if (tKi >= 0 && tKi < static_cast<int>(teamDmgByKi.size()))
         {
             dmg = teamDmgByKi[static_cast<std::size_t>(tKi)];
@@ -539,7 +545,7 @@ namespace Coordinator
         for (const std::int32_t reqId : c.requiredKilledEnemyIds)
         {
             const int tKi = findKiByEngineId(reqId);
-            std::int32_t dmg = 0;
+            std::int64_t dmg = 0;
             if (tKi >= 0 && tKi < static_cast<int>(teamNonCyclicDmgByKi.size()))
             {
                 dmg = teamNonCyclicDmgByKi[static_cast<std::size_t>(tKi)];
@@ -2454,7 +2460,7 @@ namespace Coordinator
         for (const std::int32_t reqId : c.requiredKilledEnemyIds)
         {
             const int tKi = teamIndex.findKiByEngineId(reqId);
-            std::int32_t dmg = 0;
+            std::int64_t dmg = 0;
             if (tKi >= 0 && tKi < static_cast<int>(teamIndex.teamNonCyclicDmgByKi.size()))
             {
                 dmg = teamIndex.teamNonCyclicDmgByKi[static_cast<std::size_t>(tKi)];

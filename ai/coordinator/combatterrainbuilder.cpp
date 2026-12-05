@@ -1269,6 +1269,7 @@ namespace Coordinator
                 const qint32 rawHp = breakableBld ? pB->getHp() : (breakableTerrain ? pT->getHp() : 0);
                 if (rawHp > 0)
                 {
+                    bt.rawHp = rawHp;
                     const double realHp = std::min<double>(
                         UNIT_HP_STEPS,
                         static_cast<double>(rawHp) / TERRAIN_HP_PER_STEP);

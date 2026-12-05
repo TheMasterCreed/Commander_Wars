@@ -50,6 +50,8 @@ namespace Coordinator
         double targetRealHp{-1};
         std::array<int, 2> targetAmmo{-1, -1};
         OwnFireReport isolated;
+        // Native terrain targets reserve damage in the script's integer HP units.
+        bool reservesTerrainHp{false};
     };
 
     struct CaptureFacts
@@ -345,6 +347,11 @@ namespace Coordinator
     // a dead target cannot be shot at
     constexpr bool isWellFormedFire(const FireFacts & facts)
     {
+        if (facts.reservesTerrainHp)
+        {
+            return isTerrainTargetId(facts.targetUnitId) && facts.targetReplacementCost == 0 &&
+                facts.targetHpSteps > 0 && facts.damageSteps > 0 && facts.counterSteps == 0;
+        }
         return facts.targetUnitId != NO_UNIT && facts.targetReplacementCost >= 0 &&
                isLiveHpStepCount(facts.targetHpSteps) &&
                isHpStepCount(facts.damageSteps) && isHpStepCount(facts.counterSteps);

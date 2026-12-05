@@ -1,6 +1,7 @@
 #include "ai/coordinator/ownactionmeasurement.h"
 
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace Coordinator
@@ -136,8 +137,14 @@ namespace Coordinator
                 continue;
             }
             const FireFacts & fire = part->fire;
-            if (!std::isfinite(fire.targetRealHp) || fire.targetRealHp <= 0 || fire.targetRealHp > UNIT_HP_STEPS ||
-                ceilHpSteps(fire.targetRealHp) != fire.targetHpSteps)
+            const auto currentHealth = [&](double hp) {
+                return fire.reservesTerrainHp ? std::llround(hp * TERRAIN_HP_PER_STEP) : ceilHpSteps(hp);
+            };
+            const double maxHp = fire.reservesTerrainHp
+                ? static_cast<double>(std::numeric_limits<std::int32_t>::max()) / TERRAIN_HP_PER_STEP
+                : UNIT_HP_STEPS;
+            if (!std::isfinite(fire.targetRealHp) || fire.targetRealHp <= 0 || fire.targetRealHp > maxHp ||
+                currentHealth(fire.targetRealHp) != fire.targetHpSteps)
             {
                 result.ownStatus[i] = result.status = StockQuoteStatus::MissingActionFacts;
                 return result;
@@ -162,7 +169,8 @@ namespace Coordinator
                 --ammo[quote.counterWeapon];
             hp = shot.targetAfter;
             actorHp = shot.attackerAfter;
-            const int actorSteps = ceilHpSteps(actorHp), targetSteps = ceilHpSteps(hp);
+            const int actorSteps = ceilHpSteps(actorHp);
+            const auto targetSteps = static_cast<std::int32_t>(currentHealth(hp));
             result.chain.chain[fire.targetUnitId] = {fire.targetHpSteps, targetSteps};
             result.chain.outcomes.push_back({.hpSteps = actorSteps, .counterApplied = quote.counter > 0,
                                              .victimIndex = fire.targetUnitId, .victimHpSteps = targetSteps});

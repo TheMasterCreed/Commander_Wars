@@ -472,7 +472,7 @@ namespace Coordinator
             std::span<const std::int32_t> blockerSet,
             std::span<const std::int32_t> reqHps)
         {
-            std::vector<std::int32_t> dmg(blockerSet.size(), 0);
+            std::vector<std::int64_t> dmg(blockerSet.size(), 0);
             for (std::size_t s = 0; s < ctx.problem.actors().size(); ++s)
             {
                 if (static_cast<int>(s) == skipMoverSlot)
@@ -929,7 +929,7 @@ namespace Coordinator
 
         struct WaveTileVariant
         {
-            std::int32_t dmgSum{0};
+            std::int64_t dmgSum{0};
             MilliFunds expSum{0};
             int starsSum{0};
             WaveAssignment assignment;
@@ -1186,12 +1186,12 @@ namespace Coordinator
 
         void enumWaveTileVariantsDfs(
             const std::vector<std::vector<AttackerTileOpt>> & tilesByMember,
-            const std::vector<std::int32_t> & suffixMaxDmg,
+            const std::vector<std::int64_t> & suffixMaxDmg,
             const WaveAssignment & lockedWave,
-            std::int32_t minReqDmg,
+            std::int64_t minReqDmg,
             std::size_t remBudgetTrials,
             std::size_t idx,
-            std::int32_t dmgSum,
+            std::int64_t dmgSum,
             MilliFunds expSum,
             int starsSum,
             std::size_t & visitedTileNodes,
@@ -1458,7 +1458,7 @@ namespace Coordinator
             ctx.trialBuf.assign(baseTeam.begin(), baseTeam.end());
             WaveAssignment lockedWave;
             std::vector<TilePoint> usedWaveDests;
-            std::int32_t cumulativeDmg = 0;
+            std::int64_t cumulativeDmg = 0;
             bool targetAlreadyFocused = true;
             for (const auto & att : list)
             {
@@ -1638,7 +1638,7 @@ namespace Coordinator
                                  });
                 WaveAssignment subsetLocked;
                 std::vector<TilePoint> subsetDests;
-                std::int32_t subDmg = 0;
+                std::int64_t subDmg = 0;
                 for (const auto & [dVal, li] : idxByDmg)
                 {
                     (void)dVal;
@@ -1714,12 +1714,12 @@ namespace Coordinator
                                                 std::tuple{b.dmgSteps, b.exp, -b.shooters, b.stars};
                                      });
                 }
-                std::vector<std::int32_t> suffixMaxDmg(kCount + 1, 0);
+                std::vector<std::int64_t> suffixMaxDmg(kCount + 1, 0);
                 for (std::size_t m = kCount; m > 0; --m)
                 {
                     suffixMaxDmg[m - 1] = suffixMaxDmg[m] + maxDmgByMember[m - 1];
                 }
-                const std::int32_t minReqDmg = cumulativeDmg >= tp.hpSteps ? tp.hpSteps : cumulativeDmg;
+                const std::int64_t minReqDmg = cumulativeDmg >= tp.hpSteps ? tp.hpSteps : cumulativeDmg;
                 const std::size_t remBudgetTrials = static_cast<std::size_t>(std::max<std::int64_t>(
                     0, std::min<std::int64_t>(
                            static_cast<std::int64_t>(ctx.maxEvals) - static_cast<std::int64_t>(ctx.evaluator.evalCount()),
@@ -1742,7 +1742,7 @@ namespace Coordinator
                 struct KeptVariantMeta
                 {
                     std::vector<std::pair<std::int32_t, std::int32_t>> sortedDests;
-                    std::int32_t dmgSum{0};
+                    std::int64_t dmgSum{0};
                     MilliFunds expSum{0};
                     int starsSum{0};
                 };
@@ -1984,10 +1984,10 @@ namespace Coordinator
             std::span<const std::int32_t> reqHps,
             const BreakMover & bm,
             const std::vector<KillerPoolEntry> & pool,
-            const std::vector<std::vector<std::int32_t>> & suffixTotalGain,
+            const std::vector<std::vector<std::int64_t>> & suffixTotalGain,
             const std::vector<std::vector<std::pair<std::int32_t, std::size_t>>> & gainsByBlocker,
             std::size_t startIdx,
-            const std::vector<std::int32_t> & curDmg,
+            const std::vector<std::int64_t> & curDmg,
             std::size_t maxKillers,
             std::vector<std::pair<int, int>> & chosen,
             std::vector<TilePoint> & usedDests,
@@ -2048,7 +2048,7 @@ namespace Coordinator
                 {
                     return;
                 }
-                std::int32_t topAdd = 0;
+                std::int64_t topAdd = 0;
                 std::size_t pickedCnt = 0;
                 for (const auto & [gVal, pIdx] : gainsByBlocker[b])
                 {
@@ -2067,7 +2067,7 @@ namespace Coordinator
                     return;
                 }
             }
-            std::vector<std::int32_t> nextDmg(blockerCount, 0);
+            std::vector<std::int64_t> nextDmg(blockerCount, 0);
             for (std::size_t idx = startIdx; idx < pool.size(); ++idx)
             {
                 if (improvedThisMover || ctx.evaluator.evalCount() >= ctx.maxEvals || ctx.work < ctx.replayTariff)
@@ -2288,7 +2288,7 @@ namespace Coordinator
             }
             const auto & breakCand = problem.actors()[static_cast<std::size_t>(bm.slot)]
                 .candidates[static_cast<std::size_t>(bm.opt)];
-            std::vector<std::int32_t> baseDmg(blockerCount, 0);
+            std::vector<std::int64_t> baseDmg(blockerCount, 0);
             for (std::size_t b = 0; b < blockerCount; ++b)
             {
                 baseDmg[b] = teamIndex.totalDmgOn(blockerSet[b], bm.slot);
@@ -2406,8 +2406,8 @@ namespace Coordinator
                                  return a.bestGain > b.bestGain;
                              });
 
-            std::vector<std::vector<std::int32_t>> suffixTotalGain(
-                pool.size() + 1, std::vector<std::int32_t>(blockerCount, 0));
+            std::vector<std::vector<std::int64_t>> suffixTotalGain(
+                pool.size() + 1, std::vector<std::int64_t>(blockerCount, 0));
             for (std::size_t idx = pool.size(); idx-- > 0;)
             {
                 for (std::size_t b = 0; b < blockerCount; ++b)
@@ -2487,7 +2487,7 @@ namespace Coordinator
                 }
                 const std::int32_t reqHp = targetHpStepsFor(reqId);
                 std::vector<int> killerSlots;
-                std::int32_t totalDmgOnReq = 0;
+                std::int64_t totalDmgOnReq = 0;
                 for (const int s : order)
                 {
                     if (s == slotF)
@@ -2518,7 +2518,7 @@ namespace Coordinator
                     const auto & candK = actorK.candidates[static_cast<std::size_t>(curOptK)];
                     const auto * compK = singleComponentOf(candK.source.bundle);
                     const std::int32_t dmgK = (compK && compK->kind == ComponentKind::Fire) ? compK->fire.damageSteps : 0;
-                    const std::int32_t otherDmgOnReq = totalDmgOnReq - dmgK;
+                    const std::int64_t otherDmgOnReq = totalDmgOnReq - dmgK;
 
                     int swapOptK = NO_CANDIDATE;
                     MilliFunds bestValK = std::numeric_limits<MilliFunds>::min();

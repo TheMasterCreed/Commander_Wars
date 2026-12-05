@@ -2147,22 +2147,19 @@ namespace Coordinator
         std::vector<const BreakableTerrainTile *> activeSingleHazards;
         if (checkHazards)
         {
-            FlatIntMap<std::int32_t> dealtByTerrain;
+            FlatIntMap<double> terrainHpAfter;
             for (const auto & actor : eval.actors)
             {
-                if (!isTerrainTargetId(actor.ownShot.target))
-                    continue;
-                const std::int32_t dealt = std::max<std::int32_t>(
-                    0, ceilHpSteps(actor.ownShot.targetBefore) - ceilHpSteps(actor.ownShot.targetAfter));
-                if (dealt > 0)
-                    dealtByTerrain[actor.ownShot.target] += dealt;
+                if (isTerrainTargetId(actor.ownShot.target))
+                    terrainHpAfter[actor.ownShot.target] = actor.ownShot.targetAfter;
             }
             for (const auto & bt : m_local.breakableTerrains)
             {
                 if (!bt.hazardActiveE0 || bt.hazardDamageSteps <= 0 || bt.hazardTiles.empty())
                     continue;
                 const int tid = encodeTerrainTargetId(bt.tile);
-                if (bt.hpSteps > 0 && dealtByTerrain.contains(tid) && dealtByTerrain.at(tid) >= bt.hpSteps)
+                const auto shot = terrainHpAfter.find(tid);
+                if (bt.hpSteps > 0 && shot != terrainHpAfter.end() && shot->second <= 0.0)
                     continue;
                 if (bt.hazardSingleTarget)
                     activeSingleHazards.push_back(&bt);

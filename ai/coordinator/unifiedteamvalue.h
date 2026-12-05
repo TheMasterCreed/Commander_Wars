@@ -676,8 +676,7 @@ namespace Coordinator
         {
             std::int32_t targetId{NO_UNIT};
             TilePoint tile{INVALID_TILE};
-            std::int32_t initialHpSteps{UNIT_HP_STEPS};
-            std::int32_t maxSingleTurnSteps{1};
+            std::int64_t maxSingleTurnDamage{0};
             std::vector<MilliFunds> surplusByBreachDelay;
         };
 

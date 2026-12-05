@@ -187,6 +187,7 @@ namespace Coordinator
         std::int32_t hazardDamageSteps{0};
         bool hazardSingleTarget{true};
         bool hazardActiveE0{false};
+        std::optional<std::int32_t> rawHp;
     };
 
     struct RememberedStealthEnemy

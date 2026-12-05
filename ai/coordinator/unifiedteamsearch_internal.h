@@ -183,12 +183,12 @@ namespace Coordinator
         std::vector<int> occCount;
         std::vector<int> occSlotSum;
         std::vector<std::int32_t> targetHpByKi;
-        std::vector<std::int32_t> teamDmgByKi;
-        std::vector<std::int32_t> teamNonCyclicDmgByKi;
+        std::vector<std::int64_t> teamDmgByKi;
+        std::vector<std::int64_t> teamNonCyclicDmgByKi;
         std::unordered_map<std::int32_t, int> kiByEngineId;
         std::unordered_map<std::int32_t, std::int32_t> targetHpByEngineId;
-        std::unordered_map<std::int32_t, std::int32_t> extraDmgByEngineId;
-        std::unordered_map<std::int32_t, std::int32_t> extraNonCyclicDmgByEngineId;
+        std::unordered_map<std::int32_t, std::int64_t> extraDmgByEngineId;
+        std::unordered_map<std::int32_t, std::int64_t> extraNonCyclicDmgByEngineId;
         std::vector<int> slotOpt;
         std::vector<int> slotTargetKi;
         std::vector<std::int32_t> slotTargetEngineId;
@@ -221,7 +221,7 @@ namespace Coordinator
         bool isEnemyKilled(int skipSlot, int enemyKi) const;
         int countLiveShooters(const MasterCandidate & c) const;
         bool isSafe(const MasterCandidate & c, int skipSlot) const;
-        std::int32_t totalDmgOn(std::int32_t reqId, int skipSlot = -1) const;
+        std::int64_t totalDmgOn(std::int32_t reqId, int skipSlot = -1) const;
         bool breakthroughDepsMet(int skipSlot, const MasterCandidate & c) const;
     };
 

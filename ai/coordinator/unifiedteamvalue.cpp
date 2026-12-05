@@ -3072,7 +3072,7 @@ namespace Coordinator
         for (const auto & bt : m_local.breakableTerrains)
         {
             if (bt.tile == t)
-                return bt.hpSteps;
+                return bt.rawHp.value_or(bt.hpSteps);
         }
         return 0;
     }

@@ -511,7 +511,10 @@ namespace Coordinator
         {
             return AttackClaim{};
         }
-        if (!isHpStepCount(remainingHpSteps) || !isHpStepCount(damageSteps))
+        const bool validHp = isTerrainTargetId(targetUnitId)
+            ? remainingHpSteps > 0 && damageSteps >= 0
+            : isHpStepCount(remainingHpSteps) && isHpStepCount(damageSteps);
+        if (!validHp)
         {
             return AttackClaim{};
         }

@@ -2685,7 +2685,11 @@ namespace Coordinator
                 propInfos.push_back({p, PropertyIncome{}, OwnerSign::Neutral});
         }
 
-        std::vector<std::pair<int, int>> maxDmgByTarget;
+        const auto terrainShotDamage = [](double raw) {
+            return std::isfinite(raw) && raw <= std::numeric_limits<std::int32_t>::max()
+                ? static_cast<std::int32_t>(engineShotDamage(raw)) : 0;
+        };
+        std::vector<std::pair<int, std::int32_t>> maxDmgByTarget;
         if (!forEnemy)
         {
             for (const auto & member : m_problem.actors())
@@ -2697,18 +2701,19 @@ namespace Coordinator
                     if (const auto * comp = singleComponentOf(cand.source.bundle);
                         comp != nullptr && comp->kind == ComponentKind::Fire)
                     {
+                        const auto damage = terrainShotDamage(comp->fire.isolated.damage);
                         bool updated = false;
                         for (auto & entry : maxDmgByTarget)
                         {
                             if (entry.first == cand.targetUnitId)
                             {
-                                entry.second = std::max(entry.second, comp->fire.damageSteps);
+                                entry.second = std::max(entry.second, damage);
                                 updated = true;
                                 break;
                             }
                         }
                         if (!updated)
-                            maxDmgByTarget.emplace_back(cand.targetUnitId, comp->fire.damageSteps);
+                            maxDmgByTarget.emplace_back(cand.targetUnitId, damage);
                     }
                 }
             }
@@ -2722,8 +2727,7 @@ namespace Coordinator
             BreakableProfile prof;
             prof.targetId = targetId;
             prof.tile = bt.tile;
-            prof.initialHpSteps = std::max<std::int32_t>(1, bt.hpSteps);
-            int maxSingle = 0;
+            std::int32_t maxSingle = 0;
             for (const auto & entry : maxDmgByTarget)
             {
                 if (entry.first == targetId)
@@ -2736,12 +2740,10 @@ namespace Coordinator
             {
                 for (const auto & att : attackers)
                 {
-                    const double raw = queryEnvWeaponDamage(att.ki, bt.tile);
-                    if (raw > 0.0)
-                        maxSingle = std::max(maxSingle, damageStepsFrom(static_cast<double>(prof.initialHpSteps), raw));
+                    maxSingle = std::max(maxSingle, terrainShotDamage(queryEnvWeaponDamage(att.ki, bt.tile)));
                 }
             }
-            prof.maxSingleTurnSteps = std::max(1, maxSingle);
+            prof.maxSingleTurnDamage = maxSingle;
             prof.surplusByBreachDelay.assign(static_cast<std::size_t>(horizon) + 2, 0);
 
             std::vector<std::optional<MobilityCostGrid>> openGrids(m_local.grids.size());
@@ -2948,34 +2950,31 @@ namespace Coordinator
         const bool anyActiveHazard = m_static->hasActiveBreakableHazard;
         if (m_static->breakableProfilesFriendly.empty() && !anyActiveHazard)
             return 0;
-        std::vector<std::pair<int, std::int32_t>> dealtByTarget;
+        struct TerrainDamage
+        {
+            int targetId;
+            std::int64_t startHp;
+            std::int64_t remainingHp;
+        };
+        std::vector<TerrainDamage> dealtByTarget;
         for (const auto & actor : eval.actors)
         {
             if (!isTerrainTargetId(actor.ownShot.target))
                 continue;
-            const std::int32_t dealt = std::max<std::int32_t>(
-                0, ceilHpSteps(actor.ownShot.targetBefore) - ceilHpSteps(actor.ownShot.targetAfter));
-            if (dealt <= 0)
+            const auto before = std::llround(actor.ownShot.targetBefore * TERRAIN_HP_PER_STEP);
+            const auto after = std::llround(actor.ownShot.targetAfter * TERRAIN_HP_PER_STEP);
+            if (before <= after)
                 continue;
-            bool found = false;
-            for (auto & entry : dealtByTarget)
-            {
-                if (entry.first == actor.ownShot.target)
-                {
-                    entry.second += dealt;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found)
-                dealtByTarget.emplace_back(actor.ownShot.target, dealt);
+            const auto existing = std::ranges::find(dealtByTarget, actor.ownShot.target, &TerrainDamage::targetId);
+            if (existing == dealtByTarget.end())
+                dealtByTarget.push_back({actor.ownShot.target, before, after});
+            else
+                existing->remainingHp = after;
         }
         if (dealtByTarget.empty() && !anyActiveHazard)
             return 0;
-        const int horizon = m_stockField.horizonTurns() > 0
-            ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
         MilliFunds total = 0;
-        for (const auto & [targetId, dealt] : dealtByTarget)
+        for (const auto & [targetId, startHp, remainingHp] : dealtByTarget)
         {
             const auto it = std::lower_bound(
                 m_static->breakableProfilesFriendly.begin(), m_static->breakableProfilesFriendly.end(),
@@ -2984,21 +2983,15 @@ namespace Coordinator
                 it->surplusByBreachDelay.empty() || it->surplusByBreachDelay.front() <= 0)
                 continue;
             const auto & prof = *it;
-            const auto sampleSurplus = [&](std::int32_t steps) -> MilliFunds {
-                if (steps <= 0)
+            const auto sampleSurplus = [&](std::int64_t hp) -> MilliFunds {
+                if (hp <= 0)
                     return prof.surplusByBreachDelay.front();
-                const double exactDelay = std::min(
-                    static_cast<double>(horizon + 1),
-                    static_cast<double>(steps) / static_cast<double>(prof.maxSingleTurnSteps));
-                const int lo = static_cast<int>(std::floor(exactDelay));
-                const int hi = std::min(horizon + 1, lo + 1);
-                const double frac = exactDelay - static_cast<double>(lo);
-                const double sLo = static_cast<double>(prof.surplusByBreachDelay[static_cast<std::size_t>(lo)]);
-                const double sHi = static_cast<double>(prof.surplusByBreachDelay[static_cast<std::size_t>(hi)]);
-                return static_cast<MilliFunds>(std::llround(sLo + (sHi - sLo) * frac));
+                if (prof.maxSingleTurnDamage <= 0)
+                    return 0;
+                const auto delay = static_cast<std::size_t>(1 + (hp - 1) / prof.maxSingleTurnDamage);
+                return prof.surplusByBreachDelay[std::min(delay, prof.surplusByBreachDelay.size() - 1)];
             };
-            const int remSteps = std::max(0, prof.initialHpSteps - dealt);
-            const MilliFunds gain = sampleSurplus(remSteps) - sampleSurplus(prof.initialHpSteps);
+            const MilliFunds gain = sampleSurplus(remainingHp) - sampleSurplus(startHp);
             if (gain > 0)
                 checkedAdd(total, gain);
         }
@@ -3062,16 +3055,8 @@ namespace Coordinator
                     if (bt.hpSteps > 0)
                     {
                         const int tid = encodeTerrainTargetId(bt.tile);
-                        bool destroyed = false;
-                        for (const auto & entry : dealtByTarget)
-                        {
-                            if (entry.first == tid && entry.second >= bt.hpSteps)
-                            {
-                                destroyed = true;
-                                break;
-                            }
-                        }
-                        if (destroyed)
+                        const auto damage = std::ranges::find(dealtByTarget, tid, &TerrainDamage::targetId);
+                        if (damage != dealtByTarget.end() && damage->remainingHp <= 0)
                             continue;
                     }
                     MilliFunds singleWorst = 0;
