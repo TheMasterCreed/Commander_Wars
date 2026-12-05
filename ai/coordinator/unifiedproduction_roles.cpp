@@ -1,4 +1,5 @@
 #include "ai/coordinator/unifiedproduction_internal.h"
+#include <set>
 
 namespace Coordinator
 {
@@ -802,8 +803,9 @@ namespace Coordinator
 
         MilliFunds evaluateCapperFerry(const TransportFerryEvalCtx & ctx, std::int32_t capSlots,
                                        std::span<const double> simCov, std::vector<std::int32_t> & simClaims,
-                                       std::int32_t startDelay, bool * unlockedOffLandmassOut)
+                                       std::int32_t startDelay, bool * unlockedOffLandmassOut, int & usedSeats)
         {
+            usedSeats = 0;
             if (unlockedOffLandmassOut != nullptr)
                 *unlockedOffLandmassOut = false;
             if (ctx.tsd.capperLegs.empty() || capSlots <= 0)
@@ -849,6 +851,7 @@ namespace Coordinator
                         break;
                     const auto & chosen = ctx.tsd.capperLegs[static_cast<std::size_t>(bestLegIdx)];
                     anyWaveGain = true;
+                    usedSeats = std::max(usedSeats, sIdx + 1);
                     gain += bestMarginal;
                     if (unlockedOffLandmassOut != nullptr &&
                         isOffLandmassProperty(ctx.fast, static_cast<std::size_t>(chosen.propIdx)))
@@ -1272,6 +1275,8 @@ namespace Coordinator
             MilliFunds gain{0};
             const std::vector<std::pair<std::size_t, std::int32_t>> * deltasRef{nullptr};
             const SmallClaimedCoverage * claimedRef{nullptr};
+            const DynamicBitMask * reservedPassengers{nullptr};
+            int usedCapperSeats{};
             SmallClaimedCoverage localClaimed;
             std::vector<std::int32_t> localClaims;
         };
@@ -1320,9 +1325,25 @@ namespace Coordinator
                 const double c = (ei < state.coverage.size() && state.coverage[ei] > 0.0) ? state.coverage[ei] : 0.0;
                 trCovBits[i] = std::bit_cast<std::uint64_t>(c);
             }
+            DynamicBitMask reservedHere;
+            if (state.supportReservationMask && state.supportReservationMask->any())
+            {
+                const auto record = [&](std::size_t passenger) {
+                    const auto bit = ferryPassengerReservation(input, passenger);
+                    if (state.supportReservationMask->test(bit))
+                        reservedHere.set(bit);
+                };
+                for (const auto & leg : tsd.liveCombatLegs)
+                    if (leg.livePassengerIdx >= 0)
+                        record(static_cast<std::size_t>(leg.livePassengerIdx));
+                for (const auto & entry : tsd.combatUnlockEntries)
+                    record(entry.passenger);
+                for (const auto index : tsd.compatibleLiveCapperIndices)
+                    record(index);
+            }
             const ProdInternal::TransportCacheKeyView tView{
                 siteIdx, tmplIdx, spawnTurn, effAvailCappers, effCombatSlots,
-                state.boughtTotalCapperTransportSlots, state.capperCount, state.claimedTurns, trCovBits};
+                state.boughtTotalCapperTransportSlots, state.capperCount, state.claimedTurns, trCovBits, reservedHere.view()};
             if (const auto it = fast->transportCache.find(tView); it != fast->transportCache.end())
             {
                 if (profOn)
@@ -1330,15 +1351,18 @@ namespace Coordinator
                 out.gain = it->second.gain;
                 out.deltasRef = &it->second.claimDeltas;
                 out.claimedRef = &it->second.claimedCoverage;
+                out.reservedPassengers = &it->second.reservedPassengers;
+                out.usedCapperSeats = it->second.usedCapperSeats;
                 return out;
             }
             if (profOn)
                 ++fast->prof.trMiss;
             std::vector<std::int32_t> computedClaims(state.claimedTurns.begin(), state.claimedTurns.end());
+            FastCache::TransportCacheVal tVal;
             out.gain = Access::evaluateTransportGain(
                 model, siteIdx, tmplIdx, spawnTurn, state.capperCount, computedClaims,
-                state.coverage, effCombatSlots, &out.localClaimed, state.boughtTotalCapperTransportSlots);
-            FastCache::TransportCacheVal tVal;
+                state.coverage, effCombatSlots, &out.localClaimed, state.boughtTotalCapperTransportSlots,
+                reservedHere, &tVal.reservedPassengers, &tVal.usedCapperSeats);
             tVal.gain = out.gain;
             for (std::size_t i = 0; i < computedClaims.size() && i < state.claimedTurns.size(); ++i)
             {
@@ -1352,10 +1376,12 @@ namespace Coordinator
                 siteIdx, tmplIdx, spawnTurn, effAvailCappers, effCombatSlots,
                 state.boughtTotalCapperTransportSlots, state.capperCount,
                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
-                std::vector<std::uint64_t>(trCovBits.begin(), trCovBits.end())};
+                std::vector<std::uint64_t>(trCovBits.begin(), trCovBits.end()), std::move(reservedHere)};
             const auto [insIt, _] = fast->transportCache.emplace(std::move(tKey), std::move(tVal));
             out.deltasRef = &insIt->second.claimDeltas;
             out.claimedRef = &insIt->second.claimedCoverage;
+            out.reservedPassengers = &insIt->second.reservedPassengers;
+            out.usedCapperSeats = insIt->second.usedCapperSeats;
             if (needLocalClaims)
                 out.localClaims = std::move(computedClaims);
             return out;
@@ -2186,10 +2212,16 @@ namespace Coordinator
                                                              std::span<const double> coverage,
                                                              std::int32_t combatTransportSlots,
                                                              SmallClaimedCoverage * claimedOut,
-                                                             std::int32_t boughtTotalCapperTransportSlots) const
+                                                             std::int32_t boughtTotalCapperTransportSlots,
+                                                             const DynamicBitMask & supportReservationMask,
+                                                             DynamicBitMask * reservedPassengers, int * usedCapperSeats) const
     {
         if (claimedOut != nullptr)
             claimedOut->clear();
+        if (reservedPassengers != nullptr)
+            reservedPassengers->clear();
+        if (usedCapperSeats != nullptr)
+            *usedCapperSeats = 0;
         if (!m_fast || siteIdx < 0 || tmplIdx < 0 ||
             static_cast<std::size_t>(siteIdx) >= m_input.sites.size() ||
             static_cast<std::size_t>(tmplIdx) >= m_input.templates.size())
@@ -2240,36 +2272,50 @@ namespace Coordinator
         }
         const TransportFerryEvalCtx fCtx{*this, m_input, *m_fast, snap, tsd, siteIdx, spawnTurn, H, walkFloor};
 
-        const std::int32_t boughtCappers = std::max<std::int32_t>(0, friendlyCapperCount - m_input.friendlyCapperCount);
-        const std::int32_t livePlusBoughtCappers =
-            (tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory)
-                ? (tsd.compatibleLiveCappers + boughtCappers)
-                : friendlyCapperCount;
-        const std::int32_t totalCapperTransportSlots =
+        const auto isReserved = [&](std::size_t passenger) {
+            return supportReservationMask.test(ferryPassengerReservation(m_input, passenger));
+        };
+        const auto inheritedCapperReservations = std::ranges::count_if(tsd.compatibleLiveCapperIndices, isReserved);
+        const auto liveCapperCount = tsd.compatibleLiveCappers - static_cast<std::int32_t>(inheritedCapperReservations);
+        const auto boughtCappers = std::max<std::int32_t>(0, friendlyCapperCount - m_input.friendlyCapperCount);
+        const auto livePlusBoughtCappers = tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory
+            ? liveCapperCount + boughtCappers : friendlyCapperCount;
+        const auto totalCapperTransportSlots =
             tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, boughtTotalCapperTransportSlots);
-        const std::int32_t excessLiveCappers =
-            std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTransportSlots);
-        // Only pair with one future factory capper on Wave 0 when no compatible live or bought transport is already waiting unmanned.
-        const bool useFutureFactoryCapper =
-            spawnTurn == 0 && excessLiveCappers == 0 && tsd.hasOwnCapperFactory &&
+        const auto excessLiveCappers = std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTransportSlots);
+        const bool useFutureFactoryCapper = spawnTurn == 0 && excessLiveCappers == 0 && tsd.hasOwnCapperFactory &&
             tsd.liveCompatibleTransportCount == 0 && boughtTotalCapperTransportSlots == 0;
-        const std::int32_t availCappers = excessLiveCappers + (useFutureFactoryCapper ? 1 : 0);
+        const auto availCappers = excessLiveCappers + (useFutureFactoryCapper ? 1 : 0);
 
-        const std::int32_t boughtCombatSlots =
-            std::max<std::int32_t>(0, combatTransportSlots - snap.totalWaitingLiveCombatTransportSlots);
-        const std::int32_t coveredCombatSlots = tsd.liveCombatTransportSlots + boughtCombatSlots;
-        const std::int32_t availLiveCombat = std::max<std::int32_t>(
-            0, static_cast<std::int32_t>(tsd.liveCombatLegs.size()) - coveredCombatSlots);
+        const auto boughtCombatSlots = std::max<std::int32_t>(0, combatTransportSlots - snap.totalWaitingLiveCombatTransportSlots);
+        const auto coveredCombatSlots = tsd.liveCombatTransportSlots + boughtCombatSlots;
+        const auto canReserve = [&](std::size_t passenger) {
+            return passenger < m_input.friendlyPassengers.size() && !isReserved(passenger);
+        };
+        std::set<std::size_t> eligibleNamed;
+        for (const auto & leg : tsd.liveCombatLegs)
+            if (leg.livePassengerIdx >= 0 && canReserve(static_cast<std::size_t>(leg.livePassengerIdx)))
+                eligibleNamed.insert(static_cast<std::size_t>(leg.livePassengerIdx));
+        std::set<std::size_t> eligibleStranded;
+        for (const auto & entry : tsd.combatUnlockEntries)
+            if (canReserve(entry.passenger) && static_cast<std::int64_t>(spawnTurn) + entry.arrive < H)
+                eligibleStranded.insert(entry.passenger);
+        const auto namedQuota = std::max<std::int32_t>(0,
+            static_cast<std::int32_t>(eligibleNamed.size()) - coveredCombatSlots);
+        // A global free hull does not witness a trip for a stranded rider.
+        const auto availLiveCombat = namedQuota + static_cast<std::int64_t>(eligibleStranded.size());
 
         MilliFunds totalGain = 0;
         bool hasCombatOrIslandUnlock = false;
+        int capperSeats = 0;
         std::vector<std::int32_t> pendingClaims = claims;
         if (availLiveCombat == 0)
         {
             const std::int32_t tripPassengers = std::min<std::int32_t>(tmpl.loadingPlace, availCappers);
             // A future Wave-1 factory capper spawns 1 turn later, letting a Wave-0 capper capture the exact -1 turn delta.
             totalGain = evaluateCapperFerry(
-                fCtx, tripPassengers, coverage, pendingClaims, useFutureFactoryCapper ? 1 : 0, &hasCombatOrIslandUnlock);
+                fCtx, tripPassengers, coverage, pendingClaims, useFutureFactoryCapper ? 1 : 0,
+                &hasCombatOrIslandUnlock, capperSeats);
         }
         else
         {
@@ -2277,6 +2323,7 @@ namespace Coordinator
             MilliFunds bestTotal = 0;
             std::vector<std::int32_t> bestClaims = claims;
             SmallClaimedCoverage bestClaimed;
+            DynamicBitMask bestPassengers;
             for (std::int32_t cSlots = 0; cSlots <= maxCapSlots; ++cSlots)
             {
                 const std::int32_t combatSlots = tmpl.loadingPlace - cSlots;
@@ -2285,27 +2332,34 @@ namespace Coordinator
                     simCov[ei] = coverage[ei];
                 std::vector<std::int32_t> simClaims = claims;
                 SmallClaimedCoverage simClaimed;
+                DynamicBitMask simPassengers;
                 MilliFunds splitGain = 0;
                 bool splitHasCombat = false;
 
                 if (combatSlots > 0 && availLiveCombat > 0)
                 {
-                    const std::int32_t liveQuota = std::min(combatSlots, availLiveCombat);
-                    std::vector<std::uint8_t> usedLive(tsd.liveCombatLegs.size(), 0);
+                    const auto liveQuota = std::min<std::int64_t>(combatSlots, availLiveCombat);
+                    int usedNamed = 0;
                     SmallClaimedCoverage candClaimed;
                     std::vector<std::pair<std::size_t, std::int32_t>> candDeltas;
                     SmallClaimedCoverage winClaimed;
                     std::vector<std::pair<std::size_t, std::int32_t>> winDeltas;
                     for (std::int32_t sIdx = 0; sIdx < liveQuota; ++sIdx)
                     {
-                        int bestIdx = -1;
+                        auto chosenPassenger = m_input.friendlyPassengers.size();
                         MilliFunds bestLegGain = 0;
                         bool winOffLandmass = false;
+                        bool usesNamedLeg = false;
                         winClaimed.clear();
                         winDeltas.clear();
                         for (std::size_t li = 0; li < tsd.liveCombatLegs.size(); ++li)
                         {
-                            if (usedLive[li] != 0)
+                            const auto & leg = tsd.liveCombatLegs[li];
+                            if (leg.livePassengerIdx < 0)
+                                continue;
+                            const auto passenger = static_cast<std::size_t>(leg.livePassengerIdx);
+                            if (usedNamed >= namedQuota || !eligibleNamed.contains(passenger) ||
+                                simPassengers.test(ferryPassengerReservation(m_input, passenger)))
                                 continue;
                             bool candOffLandmass = false;
                             const MilliFunds g = scoreTransportCombatLeg(
@@ -2314,15 +2368,38 @@ namespace Coordinator
                             if (g > bestLegGain)
                             {
                                 bestLegGain = g;
-                                bestIdx = static_cast<int>(li);
+                                chosenPassenger = passenger;
                                 winClaimed = candClaimed;
                                 winDeltas = candDeltas;
                                 winOffLandmass = candOffLandmass;
+                                usesNamedLeg = true;
                             }
                         }
-                        if (bestIdx < 0 || bestLegGain <= 0)
+                        // A stranded-passenger unlock is an alternate
+                        // witness for the same rider, not another seat.
+                        for (const auto & entry : tsd.combatUnlockEntries)
+                        {
+                            if (!eligibleStranded.contains(entry.passenger) ||
+                                simPassengers.test(ferryPassengerReservation(m_input, entry.passenger)))
+                                continue;
+                            const auto arrival = static_cast<std::int64_t>(spawnTurn) + entry.arrive;
+                            if (arrival >= H)
+                                continue;
+                            const auto value = static_cast<MilliFunds>(static_cast<__int128>(entry.stake) * (H - arrival) / H);
+                            if (value > bestLegGain)
+                            {
+                                bestLegGain = value;
+                                chosenPassenger = entry.passenger;
+                                winClaimed.clear();
+                                winDeltas.clear();
+                                winOffLandmass = true;
+                                usesNamedLeg = false;
+                            }
+                        }
+                        if (bestLegGain <= 0)
                             break;
-                        usedLive[static_cast<std::size_t>(bestIdx)] = 1;
+                        simPassengers.set(ferryPassengerReservation(m_input, chosenPassenger));
+                        usedNamed += usesNamedLeg;
                         splitGain += bestLegGain;
                         if (winOffLandmass)
                             splitHasCombat = true;
@@ -2336,14 +2413,21 @@ namespace Coordinator
                             simClaims[pi] = newT;
                     }
                 }
+                const auto divertedCappers = std::ranges::count_if(tsd.compatibleLiveCapperIndices, [&](auto passenger) {
+                    return simPassengers.test(ferryPassengerReservation(m_input, passenger));
+                });
+                const auto capperQuota = std::min(cSlots, std::max(0, availCappers - static_cast<int>(divertedCappers)));
                 bool splitUnlockedOffLandmass = false;
-                splitGain += evaluateCapperFerry(
-                    fCtx, cSlots, simCov, simClaims, useFutureFactoryCapper ? 1 : 0, &splitUnlockedOffLandmass);
+                int splitCapperSeats = 0;
+                splitGain += evaluateCapperFerry(fCtx, capperQuota, simCov, simClaims, useFutureFactoryCapper ? 1 : 0,
+                                               &splitUnlockedOffLandmass, splitCapperSeats);
                 if (splitGain > bestTotal)
                 {
                     bestTotal = splitGain;
                     bestClaims = std::move(simClaims);
                     bestClaimed = std::move(simClaimed);
+                    bestPassengers = std::move(simPassengers);
+                    capperSeats = splitCapperSeats;
                     hasCombatOrIslandUnlock = splitHasCombat || splitUnlockedOffLandmass;
                 }
             }
@@ -2351,25 +2435,8 @@ namespace Coordinator
             pendingClaims = std::move(bestClaims);
             if (claimedOut != nullptr)
                 *claimedOut = std::move(bestClaimed);
-        }
-
-        if (!tsd.combatUnlockEntries.empty() && spawnTurn < H)
-        {
-            MilliFunds scaledCombat = 0;
-            for (const auto & [stake, baseArrive] : tsd.combatUnlockEntries)
-            {
-                const std::int32_t arrive = spawnTurn + baseArrive;
-                if (arrive < H)
-                    scaledCombat += (stake * static_cast<MilliFunds>(H - arrive)) / H;
-            }
-            totalGain += scaledCombat;
-            if (scaledCombat > 0)
-                hasCombatOrIslandUnlock = true;
-        }
-        else if (tsd.combatFerryGain > 0 && spawnTurn == 0)
-        {
-            totalGain += tsd.combatFerryGain;
-            hasCombatOrIslandUnlock = true;
+            if (reservedPassengers != nullptr)
+                *reservedPassengers = std::move(bestPassengers);
         }
 
         if (totalGain > 0 && tsd.maxInterceptLoss > 0)
@@ -2382,15 +2449,24 @@ namespace Coordinator
         }
         (void)hasCombatOrIslandUnlock;
         if (totalGain > 0)
+        {
             claims = std::move(pendingClaims);
-        else if (claimedOut != nullptr)
-            claimedOut->clear();
+            if (usedCapperSeats != nullptr)
+                *usedCapperSeats = capperSeats;
+        }
+        else
+        {
+            if (claimedOut != nullptr)
+                claimedOut->clear();
+            if (reservedPassengers != nullptr)
+                reservedPassengers->clear();
+        }
         return totalGain;
     }
 
     MilliFunds UnifiedProductionModel::evaluateResupplyGain(
         int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-        const DynamicBitMask & rescuedFuelMask,
+        const DynamicBitMask & supportReservationMask,
         DynamicBitMask * newlyRescuedOut) const
     {
         if (newlyRescuedOut != nullptr)
@@ -2417,7 +2493,7 @@ namespace Coordinator
         std::vector<std::uint8_t> rescuedLocal(unitCount, 0);
         for (std::size_t ui = 0; ui < unitCount; ++ui)
         {
-            if (rescuedFuelMask.test(ui))
+            if (supportReservationMask.test(ui))
                 rescuedLocal[ui] = 1;
         }
         DynamicBitMask addedMask;
@@ -2587,7 +2663,7 @@ namespace Coordinator
         if (tmpl.canResupplyUnits && !m_input.fuelEndangeredUnits.empty())
         {
             const DynamicBitMask emptyRescuedMask;
-            const DynamicBitMask & rescuedMask = state.rescuedFuelMask ? *state.rescuedFuelMask : emptyRescuedMask;
+            const DynamicBitMask & rescuedMask = state.supportReservationMask ? *state.supportReservationMask : emptyRescuedMask;
             out.resupplyGain = evaluateResupplyGain(siteIdx, tmplIdx, spawnTurn, rescuedMask, &newlyRescuedMask);
         }
         // Conserve single-unit action economy: each unit performs one primary role (capture, combat, screen, transport, or resupply).
@@ -2682,6 +2758,9 @@ namespace Coordinator
             {
                 out.role = ProductionRole::Transport;
                 out.usedCombatTransport = false;
+                if (trComp.reservedPassengers)
+                    out.supportReservationMask = *trComp.reservedPassengers;
+                out.transportCapperSeats = trComp.usedCapperSeats;
                 if (trComp.claimedRef != nullptr)
                     out.claimedCoverage = *trComp.claimedRef;
                 else
@@ -2713,7 +2792,7 @@ namespace Coordinator
             else if (out.resupplyGain == roleValue)
             {
                 out.role = ProductionRole::Resupply;
-                out.rescuedFuelMask = newlyRescuedMask;
+                out.supportReservationMask = newlyRescuedMask;
                 out.usedCombatTransport = false;
             }
             else
@@ -2733,8 +2812,8 @@ namespace Coordinator
             out.usedCombatTransport = false;
             out.usedBoughtCombatTransport = false;
         }
-        if (out.role != ProductionRole::Resupply)
-            out.rescuedFuelMask.clear();
+        if (out.role != ProductionRole::Resupply && out.role != ProductionRole::Transport)
+            out.supportReservationMask.clear();
         return out;
     }
 
@@ -2813,7 +2892,7 @@ namespace Coordinator
             d.combatTransportSlotsChanged = (after.combatTransportSlots != before.combatTransportSlots ||
                                              after.boughtCombatTransportSlots != before.boughtCombatTransportSlots ||
                                              after.boughtCombatTrSiteMask != before.boughtCombatTrSiteMask);
-            d.rescuedFuelChanged = (after.rescuedFuelMask != before.rescuedFuelMask);
+            d.supportReservationsChanged = (after.supportReservationMask != before.supportReservationMask);
             d.capperTransportSlotsChanged = (after.boughtCapperTransportSlots != before.boughtCapperTransportSlots ||
                                              after.boughtTotalCapperTransportSlots != before.boughtTotalCapperTransportSlots);
             d.liveCapperTrSlotsChanged = (after.usedLiveCapperTrSlotMask != before.usedLiveCapperTrSlotMask);
@@ -3023,10 +3102,10 @@ namespace Coordinator
                 trCovDirty = tsd.combatCovMask.any() && dirty.covOrStopChangedMask.intersects(tsd.combatCovMask);
             }
             if (dirty.claimsChanged || dirty.capperCountChanged || dirty.combatTransportSlotsChanged ||
-                dirty.capperTransportSlotsChanged || trCovDirty)
+                dirty.capperTransportSlotsChanged || dirty.supportReservationsChanged || trCovDirty)
                 dirtyMask |= CachedTemplateScore::VALID_TR;
         }
-        if (tmpl.canResupplyUnits && !m_input.fuelEndangeredUnits.empty() && dirty.rescuedFuelChanged)
+        if (tmpl.canResupplyUnits && !m_input.fuelEndangeredUnits.empty() && dirty.supportReservationsChanged)
             dirtyMask |= CachedTemplateScore::VALID_RESUP;
         if (!tmpl.ignoresCollision && tmpl.canMoveAndFire && tmpl.movementPoints > 0 &&
             static_cast<std::size_t>(tmplIdx) < m_fast->groundEnemyStrikersByTmpl.size() &&
@@ -3291,7 +3370,7 @@ namespace Coordinator
         out.usedLiveCapperTrSlot = -1;
         out.usedBoughtCapperTransport = false;
         out.usedResidualScreen = false;
-        out.rescuedFuelMask.clear();
+        out.supportReservationMask.clear();
         out.absorbedE0StrikerMask.clear();
         out.utility = std::max({out.capperGain, out.combatGain, out.screenGain, out.transportGain, out.resupplyGain});
         if (slot.e0.anyPadEvent)
@@ -3340,13 +3419,17 @@ namespace Coordinator
             if (out.capperGain == roleValue)
                 out.role = ProductionRole::Capture;
             else if (out.transportGain == roleValue)
+            {
                 out.role = ProductionRole::Transport;
+                out.supportReservationMask = slot.transportPassengerMask;
+                out.transportCapperSeats = slot.transportCapperSeats;
+            }
             else if (out.combatGain == roleValue)
                 out.role = ProductionRole::Combat;
             else if (out.resupplyGain == roleValue)
             {
                 out.role = ProductionRole::Resupply;
-                out.rescuedFuelMask = slot.resupplyMask;
+                out.supportReservationMask = slot.resupplyMask;
             }
             else
                 out.role = ProductionRole::Screen;
@@ -3458,6 +3541,8 @@ namespace Coordinator
             TransportComponentOut trComp = computeTransportScoreComponent(
                 *this, siteIdx, tmplIdx, spawnTurn, evalState, false);
             slot.rawTransport = trComp.gain;
+            slot.transportPassengerMask = trComp.reservedPassengers ? *trComp.reservedPassengers : DynamicBitMask{};
+            slot.transportCapperSeats = trComp.usedCapperSeats;
             if (!m_fast->skipClaimedCopy && trComp.claimedRef != nullptr)
                 slot.transportClaimed = *trComp.claimedRef;
         }
@@ -3468,7 +3553,7 @@ namespace Coordinator
             if (tmpl.canResupplyUnits && !m_input.fuelEndangeredUnits.empty())
             {
                 slot.rawResupply = evaluateResupplyGain(
-                    siteIdx, tmplIdx, spawnTurn, state.rescuedFuelMask, &slot.resupplyMask);
+                    siteIdx, tmplIdx, spawnTurn, state.supportReservationMask, &slot.resupplyMask);
             }
         }
         if ((slot.validMask & CachedTemplateScore::VALID_E0) == 0)

@@ -357,7 +357,7 @@ namespace Coordinator
         out.antiAirCapital = s.antiAirCapital;
         out.naval = s.naval;
         out.combatTransportSlots = s.combatTransportSlots;
-        out.rescuedFuelMask = s.rescuedFuelMask;
+        out.supportReservationMask = s.supportReservationMask;
         out.frontBoughtCap = s.frontBoughtCap;
         out.boughtCapperTransportSlots = s.boughtCapperTransportSlots;
         out.absorbedE0StrikerMask = s.absorbedE0StrikerMask;
@@ -2103,7 +2103,7 @@ namespace Coordinator
         out.coveredRelief = s.coveredRelief;
         out.navalState = &s.naval;
         out.combatTransportSlots = s.combatTransportSlots;
-        out.rescuedFuelMask = &s.rescuedFuelMask;
+        out.supportReservationMask = &s.supportReservationMask;
         out.frontBoughtCap = (m_fast && siteIdx >= 0)
             ? ProdInternal::frontBoughtCapAt(m_fast->snap().siteFrontComp, siteIdx, s.frontBoughtCap)
             : 0;

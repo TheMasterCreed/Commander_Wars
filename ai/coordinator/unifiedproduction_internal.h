@@ -23,6 +23,13 @@
 
 namespace Coordinator
 {
+    // Keep fuel-rescue indices stable. A live ferry passenger's slot
+    // follows the fuel roster, and is remapped when the model rolls a dawn.
+    inline std::size_t ferryPassengerReservation(const ProductionModelInput & input, std::size_t passenger)
+    {
+        return input.fuelEndangeredUnits.size() + passenger;
+    }
+
     // Cache stop streams share their arena with a serialized dated relief suffix.
     // Scoring and replay retain the typed, enemy-indexed bands.
     void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands,
@@ -345,6 +352,8 @@ namespace Coordinator
             std::int32_t friendlyCapperCount{0};
             std::vector<std::int32_t> claims;
             std::vector<std::uint64_t> guardCovBits;
+            DynamicBitMask reservedPassengers;
+            DynamicBitMaskView passengerView() const noexcept { return reservedPassengers.view(); }
             friend bool operator==(const TransportCacheKey &, const TransportCacheKey &) = default;
         };
         struct TransportCacheKeyView
@@ -358,6 +367,8 @@ namespace Coordinator
             std::int32_t friendlyCapperCount{0};
             std::span<const std::int32_t> claims;
             std::span<const std::uint64_t> guardCovBits;
+            DynamicBitMaskView reservedPassengers;
+            DynamicBitMaskView passengerView() const noexcept { return reservedPassengers; }
         };
         struct TransportCacheKeyHash
         {
@@ -376,6 +387,8 @@ namespace Coordinator
                     prodHashCombine(h, static_cast<std::size_t>(c));
                 for (const std::uint64_t b : k.guardCovBits)
                     prodHashCombine(h, static_cast<std::size_t>(b));
+                const auto passengers = k.passengerView();
+                prodHashCombine(h, DynamicBitMask::hashMask(passengers.lo, passengers.hi));
                 return h;
             }
         };
@@ -385,7 +398,10 @@ namespace Coordinator
             template <typename A, typename B>
             bool operator()(const A & a, const B & b) const noexcept
             {
-                return a.siteIdx == b.siteIdx && a.tmplIdx == b.tmplIdx &&
+                const auto left = a.passengerView();
+                const auto right = b.passengerView();
+                return DynamicBitMask::equalMasks(left.lo, left.hi, right.lo, right.hi) &&
+                    a.siteIdx == b.siteIdx && a.tmplIdx == b.tmplIdx &&
                     a.spawnTurn == b.spawnTurn && a.availCappers == b.availCappers &&
                     a.combatTransportSlots == b.combatTransportSlots &&
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
@@ -747,7 +763,7 @@ namespace Coordinator
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
-            DynamicBitMask rescuedFuelMask;
+            DynamicBitMask supportReservationMask;
             DynamicBitMask usedLiveCapperTrSlotMask;
             DynamicBitMask absorbedE0StrikerMask;
             ArenaSpan sitesSpan;
@@ -776,7 +792,7 @@ namespace Coordinator
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
             DynamicBitMaskView boughtCombatTrSiteMask;
-            DynamicBitMaskView rescuedFuelMask;
+            DynamicBitMaskView supportReservationMask;
             DynamicBitMaskView usedLiveCapperTrSlotMask;
             DynamicBitMaskView absorbedE0StrikerMask;
             std::span<const int> sites;
@@ -830,7 +846,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtCapperTransportSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtTotalCapperTransportSlots));
                 prodHashCombine(h, bitMaskHash(k.boughtCombatTrSiteMask));
-                prodHashCombine(h, bitMaskHash(k.rescuedFuelMask));
+                prodHashCombine(h, bitMaskHash(k.supportReservationMask));
                 prodHashCombine(h, bitMaskHash(k.usedLiveCapperTrSlotMask));
                 prodHashCombine(h, bitMaskHash(k.absorbedE0StrikerMask));
                 for (const int s : sitesOf(k)) prodHashCombine(h, static_cast<std::size_t>(s));
@@ -876,7 +892,7 @@ namespace Coordinator
                     a.boughtCapperTransportSlots == b.boughtCapperTransportSlots &&
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
                     bitMaskEqual(a.boughtCombatTrSiteMask, b.boughtCombatTrSiteMask) &&
-                    bitMaskEqual(a.rescuedFuelMask, b.rescuedFuelMask) &&
+                    bitMaskEqual(a.supportReservationMask, b.supportReservationMask) &&
                     bitMaskEqual(a.usedLiveCapperTrSlotMask, b.usedLiveCapperTrSlotMask) &&
                     bitMaskEqual(a.absorbedE0StrikerMask, b.absorbedE0StrikerMask) &&
                     spanEqual<int>(sitesOf(a), sitesOf(b)) &&
@@ -905,7 +921,7 @@ namespace Coordinator
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
-            DynamicBitMask rescuedFuelMask;
+            DynamicBitMask supportReservationMask;
             DynamicBitMask usedLiveCapperTrSlotMask;
             DynamicBitMask absorbedE0StrikerMask;
             ArenaSpan sitesSpan;
@@ -933,7 +949,7 @@ namespace Coordinator
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
             DynamicBitMaskView boughtCombatTrSiteMask;
-            DynamicBitMaskView rescuedFuelMask;
+            DynamicBitMaskView supportReservationMask;
             DynamicBitMaskView usedLiveCapperTrSlotMask;
             DynamicBitMaskView absorbedE0StrikerMask;
             std::span<const int> sites;
@@ -986,7 +1002,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtCapperTransportSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtTotalCapperTransportSlots));
                 prodHashCombine(h, bitMaskHash(k.boughtCombatTrSiteMask));
-                prodHashCombine(h, bitMaskHash(k.rescuedFuelMask));
+                prodHashCombine(h, bitMaskHash(k.supportReservationMask));
                 prodHashCombine(h, bitMaskHash(k.usedLiveCapperTrSlotMask));
                 prodHashCombine(h, bitMaskHash(k.absorbedE0StrikerMask));
                 for (const int s : sitesOf(k)) prodHashCombine(h, static_cast<std::size_t>(s));
@@ -1032,7 +1048,7 @@ namespace Coordinator
                     a.boughtCapperTransportSlots == b.boughtCapperTransportSlots &&
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
                     bitMaskEqual(a.boughtCombatTrSiteMask, b.boughtCombatTrSiteMask) &&
-                    bitMaskEqual(a.rescuedFuelMask, b.rescuedFuelMask) &&
+                    bitMaskEqual(a.supportReservationMask, b.supportReservationMask) &&
                     bitMaskEqual(a.usedLiveCapperTrSlotMask, b.usedLiveCapperTrSlotMask) &&
                     bitMaskEqual(a.absorbedE0StrikerMask, b.absorbedE0StrikerMask) &&
                     spanEqual<int>(sitesOf(a), sitesOf(b)) &&
@@ -1156,9 +1172,17 @@ namespace Coordinator
             std::vector<CombatFerryEnemyLeg> reachableEnemies;
         };
 
+        struct StrandedCombatUnlock
+        {
+            std::size_t passenger{};
+            MilliFunds stake{};
+            std::int32_t arrive{UNIFIED_PROD_UNREACHABLE_TURNS};
+        };
+
         struct TransportSiteData
         {
             std::int32_t compatibleLiveCappers{0};
+            std::vector<std::size_t> compatibleLiveCapperIndices;
             std::int32_t liveCompatibleTransportCount{0};
             std::int32_t liveCompatibleTransportSlots{0};
             std::int32_t liveCombatTransportCount{0};
@@ -1171,9 +1195,7 @@ namespace Coordinator
             std::vector<TransportCombatFerryLeg> factoryCombatLegs;
             std::vector<std::size_t> combatCovEnemies;
             DynamicBitMask combatCovMask;
-            MilliFunds combatFerryGain{0};
-            std::int32_t minCombatArriveTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
-            std::vector<std::pair<MilliFunds, std::int32_t>> combatUnlockEntries;
+            std::vector<StrandedCombatUnlock> combatUnlockEntries;
             MilliFunds maxInterceptLoss{0};
         };
 
@@ -1211,6 +1233,8 @@ namespace Coordinator
             MilliFunds gain{0};
             std::vector<std::pair<std::size_t, std::int32_t>> claimDeltas;
             SmallClaimedCoverage claimedCoverage;
+            DynamicBitMask reservedPassengers;
+            int usedCapperSeats{};
         };
 
         struct CounterEnemyEntry
@@ -1362,7 +1386,7 @@ namespace Coordinator
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
-            DynamicBitMask rescuedFuelMask;
+            DynamicBitMask supportReservationMask;
             DynamicBitMask usedLiveCapperTrSlotMask;
             DynamicBitMask absorbedE0StrikerMask;
             ArenaSpan sitesSpan;
@@ -1393,7 +1417,7 @@ namespace Coordinator
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
             DynamicBitMaskView boughtCombatTrSiteMask;
-            DynamicBitMaskView rescuedFuelMask;
+            DynamicBitMaskView supportReservationMask;
             DynamicBitMaskView usedLiveCapperTrSlotMask;
             DynamicBitMaskView absorbedE0StrikerMask;
             std::span<const int> sites;
@@ -1451,7 +1475,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtCapperTransportSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtTotalCapperTransportSlots));
                 prodHashCombine(h, bitMaskHash(k.boughtCombatTrSiteMask));
-                prodHashCombine(h, bitMaskHash(k.rescuedFuelMask));
+                prodHashCombine(h, bitMaskHash(k.supportReservationMask));
                 prodHashCombine(h, bitMaskHash(k.usedLiveCapperTrSlotMask));
                 prodHashCombine(h, bitMaskHash(k.absorbedE0StrikerMask));
                 for (const int s : sitesOf(k)) prodHashCombine(h, static_cast<std::size_t>(s));
@@ -1497,7 +1521,7 @@ namespace Coordinator
                     a.boughtCapperTransportSlots == b.boughtCapperTransportSlots &&
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
                     bitMaskEqual(a.boughtCombatTrSiteMask, b.boughtCombatTrSiteMask) &&
-                    bitMaskEqual(a.rescuedFuelMask, b.rescuedFuelMask) &&
+                    bitMaskEqual(a.supportReservationMask, b.supportReservationMask) &&
                     bitMaskEqual(a.usedLiveCapperTrSlotMask, b.usedLiveCapperTrSlotMask) &&
                     bitMaskEqual(a.absorbedE0StrikerMask, b.absorbedE0StrikerMask) &&
                     spanEqual<int>(sitesOf(a), sitesOf(b)) &&
@@ -2115,17 +2139,20 @@ namespace Coordinator
                                                 std::vector<std::int32_t> & claims, std::span<const double> coverage,
                                                 std::int32_t combatTransportSlots,
                                                 UnifiedProductionModel::SmallClaimedCoverage * claimedOut,
-                                                std::int32_t boughtTotalCapperTransportSlots)
+                                                std::int32_t boughtTotalCapperTransportSlots,
+                                                const DynamicBitMask & supportReservationMask,
+                                                DynamicBitMask * reservedPassengers, int * usedCapperSeats)
         {
             return m.evaluateTransportGain(
                 siteIdx, tmplIdx, spawnTurn, friendlyCapperCount, claims, coverage,
-                combatTransportSlots, claimedOut, boughtTotalCapperTransportSlots);
+                combatTransportSlots, claimedOut, boughtTotalCapperTransportSlots,
+                supportReservationMask, reservedPassengers, usedCapperSeats);
         }
         static MilliFunds evaluateResupplyGain(const UnifiedProductionModel & m, int siteIdx, int tmplIdx,
-                                               std::int32_t spawnTurn, const DynamicBitMask & rescuedFuelMask,
+                                               std::int32_t spawnTurn, const DynamicBitMask & supportReservationMask,
                                                DynamicBitMask * newlyRescuedOut)
         {
-            return m.evaluateResupplyGain(siteIdx, tmplIdx, spawnTurn, rescuedFuelMask, newlyRescuedOut);
+            return m.evaluateResupplyGain(siteIdx, tmplIdx, spawnTurn, supportReservationMask, newlyRescuedOut);
         }
         static UnifiedProductionModel::CachedE0Outcome computeE0PadOutcome(
             const UnifiedProductionModel & m, int siteIdx, int tmplIdx, std::int32_t spawnTurn,

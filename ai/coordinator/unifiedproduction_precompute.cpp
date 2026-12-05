@@ -1981,6 +1981,7 @@ namespace Coordinator
                         continue;
                     auto & tsd = fast.baseTransportBySiteTmpl[si * tmplCount + ti];
                     tsd.compatibleLiveCappers = static_cast<std::int32_t>(compatLiveCapperIdx.size());
+                    tsd.compatibleLiveCapperIndices = compatLiveCapperIdx;
                     tsd.repCapperCost = bestCapTi >= 0 ? m_input.templates[static_cast<std::size_t>(bestCapTi)].cost : 0;
                     tsd.hasOwnCapperFactory = bestCapTi >= 0 && ctx.capperFactoryTiles.contains(bestCapTi) &&
                                               !ctx.capperFactoryTiles[bestCapTi].empty();
@@ -2198,13 +2199,8 @@ namespace Coordinator
 
                     if (!strandedCombatIdx.empty() && ctx.maxLiveEnemyCap > 0)
                     {
-                        MilliFunds totalCombatUnlock = 0;
-                        std::int32_t minCArrive = UNIFIED_PROD_UNREACHABLE_TURNS;
-                        std::int32_t slotsUsed = 0;
                         for (const std::size_t li : strandedCombatIdx)
                         {
-                            if (slotsUsed >= trTmpl.loadingPlace)
-                                break;
                             const auto & lp = m_input.friendlyPassengers[li];
                             const auto & pGrid = m_input.grids[static_cast<std::size_t>(lp.gridId)];
                             const std::int32_t effMp = std::max<std::int32_t>(1, lp.movementPoints);
@@ -2271,15 +2267,9 @@ namespace Coordinator
                             if (bestArrive < m_input.horizonTurns)
                             {
                                 const MilliFunds stake = std::min(lp.liveCapital, ctx.maxLiveEnemyCap);
-                                totalCombatUnlock += (stake * static_cast<MilliFunds>(m_input.horizonTurns - bestArrive)) /
-                                                     std::max<std::int32_t>(1, m_input.horizonTurns);
-                                minCArrive = std::min(minCArrive, bestArrive);
-                                tsd.combatUnlockEntries.emplace_back(stake, bestArrive);
-                                ++slotsUsed;
+                                tsd.combatUnlockEntries.push_back({li, stake, bestArrive});
                             }
                         }
-                        tsd.combatFerryGain = totalCombatUnlock;
-                        tsd.minCombatArriveTurns = minCArrive;
                     }
                 }
     }
@@ -3888,25 +3878,6 @@ namespace Coordinator
                 }
             }
 
-            // 4b. Legacy anonymous stranded-combat fallback refresh + Section 13 combat-ferry and boarding tables.
-            for (auto & tsd : dyn.transportBySiteTmpl)
-            {
-                if (!tsd.combatUnlockEntries.empty())
-                {
-                    MilliFunds totalCombatUnlock = 0;
-                    std::int32_t minCArrive = UNIFIED_PROD_UNREACHABLE_TURNS;
-                    for (const auto & [stake, bestArrive] : tsd.combatUnlockEntries)
-                    {
-                        if (bestArrive < m_input.horizonTurns)
-                        {
-                            totalCombatUnlock += (stake * static_cast<MilliFunds>(m_input.horizonTurns - bestArrive)) / H;
-                            minCArrive = std::min(minCArrive, bestArrive);
-                        }
-                    }
-                    tsd.combatFerryGain = totalCombatUnlock;
-                    tsd.minCombatArriveTurns = minCArrive;
-                }
-            }
         }
     }
 

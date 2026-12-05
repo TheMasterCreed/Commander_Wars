@@ -300,7 +300,7 @@ namespace Coordinator
                     k.combatTransportSlots, k.boughtCombatTransportSlots,
                     k.boughtCapperTransportSlots, k.boughtTotalCapperTransportSlots,
                     k.boughtCombatTrSiteMask.lo, k.boughtCombatTrSiteMask.hi,
-                    k.rescuedFuelMask.lo, k.rescuedFuelMask.hi,
+                    k.supportReservationMask.lo, k.supportReservationMask.hi,
                     k.usedLiveCapperTrSlotMask.lo, k.usedLiveCapperTrSlotMask.hi,
                     k.absorbedE0StrikerMask.lo, k.absorbedE0StrikerMask.hi);
             };
@@ -350,7 +350,7 @@ namespace Coordinator
                     wKey.antiAirCapital, wKey.naval, wKey.projectedClaims,
                     wKey.combatTransportSlots, wKey.boughtCombatTransportSlots,
                     wKey.boughtCapperTransportSlots, wKey.boughtTotalCapperTransportSlots,
-                    wKey.boughtCombatTrSiteMask.view(), wKey.rescuedFuelMask.view(),
+                    wKey.boughtCombatTrSiteMask.view(), wKey.supportReservationMask.view(),
                     wKey.usedLiveCapperTrSlotMask.view(), wKey.absorbedE0StrikerMask.view(),
                     e.sites, e.qcov, e.claims, e.stops, e.frontCap};
                 if (dst.tomorrowCache.contains(wView))
@@ -449,7 +449,7 @@ namespace Coordinator
                 fast.anyTransportTemplate ? st.boughtCapperTransportSlots : 0,
                 fast.anyTransportTemplate ? st.boughtTotalCapperTransportSlots : 0,
                 fast.anyCombatTransportTemplate ? st.boughtCombatTrSiteMask.view() : emptyMask.view(),
-                input.fuelEndangeredUnits.empty() ? emptyMask.view() : st.rescuedFuelMask.view(),
+                st.supportReservationMask.view(),
                 snap.totalWaitingLiveTransportSlots > 0 ? st.usedLiveCapperTrSlotMask.view() : emptyMask.view(),
                 (h.spawnTurn == 0) ? st.absorbedE0StrikerMask.view() : emptyMask.view(),
                 h.siteIndices,
@@ -484,7 +484,7 @@ namespace Coordinator
             k.boughtCapperTransportSlots = v.boughtCapperTransportSlots;
             k.boughtTotalCapperTransportSlots = v.boughtTotalCapperTransportSlots;
             k.boughtCombatTrSiteMask = DynamicBitMask::fromView(v.boughtCombatTrSiteMask);
-            k.rescuedFuelMask = DynamicBitMask::fromView(v.rescuedFuelMask);
+            k.supportReservationMask = DynamicBitMask::fromView(v.supportReservationMask);
             k.usedLiveCapperTrSlotMask = DynamicBitMask::fromView(v.usedLiveCapperTrSlotMask);
             k.absorbedE0StrikerMask = DynamicBitMask::fromView(v.absorbedE0StrikerMask);
             k.sitesSpan = appendToArena(fast.greedyMemoSiteArena, v.sites);
@@ -1761,7 +1761,7 @@ namespace Coordinator
                     postWave.indirectCount, postWave.capperCount, postWave.antiAirCapital, postWave.naval, false,
                     postWave.combatTransportSlots, postWave.boughtCombatTransportSlots,
                     postWave.boughtCapperTransportSlots, postWave.boughtTotalCapperTransportSlots,
-                    postWave.boughtCombatTrSiteMask.view(), postWave.rescuedFuelMask.view(),
+                    postWave.boughtCombatTrSiteMask.view(), postWave.supportReservationMask.view(),
                     postWave.usedLiveCapperTrSlotMask.view(), postWave.absorbedE0StrikerMask.view(),
                     allOwnSites, covBits, datedClaims, stopKey, {}};
                 auto it = fast->carryoverLpCache.find(view);
@@ -1804,7 +1804,7 @@ namespace Coordinator
                     key.boughtCapperTransportSlots = view.boughtCapperTransportSlots;
                     key.boughtTotalCapperTransportSlots = view.boughtTotalCapperTransportSlots;
                     key.boughtCombatTrSiteMask = DynamicBitMask::fromView(view.boughtCombatTrSiteMask);
-                    key.rescuedFuelMask = DynamicBitMask::fromView(view.rescuedFuelMask);
+                    key.supportReservationMask = DynamicBitMask::fromView(view.supportReservationMask);
                     key.usedLiveCapperTrSlotMask = DynamicBitMask::fromView(view.usedLiveCapperTrSlotMask);
                     key.absorbedE0StrikerMask = DynamicBitMask::fromView(view.absorbedE0StrikerMask);
                     key.sitesSpan = appendToArena(fast->carrySiteArena, view.sites);
@@ -2859,7 +2859,7 @@ namespace Coordinator
         key.boughtCapperTransportSlots = view.boughtCapperTransportSlots;
         key.boughtTotalCapperTransportSlots = view.boughtTotalCapperTransportSlots;
         key.boughtCombatTrSiteMask = DynamicBitMask::fromView(view.boughtCombatTrSiteMask);
-        key.rescuedFuelMask = DynamicBitMask::fromView(view.rescuedFuelMask);
+        key.supportReservationMask = DynamicBitMask::fromView(view.supportReservationMask);
         key.usedLiveCapperTrSlotMask = DynamicBitMask::fromView(view.usedLiveCapperTrSlotMask);
         key.absorbedE0StrikerMask = DynamicBitMask::fromView(view.absorbedE0StrikerMask);
         key.sitesSpan = appendToArena(fast.tomorrowSiteArena, view.sites);
@@ -2887,7 +2887,7 @@ namespace Coordinator
                 state.indirectCount, state.capperCount, state.antiAirCapital, state.naval, false,
                 state.combatTransportSlots, state.boughtCombatTransportSlots,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
-                state.boughtCombatTrSiteMask.view(), state.rescuedFuelMask.view(),
+                state.boughtCombatTrSiteMask.view(), state.supportReservationMask.view(),
                 state.usedLiveCapperTrSlotMask.view(), state.absorbedE0StrikerMask.view(),
                 sites, coverageBits, state.claims, stopKey, state.frontBoughtCap};
         }
@@ -3275,13 +3275,19 @@ namespace Coordinator
             next.nextTurnRepairBill = next.wave2RepairBill;
             next.wave2RepairBill = 0;
         }
+        for (std::size_t passenger = 0; passenger < next.friendlyPassengers.size() &&
+             passenger < m_input.friendlyPassengers.size(); ++passenger)
+        {
+            if (state.supportReservationMask.test(ferryPassengerReservation(m_input, passenger)))
+                next.friendlyPassengers[passenger].committedToTransport = true;
+        }
         if (!next.fuelEndangeredUnits.empty())
         {
             std::vector<ProductionFuelEndangeredUnit> remaining;
             remaining.reserve(next.fuelEndangeredUnits.size());
             for (std::size_t ui = 0; ui < next.fuelEndangeredUnits.size(); ++ui)
             {
-                if (state.rescuedFuelMask.test(ui))
+                if (state.supportReservationMask.test(ui))
                     continue;
                 auto u = next.fuelEndangeredUnits[ui];
                 if (u.crashDay > 1)
@@ -3350,43 +3356,17 @@ namespace Coordinator
                 }
             }
         }
+        const auto picked = sc.supportReservationMask.view();
+        auto combatSeats = sc.role == ProductionRole::Transport ? std::popcount(picked.lo) : 0;
+        if (sc.role == ProductionRole::Transport)
+            for (const auto word : picked.hi)
+                combatSeats += std::popcount(word);
+        const auto freeSeats = std::max(0, tmpl.loadingPlace - combatSeats - sc.transportCapperSeats);
         if ((sc.role == ProductionRole::Transport || sc.role == ProductionRole::None) && m_fast &&
             static_cast<std::size_t>(sc.templateIndex) < m_fast->tmplCarriesCombat.size() &&
             m_fast->tmplCarriesCombat[static_cast<std::size_t>(sc.templateIndex)] != 0)
         {
-            std::int32_t freeCombatSlots = tmpl.loadingPlace;
-            if (sc.role == ProductionRole::Transport && siteIdx >= 0)
-            {
-                const std::size_t trKey =
-                    static_cast<std::size_t>(siteIdx) * m_input.templates.size() + static_cast<std::size_t>(sc.templateIndex);
-                if (trKey < snapPtr->transportBySiteTmpl.size())
-                {
-                    const auto & tsd = snapPtr->transportBySiteTmpl[trKey];
-                    const std::int32_t boughtCombatSlots =
-                        std::max<std::int32_t>(0, state.combatTransportSlots - snapPtr->totalWaitingLiveCombatTransportSlots);
-                    const std::int32_t availLiveCombat = std::max<std::int32_t>(
-                        0, static_cast<std::int32_t>(tsd.liveCombatLegs.size()) - (tsd.liveCombatTransportSlots + boughtCombatSlots));
-                    const std::int32_t boughtCappers =
-                        std::max<std::int32_t>(0, state.capperCount - m_input.friendlyCapperCount);
-                    const std::int32_t livePlusBoughtCappers =
-                        (tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory)
-                            ? (tsd.compatibleLiveCappers + boughtCappers) : state.capperCount;
-                    const std::int32_t totalCapperTrSlots =
-                        tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, state.boughtTotalCapperTransportSlots);
-                    const std::int32_t excessLiveCappers =
-                        std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTrSlots);
-                    const bool useFutureCap =
-                        excessLiveCappers == 0 && tsd.hasOwnCapperFactory &&
-                        tsd.liveCompatibleTransportCount == 0 && state.boughtTotalCapperTransportSlots == 0;
-                    const std::int32_t availCappers = excessLiveCappers + (useFutureCap ? 1 : 0);
-                    const std::int32_t usedByLiveCombat = std::min<std::int32_t>(tmpl.loadingPlace, availLiveCombat);
-                    const std::int32_t usedByCappers = !tsd.capperLegs.empty()
-                        ? std::min<std::int32_t>(tmpl.loadingPlace - usedByLiveCombat, availCappers) : 0;
-                    const std::int32_t consumedSlots = std::min<std::int32_t>(
-                        tmpl.loadingPlace, std::max<std::int32_t>(1, usedByLiveCombat + usedByCappers));
-                    freeCombatSlots = std::max<std::int32_t>(0, tmpl.loadingPlace - consumedSlots);
-                }
-            }
+            const auto freeCombatSlots = freeSeats;
             if (freeCombatSlots > 0)
             {
                 state.combatTransportSlots += freeCombatSlots;
@@ -3416,17 +3396,12 @@ namespace Coordinator
             if (trKey < snapPtr->transportBySiteTmpl.size() &&
                 !snapPtr->transportBySiteTmpl[trKey].capperLegs.empty())
             {
-                const auto & tsd = snapPtr->transportBySiteTmpl[trKey];
-                const std::int32_t waitingLive = sc.role == ProductionRole::None
-                    ? 0
-                    : std::max<std::int32_t>(
-                          0, tsd.compatibleLiveCappers - (tsd.liveCompatibleTransportSlots + state.boughtTotalCapperTransportSlots));
-                state.boughtCapperTransportSlots += std::max<std::int32_t>(0, tmpl.loadingPlace - waitingLive);
-                state.boughtTotalCapperTransportSlots += tmpl.loadingPlace;
+                state.boughtCapperTransportSlots += freeSeats;
+                state.boughtTotalCapperTransportSlots += std::max(0, tmpl.loadingPlace - combatSeats);
             }
         }
-        if (sc.role == ProductionRole::Resupply && sc.rescuedFuelMask.any())
-            state.rescuedFuelMask.orWith(sc.rescuedFuelMask);
+        if (sc.role == ProductionRole::Resupply || sc.role == ProductionRole::Transport)
+            state.supportReservationMask.orWith(sc.supportReservationMask);
         const bool isNavalTmpl = ProdInternal::isNavalUnitType(tmpl.unitType);
         const bool isDirectVehicle =
             tmpl.hasWeapons && tmpl.canMoveAndFire && !tmpl.canCapture &&
@@ -3522,7 +3497,7 @@ namespace Coordinator
             initState.directCapital, initState.directVehicles, initState.combatCount,
             initState.screens, initState.indirectCount, initState.capperCount, initAntiAir,
             std::move(threatStopTurns), initNaval, initState.combatTransportSlots,
-            initState.rescuedFuelMask ? *initState.rescuedFuelMask : emptyBitMask,
+            initState.supportReservationMask ? *initState.supportReservationMask : emptyBitMask,
             {}, initState.boughtCapperTransportSlots,
             initState.absorbedE0StrikerMask ? *initState.absorbedE0StrikerMask : emptyBitMask,
             initState.boughtTotalCapperTransportSlots, initState.boughtCombatTransportSlots,
@@ -4119,7 +4094,7 @@ namespace Coordinator
         const NavalState initNaval = state.navalState != nullptr ? *state.navalState : initialNavalState();
         const DynamicBitMask emptyTmrwMask;
         const auto & boughtCombatSiteMask = state.boughtCombatTrSiteMask ? *state.boughtCombatTrSiteMask : emptyTmrwMask;
-        const auto & rescuedFuelMask = state.rescuedFuelMask ? *state.rescuedFuelMask : emptyTmrwMask;
+        const auto & supportReservationMask = state.supportReservationMask ? *state.supportReservationMask : emptyTmrwMask;
         const auto & usedLiveTrMask = state.usedLiveCapperTrSlotMask ? *state.usedLiveCapperTrSlotMask : emptyTmrwMask;
         const auto & absorbedE0Mask = state.absorbedE0StrikerMask ? *state.absorbedE0StrikerMask : emptyTmrwMask;
         std::vector<std::uint64_t> coverageBits;
@@ -4138,7 +4113,7 @@ namespace Coordinator
                 state.screens.additionalBodies, state.screens.assignedVehicles, state.indirectCount,
                 state.capperCount, initAntiAir, initNaval, projectActiveClaims, state.combatTransportSlots,
                 state.boughtCombatTransportSlots, state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
-                boughtCombatSiteMask.view(), rescuedFuelMask.view(), usedLiveTrMask.view(), absorbedE0Mask.view(),
+                boughtCombatSiteMask.view(), supportReservationMask.view(), usedLiveTrMask.view(), absorbedE0Mask.view(),
                 allOwnSites, coverageBits, state.claimedTurns, stopKey, {}};
             if (const auto it = m_fast->tomorrowCache.find(view); it != m_fast->tomorrowCache.end())
             {
@@ -4174,7 +4149,7 @@ namespace Coordinator
                 state.directCapital, state.directVehicles, state.combatCount, state.screens,
                 state.indirectCount, state.capperCount, initAntiAir,
                 std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
-                initNaval, state.combatTransportSlots, rescuedFuelMask, {}, state.boughtCapperTransportSlots,
+                initNaval, state.combatTransportSlots, supportReservationMask, {}, state.boughtCapperTransportSlots,
                 absorbedE0Mask, state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
                 boughtCombatSiteMask, usedLiveTrMask, {state.coveredRelief.begin(), state.coveredRelief.end()}};
             const auto compare = [&](const GreedyTurnOutcome & out) {
@@ -4243,7 +4218,7 @@ namespace Coordinator
                                     state.directCapital, state.directVehicles, state.combatCount, state.screens,
                                     state.indirectCount, state.capperCount, initAntiAir,
                                     std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
-                                    initNaval, state.combatTransportSlots, rescuedFuelMask,
+                                    initNaval, state.combatTransportSlots, supportReservationMask,
                                     {}, state.boughtCapperTransportSlots, absorbedE0Mask,
                                     state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
                                     boughtCombatSiteMask, usedLiveTrMask, {state.coveredRelief.begin(), state.coveredRelief.end()}};
@@ -4332,6 +4307,10 @@ namespace Coordinator
             canonicalizeCoveredReliefDates(imported, covered);
             relief.insert(relief.end(), imported.begin(), imported.end());
         }
+        DynamicBitMask support;
+        for (std::size_t passenger = 0; passenger < m_input.friendlyPassengers.size(); ++passenger)
+            if (m_input.friendlyPassengers[passenger].committedToTransport)
+                support.set(ferryPassengerReservation(m_input, passenger));
         const std::int32_t liveSlots = m_fast ? m_fast->snap().totalWaitingLiveCombatTransportSlots : 0;
         return {0, funds, coverage, claims, m_input.friendlyDirectCapital, effectiveDirectVehicles(),
                 m_input.friendlyCombatUnitCount, initialScreens(), m_input.friendlyIndirectCount,
@@ -4339,7 +4318,7 @@ namespace Coordinator
                 std::move(initStops),
                 initialNavalState(),
                 liveSlots,
-                {}, {}, 0, {}, 0, 0, {}, {}, std::move(relief)};
+                std::move(support), {}, 0, {}, 0, 0, {}, {}, std::move(relief)};
     }
 
     MilliFunds UnifiedProductionModel::tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state,
@@ -4360,7 +4339,7 @@ namespace Coordinator
         return {.tile = m_input.sites[site].tile, .unitId = m_input.templates[sc.templateIndex].unitId,
                 .templateIndex = sc.templateIndex, .cost = sc.cost, .survivingCapital = sc.survivingCapital, .utility = sc.utility,
                 .capperGain = sc.capperGain, .combatGain = sc.combatGain, .transportGain = sc.transportGain,
-                .resupplyGain = sc.resupplyGain, .rescuedFuelMask = sc.rescuedFuelMask.lo, .arrivalTurns = sc.arrivalTurns};
+                .resupplyGain = sc.resupplyGain, .rescuedFuelMask = sc.role == ProductionRole::Resupply ? sc.supportReservationMask.lo : 0, .arrivalTurns = sc.arrivalTurns};
     }
 
     void UnifiedProductionModel::searchExactToday(

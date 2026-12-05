@@ -228,6 +228,7 @@ namespace Coordinator
         MilliFunds liveCapital{0};
         int templateIndex{-1};
         bool claimedOnFoot{false};
+        bool committedToTransport{false};
     };
 
     struct ProductionFriendlyTransport
@@ -621,7 +622,8 @@ namespace Coordinator
             bool usedBoughtCapperTransport{false};
             bool usedResidualScreen{false};
             double coveredReliefShare{1.0};
-            DynamicBitMask rescuedFuelMask;
+            int transportCapperSeats{};
+            DynamicBitMask supportReservationMask;
             DynamicBitMask absorbedE0StrikerMask;
             SmallClaimedCoverage claimedCoverage;
             std::span<const ClaimedEnemyCoverage> effectiveClaimedCoverage() const noexcept
@@ -796,11 +798,14 @@ namespace Coordinator
                                          std::span<const double> coverage = {},
                                          std::int32_t combatTransportSlots = 0,
                                          SmallClaimedCoverage * claimedOut = nullptr,
-                                         std::int32_t boughtTotalCapperTransportSlots = 0) const;
+                                         std::int32_t boughtTotalCapperTransportSlots = 0,
+                                         const DynamicBitMask & supportReservationMask = {},
+                                         DynamicBitMask * reservedPassengers = nullptr,
+                                         int * usedCapperSeats = nullptr) const;
 
         // Exact Section 13 conserved rescue credit for fuel-endangered friendly units reachable before crashDay.
         MilliFunds evaluateResupplyGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
-                                        const DynamicBitMask & rescuedFuelMask,
+                                        const DynamicBitMask & supportReservationMask,
                                         DynamicBitMask * newlyRescuedOut = nullptr) const;
 
         static double enemyRemainingShare(const ProductionEnemyUnit & enemy, double cov);
@@ -830,7 +835,7 @@ namespace Coordinator
             std::span<const std::int32_t> threatStopTurns;
             const NavalState * navalState{nullptr};
             std::int32_t combatTransportSlots{0};
-            const DynamicBitMask * rescuedFuelMask{nullptr};
+            const DynamicBitMask * supportReservationMask{nullptr};
             MilliFunds frontBoughtCap{0};
             std::int32_t boughtCapperTransportSlots{0};
             const DynamicBitMask * absorbedE0StrikerMask{nullptr};
@@ -879,7 +884,7 @@ namespace Coordinator
             std::vector<std::int32_t> threatStopTurns;
             NavalState naval;
             std::int32_t combatTransportSlots{0};
-            DynamicBitMask rescuedFuelMask;
+            DynamicBitMask supportReservationMask;
             std::vector<MilliFunds> frontBoughtCap;
             std::int32_t boughtCapperTransportSlots{0};
             DynamicBitMask absorbedE0StrikerMask;
@@ -902,7 +907,7 @@ namespace Coordinator
             MilliFunds antiAirCapital{0};
             NavalState naval;
             std::int32_t combatTransportSlots{0};
-            DynamicBitMask rescuedFuelMask;
+            DynamicBitMask supportReservationMask;
             std::vector<MilliFunds> frontBoughtCap;
             std::int32_t boughtCapperTransportSlots{0};
             DynamicBitMask absorbedE0StrikerMask;
@@ -939,7 +944,7 @@ namespace Coordinator
             bool liveAirCoverageChanged{false};
             bool navalChanged{false};
             bool combatTransportSlotsChanged{false};
-            bool rescuedFuelChanged{false};
+            bool supportReservationsChanged{false};
             bool capperTransportSlotsChanged{false};
             bool liveCapperTrSlotsChanged{false};
             bool absorbedE0Changed{false};
@@ -982,6 +987,8 @@ namespace Coordinator
             std::int32_t capperLastDoneTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
             MilliFunds rawResidualScreen{0};
             DynamicBitMask resupplyMask;
+            DynamicBitMask transportPassengerMask;
+            int transportCapperSeats{};
             SmallClaimedCoverage combatClaimed;
             SmallClaimedCoverage transportClaimed;
             CachedE0Outcome e0;
