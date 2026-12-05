@@ -2601,6 +2601,8 @@ namespace Coordinator
         std::span<const VacateRetaliationStrike> vacateStrikes, bool forEnemy) const
     {
         F1RetaliationResult res;
+        if (m_stockField.horizonTurns() == 1)
+            return res;
         if (!forEnemy && eval.shots.empty() && vacateStrikes.empty())
             return res;
         if (!m_local.weapon && !m_local.weaponSlots)
