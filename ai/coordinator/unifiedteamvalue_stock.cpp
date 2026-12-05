@@ -2771,9 +2771,6 @@ namespace Coordinator
             ? m_stockField.capturePointsToCapture() : DEFAULT_CAP_PTS;
         const int baseHorizon = m_stockField.horizonTurns() > 0
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-        if (baseHorizon <= 1)
-            return 0;
-
         const PostReplyBoardState state =
             (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
             ? m_fast->postReplyState
@@ -2897,7 +2894,7 @@ namespace Coordinator
             }
         }
 
-        if (friendlyCappers.empty())
+        if (baseHorizon <= 1 || friendlyCappers.empty())
             return finishNowStratBonus;
 
         struct CaptureRouteEnd
@@ -2944,7 +2941,7 @@ namespace Coordinator
                 const int remPts = std::max(0, capPts - fc.carried);
                 const int rate = std::max(1, replyCaptureRate(
                     fc.origRate, std::max(0, fc.origHp - fc.steps), false, fc.origHp));
-                finishTurn = 1 + roundUpCapTurns(remPts, rate);
+                finishTurn = roundUpCapTurns(remPts, rate);
             }
             else
             {
