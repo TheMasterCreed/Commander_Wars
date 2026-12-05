@@ -342,13 +342,21 @@ namespace Coordinator
             }
             if (bestDelta > 0 && bestTargetKi != NO_UNIT)
             {
-                if (usedTargetsOut != nullptr)
-                    usedTargetsOut->emplace_back(bestTargetKi, bestStake);
                 if (static_cast<std::size_t>(bestTargetKi) < remTargetCap.size())
-                    remTargetCap[static_cast<std::size_t>(bestTargetKi)] = std::max<MilliFunds>(
-                        0, remTargetCap[static_cast<std::size_t>(bestTargetKi)] - bestStake);
+                {
+                    if (usedTargetsOut != nullptr)
+                        usedTargetsOut->emplace_back(bestTargetKi, bestStake);
+                    remTargetCap[static_cast<std::size_t>(bestTargetKi)] -= bestStake;
+                }
             }
             return bestDelta;
+        }
+
+        static void changeDropTargetReservations(
+            std::span<const std::pair<int, MilliFunds>> reservations, std::span<MilliFunds> remaining, bool accept)
+        {
+            for (const auto & [target, stake] : reservations)
+                remaining[static_cast<std::size_t>(target)] += accept ? -stake : stake;
         }
 
         static bool isDropPropertyGuardedAndUncovered(
@@ -1259,7 +1267,7 @@ namespace Coordinator
                         int bestSailT = horizon;
                         int bestUnloadT = horizon;
                         TilePoint bestTarget = INVALID_TILE;
-                        std::vector<int> bestProps;
+                        std::vector<std::pair<int, MilliFunds>> bestTargetReservations;
                         std::vector<std::uint8_t> bestPropsSnap;
                         for (const auto & drop : info.drops)
                         {
@@ -1305,6 +1313,7 @@ namespace Coordinator
                                 : dropValueFor(
                                       self, state, cKi, drop, actTurn, cHp, horizon,
                                       trialProps, &trialUsed, forEnemy, remTargetCap, &combatTargetsOut, convoyCombatKis);
+                            changeDropTargetReservations(combatTargetsOut, remTargetCap, false);
                             if (cIsCapper && dVal > 0 && !trialUsed.empty())
                             {
                                 bool guardedProp = false;
@@ -1335,7 +1344,7 @@ namespace Coordinator
                                 bestSailT = sailT;
                                 bestUnloadT = unloadTurn;
                                 bestTarget = drop.dropTile;
-                                bestProps = std::move(trialUsed);
+                                bestTargetReservations = std::move(combatTargetsOut);
                                 bestPropsSnap = std::move(trialProps);
                             }
                         }
@@ -1343,6 +1352,7 @@ namespace Coordinator
                             claimedProps.swap(bestPropsSnap);
                         if (bestVal > 0)
                         {
+                            changeDropTargetReservations(bestTargetReservations, remTargetCap, true);
                             checkedAdd(sideTotal, bestVal);
                             if (bestTarget != INVALID_TILE)
                             {
@@ -1366,6 +1376,7 @@ namespace Coordinator
                     int bestPassKi = NO_UNIT;
                     TilePoint bestVirtualSite = INVALID_TILE;
                     TilePoint bestEmbTile = INVALID_TILE;
+                    std::vector<std::pair<int, MilliFunds>> bestTargetReservations;
                     std::vector<std::uint8_t> bestPropsSnap;
                     for (const int pKi : trPawn.compatiblePassengerKis)
                     {
@@ -1405,10 +1416,12 @@ namespace Coordinator
                         {
                             std::vector<std::uint8_t> trialProps = claimedProps;
                             const auto & drop = info.drops[static_cast<std::size_t>(cand.dropIdx)];
+                            std::vector<std::pair<int, MilliFunds>> trialReservations;
                             MilliFunds dVal = dropValueFor(
                                 self, state, pKi, drop, cand.actTurn, pHp, horizon,
-                                trialProps, nullptr, forEnemy, remTargetCap, nullptr, convoyCombatKis,
+                                trialProps, nullptr, forEnemy, remTargetCap, &trialReservations, convoyCombatKis,
                                 loadedNowMask[static_cast<std::size_t>(pKi)] != 0);
+                            changeDropTargetReservations(trialReservations, remTargetCap, false);
                             // Symmetric 1:1 amphibious evacuation savings when passenger is conceded on overrun landmass.
                             if (pConceded && cand.tLoad < pOvTurn && pp.replacementCost > 0)
                             {
@@ -1429,6 +1442,7 @@ namespace Coordinator
                                 bestSlotEmbIdx = candEmbIdx;
                                 bestPassKi = pKi;
                                 bestEmbTile = info.embarks[candEmbIdx].embarkTile;
+                                bestTargetReservations = std::move(trialReservations);
                                 bestPropsSnap = std::move(trialProps);
                             }
                         }
@@ -1459,6 +1473,7 @@ namespace Coordinator
                                     bestPassKi = pKi;
                                     bestVirtualSite = INVALID_TILE;
                                     bestEmbTile = emb.embarkTile;
+                                    bestTargetReservations.clear();
                                     bestPropsSnap = claimedProps;
                                 }
                             }
@@ -1512,6 +1527,7 @@ namespace Coordinator
                                 bestPassKi = NO_UNIT;
                                 bestVirtualSite = vp.siteTile;
                                 bestEmbTile = info.embarks[candEmbIdx].embarkTile;
+                                bestTargetReservations.clear();
                                 bestPropsSnap = std::move(trialProps);
                             }
                         }
@@ -1531,6 +1547,7 @@ namespace Coordinator
                         }
                         if (!bestPropsSnap.empty())
                             claimedProps.swap(bestPropsSnap);
+                        changeDropTargetReservations(bestTargetReservations, remTargetCap, true);
                         checkedAdd(sideTotal, bestSlotGain);
                         if (!forEnemy && winEntriesOut != nullptr && bestEmbTile != INVALID_TILE)
                             winEntriesOut->push_back({trKi, bestEmbTile, 0});
