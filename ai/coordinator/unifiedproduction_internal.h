@@ -1183,7 +1183,6 @@ namespace Coordinator
         {
             std::int32_t compatibleLiveCappers{0};
             std::vector<std::size_t> compatibleLiveCapperIndices;
-            std::int32_t liveCompatibleTransportCount{0};
             std::int32_t liveCompatibleTransportSlots{0};
             std::int32_t liveCombatTransportCount{0};
             std::int32_t liveCombatTransportSlots{0};

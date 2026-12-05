@@ -1999,10 +1999,7 @@ namespace Coordinator
                                 std::ranges::find(lTmpl.transportableTemplateIndices, bestCapTi) !=
                                     lTmpl.transportableTemplateIndices.end()));
                         if (sameCapRole)
-                        {
-                            ++tsd.liveCompatibleTransportCount;
                             tsd.liveCompatibleTransportSlots += freeSlots;
-                        }
                     }
                     // Precompute static site spawn-pad intercept loss for this transport template.
                     MilliFunds maxInterceptLoss = 0;

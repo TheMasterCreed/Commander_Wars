@@ -803,7 +803,7 @@ namespace Coordinator
 
         MilliFunds evaluateCapperFerry(const TransportFerryEvalCtx & ctx, std::int32_t capSlots,
                                        std::span<const double> simCov, std::vector<std::int32_t> & simClaims,
-                                       std::int32_t startDelay, bool * unlockedOffLandmassOut, int & usedSeats)
+                                       bool * unlockedOffLandmassOut, int & usedSeats)
         {
             usedSeats = 0;
             if (unlockedOffLandmassOut != nullptr)
@@ -811,7 +811,7 @@ namespace Coordinator
             if (ctx.tsd.capperLegs.empty() || capSlots <= 0)
                 return 0;
             MilliFunds gain = 0;
-            std::int32_t waveDelay = ctx.spawnTurn + startDelay;
+            std::int32_t waveDelay = ctx.spawnTurn;
             for (;;)
             {
                 std::int32_t maxRoundTrip = 0;
@@ -1319,13 +1319,7 @@ namespace Coordinator
                     ? (tsd.compatibleLiveCappers + boughtCappers) : state.capperCount;
             const std::int32_t totalCapperTrSlots =
                 tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, state.boughtTotalCapperTransportSlots);
-            const std::int32_t excessLiveCappers =
-                std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTrSlots);
-            const bool useFutureFactoryCapper =
-                spawnTurn == 0 && excessLiveCappers == 0 && tsd.hasOwnCapperFactory &&
-                tsd.liveCompatibleTransportCount == 0 && state.boughtTotalCapperTransportSlots == 0;
-            const std::int32_t availCappers = excessLiveCappers + (useFutureFactoryCapper ? 1 : 0);
-            const std::int32_t effAvailCappers = useFutureFactoryCapper ? -1 : availCappers;
+            const auto effAvailCappers = std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTrSlots);
             const std::int32_t effCombatSlots = fast->anyCombatTransportTemplate ? state.combatTransportSlots : 0;
             auto & trCovBits = fast->scratchTransportCovBits;
             trCovBits.resize(tsd.combatCovEnemies.size());
@@ -2292,10 +2286,7 @@ namespace Coordinator
             ? liveCapperCount + boughtCappers : friendlyCapperCount;
         const auto totalCapperTransportSlots =
             tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, boughtTotalCapperTransportSlots);
-        const auto excessLiveCappers = std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTransportSlots);
-        const bool useFutureFactoryCapper = spawnTurn == 0 && excessLiveCappers == 0 && tsd.hasOwnCapperFactory &&
-            tsd.liveCompatibleTransportCount == 0 && boughtTotalCapperTransportSlots == 0;
-        const auto availCappers = excessLiveCappers + (useFutureFactoryCapper ? 1 : 0);
+        const auto availCappers = std::max<std::int32_t>(0, livePlusBoughtCappers - totalCapperTransportSlots);
 
         const auto boughtCombatSlots = std::max<std::int32_t>(0, combatTransportSlots - snap.totalWaitingLiveCombatTransportSlots);
         const auto coveredCombatSlots = tsd.liveCombatTransportSlots + boughtCombatSlots;
@@ -2322,10 +2313,8 @@ namespace Coordinator
         if (availLiveCombat == 0)
         {
             const std::int32_t tripPassengers = std::min<std::int32_t>(tmpl.loadingPlace, availCappers);
-            // A future Wave-1 factory capper spawns 1 turn later, letting a Wave-0 capper capture the exact -1 turn delta.
             totalGain = evaluateCapperFerry(
-                fCtx, tripPassengers, coverage, pendingClaims, useFutureFactoryCapper ? 1 : 0,
-                &hasCombatOrIslandUnlock, capperSeats);
+                fCtx, tripPassengers, coverage, pendingClaims, &hasCombatOrIslandUnlock, capperSeats);
         }
         else
         {
@@ -2429,7 +2418,7 @@ namespace Coordinator
                 const auto capperQuota = std::min(cSlots, std::max(0, availCappers - static_cast<int>(divertedCappers)));
                 bool splitUnlockedOffLandmass = false;
                 int splitCapperSeats = 0;
-                splitGain += evaluateCapperFerry(fCtx, capperQuota, simCov, simClaims, useFutureFactoryCapper ? 1 : 0,
+                splitGain += evaluateCapperFerry(fCtx, capperQuota, simCov, simClaims,
                                                &splitUnlockedOffLandmass, splitCapperSeats);
                 if (splitGain > bestTotal)
                 {
