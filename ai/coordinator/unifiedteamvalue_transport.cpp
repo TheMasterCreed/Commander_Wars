@@ -5,9 +5,11 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace Coordinator
 {
@@ -1126,6 +1128,448 @@ namespace Coordinator
             return {true, ki < turns.size() ? turns[ki] : horizon};
         }
 
+        static bool ferryPassengerAvailable(const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state, std::span<const std::uint8_t> usedPassenger,
+            int passenger, bool forEnemy)
+        {
+            if (passenger < 0 || static_cast<std::size_t>(passenger) >= self.m_unitCount)
+                return false;
+            const auto ki = static_cast<std::size_t>(passenger);
+            const auto & pawn = self.m_local.units[ki];
+            return (usedPassenger.empty() || !usedPassenger[ki]) && pawn.present && pawn.enemy == forEnemy && !pawn.carrying &&
+                state.aliveAfterReply[ki] && !state.isLoadBundled[ki] && state.posAfterReply[ki] != INVALID_TILE &&
+                state.hpAfterReply[ki] > 0.0;
+        }
+
+        struct FerryBoardingBid
+        {
+            MilliFunds gain{0};
+            int loadTurn;
+            int actTurn;
+            std::size_t embarkIndex;
+            int passenger{NO_UNIT};
+            TilePoint virtualSite{INVALID_TILE};
+            TilePoint embarkTile{INVALID_TILE};
+            std::vector<std::pair<int, MilliFunds>> targetReservations;
+            std::vector<FerryPropertyReservation> propertyReservations;
+        };
+
+        static std::optional<FerryBoardingBid> quoteFreeFerrySeat(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            const UnifiedTeamEvaluator::FriendlyTransportPlanInfo & info,
+            const CombatPawn & trPawn, TilePoint trDest, bool forEnemy, int horizon, int unloadDelay,
+            std::span<const std::uint8_t> usedPassenger, std::span<const int> usedVirtualCount,
+            std::span<const int> loadedNowMask, std::span<const int> convoyCombatKis,
+            std::vector<int> & claimedProps, std::vector<MilliFunds> & remTargetCap, int onlyPassenger = NO_UNIT)
+        {
+            FerryBoardingBid bid{.loadTurn = horizon, .actTurn = horizon, .embarkIndex = info.embarks.size()};
+            const std::span<const int> passengers = onlyPassenger == NO_UNIT
+                ? std::span<const int>{trPawn.compatiblePassengerKis} : std::span<const int>{&onlyPassenger, 1};
+            for (const int pKi : passengers)
+            {
+                if (!ferryPassengerAvailable(self, state, usedPassenger, pKi, forEnemy))
+                    continue;
+                const auto & pp = self.m_local.units[static_cast<std::size_t>(pKi)];
+                const TilePoint pPos = state.posAfterReply[static_cast<std::size_t>(pKi)];
+                const double pHp = state.hpAfterReply[static_cast<std::size_t>(pKi)];
+                const auto cands = reduceEmbarksForPassenger(
+                    self, state, info, trPawn, trDest, UnifiedTeamEvaluator::pawnTravelGrid(pp),
+                    pPos, std::max(1, pp.movement), unloadDelay, horizon, forEnemy, claimedProps);
+                if (!cands)
+                    return std::nullopt;
+                const auto [pConceded, pOvTurn] = ferryPassengerOvermatch(
+                    self, static_cast<std::size_t>(pKi), horizon);
+                for (const auto & cand : *cands)
+                {
+                    if (!fundFerryChoice(self))
+                        return std::nullopt;
+                    std::vector<FerryPropertyReservation> trialProperties;
+                    const auto & drop = info.drops[static_cast<std::size_t>(cand.dropIdx)];
+                    std::vector<std::pair<int, MilliFunds>> trialReservations;
+                    const auto quote = dropValueFor(
+                        self, state, pKi, drop, cand.actTurn, pHp, horizon,
+                        claimedProps, &trialProperties, forEnemy, remTargetCap, &trialReservations, convoyCombatKis,
+                        !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0);
+                    changeDropTargetReservations(trialReservations, remTargetCap, false);
+                    restoreDropPropertyClaims(trialProperties, claimedProps);
+                    if (!quote)
+                        return std::nullopt;
+                    MilliFunds dVal = *quote;
+                    // Symmetric 1:1 amphibious evacuation savings when passenger is conceded on overrun landmass.
+                    if (pConceded && cand.tLoad < pOvTurn && pp.replacementCost > 0)
+                    {
+                        const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
+                        const MilliFunds evacSave = (pLiveCap * static_cast<MilliFunds>(horizon - cand.tLoad)) / horizon;
+                        checkedAdd(dVal, evacSave);
+                    }
+                    const std::size_t candEmbIdx = static_cast<std::size_t>(cand.embIdx);
+                    const bool betterCand = dVal > bid.gain ||
+                        (dVal == bid.gain && bid.gain > 0 &&
+                         std::tuple{cand.tLoad, cand.actTurn, candEmbIdx} <
+                         std::tuple{bid.loadTurn, bid.actTurn, bid.embarkIndex});
+                    if (betterCand)
+                    {
+                        bid.gain = dVal;
+                        bid.loadTurn = cand.tLoad;
+                        bid.actTurn = cand.actTurn;
+                        bid.embarkIndex = candEmbIdx;
+                        bid.passenger = pKi;
+                        bid.embarkTile = info.embarks[candEmbIdx].embarkTile;
+                        bid.targetReservations = std::move(trialReservations);
+                        bid.propertyReservations = std::move(trialProperties);
+                    }
+                }
+                if (pConceded && cands->empty() && !info.drops.empty() && !info.embarks.empty() &&
+                    pp.replacementCost > 0)
+                {
+                    const int pGrid = UnifiedTeamEvaluator::pawnTravelGrid(pp);
+                    const std::size_t trCell = static_cast<std::size_t>(trDest.y) * static_cast<std::size_t>(self.m_local.width) +
+                        static_cast<std::size_t>(trDest.x);
+                    for (const auto & emb : info.embarks)
+                    {
+                        if (!fundFerryChoice(self))
+                            return std::nullopt;
+                        if (emb.passengerGridId != pGrid || trCell >= emb.trDistToEmbark.size() ||
+                            emb.trDistToEmbark[trCell] >= std::numeric_limits<std::int32_t>::max())
+                            continue;
+                        const int trT = TeamValueDetail::turnSteppedTurns(emb.trDistToEmbark[trCell], info.trMove);
+                        const int pT = self.gridTurnSteppedTurns(pGrid, pPos, emb.embarkTile, std::max(1, pp.movement), false);
+                        if (pT >= UNIFIED_UNREACHABLE_COST)
+                            continue;
+                        const int effPT = (pT == 0) ? 1 : pT;
+                        const int tLoad = trPawn.tile == pPos ? 1 : std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPT));
+                        if (tLoad >= pOvTurn || tLoad + unloadDelay >= horizon)
+                            continue;
+                        const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
+                        const MilliFunds evacSave = (pLiveCap * static_cast<MilliFunds>(horizon - tLoad)) / horizon;
+                        if (evacSave > bid.gain)
+                        {
+                            bid.gain = evacSave;
+                            bid.passenger = pKi;
+                            bid.virtualSite = INVALID_TILE;
+                            bid.embarkTile = emb.embarkTile;
+                            bid.targetReservations.clear();
+                            bid.propertyReservations.clear();
+                        }
+                    }
+                }
+            }
+            if (onlyPassenger != NO_UNIT)
+                return bid;
+            for (const auto & vp : info.virtualPassengers)
+            {
+                if (vp.isEnemy != forEnemy || vp.siteTile == INVALID_TILE)
+                    continue;
+                const std::size_t sCell = static_cast<std::size_t>(vp.siteTile.y) * static_cast<std::size_t>(self.m_local.width) +
+                    static_cast<std::size_t>(vp.siteTile.x);
+                if (sCell >= usedVirtualCount.size())
+                    continue;
+                bool siteBlockedNow = (trDest == vp.siteTile);
+                for (std::size_t u = 0; u < self.m_local.units.size() && !siteBlockedNow; ++u)
+                {
+                    const auto & up = self.m_local.units[u];
+                    if (!up.present || state.aliveAfterReply[u] == 0)
+                        continue;
+                    if (!up.enemy && state.isLoadBundled[u] != 0)
+                        continue;
+                    if (state.posAfterReply[u] == vp.siteTile)
+                        siteBlockedNow = true;
+                }
+                if (siteBlockedNow)
+                    continue;
+                const int spawnOffset = static_cast<int>(usedVirtualCount[sCell]);
+                if (spawnOffset >= horizon)
+                    continue;
+                const auto vCands = reduceEmbarksForPassenger(
+                    self, state, info, trPawn, trDest, vp.gridId,
+                    vp.siteTile, vp.movement, unloadDelay, horizon, forEnemy, claimedProps, spawnOffset);
+                if (!vCands)
+                    return std::nullopt;
+                for (const auto & cand : *vCands)
+                {
+                    if (!fundFerryChoice(self))
+                        return std::nullopt;
+                    std::vector<FerryPropertyReservation> trialProperties;
+                    const auto & drop = info.drops[static_cast<std::size_t>(cand.dropIdx)];
+                    const auto quote = virtualDropValueFor(
+                        self, state, vp, drop, cand.actTurn, spawnOffset, horizon,
+                        claimedProps, &trialProperties, forEnemy);
+                    restoreDropPropertyClaims(trialProperties, claimedProps);
+                    if (!quote)
+                        return std::nullopt;
+                    const MilliFunds dVal = *quote;
+                    const std::size_t candEmbIdx = static_cast<std::size_t>(cand.embIdx);
+                    const bool betterCand = dVal > bid.gain ||
+                        (dVal == bid.gain && bid.gain > 0 &&
+                         std::tuple{cand.tLoad, cand.actTurn, candEmbIdx} <
+                         std::tuple{bid.loadTurn, bid.actTurn, bid.embarkIndex});
+                    if (betterCand)
+                    {
+                        bid.gain = dVal;
+                        bid.loadTurn = cand.tLoad;
+                        bid.actTurn = cand.actTurn;
+                        bid.embarkIndex = candEmbIdx;
+                        bid.passenger = NO_UNIT;
+                        bid.virtualSite = vp.siteTile;
+                        bid.embarkTile = info.embarks[candEmbIdx].embarkTile;
+                        bid.targetReservations.clear();
+                        bid.propertyReservations = std::move(trialProperties);
+                    }
+                }
+            }
+            return bid;
+        }
+
+        struct FerryAssignmentConflict
+        {
+            std::size_t hullRow;
+            std::size_t passengerColumn;
+        };
+
+        static std::optional<std::vector<std::size_t>> solveFerryActorAssignment(
+            std::vector<MilliFunds> & weights, std::size_t columns, std::span<const FerryAssignmentConflict> conflicts,
+            std::int64_t & work)
+        {
+            const std::size_t rows = weights.size() / columns;
+            std::vector<std::size_t> best(rows, columns);
+            __int128 bestValue = 0;
+            const auto search = [&](auto && recurse) -> bool {
+                const auto assignment = TeamValueDetail::solveMaxWeightUnitAssignment(weights, columns, work);
+                if (!assignment)
+                    return false;
+                if (work < 0 || rows > static_cast<std::uint64_t>(work))
+                    return false;
+                work -= static_cast<std::int64_t>(rows);
+                __int128 value = 0;
+                for (std::size_t row = 0; row < rows; ++row)
+                {
+                    if ((*assignment)[row] < columns)
+                        value += weights[row * columns + (*assignment)[row]];
+                }
+                if (value <= bestValue)
+                    return true;
+
+                for (const auto & conflict : conflicts)
+                {
+                    if (work < 0 || rows + 1 > static_cast<std::uint64_t>(work))
+                        return false;
+                    work -= static_cast<std::int64_t>(rows + 1);
+                    const bool boards = std::ranges::find(*assignment, conflict.passengerColumn) != assignment->end();
+                    if (!boards || (*assignment)[conflict.hullRow] == columns)
+                        continue;
+
+                    // Every feasible result forbids either the hull's voyage or
+                    // that same actor being carried. The relaxed result bounds both.
+                    const auto branch = [&](std::size_t offset, std::size_t stride, std::size_t count) {
+                        if (work < 0 || count > static_cast<std::uint64_t>(work) / 2)
+                            return false;
+                        work -= 2 * static_cast<std::int64_t>(count);
+                        std::vector<MilliFunds> previous;
+                        previous.reserve(count);
+                        for (std::size_t i = 0; i < count; ++i)
+                            previous.push_back(std::exchange(weights[offset + i * stride], MilliFunds{0}));
+                        const bool complete = recurse(recurse);
+                        for (std::size_t i = 0; i < count; ++i)
+                            weights[offset + i * stride] = previous[i];
+                        return complete;
+                    };
+                    return branch(conflict.hullRow * columns, 1, columns) &&
+                        branch(conflict.passengerColumn, columns, rows);
+                }
+                bestValue = value;
+                best = *assignment;
+                return true;
+            };
+            if (!search(search))
+                return std::nullopt;
+            return best;
+        }
+
+        struct FerryAssignmentResult
+        {
+            bool applicable{false};
+            MilliFunds gain{0};
+        };
+
+        static std::optional<FerryAssignmentResult> tryIndependentFerryAssignment(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            std::span<const int> transportIndexOrder,
+            std::span<const UnloadDropRecord> unloadDrops, std::span<const LoadActionRecord> loadActions,
+            bool forEnemy, int horizon, int unloadDelay,
+            std::vector<int> & claimedProps, std::vector<MilliFunds> & remTargetCap,
+            std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> * winEntriesOut)
+        {
+            // Loaded deliveries and virtual purchases need dated shared-resource
+            // replay before the passenger graph can be treated as independent.
+            if (!unloadDrops.empty() || !loadActions.empty())
+                return FerryAssignmentResult{};
+
+            struct FerryRow
+            {
+                const UnifiedTeamEvaluator::FriendlyTransportPlanInfo * transport;
+                std::vector<FerryBoardingBid> bids;
+            };
+            std::vector<FerryRow> rows;
+            if (transportIndexOrder.size() < 2)
+                return FerryAssignmentResult{};
+            for (const int index : transportIndexOrder)
+            {
+                if (!fundFerryChoice(self))
+                    return std::nullopt;
+                const auto & info = self.m_static->friendlyTransports[static_cast<std::size_t>(index)];
+                if (info.trKi < 0 || static_cast<std::size_t>(info.trKi) >= self.m_unitCount)
+                    continue;
+                const auto ki = static_cast<std::size_t>(info.trKi);
+                const auto & pawn = self.m_local.units[ki];
+                if (pawn.enemy != forEnemy || !state.aliveAfterReply[ki] || state.isLoadBundled[ki] ||
+                    state.posAfterReply[ki] == INVALID_TILE)
+                    continue;
+                if (!pawn.loadedCargoKis.empty() || !info.virtualPassengers.empty())
+                    return FerryAssignmentResult{};
+                if (info.loadingPlace <= 0 || pawn.compatiblePassengerKis.empty())
+                    continue;
+                if (info.loadingPlace > 1)
+                {
+                    int candidate = NO_UNIT;
+                    for (const int passenger : pawn.compatiblePassengerKis)
+                    {
+                        if (!fundFerryChoice(self))
+                            return std::nullopt;
+                        if (!ferryPassengerAvailable(self, state, {}, passenger, forEnemy))
+                            continue;
+                        if (candidate != NO_UNIT && passenger != candidate)
+                            return FerryAssignmentResult{};
+                        candidate = passenger;
+                    }
+                }
+                rows.push_back({&info, {}});
+            }
+            if (rows.size() < 2)
+                return FerryAssignmentResult{};
+
+            // Even an unchosen drop can be repriced when another ferry moves a
+            // claim. Check the resources of every represented alternate route.
+            std::map<std::pair<int, int>, int> tileOwner;
+            std::map<int, int> propertyOwner;
+            std::map<int, int> targetOwner;
+            const auto reserveTile = [&](TilePoint tile, int carrier) {
+                const auto [it, added] = tileOwner.try_emplace(std::pair{tile.x, tile.y}, carrier);
+                return added || it->second == carrier;
+            };
+            const auto reserveResource = [](std::map<int, int> & owners, int resource, int carrier) {
+                if (resource < 0)
+                    return false;
+                const auto [it, added] = owners.try_emplace(resource, carrier);
+                return added || it->second == carrier;
+            };
+            for (const auto & row : rows)
+            {
+                const auto & info = *row.transport;
+                if (!reserveTile(state.posAfterReply[static_cast<std::size_t>(info.trKi)], info.trKi))
+                    return FerryAssignmentResult{};
+                for (const auto & embark : info.embarks)
+                {
+                    if (!fundFerryChoice(self))
+                        return std::nullopt;
+                    if (!reserveTile(embark.embarkTile, info.trKi))
+                        return FerryAssignmentResult{};
+                }
+                for (const auto & drop : info.drops)
+                {
+                    if (!fundFerryChoice(self))
+                        return std::nullopt;
+                    if (!reserveTile(drop.dropTile, info.trKi) || !reserveTile(drop.unloadTile, info.trKi))
+                        return FerryAssignmentResult{};
+                    const auto & resources = drop.forCapper ? drop.propWalkCosts : drop.reachableEnemies;
+                    auto & owners = drop.forCapper ? propertyOwner : targetOwner;
+                    for (const auto & [resource, distance] : resources)
+                    {
+                        if (!fundFerryChoice(self))
+                            return std::nullopt;
+                        if (!reserveResource(owners, resource, info.trKi))
+                            return FerryAssignmentResult{};
+                    }
+                }
+            }
+
+            std::vector<int> passengers;
+            for (auto & row : rows)
+            {
+                const auto & info = *row.transport;
+                const auto ki = static_cast<std::size_t>(info.trKi);
+                const auto & pawn = self.m_local.units[ki];
+                for (const int passenger : pawn.compatiblePassengerKis)
+                {
+                    if (!fundFerryChoice(self))
+                        return std::nullopt;
+                    if (passenger < 0 || static_cast<std::size_t>(passenger) >= self.m_unitCount)
+                        continue;
+                    auto bid = quoteFreeFerrySeat(self, state, info, pawn, state.posAfterReply[ki], forEnemy, horizon,
+                        unloadDelay, {}, {}, {}, {}, claimedProps, remTargetCap, passenger);
+                    if (!bid)
+                        return std::nullopt;
+                    if (bid->gain <= 0)
+                        continue;
+                    passengers.push_back(passenger);
+                    row.bids.push_back(std::move(*bid));
+                }
+            }
+            std::ranges::sort(passengers);
+            passengers.erase(std::ranges::unique(passengers).begin(), passengers.end());
+            if (passengers.empty())
+                return FerryAssignmentResult{true, 0};
+            const auto cells = static_cast<__int128>(rows.size()) * passengers.size();
+            if (cells > self.m_work || cells > std::vector<MilliFunds>{}.max_size())
+                return std::nullopt;
+            self.m_work -= static_cast<std::int64_t>(cells);
+            std::vector<MilliFunds> weights(static_cast<std::size_t>(cells));
+            for (std::size_t row = 0; row < rows.size(); ++row)
+            {
+                for (const auto & bid : rows[row].bids)
+                {
+                    const auto column = std::ranges::lower_bound(passengers, bid.passenger) - passengers.begin();
+                    weights[row * passengers.size() + static_cast<std::size_t>(column)] = bid.gain;
+                }
+            }
+            std::vector<FerryAssignmentConflict> conflicts;
+            for (std::size_t row = 0; row < rows.size(); ++row)
+            {
+                if (!fundFerryChoice(self))
+                    return std::nullopt;
+                const int hull = rows[row].transport->trKi;
+                const auto column = std::ranges::lower_bound(passengers, hull);
+                if (column != passengers.end() && *column == hull)
+                    conflicts.push_back({row, static_cast<std::size_t>(column - passengers.begin())});
+            }
+            const auto solution = solveFerryActorAssignment(weights, passengers.size(), conflicts, self.m_work);
+            if (!solution)
+                return std::nullopt;
+
+            MilliFunds total = 0;
+            std::vector<std::pair<int, const FerryBoardingBid *>> awarded;
+            for (std::size_t row = 0; row < rows.size(); ++row)
+            {
+                const auto column = (*solution)[row];
+                if (column == passengers.size())
+                    continue;
+                const auto & bids = rows[row].bids;
+                const auto bid = std::ranges::find(bids, passengers[column], &FerryBoardingBid::passenger);
+                if (!checkedAdd(total, bid->gain))
+                    return std::nullopt;
+                awarded.emplace_back(rows[row].transport->trKi, &*bid);
+            }
+            for (const auto & [carrier, bid] : awarded)
+            {
+                acceptDropPropertyClaims(bid->propertyReservations, claimedProps);
+                changeDropTargetReservations(bid->targetReservations, remTargetCap, true);
+                if (winEntriesOut != nullptr && bid->embarkTile != INVALID_TILE)
+                    winEntriesOut->push_back({carrier, bid->embarkTile, 0});
+            }
+            return FerryAssignmentResult{true, total};
+        }
+
         static std::optional<MilliFunds> evaluateTransportForSide(
             const UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
@@ -1142,6 +1586,12 @@ namespace Coordinator
             if (!self.m_static || self.m_static->friendlyTransports.empty())
                 return 0;
             const int unloadDelay = self.m_local.transporterRefresh ? UNLOAD_DELAY_SAME_TURN_REFRESH : UNLOAD_DELAY_NEXT_TURN;
+            const auto independent = tryIndependentFerryAssignment(self, state, transportIndexOrder, unloadDrops, loadActions,
+                forEnemy, horizon, unloadDelay, claimedProps, remTargetCap, winEntriesOut);
+            if (!independent)
+                return std::nullopt;
+            if (independent->applicable)
+                return independent->gain;
             std::vector<std::uint8_t> usedPassenger(self.m_unitCount, 0);
             std::vector<int> usedVirtualCount(self.m_cellCount, 0);
             std::vector<int> loadedNowMask(self.m_unitCount, 0);
@@ -1433,190 +1883,28 @@ namespace Coordinator
                 // 3. Evaluate open boarding slots for compatible live passengers (symmetric across both sides, no 1-pass cap).
                 for (int slotIdx = 0; slotIdx < freeSlots; ++slotIdx)
                 {
-                    MilliFunds bestSlotGain = 0;
-                    int bestSlotTLoad = horizon;
-                    int bestSlotActTurn = horizon;
-                    std::size_t bestSlotEmbIdx = info.embarks.size();
-                    int bestPassKi = NO_UNIT;
-                    TilePoint bestVirtualSite = INVALID_TILE;
-                    TilePoint bestEmbTile = INVALID_TILE;
-                    std::vector<std::pair<int, MilliFunds>> bestTargetReservations;
-                    std::vector<FerryPropertyReservation> bestPropertyReservations;
-                    for (const int pKi : trPawn.compatiblePassengerKis)
+                    const auto bid = quoteFreeFerrySeat(self, state, info, trPawn, trDest, forEnemy, horizon, unloadDelay,
+                        usedPassenger, usedVirtualCount, loadedNowMask, convoyCombatKis, claimedProps, remTargetCap);
+                    if (!bid)
+                        return std::nullopt;
+                    if (bid->gain > 0 && (bid->passenger != NO_UNIT || bid->virtualSite != INVALID_TILE))
                     {
-                        if (pKi < 0 || static_cast<std::size_t>(pKi) >= self.m_local.units.size() ||
-                            usedPassenger[static_cast<std::size_t>(pKi)] != 0)
-                            continue;
-                        const auto & pp = self.m_local.units[static_cast<std::size_t>(pKi)];
-                        if (!pp.present || pp.enemy != forEnemy || pp.carrying || state.aliveAfterReply[static_cast<std::size_t>(pKi)] == 0)
-                            continue;
-                        if (!pp.enemy && state.isLoadBundled[static_cast<std::size_t>(pKi)] != 0)
-                            continue;
-                        const TilePoint pPos = state.posAfterReply[static_cast<std::size_t>(pKi)];
-                        const double pHp = state.hpAfterReply[static_cast<std::size_t>(pKi)];
-                        if (pPos == INVALID_TILE || pHp <= 0.0)
-                            continue;
-                        const auto cands = reduceEmbarksForPassenger(
-                            self, state, info, trPawn, trDest, UnifiedTeamEvaluator::pawnTravelGrid(pp),
-                            pPos, std::max(1, pp.movement), unloadDelay, horizon, forEnemy, claimedProps);
-                        if (!cands)
-                            return std::nullopt;
-                        const auto [pConceded, pOvTurn] = ferryPassengerOvermatch(
-                            self, static_cast<std::size_t>(pKi), horizon);
-                        for (const auto & cand : *cands)
+                        if (bid->passenger != NO_UNIT)
                         {
-                            if (!fundFerryChoice(self))
-                                return std::nullopt;
-                            std::vector<FerryPropertyReservation> trialProperties;
-                            const auto & drop = info.drops[static_cast<std::size_t>(cand.dropIdx)];
-                            std::vector<std::pair<int, MilliFunds>> trialReservations;
-                            const auto quote = dropValueFor(
-                                self, state, pKi, drop, cand.actTurn, pHp, horizon,
-                                claimedProps, &trialProperties, forEnemy, remTargetCap, &trialReservations, convoyCombatKis,
-                                loadedNowMask[static_cast<std::size_t>(pKi)] != 0);
-                            changeDropTargetReservations(trialReservations, remTargetCap, false);
-                            restoreDropPropertyClaims(trialProperties, claimedProps);
-                            if (!quote)
-                                return std::nullopt;
-                            MilliFunds dVal = *quote;
-                            // Symmetric 1:1 amphibious evacuation savings when passenger is conceded on overrun landmass.
-                            if (pConceded && cand.tLoad < pOvTurn && pp.replacementCost > 0)
-                            {
-                                const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
-                                const MilliFunds evacSave = (pLiveCap * static_cast<MilliFunds>(horizon - cand.tLoad)) / horizon;
-                                checkedAdd(dVal, evacSave);
-                            }
-                            const std::size_t candEmbIdx = static_cast<std::size_t>(cand.embIdx);
-                            const bool betterCand = dVal > bestSlotGain ||
-                                (dVal == bestSlotGain && bestSlotGain > 0 &&
-                                 std::tuple{cand.tLoad, cand.actTurn, candEmbIdx} <
-                                 std::tuple{bestSlotTLoad, bestSlotActTurn, bestSlotEmbIdx});
-                            if (betterCand)
-                            {
-                                bestSlotGain = dVal;
-                                bestSlotTLoad = cand.tLoad;
-                                bestSlotActTurn = cand.actTurn;
-                                bestSlotEmbIdx = candEmbIdx;
-                                bestPassKi = pKi;
-                                bestEmbTile = info.embarks[candEmbIdx].embarkTile;
-                                bestTargetReservations = std::move(trialReservations);
-                                bestPropertyReservations = std::move(trialProperties);
-                            }
-                        }
-                        if (pConceded && cands->empty() && !info.drops.empty() && !info.embarks.empty() &&
-                            pp.replacementCost > 0)
-                        {
-                            const int pGrid = UnifiedTeamEvaluator::pawnTravelGrid(pp);
-                            const std::size_t trCell = static_cast<std::size_t>(trDest.y) * static_cast<std::size_t>(self.m_local.width) +
-                                static_cast<std::size_t>(trDest.x);
-                            for (const auto & emb : info.embarks)
-                            {
-                                if (!fundFerryChoice(self))
-                                    return std::nullopt;
-                                if (emb.passengerGridId != pGrid || trCell >= emb.trDistToEmbark.size() ||
-                                    emb.trDistToEmbark[trCell] >= std::numeric_limits<std::int32_t>::max())
-                                    continue;
-                                const int trT = TeamValueDetail::turnSteppedTurns(emb.trDistToEmbark[trCell], info.trMove);
-                                const int pT = self.gridTurnSteppedTurns(pGrid, pPos, emb.embarkTile, std::max(1, pp.movement), false);
-                                if (pT >= UNIFIED_UNREACHABLE_COST)
-                                    continue;
-                                const int effPT = (pT == 0) ? 1 : pT;
-                                const int tLoad = trPawn.tile == pPos ? 1 : std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPT));
-                                if (tLoad >= pOvTurn || tLoad + unloadDelay >= horizon)
-                                    continue;
-                                const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
-                                const MilliFunds evacSave = (pLiveCap * static_cast<MilliFunds>(horizon - tLoad)) / horizon;
-                                if (evacSave > bestSlotGain)
-                                {
-                                    bestSlotGain = evacSave;
-                                    bestPassKi = pKi;
-                                    bestVirtualSite = INVALID_TILE;
-                                    bestEmbTile = emb.embarkTile;
-                                    bestTargetReservations.clear();
-                                    bestPropertyReservations.clear();
-                                }
-                            }
-                        }
-                    }
-                    for (const auto & vp : info.virtualPassengers)
-                    {
-                        if (vp.isEnemy != forEnemy || vp.siteTile == INVALID_TILE)
-                            continue;
-                        const std::size_t sCell = static_cast<std::size_t>(vp.siteTile.y) * static_cast<std::size_t>(self.m_local.width) +
-                            static_cast<std::size_t>(vp.siteTile.x);
-                        if (sCell >= usedVirtualCount.size())
-                            continue;
-                        bool siteBlockedNow = (trDest == vp.siteTile);
-                        for (std::size_t u = 0; u < self.m_local.units.size() && !siteBlockedNow; ++u)
-                        {
-                            const auto & up = self.m_local.units[u];
-                            if (!up.present || state.aliveAfterReply[u] == 0)
-                                continue;
-                            if (!up.enemy && state.isLoadBundled[u] != 0)
-                                continue;
-                            if (state.posAfterReply[u] == vp.siteTile)
-                                siteBlockedNow = true;
-                        }
-                        if (siteBlockedNow)
-                            continue;
-                        const int spawnOffset = static_cast<int>(usedVirtualCount[sCell]);
-                        if (spawnOffset >= horizon)
-                            continue;
-                        const auto vCands = reduceEmbarksForPassenger(
-                            self, state, info, trPawn, trDest, vp.gridId,
-                            vp.siteTile, vp.movement, unloadDelay, horizon, forEnemy, claimedProps, spawnOffset);
-                        if (!vCands)
-                            return std::nullopt;
-                        for (const auto & cand : *vCands)
-                        {
-                            if (!fundFerryChoice(self))
-                                return std::nullopt;
-                            std::vector<FerryPropertyReservation> trialProperties;
-                            const auto & drop = info.drops[static_cast<std::size_t>(cand.dropIdx)];
-                            const auto quote = virtualDropValueFor(
-                                self, state, vp, drop, cand.actTurn, spawnOffset, horizon,
-                                claimedProps, &trialProperties, forEnemy);
-                            restoreDropPropertyClaims(trialProperties, claimedProps);
-                            if (!quote)
-                                return std::nullopt;
-                            const MilliFunds dVal = *quote;
-                            const std::size_t candEmbIdx = static_cast<std::size_t>(cand.embIdx);
-                            const bool betterCand = dVal > bestSlotGain ||
-                                (dVal == bestSlotGain && bestSlotGain > 0 &&
-                                 std::tuple{cand.tLoad, cand.actTurn, candEmbIdx} <
-                                 std::tuple{bestSlotTLoad, bestSlotActTurn, bestSlotEmbIdx});
-                            if (betterCand)
-                            {
-                                bestSlotGain = dVal;
-                                bestSlotTLoad = cand.tLoad;
-                                bestSlotActTurn = cand.actTurn;
-                                bestSlotEmbIdx = candEmbIdx;
-                                bestPassKi = NO_UNIT;
-                                bestVirtualSite = vp.siteTile;
-                                bestEmbTile = info.embarks[candEmbIdx].embarkTile;
-                                bestTargetReservations.clear();
-                                bestPropertyReservations = std::move(trialProperties);
-                            }
-                        }
-                    }
-                    if (bestSlotGain > 0 && (bestPassKi != NO_UNIT || bestVirtualSite != INVALID_TILE))
-                    {
-                        if (bestPassKi != NO_UNIT)
-                        {
-                            usedPassenger[static_cast<std::size_t>(bestPassKi)] = 1;
+                            usedPassenger[static_cast<std::size_t>(bid->passenger)] = 1;
                         }
                         else
                         {
-                            const std::size_t vCell = static_cast<std::size_t>(bestVirtualSite.y) * static_cast<std::size_t>(self.m_local.width) +
-                                static_cast<std::size_t>(bestVirtualSite.x);
+                            const std::size_t vCell = static_cast<std::size_t>(bid->virtualSite.y) * static_cast<std::size_t>(self.m_local.width) +
+                                static_cast<std::size_t>(bid->virtualSite.x);
                             if (vCell < usedVirtualCount.size())
                                 ++usedVirtualCount[vCell];
                         }
-                        acceptDropPropertyClaims(bestPropertyReservations, claimedProps);
-                        changeDropTargetReservations(bestTargetReservations, remTargetCap, true);
-                        checkedAdd(sideTotal, bestSlotGain);
-                        if (!forEnemy && winEntriesOut != nullptr && bestEmbTile != INVALID_TILE)
-                            winEntriesOut->push_back({trKi, bestEmbTile, 0});
+                        acceptDropPropertyClaims(bid->propertyReservations, claimedProps);
+                        changeDropTargetReservations(bid->targetReservations, remTargetCap, true);
+                        checkedAdd(sideTotal, bid->gain);
+                        if (!forEnemy && winEntriesOut != nullptr && bid->embarkTile != INVALID_TILE)
+                            winEntriesOut->push_back({trKi, bid->embarkTile, 0});
                     }
                     else
                     {
@@ -2689,11 +2977,17 @@ namespace Coordinator
         const auto ownVal = TransportHelper::evaluateTransportForSide(
             *this, eval, state, unloadDrops, loadActions, trOrder, false, horizon, claimedProps, remTargetCap, &winEntries);
         if (!ownVal)
+        {
+            m_work = 0;
             return std::nullopt;
+        }
         const auto enemyVal = TransportHelper::evaluateTransportForSide(
             *this, eval, state, unloadDrops, loadActions, trOrder, true, horizon, claimedProps, remTargetCap, nullptr);
         if (!enemyVal)
+        {
+            m_work = 0;
             return std::nullopt;
+        }
         const MilliFunds netVal = *ownVal - *enemyVal;
 
         const_cast<UnifiedTeamEvaluator *>(this)->m_lastEconTrWinEntries = winEntries;

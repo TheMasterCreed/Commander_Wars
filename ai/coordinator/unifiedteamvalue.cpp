@@ -489,6 +489,104 @@ namespace Coordinator
             }
         }
 
+        std::optional<std::vector<std::size_t>> solveMaxWeightUnitAssignment(
+            std::span<const MilliFunds> weights, std::size_t columnCount, std::int64_t & work)
+        {
+            if (weights.empty())
+                return std::vector<std::size_t>{};
+            if (columnCount == 0 || weights.size() % columnCount != 0)
+                return std::nullopt;
+            const std::size_t rowCount = weights.size() / columnCount;
+            if (rowCount >= std::numeric_limits<std::size_t>::max() - columnCount)
+                return std::nullopt;
+            // An unmatched actor takes a zero-value dummy column. Real zero
+            // entries are interchangeable with a dummy and are never returned.
+            const std::size_t columns = columnCount + rowCount;
+            const auto charge = [&](std::size_t visits) {
+                if (work < 0 || visits > static_cast<std::uint64_t>(work))
+                    return false;
+                work -= static_cast<std::int64_t>(visits);
+                return true;
+            };
+            const auto columnSlots = columns + 1;
+            if (!charge(rowCount + 1) || !charge(columnSlots) || !charge(columnSlots) ||
+                !charge(columnSlots) || !charge(columnSlots) || !charge(columnSlots))
+                return std::nullopt;
+            using Wide = __int128;
+            constexpr Wide infinity = std::numeric_limits<Wide>::max();
+            std::vector<Wide> rowPrice(rowCount + 1), columnPrice(columns + 1), distance(columns + 1);
+            std::vector<std::size_t> rowAtColumn(columns + 1), predecessor(columns + 1);
+            std::vector<std::uint8_t> settled(columns + 1);
+            // Rectangular shortest augmenting paths, without a separate
+            // initialization or an artificial bound on the number of actors.
+            for (std::size_t row = 1; row <= rowCount; ++row)
+            {
+                if (!charge(columnSlots) || !charge(columnSlots))
+                    return std::nullopt;
+                std::ranges::fill(distance, infinity);
+                std::ranges::fill(settled, 0);
+                rowAtColumn[0] = row;
+                std::size_t column = 0;
+                do
+                {
+                    if (!charge(columns) || !charge(columnSlots))
+                        return std::nullopt;
+                    settled[column] = 1;
+                    const auto activeRow = rowAtColumn[column];
+                    Wide step = infinity;
+                    std::size_t next = 0;
+                    for (std::size_t target = 1; target <= columns; ++target)
+                    {
+                        if (settled[target])
+                            continue;
+                        const MilliFunds value = target <= columnCount
+                            ? std::max<MilliFunds>(0, weights[(activeRow - 1) * columnCount + target - 1]) : 0;
+                        const Wide reducedCost = -static_cast<Wide>(value) - rowPrice[activeRow] - columnPrice[target];
+                        if (reducedCost < distance[target])
+                        {
+                            distance[target] = reducedCost;
+                            predecessor[target] = column;
+                        }
+                        if (distance[target] < step || (distance[target] == step && rowAtColumn[target] == 0 &&
+                                                       rowAtColumn[next] != 0))
+                        {
+                            step = distance[target];
+                            next = target;
+                        }
+                    }
+                    for (std::size_t target = 0; target <= columns; ++target)
+                    {
+                        if (settled[target])
+                        {
+                            rowPrice[rowAtColumn[target]] += step;
+                            columnPrice[target] -= step;
+                        }
+                        else
+                            distance[target] -= step;
+                    }
+                    column = next;
+                } while (rowAtColumn[column] != 0);
+                do
+                {
+                    if (!charge(1))
+                        return std::nullopt;
+                    const auto previous = predecessor[column];
+                    rowAtColumn[column] = rowAtColumn[previous];
+                    column = previous;
+                } while (column != 0);
+            }
+            if (!charge(rowCount) || !charge(columnCount))
+                return std::nullopt;
+            std::vector<std::size_t> assignment(rowCount, columnCount);
+            for (std::size_t column = 1; column <= columnCount; ++column)
+            {
+                const auto row = rowAtColumn[column];
+                if (row != 0 && weights[(row - 1) * columnCount + column - 1] > 0)
+                    assignment[row - 1] = column - 1;
+            }
+            return assignment;
+        }
+
         MilliFunds solveMaxWeightBipartiteFlowWithScratch(
             std::size_t leftCount,
             std::size_t rightCount,

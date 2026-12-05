@@ -311,6 +311,10 @@ namespace Coordinator
             std::vector<std::int64_t> leftPrimaryFlow;
         };
 
+        // Unassigned rows return columnCount and contribute zero.
+        std::optional<std::vector<std::size_t>> solveMaxWeightUnitAssignment(
+            std::span<const MilliFunds> weights, std::size_t columnCount, std::int64_t & work);
+
         MilliFunds solveMaxWeightBipartiteFlowWithScratch(
             std::size_t leftCount, std::size_t rightCount, std::span<const BipartiteFlowArc> arcs,
             BipartiteFlowScratch & scratch);
