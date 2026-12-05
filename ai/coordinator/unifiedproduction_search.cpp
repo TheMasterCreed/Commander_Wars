@@ -1754,7 +1754,7 @@ namespace Coordinator
                 }
                 auto & stopKey = fast->scratchStopTurns;
                 stopKey.assign(datedStops.begin(), datedStops.end());
-                appendCoveredReliefKey(stopKey, postWave.coveredRelief);
+                appendCoveredReliefKey(stopKey, postWave.coveredRelief, observed);
                 const FastCache::CarryoverLpKeyView view{
                     wave, postWave.directCapital, postWave.directVehicles, postWave.combatCount,
                     postWave.screens.additionalBodies, postWave.screens.assignedVehicles,
@@ -1848,6 +1848,8 @@ namespace Coordinator
                 initState.claims.assign(datedClaims.begin(), datedClaims.end());
                 initState.coverage.assign(datedCoverage.begin(), datedCoverage.end());
                 initState.threatStopTurns.assign(datedStops.begin(), datedStops.end());
+                if (observed)
+                    std::erase_if(initState.coveredRelief, [&](const auto & band) { return !observed->test(band.enemyIdx); });
                 initState.utility = 0;
                 // Portfolio quote physics never reads this wallet. Its
                 // negative balance records the actual committed debit.
@@ -2076,6 +2078,17 @@ namespace Coordinator
                 for (std::size_t i = 0; i < chosen.threatStopTurns.size() && i < state.threatStopTurns.size(); ++i)
                     if (!observed->test(i))
                         chosen.threatStopTurns[i] = state.threatStopTurns[i];
+                std::vector<CoveredReliefBand> unread;
+                std::ranges::copy_if(state.coveredRelief, std::back_inserter(unread),
+                    [&](const auto & band) { return !observed->test(band.enemyIdx); });
+                if (!unread.empty())
+                {
+                    std::vector<CoveredReliefBand> merged;
+                    merged.reserve(chosen.coveredRelief.size() + unread.size());
+                    std::ranges::merge(chosen.coveredRelief, unread, std::back_inserter(merged), {},
+                                       &CoveredReliefBand::enemyIdx, &CoveredReliefBand::enemyIdx);
+                    chosen.coveredRelief = std::move(merged);
+                }
             }
             return chosen;
         }

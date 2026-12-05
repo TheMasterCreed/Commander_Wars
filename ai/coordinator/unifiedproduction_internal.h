@@ -25,7 +25,8 @@ namespace Coordinator
 {
     // Cache stop streams share their arena with a serialized dated relief suffix.
     // Scoring and replay retain the typed, enemy-indexed bands.
-    void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands);
+    void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands,
+                                const DynamicBitMask * observed = nullptr, std::int32_t earliestFire = 0);
     void canonicalizeCoveredReliefDates(std::vector<CoveredReliefBand> & bands, double covered);
 
     namespace ProdInternal

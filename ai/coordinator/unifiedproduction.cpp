@@ -33,20 +33,26 @@ namespace Coordinator
         bands.resize(write);
     }
 
-    void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands)
+    void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands,
+                                const DynamicBitMask * observed, std::int32_t earliestFire)
     {
         if (bands.empty())
             return;
         // Ordinary clock prefixes use the native turn/date fields. A negative
         // separator and fixed-width records preserve their exact boundary.
+        const auto start = words.size();
         words.push_back(std::numeric_limits<std::int32_t>::min());
         for (const auto & band : bands)
         {
+            if (band.stopTurn <= earliestFire || (observed && !observed->test(band.enemyIdx)))
+                continue;
             const auto enemy = std::bit_cast<std::array<std::int32_t, 2>>(static_cast<std::uint64_t>(band.enemyIdx));
             const auto begin = std::bit_cast<std::array<std::int32_t, 2>>(band.begin);
             const auto end = std::bit_cast<std::array<std::int32_t, 2>>(band.end);
             words.insert(words.end(), {enemy[0], enemy[1], begin[0], begin[1], end[0], end[1], band.stopTurn});
         }
+        if (words.size() == start + 1)
+            words.pop_back();
     }
 
     namespace

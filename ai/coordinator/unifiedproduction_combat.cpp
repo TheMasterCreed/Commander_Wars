@@ -1351,27 +1351,32 @@ namespace Coordinator
             return available;
         }
 
-        double bookCoveredRelief(std::span<CoveredReliefBand> available, std::size_t & nextBand,
-                                 double progress, std::int32_t turn, std::int32_t horizon,
+        double bookCoveredRelief(std::span<const CoveredReliefBand> available, std::size_t & nextBand,
+                                 double & cursor, double progress, std::int32_t turn, std::int32_t horizon,
                                  SmallClaimedCoverage & edits)
         {
             const auto book = shotTimeFracAt(horizon, turn);
             double delta = 0.0;
             while (progress > 0.0 && nextBand < available.size())
             {
-                auto & band = available[nextBand];
-                const auto mass = std::min(progress, band.end - band.begin);
-                const auto end = std::min(band.end, band.begin + mass);
+                const auto & band = available[nextBand];
+                const auto begin = std::max(cursor, band.begin);
+                const auto mass = std::min(progress, band.end - begin);
+                const auto end = std::min(band.end, begin + mass);
                 const auto oldBook = shotTimeFracAt(horizon, band.stopTurn);
-                if (end > band.begin && book > oldBook)
+                if (end > begin && book > oldBook)
                 {
-                    delta += (end - band.begin) * (book - oldBook);
-                    edits.push_back({band.enemyIdx, 0.0, turn, band.begin, end});
+                    delta += (end - begin) * (book - oldBook);
+                    edits.push_back({band.enemyIdx, 0.0, turn, begin, end});
                 }
-                band.begin = end;
+                cursor = end;
                 progress -= mass;
-                if (band.begin >= band.end)
+                if (end >= band.end)
+                {
                     ++nextBand;
+                    if (nextBand < available.size())
+                        cursor = available[nextBand].begin;
+                }
             }
             return delta;
         }
@@ -1402,9 +1407,25 @@ namespace Coordinator
             const double prevStream =
                 (prevStopTurn > 0 && static_cast<std::size_t>(prevStopTurn) < threatFromTurn.size())
                 ? static_cast<double>(threatFromTurn[static_cast<std::size_t>(prevStopTurn)]) : 0.0;
-            auto available = perTurnThreat > 0.0
-                ? availableReliefBands(bands, ei, coveredShare, prevStopTurn) : std::vector<CoveredReliefBand>{};
+            std::span<const CoveredReliefBand> available;
+            std::array singleBand{CoveredReliefBand{ei, 0.0, coveredShare, prevStopTurn}};
+            std::vector<CoveredReliefBand> fallback;
+            if (perTurnThreat > 0.0)
+            {
+                const auto first = std::ranges::lower_bound(bands, ei, {}, &CoveredReliefBand::enemyIdx);
+                const auto last = std::ranges::upper_bound(bands, ei, {}, &CoveredReliefBand::enemyIdx);
+                if (first == last)
+                    available = singleBand;
+                else if (first->begin == 0.0 && std::prev(last)->end == coveredShare)
+                    available = {first, last};
+                else
+                {
+                    fallback = availableReliefBands(bands, ei, coveredShare, prevStopTurn);
+                    available = fallback;
+                }
+            }
             std::size_t nextBand = 0;
+            double reliefCursor = 0.0;
             const std::int32_t attackDist = bestSq != INVALID_TILE
                 ? std::max<std::int32_t>(ctx.tmpl.minRange, manhattanDistance(bestSq, enemy.tile))
                 : ctx.tmpl.minRange;
@@ -1471,7 +1492,7 @@ namespace Coordinator
                 // A later quote can use only the remaining dated liability.
                 SmallClaimedCoverage stepRelief;
                 const double dKoursSaved = perTurnThreat * bookCoveredRelief(
-                    available, nextBand, coveredProgress, simTurn, ctx.horizon, stepRelief);
+                    available, nextBand, reliefCursor, coveredProgress, simTurn, ctx.horizon, stepRelief);
                 const double covStepNet = accelDenial + dKoursSaved - ourCounterLoss * bookFrac * coveredShare;
                 if (covStepNet > 0.0)
                 {
@@ -3097,7 +3118,10 @@ namespace Coordinator
                 stopBuf.push_back(std::clamp(claim, earliest - 1, horizon - 1));
             }
         }
-        appendCoveredReliefKey(stopBuf, state.coveredRelief);
+        // Ordinary covered-relief shots cannot precede activation. Bands
+        // already stopped by then cannot pay or emit an edit; with latest
+        // dates first they also leave the later bands' coordinates unchanged.
+        appendCoveredReliefKey(stopBuf, state.coveredRelief, &dyn.activeCovMaskUnion[turnBucket], spawnTurn + 1);
         combatView.coverageBits = covBits;
         combatView.threatStopTurns = stopBuf;
         const bool needClaimedForUnlock = !snap.guardedFerryEnemyList.empty() &&
@@ -3845,9 +3869,22 @@ namespace Coordinator
                     const auto stop = ei < threatStopTurns.size() ? threatStopTurns[ei] : m_input.horizonTurns;
                     last = std::next(coveredRelief.insert(last, {ei, 0.0, before, stop}));
                 }
-                coveredRelief.insert(last, {ei, before, after, claim.stopTurn});
+                // Most new damage extends the existing last date or creates
+                // one bucket for a previously untouched opponent.
+                if (last != coveredRelief.begin() && std::prev(last)->enemyIdx == ei &&
+                    std::prev(last)->stopTurn == claim.stopTurn)
+                {
+                    std::prev(last)->end = after;
+                }
+                else
+                {
+                    const bool needsReorder = last != coveredRelief.begin() && std::prev(last)->enemyIdx == ei &&
+                        std::prev(last)->stopTurn < claim.stopTurn;
+                    coveredRelief.insert(last, {ei, before, after, claim.stopTurn});
+                    if (needsReorder)
+                        touched.push_back(ei);
+                }
                 coverage[ei] = after;
-                touched.push_back(ei);
             }
             if (ei < threatStopTurns.size() && claim.stopTurn > 0 && claim.stopTurn < threatStopTurns[ei])
                 threatStopTurns[ei] = claim.stopTurn;
