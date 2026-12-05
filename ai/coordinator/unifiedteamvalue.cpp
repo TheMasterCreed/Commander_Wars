@@ -881,7 +881,7 @@ namespace Coordinator
                     score.worstHqRank = *hqRank;
             }
             auto & terminal = std::get<0>(score.worstHqRank);
-            if (!hqSafe)
+            if (!hqSafe && terminal != TerminalClass::ForcedWin)
                 terminal = TerminalClass::ForcedLoss;
             else if (terminal != TerminalClass::ForcedLoss && terminal != TerminalClass::ForcedWin)
                 terminal = TerminalClass::Unresolved;
