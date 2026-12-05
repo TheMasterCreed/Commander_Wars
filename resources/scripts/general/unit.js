@@ -114,6 +114,11 @@ var UNIT =
     },
     startOfTurn : null,
 
+    getDawnFuelUpkeep : function(unit, position, hidden, map)
+    {
+        return 0;
+    },
+
     canMoveAndFire : function(unit, map)
     {
         return false;

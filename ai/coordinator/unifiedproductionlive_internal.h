@@ -197,8 +197,7 @@ namespace Coordinator::ProdLiveInternal
         bool uniqueTerrainsReady{false};
 
         std::unordered_map<const Building *, qint32> buildingRepairBaseCache;
-        std::map<std::pair<int, QString>, std::pair<qint32, qint32>> unitFuelScriptCache;
-        std::map<std::tuple<int, QString, bool>, qint32> dailyFuelCache;
+        std::map<std::tuple<int, QString, bool>, std::optional<qint32>> dailyFuelCache;
         std::map<std::tuple<int, std::uint8_t, QString>, bool> counterOnRangeCache;
         std::map<std::pair<int, QString>, UnitActionFlags> actionFlagsCache;
         std::map<std::tuple<int, QString, int, QString>, bool> stealthCanHitCache;
@@ -228,7 +227,7 @@ namespace Coordinator::ProdLiveInternal
         const QStringList & ownerBuildList(Player & p);
         bool playerHasActivePower(Player & p);
         qint32 queryBuildingRepairBaseSteps(Building & building);
-        qint32 queryUnitDailyFuel(Player & ownerPlayer, const QString & unitId, bool isStealthed);
+        std::optional<qint32> queryUnitDailyFuel(Player & ownerPlayer, const QString & unitId, bool isStealthed);
         bool queryCanCounterOnRangeAttacks(Player & ownerPlayer, Unit & probe);
         UnitActionFlags queryActionFlags(Player & ownerPlayer, const QString & unitId, Unit * optLiveUnit = nullptr);
         bool queryStealthCanHit(Player & atkOwner, const QString & atkUnitId, Player & defOwner, const QString & defUnitId);

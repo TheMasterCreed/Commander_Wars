@@ -135,7 +135,7 @@ namespace Coordinator
                     }
                 }
                 const int concededRank = evaluator.isUnitConceded(static_cast<int>(aKi)) ? 1 : 0;
-                const bool lowFuel = ap.maxFuel > 0 && ap.dailyFuelCost > 0 && ap.fuel * 2 <= ap.maxFuel;
+                const bool lowFuel = ap.maxFuel > 0 && ap.dailyFuelCost.value_or(0) > 0 && static_cast<std::int64_t>(ap.fuel) * 2 <= ap.maxFuel;
                 const bool damaged = ap.realHp > 0.0 && ceilHpSteps(ap.realHp) < UNIT_HP_STEPS;
                 if (lowFuel || damaged)
                 {
@@ -1065,7 +1065,7 @@ namespace Coordinator
             return false;
         }
         const auto & up = local.units[static_cast<std::size_t>(ki)];
-        if (up.maxFuel <= 0 || up.dailyFuelCost <= 0)
+        if (up.maxFuel <= 0 || up.dailyFuelCost.value_or(0) <= 0)
         {
             return false;
         }
@@ -1083,9 +1083,9 @@ namespace Coordinator
             }
         }
         const int moveStep = std::max(1, up.movement);
-        const int fuelMargin = (moveStep + up.dailyFuelCost) * 2;
-        const int returnNeed = bestRepState < UNIFIED_UNREACHABLE_COST
-            ? (bestRepState + stateToTurns(bestRepState, moveStep) * up.dailyFuelCost)
+        const auto fuelMargin = (static_cast<std::int64_t>(moveStep) + *up.dailyFuelCost) * 2;
+        const auto returnNeed = bestRepState < UNIFIED_UNREACHABLE_COST
+            ? bestRepState + static_cast<std::int64_t>(stateToTurns(bestRepState, moveStep)) * *up.dailyFuelCost
             : up.maxFuel;
         return up.fuel <= returnNeed + fuelMargin;
     }

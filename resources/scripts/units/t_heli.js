@@ -35,17 +35,21 @@ var Constructor = function()
     {
         return qsTr("Transport Copter");
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 2 + unit.getFuelCostModifier(position, 2);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 2 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 2);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
         UNIT.transporterRefilling(unit, map);        
     };
@@ -115,3 +119,5 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var T_HELI = new Constructor();
+T_HELI.dawnFuelQuoteHandler = T_HELI.startOfTurn;
+T_HELI.dawnFuelQuoteGetter = T_HELI.getDawnFuelUpkeep;

@@ -2001,9 +2001,9 @@ namespace Coordinator
         for (std::size_t u = 0; u < m_local.units.size(); ++u)
         {
             const auto & p = m_local.units[u];
-            if (p.enemy != forEnemy || p.maxFuel <= 0 || p.dailyFuelCost <= 0 || p.replacementCost <= 0)
+            if (p.enemy != forEnemy || p.maxFuel <= 0 || p.dailyFuelCost.value_or(0) <= 0 || p.replacementCost <= 0)
                 continue;
-            const int turnsTilDry = std::max(0, p.fuel / p.dailyFuelCost);
+            const int turnsTilDry = std::max(0, p.fuel / *p.dailyFuelCost);
             if (turnsTilDry < horizon)
                 cache.unitDailyFuelCost[u] = p.replacementCost / std::max(1, horizon);
         }

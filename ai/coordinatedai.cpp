@@ -3693,26 +3693,12 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
 
 namespace
 {
-    bool isUnitLowOnDailyFuel(
-        GameMap & map,
-        Player & owner,
-        Unit & unit,
-        std::map<std::tuple<qint32, QString, bool>, qint32> & dailyFuelCache)
+    bool isUnitLowOnDailyFuel(Unit & unit)
     {
-        const qint32 fuel = unit.getFuel();
-        const qint32 maxFuel = unit.getMaxFuel();
-        if (maxFuel <= 0)
+        if (unit.getMaxFuel() <= 0)
             return false;
-        const auto key = std::tuple{owner.getPlayerID(), unit.getUnitID(), unit.getHidden()};
-        auto it = dailyFuelCache.find(key);
-        if (it == dailyFuelCache.end())
-        {
-            const auto probed = Coordinator::probeUnitDailyFuelUpkeep(map, owner, unit.getUnitID(), unit.getHidden());
-            const qint32 totalDaily = std::max<qint32>(
-                0, probed.baseDaily + (unit.getHidden() ? probed.stealthExtra : 0));
-            it = dailyFuelCache.emplace(key, totalDaily).first;
-        }
-        return it->second > 0 && fuel <= it->second;
+        const auto daily = unit.quoteDawnFuelUpkeep(QPoint(unit.Unit::getX(), unit.Unit::getY()), unit.getHidden()).value_or(0);
+        return daily > 0 && unit.getFuel() <= daily;
     }
 }
 
@@ -3724,7 +3710,6 @@ void CoordinatedAi::recordEndOfTurnFriendlies()
     if (m_pMap == nullptr || m_pPlayer == nullptr)
         return;
     m_prevEndOfTurnDay = m_pMap->getCurrentDay();
-    std::map<std::tuple<qint32, QString, bool>, qint32> dailyFuelCache;
     spQmlVectorUnit pUnits = m_pPlayer->getSpUnits();
     if (pUnits.get() != nullptr)
     {
@@ -3742,7 +3727,7 @@ void CoordinatedAi::recordEndOfTurnFriendlies()
                 .unitId = pUnit->getUnitID(),
                 .tile = {ux, uy},
                 .hpRounded = pUnit->getHpRounded(),
-                .lowFuel = isUnitLowOnDailyFuel(*m_pMap, *m_pPlayer, *pUnit, dailyFuelCache),
+                .lowFuel = isUnitLowOnDailyFuel(*pUnit),
             });
         }
     }
@@ -3770,7 +3755,7 @@ void CoordinatedAi::recordEndOfTurnFriendlies()
                 .tile = {ux, uy},
                 .hpRounded = pUnit->getHpRounded(),
                 .movementPoints = effectiveUnpoweredMovement(pUnit, QPoint(ux, uy)),
-                .lowFuel = isUnitLowOnDailyFuel(*m_pMap, *pOther, *pUnit, dailyFuelCache),
+                .lowFuel = isUnitLowOnDailyFuel(*pUnit),
             });
         }
     }
@@ -3811,7 +3796,6 @@ struct CoordinatedAi::StealthUpdateWorkspace
     std::map<qint32, qint32> currentOwnHpByUid;
     std::map<qint32, std::pair<Coordinator::TilePoint, qint32>> currentVisibleEnemyByUid;
     std::set<qint32> visibleIds;
-    std::map<std::pair<qint32, QString>, Coordinator::DailyFuelUpkeep> upkeepCache;
     std::vector<qint32> matchedMemoryIds;
 };
 
@@ -3967,18 +3951,12 @@ void CoordinatedAi::collectStealthSnapshotUnits(StealthUpdateWorkspace & ws)
         if (!pUnit->getActionList().contains(QLatin1String(ACTION_STEALTH)))
             continue;
         const qint32 uType = pUnit->getUnitType();
-        const auto uKey = std::pair{known.ownerId, known.unitId};
-        auto uIt = ws.upkeepCache.find(uKey);
-        if (uIt == ws.upkeepCache.end())
+        const auto daily = pUnit->quoteDawnFuelUpkeep(QPoint(known.x, known.y), true);
+        if (!daily)
         {
-            Player * pOwner = (known.ownerId >= 0 && known.ownerId < m_pMap->getPlayerCount())
-                ? m_pMap->getPlayer(known.ownerId) : m_pPlayer;
-            const Coordinator::DailyFuelUpkeep probed = pOwner != nullptr
-                ? Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pOwner, known.unitId, true)
-                : Coordinator::DailyFuelUpkeep{};
-            uIt = ws.upkeepCache.emplace(uKey, probed).first;
+            m_stealthMemory.erase(uid);
+            continue;
         }
-        const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
         m_stealthMemory[uid] = StealthMemoryEntry{
             .engineUnitId = uid,
             .unitId = known.unitId,
@@ -3991,7 +3969,7 @@ void CoordinatedAi::collectStealthSnapshotUnits(StealthUpdateWorkspace & ws)
             .unitType = uType,
             .ignoresCollision = pUnit->getIgnoreUnitCollision(),
             .cost = Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts())),
-            .stealthDailyFuel = daily,
+            .stealthDailyFuel = *daily,
             .beliefTiles = {{known.x, known.y}},
         };
     }
@@ -4008,8 +3986,10 @@ void CoordinatedAi::propagateHiddenStealthMemories(StealthUpdateWorkspace & ws)
         }
         auto & mem = it->second;
         const qint32 daysMissing = ws.currentDay - mem.lastSeenDay;
-        const qint32 maxStealthDays = (mem.lastSeenFuel / std::max<qint32>(1, mem.stealthDailyFuel)) + 1;
-        const qint32 expiryDays = ws.horizon > 0 ? std::min<qint32>(maxStealthDays, ws.horizon) : maxStealthDays;
+        const auto dailyFuel = std::max<qint32>(0, mem.stealthDailyFuel);
+        const auto maxStealthDays = dailyFuel > 0
+            ? static_cast<std::int64_t>(mem.lastSeenFuel) / dailyFuel + 1 : std::numeric_limits<std::int64_t>::max();
+        const auto expiryDays = ws.horizon > 0 ? std::min<std::int64_t>(maxStealthDays, ws.horizon) : maxStealthDays;
         if (daysMissing <= 0 || daysMissing > expiryDays)
         {
             it = m_stealthMemory.erase(it);
@@ -4033,8 +4013,8 @@ void CoordinatedAi::propagateHiddenStealthMemories(StealthUpdateWorkspace & ws)
                         firstDayMp, mpProbe->getMovementpoints(QPoint(mem.lastSeenTile.x, mem.lastSeenTile.y)));
                 }
             }
-            const qint32 remainingFuelAfterUpkeep =
-                std::max<qint32>(0, mem.lastSeenFuel - daysMissing * mem.stealthDailyFuel);
+            const auto remainingFuelAfterUpkeep = std::max<std::int64_t>(
+                0, mem.lastSeenFuel - static_cast<std::int64_t>(daysMissing) * dailyFuel);
             const qint32 w = ws.knowledge.width();
             const qint32 h = ws.knowledge.height();
             std::vector<Coordinator::TilePoint> candidateTiles;
@@ -4186,15 +4166,10 @@ void CoordinatedAi::inferOwnTurnAmbushMemories(StealthUpdateWorkspace & ws)
                 }
                 if (enterableAdj.empty())
                     continue;
-                const auto uKey = std::pair{pid, buildId};
-                auto uIt = ws.upkeepCache.find(uKey);
-                if (uIt == ws.upkeepCache.end())
-                {
-                    const Coordinator::DailyFuelUpkeep probed =
-                        Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pEnemy, buildId, true);
-                    uIt = ws.upkeepCache.emplace(uKey, probed).first;
-                }
-                const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
+                const auto pos = enterableAdj.front();
+                const auto daily = tmplProbe->quoteDawnFuelUpkeep(QPoint(pos.x, pos.y), true);
+                if (!daily)
+                    continue;
                 const Coordinator::MilliFunds candCost =
                     Coordinator::toMilliFunds(std::max<qint32>(0, tmplProbe->getUnitCosts()));
                 if (!foundSynth || candCost > bestSynth.cost)
@@ -4213,7 +4188,7 @@ void CoordinatedAi::inferOwnTurnAmbushMemories(StealthUpdateWorkspace & ws)
                         .unitType = tmplProbe->getUnitType(),
                         .ignoresCollision = tmplProbe->getIgnoreUnitCollision(),
                         .cost = candCost,
-                        .stealthDailyFuel = daily,
+                        .stealthDailyFuel = *daily,
                         .beliefTiles = std::move(enterableAdj),
                     };
                 }
@@ -4454,15 +4429,10 @@ void CoordinatedAi::inferThirdPartyFfaAmbushMemories(StealthUpdateWorkspace & ws
                 }
                 if (enterableAdj.empty())
                     continue;
-                const auto uKey = std::pair{pid, buildId};
-                auto uIt = ws.upkeepCache.find(uKey);
-                if (uIt == ws.upkeepCache.end())
-                {
-                    const Coordinator::DailyFuelUpkeep probed =
-                        Coordinator::probeUnitDailyFuelUpkeep(*m_pMap, *pThird, buildId, true);
-                    uIt = ws.upkeepCache.emplace(uKey, probed).first;
-                }
-                const qint32 daily = std::max<qint32>(1, uIt->second.baseDaily + uIt->second.stealthExtra);
+                const auto pos = enterableAdj.front();
+                const auto daily = tmplProbe->quoteDawnFuelUpkeep(QPoint(pos.x, pos.y), true);
+                if (!daily)
+                    continue;
                 const Coordinator::MilliFunds candCost =
                     Coordinator::toMilliFunds(std::max<qint32>(0, tmplProbe->getUnitCosts()));
                 if (!foundSynth || candCost > bestSynth.cost)
@@ -4481,7 +4451,7 @@ void CoordinatedAi::inferThirdPartyFfaAmbushMemories(StealthUpdateWorkspace & ws
                         .unitType = tmplProbe->getUnitType(),
                         .ignoresCollision = tmplProbe->getIgnoreUnitCollision(),
                         .cost = candCost,
-                        .stealthDailyFuel = daily,
+                        .stealthDailyFuel = *daily,
                         .beliefTiles = std::move(enterableAdj),
                     };
                 }

@@ -74,17 +74,21 @@ var Constructor = function()
     {
         return false;
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 5 + unit.getFuelCostModifier(position, 5);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 5 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 5);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
         UNIT.transporterRefilling(unit, map);
     };
@@ -125,3 +129,5 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var TRANSPORTPLANE = new Constructor();
+TRANSPORTPLANE.dawnFuelQuoteHandler = TRANSPORTPLANE.startOfTurn;
+TRANSPORTPLANE.dawnFuelQuoteGetter = TRANSPORTPLANE.getDawnFuelUpkeep;

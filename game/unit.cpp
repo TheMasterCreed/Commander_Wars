@@ -1,4 +1,7 @@
 #include <QColor>
+#include <QScopeGuard>
+#include <cmath>
+#include <limits>
 
 #include "3rd_party/oxygine-framework/oxygine/tween/tweentogglevisibility.h"
 
@@ -1989,6 +1992,40 @@ void Unit::endOfTurn()
     }
 }
 
+qint32 Unit::getDawnFuelUpkeep(QPoint position, bool hidden)
+{
+    return readDawnFuelUpkeep(position, hidden).value_or(0);
+}
+
+std::optional<qint32> Unit::readDawnFuelUpkeep(QPoint position, bool hidden)
+{
+    const auto previousHiddenOverride = m_dawnFuelHiddenOverride;
+    const auto restoreHidden = qScopeGuard([&] { m_dawnFuelHiddenOverride = previousHiddenOverride; });
+    m_dawnFuelHiddenOverride = hidden;
+    auto * interpreter = Interpreter::getInstance();
+    const QJSValueList arguments{m_jsThis, interpreter->toScriptValue(position), hidden, GameMap::getMapJsThis(m_pMap)};
+    const auto value = interpreter->doFunction(m_UnitID, QStringLiteral("getDawnFuelUpkeep"), arguments);
+    if (!value.isNumber())
+        return std::nullopt;
+    const double fuel = value.toNumber();
+    if (!(fuel >= 0.0 && fuel <= std::numeric_limits<qint32>::max()) || std::trunc(fuel) != fuel)
+        return std::nullopt;
+    return static_cast<qint32>(fuel);
+}
+
+std::optional<qint32> Unit::quoteDawnFuelUpkeep(QPoint position, bool hidden)
+{
+    const auto rules = Interpreter::getInstance()->getGlobal(m_UnitID);
+    const auto dawn = rules.property(QStringLiteral("startOfTurn"));
+    if (!dawn.isCallable())
+        return 0;
+    const auto getter = rules.property(QStringLiteral("getDawnFuelUpkeep"));
+    if (!dawn.strictlyEquals(rules.property(QStringLiteral("dawnFuelQuoteHandler"))) || !getter.isCallable() ||
+        !getter.strictlyEquals(rules.property(QStringLiteral("dawnFuelQuoteGetter"))))
+        return std::nullopt;
+    return readDawnFuelUpkeep(position, hidden);
+}
+
 void Unit::startOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
@@ -3538,7 +3575,7 @@ void Unit::setIgnoreUnitCollision(bool IgnoreUnitCollision)
 
 bool Unit::isStatusStealthed() const
 {
-    return (m_Hidden || (m_cloaked.size() > 0));
+    return getHidden() || !m_cloaked.empty();
 }
 
 bool Unit::isStatusStealthedAndInvisible(Player* pPlayer, bool & terrainHide)
@@ -3554,7 +3591,7 @@ bool Unit::isStatusStealthedAndInvisible(Player* pPlayer, bool & terrainHide)
 
 bool Unit::getHidden() const
 {
-    return m_Hidden;
+    return m_dawnFuelHiddenOverride.value_or(m_Hidden);
 }
 
 void Unit::setHidden(bool Hidden)

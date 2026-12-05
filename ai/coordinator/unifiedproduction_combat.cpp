@@ -3145,11 +3145,13 @@ namespace Coordinator
         std::int32_t curTurn = spawnTurn + 1;
         TilePoint curTile = m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
         double curHp = UNIFIED_PROD_FULL_HP;
-        const bool trackFuel = tmpl.maxFuel > 0 && tmpl.dailyFuelBurn > 0 && tmpl.gridId >= 0 &&
-            static_cast<std::size_t>(tmpl.gridId) < m_input.grids.size();
-        std::int32_t curFuel = tmpl.maxFuel;
-        const std::int32_t activeDailyBurn = tmpl.isStealthCapable
-            ? std::max(tmpl.dailyFuelBurn, tmpl.hiddenDailyFuelBurn) : tmpl.dailyFuelBurn;
+        const auto visibleDailyBurn = tmpl.dailyFuelBurn.value_or(0);
+        const auto activeDailyBurn = tmpl.isStealthCapable
+            ? std::max(visibleDailyBurn, tmpl.hiddenDailyFuelBurn.value_or(0)) : visibleDailyBurn;
+        const bool trackFuel = tmpl.maxFuel > 0 && tmpl.dailyFuelBurn &&
+            (!tmpl.isStealthCapable || tmpl.hiddenDailyFuelBurn) && activeDailyBurn > 0 &&
+            tmpl.gridId >= 0 && static_cast<std::size_t>(tmpl.gridId) < m_input.grids.size();
+        std::int64_t curFuel = tmpl.maxFuel;
         const bool hasSplitAmmo = !tmpl.weaponSlotVsEnemy.empty() && (tmpl.maxAmmo1 >= 0 || tmpl.maxAmmo2 >= 0);
         std::int32_t remAmmo = tmpl.maxAmmo > 0 ? tmpl.maxAmmo : horizon;
         std::int32_t remAmmo1 = tmpl.maxAmmo1 > 0 ? tmpl.maxAmmo1 : horizon;
@@ -3664,7 +3666,7 @@ namespace Coordinator
                     }
                 }
                 const std::int32_t turnsSpent = std::max<std::int32_t>(1, curTurn - prevTurn);
-                curFuel -= legFuel + turnsSpent * activeDailyBurn;
+                curFuel -= legFuel + static_cast<std::int64_t>(turnsSpent) * activeDailyBurn;
                 if (curFuel < 0)
                 {
                     const double crashLoss = (static_cast<double>(unitCost) * curHp) / UNIFIED_PROD_FULL_HP;
@@ -3676,7 +3678,7 @@ namespace Coordinator
                     const auto [padTile, rtbFuel, rtbTurns] = findNearestRefuelFrom(simCtx, curTile);
                     if (padTile != INVALID_TILE && rtbTurns < UNIFIED_PROD_UNREACHABLE_TURNS)
                     {
-                        const std::int32_t rtbNeed = rtbFuel + std::max<std::int32_t>(0, rtbTurns - 1) * tmpl.dailyFuelBurn;
+                        const auto rtbNeed = rtbFuel + static_cast<std::int64_t>(std::max(0, rtbTurns - 1)) * visibleDailyBurn;
                         if (curFuel < rtbNeed)
                         {
                             curTurn += std::max<std::int32_t>(1, rtbTurns) + 1;

@@ -3696,6 +3696,12 @@ namespace Coordinator
             }
         }
 
+        // If surfacing is an option with no quote, only the first known dawn burn can prove starvation.
+        const auto minimumLaterFuelBurn = [](const CombatPawn & pawn) {
+            if (pawn.isStealthed && !pawn.stealthFuelExtra)
+                return 0;
+            return std::max(0, pawn.dailyFuelCost.value_or(0) - (pawn.isStealthed ? pawn.stealthFuelExtra.value_or(0) : 0));
+        };
         const auto queryPadBestTurns = [&](int ki, TilePoint dest, int move, bool & onPadOut,
                                            int & minTurnsOut, std::int32_t & bestStepsOut,
                                            std::int64_t & reqFuelOut, TilePoint & bestSiteOut, bool forFuel) {
@@ -3748,7 +3754,7 @@ namespace Coordinator
 
                 const int routeFuel = tilePathDistance(ki, dest, site, false);
                 const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
-                const int minDaily = std::max(0, pawn.dailyFuelCost - (pawn.isStealthed ? pawn.stealthFuelExtra : 0));
+                const int minDaily = minimumLaterFuelBurn(pawn);
                 const std::int64_t required = static_cast<std::int64_t>(routeFuel) +
                     static_cast<std::int64_t>(std::max(0, t - 1)) * minDaily;
                 if (t == minTurnsOut && required >= reqFuelOut)
@@ -3798,7 +3804,7 @@ namespace Coordinator
             if (hpAfter <= 0.0 || dest == INVALID_TILE)
                 continue;
 
-            const bool hasFuelUpkeep = pawn.maxFuel > 0 && pawn.dailyFuelCost > 0;
+            const bool hasFuelUpkeep = pawn.maxFuel > 0 && pawn.dailyFuelCost.value_or(0) > 0;
             bool onFuelPad = false;
             int minFuelTurns = UNIFIED_UNREACHABLE_COST;
             std::int32_t fuelSteps = 0;
@@ -3842,10 +3848,9 @@ namespace Coordinator
             if (hasFuelUpkeep && !onFuelPad && !refilledBySupport)
             {
                 const int moveFuel = !forEnemy ? actorMoveFuel[ki] : 0;
-                const bool canUnstealth = pawn.isStealthed && pawn.stealthFuelExtra > 0;
-                const int minDaily = std::max(0, pawn.dailyFuelCost - (canUnstealth ? pawn.stealthFuelExtra : 0));
-                const int fuelNext = (pawn.fuel - moveFuel) - pawn.dailyFuelCost;
-                int starveT = UNIFIED_UNREACHABLE_COST;
+                const int minDaily = minimumLaterFuelBurn(pawn);
+                const auto fuelNext = static_cast<std::int64_t>(pawn.fuel) - moveFuel - *pawn.dailyFuelCost;
+                std::int64_t starveT = UNIFIED_UNREACHABLE_COST;
                 if (fuelNext < 0)
                     starveT = 0;
                 else if (minDaily > 0)

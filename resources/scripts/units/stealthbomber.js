@@ -35,22 +35,26 @@ var Constructor = function()
     {
         return qsTr("Stealthbomber");
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 5;
+        if (hidden)
+        {
+            fuelCosts += 3;
+        }
+        fuelCosts = fuelCosts + unit.getFuelCostModifier(position, fuelCosts);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 5;
-            if (unit.getHidden())
-            {
-                fuelCosts += 3;
-            }
-            fuelCosts = fuelCosts + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), fuelCosts);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
     };
     this.createExplosionAnimation = function(x, y, unit, map)
@@ -123,3 +127,5 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var STEALTHBOMBER = new Constructor();
+STEALTHBOMBER.dawnFuelQuoteHandler = STEALTHBOMBER.startOfTurn;
+STEALTHBOMBER.dawnFuelQuoteGetter = STEALTHBOMBER.getDawnFuelUpkeep;

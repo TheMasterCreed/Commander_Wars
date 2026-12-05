@@ -6,17 +6,9 @@
 #include <span>
 
 class GameMap;
-class Player;
-class QString;
 
 namespace Coordinator
 {
-    struct DailyFuelUpkeep
-    {
-        std::int32_t baseDaily{0};
-        std::int32_t stealthExtra{0};
-    };
-    DailyFuelUpkeep probeUnitDailyFuelUpkeep(GameMap &map, Player &owner, const QString &unitId, bool canStealth);
     class BattlefieldKnowledge;
     class MobilityFieldCache;
     class PropertyStockField;

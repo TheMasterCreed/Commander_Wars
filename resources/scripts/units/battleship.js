@@ -34,17 +34,21 @@ var Constructor = function()
     {
         return qsTr("Battleship");
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 1 + unit.getFuelCostModifier(position, 1);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 1 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 1);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
     };
     this.createExplosionAnimation = function(x, y, unit, map)
@@ -113,3 +117,5 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var BATTLESHIP = new Constructor();
+BATTLESHIP.dawnFuelQuoteHandler = BATTLESHIP.startOfTurn;
+BATTLESHIP.dawnFuelQuoteGetter = BATTLESHIP.getDawnFuelUpkeep;

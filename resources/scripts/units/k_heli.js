@@ -35,17 +35,21 @@ var Constructor = function()
     {
         return qsTr("Battle Copter");
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 2 + unit.getFuelCostModifier(position, 2);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 2 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 2);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
     };
     this.createExplosionAnimation = function(x, y, unit, map)
@@ -113,3 +117,5 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var K_HELI = new Constructor();
+K_HELI.dawnFuelQuoteHandler = K_HELI.startOfTurn;
+K_HELI.dawnFuelQuoteGetter = K_HELI.getDawnFuelUpkeep;

@@ -66,8 +66,8 @@ namespace Coordinator
         std::int32_t maxAmmo2{-1};
         // Live fuel endurance & upkeep (0 means unlimited / fuel not modeled).
         std::int32_t maxFuel{0};
-        std::int32_t dailyFuelBurn{0};
-        std::int32_t hiddenDailyFuelBurn{0};
+        std::optional<std::int32_t> dailyFuelBurn{0};
+        std::optional<std::int32_t> hiddenDailyFuelBurn{0};
         double defenseBonusPct{0.0};
         bool canMoveAndFire{true};
         bool canCounterOnRangeAttacks{false};

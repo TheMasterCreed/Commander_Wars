@@ -10,7 +10,6 @@
 #include "game/terrain.h"
 #include "game/unit.h"
 #include "game/victoryrule.h"
-#include <QRegularExpression>
 #include <QScopeGuard>
 #include <algorithm>
 #include <array>
@@ -297,8 +296,8 @@ namespace Coordinator::ProdLiveInternal
                 propTileToIdx[maskIdxOf({prop.x, prop.y})] = static_cast<std::int32_t>(pi);
             if (prop.canProduce && prop.ownerId >= 0 && prop.ownerId < pCount)
                 prodSitesByOwner[static_cast<std::size_t>(prop.ownerId)].push_back(&prop);
-        siloRules = probeSiloParameters(map);
         }
+        siloRules = probeSiloParameters(map);
         for (const auto & b : knowledge.buildings())
         {
             if (map.onMap(b.x, b.y))
@@ -419,60 +418,17 @@ namespace Coordinator::ProdLiveInternal
         return it->second;
     }
 
-    // WAVE1-SHIM: wait for Wave 2 Unit::getDailyFuel accessor in game/unit.* instead of regex-scraping startOfTurn.
-    qint32 LiveBoardFactCache::queryUnitDailyFuel(Player & ownerPlayer, const QString & unitId, bool isStealthed)
+    std::optional<qint32> LiveBoardFactCache::queryUnitDailyFuel(Player & ownerPlayer, const QString & unitId, bool isStealthed)
     {
-        const int pid = ownerPlayer.getPlayerID();
-        const std::tuple<int, QString, bool> key{pid, unitId, isStealthed};
-        if (const auto it = dailyFuelCache.find(key); it != dailyFuelCache.end())
-            return it->second;
-
-        Unit & probe = getDetachedProbe(ownerPlayer, unitId);
-        const qint32 maxFuel = probe.getMaxFuel();
-        qint32 dailyBurn = 0;
-        if (maxFuel > 0)
+        const auto key = std::tuple{ownerPlayer.getPlayerID(), unitId, isStealthed};
+        const auto [it, inserted] = dailyFuelCache.try_emplace(key);
+        if (inserted)
         {
-            const std::pair<int, QString> scriptKey{pid, unitId};
-            auto sIt = unitFuelScriptCache.find(scriptKey);
-            if (sIt == unitFuelScriptCache.end())
-            {
-                qint32 baseRaw = 0;
-                qint32 stealthExtra = 0;
-                if (Interpreter * pInterp = Interpreter::getInstance(); pInterp != nullptr && !unitId.isEmpty())
-                {
-                    const QJSValue srcVal = pInterp->evaluate(
-                        QStringLiteral("(typeof %1 !== 'undefined' && typeof %1.startOfTurn === 'function') ? %1.startOfTurn.toString() : ''")
-                            .arg(unitId));
-                    if (srcVal.isString())
-                    {
-                        const QString src = srcVal.toString();
-                        static const QRegularExpression kFuelModRe(
-                            QStringLiteral(R"(getFuelCostModifier\s*\([^,]+,\s*(\d+))"));
-                        static const QRegularExpression kFuelInitRe(
-                            QStringLiteral(R"(var\s+fuelCosts\s*=\s*(\d+))"));
-                        static const QRegularExpression kHiddenAddRe(
-                            QStringLiteral(R"(getHidden\s*\(\s*\)[^{]*\{[^}]*fuelCosts\s*\+=\s*(\d+))"));
-                        if (const QRegularExpressionMatch mInit = kFuelInitRe.match(src); mInit.hasMatch())
-                            baseRaw = std::max<qint32>(0, mInit.captured(1).toInt());
-                        else if (const QRegularExpressionMatch mMod = kFuelModRe.match(src); mMod.hasMatch())
-                            baseRaw = std::max<qint32>(0, mMod.captured(1).toInt());
-                        if (const QRegularExpressionMatch mHid = kHiddenAddRe.match(src); mHid.hasMatch())
-                            stealthExtra = std::max<qint32>(0, mHid.captured(1).toInt());
-                    }
-                }
-                sIt = unitFuelScriptCache.emplace(scriptKey, std::pair{baseRaw, stealthExtra}).first;
-            }
-            const qint32 baseRaw = sIt->second.first;
-            const qint32 stealthExtra = isStealthed ? sIt->second.second : 0;
-            if (baseRaw > 0 || stealthExtra > 0)
-            {
-                const qint32 rawSum = baseRaw + stealthExtra;
-                const qint32 mod = probe.getFuelCostModifier(QPoint(-1, -1), rawSum);
-                dailyBurn = std::max<qint32>(0, rawSum + mod);
-            }
+            Unit & probe = getDetachedProbe(ownerPlayer, unitId);
+            it->second = probe.getMaxFuel() > 0
+                ? probe.quoteDawnFuelUpkeep(QPoint(INVALID_TILE.x, INVALID_TILE.y), isStealthed) : std::optional<qint32>{0};
         }
-        dailyFuelCache.emplace(key, dailyBurn);
-        return dailyBurn;
+        return it->second;
     }
 
     bool LiveBoardFactCache::queryCanCounterOnRangeAttacks(Player & ownerPlayer, Unit & probe)
@@ -1132,17 +1088,17 @@ namespace Coordinator::ProdLiveInternal
             }
             if (pU->getMaxFuel() <= 0 || !ctx.map.onMap(uTile.x, uTile.y))
                 continue;
-            const qint32 baseDaily = ctx.queryUnitDailyFuel(ownerPlayer, uId, pU->getHidden());
-            if (baseDaily <= 0)
+            const auto baseDaily = pU->quoteDawnFuelUpkeep(QPoint(uTile.x, uTile.y), pU->getHidden());
+            if (!baseDaily || *baseDaily <= 0)
                 continue;
             const qint32 curFuel = std::max<qint32>(0, pU->getFuel());
-            const std::int32_t crashDay = curFuel / baseDaily + 1;
+            const auto crashDay = static_cast<std::int64_t>(curFuel) / *baseDaily + 1;
             if (crashDay > horizon)
                 continue;
             const MilliFunds uCost = ctx.queryPlayerUnitCost(ownerPlayer, uId, QPoint(uTile.x, uTile.y), *pU);
             const MilliFunds liveCap = static_cast<MilliFunds>(std::llround(
                 static_cast<double>(uCost) * (std::max(0.0, static_cast<double>(pU->getHp())) / UNIFIED_PROD_FULL_HP)));
-            cands.push_back({pU, uTile, uId, curFuel, baseDaily, crashDay, liveCap});
+            cands.push_back({pU, uTile, uId, curFuel, *baseDaily, static_cast<std::int32_t>(crashDay), liveCap});
         }
         if (cands.empty())
             return;
@@ -1178,10 +1134,10 @@ namespace Coordinator::ProdLiveInternal
                     continue;
                 if (!pB->canRepair(c.unit, true) || !c.unit->canBeRepaired(QPoint(bTile.x, bTile.y)))
                     continue;
-                const qint32 moveFuel = std::max<qint32>(0, dist + c.unit->getMovementFuelCostModifier(dist));
+                const auto moveFuel = std::max<std::int64_t>(0, static_cast<std::int64_t>(dist) + c.unit->getMovementFuelCostModifier(dist));
                 const std::int32_t upkeepTurns = c.unit->getHasMoved()
                     ? moveTurns : std::max<std::int32_t>(0, moveTurns - 1);
-                if (c.fuel >= moveFuel + upkeepTurns * c.baseDaily)
+                if (c.fuel >= moveFuel + static_cast<std::int64_t>(upkeepTurns) * c.baseDaily)
                 {
                     rescued = true;
                     break;
@@ -1203,10 +1159,10 @@ namespace Coordinator::ProdLiveInternal
                 const std::int32_t moveTurns = ctx.liveMoveTurnsBetween(uCanon, c.tile, mp, carTile, &uFwd);
                 if (moveTurns >= UNIFIED_PROD_UNREACHABLE_TURNS)
                     continue;
-                const qint32 moveFuel = std::max<qint32>(0, dist + c.unit->getMovementFuelCostModifier(dist));
+                const auto moveFuel = std::max<std::int64_t>(0, static_cast<std::int64_t>(dist) + c.unit->getMovementFuelCostModifier(dist));
                 const std::int32_t upkeepTurns = c.unit->getHasMoved()
                     ? moveTurns : std::max<std::int32_t>(0, moveTurns - 1);
-                if (c.fuel >= moveFuel + upkeepTurns * c.baseDaily)
+                if (c.fuel >= moveFuel + static_cast<std::int64_t>(upkeepTurns) * c.baseDaily)
                 {
                     --carSlot.remFreeSlots;
                     rescued = true;

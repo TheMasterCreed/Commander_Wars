@@ -1,7 +1,6 @@
 #include "ai/coordinator/combatterrainbuilder.h"
 
 #include <QJSValue>
-#include <QScopeGuard>
 #include <QSet>
 
 #include <algorithm>
@@ -27,6 +26,7 @@
 #include "coreengine/settings.h"
 #include "game/building.h"
 #include "game/gameaction.h"
+#include "game/gameanimation/gameanimationfactory.h"
 #include "game/gamemap.h"
 #include "game/gamerules.h"
 #include "game/player.h"
@@ -39,7 +39,6 @@ namespace Coordinator
 {
     namespace
     {
-        constexpr qint32 OFF_MAP_PROBE_COORD = -10;
         constexpr QLatin1String SUPPORT_ACTION_PREFIX("ACTION_SUPPORT");
 
         MilliFunds sumNestedCargoCapital(const Unit * u)
@@ -647,41 +646,6 @@ namespace Coordinator
         return rules;
     }
 
-    DailyFuelUpkeep probeUnitDailyFuelUpkeep(GameMap & map, Player & owner, const QString & unitId, bool canStealth)
-    {
-        DailyFuelUpkeep out;
-        if (unitId.isEmpty() || map.getMapWidth() <= 0 || map.getMapHeight() <= 0)
-            return out;
-        Terrain * pSample = map.getTerrain(0, 0);
-        if (pSample == nullptr)
-            return out;
-        spTerrain scratchTerrain = Terrain::createTerrain(
-            pSample->getID(), OFF_MAP_PROBE_COORD, OFF_MAP_PROBE_COORD, QString(), &map);
-        if (scratchTerrain.get() == nullptr)
-            return out;
-        spUnit probe = MemoryManagement::create<Unit>(unitId, &owner, false, &map);
-        if (probe.get() == nullptr)
-            return out;
-        const qint32 maxFuel = probe->getMaxFuel();
-        if (maxFuel <= 0)
-            return out;
-        probe->setTerrain(scratchTerrain.get());
-        const auto detachGuard = qScopeGuard([&]() { probe->setTerrain(nullptr); });
-        probe->setHidden(false);
-        probe->setFuel(maxFuel);
-        probe->startOfTurn();
-        out.baseDaily = std::max<std::int32_t>(0, maxFuel - probe->getFuel());
-        if (canStealth)
-        {
-            probe->setHidden(true);
-            probe->setFuel(maxFuel);
-            probe->startOfTurn();
-            const std::int32_t hiddenDaily = std::max<std::int32_t>(0, maxFuel - probe->getFuel());
-            out.stealthExtra = std::max<std::int32_t>(0, hiddenDaily - out.baseDaily);
-        }
-        return out;
-    }
-
     std::shared_ptr<CombatTerrain> buildCombatTerrain(
         GameMap & map,
         const BattlefieldKnowledge & knowledge,
@@ -699,7 +663,6 @@ namespace Coordinator
         terrain->transporterRefresh =
             map.getGameRules() == nullptr || map.getGameRules()->getTransporterRefresh();
         std::vector<Unit *> liveUnits(knowledge.units().size(), nullptr);
-        std::map<std::tuple<qint32, QString, bool>, DailyFuelUpkeep> fuelUpkeepCache;
         for (std::size_t ki = 0; ki < knowledge.units().size(); ++ki)
         {
             const KnownUnit & unit = knowledge.units()[ki];
@@ -748,20 +711,15 @@ namespace Coordinator
                     pawn.canStealth = supportActions.contains(QLatin1String(CoreAI::ACTION_STEALTH));
                     if (pawn.maxFuel > 0)
                     {
-                        const auto fKey = std::tuple{unit.ownerId, unit.unitId, pawn.canStealth};
-                        auto fIt = fuelUpkeepCache.find(fKey);
-                        if (fIt == fuelUpkeepCache.end())
+                        const QPoint position{unit.x, unit.y};
+                        const bool hidden = live->getHidden();
+                        pawn.dailyFuelCost = live->quoteDawnFuelUpkeep(position, hidden);
+                        if (hidden && pawn.canStealth && pawn.dailyFuelCost)
                         {
-                            Player * owner = live->getOwner();
-                            Player * pUnitOwner = owner != nullptr ? owner : pObserver;
-                            const DailyFuelUpkeep probed = pUnitOwner != nullptr
-                                ? probeUnitDailyFuelUpkeep(map, *pUnitOwner, unit.unitId, pawn.canStealth)
-                                : DailyFuelUpkeep{};
-                            fIt = fuelUpkeepCache.emplace(fKey, probed).first;
+                            const auto surfaced = live->quoteDawnFuelUpkeep(position, false);
+                            pawn.stealthFuelExtra = surfaced
+                                ? std::optional{std::max(0, *pawn.dailyFuelCost - *surfaced)} : std::nullopt;
                         }
-                        pawn.stealthFuelExtra = fIt->second.stealthExtra;
-                        pawn.dailyFuelCost = std::max<std::int32_t>(
-                            0, fIt->second.baseDaily + (pawn.isStealthed ? fIt->second.stealthExtra : 0));
                     }
                     pawn.loadedCargoCost = hideEnemyCargo ? 0 : sumNestedCargoCapital(live);
                     pawn.ammoByWeapon = {live->getMaxAmmo1() < 0 ? -1 : live->getAmmo1(),

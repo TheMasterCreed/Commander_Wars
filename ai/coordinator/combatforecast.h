@@ -62,10 +62,10 @@ namespace Coordinator
         std::int32_t unitType{0};
         std::int32_t fuel{-1};
         std::int32_t maxFuel{-1};
-        std::int32_t dailyFuelCost{0};
+        std::optional<std::int32_t> dailyFuelCost{0};
         bool isStealthed{false};
         bool canStealth{false};
-        std::int32_t stealthFuelExtra{0};
+        std::optional<std::int32_t> stealthFuelExtra{0};
         std::int32_t loadingPlace{0};
         std::int32_t loadedUnitCount{0};
         MilliFunds loadedCargoCost{0};
