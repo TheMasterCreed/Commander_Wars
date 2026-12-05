@@ -611,7 +611,6 @@ namespace Coordinator
             InitFastCache,
             InitStaticCache,
             CombatCallbacks,
-            OwnFireWarm,
             CombatTableFinish,
             ProductionWarm,
             PathCachePublish,
@@ -729,7 +728,7 @@ namespace Coordinator
             static constexpr std::array phases{
                 std::pair{Phase::Construct, "ctor_body_inclusive"},
                 std::pair{Phase::InitFastCache, "ctor_fast_cache"}, std::pair{Phase::InitStaticCache, "ctor_static_cache"},
-                std::pair{Phase::CombatCallbacks, "warm_callbacks"}, std::pair{Phase::OwnFireWarm, "warm_own_fire"},
+                std::pair{Phase::CombatCallbacks, "warm_callbacks"},
                 std::pair{Phase::CombatTableFinish, "warm_combat_finish"}, std::pair{Phase::ProductionWarm, "warm_production"},
                 std::pair{Phase::PathCachePublish, "warm_path_publish"}, std::pair{Phase::ReplacementPaths, "warm_replacement_paths"},
                 std::pair{Phase::WorkerConstruct, "clone_setup"},
@@ -1628,17 +1627,6 @@ namespace Coordinator
         double targetHp, std::array<int, 2> targetAmmo, OwnFireReport & out) const
     {
         const OwnFireCacheKey key = makeOwnFireKey(a, from, b, actorHp, targetHp, targetAmmo);
-        if (!prewarmedOwnFire.empty())
-        {
-            const auto it = std::lower_bound(
-                prewarmedOwnFire.begin(), prewarmedOwnFire.end(), key,
-                [](const auto & entry, const OwnFireCacheKey & k) { return entry.first < k; });
-            if (it != prewarmedOwnFire.end() && it->first == key)
-            {
-                out = it->second;
-                return true;
-            }
-        }
         std::shared_lock<std::shared_mutex> lock(ownFireMutex);
         if (const auto it = ownFireCache.find(key); it != ownFireCache.end())
         {
@@ -1857,148 +1845,6 @@ namespace Coordinator
                 }
             }
         }
-        profile.next(EvaluationProfile::Phase::OwnFireWarm);
-        if (m_local.ownFire)
-        {
-            struct PostShot1State
-            {
-                int shooterSlot{-1};
-                double targetHpAfter{0.0};
-                std::array<int, 2> targetAmmoAfter{0, 0};
-            };
-            struct SecondShooterSite
-            {
-                int slot{-1};
-                int bundleUnitId{NO_UNIT};
-                TilePoint dest{INVALID_TILE};
-                double actorRealHp{0.0};
-            };
-            std::unordered_map<std::int32_t, std::vector<PostShot1State>> statesByTarget;
-            std::unordered_map<std::int32_t, std::vector<SecondShooterSite>> sitesByTarget;
-            for (const auto & member : m_problem.actors())
-            {
-                for (const auto & cand : member.candidates)
-                {
-                    if (!cand.plannable || !cand.source.replyFacts ||
-                        cand.source.bundle.components.size() != 1)
-                    {
-                        continue;
-                    }
-                    const auto & comp = cand.source.bundle.components.front();
-                    if (comp.kind != ComponentKind::Fire)
-                        continue;
-                    const FireFacts & fire = comp.fire;
-                    if (isTerrainTargetId(fire.targetUnitId) || !std::isfinite(fire.targetRealHp) ||
-                        fire.targetRealHp <= 0.0)
-                    {
-                        continue;
-                    }
-                    const double hpAfter = engineHpAfterReply(
-                        fire.targetRealHp, engineShotDamage(fire.isolated.damage));
-                    if (hpAfter > 0.0)
-                    {
-                        std::array<int, 2> ammoAfter = fire.targetAmmo;
-                        if (fire.isolated.counter >= 0.0 && fire.isolated.counterWeapon >= 0 &&
-                            fire.isolated.counterWeapon < 2 && ammoAfter[fire.isolated.counterWeapon] > 0)
-                        {
-                            --ammoAfter[fire.isolated.counterWeapon];
-                        }
-                        auto & stVec = statesByTarget[fire.targetUnitId];
-                        const bool dupSt = std::ranges::any_of(stVec, [&](const PostShot1State & s) {
-                            return s.shooterSlot == member.canonicalSlot &&
-                                   std::bit_cast<std::uint64_t>(s.targetHpAfter) == std::bit_cast<std::uint64_t>(hpAfter) &&
-                                   s.targetAmmoAfter == ammoAfter;
-                        });
-                        if (!dupSt)
-                            stVec.push_back({member.canonicalSlot, hpAfter, ammoAfter});
-                    }
-                    auto & siteVec = sitesByTarget[fire.targetUnitId];
-                    const double aHp = cand.source.replyFacts->actorRealHp;
-                    const bool dupSite = std::ranges::any_of(siteVec, [&](const SecondShooterSite & s) {
-                        return s.slot == member.canonicalSlot && s.dest == cand.source.bundle.destination &&
-                               std::bit_cast<std::uint64_t>(s.actorRealHp) == std::bit_cast<std::uint64_t>(aHp);
-                    });
-                    if (!dupSite)
-                        siteVec.push_back({member.canonicalSlot, cand.source.bundle.unitId, cand.source.bundle.destination, aHp});
-                }
-            }
-            for (const auto & [tgtId, stVec] : statesByTarget)
-            {
-                const auto sIt = sitesByTarget.find(tgtId);
-                if (sIt == sitesByTarget.end())
-                    continue;
-                std::vector<int> distinctSlots;
-                for (const auto & site : sIt->second)
-                {
-                    if (std::ranges::find(distinctSlots, site.slot) == distinctSlots.end())
-                        distinctSlots.push_back(site.slot);
-                }
-                static constexpr std::size_t THIRD_SHOOTER_COUNT = 3;
-                const bool hasThirdShooter = distinctSlots.size() >= THIRD_SHOOTER_COUNT;
-                struct PostShot2State
-                {
-                    int slot1{-1};
-                    int slot2{-1};
-                    double targetHpAfter{0.0};
-                    std::array<int, 2> targetAmmoAfter{0, 0};
-                };
-                std::vector<PostShot2State> shot2States;
-                for (const auto & site : sIt->second)
-                {
-                    for (const auto & st : stVec)
-                    {
-                        if (st.shooterSlot == site.slot)
-                            continue;
-                        const auto key = PrewarmedCombatTables::makeOwnFireKey(
-                            site.bundleUnitId, site.dest, tgtId, site.actorRealHp, st.targetHpAfter, st.targetAmmoAfter);
-                        const OwnFireReport rep = m_local.ownFire(
-                            site.bundleUnitId, site.dest, tgtId, site.actorRealHp, st.targetHpAfter, st.targetAmmoAfter);
-                        tables->prewarmedOwnFire.emplace_back(key, rep);
-                        if (hasThirdShooter && rep.damage > 0.0)
-                        {
-                            const double hpAfter2 = engineHpAfterReply(st.targetHpAfter, engineShotDamage(rep.damage));
-                            if (hpAfter2 > 0.0)
-                            {
-                                std::array<int, 2> ammoAfter2 = st.targetAmmoAfter;
-                                if (rep.counter >= 0.0 && rep.counterWeapon >= 0 && rep.counterWeapon < 2 &&
-                                    ammoAfter2[rep.counterWeapon] > 0)
-                                {
-                                    --ammoAfter2[rep.counterWeapon];
-                                }
-                                const int sLo = std::min(st.shooterSlot, site.slot);
-                                const int sHi = std::max(st.shooterSlot, site.slot);
-                                const bool dup2 = std::ranges::any_of(shot2States, [&](const PostShot2State & s2) {
-                                    return s2.slot1 == sLo && s2.slot2 == sHi &&
-                                           std::bit_cast<std::uint64_t>(s2.targetHpAfter) == std::bit_cast<std::uint64_t>(hpAfter2) &&
-                                           s2.targetAmmoAfter == ammoAfter2;
-                                });
-                                if (!dup2)
-                                    shot2States.push_back({sLo, sHi, hpAfter2, ammoAfter2});
-                            }
-                        }
-                    }
-                }
-                for (const auto & site : sIt->second)
-                {
-                    for (const auto & s2 : shot2States)
-                    {
-                        if (site.slot == s2.slot1 || site.slot == s2.slot2)
-                            continue;
-                        const auto key = PrewarmedCombatTables::makeOwnFireKey(
-                            site.bundleUnitId, site.dest, tgtId, site.actorRealHp, s2.targetHpAfter, s2.targetAmmoAfter);
-                        const OwnFireReport rep = m_local.ownFire(
-                            site.bundleUnitId, site.dest, tgtId, site.actorRealHp, s2.targetHpAfter, s2.targetAmmoAfter);
-                        tables->prewarmedOwnFire.emplace_back(key, rep);
-                    }
-                }
-            }
-            std::sort(tables->prewarmedOwnFire.begin(), tables->prewarmedOwnFire.end(),
-                      [](const auto & a, const auto & b) { return a.first < b.first; });
-            tables->prewarmedOwnFire.erase(
-                std::unique(tables->prewarmedOwnFire.begin(), tables->prewarmedOwnFire.end(),
-                            [](const auto & a, const auto & b) { return a.first == b.first; }),
-                tables->prewarmedOwnFire.end());
-        }
         profile.next(EvaluationProfile::Phase::CombatTableFinish);
         if (m_fast)
         {
@@ -2027,15 +1873,15 @@ namespace Coordinator
         if (m_local.ownFire && m_prewarmed)
         {
             auto rawOwnFire = m_local.ownFire;
-            const auto prewarmedOwnFire = m_prewarmed;
-            m_local.ownFire = [rawOwnFire = std::move(rawOwnFire), prewarmedOwnFire](
+            const auto combatTables = m_prewarmed;
+            m_local.ownFire = [rawOwnFire = std::move(rawOwnFire), combatTables](
                                   int a, TilePoint from, int b, double actorHp,
                                   double targetHp, std::array<int, 2> targetAmmo) -> OwnFireReport {
                 OwnFireReport cached{};
-                if (prewarmedOwnFire->tryOwnFire(a, from, b, actorHp, targetHp, targetAmmo, cached))
+                if (combatTables->tryOwnFire(a, from, b, actorHp, targetHp, targetAmmo, cached))
                     return cached;
                 const OwnFireReport computed = rawOwnFire(a, from, b, actorHp, targetHp, targetAmmo);
-                prewarmedOwnFire->storeOwnFire(a, from, b, actorHp, targetHp, targetAmmo, computed);
+                combatTables->storeOwnFire(a, from, b, actorHp, targetHp, targetAmmo, computed);
                 return computed;
             };
         }

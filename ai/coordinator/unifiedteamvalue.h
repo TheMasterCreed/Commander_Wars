@@ -1232,7 +1232,6 @@ namespace Coordinator
             std::vector<std::uint8_t> weaponIndirectValid;
             std::vector<std::array<double, 2>> weaponSlotsIndirect;
             std::vector<std::uint8_t> weaponSlotsIndirectValid;
-            std::vector<std::pair<OwnFireCacheKey, OwnFireReport>> prewarmedOwnFire;
             mutable std::shared_mutex ownFireMutex;
             mutable std::unordered_map<OwnFireCacheKey, OwnFireReport, OwnFireCacheKeyHash> ownFireCache;
 
