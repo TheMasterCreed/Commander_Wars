@@ -4,6 +4,7 @@
 #include "ai/coordinator/masterreplyactions.h"
 #include "ai/coordinator/propertystockbuilder.h"
 #include "ai/coordinator/replyprediction.h"
+#include "ai/coordinator/unifiedspecialactions.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1829,8 +1830,8 @@ namespace Coordinator
                 pComp->service.missileTargetTile != INVALID_TILE)
             {
                 const TilePoint mt = pComp->service.missileTargetTile;
-                const int blastRadius = pComp->service.missileRadius > 0
-                    ? pComp->service.missileRadius : SILO_MISSILE_RADIUS;
+                const int blastRadius = pComp->service.missileRadius >= 0
+                    ? pComp->service.missileRadius : UNIFIED_SILO_BLAST_RADIUS;
                 for (const MasterActor & pAct : problem.m_actors)
                 {
                     const std::int32_t pActionIndex = result.actionIndices[static_cast<std::size_t>(pAct.canonicalSlot)];

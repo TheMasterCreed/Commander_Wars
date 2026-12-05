@@ -17,6 +17,7 @@
 #include <array>
 #include <QString>
 #include "ai/coordinator/replyprediction.h"
+#include "ai/coordinator/unifiedspecialactions.h"
 
 namespace Coordinator
 {
@@ -243,6 +244,8 @@ namespace Coordinator
         bool terrainAwareFiringTile{false};
         bool transporterRefresh{true};
         bool specialDestruction{false};
+        SiloRuleParameters siloRules;
+        std::vector<MilliFunds> siloCargoCapital;
         int maxFerryHorizon{0};
         // Non-bridge / valid load-unload terrain mask per unit (optional, empty means all enterable tiles allowed).
         std::map<int, std::vector<std::uint8_t>> transportLoadTerrainMask;

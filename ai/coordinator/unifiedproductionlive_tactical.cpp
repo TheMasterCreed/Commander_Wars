@@ -19,7 +19,7 @@ namespace Coordinator::ProdLiveInternal
         MilliFunds computeSideProjectedSiloLoss(
             const std::vector<MilliFunds> & curve, std::size_t liveCnt,
             std::size_t siteCnt, std::int32_t reachTurn, std::int32_t horizon,
-            std::int32_t blastTiles, double dmgFrac)
+            double blastTiles, double dmgFrac)
         {
             if (curve.empty() || reachTurn >= horizon)
                 return 0;
@@ -31,7 +31,7 @@ namespace Coordinator::ProdLiveInternal
             const double projUnits = std::max(
                 1.0, static_cast<double>(liveCnt) +
                     static_cast<double>(tIdx) * static_cast<double>(std::max<std::size_t>(1, siteCnt)));
-            const double clusterShare = std::min(1.0, static_cast<double>(blastTiles) / projUnits);
+            const double clusterShare = std::min(1.0, blastTiles / projUnits);
             return static_cast<MilliFunds>(std::llround(static_cast<double>(capAtT) * dmgFrac * clusterShare));
         }
 
@@ -40,11 +40,12 @@ namespace Coordinator::ProdLiveInternal
             std::size_t ownLiveCnt, std::size_t enemyLiveCnt,
             std::size_t ownSiteCnt, std::size_t enemySiteCnt,
             std::int32_t ownReach, std::int32_t enemyReach,
-            std::int32_t horizon, MilliFunds liveOffSwing, MilliFunds liveDefSwing)
+            std::int32_t horizon, MilliFunds liveOffSwing, MilliFunds liveDefSwing,
+            SiloRuleParameters rules, std::size_t mapCells)
         {
-            const std::int32_t blastTiles =
-                1 + 2 * UNIFIED_SILO_BLAST_RADIUS * (UNIFIED_SILO_BLAST_RADIUS + 1);
-            const double dmgFrac = static_cast<double>(UNIFIED_SILO_DAMAGE_STEPS) / UNIFIED_PROD_FULL_HP;
+            const auto radius = static_cast<double>(rules.blastRadius);
+            const double blastTiles = std::min(static_cast<double>(mapCells), 1.0 + 2.0 * radius * (radius + 1.0));
+            const double dmgFrac = std::min(1.0, static_cast<double>(rules.damageSteps) / UNIFIED_PROD_FULL_HP);
             const MilliFunds offSwing = ownReach < horizon
                 ? std::max(liveOffSwing, computeSideProjectedSiloLoss(
                                              enemyCurve, enemyLiveCnt, enemySiteCnt, ownReach, horizon, blastTiles, dmgFrac))
@@ -1425,14 +1426,8 @@ namespace Coordinator::ProdLiveInternal
     {
         if (ctx.unfiredSiloTiles.empty())
             return 0;
-        struct LiveSiloUnit
-        {
-            TilePoint tile{INVALID_TILE};
-            MilliFunds cost{0};
-            double hp{UNIFIED_PROD_FULL_HP};
-            bool isEnemyToViewer{false};
-        };
-        std::vector<LiveSiloUnit> units;
+        const bool specialDestruction = ctx.pRules != nullptr && ctx.pRules->getSpecialDestruction();
+        std::vector<SpecialActionUnit> units;
         units.reserve(ownUnits.size() + mainInput.enemies.size());
         for (std::size_t i = 0; i < ownUnits.size() && i < ownKis.size(); ++i)
         {
@@ -1446,34 +1441,24 @@ namespace Coordinator::ProdLiveInternal
                                      ctx.liveUnitCostByKi[static_cast<std::size_t>(ki)] >= 0)
                 ? ctx.liveUnitCostByKi[static_cast<std::size_t>(ki)]
                 : ctx.queryPlayerUnitCost(unitOwner, fk.unitId, {fk.x, fk.y}, *pFu);
-            units.push_back({{fk.x, fk.y}, cost, std::max(0.0, static_cast<double>(pFu->getHp())), forEnemyView});
+            units.push_back({.tile = {fk.x, fk.y}, .replacementCost = cost,
+                .hpSteps = pFu->getHpRounded(), .isEnemy = forEnemyView, .realHp = pFu->getHp(),
+                .loadedCargoCapital = specialDestruction ? visibleLoadedCargoCapital(pFu, &ctx.mainPlayer) : 0});
         }
         for (const auto & eu : mainInput.enemies)
         {
-            if (eu.hp <= 0.0 || eu.tile == INVALID_TILE || eu.replacementCost <= 0)
+            if (eu.hp <= 0.0 || eu.tile == INVALID_TILE || eu.replacementCost < 0)
                 continue;
-            units.push_back({eu.tile, eu.replacementCost, eu.hp, !forEnemyView});
+            Unit * live = nullptr;
+            if (specialDestruction && eu.knowledgeUnitIndex >= 0)
+                if (auto * tile = ctx.map.getTerrain(eu.tile.x, eu.tile.y))
+                    live = tile->getUnit();
+            units.push_back({.tile = eu.tile, .replacementCost = eu.replacementCost,
+                .hpSteps = static_cast<std::int32_t>(std::ceil(eu.hp)), .isEnemy = !forEnemyView, .realHp = eu.hp,
+                .loadedCargoCapital = visibleLoadedCargoCapital(live, &ctx.mainPlayer)});
         }
-        MilliFunds bestSwing = 0;
-        for (const auto & cu : units)
-        {
-            if (!cu.isEnemyToViewer)
-                continue;
-            MilliFunds swing = 0;
-            for (const auto & up : units)
-            {
-                if (manhattanDistance(up.tile, cu.tile) > UNIFIED_SILO_BLAST_RADIUS)
-                    continue;
-                const double hpAfter = std::max(
-                    UNIFIED_NONLETHAL_MIN_REAL_HP,
-                    up.hp - static_cast<double>(UNIFIED_SILO_DAMAGE_STEPS));
-                const double lostFrac = std::max(0.0, up.hp - hpAfter) / UNIFIED_PROD_FULL_HP;
-                const MilliFunds loss = static_cast<MilliFunds>(std::llround(static_cast<double>(up.cost) * lostFrac));
-                swing += up.isEnemyToViewer ? loss : -loss;
-            }
-            bestSwing = std::max(bestSwing, swing);
-        }
-        return bestSwing;
+        return evaluateBestSiloStrike(ctx.width, ctx.height, INVALID_TILE, INVALID_TILE, 0, 0, units,
+            specialDestruction, ctx.siloRules.damageSteps, ctx.siloRules.blastRadius).netValue;
     }
 
     void reserveEnemyConnectedGroundSites(LiveBoardFactCache & ctx, SideUnitRoster & roster)
@@ -2269,7 +2254,7 @@ namespace Coordinator::ProdLiveInternal
                             roster.ownLiveUnits.size(), roster.hostileLiveUnits.size(),
                             ownProdSiteCnt, totalEnemyProdSiteCnt,
                             minOwnEff, cp.enemyCapperTurn, horizon,
-                            liveSiloSwingOwn, liveSiloSwingEnemy);
+                            liveSiloSwingOwn, liveSiloSwingEnemy, ctx.siloRules, ctx.liveMapCells);
                     }
                     if (minOwnEff >= horizon)
                         cp.blocked = true;

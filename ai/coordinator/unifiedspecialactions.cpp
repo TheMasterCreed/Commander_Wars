@@ -120,7 +120,7 @@ namespace Coordinator
                                          double realHpBefore,
                                          MilliFunds loadedCargoCapital)
     {
-        if (replacementCost <= 0 || hpStepsBefore <= 0 || damageSteps <= 0)
+        if (replacementCost < 0 || hpStepsBefore <= 0 || damageSteps <= 0)
         {
             return 0;
         }

@@ -30,6 +30,7 @@
 #include "game/unit.h"
 #include "game/unitpathfindingsystem.h"
 #include "game/victoryrule.h"
+#include "ai/coordinator/unifiedspecialactions.h"
 
 #include "gameinput/markedfielddata.h"
 
@@ -45,17 +46,6 @@ namespace
     constexpr qint32 NODE_COST_BOUND_MARGIN = 1;
     // GameAction::canBePerformed asks whether the action targets an empty field.
     constexpr bool EMPTY_FIELD_ACTION = false;
-
-    constexpr Coordinator::MilliFunds computeMissileCapitalLoss(std::int32_t hpSteps,
-                                                                Coordinator::MilliFunds unitCost,
-                                                                bool specialDestruction)
-    {
-        const std::int32_t minRemaining = specialDestruction ? 0 : 1;
-        const std::int32_t hpAfter = std::max<std::int32_t>(
-            minRemaining, hpSteps - Coordinator::SILO_MISSILE_DAMAGE_STEPS);
-        const std::int32_t stepsLost = std::max<std::int32_t>(0, hpSteps - hpAfter);
-        return (unitCost * stepsLost) / Coordinator::UNIT_HP_STEPS;
-    }
 
     bool queryActionTerrainFlag(std::map<std::pair<QString, QString>, bool> & cache,
                                 const QString & unitId, Unit* pUnit, Terrain* pTerrain,
@@ -1828,104 +1818,71 @@ namespace
         }
         const bool specialDestruction =
             m_context.map.getGameRules() != nullptr && m_context.map.getGameRules()->getSpecialDestruction();
-        struct BlastUnit
+        if (!m_pCache->siloRules)
+            m_pCache->siloRules = Coordinator::probeSiloParameters(m_context.map);
+        const auto & rules = *m_pCache->siloRules;
+        if (rules.damageSteps == 0)
+            return;
+        const auto radius = rules.blastRadius;
+        if (!m_pCache->missileCenterLosses)
         {
-            TilePoint tile{Coordinator::INVALID_TILE};
-            bool enemy{false};
-            Coordinator::MilliFunds loss{0};
-        };
-        std::vector<BlastUnit> visibleUnits;
-        std::set<std::pair<std::int32_t, std::int32_t>> candidateCenters;
-        const auto & kUnits = m_context.knowledge.units();
-        for (std::size_t ki = 0; ki < kUnits.size(); ++ki)
-        {
-            const auto & ku = kUnits[ki];
-            if (static_cast<std::int32_t>(ki) == actor.unitIndex ||
-                ku.carrier != Coordinator::KnownUnit::NO_CARRIER || ku.hpRounded <= 0)
+            auto & losses = m_pCache->missileCenterLosses.emplace();
+            const auto & kUnits = m_context.knowledge.units();
+            for (const auto side : {Coordinator::Relation::Enemy, Coordinator::Relation::Own})
             {
-                continue;
-            }
-            const Coordinator::Relation rel = m_context.knowledge.relation(ku.ownerId);
-            if (rel != Coordinator::Relation::Own && rel != Coordinator::Relation::Enemy)
-            {
-                continue;
-            }
-            Unit* pU = liveUnit(static_cast<std::int32_t>(ki));
-            if (pU == nullptr)
-            {
-                continue;
-            }
-            const Coordinator::MilliFunds loss =
-                computeMissileCapitalLoss(ku.hpRounded, replacementCost(static_cast<std::int32_t>(ki), *pU),
-                                          specialDestruction);
-            if (loss <= 0)
-            {
-                continue;
-            }
-            const bool isEnemy = (rel == Coordinator::Relation::Enemy);
-            visibleUnits.push_back(BlastUnit{TilePoint{ku.x, ku.y}, isEnemy, loss});
-            if (isEnemy)
-            {
-                for (std::int32_t dy = -Coordinator::SILO_MISSILE_RADIUS; dy <= Coordinator::SILO_MISSILE_RADIUS; ++dy)
+                if (side == Coordinator::Relation::Own && losses.empty())
+                    break;
+                for (std::size_t ki = 0; ki < kUnits.size(); ++ki)
                 {
-                    const std::int32_t rem = Coordinator::SILO_MISSILE_RADIUS - std::abs(dy);
-                    for (std::int32_t dx = -rem; dx <= rem; ++dx)
+                    const auto & ku = kUnits[ki];
+                    if (ku.carrier != Coordinator::KnownUnit::NO_CARRIER || ku.hpRounded <= 0)
                     {
-                        const std::int32_t cx = ku.x + dx;
-                        const std::int32_t cy = ku.y + dy;
-                        if (m_context.map.onMap(cx, cy))
+                        continue;
+                    }
+                    const Coordinator::Relation rel = m_context.knowledge.relation(ku.ownerId);
+                    if (rel != side)
+                    {
+                        continue;
+                    }
+                    Unit* pU = liveUnit(static_cast<std::int32_t>(ki));
+                    if (pU == nullptr)
+                    {
+                        continue;
+                    }
+                    const Coordinator::MilliFunds loss =
+                        Coordinator::specialDamageCapitalDelta(replacementCost(static_cast<std::int32_t>(ki), *pU),
+                            ku.hpRounded, rules.damageSteps, specialDestruction, pU->getHp(),
+                            specialDestruction ? Coordinator::visibleLoadedCargoCapital(pU, &m_context.player) : 0);
+                    if (loss <= 0)
+                    {
+                        continue;
+                    }
+                    for (std::int32_t dy = std::max(-radius, -ku.y);
+                         dy <= std::min(radius, m_context.map.getMapHeight() - 1 - ku.y); ++dy)
+                    {
+                        const std::int32_t rem = radius - std::abs(dy);
+                        for (std::int32_t dx = std::max(-rem, -ku.x);
+                             dx <= std::min(rem, m_context.map.getMapWidth() - 1 - ku.x); ++dx)
                         {
-                            candidateCenters.emplace(cy, cx);
+                            const auto coord = std::pair{ku.y + dy, ku.x + dx};
+                            if (side == Coordinator::Relation::Enemy)
+                                losses[coord].enemy += loss;
+                            else if (const auto center = losses.find(coord); center != losses.end())
+                                center->second.friendly += loss;
                         }
                     }
                 }
             }
         }
-        if (candidateCenters.empty())
-        {
+        const auto & losses = *m_pCache->missileCenterLosses;
+        if (losses.empty())
             return;
-        }
-        struct CenterEval
-        {
-            TilePoint tile{Coordinator::INVALID_TILE};
-            Coordinator::MilliFunds enemyLoss{0};
-            Coordinator::MilliFunds otherFriendlyLoss{0};
-        };
-        std::vector<CenterEval> centerEvals;
-        centerEvals.reserve(candidateCenters.size());
-        for (const auto & [cy, cx] : candidateCenters)
-        {
-            Coordinator::MilliFunds enemyLoss = 0;
-            Coordinator::MilliFunds otherFriendlyLoss = 0;
-            const TilePoint c{cx, cy};
-            for (const BlastUnit & u : visibleUnits)
-            {
-                if (Coordinator::manhattanDistance(u.tile, c) <= Coordinator::SILO_MISSILE_RADIUS)
-                {
-                    if (u.enemy)
-                    {
-                        enemyLoss += u.loss;
-                    }
-                    else
-                    {
-                        otherFriendlyLoss += u.loss;
-                    }
-                }
-            }
-            if (enemyLoss > 0)
-            {
-                centerEvals.push_back(CenterEval{c, enemyLoss, otherFriendlyLoss});
-            }
-        }
-        if (centerEvals.empty())
-        {
-            return;
-        }
         const Coordinator::MilliFunds actorSelfLoss =
-            computeMissileCapitalLoss(actor.hpSteps, replacementCost(actor.unitIndex, *actor.pUnit),
-                                      specialDestruction);
+            Coordinator::specialDamageCapitalDelta(replacementCost(actor.unitIndex, *actor.pUnit),
+                actor.hpSteps, rules.damageSteps, specialDestruction, actor.pUnit->getHp(),
+                specialDestruction ? Coordinator::visibleLoadedCargoCapital(actor.pUnit, &m_context.player) : 0);
         std::vector<MissileCenterScore> positiveTargets;
-        positiveTargets.reserve(centerEvals.size());
+        positiveTargets.reserve(losses.size());
         for (const MoveOption* pOpt : siloOptions)
         {
             if (!isFollow && !checkUnitActionLegalAt(m_context.map, m_context.player, actor.tile, missileActionId,
@@ -1934,17 +1891,16 @@ namespace
                 continue;
             }
             positiveTargets.clear();
-            for (const CenterEval & ce : centerEvals)
+            for (const auto & [coordinate, loss] : losses)
             {
-                const Coordinator::MilliFunds selfLoss =
-                    Coordinator::manhattanDistance(pOpt->destination, ce.tile) <= Coordinator::SILO_MISSILE_RADIUS
-                        ? actorSelfLoss
-                        : 0;
-                const Coordinator::MilliFunds net = ce.enemyLoss - (ce.otherFriendlyLoss + selfLoss);
+                if (loss.enemy <= 0)
+                    continue;
+                const TilePoint center{coordinate.second, coordinate.first};
+                const auto originLoss = Coordinator::manhattanDistance(actor.tile, center) <= radius ? actorSelfLoss : 0;
+                const auto destinationLoss = Coordinator::manhattanDistance(pOpt->destination, center) <= radius ? actorSelfLoss : 0;
+                const auto net = loss.enemy - loss.friendly + originLoss - destinationLoss;
                 if (net > 0)
-                {
-                    positiveTargets.push_back(MissileCenterScore{ce.tile, net, ce.enemyLoss});
-                }
+                    positiveTargets.push_back(MissileCenterScore{center, net, loss.enemy});
             }
             std::sort(positiveTargets.begin(), positiveTargets.end(), compareMissileCenterScore);
             for (const MissileCenterScore & target : positiveTargets)
@@ -1952,7 +1908,7 @@ namespace
                 const Coordinator::ServiceFacts facts{
                     .serviceKind = Coordinator::ServiceActionKind::Missile,
                     .missileTargetTile = target.tile,
-                    .missileRadius = Coordinator::SILO_MISSILE_RADIUS,
+                    .missileRadius = radius,
                     .missileSpecialDestruction = specialDestruction,
                 };
                 Coordinator::CandidateBundle candidate =

@@ -1467,14 +1467,17 @@ namespace Coordinator
                     continue;
                 const TilePoint center = comp.service.missileTargetTile;
                 const double minHp = comp.service.missileSpecialDestruction ? 0.0 : UNIFIED_NONLETHAL_MIN_REAL_HP;
+                const int radius = comp.service.missileRadius >= 0 ? comp.service.missileRadius : m_local.siloRules.blastRadius;
+                const int damage = m_local.siloRules.damageSteps;
+                if (damage == 0)
+                    continue;
                 for (std::size_t u = 0; u < m_local.units.size(); ++u)
                 {
                     if (curHp[u] <= 0.0 || curPos[u] == INVALID_TILE)
                         continue;
-                    if (manhattanDistance(curPos[u], center) > SILO_MISSILE_RADIUS)
+                    if (manhattanDistance(curPos[u], center) > radius)
                         continue;
-                    const double nextHp = std::max(
-                        minHp, curHp[u] - static_cast<double>(SILO_MISSILE_DAMAGE_STEPS));
+                    const double nextHp = std::max(minHp, static_cast<double>(ceilHpSteps(curHp[u]) - damage));
                     const auto & up = m_local.units[u];
                     const MilliFunds loss = combatCapitalLoss(up.replacementCost, curHp[u], nextHp);
                     curHp[u] = nextHp;

@@ -61,9 +61,6 @@ namespace Coordinator
         std::int32_t turnsUntilOwned{NO_CAPTURE_TURNS};
     };
 
-    inline constexpr std::int32_t SILO_MISSILE_RADIUS = 2;
-    inline constexpr std::int32_t SILO_MISSILE_DAMAGE_STEPS = 3;
-
     // resupplied ammo is unpriced
     struct ServiceFacts
     {
@@ -88,7 +85,7 @@ namespace Coordinator
         bool refillsFuel{false};
         bool refillsAmmo{false};
         TilePoint missileTargetTile{INVALID_TILE};
-        std::int32_t missileRadius{0};
+        std::int32_t missileRadius{-1};
         bool missileSpecialDestruction{false};
     };
 

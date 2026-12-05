@@ -297,6 +297,7 @@ namespace Coordinator::ProdLiveInternal
                 propTileToIdx[maskIdxOf({prop.x, prop.y})] = static_cast<std::int32_t>(pi);
             if (prop.canProduce && prop.ownerId >= 0 && prop.ownerId < pCount)
                 prodSitesByOwner[static_cast<std::size_t>(prop.ownerId)].push_back(&prop);
+        siloRules = probeSiloParameters(map);
         }
         for (const auto & b : knowledge.buildings())
         {
@@ -308,7 +309,7 @@ namespace Coordinator::ProdLiveInternal
                     allBuildingTiles.push_back({b.x, b.y});
                 }
             }
-            if (b.buildingId.compare(QLatin1String(SILO_ROCKET_BUILDING_ID), Qt::CaseInsensitive) == 0)
+            if (siloRules.launchBuildings.contains(b.buildingId))
                 unfiredSiloTiles.push_back({b.x, b.y});
         }
         liveUnitCostByKi.assign(knowledge.units().size(), -1);

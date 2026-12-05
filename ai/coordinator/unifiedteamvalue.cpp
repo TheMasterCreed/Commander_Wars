@@ -20,8 +20,6 @@ namespace Coordinator
         constexpr double NO_SURVIVE_ZERO_HP = 0.0;
         constexpr std::size_t PREWARM_MAX_FLAT_DEFENSE_CELLS = 100'000;
         constexpr int MAX_WALLBREAK_FLOOR_TICKS = 1;
-        constexpr int SILO_BLAST_HP_STEPS = UNIFIED_SILO_DAMAGE_STEPS;
-        constexpr int SILO_BLAST_RADIUS = UNIFIED_SILO_BLAST_RADIUS;
         constexpr double NS_PER_MS = 1'000'000.0;
         constexpr std::size_t DEFAULT_ARENA_WORK_DECREMENT = 1;
         constexpr std::size_t MIN_POLICIES_RESERVED = 12;
@@ -811,43 +809,22 @@ namespace Coordinator
         static MilliFunds computeBestSiloValue(
             const UnifiedTeamEvaluator & self, bool forEnemySide)
         {
-            MilliFunds best = 0;
-            for (std::size_t ti = 0; ti < self.m_local.units.size(); ++ti)
+            if (self.m_local.siloRules.damageSteps == 0)
+                return 0;
+            std::vector<SpecialActionUnit> units;
+            units.reserve(self.m_local.units.size());
+            for (std::size_t ki = 0; ki < self.m_local.units.size(); ++ki)
             {
-                const auto & tp = self.m_local.units[ti];
-                if (!tp.present || tp.enemy == forEnemySide || tp.tile == INVALID_TILE)
+                const auto & unit = self.m_local.units[ki];
+                if (!unit.present || unit.tile == INVALID_TILE)
                     continue;
-                for (int dy = -SILO_BLAST_RADIUS; dy <= SILO_BLAST_RADIUS; ++dy)
-                {
-                    for (int dx = -SILO_BLAST_RADIUS; dx <= SILO_BLAST_RADIUS; ++dx)
-                    {
-                        if (std::abs(dx) + std::abs(dy) > SILO_BLAST_RADIUS)
-                            continue;
-                        const TilePoint center{tp.tile.x + dx, tp.tile.y + dy};
-                        if (center.x < 0 || center.x >= self.m_local.width || center.y < 0 || center.y >= self.m_local.height)
-                            continue;
-                        MilliFunds net = 0;
-                        for (const auto & u : self.m_local.units)
-                        {
-                            if (!u.present || u.replacementCost <= 0 || u.tile == INVALID_TILE)
-                                continue;
-                            if (manhattanDistance(center, u.tile) > SILO_BLAST_RADIUS)
-                                continue;
-                            const double curHp = u.realHp >= 0.0 ? u.realHp : UNIFIED_HP_STEPS_DOUBLE;
-                            const double afterHp = self.m_local.specialDestruction
-                                ? std::max(0.0, curHp - static_cast<double>(SILO_BLAST_HP_STEPS))
-                                : std::max(1.0, curHp - static_cast<double>(SILO_BLAST_HP_STEPS));
-                            const MilliFunds loss = combatCapitalLoss(u.replacementCost, curHp, afterHp);
-                            if (u.enemy != forEnemySide)
-                                checkedAdd(net, loss);
-                            else
-                                checkedSubtract(net, loss);
-                        }
-                        best = std::max(best, net);
-                    }
-                }
+                const double hp = unit.realHp >= 0.0 ? unit.realHp : UNIFIED_HP_STEPS_DOUBLE;
+                units.push_back({.tile = unit.tile, .replacementCost = unit.replacementCost,
+                    .hpSteps = ceilHpSteps(hp), .isEnemy = unit.enemy != forEnemySide, .realHp = hp,
+                    .loadedCargoCapital = ki < self.m_local.siloCargoCapital.size() ? self.m_local.siloCargoCapital[ki] : 0});
             }
-            return best;
+            return evaluateBestSiloStrike(self.m_local.width, self.m_local.height, INVALID_TILE, INVALID_TILE, 0, 0,
+                units, self.m_local.specialDestruction, self.m_local.siloRules.damageSteps, self.m_local.siloRules.blastRadius).netValue;
         }
 
         template <typename PhaseTimer>
@@ -1308,11 +1285,15 @@ namespace Coordinator
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
         const auto armyCap = TeamValueDetail::buildProjectedArmyCapacity(m_local, m_knowledge, m_properties, m_productionModel);
 
-        // Compute symmetric Silo launch values from all tiles within live SILO_BLAST_RADIUS.
-        cache.siloLaunchValueOwn = EvalCoreHelper::computeBestSiloValue(*this, false);
-        cache.siloLaunchValueEnemy = EvalCoreHelper::computeBestSiloValue(*this, true);
-        cache.siloFerrySwingOwn = cache.siloLaunchValueOwn;
-        cache.siloFerrySwingEnemy = cache.siloLaunchValueEnemy;
+        if (std::ranges::any_of(m_properties, [&](const PropertyFacts & property) {
+                return m_local.siloRules.launchBuildings.contains(property.buildingId);
+            }))
+        {
+            cache.siloLaunchValueOwn = EvalCoreHelper::computeBestSiloValue(*this, false);
+            cache.siloLaunchValueEnemy = EvalCoreHelper::computeBestSiloValue(*this, true);
+            cache.siloFerrySwingOwn = cache.siloLaunchValueOwn;
+            cache.siloFerrySwingEnemy = cache.siloLaunchValueEnemy;
+        }
 
         for (std::size_t pi = 0; pi < m_properties.size(); ++pi)
         {
@@ -1330,7 +1311,7 @@ namespace Coordinator
                 rel == Relation::Own || rel == Relation::Allied;
             const bool isEnemy = prop.ownerId != NO_OWNER &&
                 (m_knowledge.observerId() == NO_OWNER ? true : rel == Relation::Enemy);
-            const bool isSilo = (prop.buildingId == QLatin1String(SILO_ROCKET_BUILDING_ID));
+            const bool isSilo = m_local.siloRules.launchBuildings.contains(prop.buildingId);
             if (isSilo)
                 cache.siloRocketTiles.push_back(pt);
             if (isOwn)

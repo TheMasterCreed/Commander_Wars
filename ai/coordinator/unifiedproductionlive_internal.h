@@ -189,6 +189,7 @@ namespace Coordinator::ProdLiveInternal
         std::vector<Building *> allBuildings;
         std::vector<TilePoint> allBuildingTiles;
         std::vector<TilePoint> unfiredSiloTiles;
+        SiloRuleParameters siloRules;
         std::vector<std::vector<const PropertyFacts *>> prodSitesByOwner;
 
         std::vector<Terrain *> uniqueTerrainSamples;

@@ -304,58 +304,6 @@ struct ScopedUnpoweredCos
     }
 };
 
-struct SiloRuleParameters
-{
-    std::int32_t damageSteps{Coordinator::UNIFIED_SILO_DAMAGE_STEPS};
-    std::int32_t blastRadius{Coordinator::UNIFIED_SILO_BLAST_RADIUS};
-};
-
-SiloRuleParameters probeSiloParameters(Interpreter* pInterp)
-{
-    SiloRuleParameters params;
-    if (pInterp == nullptr)
-    {
-        return params;
-    }
-    const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
-    const QJSValue dmgFnVal = pInterp->doFunction(actionId, QStringLiteral("getDamage"));
-    if (dmgFnVal.isNumber() && dmgFnVal.toNumber() > 0.0)
-    {
-        params.damageSteps = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(dmgFnVal.toNumber())));
-    }
-    else
-    {
-        const QJSValue obj = pInterp->getGlobal(actionId);
-        if (obj.isObject())
-        {
-            const QJSValue prop = obj.property(QStringLiteral("missileDamage"));
-            if (prop.isNumber() && prop.toNumber() > 0.0)
-            {
-                params.damageSteps = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::llround(prop.toNumber())));
-            }
-        }
-    }
-    const QJSValue radFnVal = pInterp->doFunction(actionId, QStringLiteral("getRadius"));
-    const QJSValue rngFnVal = radFnVal.isNumber() ? radFnVal : pInterp->doFunction(actionId, QStringLiteral("getRange"));
-    if (rngFnVal.isNumber() && rngFnVal.toNumber() >= 0.0)
-    {
-        params.blastRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(rngFnVal.toNumber())));
-    }
-    else
-    {
-        const QJSValue obj = pInterp->getGlobal(actionId);
-        if (obj.isObject())
-        {
-            const QJSValue prop = obj.property(QStringLiteral("missileRadius"));
-            if (prop.isNumber() && prop.toNumber() >= 0.0)
-            {
-                params.blastRadius = std::max<std::int32_t>(0, static_cast<std::int32_t>(std::llround(prop.toNumber())));
-            }
-        }
-    }
-    return params;
-}
-
 std::vector<Coordinator::TilePoint> collectOpenProductionSites(GameMap * pMap, Player * pPlayer)
 {
     std::vector<Coordinator::TilePoint> openSites;
@@ -2544,32 +2492,6 @@ namespace
         return std::max<qint32>(0, pUnit->getMovementpoints(pos));
     }
 
-    Coordinator::MilliFunds visibleLoadedCargoCapital(Unit* pUnit, Player* pViewer)
-    {
-        if (pUnit == nullptr || pViewer == nullptr || pUnit->getLoadedUnitCount() <= 0 ||
-            pUnit->getTransportHidden(pViewer))
-        {
-            return 0;
-        }
-        Coordinator::MilliFunds total = 0;
-        const qint32 count = pUnit->getLoadedUnitCount();
-        for (qint32 i = 0; i < count; ++i)
-        {
-            Unit* pCargo = pUnit->getLoadedUnit(i);
-            if (pCargo == nullptr || pCargo->getHp() <= 0.0)
-            {
-                continue;
-            }
-            const Coordinator::MilliFunds cCost =
-                Coordinator::toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
-            const double cHp = std::clamp(pCargo->getHp(), 0.0, static_cast<double>(Coordinator::UNIT_HP_STEPS));
-            total += static_cast<Coordinator::MilliFunds>(std::llround(
-                static_cast<double>(cCost) * cHp / static_cast<double>(Coordinator::UNIT_HP_STEPS)));
-            total += visibleLoadedCargoCapital(pCargo, pViewer);
-        }
-        return total;
-    }
-
     template <typename NeedsRefuelFn>
     std::vector<Coordinator::SpecialActionUnit> collectSpecialActionBoardUnits(
         GameMap* pMap, Player* pViewer, Unit*& pSampleFriendly, NeedsRefuelFn && needsRefuelFn)
@@ -2628,7 +2550,7 @@ namespace
                     .needsSupplyRefill = needsRefuelFn(pUnit),
                     .engineUnitId = pUnit->getUniqueID(),
                     .realHp = pUnit->getHp(),
-                    .loadedCargoCapital = visibleLoadedCargoCapital(pUnit, pViewer),
+                    .loadedCargoCapital = Coordinator::visibleLoadedCargoCapital(pUnit, pViewer),
                     .isExactOwner = (pUnit->getOwner() == pViewer),
                 });
             }
@@ -2842,7 +2764,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                             dmgSteps,
                             specialDestruction,
                             pTarget->getHp(),
-                            visibleLoadedCargoCapital(pTarget, m_pPlayer));
+                            Coordinator::visibleLoadedCargoCapital(pTarget, m_pPlayer));
                         if (gain > bestGain)
                         {
                             bestGain = gain;
@@ -3051,6 +2973,9 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
         return false;
     }
 
+    const auto siloRules = Coordinator::probeSiloParameters(*m_pMap);
+    if (siloRules.damageSteps == 0)
+        return false;
     std::vector<Coordinator::TilePoint> openSilos;
     const qint32 width = m_pMap->getMapWidth();
     const qint32 height = m_pMap->getMapHeight();
@@ -3065,7 +2990,8 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
                 pSiloOcc->getOwner() == m_pPlayer && !pSiloOcc->getHasMoved() &&
                 pSiloOcc->getAiMode() == GameEnums::GameAi_Normal && pSiloOcc->canCapture() &&
                 pSiloOcc->getActionList().contains(QLatin1String(ACTION_MISSILE));
-            if (pBuilding != nullptr && pBuilding->isMissile() && (pSiloOcc == nullptr || ownReadySiloActor))
+            if (pBuilding != nullptr && siloRules.launchBuildings.contains(pBuilding->getBuildingID()) &&
+                (pSiloOcc == nullptr || ownReadySiloActor))
             {
                 openSilos.push_back(Coordinator::TilePoint{x, y});
             }
@@ -3086,8 +3012,6 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
     const std::int32_t capPts = m_propertyStock.capturePointsToCapture() > 0
         ? m_propertyStock.capturePointsToCapture() : Unit::MAX_CAPTURE_POINTS;
     Coordinator::DamageOracle oracle(*m_pMap);
-
-    const SiloRuleParameters siloRules = probeSiloParameters(Interpreter::getInstance());
 
     spGameAction bestAction;
     Coordinator::TilePoint bestTargetCenter = Coordinator::INVALID_TILE;
@@ -3614,7 +3538,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                     continue;
 
                 Coordinator::MilliFunds enemyLoss = 0;
-                Coordinator::MilliFunds allyLoss = actorCap + visibleLoadedCargoCapital(pUnit, m_pPlayer);
+                Coordinator::MilliFunds allyLoss = actorCap + Coordinator::visibleLoadedCargoCapital(pUnit, m_pPlayer);
                 const qint32 y0 = std::max<qint32>(0, pt.y() - explodeRange);
                 const qint32 y1 = std::min<qint32>(height - 1, pt.y() + explodeRange);
                 const qint32 x0 = std::max<qint32>(0, pt.x() - explodeRange);
@@ -3636,7 +3560,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                             Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
                         const Coordinator::MilliFunds delta = Coordinator::specialDamageCapitalDelta(
                             vCost, pVictim->getHpRounded(), explodeDmg, specialDestruction,
-                            pVictim->getHp(), visibleLoadedCargoCapital(pVictim, m_pPlayer));
+                            pVictim->getHp(), Coordinator::visibleLoadedCargoCapital(pVictim, m_pPlayer));
                         if (m_pPlayer->isEnemyUnit(pVictim))
                             enemyLoss += delta;
                         else
@@ -3689,7 +3613,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                                     Coordinator::toMilliFunds(std::max<qint32>(0, pVictim->getUnitCosts()));
                                 const Coordinator::MilliFunds net =
                                     Coordinator::DEFAULT_CAPITAL_POLICY.bookValue(vCost, pVictim->getHpRounded()) +
-                                    visibleLoadedCargoCapital(pVictim, m_pPlayer);
+                                    Coordinator::visibleLoadedCargoCapital(pVictim, m_pPlayer);
                                 if (net > bestNet)
                                 {
                                     bestNet = net;

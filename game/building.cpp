@@ -1234,11 +1234,13 @@ bool Building::isCaptureBuilding()
 bool Building::isMissile()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMissileBuildings";
-    QJSValueList args({GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(CoreAI::ACTION_MISSILE, function1, args);
-    bool capturable = erg.toVariant().toStringList().contains(m_BuildingID);
-    return capturable;
+    const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
+    const QJSValueList arguments{GameMap::getMapJsThis(m_pMap)};
+    const QJSValue action = pInterpreter->getGlobal(actionId);
+    const QString hook = action.property(QStringLiteral("getMissileLaunchBuildings")).isCallable()
+        ? QStringLiteral("getMissileLaunchBuildings") : QStringLiteral("getMissileBuildings");
+    const auto buildings = pInterpreter->doFunction(actionId, hook, arguments);
+    return buildings.isArray() && buildings.toVariant().toStringList().contains(m_BuildingID);
 }
 
 bool Building::isProductionBuilding()

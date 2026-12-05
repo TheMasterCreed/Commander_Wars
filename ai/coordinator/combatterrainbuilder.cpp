@@ -577,6 +577,76 @@ namespace Coordinator
         }
     }
 
+    MilliFunds visibleLoadedCargoCapital(Unit* pUnit, Player* pViewer)
+    {
+        if (pUnit == nullptr || pViewer == nullptr || pUnit->getLoadedUnitCount() <= 0 ||
+            pUnit->getTransportHidden(pViewer))
+        {
+            return 0;
+        }
+        MilliFunds total = 0;
+        const qint32 count = pUnit->getLoadedUnitCount();
+        for (qint32 i = 0; i < count; ++i)
+        {
+            Unit* pCargo = pUnit->getLoadedUnit(i);
+            if (pCargo == nullptr || pCargo->getHp() <= 0.0)
+            {
+                continue;
+            }
+            const MilliFunds cCost =
+                toMilliFunds(std::max<qint32>(0, pCargo->getUnitCosts()));
+            const double cHp = std::clamp(pCargo->getHp(), 0.0, static_cast<double>(UNIT_HP_STEPS));
+            total += static_cast<MilliFunds>(std::llround(
+                static_cast<double>(cCost) * cHp / static_cast<double>(UNIT_HP_STEPS)));
+            total += visibleLoadedCargoCapital(pCargo, pViewer);
+        }
+        return total;
+    }
+
+    SiloRuleParameters probeSiloParameters(GameMap & map)
+    {
+        SiloRuleParameters rules;
+        auto * interpreter = Interpreter::getInstance();
+        if (interpreter == nullptr)
+            return rules;
+        const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
+        const QJSValue action = interpreter->getGlobal(actionId);
+        if (!action.isObject())
+            return rules;
+        const QJSValueList arguments{GameMap::getMapJsThis(&map)};
+        const auto call = [&](const QString & name) {
+            return action.property(name).isCallable() ? interpreter->doFunction(actionId, name, arguments) : QJSValue{};
+        };
+        const QJSValue quote = call(QStringLiteral("getRuleParameters"));
+        const auto integerOr = [](const QJSValue & value, std::int32_t fallback) {
+            if (!value.isNumber())
+                return fallback;
+            const double number = value.toNumber();
+            return number >= 0.0 && number <= std::numeric_limits<std::int32_t>::max() &&
+                std::trunc(number) == number ? static_cast<std::int32_t>(number) : fallback;
+        };
+        if (quote.isObject())
+        {
+            rules.damageSteps = integerOr(quote.property(QStringLiteral("damage")), rules.damageSteps);
+            rules.blastRadius = integerOr(quote.property(QStringLiteral("radius")), rules.blastRadius);
+        }
+        else
+        {
+            const auto damage = call(QStringLiteral("getDamage"));
+            const auto radius = call(QStringLiteral("getRadius"));
+            const auto range = radius.isNumber() ? radius : call(QStringLiteral("getRange"));
+            rules.damageSteps = integerOr(damage, integerOr(action.property(QStringLiteral("missileDamage")), rules.damageSteps));
+            rules.blastRadius = integerOr(range, integerOr(action.property(QStringLiteral("missileRadius")), rules.blastRadius));
+        }
+        const auto buildings = quote.isObject() ? quote.property(QStringLiteral("buildings")) : call(QStringLiteral("getMissileBuildings"));
+        if (buildings.isArray())
+            rules.launchBuildings = buildings.toVariant().toStringList();
+        const auto boardDiameter = std::max<std::int64_t>(0,
+            static_cast<std::int64_t>(map.getMapWidth()) + map.getMapHeight() - 2);
+        rules.blastRadius = static_cast<std::int32_t>(std::min<std::int64_t>(rules.blastRadius, boardDiameter));
+        return rules;
+    }
+
     DailyFuelUpkeep probeUnitDailyFuelUpkeep(GameMap & map, Player & owner, const QString & unitId, bool canStealth)
     {
         DailyFuelUpkeep out;
@@ -1029,6 +1099,14 @@ namespace Coordinator
         const std::int32_t horizonTurns = std::max<std::int32_t>(1, makeValuationContext(map).horizonTurns);
         const bool specialDestruction = map.getGameRules() != nullptr && map.getGameRules()->getSpecialDestruction();
         terrain->specialDestruction = specialDestruction;
+        terrain->siloRules = probeSiloParameters(map);
+        if (specialDestruction)
+        {
+            Player * observer = map.getPlayer(knowledge.observerId());
+            terrain->siloCargoCapital.reserve(liveUnits.size());
+            for (Unit * unit : liveUnits)
+                terrain->siloCargoCapital.push_back(visibleLoadedCargoCapital(unit, observer));
+        }
         {
             int ferryCap = 0;
             if (Settings * pSettings = Settings::getInstance();

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ai/coordinator/unifiedspecialactions.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -272,6 +274,13 @@ namespace Coordinator
         std::map<ShotKey, MilliFunds> targetBestShots;
         std::unordered_map<std::int32_t, std::vector<TilePoint>> transportRendezvousTiles;
         std::unordered_map<QString, bool> missileBuildingAllowed;
+        std::optional<SiloRuleParameters> siloRules;
+        struct MissileCenterLoss
+        {
+            MilliFunds enemy{0};
+            MilliFunds friendly{0};
+        };
+        std::optional<std::map<std::pair<std::int32_t, std::int32_t>, MissileCenterLoss>> missileCenterLosses;
         std::map<std::pair<QString, QString>, bool> unloadTerrainAllowed;
         std::map<std::pair<QString, QString>, bool> loadingTerrainAllowed;
     };
