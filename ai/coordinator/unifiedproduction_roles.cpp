@@ -948,16 +948,37 @@ namespace Coordinator
                 return 0;
             }
             const auto & pTmpl = ctx.input.templates[static_cast<std::size_t>(cLeg.passengerTmplIdx)];
-            const double hpScale = cLeg.passengerHp / UNIFIED_PROD_FULL_HP;
             struct EnemyMatchCand
             {
                 std::size_t ei{0};
                 std::int32_t arriveT{UNIFIED_PROD_UNREACHABLE_TURNS};
+                double remainingHp{0.0};
+                double damageAtFullHp{0.0};
+                double counterDamageAtFullHp{0.0};
                 double scaledTrade{0.0};
-                double frac{0.0};
-                double liveCap{0.0};
-                double retLossHp{0.0};
                 bool offLandmass{false};
+            };
+            struct FerryStrike
+            {
+                double dealtHp;
+                double lostHp;
+                double trade;
+            };
+            const double capitalPerPassengerHp = cLeg.passengerHp > 0.0
+                ? static_cast<double>(cLeg.passengerCost) / cLeg.passengerHp : 0.0;
+            const auto quoteStrike = [&](const EnemyMatchCand & candidate, double passengerHp, double damageLimit) {
+                const auto & enemy = ctx.input.enemies[candidate.ei];
+                const double dealtHp = std::min({candidate.remainingHp, damageLimit,
+                    candidate.damageAtFullHp * passengerHp / UNIFIED_PROD_FULL_HP});
+                if (dealtHp <= 0.0)
+                    return FerryStrike{};
+                const double afterEnemyHp = candidate.remainingHp - dealtHp;
+                const double lostHp = std::min(passengerHp, candidate.counterDamageAtFullHp *
+                    (afterEnemyHp / UNIFIED_PROD_FULL_HP) * Access::modelUnitDefenseFactor(ctx.model, pTmpl, 0, passengerHp));
+                const double enemyLoss = static_cast<double>(enemy.replacementCost) * dealtHp / UNIFIED_PROD_FULL_HP;
+                const double ownLoss = capitalPerPassengerHp * lostHp;
+                const double book = static_cast<double>(ctx.horizon - candidate.arriveT) / ctx.horizon;
+                return FerryStrike{dealtHp, lostHp, (enemyLoss - ownLoss) * book};
             };
             std::vector<EnemyMatchCand> cands;
             cands.reserve(cLeg.reachableEnemies.size());
@@ -978,31 +999,18 @@ namespace Coordinator
                     continue;
                 const double retDmg = eLeg.enemyIdx < pTmpl.returnDamageFromEnemy.size()
                     ? pTmpl.returnDamageFromEnemy[eLeg.enemyIdx] : 0.0;
-                ProductionEnemyUnit remEnemy = enemy;
-                remEnemy.hp = enemy.hp * remaining;
-                const double netTrade = Access::modelFirstStrikeNetTrade(
-                    ctx.model, pTmpl, remEnemy, baseDmg * hpScale, retDmg, pTmpl.minRange);
-                if (netTrade <= 0.0)
-                    continue;
-                const double dealtHp = std::min(
-                    remEnemy.hp,
-                    (baseDmg * hpScale * Access::modelDefenderFactor(ctx.model, enemy, remEnemy.hp)) /
-                        UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                const double frac = std::min(remaining, dealtHp / enemy.hp);
-                if (frac <= 0.0)
-                    continue;
-                const double afterEnemyHp = std::max(0.0, remEnemy.hp - dealtHp);
-                double retLossHp = 0.0;
-                if (afterEnemyHp > 0.0 && retDmg > 0.0 &&
-                    canDefenderCounter(pTmpl.minRange, enemy.minRange, enemy.maxRange, enemy.canCounterOnRangeAttacks))
-                {
-                    retLossHp = std::min(
-                        cLeg.passengerHp,
-                        (retDmg * (afterEnemyHp / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                }
-                const double liveCap = (static_cast<double>(enemy.replacementCost) * enemy.hp) / UNIFIED_PROD_FULL_HP;
-                const double scaledTrade = netTrade * (static_cast<double>(ctx.horizon - arriveT) / static_cast<double>(ctx.horizon));
-                cands.push_back({eLeg.enemyIdx, arriveT, scaledTrade, frac, liveCap, retLossHp, eLeg.offLandmass});
+                const double remainingHp = enemy.hp * remaining;
+                const double dealtAtFullHp = baseDmg * Access::modelDefenderFactor(ctx.model, enemy, remainingHp) /
+                    UNIFIED_PROD_HP_PERCENT_PER_STEP;
+                const auto fireRange = eLeg.bestFireSq == INVALID_TILE ? pTmpl.minRange :
+                    manhattanDistance(eLeg.bestFireSq, enemy.tile);
+                const double counterAtFullHp = retDmg > 0.0 && canDefenderCounter(fireRange, enemy.minRange,
+                    enemy.maxRange, enemy.canCounterOnRangeAttacks) ? retDmg / UNIFIED_PROD_HP_PERCENT_PER_STEP : 0.0;
+                EnemyMatchCand candidate{eLeg.enemyIdx, arriveT, remainingHp, dealtAtFullHp,
+                                         counterAtFullHp, 0.0, eLeg.offLandmass};
+                candidate.scaledTrade = quoteStrike(candidate, cLeg.passengerHp, remainingHp).trade;
+                if (candidate.scaledTrade > 0.0)
+                    cands.push_back(candidate);
             }
             const std::int32_t evacArrive = ctx.spawnTurn + cLeg.evacArriveTurns;
             const bool survivesToEmbark = (cLeg.evacDoomTurn >= UNIFIED_PROD_UNREACHABLE_TURNS) ||
@@ -1025,25 +1033,27 @@ namespace Coordinator
             for (std::size_t idx = 0; idx < cands.size() && curPassengerHp > 0.0; ++idx)
             {
                 const auto & c = cands[idx];
-                const double hpRatio = cLeg.passengerHp > 0.0 ? (curPassengerHp / cLeg.passengerHp) : 0.0;
-                double effFrac = c.frac * hpRatio;
-                if (idx > 0 && capBudget > 0 && c.liveCap > 0.0)
+                const auto & enemy = ctx.input.enemies[c.ei];
+                double damageLimit = c.remainingHp;
+                if (idx > 0 && capBudget > 0)
                 {
                     const MilliFunds remCap = std::max<MilliFunds>(0, capBudget - claimedCap);
                     if (remCap <= 0)
                         break;
-                    effFrac = std::min(effFrac, static_cast<double>(remCap) / c.liveCap);
+                    damageLimit = static_cast<double>(remCap) * UNIFIED_PROD_FULL_HP / enemy.replacementCost;
                 }
-                if (effFrac <= 0.0)
+                const auto strike = quoteStrike(c, curPassengerHp, damageLimit);
+                if (strike.trade <= 0.0)
                     continue;
-                const double ratio = c.frac > 0.0 ? (effFrac / c.frac) : 0.0;
-                combatGain += c.scaledTrade * ratio;
+                combatGain += strike.trade;
                 firstArrive = std::min(firstArrive, c.arriveT);
                 if (c.offLandmass)
                     anyOffLandmass = true;
-                legClaimedOut.push_back({c.ei, effFrac, c.arriveT});
-                claimedCap += static_cast<MilliFunds>(std::llround(effFrac * c.liveCap));
-                curPassengerHp = std::max(0.0, curPassengerHp - c.retLossHp);
+                // Score and reserve the same post-terrain damage from the strike.
+                legClaimedOut.push_back({c.ei, strike.dealtHp / enemy.hp, c.arriveT});
+                claimedCap += static_cast<MilliFunds>(std::llround(
+                    strike.dealtHp * static_cast<double>(enemy.replacementCost) / UNIFIED_PROD_FULL_HP));
+                curPassengerHp -= strike.lostHp;
             }
             std::vector<std::int32_t> unlockClaims(curClaims.begin(), curClaims.end());
             for (std::size_t pi = 0; pi < unlockClaims.size() && pi < ctx.walkFloor.size(); ++pi)
