@@ -1039,11 +1039,9 @@ namespace Coordinator
 
         struct CarryoverLpSegment
         {
-            MilliFunds spentLo{0};
             MilliFunds spentHi{0};
-            MilliFunds dU{0};
-            MilliFunds dC{1};
-            MilliFunds unitCost{0};
+            std::size_t siteSlot{0};
+            int templateIndex{-1};
         };
 
         struct CarryoverLpSiteHullItem
@@ -1769,9 +1767,6 @@ namespace Coordinator
                                bool usedCombatTransport = false,
                                bool usedBoughtCombatTransport = false);
 
-        bool cachedBoundFutureReady{false};
-        std::vector<std::pair<MilliFunds, MilliFunds>> cachedOptWave1Slopes;
-        std::vector<std::pair<MilliFunds, MilliFunds>> cachedOptWave2Slopes;
 
         static constexpr double PROD_PROF_NS_TO_MS = 1'000'000.0;
         struct ProdProfileStats
@@ -2169,9 +2164,11 @@ namespace Coordinator
         static MilliFunds evaluateWaveCarryoverLp(const UnifiedProductionModel & m, std::span<const int> allOwnSites,
                                                   const UnifiedProductionModel::GreedyTurnOutcome & postWave,
                                                   std::int32_t nextWave, bool projectActiveClaims = true,
-                                                  std::int64_t * workUsedOut = nullptr)
+                                                  std::int64_t * workUsedOut = nullptr,
+                                                  std::int64_t workBudgetOverride = 0, bool * budgetExhaustedOut = nullptr)
         {
-            return m.evaluateWaveCarryoverLp(allOwnSites, postWave, nextWave, projectActiveClaims, workUsedOut);
+            return m.evaluateWaveCarryoverLp(allOwnSites, postWave, nextWave, projectActiveClaims, workUsedOut,
+                                            workBudgetOverride, budgetExhaustedOut);
         }
         static UnifiedProductionModel::CandidateScore scoreSiteTemplate(
             const UnifiedProductionModel & m, int siteIdx, int tmplIdx, std::int32_t spawnTurn,

@@ -1013,7 +1013,9 @@ namespace Coordinator
                                            const GreedyTurnOutcome & postWave,
                                            std::int32_t nextWave,
                                            bool projectActiveClaims = true,
-                                           std::int64_t * workUsedOut = nullptr) const;
+                                           std::int64_t * workUsedOut = nullptr,
+                                           std::int64_t workBudgetOverride = 0,
+                                           bool * budgetExhaustedOut = nullptr) const;
 
         MilliFunds evaluateTomorrowBest(std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
                                         const ProductionSearchState & state,

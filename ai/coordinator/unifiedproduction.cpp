@@ -555,9 +555,6 @@ namespace Coordinator
     void UnifiedProductionModel::FastCache::clearDynamicCaches()
     {
         exactSubsetPlanCache.clear();
-        cachedBoundFutureReady = false;
-        cachedOptWave1Slopes.clear();
-        cachedOptWave2Slopes.clear();
         greedyMemo.clear();
         greedyMemoSiteArena.clear();
         greedyMemoCovArena.clear();
@@ -791,9 +788,6 @@ namespace Coordinator
         fast->tileToProp = m_fast->tileToProp;
         fast->tileToNonOwnSite = m_fast->tileToNonOwnSite;
         fast->tileToOwnSite = m_fast->tileToOwnSite;
-        fast->cachedBoundFutureReady = m_fast->cachedBoundFutureReady;
-        fast->cachedOptWave1Slopes = m_fast->cachedOptWave1Slopes;
-        fast->cachedOptWave2Slopes = m_fast->cachedOptWave2Slopes;
         out.m_fast = std::move(fast);
         out.m_marginalCacheMutex = nullptr;
         return out;
