@@ -195,7 +195,7 @@ namespace Coordinator::ProdLiveInternal
         std::vector<std::size_t> cellTerrainIdx;
         bool uniqueTerrainsReady{false};
 
-        std::unordered_map<QString, qint32> buildingRepairBaseCache;
+        std::unordered_map<const Building *, qint32> buildingRepairBaseCache;
         std::map<std::pair<int, QString>, std::pair<qint32, qint32>> unitFuelScriptCache;
         std::map<std::tuple<int, QString, bool>, qint32> dailyFuelCache;
         std::map<std::tuple<int, std::uint8_t, QString>, bool> counterOnRangeCache;
@@ -226,7 +226,7 @@ namespace Coordinator::ProdLiveInternal
         qint32 ownerUnitCount(Player & p);
         const QStringList & ownerBuildList(Player & p);
         bool playerHasActivePower(Player & p);
-        qint32 queryBuildingRepairBaseSteps(const QString & bId);
+        qint32 queryBuildingRepairBaseSteps(Building & building);
         qint32 queryUnitDailyFuel(Player & ownerPlayer, const QString & unitId, bool isStealthed);
         bool queryCanCounterOnRangeAttacks(Player & ownerPlayer, Unit & probe);
         UnitActionFlags queryActionFlags(Player & ownerPlayer, const QString & unitId, Unit * optLiveUnit = nullptr);

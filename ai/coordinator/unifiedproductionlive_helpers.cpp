@@ -410,35 +410,12 @@ namespace Coordinator::ProdLiveInternal
         return ownerHasPowerCache[static_cast<std::size_t>(pid)] != 0;
     }
 
-    // WAVE1-SHIM: wait for Wave 2 Building::getRepairAmount accessor in game/building.* instead of regex-scraping startOfTurn.
-    qint32 LiveBoardFactCache::queryBuildingRepairBaseSteps(const QString & bId)
+    qint32 LiveBoardFactCache::queryBuildingRepairBaseSteps(Building & building)
     {
-        if (bId.isEmpty())
-            return 0;
-        if (const auto it = buildingRepairBaseCache.find(bId); it != buildingRepairBaseCache.end())
-            return it->second;
-        qint32 baseSteps = UNIFIED_PROD_REPAIR_STEPS;
-        if (Interpreter * pInterp = Interpreter::getInstance(); pInterp != nullptr)
-        {
-            const QJSValue srcVal = pInterp->evaluate(
-                QStringLiteral("(typeof %1 !== 'undefined' && typeof %1.startOfTurn === 'function') ? %1.startOfTurn.toString() : ''")
-                    .arg(bId));
-            if (srcVal.isString())
-            {
-                static const QRegularExpression kReplenishRe(
-                    QStringLiteral(R"(replenishUnit\s*\(\s*[^,]+,\s*[^,]+,\s*(-?\d+))"));
-                const QRegularExpressionMatch m = kReplenishRe.match(srcVal.toString());
-                if (m.hasMatch())
-                {
-                    bool ok = false;
-                    const qint32 parsed = m.captured(1).toInt(&ok);
-                    if (ok)
-                        baseSteps = std::max<qint32>(0, parsed);
-                }
-            }
-        }
-        buildingRepairBaseCache.emplace(bId, baseSteps);
-        return baseSteps;
+        const auto [it, inserted] = buildingRepairBaseCache.try_emplace(&building);
+        if (inserted)
+            it->second = building.quoteDawnBaseRepairSteps().value_or(0);
+        return it->second;
     }
 
     // WAVE1-SHIM: wait for Wave 2 Unit::getDailyFuel accessor in game/unit.* instead of regex-scraping startOfTurn.
@@ -673,8 +650,8 @@ namespace Coordinator::ProdLiveInternal
         const qint32 missingSteps = std::max<qint32>(0, UNIT_HP_STEPS - hpRounded);
         if (missingSteps <= 0)
             return 0;
-        const qint32 repairAmount = std::max<qint32>(0, baseRepairSteps + unit.getRepairBonus(pt));
-        const qint32 maxSteps = std::min(repairAmount, missingSteps);
+        const auto repairAmount = static_cast<std::int64_t>(baseRepairSteps) + unit.getRepairBonus(pt);
+        const auto maxSteps = static_cast<qint32>(std::clamp<std::int64_t>(repairAmount, 0, missingSteps));
         if (maxSteps <= 0)
             return 0;
         Player * pOwner = unit.getOwner();
@@ -1659,9 +1636,10 @@ namespace Coordinator::ProdLiveInternal
             qint32 effRepair = 0;
             if (pBldg != nullptr && pBldg->getOwner() == &uOwner && pBldg->canRepair(&unit) && unit.canBeRepaired(uPt))
             {
-                const qint32 baseRep = ctx.queryBuildingRepairBaseSteps(pBldg->getBuildingID());
+                const qint32 baseRep = ctx.queryBuildingRepairBaseSteps(*pBldg);
                 if (baseRep > 0)
-                    effRepair = std::max<qint32>(0, baseRep + unit.getRepairBonus(uPt));
+                    effRepair = static_cast<qint32>(std::clamp<std::int64_t>(
+                        static_cast<std::int64_t>(baseRep) + unit.getRepairBonus(uPt), 0, UNIT_HP_STEPS));
             }
             eu.repairStepsOnTile = static_cast<double>(effRepair);
             eu.repairsOnTile = (effRepair > 0);
@@ -1832,7 +1810,7 @@ namespace Coordinator::ProdLiveInternal
                     if (Building * pRb = ctx.map.getTerrain(known.x, known.y)->getBuilding();
                         pRb != nullptr && pRb->getOwner() == &roster.viewer)
                     {
-                        const qint32 baseRep = ctx.queryBuildingRepairBaseSteps(pRb->getBuildingID());
+                        const qint32 baseRep = ctx.queryBuildingRepairBaseSteps(*pRb);
                         const MilliFunds w0Rem = std::max<MilliFunds>(
                             0, roster.input.currentFunds - roster.repairWave0);
                         qint32 h0 = 0;

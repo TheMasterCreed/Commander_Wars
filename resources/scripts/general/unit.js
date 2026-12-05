@@ -445,3 +445,11 @@ var UNIT =
     },
     getEditorPlacementSound : null,
 };
+
+UNIT.usesStandardRepair = (function(standardRepair)
+{
+    return function()
+    {
+        return UNIT.repairUnit === standardRepair;
+    };
+})(UNIT.repairUnit);

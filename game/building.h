@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QVector>
 
+#include <optional>
+
 #include "game/GameEnums.h"
 #include "game/player.h"
 #include "game/terrain.h"
@@ -364,6 +366,8 @@ public:
      * @return
      */
     Q_INVOKABLE QVector<qint32> getRepairTypes();
+    // Empty means the building script has no compatible pure dawn-service declaration.
+    std::optional<qint32> quoteDawnBaseRepairSteps();
     /**
      * @brief endOfTurn
      */

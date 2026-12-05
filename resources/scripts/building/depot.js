@@ -16,9 +16,13 @@ var Constructor = function()
     {
         return [GameEnums.UnitType_Ground, GameEnums.UnitType_Hovercraft, GameEnums.UnitType_Infantry];
     };
+    this.getRationRepairSteps = function()
+    {
+        return 0;
+    };
     this.startOfTurn = function(building, map)
     {
-        BUILDING.replenishUnit(building, map, 0, 0.5, 0.5, 0.5, true);
+        BUILDING.replenishUnit(building, map, DEPOT.getRationRepairSteps(), 0.5, 0.5, 0.5, true);
     };
     this.loadSprites = function(building, neutral, map)
     {
@@ -70,3 +74,14 @@ var Constructor = function()
 
 Constructor.prototype = BUILDING;
 var DEPOT = new Constructor();
+
+DEPOT.quoteDawnBaseRepairSteps = (function(standardDepotDawn, standardDepotRepairSteps)
+{
+    return function(building, map)
+    {
+        const buildingScript = Global[building.getBuildingID()];
+        return buildingScript.startOfTurn === standardDepotDawn && BUILDING.usesStandardRepair() &&
+            DEPOT.getRationRepairSteps === standardDepotRepairSteps
+            ? standardDepotRepairSteps() : null;
+    };
+})(DEPOT.startOfTurn, DEPOT.getRationRepairSteps);

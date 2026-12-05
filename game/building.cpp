@@ -1,4 +1,8 @@
 #include "game/building.h"
+
+#include <cmath>
+#include <limits>
+
 #include "game/player.h"
 #include "game/terrain.h"
 #include "game/gamemap.h"
@@ -752,6 +756,18 @@ QVector<qint32> Building::getRepairTypes()
         retList.append(item.toInt());
     }
     return retList;
+}
+
+std::optional<qint32> Building::quoteDawnBaseRepairSteps()
+{
+    const QJSValueList arguments{m_jsThis, GameMap::getMapJsThis(m_pMap)};
+    const auto quote = Interpreter::getInstance()->doFunction(m_BuildingID, QStringLiteral("quoteDawnBaseRepairSteps"), arguments);
+    if (!quote.isNumber())
+        return std::nullopt;
+    const double steps = quote.toNumber();
+    if (steps < 0 || steps > std::numeric_limits<qint32>::max() || std::trunc(steps) != steps)
+        return std::nullopt;
+    return static_cast<qint32>(steps);
 }
 
 QStringList Building::getConstructionList()
