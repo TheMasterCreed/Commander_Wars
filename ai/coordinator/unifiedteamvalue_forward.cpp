@@ -1626,8 +1626,13 @@ namespace Coordinator
         MilliFunds baseFunds = prodIn.currentFunds;
         if (forEnemy)
         {
-            const MilliFunds enemyModelFunds = m_productionModel->enemySpendableFunds();
-            baseFunds = enemyModelFunds > 0 ? enemyModelFunds : std::max<MilliFunds>(0, m_local.enemyFunds);
+            if (const auto modeledDawn = m_productionModel->enemyProjectedDawnFunds())
+                baseFunds = *modeledDawn;
+            else
+            {
+                const MilliFunds enemyModelFunds = m_productionModel->enemySpendableFunds();
+                baseFunds = enemyModelFunds > 0 ? enemyModelFunds : std::max<MilliFunds>(0, m_local.enemyFunds);
+            }
         }
         const MilliFunds spendable = std::max<MilliFunds>(0, baseFunds - spentOnServices);
         if (m_fast != nullptr && ownSites.size() <= MAX_OPEN_SITE_MASK_BITS)

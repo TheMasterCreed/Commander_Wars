@@ -2339,7 +2339,7 @@ namespace Coordinator
                     recomputeDynPhaseCombatFerryLiveTransports(combatCtx);
                 }
             }
-            if (!dyn.guardedFerryEnemyList.empty() || fast.anyCombatTransportTemplate)
+            if (!dyn.guardedFerryEnemyList.empty() || !dyn.hqGuardEnemyList.empty() || fast.anyCombatTransportTemplate)
             {
                 std::vector<std::uint8_t> extraCovMark(enemyCount, 0);
                 std::vector<std::uint8_t> extraStopMark(enemyCount, 0);
@@ -2363,23 +2363,13 @@ namespace Coordinator
                                                    !tsd.liveCombatLegs.empty() || !tsd.factoryCombatLegs.empty()))
                         {
                             std::vector<std::uint8_t> trMark(enemyCount, 0);
-                            if (!tsd.capperLegs.empty())
-                            {
-                                for (const std::size_t ei : dyn.guardedFerryEnemyList)
-                                    trMark[ei] = 1;
-                                if (!dyn.hqGuardEnemyList.empty())
-                                {
-                                    for (const auto & cLeg : tsd.capperLegs)
-                                    {
-                                        const std::size_t pi = static_cast<std::size_t>(cLeg.propIdx);
-                                        if (pi < dyn.propHqGuardEnemies.size())
-                                        {
-                                            for (const std::size_t ei : dyn.propHqGuardEnemies[pi])
-                                                trMark[ei] = 1;
-                                        }
-                                    }
-                                }
-                            }
+                            // A ferry passenger can unlock guarded properties,
+                            // and a dropped capper can walk to a later HQ. The
+                            // payoff and its memo depend on both guard sets.
+                            for (const std::size_t ei : dyn.guardedFerryEnemyList)
+                                trMark[ei] = 1;
+                            for (const std::size_t ei : dyn.hqGuardEnemyList)
+                                trMark[ei] = 1;
                             for (const auto & cl : tsd.liveCombatLegs)
                                 for (const auto & el : cl.reachableEnemies)
                                     trMark[el.enemyIdx] = 1;

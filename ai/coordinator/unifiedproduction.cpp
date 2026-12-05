@@ -568,6 +568,8 @@ namespace Coordinator
         tomorrowStopArena.clear();
         tomorrowFrontCapArena.clear();
         carryoverLpCache.clear();
+        carryRootQuotes.clear();
+        carryCoverageReads.clear();
         carrySiteArena.clear();
         carryCovArena.clear();
         carryClaimsArena.clear();
@@ -875,6 +877,22 @@ namespace Coordinator
 
     namespace
     {
+        std::optional<ProductionDawnFinance> observedEnemyDawnFinance(const ProductionModelInput & input)
+        {
+            std::optional<ProductionDawnFinance> result;
+            for (const auto & site : input.sites)
+            {
+                if (site.owner != OwnerSign::Enemy)
+                    continue;
+                // One mirrored wallet can replace legacy inputs only if all
+                // mirrored factories belong to the same observed wallet.
+                if (!site.ownerDawnFinance || (result && *site.ownerDawnFinance != *result))
+                    return std::nullopt;
+                result = site.ownerDawnFinance;
+            }
+            return result;
+        }
+
         ProductionModelInput buildMirroredEnemyProductionInput(
             const ProductionModelInput & src, std::int64_t * workLeft = nullptr)
         {
@@ -915,6 +933,8 @@ namespace Coordinator
                 if (s.owner == OwnerSign::Ours)
                 {
                     ms.owner = OwnerSign::Enemy;
+                    ms.ownerDawnFinance = ProductionDawnFinance{
+                        src.currentFunds, src.nextTurnIncome, src.nextTurnRepairBill, src.wave2RepairBill};
                 }
                 else if (s.owner == OwnerSign::Enemy)
                 {
@@ -924,8 +944,18 @@ namespace Coordinator
                 }
                 mirror.sites.push_back(std::move(ms));
             }
-            mirror.currentFunds = enemyFunds;
-            mirror.nextTurnIncome = enemyIncome > 0 ? enemyIncome : src.nextTurnIncome;
+            if (const auto finance = observedEnemyDawnFinance(src))
+            {
+                mirror.currentFunds = finance->openingFunds;
+                mirror.nextTurnIncome = finance->income;
+                mirror.nextTurnRepairBill = finance->nextRepair;
+                mirror.wave2RepairBill = finance->secondRepair;
+            }
+            else
+            {
+                mirror.currentFunds = enemyFunds;
+                mirror.nextTurnIncome = enemyIncome > 0 ? enemyIncome : src.nextTurnIncome;
+            }
 
             const bool hasFriendlyLiveCappers = src.friendlyCapperCount > 0 ||
                 std::ranges::any_of(src.friendlyCombatUnits, [](const ProductionFriendlyCombatUnit & fu) {
@@ -1280,8 +1310,17 @@ namespace Coordinator
             static_cast<void>(ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft));
     }
 
+    std::optional<MilliFunds> UnifiedProductionModel::enemyProjectedDawnFunds() const
+    {
+        if (const auto finance = observedEnemyDawnFinance(m_input))
+            return finance->openingFunds;
+        return std::nullopt;
+    }
+
     MilliFunds UnifiedProductionModel::enemySpendableFunds() const
     {
+        if (const auto projected = enemyProjectedDawnFunds())
+            return *projected;
         MilliFunds best = 0;
         for (const auto & s : m_input.sites)
         {
@@ -2036,6 +2075,8 @@ namespace Coordinator
         worker.m_fast->tomorrowStopArena.clear();
         worker.m_fast->tomorrowFrontCapArena.clear();
         worker.m_fast->carryoverLpCache.clear();
+        worker.m_fast->carryRootQuotes.clear();
+        worker.m_fast->carryCoverageReads.clear();
         worker.m_fast->carrySiteArena.clear();
         worker.m_fast->carryCovArena.clear();
         worker.m_fast->carryClaimsArena.clear();

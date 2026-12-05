@@ -2900,7 +2900,16 @@ namespace Coordinator
                 for (const auto & c : sc.effectiveClaimedCoverage())
                 {
                     if (c.frac > 0.0)
+                    {
                         d.covOrStopChangedMask.set(c.enemyIdx);
+                        if (c.enemyIdx < m_input.enemies.size() && c.enemyIdx < after.coverage.size() &&
+                            after.coverage[c.enemyIdx] >= 1.0)
+                        {
+                            const auto & enemy = m_input.enemies[c.enemyIdx];
+                            d.liveAirCoverageChanged |= !enemy.isProjected && enemy.hp > 0.0 &&
+                                ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen);
+                        }
+                    }
                 }
             }
         }
@@ -2928,6 +2937,12 @@ namespace Coordinator
                 before.threatStopTurns[ei] != after.threatStopTurns[ei];
             if (covDiff || stopDiff)
                 d.covOrStopChangedMask.set(ei);
+            if (covDiff && ei < m_input.enemies.size() && (before.coverage[ei] < 1.0) != (after.coverage[ei] < 1.0))
+            {
+                const auto & enemy = m_input.enemies[ei];
+                d.liveAirCoverageChanged |= !enemy.isProjected && enemy.hp > 0.0 &&
+                    ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen);
+            }
         }
         d.claimsChanged = (before.claims != after.claims);
         populateScalarDirtyFlags(before, after, d);
@@ -3007,7 +3022,7 @@ namespace Coordinator
                  !snap.waitingTransportCombatBySiteTmpl[stKey].empty()) ||
                 (stKey < snap.boughtTransportCombatBySiteTmpl.size() &&
                  !snap.boughtTransportCombatBySiteTmpl[stKey].empty());
-            if (stKey >= sc.siteTmplCombatMeta.size() || sc.siteTmplPrecomputed[stKey] == 0 ||
+            if (dirty.liveAirCoverageChanged || stKey >= sc.siteTmplCombatMeta.size() || sc.siteTmplPrecomputed[stKey] == 0 ||
                 stKey >= snap.dynSiteTmplCombat.size() || !snap.dynSiteTmplCombat[stKey].ready ||
                 (hasBoardLegs && (dirty.combatTransportSlotsChanged ||
                  (combatBoardMask.any() && (dirty.claimsChanged || dirty.covOrStopChangedMask.any())))))

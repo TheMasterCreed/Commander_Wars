@@ -1037,13 +1037,6 @@ namespace Coordinator
             }
         };
 
-        struct CarryoverLpSegment
-        {
-            MilliFunds spentHi{0};
-            std::size_t siteSlot{0};
-            int templateIndex{-1};
-        };
-
         struct CarryoverLpSiteHullItem
         {
             int tmplIdx{-1};
@@ -1051,9 +1044,32 @@ namespace Coordinator
             MilliFunds util{0};
         };
 
+        struct CarryoverLpEndpoint
+        {
+            MilliFunds nominalCost;
+            GreedyTurnOutcome outcome;
+        };
+
+        struct CarryRootQuotes
+        {
+            std::vector<int> sites;
+            GreedyTurnOutcome base;
+            std::vector<std::vector<CachedTemplateScore>> scores;
+            std::vector<std::vector<CarryoverLpSiteHullItem>> hulls;
+            std::shared_ptr<const std::vector<std::vector<std::pair<MilliFunds, std::size_t>>>> priceOrder;
+        };
+
+        struct CarryCoverageReads
+        {
+            std::vector<int> sites;
+            DynamicBitMask observed;
+            bool observesAll{};
+        };
+
         struct CarryoverLpCurve
         {
-            std::vector<CarryoverLpSegment> segments;
+            std::vector<MilliFunds> prices;
+            std::vector<CarryoverLpEndpoint> bestEndpoints;
             std::optional<std::size_t> pendingRepriceSite;
             MilliFunds solvedUpTo{0};
             bool exhausted{false};
@@ -1698,6 +1714,9 @@ namespace Coordinator
         std::vector<std::int32_t> scratchWaveClaims;
         std::vector<std::uint8_t> scratchEngaged;
         std::vector<std::size_t> scratchE0Strikers;
+        std::vector<std::int32_t> scratchDatedClaims;
+        std::vector<double> scratchDatedCoverage;
+        std::vector<std::int32_t> scratchDatedStops;
         std::vector<GreedyTurnOutcome> scratchCarryPrefix;
         GreedyTurnOutcome scratchCarryReplay;
         std::vector<std::vector<CachedTemplateScore>> scratchCarrySlots;
@@ -1735,8 +1754,21 @@ namespace Coordinator
         std::vector<std::uint64_t> scratchScreenCovBits;
         std::vector<MilliFunds> scratchScreenSurpluses;
         std::unordered_map<GreedyMemoArenaKey, GreedyMemoVal, GreedyMemoKeyHash, GreedyMemoKeyEq> greedyMemo;
-        std::unordered_map<TomorrowArenaKey, MilliFunds, TomorrowCacheKeyHash, TomorrowCacheKeyEq> tomorrowCache;
+        struct TomorrowValue
+        {
+            MilliFunds value{};
+            MilliFunds minFunds{};
+            MilliFunds maxFunds{std::numeric_limits<MilliFunds>::max()};
+
+            bool includes(MilliFunds funds) const noexcept
+            {
+                return minFunds <= funds && funds <= maxFunds;
+            }
+        };
+        std::unordered_map<TomorrowArenaKey, TomorrowValue, TomorrowCacheKeyHash, TomorrowCacheKeyEq> tomorrowCache;
         std::unordered_map<CarryoverLpKey, CarryoverLpCurve, CarryoverLpKeyHash, CarryoverLpKeyEq> carryoverLpCache;
+        std::map<std::int32_t, CarryRootQuotes> carryRootQuotes;
+        std::map<std::int32_t, CarryCoverageReads> carryCoverageReads;
         std::unordered_map<CapperCacheKey, CapperCacheVal, CapperCacheKeyHash, CapperCacheKeyEq> capperCache;
         std::unordered_map<TransportCacheKey, TransportCacheVal, TransportCacheKeyHash, TransportCacheKeyEq> transportCache;
         std::unordered_map<ScreenCacheKey, MilliFunds, ScreenCacheKeyHash, ScreenCacheKeyEq> screenCache;

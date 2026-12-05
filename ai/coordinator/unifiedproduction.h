@@ -140,6 +140,16 @@ namespace Coordinator
         MilliFunds bestE0FriendlyStrikeNet{0};
     };
 
+    struct ProductionDawnFinance
+    {
+        MilliFunds openingFunds{};
+        MilliFunds income{};
+        MilliFunds nextRepair{};
+        MilliFunds secondRepair{};
+        std::int32_t ownerId{-1};
+        friend bool operator==(const ProductionDawnFinance &, const ProductionDawnFinance &) = default;
+    };
+
     struct UnifiedProductionSite
     {
         TilePoint tile{INVALID_TILE};
@@ -164,6 +174,7 @@ namespace Coordinator
         // Earliest turn in [1, H-1] where uncovered local enemy combat surplus can occupy/overrun this site pad.
         std::int32_t overrunTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         MilliFunds overrunHoldValue{0};
+        std::optional<ProductionDawnFinance> ownerDawnFinance;
     };
 
     struct ProductionCapturableProperty
@@ -487,6 +498,7 @@ namespace Coordinator
                                           std::span<const std::int32_t> claimedTurnOverride = {},
                                           std::int64_t * liveWorkLeft = nullptr) const;
 
+        std::optional<MilliFunds> enemyProjectedDawnFunds() const;
         MilliFunds enemySpendableFunds() const;
         ProductionPlan enemyPlanBuilds(std::span<const TilePoint> openEnemySites,
                                        MilliFunds spendableFunds = -1,
@@ -906,6 +918,7 @@ namespace Coordinator
             bool indirectChanged{false};
             bool capperCountChanged{false};
             bool aaChanged{false};
+            bool liveAirCoverageChanged{false};
             bool navalChanged{false};
             bool combatTransportSlotsChanged{false};
             bool rescuedFuelChanged{false};

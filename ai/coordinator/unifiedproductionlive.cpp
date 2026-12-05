@@ -383,8 +383,18 @@ namespace Coordinator
                 return;
             const MilliFunds eIncome = ctx.ownerIncome(enemyPlayer);
             const MilliFunds eRawWave0Budget = ctx.ownerFunds(enemyPlayer) + eIncome;
+            const auto ownerId = enemyPlayer.getPlayerID();
+            const auto publishDawnFinance = [&](MilliFunds funds, MilliFunds firstRepair, MilliFunds secondRepair) {
+                for (std::size_t i = 0; i < ownRoster.siteEnemyOwnerId.size(); ++i)
+                    if (ownRoster.siteEnemyOwnerId[i] == ownerId)
+                        ownRoster.input.sites[i].ownerDawnFinance = ProductionDawnFinance{
+                            funds, eIncome, firstRepair, secondRepair, ownerId};
+            };
             if (eRawWave0Budget <= 0 && eIncome <= 0)
+            {
+                publishDawnFinance(0, 0, 0);
                 return;
+            }
 
             ProductionModelInput eInp;
             eInp.width = ownRoster.input.width;
@@ -406,11 +416,12 @@ namespace Coordinator
             collectSitesForSide(ctx, enemyRoster, &ownRoster.input);
             collectOwnUnitsForSide(ctx, enemyRoster);
             const MilliFunds eWave0Budget = std::max<MilliFunds>(0, eRawWave0Budget - enemyRoster.repairWave0);
-            if (eWave0Budget <= 0 && eIncome <= 0)
-                return;
             eInp.currentFunds = eWave0Budget;
             eInp.nextTurnRepairBill = std::min(eWave0Budget + eIncome, enemyRoster.repairWave1);
             eInp.wave2RepairBill = std::min(eIncome, enemyRoster.repairWave2);
+            publishDawnFinance(eWave0Budget, eInp.nextTurnRepairBill, eInp.wave2RepairBill);
+            if (eWave0Budget <= 0 && eIncome <= 0)
+                return;
 
             collectHostileUnitsForSide(ctx, enemyRoster);
             populateTransportAndSpatialTemplates(ctx, enemyPlayer, eInp.templates, enemyRoster.templateProbes, enemyRoster.templateById);
