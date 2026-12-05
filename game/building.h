@@ -368,6 +368,7 @@ public:
     Q_INVOKABLE QVector<qint32> getRepairTypes();
     // Empty means the building script has no compatible pure dawn-service declaration.
     std::optional<qint32> quoteDawnBaseRepairSteps();
+    std::optional<double> quoteOwnDawnFuelShare();
     /**
      * @brief endOfTurn
      */

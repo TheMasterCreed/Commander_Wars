@@ -114,5 +114,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var CRUISER = new Constructor();
+CRUISER.dawnTransportRefillQuoteHandler = CRUISER.startOfTurn;
 CRUISER.dawnFuelQuoteHandler = CRUISER.startOfTurn;
 CRUISER.dawnFuelQuoteGetter = CRUISER.getDawnFuelUpkeep;

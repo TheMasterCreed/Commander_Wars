@@ -458,3 +458,5 @@ UNIT.usesStandardRepair = (function(standardRepair)
         return UNIT.repairUnit === standardRepair;
     };
 })(UNIT.repairUnit);
+
+UNIT.transportRefillQuoteHandler = UNIT.transporterRefilling;

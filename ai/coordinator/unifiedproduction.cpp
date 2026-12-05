@@ -365,6 +365,7 @@ namespace Coordinator
         out.boughtCombatTransportSlots = s.boughtCombatTransportSlots;
         out.boughtCombatTrSiteMask = s.boughtCombatTrSiteMask;
         out.capperFerrySeatState = s.capperFerrySeatState;
+        out.ferryBoardings = s.ferryBoardings;
         return out;
     }
 
@@ -961,7 +962,25 @@ namespace Coordinator
             mirror.planWorkBudget = src.planWorkBudget;
             mirror.workLeft = workLeft;
             mirror.grids = src.grids;
+            mirror.immobileFerryOccupancy = src.immobileFerryOccupancy;
+            for (auto & occupant : mirror.immobileFerryOccupancy)
+            {
+                if (occupant == FerryOccupant::Allied)
+                    occupant = FerryOccupant::Hostile;
+                else if (occupant == FerryOccupant::Hostile)
+                    occupant = FerryOccupant::Allied;
+            }
             mirror.templates = src.templates;
+            for (auto & unit : mirror.templates)
+            {
+                for (auto & service : unit.dawnFuelServiceByCell)
+                {
+                    if (service.owner == OwnerSign::Ours)
+                        service.owner = OwnerSign::Enemy;
+                    else if (service.owner == OwnerSign::Enemy)
+                        service.owner = OwnerSign::Ours;
+                }
+            }
             mirror.totalFriendlyCombatCapital = src.totalEnemyCombatCapital;
             mirror.totalEnemyCombatCapital = src.totalFriendlyCombatCapital;
             mirror.friendlyDirectCapital = src.enemyDirectCapital;
@@ -1405,8 +1424,11 @@ namespace Coordinator
     }
 
     MilliFunds UnifiedProductionModel::enemyMarginalOpenSitesValue(
-        std::span<const TilePoint> openEnemySites, MilliFunds spendableFunds, std::int64_t * liveWorkLeft) const
+        std::span<const TilePoint> openEnemySites, MilliFunds spendableFunds, std::int64_t * liveWorkLeft,
+        bool * budgetExhausted) const
     {
+        if (budgetExhausted != nullptr)
+            *budgetExhausted = false;
         if (openEnemySites.empty() || !valid())
             return 0;
         const bool hasEnemyBuildable = !m_input.templates.empty() &&
@@ -1419,7 +1441,8 @@ namespace Coordinator
             if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
             {
                 const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
-                return tbl->mirroredModel->marginalOpenSitesValue(openEnemySites, effFunds, {}, liveWorkLeft);
+                return tbl->mirroredModel->marginalOpenSitesValue(openEnemySites, effFunds, {}, liveWorkLeft,
+                                                                 budgetExhausted);
             }
         }
         MilliFunds sum = 0;
@@ -2087,9 +2110,10 @@ namespace Coordinator
     }
 
     UnifiedProductionModel::ProductionSearchState UnifiedProductionModel::searchStateFromOutcome(
-        const GreedyTurnOutcome & s, int siteIdx) const
+        const GreedyTurnOutcome & s, int siteIdx, const ProductionFerryWork * ferryWork) const
     {
         ProductionSearchState out;
+        out.ferryWork = ferryWork;
         out.coverage = s.coverage;
         out.claimedTurns = s.claims;
         out.directCapital = s.directCapital;
@@ -2113,6 +2137,7 @@ namespace Coordinator
         out.boughtCombatTransportSlots = s.boughtCombatTransportSlots;
         out.boughtCombatTrSiteMask = &s.boughtCombatTrSiteMask;
         out.capperFerrySeatState = &s.capperFerrySeatState;
+        out.ferryBoardings = s.ferryBoardings;
         return out;
     }
 

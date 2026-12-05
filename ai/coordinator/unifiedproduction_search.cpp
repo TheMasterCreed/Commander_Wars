@@ -1,6 +1,8 @@
 #include "ai/coordinator/unifiedproduction_internal.h"
 #include "ai/coordinator/unifiedteamvalue.h"
+#include <QScopeGuard>
 #include <QtGlobal>
+#include <numeric>
 #include <set>
 
 namespace Coordinator
@@ -469,7 +471,9 @@ namespace Coordinator
                 // A memo hit restores the entire winning outcome, including its claims.
                 st.claims,
                 stopBuf,
-                frontCapSpan};
+                frontCapSpan,
+                h.spawnTurn == 0 ? std::span<const ProductionFerryBoarding>(st.ferryBoardings)
+                                 : std::span<const ProductionFerryBoarding>{}};
         }
 
         FastCache::GreedyMemoArenaKey commitGreedyMemoKeyHelper(
@@ -504,6 +508,7 @@ namespace Coordinator
             k.claimsSpan = appendToArena(fast.greedyMemoClaimsArena, v.claims);
             k.stopSpan = appendToArena(fast.greedyMemoStopArena, v.stopTurns);
             k.frontCapSpan = appendToArena(fast.greedyMemoFrontCapArena, v.frontBoughtCap);
+            k.ferryBoardings.assign(v.ferryBoardings.begin(), v.ferryBoardings.end());
             return k;
         }
 
@@ -590,6 +595,17 @@ namespace Coordinator
             std::int64_t & workRemaining;
             bool & budgetExhausted;
         };
+
+        template <typename Quote>
+        CandidateScore quoteWithGreedyFerryWork(GreedySearchCtx & ctx, Quote quote)
+        {
+            std::int64_t used = 0;
+            const ProductionFerryWork work{used, ctx.workRemaining};
+            const auto score = quote(&work);
+            ctx.workRemaining -= used;
+            ctx.budgetExhausted |= work.exhausted;
+            return score;
+        }
 
         MilliFunds scoreGreedyStateValue(GreedySearchCtx & ctx, const GreedyTurnOutcome & st)
         {
@@ -703,7 +719,9 @@ namespace Coordinator
                          Access::templateCostFor(ctx.mdl, forcedSiteIdx, forcedTmpl, ctx.spawnTurn) <= out.remainingFunds)
                 {
                     ctx.workRemaining = std::max<std::int64_t>(0, ctx.workRemaining - elementaryProdEvalCost(input));
-                    committedSc = Access::quotePurchase(ctx.mdl, forcedSiteIdx, forcedTmpl, ctx.spawnTurn, out, true);
+                    committedSc = quoteWithGreedyFerryWork(ctx, [&](const ProductionFerryWork * work) {
+                        return Access::quotePurchase(ctx.mdl, forcedSiteIdx, forcedTmpl, ctx.spawnTurn, out, true, nullptr, work);
+                    });
                     forcedIsStaging = canStageCombatFerryHelper(
                         ctx.mdl, forcedSiteIdx, forcedTmpl, ctx.spawnTurn, out, committedSc) ||
                         (ctx.spawnTurn == 0 && Access::canStageCapperFerryBase(ctx.mdl, forcedSiteIdx, forcedTmpl,
@@ -724,7 +742,9 @@ namespace Coordinator
                      (committedSc.role == ProductionRole::Combat && fast != nullptr &&
                       !fast->snap().guardedFerryEnemyList.empty())))
                 {
-                    committedSc = Access::quotePurchase(ctx.mdl, forcedSiteIdx, forcedTmpl, ctx.spawnTurn, out, true);
+                    committedSc = quoteWithGreedyFerryWork(ctx, [&](const ProductionFerryWork * work) {
+                        return Access::quotePurchase(ctx.mdl, forcedSiteIdx, forcedTmpl, ctx.spawnTurn, out, true, nullptr, work);
+                    });
                     if (committedSc.cost > out.remainingFunds || committedSc.utility <= 0)
                     {
                         out = ctx.emptyOut;
@@ -845,7 +865,9 @@ namespace Coordinator
                                     ++fast->prof.incMiss;
                                 ctx.workRemaining = std::max<std::int64_t>(
                                     0, ctx.workRemaining - elementaryProdEvalCost(input));
-                                sc = Access::scoreSiteTemplateIncremental(ctx.mdl, siteIdx, ti, ctx.spawnTurn, out, slot);
+                                sc = quoteWithGreedyFerryWork(ctx, [&](const ProductionFerryWork * work) {
+                                    return Access::scoreSiteTemplateIncremental(ctx.mdl, siteIdx, ti, ctx.spawnTurn, out, slot, work);
+                                });
                             }
                         }
                         else
@@ -854,7 +876,9 @@ namespace Coordinator
                                 ++fast->prof.incMiss;
                             ctx.workRemaining = std::max<std::int64_t>(
                                 0, ctx.workRemaining - elementaryProdEvalCost(input));
-                            sc = Access::quotePurchaseReadOnly(ctx.mdl, siteIdx, ti, ctx.spawnTurn, out);
+                            sc = quoteWithGreedyFerryWork(ctx, [&](const ProductionFerryWork * work) {
+                                return Access::quotePurchaseReadOnly(ctx.mdl, siteIdx, ti, ctx.spawnTurn, out, work);
+                            });
                         }
                         if (sc.utility <= 0)
                             continue;
@@ -888,7 +912,9 @@ namespace Coordinator
                     (committedSc.role == ProductionRole::Combat && fast != nullptr &&
                      !fast->snap().guardedFerryEnemyList.empty()))
                 {
-                    committedSc = Access::quotePurchase(ctx.mdl, bestSiteIdx, bestCand.templateIndex, ctx.spawnTurn, out, true);
+                    committedSc = quoteWithGreedyFerryWork(ctx, [&](const ProductionFerryWork * work) {
+                        return Access::quotePurchase(ctx.mdl, bestSiteIdx, bestCand.templateIndex, ctx.spawnTurn, out, true, nullptr, work);
+                    });
                     if (committedSc.utility <= 0)
                         break;
                 }
@@ -1052,7 +1078,47 @@ namespace Coordinator
             GreedyTurnOutcome indirectCombat;
             GreedyTurnOutcome screenAndTr;
             GreedyTurnOutcome capperUnlocked;
+            MilliFunds paidFerryCaptureCeiling{0};
         };
+
+        MilliFunds paidFerryCaptureCeiling(const UnifiedProductionModel & mdl, const FastCache & fast)
+        {
+            const auto & input = Access::input(mdl);
+            // Each rider can improve each property at most once. A paid route
+            // needs a real hull in a witness and does not need one in this ceiling.
+            __int128 stocks = 0;
+            for (const auto & property : input.properties)
+            {
+                if (property.blocked)
+                    continue;
+                MilliFunds most = 0;
+                for (std::int32_t turn = 1; turn < input.horizonTurns; ++turn)
+                    most = std::max(most, Access::propertyStreamValue(mdl, property, turn));
+                stocks += most;
+            }
+            const auto & baseThreats = Access::enemyPerTurnThreat(mdl);
+            MilliFunds bestScreen = 0;
+            const auto maxFunds = std::numeric_limits<MilliFunds>::max();
+            for (std::size_t ei = 0; ei < input.enemies.size(); ++ei)
+            {
+                const auto & enemy = input.enemies[ei];
+                auto threat = ei < baseThreats.size() ? baseThreats[ei] : 0;
+                for (const auto & mode : fast.snap().screenThreatByEnemy)
+                {
+                    if (ei >= mode.size())
+                        continue;
+                    for (const auto & choice : mode[ei])
+                        threat = std::max(threat, choice.threat);
+                }
+                const auto potential = std::ceil(static_cast<double>(threat) * std::max(0.0, enemy.hp / UNIFIED_PROD_FULL_HP));
+                if (potential > 0)
+                    bestScreen = std::max(bestScreen, potential >= static_cast<double>(maxFunds)
+                        ? maxFunds : static_cast<MilliFunds>(potential));
+            }
+            // A residual screen is booked against at most one enemy, with
+            // coverage, arrival and absorbed damage able only to reduce the quote.
+            return static_cast<MilliFunds>(std::min<__int128>(maxFunds, stocks + bestScreen));
+        }
 
         void applyOptimisticCombatBoost(
             GreedyTurnOutcome & s, MilliFunds maxSpend, std::int32_t kSites, std::int32_t maxSlots,
@@ -1127,6 +1193,9 @@ namespace Coordinator
             out.screenAndTr.absorbedE0StrikerMask = allAbsorbedE0;
             out.capperUnlocked = out.screenAndTr;
             out.capperUnlocked.coverage.assign(input.enemies.size(), 1.0);
+            if (maxSlots > 0 && fast != nullptr && fast->snap().transportTablesReady &&
+                std::ranges::any_of(fast->snap().boughtTransportBySiteCapTmpl, [](const auto & legs) { return !legs.empty(); }))
+                out.paidFerryCaptureCeiling = paidFerryCaptureCeiling(mdl, *fast);
             return out;
         }
 
@@ -1160,11 +1229,19 @@ namespace Coordinator
                 bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr).utility);
                 if (tmpl.canCapture || tmpl.isTransporter)
                     bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.capperUnlocked).utility);
+                if (wave == 0 && tmpl.canCapture && corners.paidFerryCaptureCeiling > 0)
+                {
+                    const auto & legs = fast->snap().boughtTransportBySiteCapTmpl;
+                    const auto key = static_cast<std::size_t>(siteIdx) * input.templates.size() + static_cast<std::size_t>(ti);
+                    if (key < legs.size() && !legs[key].empty())
+                        bestU = std::max(bestU, corners.paidFerryCaptureCeiling);
+                }
                 if (hasPadE0)
                 {
                     const auto e0Root = Access::computeE0PadOutcome(
                         mdl, siteIdx, ti, wave, base.coverage, base.absorbedE0StrikerMask);
-                    bestU += padHoldPad + e0Root.enemyCounterLoss + e0Root.absorbedAltThreat;
+                    const __int128 sum = static_cast<__int128>(bestU) + padHoldPad + e0Root.enemyCounterLoss + e0Root.absorbedAltThreat;
+                    bestU = static_cast<MilliFunds>(std::min<__int128>(std::numeric_limits<MilliFunds>::max(), sum));
                 }
                 if (bestU > 0)
                     items.push_back({ti, c, bestU});
@@ -1277,7 +1354,9 @@ namespace Coordinator
                          !fast->snap().guardedFerryEnemyList.empty());
                     if (needsCommit)
                     {
-                        committed = Access::quotePurchase(ctx.mdl, siteIdx, ti, ctx.spawnTurn, next, true);
+                        committed = quoteWithGreedyFerryWork(ctx, [&](const ProductionFerryWork * work) {
+                            return Access::quotePurchase(ctx.mdl, siteIdx, ti, ctx.spawnTurn, next, true, nullptr, work);
+                        });
                         if (committed.utility <= 0 &&
                             !canStageCombatFerryHelper(ctx.mdl, siteIdx, ti, ctx.spawnTurn, state, committed))
                         {
@@ -2233,6 +2312,7 @@ namespace Coordinator
             std::vector<CandidateScore> scored;
             scored.reserve(siteInfo.buildableTemplateIndices.size());
             std::vector<CandidateScore> staged;
+            const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
             for (std::size_t bi = 0; bi < siteInfo.buildableTemplateIndices.size(); ++bi)
             {
                 const int ti = siteInfo.buildableTemplateIndices[bi];
@@ -2241,11 +2321,13 @@ namespace Coordinator
                 if (Access::templateCostFor(mdl, siteIdx, ti, 0) > st.remainingFunds)
                     continue;
                 const bool slotCached = incSlots != nullptr && (*incSlots)[bi].validMask == CachedTemplateScore::VALID_ALL;
-                if (!slotCached)
-                    workSpent += elementaryProdEvalCost(input);
+                if (!slotCached && !work.charge(elementaryProdEvalCost(input)))
+                    break;
                 const CandidateScore sc = incSlots != nullptr
-                    ? Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, 0, st, (*incSlots)[bi])
-                    : Access::quotePurchaseReadOnly(mdl, siteIdx, ti, 0, st);
+                    ? Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, 0, st, (*incSlots)[bi], &work)
+                    : Access::quotePurchaseReadOnly(mdl, siteIdx, ti, 0, st, &work);
+                if (work.exhausted)
+                    break;
                 if (sc.utility > 0)
                     scored.push_back(sc);
                 else if (canStageCombatFerryHelper(mdl, siteIdx, ti, 0, st, sc) ||
@@ -2297,6 +2379,77 @@ namespace Coordinator
             }
         }
 
+        bool canVisitPaidFerryChoices(const UnifiedProductionModel & mdl, int site, int ti,
+                                      const GreedyTurnOutcome & state)
+        {
+            const auto & input = Access::input(mdl);
+            if (state.boughtCapperTransportSlots <= 0 || ti < 0 ||
+                static_cast<std::size_t>(ti) >= input.templates.size() || !input.templates[ti].canCapture ||
+                Access::templateCostFor(mdl, site, ti, 0) > state.remainingFunds)
+                return false;
+            const auto & legs = Access::fast(mdl).snap().boughtTransportBySiteCapTmpl;
+            const auto index = static_cast<std::size_t>(site) * input.templates.size() + static_cast<std::size_t>(ti);
+            return index < legs.size() && !legs[index].empty();
+        }
+
+        template <typename Visit>
+        void visitExactPaidFerryChoices(const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+                                        int site, int ti, const GreedyTurnOutcome & state,
+                                        const std::optional<ProductionFerryBoarding> & preferred,
+                                        std::span<const ProductionBuildOrder> purchased, std::int64_t & workSpent, Visit apply)
+        {
+            if (workSpent >= ctx.branchWorkBudget || !canVisitPaidFerryChoices(mdl, site, ti, state))
+                return;
+            const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
+            const ProductionFerryOfferVisitor visit = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
+                if (preferred != boarding)
+                    apply(boarding, gain);
+                return workSpent < ctx.branchWorkBudget;
+            };
+            const auto fundsAfterPurchase = state.remainingFunds - Access::templateCostFor(mdl, site, ti, 0);
+            const auto & input = Access::input(mdl);
+            const auto & fast = Access::fast(mdl);
+            const auto & legs = fast.snap().boughtTransportBySiteCapTmpl;
+            const auto templateCount = input.templates.size();
+            bool anotherPaidRiderPossible = false;
+            for (const int other : ctx.sites)
+            {
+                if (!work.charge())
+                    return;
+                if (other == site || fast.siteMinBuildableCost[other] > fundsAfterPurchase)
+                    continue;
+                const auto & siteInfo = input.sites[other];
+                if (!work.charge(static_cast<std::int64_t>(purchased.size())))
+                    return;
+                if (std::ranges::find(purchased, siteInfo.tile, &ProductionBuildOrder::tile) != purchased.end())
+                    continue;
+                for (const int candidate : siteInfo.buildableTemplateIndices)
+                {
+                    if (!work.charge())
+                        return;
+                    if (candidate < 0 || static_cast<std::size_t>(candidate) >= templateCount)
+                        continue;
+                    const auto & rider = input.templates[candidate];
+                    const auto key = static_cast<std::size_t>(other) * templateCount + candidate;
+                    if (!rider.canCapture || rider.captureRate <= 0 || rider.movementPoints <= 0 ||
+                        key >= legs.size() || legs[key].empty())
+                        continue;
+                    const auto cost = Access::templateCostFor(mdl, other, candidate, 0);
+                    if (cost > 0 && cost <= fundsAfterPurchase)
+                    {
+                        anotherPaidRiderPossible = true;
+                        break;
+                    }
+                }
+                if (anotherPaidRiderPossible)
+                    break;
+            }
+            // Only a later paid rider sees the dated ferry reservations.
+            // The claim ledger and native booking are still needed at a leaf.
+            const ProductionFerryEnumeration enumerate{work, visit, anotherPaidRiderPossible};
+            Access::visitPaidFerryCaptures(mdl, site, ti, state, enumerate);
+        }
+
         void refillEarlierExactSites(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const std::vector<std::size_t> & openEarlier, std::size_t idx,
@@ -2336,30 +2489,103 @@ namespace Coordinator
                     continue;
                 if (ctx.rootUtilBySiteTmpl[static_cast<std::size_t>(fillSite) * nRootTmpls + static_cast<std::size_t>(ti)] > 0)
                     continue;
-                workSpent += elementaryProdEvalCost(input);
-                const CandidateScore sc = Access::quotePurchaseReadOnly(mdl, fillSite, ti, 0, st);
+                const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
+                if (!work.charge(elementaryProdEvalCost(input)))
+                {
+                    localBest.budgetExhausted = true;
+                    return;
+                }
+                const CandidateScore sc = Access::quotePurchaseReadOnly(mdl, fillSite, ti, 0, st, &work);
+                if (work.exhausted)
+                {
+                    localBest.budgetExhausted = true;
+                    return;
+                }
                 if (sc.utility > 0)
                     scoredEarlier.push_back(sc);
             }
             auto candidates = sortedPositiveCandidates(std::move(scoredEarlier));
             pruneExactDominatedCandidates(mdl, fillSite, candidates);
-            for (const auto & preSc : candidates)
+            const auto apply = [&](int ti, const ProductionFerryBoarding * boarding, bool allowPaidFerry = true,
+                                   std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt) {
+                const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
+                if (!work.charge(elementaryProdEvalCost(input)))
+                    return;
+                GreedyTurnOutcome next = st;
+                const auto sc = Access::quotePurchase(mdl, fillSite, ti, 0, next, true, boarding, &work, allowPaidFerry, enumeratedCaptureGain);
+                if (work.exhausted || sc.utility <= 0 || (boarding != nullptr && sc.ferryBoarding != *boarding))
+                    return;
+                Access::advancePurchase(mdl, next, sc, fillSite);
+                ord.push_back(Access::purchaseOrder(mdl, fillSite, sc));
+                refillEarlierExactSites(ctx, mdl, openEarlier, idx + 1, next, ord, true, workSpent, localBest);
+                ord.pop_back();
+            };
+            for (const auto & score : candidates)
+                apply(score.templateIndex, nullptr);
+            for (const int ti : input.sites[fillSite].buildableTemplateIndices)
             {
-                if (workSpent >= ctx.branchWorkBudget)
+                const auto candidate = std::ranges::find(candidates, ti, &CandidateScore::templateIndex);
+                const auto preferred = candidate == candidates.end() ? std::nullopt : candidate->ferryBoarding;
+                if (preferred)
+                    apply(ti, nullptr, false);
+                visitExactPaidFerryChoices(ctx, mdl, fillSite, ti, st, preferred, ord, workSpent,
+                    [&](const auto & boarding, MilliFunds gain) { apply(ti, &boarding, true, gain); });
+            }
+            if (workSpent >= ctx.branchWorkBudget)
+                localBest.budgetExhausted = true;
+        }
+
+        void extendEarlierExactSites(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl, const GreedyTurnOutcome & leaf,
+            const std::vector<ProductionBuildOrder> & orders, std::span<const std::uint8_t> usedSites,
+            std::int64_t & workSpent, ProductionPlan & localBest)
+        {
+            const auto & input = Access::input(mdl);
+            const auto & fast = Access::fast(mdl);
+            const bool laterUnlock = leaf.directCapital > ctx.rootState.directCapital ||
+                leaf.boughtCapperTransportSlots > ctx.rootState.boughtCapperTransportSlots ||
+                leaf.boughtCombatTransportSlots > ctx.rootState.boughtCombatTransportSlots ||
+                !fast.snap().guardedFerryEnemyList.empty();
+            if (!laterUnlock || leaf.remainingFunds <= 0)
+                return;
+            std::size_t maxUsedPos = 0;
+            for (std::size_t p = 0; p < usedSites.size(); ++p)
+            {
+                if (usedSites[p] != 0)
+                    maxUsedPos = p;
+            }
+            std::vector<std::size_t> openEarlier;
+            const auto tmplCount = input.templates.size();
+            const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
+            for (std::size_t p = 0; p < maxUsedPos; ++p)
+            {
+                if (usedSites[p] != 0)
+                    continue;
+                const int site = ctx.sites[p];
+                const auto canExtend = [&](int ti) {
+                    if (ti < 0 || static_cast<std::size_t>(ti) >= tmplCount)
+                        return false;
+                    if (canVisitPaidFerryChoices(mdl, site, ti, leaf))
+                        return true;
+                    const auto cost = Access::templateCostFor(mdl, site, ti, 0);
+                    if (cost <= 0 || cost > leaf.remainingFunds ||
+                        ctx.rootUtilBySiteTmpl[static_cast<std::size_t>(site) * tmplCount + ti] > 0 ||
+                        !work.charge(elementaryProdEvalCost(input)))
+                        return false;
+                    return Access::quotePurchaseReadOnly(mdl, site, ti, 0, leaf, &work).utility > 0;
+                };
+                if (std::ranges::any_of(input.sites[site].buildableTemplateIndices, canExtend))
+                    openEarlier.push_back(p);
+                if (work.exhausted)
                 {
                     localBest.budgetExhausted = true;
                     return;
                 }
-                workSpent += elementaryProdEvalCost(input);
-                GreedyTurnOutcome nextSt = st;
-                const CandidateScore committed = Access::quotePurchase(mdl, fillSite, preSc.templateIndex, 0, nextSt, true);
-                if (committed.utility <= 0)
-                    continue;
-                Access::advancePurchase(mdl, nextSt, committed, fillSite);
-                ord.push_back(Access::purchaseOrder(mdl, fillSite, committed));
-                refillEarlierExactSites(
-                    ctx, mdl, openEarlier, idx + 1, nextSt, ord, true, workSpent, localBest);
-                ord.pop_back();
+            }
+            if (!openEarlier.empty())
+            {
+                auto fillOrders = orders;
+                refillEarlierExactSites(ctx, mdl, openEarlier, 0, leaf, fillOrders, false, workSpent, localBest);
             }
         }
 
@@ -2371,140 +2597,76 @@ namespace Coordinator
         {
             if (localOrders.empty())
                 return;
-            if (!hasStagedCapper && !stagedCapTrPending)
+            const bool directLeaf = !hasStagedCapper && !stagedCapTrPending;
+            if (directLeaf)
                 considerExactLeaf(ctx, mdl, state, localOrders, workSpent, localBest);
-            const auto & input = Access::input(mdl);
-            const auto & fast = Access::fast(mdl);
-            const std::size_t nSites = ctx.sites.size();
-            const std::size_t nRootTmpls = input.templates.size();
-            int capperOrders = 0;
-            for (const auto & [sIdx, tIdx] : localOrderSiteTmpl)
+            if (localOrderSiteTmpl.size() < 2)
             {
-                (void)sIdx;
-                if (input.templates[static_cast<std::size_t>(tIdx)].canCapture)
-                    ++capperOrders;
-            }
-            const GreedyTurnOutcome * bestLeafState = (!hasStagedCapper && !stagedCapTrPending) ? &state : nullptr;
-            const std::vector<ProductionBuildOrder> * bestLeafOrders = bestLeafState != nullptr ? &localOrders : nullptr;
-            GreedyTurnOutcome canonStateStorage;
-            std::vector<ProductionBuildOrder> canonOrdersStorage;
-            if (localOrderSiteTmpl.size() >= 2)
-            {
-                std::vector<std::size_t> perm(localOrderSiteTmpl.size());
-                for (std::size_t i = 0; i < perm.size(); ++i)
-                    perm[i] = i;
-                std::ranges::sort(perm, [&](std::size_t a, std::size_t b) {
-                    return compareCanonSiteOrderPair(mdl, ctx.rootUtilBySiteTmpl, nRootTmpls, localOrderSiteTmpl, a, b);
-                });
-                bool differs = false;
-                for (std::size_t i = 0; i < perm.size(); ++i)
-                {
-                    if (perm[i] != i)
-                    {
-                        differs = true;
-                        break;
-                    }
-                }
-                if (differs)
-                {
-                    canonStateStorage = ctx.rootState;
-                    canonOrdersStorage.clear();
-                    canonOrdersStorage.reserve(perm.size());
-                    bool allValid = true;
-                    bool canonStagedCapTrPending = false;
-                    for (const std::size_t idx : perm)
-                    {
-                        if (workSpent >= ctx.branchWorkBudget)
-                        {
-                            localBest.budgetExhausted = true;
-                            allValid = false;
-                            break;
-                        }
-                        workSpent += elementaryProdEvalCost(input);
-                        const auto [sIdx, tIdx] = localOrderSiteTmpl[idx];
-                        const auto sc = Access::quotePurchase(mdl, sIdx, tIdx, 0, canonStateStorage, true);
-                        const bool stagedCombatTr =
-                            sc.utility <= 0 && canStageCombatFerryHelper(mdl, sIdx, tIdx, 0, canonStateStorage, sc);
-                        const bool stagedCapTr = sc.utility <= 0 && !stagedCombatTr && capperOrders > 0 &&
-                            Access::canStageCapperFerryBase(mdl, sIdx, tIdx, canonStateStorage, sc, capperOrders);
-                        if (sc.utility <= 0 && !stagedCombatTr && !stagedCapTr)
-                        {
-                            allValid = false;
-                            break;
-                        }
-                        canonStagedCapTrPending =
-                            (canonStagedCapTrPending || stagedCapTr) && !sc.usedBoughtCapperTransport;
-                        Access::advancePurchase(mdl, canonStateStorage, sc, sIdx);
-                        canonOrdersStorage.push_back(Access::purchaseOrder(mdl, sIdx, sc));
-                    }
-                    if (allValid && !canonStagedCapTrPending)
-                    {
-                        const bool sameAsLeaf = bestLeafState != nullptr && canonStateStorage == state;
-                        if (!sameAsLeaf)
-                            considerExactLeaf(ctx, mdl, canonStateStorage, canonOrdersStorage, workSpent, localBest);
-                        if (bestLeafState == nullptr || canonStateStorage.utility >= bestLeafState->utility)
-                        {
-                            bestLeafState = &canonStateStorage;
-                            bestLeafOrders = &canonOrdersStorage;
-                        }
-                    }
-                }
-            }
-            const bool laterUnlockedSynergy = bestLeafState != nullptr &&
-                (bestLeafState->directCapital > ctx.rootState.directCapital ||
-                 bestLeafState->boughtCapperTransportSlots > ctx.rootState.boughtCapperTransportSlots ||
-                 bestLeafState->boughtCombatTransportSlots > ctx.rootState.boughtCombatTransportSlots ||
-                 !fast.snap().guardedFerryEnemyList.empty());
-            if (!laterUnlockedSynergy || bestLeafState->remainingFunds <= 0)
+                if (directLeaf)
+                    extendEarlierExactSites(ctx, mdl, state, localOrders, usedSites, workSpent, localBest);
                 return;
-            std::size_t maxUsedPos = 0;
-            for (std::size_t p = 0; p < nSites; ++p)
-            {
-                if (usedSites[p] != 0)
-                    maxUsedPos = p;
             }
-            std::vector<std::size_t> openEarlier;
-            for (std::size_t p = 0; p < maxUsedPos; ++p)
+            const auto & input = Access::input(mdl);
+            const std::size_t nRootTmpls = input.templates.size();
+            const auto capperOrders = static_cast<std::int32_t>(std::ranges::count_if(localOrderSiteTmpl, [&](const auto & order) {
+                return input.templates[order.second].canCapture;
+            }));
+            std::vector<std::size_t> order(localOrderSiteTmpl.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::ranges::sort(order, [&](std::size_t a, std::size_t b) {
+                return compareCanonSiteOrderPair(mdl, ctx.rootUtilBySiteTmpl, nRootTmpls, localOrderSiteTmpl, a, b);
+            });
+            if (!std::ranges::is_sorted(order))
             {
-                if (usedSites[p] != 0)
-                    continue;
-                const int sIdx = ctx.sites[p];
-                if (static_cast<std::size_t>(sIdx) < fast.siteMinBuildableCost.size() &&
-                    bestLeafState->remainingFunds < fast.siteMinBuildableCost[static_cast<std::size_t>(sIdx)])
-                {
-                    continue;
-                }
-                bool hasUnlockedCandidate = false;
-                for (const int ti : input.sites[static_cast<std::size_t>(sIdx)].buildableTemplateIndices)
-                {
-                    if (ti < 0 || static_cast<std::size_t>(ti) >= nRootTmpls)
-                        continue;
-                    const MilliFunds tc = Access::templateCostFor(mdl, sIdx, ti, 0);
-                    if (tc <= 0 || tc > bestLeafState->remainingFunds)
-                        continue;
-                    if (ctx.rootUtilBySiteTmpl[static_cast<std::size_t>(sIdx) * nRootTmpls + static_cast<std::size_t>(ti)] > 0)
-                        continue;
+                std::vector<ProductionBuildOrder> canonOrders;
+                canonOrders.reserve(order.size());
+                const auto replay = [&](auto && self, std::size_t pos, const GreedyTurnOutcome & leaf, bool pending) -> void {
                     if (workSpent >= ctx.branchWorkBudget)
                     {
                         localBest.budgetExhausted = true;
                         return;
                     }
-                    workSpent += elementaryProdEvalCost(input);
-                    if (Access::quotePurchaseReadOnly(mdl, sIdx, ti, 0, *bestLeafState).utility > 0)
+                    if (pos == order.size())
                     {
-                        hasUnlockedCandidate = true;
-                        break;
+                        if (!pending && (!directLeaf || leaf != state))
+                        {
+                            considerExactLeaf(ctx, mdl, leaf, canonOrders, workSpent, localBest);
+                            extendEarlierExactSites(ctx, mdl, leaf, canonOrders, usedSites, workSpent, localBest);
+                        }
+                        return;
                     }
-                }
-                if (hasUnlockedCandidate)
-                    openEarlier.push_back(p);
+                    const auto [site, ti] = localOrderSiteTmpl[order[pos]];
+                    const auto advance = [&](const ProductionFerryBoarding * boarding, bool allowPaidFerry = true,
+                                             std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt)
+                        -> std::optional<ProductionFerryBoarding> {
+                        const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
+                        if (!work.charge(elementaryProdEvalCost(input)))
+                            return std::nullopt;
+                        GreedyTurnOutcome next = leaf;
+                        const auto sc = Access::quotePurchase(mdl, site, ti, 0, next, true, boarding, &work, allowPaidFerry, enumeratedCaptureGain);
+                        if (work.exhausted || (boarding != nullptr && sc.ferryBoarding != *boarding))
+                            return std::nullopt;
+                        const bool stagedCombatTr = sc.utility <= 0 && canStageCombatFerryHelper(mdl, site, ti, 0, leaf, sc);
+                        const bool stagedCapTr = sc.utility <= 0 && !stagedCombatTr && capperOrders > 0 &&
+                            Access::canStageCapperFerryBase(mdl, site, ti, leaf, sc, capperOrders);
+                        if (sc.utility <= 0 && !stagedCombatTr && !stagedCapTr)
+                            return std::nullopt;
+                        Access::advancePurchase(mdl, next, sc, site);
+                        canonOrders.push_back(Access::purchaseOrder(mdl, site, sc));
+                        self(self, pos + 1, next, (pending || stagedCapTr) && !sc.usedBoughtCapperTransport);
+                        canonOrders.pop_back();
+                        return sc.ferryBoarding;
+                    };
+                    const auto preferred = advance(nullptr);
+                    if (preferred)
+                        advance(nullptr, false);
+                    visitExactPaidFerryChoices(ctx, mdl, site, ti, leaf, preferred, canonOrders, workSpent,
+                        [&](const auto & boarding, MilliFunds gain) { advance(&boarding, true, gain); });
+                };
+                replay(replay, 0, ctx.rootState, false);
             }
-            if (!openEarlier.empty())
-            {
-                std::vector<ProductionBuildOrder> fillOrders = *bestLeafOrders;
-                refillEarlierExactSites(
-                    ctx, mdl, openEarlier, 0, *bestLeafState, fillOrders, false, workSpent, localBest);
-            }
+            if (directLeaf)
+                extendEarlierExactSites(ctx, mdl, state, localOrders, usedSites, workSpent, localBest);
         }
 
         using ExactScoreFrame = std::vector<std::vector<CachedTemplateScore>>;
@@ -2574,14 +2736,17 @@ namespace Coordinator
                 usedSites[pos] = 1;
                 const auto combined = buildExactSiteCandidates(
                     ctx, mdl, pos, site, state, &scoreStack[frameDepth][pos], workSpent);
-                for (const auto & preSc : combined)
-                {
+                const auto visitPurchase = [&](const CandidateScore & preSc, const ProductionFerryBoarding * required,
+                                               bool allowPaidFerry = true,
+                                               std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt) {
+                    if (workSpent >= ctx.branchWorkBudget)
+                        return;
                     const int ti = preSc.templateIndex;
                     if (ti < 0 || ti >= static_cast<int>(input.templates.size()))
-                        continue;
+                        return;
                     const MilliFunds tCost = Access::templateCostFor(mdl, site, ti, 0);
                     if (tCost <= 0 || tCost > state.remainingFunds)
-                        continue;
+                        return;
                     auto next = state;
                     CandidateScore committedSc = preSc;
                     bool stagedCap = false;
@@ -2591,15 +2756,19 @@ namespace Coordinator
                         preSc.usedCombatTransport ||
                         (preSc.role == ProductionRole::Combat && !snap.guardedFerryEnemyList.empty()))
                     {
-                        committedSc = Access::quotePurchase(mdl, site, ti, 0, next, true);
-                        workSpent += elementaryProdEvalCost(input);
+                        const ProductionFerryWork quoteWork{workSpent, ctx.branchWorkBudget};
+                        if (!quoteWork.charge(elementaryProdEvalCost(input)))
+                            return;
+                        committedSc = Access::quotePurchase(mdl, site, ti, 0, next, true, required, &quoteWork, allowPaidFerry, enumeratedCaptureGain);
+                        if (quoteWork.exhausted || (required != nullptr && committedSc.ferryBoarding != *required))
+                            return;
                         stagedCap = committedSc.utility <= 0 && canStageWave0Capper(ctx, mdl, pos, site, ti, committedSc);
                         const bool stagedCombatTr =
                             committedSc.utility <= 0 && canStageCombatFerryHelper(mdl, site, ti, 0, state, committedSc);
                         stagedCapTr = committedSc.utility <= 0 && !stagedCombatTr &&
                             canStageExactCapperFerry(ctx, mdl, pos, site, ti, state, committedSc);
                         if (committedSc.utility <= 0 && !stagedCombatTr && !stagedCapTr && !stagedCap)
-                            continue;
+                            return;
                     }
                     Access::advancePurchase(mdl, next, committedSc, site);
                     localOrders.push_back(Access::purchaseOrder(mdl, site, committedSc));
@@ -2638,6 +2807,22 @@ namespace Coordinator
                         localOrders, localOrderSiteTmpl, localBest);
                     localOrderSiteTmpl.pop_back();
                     localOrders.pop_back();
+                };
+                for (const auto & score : combined)
+                    visitPurchase(score, nullptr);
+
+                for (const int ti : input.sites[site].buildableTemplateIndices)
+                {
+                    const auto entry = std::ranges::find(combined, ti, &CandidateScore::templateIndex);
+                    const auto preferred = entry == combined.end() ? std::nullopt : entry->ferryBoarding;
+                    if (preferred)
+                        visitPurchase(*entry, nullptr, false);
+                    visitExactPaidFerryChoices(ctx, mdl, site, ti, state, preferred, localOrders, workSpent,
+                        [&](const auto & boarding, MilliFunds gain) {
+                            CandidateScore requested;
+                            requested.templateIndex = ti;
+                            visitPurchase(requested, &boarding, true, gain);
+                        });
                 }
                 usedSites[pos] = 0;
             }
@@ -3141,24 +3326,59 @@ namespace Coordinator
         return result;
     }
 
-    void UnifiedProductionModel::carryPurchasesForward(
-        ProductionModelInput & next, const ProductionPlan & plan, bool advanceWaveHorizon) const
+    bool UnifiedProductionModel::carryPurchasesForward(
+        ProductionModelInput & next, const ProductionPlan & plan, bool advanceWaveHorizon, std::int64_t * liveWorkLeft) const
     {
         std::unique_lock<std::shared_mutex> cacheLock;
         if (m_marginalCacheMutex)
             cacheLock = std::unique_lock<std::shared_mutex>(*m_marginalCacheMutex);
+        std::int64_t replayWork = 0;
+        const ProductionFerryWork work{replayWork, liveWorkLeft != nullptr ? std::max<std::int64_t>(0, *liveWorkLeft) : 0};
+        const auto chargeReplay = qScopeGuard([&] {
+            if (liveWorkLeft != nullptr)
+                *liveWorkLeft -= replayWork;
+        });
+        if (plan.spentFunds < 0 || plan.remainingFunds < 0 ||
+            plan.spentFunds > std::numeric_limits<MilliFunds>::max() - plan.remainingFunds)
+            return false;
         auto state = initialProductionState(plan.remainingFunds + plan.spentFunds, buildInitialCoverage(), buildClaimedTurns({}));
-        const bool hadLiveCombatUnits = !next.friendlyCombatUnits.empty();
+        std::vector<MilliFunds> survivingCapital;
+        survivingCapital.reserve(plan.orders.size());
+        std::vector<std::uint8_t> usedSites(m_input.sites.size(), 0);
         for (const auto & order : plan.orders)
         {
             const int site = findSiteIndex(order.tile, OwnerSign::Ours);
-            const auto sc = quotePurchase(site, order.templateIndex, 0, state, true);
+            if (site < 0 || usedSites[site] || order.cost <= 0 || order.cost > state.remainingFunds)
+                return false;
+            const auto & menu = m_input.sites[site].buildableTemplateIndices;
+            if (order.templateIndex < 0 || static_cast<std::size_t>(order.templateIndex) >= m_input.templates.size() ||
+                std::ranges::find(menu, order.templateIndex) == menu.end())
+                return false;
+            if (order.unitId != m_input.templates[order.templateIndex].unitId ||
+                (liveWorkLeft != nullptr && !work.charge()))
+                return false;
+            const auto sc = quotePurchase(site, order.templateIndex, 0, state, true,
+                order.ferryBoarding ? &*order.ferryBoarding : nullptr,
+                liveWorkLeft != nullptr ? &work : nullptr, order.ferryBoarding.has_value());
+            if (work.exhausted || sc.cost != order.cost || sc.ferryBoarding != order.ferryBoarding)
+                return false;
             advancePurchase(state, sc, site);
+            usedSites[site] = 1;
+            survivingCapital.push_back(sc.survivingCapital);
+        }
+        if (state.remainingFunds != plan.remainingFunds)
+            return false;
+
+        const bool hadLiveCombatUnits = !next.friendlyCombatUnits.empty();
+        for (std::size_t i = 0; i < plan.orders.size(); ++i)
+        {
+            const auto & order = plan.orders[i];
             const auto & boughtTmpl = m_input.templates[order.templateIndex];
+            const auto capital = survivingCapital[i];
             if (boughtTmpl.hasWeapons)
             {
-                next.totalFriendlyCombatCapital += sc.survivingCapital;
-                if (hadLiveCombatUnits && sc.survivingCapital > 0 && !boughtTmpl.ignoresCollision)
+                next.totalFriendlyCombatCapital += capital;
+                if (hadLiveCombatUnits && capital > 0 && !boughtTmpl.ignoresCollision)
                 {
                     next.friendlyCombatUnits.push_back(ProductionFriendlyCombatUnit{
                         .tile = order.tile,
@@ -3171,14 +3391,14 @@ namespace Coordinator
                         .bypassesGroundDefense = boughtTmpl.bypassesGroundDefense,
                         .ignoresCollision = boughtTmpl.ignoresCollision,
                         .unitType = boughtTmpl.unitType,
-                        .liveCapital = sc.survivingCapital,
+                        .liveCapital = capital,
                         .replacementCost = boughtTmpl.cost,
                     });
                 }
                 if (!boughtTmpl.canMoveAndFire && boughtTmpl.maxRange > 1 &&
                     !ProdInternal::isNavalUnitType(boughtTmpl.unitType))
                 {
-                    next.friendlyIndirectCapital += sc.survivingCapital;
+                    next.friendlyIndirectCapital += capital;
                 }
             }
         }
@@ -3291,16 +3511,21 @@ namespace Coordinator
             }
             next.fuelEndangeredUnits = std::move(remaining);
         }
+        return true;
     }
 
     MilliFunds UnifiedProductionModel::marginalOpenSitesValue(std::span<const TilePoint> openFriendlySites,
                                   MilliFunds spendableFunds,
                                   std::span<const std::int32_t> claimedTurnOverride,
-                                  std::int64_t * liveWorkLeft) const
+                                  std::int64_t * liveWorkLeft, bool * budgetExhausted) const
     {
+        if (budgetExhausted != nullptr)
+            *budgetExhausted = false;
         if (openFriendlySites.empty() || spendableFunds <= 0 || !valid())
             return 0;
         const ProductionPlan plan = planBuilds(openFriendlySites, spendableFunds, claimedTurnOverride, liveWorkLeft);
+        if (budgetExhausted != nullptr)
+            *budgetExhausted = plan.budgetExhausted;
         return std::max<MilliFunds>(0, plan.totalValue - plan.saveOnlyValue);
     }
 
@@ -3379,8 +3604,8 @@ namespace Coordinator
         {
             if (sc.usedCapperFerrySeat >= 0)
                 state.capperFerrySeatState.set(static_cast<std::size_t>(sc.usedCapperFerrySeat));
-            if (sc.usedBoughtCapperTransport && state.boughtCapperTransportSlots > 0)
-                --state.boughtCapperTransportSlots;
+            if (sc.ferryBoarding)
+                state.ferryBoardings.push_back(*sc.ferryBoarding);
         }
         if ((sc.role == ProductionRole::Transport || sc.role == ProductionRole::None) &&
             tmpl.isTransporter && tmpl.loadingPlace > 0 && snapPtr != nullptr && siteIdx >= 0)
@@ -3465,16 +3690,20 @@ namespace Coordinator
     }
 
     UnifiedProductionModel::CandidateScore UnifiedProductionModel::quotePurchase(
-        int site, int ti, int wave, GreedyTurnOutcome & state, bool commit) const
+        int site, int ti, int wave, GreedyTurnOutcome & state, bool commit,
+        const ProductionFerryBoarding * requiredBoarding, const ProductionFerryWork * ferryWork, bool allowPaidFerry,
+        std::optional<MilliFunds> enumeratedCaptureGain) const
     {
-        return scoreSiteTemplate(
-            site, ti, wave, searchStateFromOutcome(state, site), commit ? &state.claims : nullptr);
+        auto evalState = searchStateFromOutcome(state, site, ferryWork);
+        evalState.allowPaidFerry = allowPaidFerry;
+        return scoreSiteTemplate(site, ti, wave, evalState, commit ? &state.claims : nullptr, requiredBoarding,
+            enumeratedCaptureGain);
     }
 
     UnifiedProductionModel::CandidateScore UnifiedProductionModel::quotePurchaseReadOnly(
-        int site, int ti, int wave, const GreedyTurnOutcome & state) const
+        int site, int ti, int wave, const GreedyTurnOutcome & state, const ProductionFerryWork * ferryWork) const
     {
-        return scoreSiteTemplate(site, ti, wave, searchStateFromOutcome(state, site), nullptr);
+        return scoreSiteTemplate(site, ti, wave, searchStateFromOutcome(state, site, ferryWork), nullptr);
     }
 
     UnifiedProductionModel::GreedyTurnOutcome UnifiedProductionModel::evaluateSingleTurnGreedy(
@@ -3509,7 +3738,8 @@ namespace Coordinator
             initState.boughtTotalCapperTransportSlots, initState.boughtCombatTransportSlots,
             initState.boughtCombatTrSiteMask ? *initState.boughtCombatTrSiteMask : emptyBitMask,
             initState.capperFerrySeatState ? *initState.capperFerrySeatState : emptyBitMask,
-            {initState.coveredRelief.begin(), initState.coveredRelief.end()}};
+            {initState.coveredRelief.begin(), initState.coveredRelief.end()},
+            {initState.ferryBoardings.begin(), initState.ferryBoardings.end()}};
         if (siteIndices.empty() || budget <= 0)
             return emptyOut;
 
@@ -4349,7 +4579,8 @@ namespace Coordinator
         return {.tile = m_input.sites[site].tile, .unitId = m_input.templates[sc.templateIndex].unitId,
                 .templateIndex = sc.templateIndex, .cost = sc.cost, .survivingCapital = sc.survivingCapital, .utility = sc.utility,
                 .capperGain = sc.capperGain, .combatGain = sc.combatGain, .transportGain = sc.transportGain,
-                .resupplyGain = sc.resupplyGain, .rescuedFuelMask = sc.role == ProductionRole::Resupply ? sc.supportReservationMask.lo : 0, .arrivalTurns = sc.arrivalTurns};
+                .resupplyGain = sc.resupplyGain, .rescuedFuelMask = sc.role == ProductionRole::Resupply ? sc.supportReservationMask.lo : 0,
+                .arrivalTurns = sc.arrivalTurns, .ferryBoarding = sc.ferryBoarding};
     }
 
     void UnifiedProductionModel::searchExactToday(
@@ -4456,6 +4687,9 @@ namespace Coordinator
             // Seed a pre-fork greedy incumbent floor so root branches prune deterministically across thread counts.
             GreedyTurnOutcome greedySeed = rootState;
             std::vector<ProductionBuildOrder> seedOrders;
+            bool missingSeedBudget = false;
+            const auto seedBudget = resolveCallerProdWorkBudget(m_input, nullptr, workBudgetOverride, missingSeedBudget);
+            const ProductionFerryWork work{best.workUsed, seedBudget};
             for (std::size_t p = 0; p < nSites; ++p)
             {
                 const int sIdx = sites[p];
@@ -4469,7 +4703,9 @@ namespace Coordinator
                     const MilliFunds c = templateCostFor(sIdx, ti, 0);
                     if (c <= 0 || c > greedySeed.remainingFunds)
                         continue;
-                    const auto sc = quotePurchaseReadOnly(sIdx, ti, 0, greedySeed);
+                    const auto sc = quotePurchaseReadOnly(sIdx, ti, 0, greedySeed, &work);
+                    if (work.exhausted)
+                        break;
                     if (sc.utility <= 0)
                         continue;
                     const double eff = static_cast<double>(sc.utility) / static_cast<double>(std::max<MilliFunds>(1, c));
@@ -4480,9 +4716,13 @@ namespace Coordinator
                         bestTi = ti;
                     }
                 }
+                if (work.exhausted)
+                    break;
                 if (bestTi >= 0)
                 {
-                    const auto committed = quotePurchase(sIdx, bestTi, 0, greedySeed, true);
+                    const auto committed = quotePurchase(sIdx, bestTi, 0, greedySeed, true, nullptr, &work);
+                    if (work.exhausted)
+                        break;
                     if (committed.utility > 0)
                     {
                         advancePurchase(greedySeed, committed, sIdx);
@@ -4491,11 +4731,11 @@ namespace Coordinator
                 }
             }
             std::int64_t seedTmrwWork = 0;
-            if (!seedOrders.empty())
+            if (!seedOrders.empty() && !missingSeedBudget && best.workUsed < seedBudget)
             {
                 bool seedExhausted = false;
                 const MilliFunds seedTmrw = tomorrowAfter(
-                    futureSites, greedySeed, projectActiveClaims, workBudgetOverride, &seedExhausted, &seedTmrwWork);
+                    futureSites, greedySeed, projectActiveClaims, seedBudget - best.workUsed, &seedExhausted, &seedTmrwWork);
                 if (seedExhausted)
                     greedyFallback.budgetExhausted = true;
                 const MilliFunds seedTotal = greedySeed.utility + seedTmrw;
@@ -4512,6 +4752,7 @@ namespace Coordinator
                 }
             }
             best.workUsed += seedTmrwWork;
+            greedyFallback.budgetExhausted |= work.exhausted;
             finishPhase(&FastCache::ProdProfileStats::exactSeedNs);
         }
         else
@@ -4554,6 +4795,8 @@ namespace Coordinator
             std::vector<ExactRootBranch> rootBranches;
             const int site0 = sites[0];
             std::int64_t rootCandWork = 0;
+            const ProductionFerryWork rootWork{rootCandWork, remPlanBudget};
+            ctx.branchWorkBudget = remPlanBudget;
             if (static_cast<std::size_t>(site0) >= m_fast->siteMinBuildableCost.size() ||
                 rootState.remainingFunds >= m_fast->siteMinBuildableCost[static_cast<std::size_t>(site0)])
             {
@@ -4577,8 +4820,11 @@ namespace Coordinator
                         preSc.usedCombatTransport ||
                         (preSc.role == ProductionRole::Combat && !m_fast->snap().guardedFerryEnemyList.empty()))
                     {
-                        rootCandWork += elementaryProdEvalCost(m_input);
-                        committedSc = quotePurchase(site0, ti, 0, next, true);
+                        if (!rootWork.charge(elementaryProdEvalCost(m_input)))
+                            break;
+                        committedSc = quotePurchase(site0, ti, 0, next, true, nullptr, &rootWork);
+                        if (rootWork.exhausted)
+                            break;
                         stagedCap = committedSc.utility <= 0 &&
                             canStageWave0Capper(ctx, *this, 0, site0, ti, committedSc);
                         const bool stagedCombatTr =

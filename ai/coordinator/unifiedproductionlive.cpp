@@ -47,6 +47,31 @@ namespace Coordinator
             }
         };
 
+        void collectImmobileFerryOccupancy(ProductionModelInput & input, GameMap & map,
+                                            const BattlefieldKnowledge & knowledge, Player & viewer)
+        {
+            for (const auto & unit : knowledge.units())
+            {
+                if (unit.carrier != KnownUnit::NO_CARRIER || unit.hpRounded <= 0 || unit.movementPoints > 0 ||
+                    !map.onMap(unit.x, unit.y))
+                    continue;
+                auto * live = map.getTerrain(unit.x, unit.y)->getUnit();
+                if (live == nullptr || live->getOwner() == nullptr || live->getOwner()->getPlayerID() != unit.ownerId ||
+                    live->isStealthed(&viewer) || live->getBaseMovementPoints() > 0 ||
+                    live->getMovementpoints(QPoint(unit.x, unit.y)) > 0)
+                    continue;
+                if (input.immobileFerryOccupancy.empty())
+                    input.immobileFerryOccupancy.resize(static_cast<std::size_t>(input.width) * input.height);
+                auto * owner = unit.ownerId >= 0 && unit.ownerId < map.getPlayerCount()
+                    ? map.getPlayer(unit.ownerId) : nullptr;
+                const auto cell = static_cast<std::size_t>(unit.y) * input.width + unit.x;
+                if (owner == nullptr)
+                    input.immobileFerryOccupancy[cell] = FerryOccupant::UnknownSide;
+                else
+                    input.immobileFerryOccupancy[cell] = viewer.isEnemy(owner) ? FerryOccupant::Hostile : FerryOccupant::Allied;
+            }
+        }
+
         void resolveHorizonAndRules(
             GameMap & map, const PropertyStockField & stockField, ProductionModelInput & outInput)
         {
@@ -407,6 +432,7 @@ namespace Coordinator
             eInp.currentFunds = eRawWave0Budget;
             eInp.nextTurnIncome = eIncome;
             eInp.enemyRolloutPreprojected = true;
+            collectImmobileFerryOccupancy(eInp, ctx.map, ctx.knowledge, enemyPlayer);
             eInp.computeEnemySiteSurpluses = false;
             eInp.computeOwnSiteSurpluses = false;
             eInp.workLeft = ownRoster.input.workLeft;
@@ -516,7 +542,8 @@ namespace Coordinator
                     const MilliFunds repairTau = curModelPtr->input().nextTurnRepairBill;
                     curEInp.horizonTurns = std::max<std::int32_t>(2, eRollH - tau);
                     curEInp.computeOwnSiteSurpluses = false;
-                    curModelPtr->carryPurchasesForward(curEInp, prevPlan, true);
+                    if (!curModelPtr->carryPurchasesForward(curEInp, prevPlan, true, ownRoster.input.workLeft))
+                        break;
                     const MilliFunds waveBudget = std::max<MilliFunds>(
                         0, prevPlan.remainingFunds + curEInp.nextTurnIncome - repairTau);
                     const bool hasPendingClaimIncome = std::ranges::any_of(
@@ -814,6 +841,7 @@ namespace Coordinator
         input.enemyRolloutPreprojected = true;
         input.workLeft = workLeft;
         resolveHorizonAndRules(map, stockField, input);
+        collectImmobileFerryOccupancy(input, map, knowledge, player);
 
         LiveBoardFactCache ctx(map, player, knowledge, mobilityFields, oracle, properties, stockField);
         input.currentFunds = ctx.ownerFunds(player);

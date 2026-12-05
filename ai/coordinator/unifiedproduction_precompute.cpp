@@ -418,7 +418,8 @@ namespace Coordinator
             const MilliFunds repairTau = curRef.m_input.nextTurnRepairBill;
             curEInp.horizonTurns = std::max<std::int32_t>(2, eRollH - tau);
             curEInp.computeOwnSiteSurpluses = false;
-            curRef.carryPurchasesForward(curEInp, prevPlan, true);
+            if (!curRef.carryPurchasesForward(curEInp, prevPlan, true, m_input.workLeft))
+                break;
             const MilliFunds waveBudget = std::max<MilliFunds>(0, prevPlan.remainingFunds + curEInp.nextTurnIncome - repairTau);
             const bool hasPendingClaimIncome = std::ranges::any_of(curEInp.properties, [&](const ProductionCapturableProperty & cp) {
                 return cp.income > 0 && cp.claimedTurn > 0 && cp.claimedTurn < curEInp.horizonTurns;
@@ -3532,6 +3533,8 @@ namespace Coordinator
         dyn.transportTablesReady = true;
         dyn.waitingTransportBySiteCapTmpl.assign(siteCount * tmplCount, {});
         dyn.boughtTransportBySiteCapTmpl.assign(siteCount * tmplCount, {});
+        dyn.paidFerryEmbarks.clear();
+        dyn.paidFerryDocks.clear();
         dyn.waitingTransportCombatBySiteTmpl.assign(siteCount * tmplCount, {});
         dyn.boughtTransportCombatBySiteTmpl.assign(siteCount * tmplCount, {});
         dyn.totalWaitingLiveTransportSlots = 0;
@@ -5218,9 +5221,9 @@ namespace Coordinator
 
     const std::vector<std::vector<std::pair<TilePoint, std::int32_t>>> *
     UnifiedProductionModel::getCapperTransportDrops(
-        LiveCapperFerryCtx & ctx, std::size_t trTi, int capGridId, std::int32_t capMove) const
+        LiveCapperFerryCtx & ctx, std::size_t trTi, int capGridId, std::int32_t capMove, bool keepAlternativeDocks) const
     {
-        const auto & fast = *m_fast;
+        auto & fast = *m_fast;
         const std::size_t tmplCount = fast.tmplCount;
         const std::size_t propCount = m_input.properties.size();
         const std::size_t gridCount = m_input.grids.size();
@@ -5232,7 +5235,7 @@ namespace Coordinator
         };
         if (trTi >= tmplCount || capGridId < 0 || capGridId >= static_cast<int>(gridCount) || capMove <= 0)
             return nullptr;
-        if (trTi < fast.sc->bestCapTiByTrTmpl.size() && fast.sc->bestCapTiByTrTmpl[trTi] >= 0 &&
+        if (!keepAlternativeDocks && trTi < fast.sc->bestCapTiByTrTmpl.size() && fast.sc->bestCapTiByTrTmpl[trTi] >= 0 &&
             trTi < fast.sc->propDropsByTrTmpl.size() && !fast.sc->propDropsByTrTmpl[trTi].empty())
         {
             const auto & repCap = m_input.templates[static_cast<std::size_t>(fast.sc->bestCapTiByTrTmpl[trTi])];
@@ -5240,7 +5243,8 @@ namespace Coordinator
                 return &fast.sc->propDropsByTrTmpl[trTi];
         }
         const std::tuple<std::size_t, int, std::int32_t> key{trTi, capGridId, capMove};
-        if (const auto it = ctx.dynCapDrops.find(key); it != ctx.dynCapDrops.end())
+        auto & cache = keepAlternativeDocks ? fast.editSnap().paidFerryDocks : ctx.dynCapDrops;
+        if (const auto it = cache.find(key); it != cache.end())
             return &it->second;
         const std::pair<int, std::int32_t> revKey{capGridId, capMove};
         auto revIt = ctx.dynPropRevTurnsByGridMp.find(revKey);
@@ -5268,8 +5272,12 @@ namespace Coordinator
                 if (!tileEnterable(trGrid, d) || !tileEnterable(cGrid, d))
                     continue;
                 const std::size_t dIdx = cellIdxOf(d);
-                if (!lTmpl.canUnloadAtCell.empty() &&
-                    (dIdx >= lTmpl.canUnloadAtCell.size() || lTmpl.canUnloadAtCell[dIdx] == 0))
+                const auto occupied = [&](std::size_t cell) {
+                    return keepAlternativeDocks && cell < m_input.immobileFerryOccupancy.size() &&
+                        m_input.immobileFerryOccupancy[cell] != FerryOccupant::Empty;
+                };
+                if (occupied(dIdx) || (!lTmpl.canUnloadAtCell.empty() &&
+                    (dIdx >= lTmpl.canUnloadAtCell.size() || lTmpl.canUnloadAtCell[dIdx] == 0)))
                 {
                     continue;
                 }
@@ -5280,7 +5288,8 @@ namespace Coordinator
                     const StepVector sv = entryStep(dir);
                     const TilePoint u{x + sv.dx, y + sv.dy};
                     if (u.x >= 0 && u.x < m_input.width && u.y >= 0 && u.y < m_input.height &&
-                        tileEnterable(cGrid, u))
+                        tileEnterable(cGrid, u) && !occupied(cellIdxOf(u)) &&
+                        (!keepAlternativeDocks || cGrid.cost(u.x, u.y, dir) > 0))
                     {
                         validU[static_cast<std::size_t>(validCount++)] = cellIdxOf(u);
                     }
@@ -5297,7 +5306,8 @@ namespace Coordinator
                         if (uIdx < rev.size() && rev[uIdx] < minWalkTurns)
                             minWalkTurns = rev[uIdx];
                     }
-                    if (minWalkTurns < UNIFIED_PROD_UNREACHABLE_TURNS)
+                    if (minWalkTurns < UNIFIED_PROD_UNREACHABLE_TURNS &&
+                        (!keepAlternativeDocks || minWalkTurns < m_input.horizonTurns))
                     {
                         const std::int32_t wt = std::max<std::int32_t>(0, minWalkTurns - 1);
                         drops[pi].emplace_back(d, wt);
@@ -5314,6 +5324,8 @@ namespace Coordinator
                 return std::tuple{a.second, a.first.x, a.first.y} <
                        std::tuple{b.second, b.first.x, b.first.y};
             });
+            if (keepAlternativeDocks)
+                continue;
             std::vector<std::uint8_t> dom(list.size(), 0);
             std::vector<std::pair<TilePoint, std::int32_t>> kept;
             kept.reserve(list.size());
@@ -5357,7 +5369,7 @@ namespace Coordinator
             }
             list = std::move(kept);
         }
-        return &ctx.dynCapDrops.emplace(key, std::move(drops)).first->second;
+        return &cache.emplace(key, std::move(drops)).first->second;
     }
 
     void UnifiedProductionModel::chainLiveFerryCapperCaptures(
@@ -5996,7 +6008,7 @@ namespace Coordinator
                             1, cTmpl.captureRate > 0 ? cTmpl.captureRate : static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP));
                         const std::int32_t capTurns = std::max<std::int32_t>(
                             1, (m_input.capturePointsToCapture + capRate - 1) / capRate);
-                        const auto * dropsPtr = getCapperTransportDrops(ctx, wt.trTmplIdx, cTmpl.gridId, capMove);
+                        const auto * dropsPtr = getCapperTransportDrops(ctx, wt.trTmplIdx, cTmpl.gridId, capMove, purchased);
                         if (dropsPtr == nullptr)
                             continue;
                         const auto & drops = *dropsPtr;
@@ -6015,6 +6027,9 @@ namespace Coordinator
                                 if (!canLoadCellWt(e) || !tileEnterable(cGrid, e))
                                     continue;
                                 const std::size_t eIdx = cellIdxOf(e);
+                                if (purchased && eIdx < m_input.immobileFerryOccupancy.size() &&
+                                    m_input.immobileFerryOccupancy[eIdx] != FerryOccupant::Empty)
+                                    continue;
                                 const std::int32_t rawTrToE = exactMoveTurns(
                                     lTmpl.gridId, wt.startTile, eIdx, trMove, &trFwd);
                                 const std::int32_t rawCapToE = exactMoveTurns(
@@ -6029,7 +6044,7 @@ namespace Coordinator
                                 const std::int32_t boardDay = std::max(trMoveToE, capMoveToE);
                                 const bool trMovedOnBoard = (trMoveToE > 0 && trMoveToE == boardDay);
                                 const std::int32_t sailBase = boardDay + (trMovedOnBoard ? 1 : 0);
-                                if (sailBase + 1 < H)
+                                if (sailBase + !purchased < H)
                                     embarks.push_back({e, sailBase});
                             }
                         }
@@ -6040,37 +6055,69 @@ namespace Coordinator
                                    std::tuple{b.sailBase, b.tile.x, b.tile.y};
                         });
                         std::vector<std::tuple<TilePoint, const std::vector<std::int32_t> *, std::int32_t>> departFwds;
-                        departFwds.reserve(embarks.size());
-                        std::vector<std::uint8_t> dom(embarks.size(), 0);
-                        for (std::size_t i = 0; i < embarks.size(); ++i)
+                        FastCache::DynamicSnapshot::FerryStopRow paidEmbarks;
+                        std::vector<PaidFerryDockLabel> paidArrival;
+                        if (purchased)
                         {
-                            if (dom[i] != 0)
-                                continue;
-                            const auto * ef = getTileForward(lTmpl.gridId, embarks[i].tile);
-                            if (ef == nullptr || ef->size() < cells)
-                                continue;
-                            departFwds.emplace_back(embarks[i].tile, ef, embarks[i].sailBase);
-                            for (std::size_t j = i + 1; j < embarks.size(); ++j)
-                            {
-                                if (dom[j] != 0 || embarks[j].sailBase <= embarks[i].sailBase)
-                                    continue;
-                                const std::int32_t sailDelta = exactMoveTurns(
-                                    lTmpl.gridId, embarks[i].tile, cellIdxOf(embarks[j].tile), trMove, ef);
-                                if (sailDelta >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                                    continue;
-                                if (embarks[i].sailBase + sailDelta <= embarks[j].sailBase)
-                                    dom[j] = 1;
-                            }
+                            paidEmbarks.reserve(embarks.size());
+                            for (const auto & embark : embarks)
+                                paidEmbarks.emplace_back(embark.tile, embark.sailBase);
+                            paidArrival = buildOptimisticPaidFerryDockField(trGrid, paidEmbarks, trMove, H);
                         }
-                        if (departFwds.empty())
-                            continue;
+                        else
+                        {
+                            departFwds.reserve(embarks.size());
+                            std::vector<std::uint8_t> dom(embarks.size(), 0);
+                            for (std::size_t i = 0; i < embarks.size(); ++i)
+                            {
+                                if (dom[i] != 0)
+                                    continue;
+                                const auto * ef = getTileForward(lTmpl.gridId, embarks[i].tile);
+                                if (ef == nullptr || ef->size() < cells)
+                                    continue;
+                                departFwds.emplace_back(embarks[i].tile, ef, embarks[i].sailBase);
+                                for (std::size_t j = i + 1; j < embarks.size(); ++j)
+                                {
+                                    if (dom[j] != 0 || embarks[j].sailBase <= embarks[i].sailBase)
+                                        continue;
+                                    const std::int32_t sailDelta = exactMoveTurns(
+                                        lTmpl.gridId, embarks[i].tile, cellIdxOf(embarks[j].tile), trMove, ef);
+                                    if (sailDelta >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                                        continue;
+                                    if (embarks[i].sailBase + sailDelta <= embarks[j].sailBase)
+                                        dom[j] = 1;
+                                }
+                            }
+                            if (departFwds.empty())
+                                continue;
+                        }
                         auto & boarding = purchased ? dyn.boughtTransportBySiteCapTmpl : dyn.waitingTransportBySiteCapTmpl;
                         auto & outLegs = boarding[si * tmplCount + static_cast<std::size_t>(cti)];
+                        auto paidEmbarksRow = std::numeric_limits<std::size_t>::max();
                         for (std::size_t pi = 0; pi < propCount; ++pi)
                         {
-                            if (m_input.properties[pi].blocked || drops[pi].empty())
+                            const auto & claim = m_input.properties[pi];
+                            if (claim.blocked || (claim.owner == OwnerSign::Ours && !claim.singleTurnStepActivate) || drops[pi].empty())
                                 continue;
                             std::int32_t bestArrive = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            TilePoint bestEmbark = INVALID_TILE;
+                            TilePoint bestDock = INVALID_TILE;
+                            if (purchased)
+                            {
+                                for (const auto & [dock, walk] : drops[pi])
+                                {
+                                    const auto & dockLabel = paidArrival[cellIdxOf(dock)];
+                                    if (dockLabel.unloadLowerBound >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                                        continue;
+                                    const auto arrive = dockLabel.unloadLowerBound + 1 + walk;
+                                    if (arrive < bestArrive)
+                                    {
+                                        bestArrive = arrive;
+                                        bestEmbark = dockLabel.embark;
+                                        bestDock = dock;
+                                    }
+                                }
+                            }
                             for (const auto & [emTile, ef, sailBase] : departFwds)
                             {
                                 for (const auto & [dTile, walkTurns] : drops[pi])
@@ -6081,21 +6128,36 @@ namespace Coordinator
                                     if (rawSail >= UNIFIED_PROD_UNREACHABLE_TURNS)
                                         continue;
                                     const std::int32_t sailT = std::max<std::int32_t>(1, rawSail);
-                                    bestArrive = std::min(bestArrive, sailBase + sailT + walkTurns);
+                                    const auto arrive = sailBase + sailT + walkTurns;
+                                    if (arrive < bestArrive)
+                                    {
+                                        bestArrive = arrive;
+                                        bestEmbark = emTile;
+                                        bestDock = dTile;
+                                    }
                                 }
                             }
                             const auto & prop = m_input.properties[pi];
-                            const auto ownTurn = bestArrive + (prop.singleTurnStepActivate ? 0 : capTurns);
+                            const auto arriveLowerBound = bestArrive -
+                                (purchased && lTmpl.refreshesTransportPassengersAtDawn &&
+                                 cTmpl.preservesPassengerActivationAtDawn);
+                            const auto ownTurn = arriveLowerBound + (prop.singleTurnStepActivate ? 0 : capTurns);
                             if (bestArrive >= UNIFIED_PROD_UNREACHABLE_TURNS || ownTurn >= H)
                                 continue;
                             const std::int32_t footMv = travelTurnsSiteToProp(static_cast<int>(si), static_cast<int>(pi), cTmpl);
                             const std::int32_t footArrive = footMv >= UNIFIED_PROD_UNREACHABLE_TURNS
                                 ? UNIFIED_PROD_UNREACHABLE_TURNS : std::max<std::int32_t>(1, footMv);
-                            if (bestArrive < footArrive)
+                            if (purchased || arriveLowerBound < footArrive)
                             {
+                                if (purchased && paidEmbarksRow == std::numeric_limits<std::size_t>::max())
+                                {
+                                    paidEmbarksRow = dyn.paidFerryEmbarks.size();
+                                    dyn.paidFerryEmbarks.push_back(std::move(paidEmbarks));
+                                }
                                 outLegs.push_back(FastCache::WaitingTransportBoardingLeg{
                                     static_cast<std::int32_t>(pi), bestArrive, cTmpl.gridId, capMove,
-                                    wt.slotStart, wt.slotCount});
+                                    wt.slotStart, wt.slotCount, purchased ? static_cast<int>(wt.trTmplIdx) : -1,
+                                    wt.startTile, bestEmbark, bestDock, paidEmbarksRow});
                                 added = true;
                             }
                         }

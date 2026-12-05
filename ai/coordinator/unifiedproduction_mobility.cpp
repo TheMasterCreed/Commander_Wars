@@ -1,4 +1,6 @@
 #include "ai/coordinator/unifiedproduction_internal.h"
+#include <bit>
+#include <deque>
 
 namespace Coordinator
 {
@@ -778,6 +780,2003 @@ namespace Coordinator
             return UNIFIED_PROD_UNREACHABLE_TURNS;
         const std::int32_t c = (*fwd)[destCell];
         return c == 0 ? 0 : (c + movementPoints - 1) / movementPoints;
+    }
+
+    namespace
+    {
+        std::vector<std::int32_t> paidFerryTurnsWithOccupancy(
+            const MobilityCostGrid & grid, std::int32_t start, std::int32_t mp, std::int32_t horizon,
+            std::span<const FerryOccupant> occupancy, bool ignoreCollision, const ProductionFerryWork * work)
+        {
+            const int width = grid.width();
+            const auto count = static_cast<std::size_t>(width) * grid.height();
+            if (work != nullptr && !work->charge(3 * static_cast<std::int64_t>(count)))
+                return {};
+            std::vector<std::int32_t> turns(count, UNIFIED_PROD_UNREACHABLE_TURNS);
+            std::vector<std::int32_t> spent(count);
+            std::vector<std::int32_t> activationStamp(count);
+            std::vector<std::int32_t> frontier{start};
+            std::vector<std::int32_t> nextFrontier;
+            turns[start] = 0;
+            const auto occupantAt = [&](std::size_t cell) {
+                return cell < occupancy.size() ? occupancy[cell] : FerryOccupant::Empty;
+            };
+            // Fresh movement points are available only at a vacant endpoint. Each
+            // newly reached endpoint is a source for one bounded, multi-source activation.
+            using Entry = std::pair<std::int32_t, std::int32_t>;
+            for (std::int32_t turn = 1; turn < horizon && !frontier.empty(); ++turn)
+            {
+                std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pending;
+                for (const auto cell : frontier)
+                {
+                    if (work != nullptr && !work->charge())
+                        return {};
+                    activationStamp[cell] = turn;
+                    spent[cell] = 0;
+                    pending.emplace(0, cell);
+                }
+                nextFrontier.clear();
+                while (!pending.empty())
+                {
+                    const auto [cost, cell] = pending.top();
+                    pending.pop();
+                    const bool settled = cost == spent[cell];
+                    if (work != nullptr && !work->charge(settled ? ENTRY_DIRECTION_COUNT : 1))
+                        return {};
+                    if (!settled)
+                        continue;
+                    if (turns[cell] == UNIFIED_PROD_UNREACHABLE_TURNS && occupantAt(cell) == FerryOccupant::Empty)
+                    {
+                        turns[cell] = turn;
+                        nextFrontier.push_back(cell);
+                    }
+                    for (const EntryDirection direction : ENTRY_DIRECTIONS)
+                    {
+                        const auto step = entryStep(direction);
+                        const int x = cell % width + step.dx;
+                        const int y = cell / width + step.dy;
+                        if (!grid.onGrid(x, y))
+                            continue;
+                        const auto next = y * width + x;
+                        const auto occupant = occupantAt(next);
+                        if (!ignoreCollision && (occupant == FerryOccupant::Hostile || occupant == FerryOccupant::UnknownSide))
+                            continue;
+                        const auto edge = grid.uncheckedCost(next, direction);
+                        if (edge < 0 || edge > mp - cost)
+                            continue;
+                        const auto total = cost + edge;
+                        if (activationStamp[next] == turn && spent[next] <= total)
+                            continue;
+                        activationStamp[next] = turn;
+                        spent[next] = total;
+                        pending.emplace(total, next);
+                    }
+                }
+                frontier.swap(nextFrontier);
+            }
+            return turns;
+        }
+    }
+
+    std::vector<PaidFerryDockLabel> buildOptimisticPaidFerryDockField(
+        const MobilityCostGrid & grid, std::span<const std::pair<TilePoint, std::int32_t>> embarks,
+        std::int32_t movePoints, std::int32_t horizon)
+    {
+        const auto width = grid.width();
+        const auto count = static_cast<std::size_t>(width) * grid.height();
+        std::vector<PaidFerryDockLabel> result(count);
+        if (movePoints <= 0 || horizon <= 1 || embarks.empty())
+            return result;
+        // Priority is the end-of-move state measured in turn-aligned bins. A
+        // seed at the start of day t has the same boundary as a completed day t-1.
+        const auto cutoff = std::min<std::int64_t>(
+            std::numeric_limits<std::int32_t>::max() - movePoints,
+            static_cast<std::int64_t>(horizon - 1) * movePoints);
+        std::vector<std::int32_t> best(count, std::numeric_limits<std::int32_t>::max());
+        using Entry = std::pair<std::int32_t, std::int32_t>;
+        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pending;
+        for (const auto & [tile, firstSail] : embarks)
+        {
+            const auto state = static_cast<std::int64_t>(std::max(0, firstSail - 1)) * movePoints;
+            if (state > cutoff || !grid.onGrid(tile.x, tile.y))
+                continue;
+            const auto cell = tile.y * width + tile.x;
+            if (state >= best[cell])
+                continue;
+            best[cell] = static_cast<std::int32_t>(state);
+            result[cell].embark = tile;
+            pending.emplace(best[cell], cell);
+        }
+        while (!pending.empty())
+        {
+            const auto [state, cell] = pending.top();
+            pending.pop();
+            if (state != best[cell])
+                continue;
+            result[cell].unloadLowerBound = state == 0 ? 1 : 1 + (state - 1) / movePoints;
+            const auto push = [&](std::int32_t nextState, std::int32_t nextCell) {
+                if (nextState <= cutoff)
+                {
+                    result[nextCell].embark = result[cell].embark;
+                    pending.emplace(nextState, nextCell);
+                }
+            };
+            relaxForwardTurnNeighbors(grid, width, grid.height(), movePoints, state, cell, best, push);
+        }
+        return result;
+    }
+
+    std::int32_t UnifiedProductionModel::exactPaidFerryMoveTurns(
+        const ProductionUnitTemplate & unit, TilePoint origin, std::size_t destCell, const ProductionFerryWork * work) const
+    {
+        if (!m_fast || unit.movementPoints <= 0 || unit.gridId < 0 ||
+            static_cast<std::size_t>(unit.gridId) >= m_input.grids.size())
+            return UNIFIED_PROD_UNREACHABLE_TURNS;
+        const auto & grid = m_input.grids[unit.gridId];
+        if (!grid.onGrid(origin.x, origin.y))
+            return UNIFIED_PROD_UNREACHABLE_TURNS;
+        const auto n = static_cast<std::size_t>(grid.width()) * grid.height();
+        if (destCell >= n)
+            return UNIFIED_PROD_UNREACHABLE_TURNS;
+        const auto start = origin.y * grid.width() + origin.x;
+        if (static_cast<std::size_t>(start) == destCell)
+            return 0;
+        const auto mp = unit.movementPoints;
+        const bool useCollision = !unit.ignoresCollision && !m_input.immobileFerryOccupancy.empty();
+        const auto key = std::tuple{unit.gridId, origin.x, origin.y, mp, useCollision};
+        auto & fields = m_fast->paidFerryTurnFields;
+        if (work != nullptr && !work->charge())
+            return UNIFIED_PROD_UNREACHABLE_TURNS;
+        auto field = fields.find(key);
+        if (field == fields.end())
+        {
+            if (!m_input.immobileFerryOccupancy.empty())
+            {
+                auto turns = paidFerryTurnsWithOccupancy(grid, start, mp, m_input.horizonTurns,
+                    m_input.immobileFerryOccupancy, unit.ignoresCollision, work);
+                if (turns.empty())
+                    return UNIFIED_PROD_UNREACHABLE_TURNS;
+                return fields.emplace(key, std::move(turns)).first->second[destCell];
+            }
+            if (work != nullptr && !work->charge(2 * static_cast<std::int64_t>(n)))
+                return UNIFIED_PROD_UNREACHABLE_TURNS;
+            constexpr auto unreachable = std::numeric_limits<std::int32_t>::max();
+            std::vector<std::int32_t> best(n, unreachable);
+            best[start] = 0;
+            const auto latestStep = static_cast<std::int64_t>(m_input.horizonTurns - 1) * mp;
+            using Cell = std::pair<std::int32_t, std::int32_t>;
+            std::priority_queue<Cell, std::vector<Cell>, std::greater<Cell>> pending;
+            pending.emplace(0, start);
+            const auto push = [&](std::int32_t step, std::int32_t cell) {
+                if (step <= latestStep)
+                    pending.emplace(step, cell);
+            };
+            while (!pending.empty())
+            {
+                const auto [step, cell] = pending.top();
+                pending.pop();
+                const auto charge = step == best[cell] ? ENTRY_DIRECTION_COUNT : 1;
+                if (work != nullptr && !work->charge(charge))
+                    return UNIFIED_PROD_UNREACHABLE_TURNS;
+                relaxForwardTurnNeighbors(grid, grid.width(), grid.height(), mp, step, cell, best, push);
+            }
+            for (auto & step : best)
+            {
+                if (step == unreachable || step > latestStep)
+                    step = UNIFIED_PROD_UNREACHABLE_TURNS;
+                else
+                    step = step == 0 ? 1 : 1 + (step - 1) / mp;
+            }
+            best[start] = 0;
+            field = fields.emplace(key, std::move(best)).first;
+        }
+        return field->second[destCell];
+    }
+
+    std::size_t ProdInternal::hashFerryBoardings(std::span<const ProductionFerryBoarding> boardings) noexcept
+    {
+        std::size_t hash = boardings.size();
+        for (const auto & ride : boardings)
+        {
+            prodHashCombine(hash, static_cast<std::size_t>(ride.hull));
+            for (const TilePoint p : {ride.embark, ride.dock, ride.landing, ride.vacateStop, ride.unloadOpening})
+            {
+                prodHashCombine(hash, static_cast<std::size_t>(p.x));
+                prodHashCombine(hash, static_cast<std::size_t>(p.y));
+            }
+            prodHashCombine(hash, static_cast<std::size_t>(ride.boardTurn));
+            prodHashCombine(hash, static_cast<std::size_t>(ride.unloadTurn));
+            prodHashCombine(hash, static_cast<std::size_t>(ride.landingReleaseTurn));
+            prodHashCombine(hash, ride.firstProperty);
+            prodHashCombine(hash, static_cast<std::size_t>(ride.arrivalTurn));
+            prodHashCombine(hash, ride.captures.size());
+            for (const auto & capture : ride.captures)
+            {
+                prodHashCombine(hash, capture.property);
+                prodHashCombine(hash, static_cast<std::size_t>(capture.arrivalTurn));
+                prodHashCombine(hash, static_cast<std::size_t>(capture.completionTurn));
+                prodHashCombine(hash, static_cast<std::size_t>(capture.releaseTurn));
+                prodHashCombine(hash, capture.approach.size());
+                for (const auto & stop : capture.approach)
+                {
+                    prodHashCombine(hash, static_cast<std::size_t>(stop.tile.x));
+                    prodHashCombine(hash, static_cast<std::size_t>(stop.tile.y));
+                    prodHashCombine(hash, static_cast<std::size_t>(stop.turn));
+                }
+            }
+        }
+        return hash;
+    }
+
+    namespace
+    {
+        struct FerryHullStop
+        {
+            std::int32_t turn;
+            bool afterMovement;
+            TilePoint tile;
+        };
+
+        bool ferryStopOrder(const FerryHullStop & a, const FerryHullStop & b)
+        {
+            return std::tie(a.turn, a.afterMovement) < std::tie(b.turn, b.afterMovement);
+        }
+
+        std::int32_t actionFuel(const ProductionUnitTemplate & hull, std::int32_t pathCost)
+        {
+            return static_cast<std::size_t>(pathCost) < hull.moveFuelByPathCost.size()
+                ? hull.moveFuelByPathCost[pathCost] : pathCost;
+        }
+
+        // Keep the highest opening fuel for every (cell, MP spent) inside an
+        // activation. Do not discard a slower route with more available fuel.
+        enum class FerryFuelAction { WaitOrMove, ActAtDestination, Load };
+
+        struct FerryMoveOrder
+        {
+            struct Interval
+            {
+                std::size_t tile;
+                std::size_t enter;
+                std::size_t leave;
+                bool leavesTile;
+                std::vector<std::size_t> incoming;
+            };
+            std::vector<Interval> tiles;
+            bool isForest{true};
+
+            auto find(std::size_t tile) const
+            {
+                const auto it = std::ranges::lower_bound(tiles, tile, {}, &Interval::tile);
+                return it != tiles.end() && it->tile == tile ? it : tiles.end();
+            }
+
+            bool hasDeparture(std::size_t tile) const
+            {
+                const auto entry = find(tile);
+                return entry != tiles.end() && entry->leavesTile;
+            }
+
+            bool restrictsOrigin(std::size_t tile) const
+            {
+                const auto entry = find(tile);
+                return entry != tiles.end() && !entry->incoming.empty();
+            }
+
+            bool closesCycle(std::size_t from, std::size_t to, const ProductionFerryWork * work) const
+            {
+                if (from == to || tiles.empty())
+                    return false;
+                const auto origin = find(from);
+                const auto destination = find(to);
+                if (origin == tiles.end() || destination == tiles.end())
+                    return false;
+                if (isForest)
+                    return origin->enter <= destination->enter && destination->enter < origin->leave;
+
+                // An unload writes both the dock and the landing. Follow all
+                // predecessors when the dated action graph is not a forest.
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(tiles.size())))
+                    return true;
+                const auto goal = static_cast<std::size_t>(destination - tiles.begin());
+                std::vector<std::uint8_t> reached(tiles.size(), 0);
+                std::vector<std::size_t> pending{static_cast<std::size_t>(origin - tiles.begin())};
+                while (!pending.empty())
+                {
+                    const auto cell = pending.back();
+                    pending.pop_back();
+                    if (cell == goal)
+                        return true;
+                    if (reached[cell])
+                        continue;
+                    reached[cell] = 1;
+                    const auto & incoming = tiles[cell].incoming;
+                    if (work != nullptr && !work->charge(1 + static_cast<std::int64_t>(incoming.size())))
+                        return true;
+                    pending.insert(pending.end(), incoming.begin(), incoming.end());
+                }
+                return false;
+            }
+        };
+        using DatedFerryExchanges = std::vector<FerryMoveOrder>;
+
+        struct FerryActivationLabel
+        {
+            std::int32_t cell;
+            std::int32_t spent;
+            std::int32_t openingClass;
+            bool operator==(const FerryActivationLabel &) const = default;
+        };
+        struct FerryActivationLabelHash
+        {
+            std::size_t operator()(const FerryActivationLabel & label) const noexcept
+            {
+                auto hash = static_cast<std::size_t>(label.cell);
+                prodHashCombine(hash, static_cast<std::size_t>(label.spent));
+                prodHashCombine(hash, static_cast<std::size_t>(label.openingClass));
+                return hash;
+            }
+        };
+
+        struct FerryActivationTrace
+        {
+            std::span<std::int32_t> openingCell;
+            std::int32_t * captureOpeningCell{nullptr};
+        };
+
+        struct FerryActivationEndpoint
+        {
+            std::size_t cell;
+            std::int32_t fuel;
+        };
+
+        struct FerrySingleOpening
+        {
+            std::size_t cell;
+            std::int32_t fuel;
+            std::unordered_map<std::size_t, std::int32_t> & endpoints;
+        };
+
+        bool advanceFerryFuelActivation(const MobilityCostGrid & grid, std::span<const FerryOccupant> occupied,
+                                        const ProductionUnitTemplate & hull, std::span<const std::int32_t> start,
+                                        std::span<std::int32_t> end, FerryFuelAction action, std::size_t target,
+                                        const ProductionFerryWork * work, std::int32_t * targetActionFuel, bool trackFuel,
+                                        FerryActivationTrace trace = {}, const FerryMoveOrder & exchanges = {},
+                                        const FerrySingleOpening * single = nullptr)
+        {
+            const auto width = grid.width();
+            const auto occupantAt = [&](std::size_t cell) {
+                return cell < occupied.size() ? occupied[cell] : FerryOccupant::Empty;
+            };
+            struct Move
+            {
+                std::int32_t cell;
+                std::int32_t spent;
+                std::int32_t fuel;
+                std::int32_t allowance;
+                std::int32_t openingCell;
+                std::int32_t openingClass;
+            };
+            std::deque<Move> pending;
+            std::map<std::int32_t, std::int32_t> mpByFuel;
+            std::unordered_map<FerryActivationLabel, std::int32_t, FerryActivationLabelHash> best;
+            const bool sparse = single != nullptr || trackFuel || !exchanges.tiles.empty();
+            const auto keyOf = [&](std::int32_t cell, std::int32_t mp, std::int32_t openingClass) {
+                return FerryActivationLabel{cell, trackFuel ? mp : 0, openingClass};
+            };
+            if (single == nullptr && work != nullptr && !work->charge(2 * static_cast<std::int64_t>(start.size())))
+                return false;
+            std::vector<std::int32_t> leastMp;
+            if (!sparse)
+            {
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(start.size())))
+                    return false;
+                leastMp.assign(start.size(), std::numeric_limits<std::int32_t>::max());
+            }
+            const auto recordEnd = [&](std::size_t cell, std::int32_t fuel, std::int32_t opening) {
+                if (single != nullptr)
+                {
+                    if (action != FerryFuelAction::ActAtDestination || cell == target)
+                    {
+                        auto [entry, inserted] = single->endpoints.try_emplace(cell, fuel);
+                        if (!inserted)
+                            entry->second = std::max(entry->second, fuel);
+                    }
+                    return;
+                }
+                if (fuel > end[cell])
+                {
+                    end[cell] = fuel;
+                    if (!trace.openingCell.empty())
+                        trace.openingCell[cell] = opening;
+                }
+            };
+            const auto recordCapture = [&](std::size_t cell, std::int32_t fuel, std::int32_t opening) {
+                if (targetActionFuel != nullptr && cell == target && fuel > *targetActionFuel)
+                {
+                    *targetActionFuel = fuel;
+                    if (trace.captureOpeningCell != nullptr)
+                        *trace.captureOpeningCell = opening;
+                }
+            };
+            const auto seedOpening = [&](std::size_t cell, std::int32_t fuel) {
+                if (fuel < 0 || occupantAt(cell) != FerryOccupant::Empty || (action == FerryFuelAction::Load && cell == target))
+                    return true;
+                const auto opening = static_cast<std::int32_t>(cell);
+                const auto stationaryFuel = trackFuel ? std::max(0, fuel - actionFuel(hull, 0)) : fuel;
+                if (action != FerryFuelAction::Load)
+                    recordEnd(cell, action == FerryFuelAction::ActAtDestination ? stationaryFuel : fuel, opening);
+                recordCapture(cell, stationaryFuel, opening);
+                auto [mp, inserted] = mpByFuel.try_emplace(fuel, hull.movementPoints);
+                if (inserted && trackFuel)
+                {
+                    while (mp->second > 0 && actionFuel(hull, mp->second) > fuel)
+                    {
+                        if (work != nullptr && !work->charge())
+                            return false;
+                        --mp->second;
+                    }
+                }
+                if (mp->second == 0)
+                    return true;
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(std::bit_width(exchanges.tiles.size()))))
+                    return false;
+                const auto openingClass = exchanges.restrictsOrigin(cell) ? opening : -1;
+                if (sparse)
+                    best.emplace(keyOf(opening, 0, openingClass), trackFuel ? fuel : mp->second);
+                else
+                    leastMp[cell] = 0;
+                pending.push_back({opening, 0, fuel, mp->second, opening, openingClass});
+                return true;
+            };
+            if (single != nullptr)
+            {
+                if (!seedOpening(single->cell, single->fuel))
+                    return false;
+            }
+            else
+            {
+                std::ranges::fill(end, -1);
+                for (std::size_t cell = 0; cell < start.size(); ++cell)
+                {
+                    if (!seedOpening(cell, start[cell]))
+                        return false;
+                }
+            }
+            while (!pending.empty())
+            {
+                const auto step = pending.front();
+                pending.pop_front();
+                const bool current = sparse ? best.at(keyOf(step.cell, step.spent, step.openingClass)) ==
+                    (trackFuel ? step.fuel : step.allowance - step.spent) : leastMp[step.cell] == step.spent;
+                if (work != nullptr && !work->charge(current ? ENTRY_DIRECTION_COUNT : 1))
+                    return false;
+                if (!current)
+                    continue;
+                if (occupantAt(step.cell) == FerryOccupant::Empty)
+                {
+                    if (step.openingClass >= 0 && work != nullptr &&
+                        !work->charge(2 * static_cast<std::int64_t>(std::bit_width(exchanges.tiles.size()))))
+                        return false;
+                    const auto destination = static_cast<std::size_t>(step.cell);
+                    if (action == FerryFuelAction::Load && destination == target)
+                        recordEnd(destination, step.fuel, step.openingCell);
+                    else if (action != FerryFuelAction::Load &&
+                             (step.openingClass < 0 || !exchanges.closesCycle(static_cast<std::size_t>(step.openingCell), destination, work)))
+                    {
+                        const auto charge = trackFuel ? actionFuel(hull, step.spent) : 0;
+                        const auto remaining = std::max(0, step.fuel - charge);
+                        recordEnd(destination, remaining, step.openingCell);
+                        recordCapture(destination, remaining, step.openingCell);
+                    }
+                }
+                for (const auto direction : ENTRY_DIRECTIONS)
+                {
+                    const auto offset = entryStep(direction);
+                    const int x = step.cell % width + offset.dx;
+                    const int y = step.cell / width + offset.dy;
+                    if (!grid.onGrid(x, y))
+                        continue;
+                    const auto cell = y * width + x;
+                    const auto occupant = occupantAt(cell);
+                    if (!hull.ignoresCollision && (occupant == FerryOccupant::Hostile || occupant == FerryOccupant::UnknownSide))
+                        continue;
+                    const auto edge = grid.uncheckedCost(cell, direction);
+                    if (edge < 0 || edge > step.allowance - step.spent)
+                        continue;
+                    const auto spent = step.spent + edge;
+                    if (sparse)
+                    {
+                        const auto score = trackFuel ? step.fuel : step.allowance - spent;
+                        auto [label, inserted] = best.try_emplace(keyOf(cell, spent, step.openingClass), score);
+                        if (!inserted && label->second >= score)
+                            continue;
+                        label->second = score;
+                    }
+                    else
+                    {
+                        if (spent >= leastMp[cell])
+                            continue;
+                        leastMp[cell] = spent;
+                    }
+                    pending.push_back({cell, spent, step.fuel, step.allowance, step.openingCell, step.openingClass});
+                }
+            }
+            return true;
+        }
+
+        std::int32_t paidFerryFuelAtDawn(const ProductionUnitTemplate & unit, std::size_t cell,
+                                         std::int32_t beforeDawn, bool justCaptured = false)
+        {
+            if (beforeDawn < 0 || unit.maxFuel <= 0)
+                return beforeDawn;
+            const auto afterBurn = static_cast<std::int64_t>(beforeDawn) - *unit.dailyFuelBurn;
+            const auto share = cell < unit.dawnFuelServiceByCell.size() &&
+                (justCaptured || unit.dawnFuelServiceByCell[cell].owner == OwnerSign::Ours)
+                ? unit.dawnFuelServiceByCell[cell].tankShare : 0.0;
+            // Native Unit::refill truncates the combined value, then clamps to the tank.
+            const auto afterService = static_cast<std::int64_t>(static_cast<double>(afterBurn) + unit.maxFuel * share);
+            return static_cast<std::int32_t>(std::clamp<std::int64_t>(afterService, -1, unit.maxFuel));
+        }
+
+        struct FerryPassengerOccupation
+        {
+            TilePoint tile;
+            std::int32_t begin;
+            std::int32_t end;
+        };
+
+        template <typename Visitor>
+        bool visitFerryPassengerOccupations(const ProductionModelInput & input,
+            std::span<const ProductionFerryBoarding> bookings, const ProductionFerryWork * work, const Visitor & visit)
+        {
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(bookings.size())))
+                return false;
+            for (const auto & ride : bookings)
+            {
+                if (!visit(FerryPassengerOccupation{ride.landing, ride.unloadTurn, ride.landingReleaseTurn}))
+                    return false;
+                if (ride.vacateStop != INVALID_TILE &&
+                    !visit(FerryPassengerOccupation{ride.vacateStop, ride.landingReleaseTurn - 1, input.horizonTurns}))
+                    return false;
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(ride.captures.size())))
+                    return false;
+                for (std::size_t index = 0; index < ride.captures.size(); ++index)
+                {
+                    const auto & capture = ride.captures[index];
+                    if (capture.property < input.properties.size() &&
+                        !visit(FerryPassengerOccupation{input.properties[capture.property].tile, capture.arrivalTurn,
+                                                       std::min(input.horizonTurns, capture.releaseTurn)}))
+                        return false;
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(capture.approach.size())))
+                        return false;
+                    for (const auto & stop : capture.approach)
+                    {
+                        if (!visit(FerryPassengerOccupation{stop.tile, stop.turn, stop.turn + 1}))
+                            return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        using FerryServiceDates = std::map<std::size_t, std::int32_t>;
+
+        bool collectFerryServiceDates(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+            std::span<const ProductionFerryBoarding> bookings, const ProductionFerryWork * work,
+            FerryServiceDates & serviceDates)
+        {
+            if (rider.maxFuel <= 0 || rider.dawnFuelServiceByCell.empty())
+                return true;
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(bookings.size())))
+                return false;
+            for (const auto & ride : bookings)
+            {
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(ride.captures.size())))
+                    return false;
+                for (const auto & capture : ride.captures)
+                {
+                    if (capture.property >= input.properties.size())
+                        continue;
+                    const auto & property = input.properties[capture.property];
+                    if (property.singleTurnStepActivate || property.tile.x < 0 || property.tile.x >= input.width ||
+                        property.tile.y < 0 || property.tile.y >= input.height)
+                        continue;
+                    const auto cell = static_cast<std::size_t>(property.tile.y) * input.width + property.tile.x;
+                    if (cell >= rider.dawnFuelServiceByCell.size() || rider.dawnFuelServiceByCell[cell].tankShare <= 0.0)
+                        continue;
+                    auto [entry, inserted] = serviceDates.try_emplace(cell, capture.completionTurn);
+                    if (!inserted)
+                        entry->second = std::min(entry->second, capture.completionTurn);
+                }
+            }
+            return true;
+        }
+
+        bool ferryServiceHasBeenCaptured(const FerryServiceDates & dates, std::size_t cell, std::int32_t dawn)
+        {
+            const auto entry = dates.find(cell);
+            return entry != dates.end() && entry->second <= dawn;
+        }
+
+        bool collectFerryClosingOccupations(const ProductionModelInput & input,
+            std::span<const ProductionFerryBoarding> bookings, const MobilityCostGrid & grid,
+            std::int32_t firstTurn, std::int32_t lastTurn, const ProductionFerryWork * work,
+            std::vector<FerryPassengerOccupation> & occupied, std::optional<std::ptrdiff_t> movingHull = std::nullopt)
+        {
+            if (!visitFerryPassengerOccupations(input, bookings, work, [&](const FerryPassengerOccupation & interval) {
+                    if (interval.end > firstTurn && interval.begin <= lastTurn && grid.onGrid(interval.tile.x, interval.tile.y))
+                        occupied.push_back(interval);
+                    return true;
+                }))
+                return false;
+            if (work != nullptr && !work->charge((movingHull ? 3 : 1) * static_cast<std::int64_t>(bookings.size())))
+                return false;
+            const auto reserveClose = [&](TilePoint tile, std::int32_t day) {
+                if (day >= firstTurn && day <= lastTurn && grid.onGrid(tile.x, tile.y))
+                    occupied.push_back({tile, day, day + 1});
+            };
+            for (const auto & ride : bookings)
+            {
+                if (movingHull && ride.hull == *movingHull)
+                    continue;
+                reserveClose(ride.dock, ride.unloadTurn);
+                if (movingHull)
+                {
+                    // A witnessed dawn opening of another hull also occupies
+                    // the tile at the preceding close, after purchases.
+                    if (ride.boardTurn > firstTurn)
+                        reserveClose(ride.embark, ride.boardTurn - 1);
+                    if (ride.unloadTurn > firstTurn)
+                        reserveClose(ride.unloadOpening, ride.unloadTurn - 1);
+                }
+            }
+            return true;
+        }
+
+        bool collectDatedFerryExchanges(const ProductionModelInput & input, const MobilityCostGrid & grid,
+            std::span<const ProductionFerryBoarding> bookings, std::int32_t first, std::int32_t last,
+            const ProductionFerryWork * work, DatedFerryExchanges & exchanges)
+        {
+            if (bookings.empty() || first > last)
+                return true;
+            const auto count = static_cast<std::size_t>(last - first + 1);
+            const auto stopLookupCost = 1 + static_cast<std::int64_t>(std::bit_width(bookings.size()));
+            if (work != nullptr && !work->charge(2 * static_cast<std::int64_t>(count) +
+                    3 * static_cast<std::int64_t>(bookings.size()) * stopLookupCost))
+                return false;
+            exchanges.resize(count);
+            struct Action
+            {
+                std::optional<std::size_t> moveDestination;
+                std::vector<std::size_t> unloadDestinations;
+            };
+            std::vector<std::map<std::size_t, Action>> moves(count);
+            const auto cellOf = [&](TilePoint tile) { return static_cast<std::size_t>(tile.y) * grid.width() + tile.x; };
+            const auto addMove = [&](TilePoint from, TilePoint to, std::int32_t turn) {
+                if (turn < first || turn > last || from == to || !grid.onGrid(from.x, from.y) || !grid.onGrid(to.x, to.y))
+                    return true;
+                if (work != nullptr && !work->charge())
+                    return false;
+                const auto destination = cellOf(to);
+                auto & destinationSlot = moves[turn - first][cellOf(from)].moveDestination;
+                if (destinationSlot && *destinationSlot != destination)
+                    return false;
+                destinationSlot = destination;
+                return true;
+            };
+            std::map<std::pair<std::ptrdiff_t, std::int32_t>, TilePoint> hullDawn;
+            std::map<std::pair<std::int32_t, std::size_t>, std::ptrdiff_t> dawnOccupant;
+            const auto addDawn = [&](std::ptrdiff_t hull, std::int32_t day, TilePoint tile) {
+                if (hull < 0 || day < first || day > last || !grid.onGrid(tile.x, tile.y))
+                    return true;
+                const auto [where, inserted] = hullDawn.try_emplace(std::pair{hull, day}, tile);
+                if (!inserted && where->second != tile)
+                    return false;
+                const auto [occupant, vacant] = dawnOccupant.try_emplace(std::pair{day, cellOf(tile)}, hull);
+                return vacant || occupant->second == hull;
+            };
+            for (const auto & ride : bookings)
+            {
+                if (!addDawn(ride.hull, ride.boardTurn, ride.embark) ||
+                    !addDawn(ride.hull, ride.unloadTurn, ride.unloadOpening) ||
+                    (ride.unloadTurn >= first - 1 && ride.unloadTurn < last &&
+                     !addDawn(ride.hull, ride.unloadTurn + 1, ride.dock)))
+                    return false;
+            }
+            for (const auto & ride : bookings)
+            {
+                if (ride.unloadTurn >= first && ride.unloadTurn <= last)
+                {
+                    auto opening = ride.boardTurn == ride.unloadTurn ? ride.embark : ride.unloadOpening;
+                    if (opening == INVALID_TILE && ride.hull >= 0)
+                    {
+                        const auto dawn = hullDawn.find({ride.hull, ride.unloadTurn});
+                        if (dawn != hullDawn.end())
+                            opening = dawn->second;
+                    }
+                    // All riders being unloaded share one hull activation, including
+                    // riders already aboard when another booking proves its dawn tile.
+                    if (grid.onGrid(opening.x, opening.y))
+                    {
+                        if (!addMove(opening, ride.dock, ride.unloadTurn))
+                            return false;
+                        if (opening != ride.landing && grid.onGrid(ride.landing.x, ride.landing.y))
+                            moves[ride.unloadTurn - first][cellOf(opening)].unloadDestinations.push_back(cellOf(ride.landing));
+                    }
+                }
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(ride.captures.size())))
+                    return false;
+                auto previous = ride.landing;
+                const auto addPassengerMove = [&](TilePoint to, std::int32_t turn) {
+                    const auto from = previous;
+                    previous = to;
+                    // On the unload activation the passenger's origin is
+                    // created by the hull action, not occupied at dawn.
+                    return turn <= ride.unloadTurn || addMove(from, to, turn);
+                };
+                for (const auto & capture : ride.captures)
+                {
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(capture.approach.size())))
+                        return false;
+                    for (const auto & stop : capture.approach)
+                    {
+                        if (!addPassengerMove(stop.tile, stop.turn))
+                            return false;
+                    }
+                    if (capture.property < input.properties.size() &&
+                        !addPassengerMove(input.properties[capture.property].tile, capture.arrivalTurn))
+                        return false;
+                }
+                if (ride.vacateStop != INVALID_TILE &&
+                    !addPassengerMove(ride.vacateStop, ride.landingReleaseTurn - 1))
+                    return false;
+            }
+
+            for (std::size_t day = 0; day < moves.size(); ++day)
+            {
+                auto & order = exchanges[day];
+                const auto & planned = moves[day];
+                const auto lookupCost = static_cast<std::int64_t>(std::bit_width(planned.size())) + 1;
+                if (work != nullptr && !work->charge(3 * static_cast<std::int64_t>(planned.size()) * lookupCost))
+                    return false;
+                struct Vertex
+                {
+                    std::vector<std::size_t> parents;
+                    std::size_t successors{0};
+                    std::size_t index{0};
+                    bool leavesTile{false};
+                };
+                std::map<std::size_t, Vertex> vertices;
+                for (const auto & [from, action] : planned)
+                {
+                    auto & vertex = vertices[from];
+                    auto destinations = action.unloadDestinations;
+                    if (action.moveDestination)
+                        destinations.push_back(*action.moveDestination);
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(destinations.size() *
+                            (lookupCost + std::bit_width(destinations.size())))))
+                        return false;
+                    std::ranges::sort(destinations);
+                    const auto unique = std::ranges::unique(destinations);
+                    destinations.erase(unique.begin(), unique.end());
+                    vertex.successors = destinations.size();
+                    vertex.leavesTile = action.moveDestination.has_value();
+                    order.isForest &= destinations.size() <= 1;
+                    for (const auto destination : destinations)
+                        vertices[destination].parents.push_back(from);
+                }
+                order.tiles.reserve(vertices.size());
+                std::vector<std::size_t> successorCounts;
+                std::vector<std::size_t> roots;
+                for (auto & [tile, vertex] : vertices)
+                {
+                    vertex.index = order.tiles.size();
+                    order.tiles.push_back({tile, 0, 0, vertex.leavesTile, {}});
+                    successorCounts.push_back(vertex.successors);
+                    if (vertex.successors == 0)
+                        roots.push_back(vertex.index);
+                }
+                for (const auto & [tile, vertex] : vertices)
+                {
+                    auto & incoming = order.tiles[vertex.index].incoming;
+                    incoming.reserve(vertex.parents.size());
+                    for (const auto parent : vertex.parents)
+                        incoming.push_back(vertices.at(parent).index);
+                }
+                if (order.isForest)
+                {
+                    // In a reverse forest, reachability is a subtree lookup.
+                    struct WalkFrame { std::size_t index; std::size_t nextChild; };
+                    std::vector<WalkFrame> walk;
+                    std::size_t clock = 0;
+                    for (const auto root : roots)
+                    {
+                        order.tiles[root].enter = clock++;
+                        walk.push_back({root, 0});
+                        while (!walk.empty())
+                        {
+                            auto & frame = walk.back();
+                            auto & vertex = order.tiles[frame.index];
+                            if (frame.nextChild == vertex.incoming.size())
+                            {
+                                vertex.leave = clock;
+                                walk.pop_back();
+                                continue;
+                            }
+                            const auto child = vertex.incoming[frame.nextChild++];
+                            order.tiles[child].enter = clock++;
+                            walk.push_back({child, 0});
+                        }
+                    }
+                    if (clock != order.tiles.size())
+                        return false;
+                }
+                else
+                {
+                    // Remove each sink once. Any remaining action is in or
+                    // depends on a closed movement/unload cycle.
+                    for (std::size_t i = 0; i < roots.size(); ++i)
+                    {
+                        for (const auto predecessor : order.tiles[roots[i]].incoming)
+                        {
+                            if (--successorCounts[predecessor] == 0)
+                                roots.push_back(predecessor);
+                        }
+                    }
+                    if (roots.size() != order.tiles.size())
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        const FerryMoveOrder & ferryExchangesOn(const DatedFerryExchanges & exchanges, std::int32_t index)
+        {
+            static const FerryMoveOrder empty;
+            return exchanges.empty() ? empty : exchanges[index];
+        }
+
+        struct FerryFuelJourney
+        {
+            FerryFuelAction finalAction{FerryFuelAction::ActAtDestination};
+            std::optional<std::int32_t> clearSourceAfterTurn;
+            std::span<std::int32_t> targetArrivals;
+            std::span<const std::uint8_t> acquiredService;
+            std::span<const ProductionFerryBoarding> bookings;
+            std::optional<std::ptrdiff_t> movingHull;
+            bool ignoreFuel{false};
+            bool stopAtFirstArrival{false};
+            PaidFerryArrivalPrefix * prefix{nullptr};
+            PaidFerryArrivalWitnesses witnesses;
+        };
+
+        std::int32_t ferryFuelBetweenStops(const ProductionModelInput & input, const ProductionUnitTemplate & hull,
+                                           const FerryHullStop & from, const FerryHullStop & to,
+                                           std::int32_t atFrom, const ProductionFerryWork * work,
+                                           const FerryFuelJourney & journey = {})
+        {
+            if (from.turn == to.turn && from.afterMovement == to.afterMovement)
+                return from.tile == to.tile ? atFrom : -1;
+            const auto & grid = input.grids[hull.gridId];
+            const auto cells = static_cast<std::size_t>(grid.width()) * grid.height();
+            if (work != nullptr && !work->charge(2 * static_cast<std::int64_t>(cells)))
+                return -1;
+            const auto cellOf = [&](TilePoint tile) { return static_cast<std::size_t>(tile.y) * grid.width() + tile.x; };
+            const auto source = cellOf(from.tile);
+            const auto target = cellOf(to.tile);
+            std::vector<std::int32_t> fuel(cells, -1);
+            std::vector<std::int32_t> after(cells);
+            std::vector<FerryPassengerOccupation> occupied;
+            if (!collectFerryClosingOccupations(input, journey.bookings, grid, from.turn, to.turn, work, occupied,
+                    journey.movingHull))
+                return -1;
+            DatedFerryExchanges exchanges;
+            if (!collectDatedFerryExchanges(input, grid, journey.bookings, from.turn, to.turn, work, exchanges))
+                return -1;
+            const bool trackFuel = hull.maxFuel > 0 && !journey.ignoreFuel;
+            FerryServiceDates serviceDates;
+            if (trackFuel && !collectFerryServiceDates(input, hull, journey.bookings, work, serviceDates))
+                return -1;
+            const auto atDawn = [&](std::size_t cell, std::int32_t available, std::int32_t dawn) {
+                if (!trackFuel || available < 0)
+                    return available;
+                const bool acquired = (cell < journey.acquiredService.size() && journey.acquiredService[cell] != 0) ||
+                    ferryServiceHasBeenCaptured(serviceDates, cell, dawn);
+                return paidFerryFuelAtDawn(hull, cell, available, acquired);
+            };
+            const auto firstArrival = to.turn + 1 - static_cast<std::int32_t>(journey.targetArrivals.size());
+            const auto openingTurn = from.turn + from.afterMovement;
+            auto firstTurn = openingTurn;
+            const bool traceRoutes = !journey.witnesses.routes.empty() && to.turn > openingTurn;
+            std::vector<std::shared_ptr<const std::vector<std::int32_t>>> history;
+            auto * prefix = journey.clearSourceAfterTurn ? journey.prefix : nullptr;
+            if (prefix != nullptr && !prefix->openingFuel.empty() && prefix->turn >= firstTurn &&
+                prefix->turn <= *journey.clearSourceAfterTurn && prefix->turn <= firstArrival && prefix->turn <= to.turn)
+            {
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(cells + prefix->openingHistory.size())))
+                    return -1;
+                firstTurn = prefix->turn;
+                std::ranges::copy(prefix->openingFuel, fuel.begin());
+                history = prefix->openingHistory;
+            }
+            else
+                fuel[source] = from.afterMovement ? atDawn(source, atFrom, firstTurn) : atFrom;
+            for (auto turn = firstTurn; turn <= to.turn; ++turn)
+            {
+                if (turn == to.turn && !to.afterMovement)
+                    return fuel[target];
+                const bool isFinalMove = turn == to.turn;
+                const auto action = isFinalMove ? journey.finalAction : FerryFuelAction::WaitOrMove;
+                std::int32_t * arrivalFuel = !isFinalMove && turn >= firstArrival ? &journey.targetArrivals[turn - firstArrival] : nullptr;
+                std::shared_ptr<std::vector<std::int32_t>> openings;
+                std::int32_t captureOpening = -1;
+                if (traceRoutes)
+                {
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(cells)))
+                        return -1;
+                    openings = std::make_shared<std::vector<std::int32_t>>(cells, -1);
+                }
+                const FerryActivationTrace trace{openings ? std::span(*openings) : std::span<std::int32_t>{}, &captureOpening};
+                if (!advanceFerryFuelActivation(grid, input.immobileFerryOccupancy, hull, fuel, after, action, target,
+                                                work, arrivalFuel, trackFuel, trace, ferryExchangesOn(exchanges, turn - from.turn)))
+                    return -1;
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(occupied.size())))
+                    return -1;
+                for (const auto & interval : occupied)
+                {
+                    if (turn < interval.begin || turn >= interval.end)
+                        continue;
+                    const auto cell = cellOf(interval.tile);
+                    if (journey.movingHull && turn == interval.end - 1 && turn > interval.begin &&
+                        ferryExchangesOn(exchanges, turn - from.turn).hasDeparture(cell))
+                        continue;
+                    after[cell] = -1;
+                    if (arrivalFuel != nullptr && target == cell)
+                        *arrivalFuel = -1;
+                }
+                // Untraced queries promise a continuous vacancy. A traced
+                // route can independently reserve a later return to the tile.
+                const bool clearsSource = journey.clearSourceAfterTurn &&
+                    (journey.witnesses.routes.empty() ? turn >= *journey.clearSourceAfterTurn :
+                                                       turn == *journey.clearSourceAfterTurn);
+                if (clearsSource)
+                {
+                    after[source] = -1;
+                    if (arrivalFuel != nullptr && target == source)
+                        *arrivalFuel = -1;
+                }
+                if (journey.witnesses.exactClearance && journey.clearSourceAfterTurn && turn < *journey.clearSourceAfterTurn)
+                {
+                    // The clearance date denotes the first departure, so all
+                    // earlier end positions must still be on the source tile.
+                    const auto waitingFuel = after[source];
+                    if (waitingFuel < 0 || (work != nullptr && !work->charge(static_cast<std::int64_t>(cells))))
+                        return -1;
+                    std::ranges::fill(after, -1);
+                    after[source] = waitingFuel;
+                }
+                if (const auto & required = journey.witnesses.required; required && !isFinalMove)
+                {
+                    const auto & stop = (*required)[turn - openingTurn];
+                    if (stop.turn != turn || !grid.onGrid(stop.tile.x, stop.tile.y))
+                        return -1;
+                    const auto stopCell = cellOf(stop.tile);
+                    const auto remaining = after[stopCell];
+                    if (remaining < 0 || (work != nullptr && !work->charge(static_cast<std::int64_t>(cells))))
+                        return -1;
+                    std::ranges::fill(after, -1);
+                    after[stopCell] = remaining;
+                }
+                if (traceRoutes && (isFinalMove ? after[target] >= 0 : arrivalFuel != nullptr && *arrivalFuel >= 0))
+                {
+                    auto & stops = journey.witnesses.routes[turn - firstArrival];
+                    const auto days = static_cast<std::size_t>(turn - openingTurn);
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(days)))
+                        return -1;
+                    stops.resize(days);
+                    auto cell = isFinalMove ? (*openings)[target] : captureOpening;
+                    for (auto index = days; index > 0; --index)
+                    {
+                        Q_ASSERT(cell >= 0);
+                        stops[index - 1] = {{cell % grid.width(), cell / grid.width()},
+                            openingTurn + static_cast<std::int32_t>(index) - 1};
+                        cell = (*history[index - 1])[cell];
+                    }
+                }
+                if (traceRoutes && !isFinalMove)
+                    history.push_back(std::move(openings));
+                if (isFinalMove)
+                {
+                    if (!journey.targetArrivals.empty())
+                        journey.targetArrivals.back() = after[target];
+                    return after[target];
+                }
+                // Arrival dates for capture legs are the first activation ends
+                // on that tile. Emit this day's arrival before removing the label.
+                if (journey.stopAtFirstArrival && source != target)
+                    after[target] = -1;
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(cells)))
+                    return -1;
+                for (std::size_t cell = 0; cell < cells; ++cell)
+                    fuel[cell] = atDawn(cell, after[cell], turn + 1);
+                if (prefix != nullptr && turn < *journey.clearSourceAfterTurn && turn + 1 > prefix->turn)
+                {
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(cells + history.size())))
+                        return -1;
+                    prefix->openingFuel.assign(fuel.begin(), fuel.end());
+                    prefix->openingHistory = history;
+                    prefix->turn = turn + 1;
+                }
+            }
+            return -1;
+        }
+
+        bool hasPaidFerryHullFuel(const UnifiedProductionModel & model, const ProductionUnitTemplate & hull,
+                                  int hullTemplate, TilePoint origin, std::int32_t firstTurn,
+                                  std::span<const FerryHullStop> priorStops, const ProductionFerryBoarding & ride,
+                                  std::span<const ProductionFerryBoarding> committed, const ProductionFerryWork * work)
+        {
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(committed.size())))
+                return false;
+            const bool needsDatedPath = ride.unloadOpening != INVALID_TILE ||
+                std::ranges::any_of(committed, [&](const ProductionFerryBoarding & booking) {
+                    return booking.hull == ride.hull && booking.unloadOpening != INVALID_TILE;
+                });
+            const bool trackFuel = hull.maxFuel > 0;
+            if (!needsDatedPath && !trackFuel)
+                return true;
+            if (trackFuel && !hull.dailyFuelBurn)
+                return false;
+            using Access = UnifiedProductionInternalAccess;
+            const auto & input = Access::input(model);
+            if (hull.gridId < 0 || static_cast<std::size_t>(hull.gridId) >= input.grids.size())
+                return false;
+            const auto & grid = input.grids[hull.gridId];
+            const auto burn = hull.dailyFuelBurn.value_or(0);
+            const auto lastTurn = priorStops.empty() ? ride.unloadTurn : std::max(ride.unloadTurn, priorStops.back().turn);
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(hull.moveFuelByPathCost.size())))
+                return false;
+            auto maxActionFuel = hull.moveFuelByPathCost.size() > static_cast<std::size_t>(hull.movementPoints)
+                ? 0 : hull.movementPoints;
+            for (const auto cost : hull.moveFuelByPathCost)
+                maxActionFuel = std::max(maxActionFuel, cost);
+            // Every physically legal itinerary fits in this fuel envelope.
+            if (!needsDatedPath && static_cast<std::int64_t>(burn) * lastTurn +
+                static_cast<std::int64_t>(maxActionFuel) * (lastTurn - firstTurn + 1) <= hull.maxFuel)
+                return true;
+
+            const auto stopCount = priorStops.size() + 2 + (ride.unloadOpening != INVALID_TILE);
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(stopCount) *
+                    (1 + static_cast<std::int64_t>(std::bit_width(stopCount)))))
+                return false;
+            std::vector<FerryHullStop> stops(priorStops.begin(), priorStops.end());
+            stops.reserve(stopCount);
+            stops.push_back({ride.boardTurn, false, ride.embark});
+            if (ride.unloadOpening != INVALID_TILE)
+                stops.push_back({ride.unloadTurn, false, ride.unloadOpening});
+            stops.push_back({ride.unloadTurn, true, ride.dock});
+            std::ranges::sort(stops, ferryStopOrder);
+            const auto cell = static_cast<std::size_t>(origin.y) * grid.width() + origin.x;
+            auto fuel = trackFuel ? hull.maxFuel : 0;
+            if (trackFuel)
+            {
+                for (std::int32_t dawn = 1; dawn <= firstTurn && fuel >= 0; ++dawn)
+                    fuel = paidFerryFuelAtDawn(hull, cell, fuel);
+            }
+            if (fuel < 0)
+                return false;
+            // At an exact stop the maximum remaining fuel dominates all smaller
+            // amounts at that tile and activation phase. Reuse complete prefixes.
+            FerryHullStop previous{firstTurn, false, origin};
+            using FuelKey = std::pair<int, Access::FastCache::PaidFerryFuelPrefix>;
+            FuelKey key{hullTemplate, {}};
+            auto * fast = const_cast<Access::FastCache *>(Access::fastPtr(model));
+            // This memo only describes static routes. Dated vacancy and
+            // acquired service depend on the committed passenger journal.
+            auto * cache = !needsDatedPath && fast != nullptr && hullTemplate >= 0 ? &fast->paidFerryFuelByPrefix : nullptr;
+            if (cache != nullptr)
+                key.second.emplace_back(firstTurn, false, origin.x, origin.y);
+            FerryFuelJourney journey;
+            if (needsDatedPath)
+            {
+                journey.bookings = committed;
+                journey.movingHull = ride.hull;
+                journey.ignoreFuel = !trackFuel;
+            }
+            for (const auto & next : stops)
+            {
+                if (next.turn == previous.turn && next.afterMovement == previous.afterMovement && next.tile == previous.tile)
+                    continue;
+                if (cache != nullptr)
+                {
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(key.second.size())))
+                        return false;
+                    key.second.emplace_back(next.turn, next.afterMovement, next.tile.x, next.tile.y);
+                    if (const auto memo = cache->find(key); memo != cache->end())
+                    {
+                        fuel = memo->second;
+                        if (fuel < 0)
+                            return false;
+                        previous = next;
+                        continue;
+                    }
+                }
+                fuel = ferryFuelBetweenStops(input, hull, previous, next, fuel, work, journey);
+                if (work != nullptr && work->exhausted)
+                    return false;
+                if (cache != nullptr)
+                    cache->emplace(key, fuel);
+                if (fuel < 0)
+                    return false;
+                previous = next;
+            }
+            return true;
+        }
+    }
+
+    bool paidFerryPassengerFuelIsAmple(const ProductionUnitTemplate & rider, std::int32_t horizon)
+    {
+        if (rider.maxFuel <= 0)
+            return true;
+        if (!rider.dailyFuelBurn || !rider.loadedDawnFuelBurn)
+            return false;
+        auto maximumMove = rider.moveFuelByPathCost.size() > static_cast<std::size_t>(rider.movementPoints)
+            ? 0 : rider.movementPoints;
+        for (const auto charge : rider.moveFuelByPathCost)
+            maximumMove = std::max(maximumMove, charge);
+        const auto burn = std::max(*rider.dailyFuelBurn, *rider.loadedDawnFuelBurn);
+        return (static_cast<std::int64_t>(maximumMove) + burn) * std::max(0, horizon - 1) <= rider.maxFuel;
+    }
+
+    std::int32_t paidFerryPassengerFuelAtUnload(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        const ProductionUnitTemplate & hull, TilePoint origin, std::int32_t firstTurn, const ProductionFerryBoarding & ride,
+        const ProductionFerryWork * work)
+    {
+        if (rider.maxFuel > 0 && (!rider.dailyFuelBurn || (ride.boardTurn < ride.unloadTurn && !rider.loadedDawnFuelBurn)))
+            return -1;
+        const auto cellAt = [&](TilePoint tile) { return static_cast<std::size_t>(tile.y) * input.width + tile.x; };
+        const auto launchFuel = paidFerryFuelAtDawn(rider, cellAt(origin), rider.maxFuel);
+        if (launchFuel < 0)
+            return -1;
+        const FerryHullStop launch{firstTurn, false, origin};
+        const FerryHullStop pickup{ride.boardTurn, true, ride.embark};
+        auto fuel = ferryFuelBetweenStops(input, rider, launch, pickup, launchFuel, work, {.finalAction = FerryFuelAction::Load});
+        if (rider.maxFuel <= 0)
+            return fuel;
+        for (auto turn = ride.boardTurn + 1; turn <= ride.unloadTurn && fuel >= 0; ++turn)
+        {
+            if (work != nullptr && !work->charge())
+                return -1;
+            if (hull.refillsTransportPassengersAtDawn)
+                fuel = rider.maxFuel;
+            fuel -= *rider.loadedDawnFuelBurn;
+        }
+        return fuel;
+    }
+
+    std::int32_t paidFerryPassengerFuelAfterMove(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t fromTurn, bool afterMovement, std::int32_t fuel, TilePoint to, std::int32_t arrival,
+        const ProductionFerryWork * work, std::optional<std::int32_t> clearSourceAfterTurn)
+    {
+        if (fuel < 0 || !rider.dailyFuelBurn || arrival < fromTurn + afterMovement)
+            return -1;
+        return ferryFuelBetweenStops(input, rider, {fromTurn, afterMovement, from}, {arrival, true, to},
+            fuel, work, {.clearSourceAfterTurn = clearSourceAfterTurn, .stopAtFirstArrival = true});
+    }
+
+    bool paidFerryPassengerFuelAtArrivals(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t fromTurn, bool afterMovement, std::int32_t fuel, TilePoint to,
+        std::int32_t firstArrival, std::span<std::int32_t> arrivals, const ProductionFerryWork * work,
+        std::optional<std::int32_t> clearSourceAfterTurn, std::span<const std::uint8_t> acquiredService,
+        std::span<const ProductionFerryBoarding> bookings, bool ignoreFuel, PaidFerryArrivalPrefix * prefix,
+        PaidFerryArrivalWitnesses witnesses)
+    {
+        if (work != nullptr && !work->charge(static_cast<std::int64_t>(arrivals.size())))
+            return false;
+        std::ranges::fill(arrivals, -1);
+        for (auto & route : witnesses.routes)
+            route.clear();
+        if ((!witnesses.routes.empty() && witnesses.routes.size() != arrivals.size()) ||
+            (witnesses.required && (arrivals.size() != 1 || firstArrival < fromTurn + afterMovement ||
+                witnesses.required->size() != static_cast<std::size_t>(firstArrival - fromTurn - afterMovement))))
+            return true;
+        if (!arrivals.empty() && fuel >= 0 && (ignoreFuel || rider.dailyFuelBurn))
+        {
+            const auto lastArrival = firstArrival + static_cast<std::int32_t>(arrivals.size()) - 1;
+            ferryFuelBetweenStops(input, rider, {fromTurn, afterMovement, from}, {lastArrival, true, to}, fuel,
+                work, {.clearSourceAfterTurn = clearSourceAfterTurn, .targetArrivals = arrivals,
+                       .acquiredService = acquiredService, .bookings = bookings, .ignoreFuel = ignoreFuel,
+                       .stopAtFirstArrival = witnesses.routes.empty(), .prefix = prefix, .witnesses = witnesses});
+        }
+        return work == nullptr || !work->exhausted;
+    }
+
+    bool visitAlternatePaidFerryFootprints(const PaidFerryArrivalLeg & leg,
+        std::span<const ProductionFerryMovementStop> approach, const PaidFerryFootprintVisitor & visit)
+    {
+        if (approach.empty())
+            return true;
+        const auto firstTurn = leg.fromTurn + leg.afterMovement;
+        if (leg.arrival < firstTurn || approach.size() != static_cast<std::size_t>(leg.arrival - firstTurn))
+            return true;
+        const auto & grid = leg.input.grids[leg.rider.gridId];
+        const auto width = grid.width();
+        const auto cellOf = [&](TilePoint tile) { return static_cast<std::size_t>(tile.y) * width + tile.x; };
+        const auto source = cellOf(leg.from);
+        const auto target = cellOf(leg.to);
+        const bool trackFuel = leg.rider.maxFuel > 0 && !leg.ignoreFuel;
+        const auto charge = [&](std::int64_t units) { return leg.work == nullptr || leg.work->charge(units); };
+        std::vector<FerryPassengerOccupation> occupied;
+        if (!collectFerryClosingOccupations(leg.input, leg.bookings, grid, firstTurn, leg.arrival, leg.work, occupied))
+            return false;
+        DatedFerryExchanges exchanges;
+        if (!collectDatedFerryExchanges(leg.input, grid, leg.bookings, firstTurn, leg.arrival, leg.work, exchanges))
+            return false;
+        FerryServiceDates serviceDates;
+        if (trackFuel && !collectFerryServiceDates(leg.input, leg.rider, leg.bookings, leg.work, serviceDates))
+            return false;
+        const auto dawnFuel = [&](std::size_t cell, std::int32_t available, std::int32_t dawn) {
+            if (!trackFuel || available < 0)
+                return available;
+            const bool acquired = (cell < leg.acquiredService.size() && leg.acquiredService[cell] != 0) ||
+                ferryServiceHasBeenCaptured(serviceDates, cell, dawn);
+            return paidFerryFuelAtDawn(leg.rider, cell, available, acquired);
+        };
+        if (!charge(leg.arrival - firstTurn + 1))
+            return false;
+        std::vector<std::vector<std::size_t>> closingCells(static_cast<std::size_t>(leg.arrival - firstTurn + 1));
+        for (const auto & interval : occupied)
+        {
+            const auto begin = std::max(firstTurn, interval.begin);
+            const auto end = std::min(leg.arrival + 1, interval.end);
+            if (!charge(std::max(0, end - begin)))
+                return false;
+            for (auto turn = begin; turn < end; ++turn)
+                closingCells[turn - firstTurn].push_back(cellOf(interval.tile));
+        }
+        for (auto & closed : closingCells)
+        {
+            if (!charge(static_cast<std::int64_t>(closed.size() * std::bit_width(closed.size()))))
+                return false;
+            std::ranges::sort(closed);
+        }
+        const auto endAvailable = [&](std::size_t cell, std::int32_t turn) {
+            if (leg.clearSourceAfterTurn &&
+                ((turn < *leg.clearSourceAfterTurn && cell != source) ||
+                 (turn == *leg.clearSourceAfterTurn && cell == source)))
+                return false;
+            return !std::ranges::binary_search(closingCells[turn - firstTurn], cell);
+        };
+
+        using MovementKey = std::tuple<std::size_t, std::int32_t, FerryFuelAction>;
+        std::map<MovementKey, std::vector<FerryActivationEndpoint>> activations;
+        std::unordered_map<std::size_t, std::int32_t> sparseEndpoints;
+        const auto findEndpoints = [&](std::size_t cell, std::int32_t fuel, FerryFuelAction action)
+            -> const std::vector<FerryActivationEndpoint> * {
+            if (!charge(1))
+                return nullptr;
+            const auto key = MovementKey{cell, fuel, action};
+            if (const auto it = activations.find(key); it != activations.end())
+                return &it->second;
+            sparseEndpoints.clear();
+            const FerrySingleOpening opening{cell, fuel, sparseEndpoints};
+            if (!advanceFerryFuelActivation(grid, leg.input.immobileFerryOccupancy, leg.rider,
+                    {}, {}, action, target, leg.work, nullptr, trackFuel, {}, {}, &opening))
+                return nullptr;
+            const auto count = sparseEndpoints.size();
+            if (!charge(static_cast<std::int64_t>(count) * (2 + std::bit_width(count))))
+                return nullptr;
+            std::vector<FerryActivationEndpoint> endpoints;
+            endpoints.reserve(count);
+            for (const auto & [destination, remaining] : sparseEndpoints)
+                endpoints.push_back({destination, remaining});
+            // Match the ordinary frontier's cell traversal and tie order.
+            std::ranges::sort(endpoints, {}, &FerryActivationEndpoint::cell);
+            return &activations.emplace(key, std::move(endpoints)).first->second;
+        };
+
+        struct Suffix
+        {
+            std::vector<FerryActivationEndpoint> next;
+            std::int32_t arrivalFuel{-1};
+            bool deadEnd{false};
+        };
+        using SuffixKey = std::tuple<std::int32_t, std::size_t, std::int32_t>;
+        std::map<SuffixKey, Suffix> suffixes;
+        const auto findSuffix = [&](std::int32_t turn, std::size_t cell, std::int32_t fuel) -> Suffix * {
+            if (!charge(1))
+                return nullptr;
+            const auto key = SuffixKey{turn, cell, fuel};
+            if (const auto it = suffixes.find(key); it != suffixes.end())
+                return &it->second;
+            const bool arriving = turn == leg.arrival;
+            const auto * endpoints = findEndpoints(cell, fuel, arriving ? FerryFuelAction::ActAtDestination : FerryFuelAction::WaitOrMove);
+            if (endpoints == nullptr)
+                return nullptr;
+            const auto & forbidden = ferryExchangesOn(exchanges, turn - firstTurn);
+            const auto lookupCost = std::max<std::size_t>(1, std::bit_width(closingCells[turn - firstTurn].size())) +
+                2 * std::bit_width(forbidden.tiles.size());
+            if (!charge(static_cast<std::int64_t>(endpoints->size() * lookupCost)))
+                return nullptr;
+            Suffix suffix;
+            for (const auto & endpoint : *endpoints)
+            {
+                if (!endAvailable(endpoint.cell, turn) || forbidden.closesCycle(cell, endpoint.cell, leg.work))
+                    continue;
+                if (arriving)
+                {
+                    suffix.arrivalFuel = endpoint.fuel;
+                    continue;
+                }
+                const auto ready = dawnFuel(endpoint.cell, endpoint.fuel, turn + 1);
+                if (ready >= 0)
+                    suffix.next.push_back({endpoint.cell, ready});
+            }
+            suffix.deadEnd = suffix.next.empty() && suffix.arrivalFuel < 0;
+            return &suffixes.emplace(key, std::move(suffix)).first->second;
+        };
+
+        // Equal openings share movement and dead-end proofs. Each feasible
+        // history is emitted immediately because its dated cells can differ.
+        enum class FootprintResult { Interrupted, DeadEnd, Reached };
+        std::vector<ProductionFerryMovementStop> stops;
+        stops.reserve(approach.size());
+        const auto emitSuffix = [&](auto && self, std::int32_t turn, std::size_t cell, std::int32_t fuel) -> FootprintResult {
+            auto * suffix = findSuffix(turn, cell, fuel);
+            if (suffix == nullptr)
+                return FootprintResult::Interrupted;
+            if (suffix->deadEnd)
+                return FootprintResult::DeadEnd;
+            if (turn == leg.arrival)
+            {
+                if (!charge(static_cast<std::int64_t>(stops.size())))
+                    return FootprintResult::Interrupted;
+                if (std::ranges::equal(stops, approach) || visit(suffix->arrivalFuel, stops))
+                    return FootprintResult::Reached;
+                return FootprintResult::Interrupted;
+            }
+            bool reached = false;
+            for (const auto & endpoint : suffix->next)
+            {
+                stops.push_back({{static_cast<int>(endpoint.cell % width), static_cast<int>(endpoint.cell / width)}, turn});
+                const auto result = self(self, turn + 1, endpoint.cell, endpoint.fuel);
+                stops.pop_back();
+                if (result == FootprintResult::Interrupted)
+                    return result;
+                reached |= result == FootprintResult::Reached;
+            }
+            suffix->deadEnd = !reached;
+            return reached ? FootprintResult::Reached : FootprintResult::DeadEnd;
+        };
+        const auto openingFuel = leg.afterMovement ? dawnFuel(source, leg.fuel, firstTurn) : leg.fuel;
+        return openingFuel < 0 || emitSuffix(emitSuffix, firstTurn, source, openingFuel) != FootprintResult::Interrupted;
+    }
+
+    bool paidFerryRouteCanMeetBookings(const UnifiedProductionModel & model, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t firstMove, std::int32_t deadline,
+        std::span<const ProductionFerryBoarding> bookings, const ProductionFerryWork * work)
+    {
+        if (bookings.empty() || firstMove >= deadline)
+            return false;
+        const auto & input = UnifiedProductionInternalAccess::input(model);
+        const auto & grid = input.grids[rider.gridId];
+        const auto canMeet = [&](const FerryPassengerOccupation & occupied) {
+            const auto end = std::min(deadline, occupied.end);
+            if (end <= firstMove || occupied.begin >= deadline || !grid.onGrid(occupied.tile.x, occupied.tile.y))
+                return false;
+            const auto cell = static_cast<std::size_t>(occupied.tile.y) * grid.width() + occupied.tile.x;
+            const auto earliest = UnifiedProductionInternalAccess::exactPaidFerryMoveTurns(model, rider, from, cell, work);
+            return earliest < UNIFIED_PROD_UNREACHABLE_TURNS && firstMove + std::max(earliest - 1, 0) < end;
+        };
+        if (!visitFerryPassengerOccupations(input, bookings, work, [&](const FerryPassengerOccupation & occupied) {
+                return !canMeet(occupied);
+            }))
+            return true;
+        if (work != nullptr && !work->charge(static_cast<std::int64_t>(bookings.size())))
+            return true;
+        return std::ranges::any_of(bookings, [&](const ProductionFerryBoarding & ride) {
+            return canMeet({ride.dock, ride.unloadTurn, ride.unloadTurn + 1});
+        });
+    }
+
+    std::int32_t ferryLandingReleaseDeadline(const ProductionModelInput & input,
+        std::span<const ProductionFerryBoarding> bookings, TilePoint landing, std::int32_t unload,
+        std::int32_t release, const ProductionFerryWork * work)
+    {
+        const auto clipAt = [&](std::int32_t firstOccupied) {
+            release = std::min(release, std::max(unload, firstOccupied));
+        };
+        if (!visitFerryPassengerOccupations(input, bookings, work, [&](const FerryPassengerOccupation & occupied) {
+                if (occupied.tile == landing && occupied.end > unload)
+                    clipAt(occupied.begin);
+                return release > unload;
+            }))
+            return unload;
+        if (work != nullptr && !work->charge(static_cast<std::int64_t>(bookings.size())))
+            return unload;
+        for (const auto & ride : bookings)
+        {
+            if (ride.embark == landing && ride.boardTurn > unload)
+                clipAt(ride.boardTurn);
+            if (ride.dock == landing && ride.unloadTurn >= unload)
+            {
+                const bool movesAfterPickup = ride.boardTurn == ride.unloadTurn && ride.embark != ride.dock;
+                clipAt(ride.unloadTurn + (movesAfterPickup && ride.unloadTurn > unload));
+            }
+        }
+        return release;
+    }
+
+    bool ferryPassengerOccupiesTile(const ProductionModelInput & input, std::span<const ProductionFerryBoarding> bookings,
+        TilePoint tile, std::int32_t begin, std::int32_t end, const ProductionFerryWork * work)
+    {
+        if (end < begin)
+            return false;
+        if (!visitFerryPassengerOccupations(input, bookings, work, [&](const FerryPassengerOccupation & occupied) {
+                return occupied.tile != tile || occupied.begin > end || begin >= occupied.end;
+            }))
+            return true;
+        if (work != nullptr && !work->charge(static_cast<std::int64_t>(bookings.size())))
+            return true;
+        return std::ranges::any_of(bookings, [&](const ProductionFerryBoarding & ride) {
+            return ride.dock == tile && begin <= ride.unloadTurn && ride.unloadTurn <= end;
+        });
+    }
+
+    namespace
+    {
+        bool hullLeavesPickupBeforeParking(const ProductionFerryBoarding & pickup, std::int32_t parkTurn,
+                                           std::span<const ProductionFerryBoarding> itinerary,
+                                           const ProductionFerryWork * work)
+        {
+            if (pickup.unloadTurn == parkTurn && pickup.dock != pickup.embark)
+                return true;
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(itinerary.size())))
+                return false;
+            return std::ranges::any_of(itinerary, [&](const ProductionFerryBoarding & ride) {
+                return ride.hull == pickup.hull && ride.unloadTurn == parkTurn && ride.dock != pickup.embark;
+            });
+        }
+    }
+
+    bool visitPaidFerryPassengerVacateStops(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t firstTurn, std::int32_t departureTurn, std::int32_t fuel, bool captured,
+        std::span<const ProductionFerryBoarding> committed, const ProductionFerryWork * work,
+        PaidFerryVacateCache & cache, TilePoint requiredStop, const std::function<bool(TilePoint)> & visit)
+    {
+        if (fuel < 0 || departureTurn < firstTurn || (rider.maxFuel > 0 && !rider.dailyFuelBurn))
+            return true;
+        const auto & grid = input.grids[rider.gridId];
+        const auto width = grid.width();
+        const auto cells = static_cast<std::size_t>(width) * grid.height();
+        const auto source = static_cast<std::size_t>(from.y) * width + from.x;
+        FerryServiceDates serviceDates;
+        if (!collectFerryServiceDates(input, rider, committed, work, serviceDates))
+            return false;
+        for (auto turn = firstTurn + 1; turn <= departureTurn && fuel >= 0; ++turn)
+        {
+            if (work != nullptr && !work->charge())
+                return false;
+            fuel = paidFerryFuelAtDawn(rider, source, fuel, captured || ferryServiceHasBeenCaptured(serviceDates, source, turn));
+        }
+        if (fuel < 0)
+            return true;
+        const auto key = std::pair{source, fuel};
+        auto entry = cache.find(key);
+        if (entry == cache.end())
+        {
+            if (work != nullptr && !work->charge(3 * static_cast<std::int64_t>(cells)))
+                return false;
+            std::vector<std::int32_t> start(cells, -1);
+            std::vector<std::int32_t> end(cells);
+            start[source] = fuel;
+            if (!advanceFerryFuelActivation(grid, input.immobileFerryOccupancy, rider, start, end,
+                    FerryFuelAction::WaitOrMove, source, work, nullptr, rider.maxFuel > 0))
+                return false;
+            std::vector<PaidFerryVacateEndpoint> reachable;
+            for (std::size_t cell = 0; cell < cells; ++cell)
+            {
+                if (cell != source && end[cell] >= 0)
+                    reachable.push_back({cell, end[cell]});
+            }
+            entry = cache.emplace(key, std::move(reachable)).first;
+        }
+        auto destinations = std::span(entry->second);
+        if (requiredStop != INVALID_TILE)
+        {
+            if (!grid.onGrid(requiredStop.x, requiredStop.y))
+                return true;
+            const auto required = static_cast<std::size_t>(requiredStop.y) * width + requiredStop.x;
+            const auto position = std::ranges::lower_bound(destinations, required, {}, &PaidFerryVacateEndpoint::cell);
+            if (position == destinations.end() || position->cell != required)
+                return true;
+            destinations = {position, 1};
+        }
+        DatedFerryExchanges exchanges;
+        if (!collectDatedFerryExchanges(input, grid, committed, departureTurn, departureTurn, work, exchanges))
+            return false;
+        const auto & order = ferryExchangesOn(exchanges, 0);
+        for (const auto & destination : destinations)
+        {
+            const auto cell = destination.cell;
+            const TilePoint stop{static_cast<int>(cell % width), static_cast<int>(cell / width)};
+            if (work != nullptr && !work->charge(1 + static_cast<std::int64_t>(committed.size()) +
+                    2 * static_cast<std::int64_t>(std::bit_width(order.tiles.size()))))
+                return false;
+            if (order.closesCycle(source, cell, work))
+                continue;
+            const bool hullReserved = std::ranges::any_of(committed, [&](const ProductionFerryBoarding & ride) {
+                if (ride.dock == stop && departureTurn <= ride.unloadTurn)
+                    return true;
+                if (ride.embark != stop || ride.boardTurn < departureTurn)
+                    return false;
+                if (ride.boardTurn > departureTurn)
+                    return true;
+                return !hullLeavesPickupBeforeParking(ride, departureTurn, committed, work);
+            });
+            if (hullReserved || ferryPassengerOccupiesTile(input, committed, stop, departureTurn, input.horizonTurns - 1, work))
+                continue;
+            auto parkedFuel = destination.fuel;
+            if (rider.maxFuel > 0)
+            {
+                for (auto turn = departureTurn + 1; turn < input.horizonTurns && parkedFuel >= 0; ++turn)
+                {
+                    if (work != nullptr && !work->charge())
+                        return false;
+                    parkedFuel = paidFerryFuelAtDawn(rider, cell, parkedFuel, ferryServiceHasBeenCaptured(serviceDates, cell, turn));
+                }
+            }
+            if (parkedFuel >= 0 && !visit(stop))
+                return false;
+        }
+        return true;
+    }
+
+    PaidFerryCaptureFuel paidFerryPassengerFuelThroughCapture(const ProductionModelInput & input,
+        const ProductionUnitTemplate & rider, const ProductionCapturableProperty & property, std::int32_t arrival,
+        std::int32_t completion, std::int32_t available, const ProductionFerryWork * work)
+    {
+        const auto cell = static_cast<std::size_t>(property.tile.y) * input.width + property.tile.x;
+        const auto departure = property.singleTurnStepActivate ? completion + 1 : completion;
+        for (auto dawn = arrival + 1; dawn < departure; ++dawn)
+        {
+            if (work != nullptr && !work->charge())
+                return {};
+            available = paidFerryFuelAtDawn(rider, cell, available);
+            if (available < 0)
+                return {};
+            // Stationary CAPTURE uses native movement bookkeeping at path cost zero.
+            available = std::max(0, available - actionFuel(rider, 0));
+        }
+        if (work != nullptr && !work->charge())
+            return {};
+        return {true, paidFerryFuelAtDawn(rider, cell, available, !property.singleTurnStepActivate)};
+    }
+
+    std::optional<ProductionFerryBoarding> findProductionFerryBoarding(
+        const UnifiedProductionModel & model, const ProductionUnitTemplate & hull, TilePoint origin,
+        std::int32_t firstActiveTurn, std::int32_t freeSeats, std::span<const ProductionFerryBoarding> committed,
+        ProductionFerryBoarding route, std::int32_t firstBoard, std::int32_t unloadDeadline, std::int32_t sailTurns,
+        bool captureOnLanding, bool refreshedPassenger, const ProductionFerryBoarding * requiredBoarding,
+        const ProductionFerryVisitor * visit, const ProductionFerryWork * work, int hullTemplate)
+    {
+        const auto & input = UnifiedProductionInternalAccess::input(model);
+        if (hull.gridId < 0 || static_cast<std::size_t>(hull.gridId) >= input.grids.size())
+            return std::nullopt;
+        firstBoard = std::max(firstBoard, firstActiveTurn);
+        const auto boardToUnload = std::max(sailTurns - 1, static_cast<int>(refreshedPassenger));
+        const auto landingHold = refreshedPassenger ? 1 : 2;
+        std::int32_t firstUnload = 0;
+        auto lastBoardDay = unloadDeadline - 1;
+        if (requiredBoarding != nullptr)
+        {
+            firstBoard = std::max(firstBoard, requiredBoarding->boardTurn);
+            lastBoardDay = requiredBoarding->boardTurn;
+            firstUnload = requiredBoarding->unloadTurn;
+            unloadDeadline = std::min(unloadDeadline, firstUnload + 1);
+        }
+        if (freeSeats <= 0 || firstBoard > lastBoardDay || firstBoard + boardToUnload >= unloadDeadline)
+            return std::nullopt;
+
+        const auto calendarWork = static_cast<std::int64_t>(unloadDeadline) +
+            static_cast<std::int64_t>(committed.size());
+        if (work != nullptr && !work->charge(calendarWork))
+            return std::nullopt;
+
+        const auto dayIndex = [](const FerryHullStop & stop) { return stop.turn + stop.afterMovement; };
+        const auto travel = [&](TilePoint from, TilePoint to) {
+            if (from == to)
+                return 0;
+            const auto cell = static_cast<std::size_t>(to.y) * input.width + to.x;
+            // A nonempty move occupies one activation even on a zero-cost edge.
+            return UnifiedProductionInternalAccess::exactPaidFerryMoveTurns(model, hull, from, cell, work);
+        };
+        const auto assignDates = [&](std::int32_t board, std::int32_t unload) {
+            route.boardTurn = board;
+            route.unloadTurn = unload;
+            route.landingReleaseTurn = captureOnLanding ? input.horizonTurns : unload + landingHold;
+            return route;
+        };
+        if (committed.empty() && visit == nullptr && hull.maxFuel <= 0 &&
+            (requiredBoarding == nullptr || requiredBoarding->unloadOpening == INVALID_TILE))
+        {
+            const auto approach = travel(origin, route.embark);
+            const auto board = std::max(firstBoard, firstActiveTurn + approach);
+            const auto unload = std::max(firstUnload, board + boardToUnload);
+            return unload < unloadDeadline && board <= lastBoardDay
+                ? std::optional(assignDates(board, unload)) : std::nullopt;
+        }
+
+        std::vector<FerryHullStop> stops{{firstActiveTurn, false, origin}};
+        for (const auto & ride : committed)
+        {
+            if (ride.hull == route.hull)
+            {
+                stops.push_back({ride.boardTurn, false, ride.embark});
+                if (ride.unloadOpening != INVALID_TILE)
+                    stops.push_back({ride.unloadTurn, false, ride.unloadOpening});
+                stops.push_back({ride.unloadTurn, true, ride.dock});
+            }
+        }
+        std::ranges::sort(stops, ferryStopOrder);
+
+        // Each existing pair of stops gives a continuous window in which the hull
+        // can visit the new pickup or drop, with enough activations on both sides.
+        const auto feasibleDays = [&](TilePoint tile, bool afterMovement) {
+            std::vector<std::uint8_t> days(static_cast<std::size_t>(unloadDeadline), 0);
+            for (std::size_t i = 0; i < stops.size(); ++i)
+            {
+                const auto & before = stops[i];
+                const auto previousTravel = travel(before.tile, tile);
+                if (previousTravel >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                    continue;
+                const auto lo = std::max({firstBoard, before.turn + (before.afterMovement && !afterMovement),
+                                          dayIndex(before) + previousTravel - afterMovement});
+                auto hi = unloadDeadline - 1;
+                if (i + 1 < stops.size())
+                {
+                    const auto & after = stops[i + 1];
+                    const auto nextTravel = travel(tile, after.tile);
+                    if (nextTravel >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                        continue;
+                    hi = std::min({hi, after.turn - (!after.afterMovement && afterMovement),
+                                   dayIndex(after) - nextTravel - afterMovement});
+                }
+                if (lo <= hi)
+                    std::fill(days.begin() + lo, days.begin() + hi + 1, 1);
+            }
+            return days;
+        };
+        const auto & hullGrid = input.grids[hull.gridId];
+        const auto cellOf = [&](TilePoint tile) { return static_cast<std::size_t>(tile.y) * hullGrid.width() + tile.x; };
+        // The proposal anchors dawn at pickup and after its unload. The
+        // latter can reveal an older hull action just beyond this calendar.
+        const auto lastExchangeDay = std::min(input.horizonTurns - 1, unloadDeadline);
+        DatedFerryExchanges exchanges;
+        if (!collectDatedFerryExchanges(input, hullGrid, committed, firstBoard, lastExchangeDay, work, exchanges))
+            return std::nullopt;
+        const bool hasExchanges = std::ranges::any_of(exchanges, [](const FerryMoveOrder & order) { return !order.tiles.empty(); });
+        const auto calendarSize = static_cast<std::size_t>(lastExchangeDay) + 1;
+        if (hasExchanges && work != nullptr && !work->charge(2 * static_cast<std::int64_t>(calendarSize) +
+                static_cast<std::int64_t>(stops.size() + committed.size())))
+            return std::nullopt;
+        std::vector<std::uint8_t> requiresOrderedHandoff(static_cast<std::size_t>(unloadDeadline), 0);
+        std::vector<TilePoint> hullDawn(hasExchanges ? calendarSize : 0, INVALID_TILE);
+        std::vector<std::vector<const ProductionFerryBoarding *>> hullDrops(hullDawn.size());
+        if (hasExchanges)
+        {
+            for (const auto & stop : stops)
+            {
+                const auto day = dayIndex(stop);
+                if (day >= firstBoard && day <= lastExchangeDay)
+                    hullDawn[day] = stop.tile;
+            }
+            for (const auto & ride : committed)
+            {
+                if (ride.hull == route.hull && ride.unloadTurn >= firstBoard && ride.unloadTurn <= lastExchangeDay)
+                    hullDrops[ride.unloadTurn].push_back(&ride);
+            }
+        }
+        const auto preservesKnownDrops = [&](std::int32_t day, TilePoint dawn) {
+            if (!hasExchanges || day > lastExchangeDay || hullDrops[day].empty())
+                return true;
+            const auto & order = ferryExchangesOn(exchanges, day - firstBoard);
+            const auto probeCost = 1 + 4 * static_cast<std::int64_t>(std::bit_width(order.tiles.size()));
+            const auto source = cellOf(dawn);
+            for (const auto * ride : hullDrops[day])
+            {
+                if ((work != nullptr && !work->charge(probeCost)) ||
+                    order.closesCycle(source, cellOf(ride->dock), work) ||
+                    order.closesCycle(source, cellOf(ride->landing), work))
+                    return false;
+            }
+            return true;
+        };
+        const auto ordersUnload = [&](const FerryMoveOrder & order, TilePoint opening) {
+            const auto source = cellOf(opening);
+            return !order.closesCycle(source, cellOf(route.dock), work) &&
+                   !order.closesCycle(source, cellOf(route.landing), work);
+        };
+        std::optional<std::vector<std::size_t>> unloadApproaches;
+        const auto collectUnloadApproaches = [&]() {
+            const auto n = static_cast<std::size_t>(hullGrid.width()) * hullGrid.height();
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(n)))
+                return false;
+            std::vector<std::int32_t> cost(n, std::numeric_limits<std::int32_t>::max());
+            using Entry = std::pair<std::int32_t, std::size_t>;
+            std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> reverse;
+            const auto dock = cellOf(route.dock);
+            cost[dock] = 0;
+            reverse.emplace(0, dock);
+            unloadApproaches.emplace();
+            while (!reverse.empty())
+            {
+                const auto [spent, cell] = reverse.top();
+                reverse.pop();
+                if (work != nullptr && !work->charge(spent == cost[cell] ? ENTRY_DIRECTION_COUNT : 1))
+                    return false;
+                if (spent != cost[cell])
+                    continue;
+                unloadApproaches->push_back(cell);
+                if (cell != dock && !hull.ignoresCollision && cell < input.immobileFerryOccupancy.size() &&
+                    (input.immobileFerryOccupancy[cell] == FerryOccupant::Hostile ||
+                     input.immobileFerryOccupancy[cell] == FerryOccupant::UnknownSide))
+                    continue;
+                for (const auto direction : ENTRY_DIRECTIONS)
+                {
+                    const auto step = entryStep(direction);
+                    const TilePoint before{static_cast<int>(cell % hullGrid.width()) - step.dx,
+                                           static_cast<int>(cell / hullGrid.width()) - step.dy};
+                    if (!hullGrid.onGrid(before.x, before.y))
+                        continue;
+                    const auto edge = hullGrid.uncheckedCost(cell, direction);
+                    if (edge < 0 || edge > hull.movementPoints - spent)
+                        continue;
+                    const auto prior = cellOf(before);
+                    if (spent + edge < cost[prior])
+                    {
+                        cost[prior] = spent + edge;
+                        reverse.emplace(cost[prior], prior);
+                    }
+                }
+            }
+            return true;
+        };
+        const auto visitUnloadOpenings = [&](std::int32_t board, std::int32_t unload, const auto & accept) {
+            if (hasExchanges && (!preservesKnownDrops(board, route.embark) || !preservesKnownDrops(unload + 1, route.dock)))
+                return true;
+            const auto & order = ferryExchangesOn(exchanges, unload - firstBoard);
+            if (work != nullptr && !work->charge(4 * static_cast<std::int64_t>(std::bit_width(order.tiles.size()))))
+                return false;
+            const auto knownOpening = board == unload ? route.embark : (hasExchanges ? hullDawn[unload] : INVALID_TILE);
+            const auto forcedOpening = requiredBoarding == nullptr ? INVALID_TILE : requiredBoarding->unloadOpening;
+            if (forcedOpening == INVALID_TILE)
+            {
+                if (knownOpening != INVALID_TILE)
+                    return !ordersUnload(order, knownOpening) || accept(INVALID_TILE);
+                if (!requiresOrderedHandoff[unload] && !order.hasDeparture(cellOf(route.dock)) &&
+                    !order.hasDeparture(cellOf(route.landing)))
+                    return accept(INVALID_TILE);
+            }
+            else if (!hullGrid.onGrid(forcedOpening.x, forcedOpening.y) ||
+                (knownOpening != INVALID_TILE && forcedOpening != knownOpening))
+                return true;
+
+            // Find a concrete vacant dawn tile for the last movement. The
+            // reverse scan is bounded only by the live MP for this activation.
+            if (!unloadApproaches && !collectUnloadApproaches())
+                return false;
+            FerryHullStop previous{board, false, route.embark};
+            for (const auto & stop : stops)
+            {
+                if (dayIndex(stop) > unload)
+                    break;
+                if (ferryStopOrder(previous, stop))
+                    previous = stop;
+            }
+            std::vector<FerryPassengerOccupation> priorClosing;
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(stops.size())))
+                return false;
+            if (!visitFerryPassengerOccupations(input, committed, work, [&](const FerryPassengerOccupation & interval) {
+                    if (unload > interval.begin && unload <= interval.end)
+                        priorClosing.push_back(interval);
+                    return true;
+                }))
+                return false;
+            for (const auto cell : *unloadApproaches)
+            {
+                if (work != nullptr && !work->charge(1 + static_cast<std::int64_t>(priorClosing.size() + committed.size())))
+                    return false;
+                const TilePoint opening{static_cast<int>(cell % hullGrid.width()), static_cast<int>(cell / hullGrid.width())};
+                if ((forcedOpening != INVALID_TILE && opening != forcedOpening) ||
+                    (knownOpening != INVALID_TILE && opening != knownOpening) ||
+                    (opening != previous.tile && cell < input.immobileFerryOccupancy.size() &&
+                     input.immobileFerryOccupancy[cell] != FerryOccupant::Empty) ||
+                    std::ranges::any_of(priorClosing, [&](const FerryPassengerOccupation & interval) { return interval.tile == opening; }) ||
+                    std::ranges::any_of(committed, [&](const ProductionFerryBoarding & ride) {
+                        return ride.hull != route.hull &&
+                               ((ride.boardTurn == unload && ride.embark == opening) ||
+                                (ride.unloadTurn == unload - 1 && ride.dock == opening) ||
+                                (ride.unloadTurn == unload && ride.unloadOpening == opening));
+                    }) || !ordersUnload(order, opening) || !preservesKnownDrops(unload, opening) ||
+                    travel(previous.tile, opening) > unload - dayIndex(previous))
+                    continue;
+                if (!accept(opening))
+                    return false;
+            }
+            return true;
+        };
+        auto boardable = feasibleDays(route.embark, false);
+        auto unloadable = feasibleDays(route.dock, true);
+        std::vector<int> occupiedDelta(static_cast<std::size_t>(unloadDeadline) + 1, 0);
+        std::vector<int> landingDelta(static_cast<std::size_t>(unloadDeadline) + 1, 0);
+        std::vector<int> pickupVetoDelta(landingDelta.size(), 0);
+        std::vector<int> dropVetoDelta(landingDelta.size(), 0);
+        std::vector<std::uint8_t> mustLeavePickup(static_cast<std::size_t>(unloadDeadline), 0);
+        for (const auto & ride : committed)
+        {
+            if (ride.hull == route.hull && ride.boardTurn < unloadDeadline)
+            {
+                ++occupiedDelta[ride.boardTurn];
+                --occupiedDelta[std::min(unloadDeadline, ride.unloadTurn + 1)];
+            }
+            const auto closeDay = [&](std::vector<std::uint8_t> & open, std::int32_t day) {
+                if (day >= 0 && day < unloadDeadline)
+                    open[day] = 0;
+            };
+            if (ride.hull != route.hull)
+            {
+                if (ride.embark == route.embark)
+                    closeDay(boardable, ride.boardTurn);
+                // An unload ends the hull's activation there. It still occupies the tile at the next dawn.
+                if (ride.dock == route.embark)
+                    closeDay(boardable, ride.unloadTurn + 1);
+                if (ride.unloadOpening == route.embark)
+                    closeDay(boardable, ride.unloadTurn);
+                if (route.dock == ride.embark)
+                    closeDay(unloadable, ride.boardTurn - 1);
+                if (route.dock == ride.unloadOpening)
+                    closeDay(unloadable, ride.unloadTurn - 1);
+                if (ride.dock == route.dock)
+                    closeDay(unloadable, ride.unloadTurn);
+            }
+            const auto avoidOccupiedLanding = [&](std::int32_t from, std::int32_t until) {
+                const auto start = captureOnLanding ? 0 : std::max(0, from - landingHold + 1);
+                const auto end = std::min(unloadDeadline, until);
+                if (start < end)
+                {
+                    ++landingDelta[start];
+                    --landingDelta[end];
+                }
+            };
+            const auto afterDeparture = [&](TilePoint tile, std::int32_t begin, std::int32_t end, bool canLeave) {
+                const auto departure = end - 1;
+                if (!canLeave || (tile != route.landing && tile != route.dock) ||
+                    departure <= begin || departure < firstBoard || departure >= unloadDeadline)
+                    return end;
+                const auto & order = ferryExchangesOn(exchanges, departure - firstBoard);
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(std::bit_width(order.tiles.size()))))
+                    return end;
+                if (order.hasDeparture(cellOf(tile)))
+                {
+                    requiresOrderedHandoff[departure] = 1;
+                    return departure;
+                }
+                return end;
+            };
+            const auto landingEnd = afterDeparture(ride.landing, ride.unloadTurn, ride.landingReleaseTurn,
+                                                   ride.landingReleaseTurn < input.horizonTurns);
+            if (ride.landing == route.landing)
+                avoidOccupiedLanding(ride.unloadTurn, landingEnd);
+            if (ride.dock == route.landing)
+            {
+                if (!captureOnLanding && ride.boardTurn == ride.unloadTurn && ride.embark != ride.dock)
+                    closeDay(unloadable, ride.unloadTurn);
+                else
+                    avoidOccupiedLanding(ride.unloadTurn, ride.unloadTurn + 1);
+            }
+            if (ride.embark == route.landing && ride.boardTurn > 0)
+                avoidOccupiedLanding(ride.boardTurn, ride.boardTurn);
+            const auto vetoDuring = [&](std::vector<int> & delta, std::int32_t begin, std::int32_t until) {
+                const auto end = std::min(unloadDeadline, until);
+                if (begin < end)
+                {
+                    ++delta[begin];
+                    --delta[end];
+                }
+            };
+            const auto reserveAfterMovement = [&](TilePoint tile, std::int32_t begin, std::int32_t end, bool canLeave = false) {
+                const auto closingEnd = afterDeparture(tile, begin, end, canLeave);
+                if (tile == route.landing)
+                    avoidOccupiedLanding(begin, closingEnd);
+                if (tile == route.embark)
+                {
+                    if (begin >= 0 && begin < unloadDeadline)
+                    {
+                        mustLeavePickup[begin] = 1;
+                    }
+                    vetoDuring(pickupVetoDelta, begin + 1, end);
+                }
+                if (tile == route.dock)
+                    vetoDuring(dropVetoDelta, begin, closingEnd);
+            };
+            if (ride.landing == route.embark)
+                vetoDuring(pickupVetoDelta, ride.unloadTurn + 1, ride.landingReleaseTurn);
+            if (ride.landing == route.dock)
+                vetoDuring(dropVetoDelta, ride.unloadTurn, landingEnd);
+            if (ride.vacateStop != INVALID_TILE)
+                reserveAfterMovement(ride.vacateStop, ride.landingReleaseTurn - 1, input.horizonTurns);
+            if (work != nullptr && !work->charge(static_cast<std::int64_t>(ride.captures.size())))
+                return std::nullopt;
+            for (std::size_t index = 0; index < ride.captures.size(); ++index)
+            {
+                const auto & capture = ride.captures[index];
+                if (capture.property < input.properties.size())
+                    reserveAfterMovement(input.properties[capture.property].tile, capture.arrivalTurn,
+                        std::min(input.horizonTurns, capture.releaseTurn), capture.releaseTurn < input.horizonTurns);
+                if (work != nullptr && !work->charge(static_cast<std::int64_t>(capture.approach.size())))
+                    return std::nullopt;
+                for (const auto & stop : capture.approach)
+                    reserveAfterMovement(stop.tile, stop.turn, stop.turn + 1);
+            }
+        }
+        int blockedPickup = 0;
+        int blockedDrop = 0;
+        for (std::int32_t day = 0; day < unloadDeadline; ++day)
+        {
+            blockedPickup += pickupVetoDelta[day];
+            blockedDrop += dropVetoDelta[day];
+            if (blockedPickup > 0)
+                boardable[day] = 0;
+            if (blockedDrop > 0)
+                unloadable[day] = 0;
+        }
+        std::int32_t aboard = 0;
+        std::int32_t blockedLanding = 0;
+        std::int32_t lastFull = -1;
+        std::int32_t lastBoard = -1;
+        std::vector<std::int32_t> pickupDays;
+        for (std::int32_t unload = 0; unload < unloadDeadline; ++unload)
+        {
+            aboard += occupiedDelta[unload];
+            blockedLanding += landingDelta[unload];
+            if (aboard >= freeSeats)
+                lastFull = unload;
+            const auto board = unload - boardToUnload;
+            if (board >= firstBoard && board <= lastBoardDay && boardable[board])
+            {
+                lastBoard = board;
+                pickupDays.push_back(board);
+            }
+            if (unload < firstUnload || lastBoard <= lastFull || blockedLanding || !unloadable[unload])
+                continue;
+            for (auto day = pickupDays.rbegin(); day != pickupDays.rend() && *day > lastFull; ++day)
+            {
+                if (work != nullptr && !work->charge())
+                    return std::nullopt;
+                std::optional<ProductionFerryBoarding> first;
+                const auto more = visitUnloadOpenings(*day, unload, [&](TilePoint opening) {
+                    auto ride = assignDates(*day, unload);
+                    ride.unloadOpening = opening;
+                    if (mustLeavePickup[*day] && !hullLeavesPickupBeforeParking(ride, *day, committed, work))
+                        return true;
+                    if (!hasPaidFerryHullFuel(model, hull, hullTemplate, origin, firstActiveTurn, stops, ride, committed, work))
+                        return work == nullptr || !work->exhausted;
+                    if (visit == nullptr)
+                    {
+                        first = std::move(ride);
+                        return false;
+                    }
+                    return (*visit)(ride);
+                });
+                if (first)
+                    return first;
+                if (!more)
+                    return std::nullopt;
+            }
+        }
+        return std::nullopt;
     }
 
     std::int32_t UnifiedProductionModel::exactMoveTurnsToRing(

@@ -20,9 +20,10 @@ var Constructor = function()
     {
         return 0;
     };
+    this.ownDawnFuelShare = 0.5;
     this.startOfTurn = function(building, map)
     {
-        BUILDING.replenishUnit(building, map, DEPOT.getRationRepairSteps(), 0.5, 0.5, 0.5, true);
+        BUILDING.replenishUnit(building, map, DEPOT.getRationRepairSteps(), DEPOT.ownDawnFuelShare, 0.5, 0.5, true);
     };
     this.loadSprites = function(building, neutral, map)
     {
@@ -85,3 +86,12 @@ DEPOT.quoteDawnBaseRepairSteps = (function(standardDepotDawn, standardDepotRepai
             ? standardDepotRepairSteps() : null;
     };
 })(DEPOT.startOfTurn, DEPOT.getRationRepairSteps);
+
+DEPOT.quoteOwnDawnFuelShare = (function(standardDepotDawn)
+{
+    return function(building, map)
+    {
+        const script = Global[building.getBuildingID()];
+        return script.startOfTurn === standardDepotDawn && BUILDING.usesStandardRepair() ? DEPOT.ownDawnFuelShare : null;
+    };
+})(DEPOT.startOfTurn);

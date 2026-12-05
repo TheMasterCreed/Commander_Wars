@@ -68,6 +68,14 @@ namespace Coordinator
         std::int32_t maxFuel{0};
         std::optional<std::int32_t> dailyFuelBurn{0};
         std::optional<std::int32_t> hiddenDailyFuelBurn{0};
+        // Native cost of a movement action indexed by its unmodified path cost.
+        std::vector<std::int32_t> moveFuelByPathCost;
+        struct DawnFuelService
+        {
+            OwnerSign owner{OwnerSign::Neutral};
+            double tankShare{0.0};
+        };
+        std::vector<DawnFuelService> dawnFuelServiceByCell;
         double defenseBonusPct{0.0};
         bool canMoveAndFire{true};
         bool canCounterOnRangeAttacks{false};
@@ -75,6 +83,10 @@ namespace Coordinator
         std::int32_t captureRate{0};
         bool hasWeapons{false};
         bool isTransporter{false};
+        bool refreshesTransportPassengersAtDawn{false};
+        bool refillsTransportPassengersAtDawn{false};
+        std::optional<std::int32_t> loadedDawnFuelBurn{0};
+        bool preservesPassengerActivationAtDawn{false};
         bool isStealthCapable{false};
         bool canResupplyUnits{false};
         std::int32_t loadingPlace{0};
@@ -309,6 +321,14 @@ namespace Coordinator
         std::vector<std::uint8_t> unitCanAttackStealthedMeKi;
     };
 
+    enum class FerryOccupant : std::uint8_t
+    {
+        Empty,
+        UnknownSide,
+        Allied,
+        Hostile
+    };
+
     struct ProductionModelInput
     {
         std::int32_t width{0};
@@ -358,6 +378,8 @@ namespace Coordinator
         std::vector<ProductionFuelEndangeredUnit> fuelEndangeredUnits;
         std::vector<ProductionOwnProperty> ownProperties;
         std::vector<ProductionFriendlyCombatUnit> friendlyCombatUnits;
+        // Known immobile occupants without a forecasted departure, shared in board coordinates by both sides.
+        std::vector<FerryOccupant> immobileFerryOccupancy;
         std::vector<ProjectedProductionSpawn> projectedEnemySpawns;
         std::vector<ProjectedProductionSpawn> projectedOwnSpawns;
         // Keyed by (enemySite.x, enemySite.y, friendlyKnowledgeUnitIndex) for exact enemy-spawn box-in checks.
@@ -379,6 +401,49 @@ namespace Coordinator
         std::int64_t planWorkBudget{0};
     };
 
+    struct ProductionFerryMovementStop
+    {
+        TilePoint tile;
+        std::int32_t turn;
+
+        friend bool operator==(const ProductionFerryMovementStop &, const ProductionFerryMovementStop &) = default;
+    };
+
+    struct ProductionFerryCaptureStop
+    {
+        std::size_t property;
+        std::int32_t arrivalTurn;
+        std::int32_t completionTurn;
+        // The tile is reserved until the dawn following its witnessed clearance.
+        std::int32_t releaseTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+        // End-of-activation positions before the first capture action at this stop.
+        std::vector<ProductionFerryMovementStop> approach;
+
+        friend bool operator==(const ProductionFerryCaptureStop &, const ProductionFerryCaptureStop &) = default;
+    };
+
+    struct ProductionFerryBoarding
+    {
+        std::ptrdiff_t hull{-1};
+        TilePoint embark{INVALID_TILE};
+        TilePoint dock{INVALID_TILE};
+        TilePoint landing{INVALID_TILE};
+        std::int32_t boardTurn{0};
+        std::int32_t unloadTurn{0};
+        std::int32_t landingReleaseTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+
+        std::size_t firstProperty{0};
+        std::int32_t arrivalTurn{0};
+        // A departure without another capture ends on this tile for the rest of the forecast.
+        TilePoint vacateStop{INVALID_TILE};
+        std::vector<ProductionFerryCaptureStop> captures;
+        // When a clearance depends on a multi-day trip's final activation,
+        // keep the proven dawn position so the action can be checked again.
+        TilePoint unloadOpening{INVALID_TILE};
+
+        friend bool operator==(const ProductionFerryBoarding &, const ProductionFerryBoarding &) = default;
+    };
+
     struct ProductionBuildOrder
     {
         TilePoint tile{INVALID_TILE};
@@ -393,6 +458,7 @@ namespace Coordinator
         MilliFunds resupplyGain{0};
         std::uint64_t rescuedFuelMask{0};
         std::int32_t arrivalTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+        std::optional<ProductionFerryBoarding> ferryBoarding;
     };
 
     struct ProductionPlan
@@ -438,6 +504,9 @@ namespace Coordinator
         static std::size_t hashMask(std::uint64_t mLo, std::span<const std::uint64_t> mHi) noexcept;
         bool operator==(const DynamicBitMask & other) const noexcept;
     };
+
+    struct ProductionFerryEnumeration;
+    struct ProductionFerryWork;
 
     class UnifiedProductionModel
     {
@@ -501,13 +570,14 @@ namespace Coordinator
                                   std::int64_t * liveWorkLeft = nullptr) const;
 
         // Start the mirrored second wave with exactly the claims and surviving roster of the first.
-        void carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan,
-                                   bool advanceWaveHorizon = false) const;
+        bool carryPurchasesForward(ProductionModelInput & next, const ProductionPlan & plan,
+                                   bool advanceWaveHorizon = false, std::int64_t * liveWorkLeft = nullptr) const;
 
         MilliFunds marginalOpenSitesValue(std::span<const TilePoint> openFriendlySites,
                                           MilliFunds spendableFunds,
                                           std::span<const std::int32_t> claimedTurnOverride = {},
-                                          std::int64_t * liveWorkLeft = nullptr) const;
+                                          std::int64_t * liveWorkLeft = nullptr,
+                                          bool * budgetExhausted = nullptr) const;
 
         std::optional<MilliFunds> enemyProjectedDawnFunds() const;
         MilliFunds enemySpendableFunds() const;
@@ -516,7 +586,8 @@ namespace Coordinator
                                        std::int64_t * liveWorkLeft = nullptr) const;
         MilliFunds enemyMarginalOpenSitesValue(std::span<const TilePoint> openEnemySites,
                                                MilliFunds spendableFunds = -1,
-                                               std::int64_t * liveWorkLeft = nullptr) const;
+                                               std::int64_t * liveWorkLeft = nullptr,
+                                               bool * budgetExhausted = nullptr) const;
         void prewarmForParallelEval(bool includeMirroredEnemy = true,
                                     std::int64_t * liveWorkLeft = nullptr) const;
 
@@ -620,6 +691,7 @@ namespace Coordinator
             bool usedBoughtCombatTransport{false};
             std::ptrdiff_t usedCapperFerrySeat{-1};
             bool usedBoughtCapperTransport{false};
+            std::optional<ProductionFerryBoarding> ferryBoarding;
             bool usedResidualScreen{false};
             double coveredReliefShare{1.0};
             int transportCapperSeats{};
@@ -667,6 +739,8 @@ namespace Coordinator
 
         const std::vector<std::int32_t> * getTileForward(int gridId, TilePoint origin) const;
 
+        std::int32_t exactPaidFerryMoveTurns(const ProductionUnitTemplate & unit, TilePoint origin,
+                                            std::size_t destCell, const ProductionFerryWork * work) const;
         std::int32_t exactMoveTurns(int gridId, TilePoint origin, std::size_t destCell, std::int32_t movementPoints,
                                     const std::vector<std::int32_t> * linearFwd = nullptr) const;
 
@@ -770,7 +844,12 @@ namespace Coordinator
                                       std::ptrdiff_t * usedFerrySeatOut = nullptr,
                                       bool * usedBoughtTrOut = nullptr,
                                       TilePoint * lastCapTileOut = nullptr,
-                                      std::int32_t * lastCapDoneTurnOut = nullptr) const;
+                                      std::int32_t * lastCapDoneTurnOut = nullptr,
+                                      std::span<const ProductionFerryBoarding> ferryBoardings = {},
+                                      std::optional<ProductionFerryBoarding> * ferryBoardingOut = nullptr,
+                                      const ProductionFerryBoarding * requiredBoarding = nullptr,
+                                      const ProductionFerryEnumeration * enumerate = nullptr,
+                                      const ProductionFerryWork * ferryWork = nullptr, bool allowPaidFerry = true) const;
 
         // Exact first-strike body absorption when screening uncovered friendly direct or indirect combat units.
         MilliFunds evaluateScreenGainFrom(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -843,6 +922,9 @@ namespace Coordinator
             const DynamicBitMask * boughtCombatTrSiteMask{nullptr};
             const DynamicBitMask * capperFerrySeatState{nullptr};
             std::span<const CoveredReliefBand> coveredRelief;
+            std::span<const ProductionFerryBoarding> ferryBoardings;
+            const ProductionFerryWork * ferryWork{nullptr};
+            bool allowPaidFerry{true};
         };
 
         bool evaluateCombatGainCached(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -859,7 +941,9 @@ namespace Coordinator
 
         CandidateScore scoreSiteTemplate(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                          const ProductionSearchState & state,
-                                         std::vector<std::int32_t> * commitClaimsOut) const;
+                                         std::vector<std::int32_t> * commitClaimsOut,
+                                         const ProductionFerryBoarding * requiredBoarding = nullptr,
+                                         std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt) const;
 
         std::vector<CandidateScore> paretoScoresForSite(int siteIdx, MilliFunds budget, std::int32_t spawnTurn,
                                                         const ProductionSearchState & state) const;
@@ -893,6 +977,7 @@ namespace Coordinator
             // Set bits mark occupied seats and the source of each purchased Wave 0 hull.
             DynamicBitMask capperFerrySeatState;
             std::vector<CoveredReliefBand> coveredRelief;
+            std::vector<ProductionFerryBoarding> ferryBoardings;
             friend bool operator==(const GreedyTurnOutcome &, const GreedyTurnOutcome &) = default;
         };
 
@@ -915,17 +1000,25 @@ namespace Coordinator
             std::int32_t boughtCombatTransportSlots{0};
             DynamicBitMask boughtCombatTrSiteMask;
             DynamicBitMask capperFerrySeatState;
+            std::vector<ProductionFerryBoarding> ferryBoardings;
         };
 
         static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s);
 
-        ProductionSearchState searchStateFromOutcome(const GreedyTurnOutcome & s, int siteIdx = -1) const;
+        ProductionSearchState searchStateFromOutcome(const GreedyTurnOutcome & s, int siteIdx = -1,
+                                                     const ProductionFerryWork * ferryWork = nullptr) const;
 
         void advancePurchase(GreedyTurnOutcome & state, const CandidateScore & sc, int siteIdx, std::int32_t spawnTurn = 0) const;
 
-        CandidateScore quotePurchase(int site, int ti, int wave, GreedyTurnOutcome & state, bool commit) const;
+        void visitPaidFerryCaptures(int site, int ti, const GreedyTurnOutcome & state,
+                                   const ProductionFerryEnumeration & enumerate) const;
+        CandidateScore quotePurchase(int site, int ti, int wave, GreedyTurnOutcome & state, bool commit,
+                                     const ProductionFerryBoarding * requiredBoarding = nullptr,
+                                     const ProductionFerryWork * ferryWork = nullptr, bool allowPaidFerry = true,
+                                     std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt) const;
 
-        CandidateScore quotePurchaseReadOnly(int site, int ti, int wave, const GreedyTurnOutcome & state) const;
+        CandidateScore quotePurchaseReadOnly(int site, int ti, int wave, const GreedyTurnOutcome & state,
+                                             const ProductionFerryWork * ferryWork = nullptr) const;
 
         struct IncrementalDirtyFlags
         {
@@ -982,6 +1075,7 @@ namespace Coordinator
             bool combatUsedBoughtTransport{false};
             std::ptrdiff_t capperUsedFerrySeat{-1};
             bool capperUsedBoughtTransport{false};
+            std::optional<ProductionFerryBoarding> capperFerryBoarding;
             TilePoint capperLastTile{INVALID_TILE};
             std::int32_t capperLastDoneTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
             MilliFunds rawResidualScreen{0};
@@ -1036,7 +1130,8 @@ namespace Coordinator
 
         CandidateScore scoreSiteTemplateIncremental(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                                     const GreedyTurnOutcome & state,
-                                                    CachedTemplateScore & slot) const;
+                                                    CachedTemplateScore & slot,
+                                                    const ProductionFerryWork * ferryWork = nullptr) const;
 
         GreedyTurnOutcome evaluateSingleTurnGreedy(std::span<const int> siteIndices, MilliFunds budget,
                                                    std::int32_t spawnTurn, const ProductionSearchState & initState,
@@ -1150,7 +1245,8 @@ namespace Coordinator
 
         MilliFunds liveFerryPropValue(std::size_t pi, std::int32_t ownTurn) const;
         const std::vector<std::vector<std::pair<TilePoint, std::int32_t>>> * getCapperTransportDrops(
-            LiveCapperFerryCtx & ctx, std::size_t trTi, int capGridId, std::int32_t capMove) const;
+            LiveCapperFerryCtx & ctx, std::size_t trTi, int capGridId, std::int32_t capMove,
+            bool keepAlternativeDocks = false) const;
         void chainLiveFerryCapperCaptures(
             LiveCapperFerryCtx & ctx, int startProp, std::int32_t startOwn,
             int capGrid, std::int32_t capMove, std::int32_t capRate);

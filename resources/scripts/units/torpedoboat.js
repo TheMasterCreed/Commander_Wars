@@ -127,5 +127,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var TORPEDOBOAT = new Constructor();
+TORPEDOBOAT.dawnTransportRefillQuoteHandler = TORPEDOBOAT.startOfTurn;
 TORPEDOBOAT.dawnFuelQuoteHandler = TORPEDOBOAT.startOfTurn;
 TORPEDOBOAT.dawnFuelQuoteGetter = TORPEDOBOAT.getDawnFuelUpkeep;

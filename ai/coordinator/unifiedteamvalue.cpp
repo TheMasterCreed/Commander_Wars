@@ -985,8 +985,13 @@ namespace Coordinator
                 terminal = TerminalClass::Unresolved;
 
             profile.next(Profile::Phase::Factory);
-            const MilliFunds openSites = self.computeSideOpenSiteValue(eval, state, false) -
-                self.computeSideOpenSiteValue(eval, state, true);
+            const auto ourOpenSites = self.computeSideOpenSiteValue(eval, state, false);
+            if (!ourOpenSites)
+                return {};
+            const auto enemyOpenSites = self.computeSideOpenSiteValue(eval, state, true);
+            if (!enemyOpenSites)
+                return {};
+            const MilliFunds openSites = *ourOpenSites - *enemyOpenSites;
             profile.next(Profile::Phase::Repair);
             const MilliFunds repFuel = self.computeSideRepairAndFuelValue(eval, state, false) -
                 self.computeSideRepairAndFuelValue(eval, state, true);
@@ -1187,8 +1192,6 @@ namespace Coordinator
             };
         }
         ensureFastCache();
-        if (master.m_fast && m_fast)
-            m_fast->openSiteValueCache = master.m_fast->openSiteValueCache;
         bindWorkerCallbacks(false);
     }
 
@@ -1994,179 +1997,7 @@ namespace Coordinator
         }
         profile.next(EvaluationProfile::Phase::ProductionWarm);
         if (m_productionModel != nullptr && m_productionModel->valid())
-        {
             m_productionModel->prewarmForParallelEval(true, &m_work);
-            static constexpr std::size_t OPEN_SITE_PREWARM_BITS = 64;
-            const auto buildMaskSites = [](const std::vector<TilePoint> & factories, std::uint64_t mask) {
-                std::vector<TilePoint> openSites;
-                openSites.reserve(factories.size());
-                for (std::size_t i = 0; i < factories.size(); ++i)
-                {
-                    if ((mask & (std::uint64_t{1} << i)) != 0ULL)
-                        openSites.push_back(factories[i]);
-                }
-                return openSites;
-            };
-            const auto planBuiltAtTile = [](const ProductionPlan & p, TilePoint t) {
-                return std::ranges::any_of(p.orders, [t](const ProductionBuildOrder & o) { return o.tile == t; });
-            };
-            if (m_fast && !m_static->friendlyFactories.empty() &&
-                m_static->friendlyFactories.size() <= OPEN_SITE_PREWARM_BITS)
-            {
-                const MilliFunds spendable = m_productionModel->currentFunds();
-                if (spendable > 0)
-                {
-                    const std::uint64_t allMask = m_static->friendlyFactories.size() == OPEN_SITE_PREWARM_BITS
-                        ? ~std::uint64_t{0}
-                        : ((std::uint64_t{1} << m_static->friendlyFactories.size()) - 1ULL);
-                    const auto factoryBitAt = [&](TilePoint tile) -> std::uint64_t {
-                        if (tile.x < 0 || tile.x >= m_local.width || tile.y < 0 || tile.y >= m_local.height)
-                            return 0;
-                        const std::size_t cell = static_cast<std::size_t>(tile.y) * static_cast<std::size_t>(m_local.width) +
-                            static_cast<std::size_t>(tile.x);
-                        const auto & factoryByCell = m_static->friendlyFactoryIdxByCell;
-                        const auto site = cell < factoryByCell.size() ? factoryByCell[cell] : -1;
-                        return site < 0 ? 0 : std::uint64_t{1} << static_cast<std::size_t>(site);
-                    };
-                    std::uint64_t possibleOccupancy = 0;
-                    std::uint64_t fixedOccMask = 0;
-                    for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
-                    {
-                        const auto & pawn = m_local.units[ki];
-                        if (!pawn.present)
-                            continue;
-                        const auto bit = factoryBitAt(pawn.tile);
-                        possibleOccupancy |= bit;
-                        if (!pawn.enemy && m_static->isOwnActorKi[ki] == 0)
-                            fixedOccMask |= bit;
-                    }
-                    // Before reply, positions can only come from the existing units,
-                    // selected destinations, or transported units' unload tiles.
-                    for (const auto & actor : m_problem.actors())
-                    {
-                        for (const auto & candidate : actor.candidates)
-                        {
-                            possibleOccupancy |= factoryBitAt(candidate.destination);
-                            for (const auto & component : candidate.source.bundle.components)
-                            {
-                                if (component.kind == ComponentKind::Service &&
-                                    component.service.serviceKind == ServiceActionKind::Unload)
-                                    possibleOccupancy |= factoryBitAt(component.service.unloadTile);
-                            }
-                        }
-                        if (possibleOccupancy == allMask)
-                            break;
-                    }
-                    const std::uint64_t baseMask = allMask & ~fixedOccMask;
-                    if (baseMask != 0ULL && m_work > 0)
-                    {
-                        const ProductionPlan basePlan = m_productionModel->planBuilds(
-                            buildMaskSites(m_static->friendlyFactories, baseMask), spendable, {}, &m_work);
-                        const MilliFunds baseVal = std::max<MilliFunds>(0, basePlan.totalValue - basePlan.saveOnlyValue);
-                        m_fast->openSiteValueCache.emplace(FastCache::OpenSiteCacheKey{baseMask, spendable, false}, baseVal);
-                        for (std::size_t i = 0; i < m_static->friendlyFactories.size() && m_work > 0; ++i)
-                        {
-                            const std::uint64_t bit = std::uint64_t{1} << i;
-                            const std::uint64_t subMask = baseMask & ~bit;
-                            if ((baseMask & possibleOccupancy & bit) == 0ULL || subMask == 0ULL)
-                                continue;
-                            const FastCache::OpenSiteCacheKey subKey{subMask, spendable, false};
-                            if (m_fast->openSiteValueCache.contains(subKey))
-                                continue;
-                            // Exact monotonicity: an untruncated optimum that skips site i stays optimal without site i.
-                            if (!basePlan.budgetExhausted && !planBuiltAtTile(basePlan, m_static->friendlyFactories[i]))
-                            {
-                                m_fast->openSiteValueCache.emplace(subKey, baseVal);
-                                continue;
-                            }
-                            m_fast->openSiteValueCache.emplace(
-                                subKey,
-                                m_productionModel->marginalOpenSitesValue(
-                                    buildMaskSites(m_static->friendlyFactories, subMask), spendable, {}, &m_work));
-                        }
-                    }
-                }
-            }
-            if (m_fast && !m_static->enemyFactories.empty() &&
-                m_static->enemyFactories.size() <= OPEN_SITE_PREWARM_BITS)
-            {
-                const MilliFunds eModelFunds = m_productionModel->enemySpendableFunds();
-                const MilliFunds eSpendable = eModelFunds > 0 ? eModelFunds : std::max<MilliFunds>(0, m_local.enemyFunds);
-                const std::uint64_t eAllMask = m_static->enemyFactories.size() == OPEN_SITE_PREWARM_BITS
-                    ? ~std::uint64_t{0}
-                    : ((std::uint64_t{1} << m_static->enemyFactories.size()) - 1ULL);
-                std::uint64_t eFixedOccMask = 0;
-                for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
-                {
-                    const auto & up = m_local.units[ki];
-                    if (!up.present || !up.enemy || up.movement > 0 ||
-                        up.tile.x < 0 || up.tile.x >= m_local.width ||
-                        up.tile.y < 0 || up.tile.y >= m_local.height)
-                    {
-                        continue;
-                    }
-                    const std::size_t cIdx = static_cast<std::size_t>(up.tile.y) * static_cast<std::size_t>(m_local.width) +
-                        static_cast<std::size_t>(up.tile.x);
-                    const std::int32_t fi = cIdx < m_static->enemyFactoryIdxByCell.size()
-                        ? m_static->enemyFactoryIdxByCell[cIdx] : -1;
-                    if (fi >= 0)
-                        eFixedOccMask |= (std::uint64_t{1} << static_cast<std::size_t>(fi));
-                }
-                const bool hasEnemyBuildable = !m_productionModel->input().templates.empty() &&
-                    std::ranges::any_of(m_productionModel->input().sites, [](const UnifiedProductionSite & s) {
-                        return s.owner == OwnerSign::Enemy && !s.buildableTemplateIndices.empty();
-                    });
-                const std::uint64_t eBaseMask = eAllMask & ~eFixedOccMask;
-                if (eBaseMask != 0ULL && m_work > 0)
-                {
-                    if (hasEnemyBuildable)
-                    {
-                        const ProductionPlan eBasePlan = m_productionModel->enemyPlanBuilds(
-                            buildMaskSites(m_static->enemyFactories, eBaseMask), eSpendable, &m_work);
-                        const MilliFunds eBaseVal = std::max<MilliFunds>(0, eBasePlan.totalValue - eBasePlan.saveOnlyValue);
-                        m_fast->openSiteValueCache.emplace(FastCache::OpenSiteCacheKey{eBaseMask, eSpendable, true}, eBaseVal);
-                        for (std::size_t i = 0; i < m_static->enemyFactories.size() && m_work > 0; ++i)
-                        {
-                            const std::uint64_t bit = std::uint64_t{1} << i;
-                            const std::uint64_t subMask = eBaseMask & ~bit;
-                            if ((eBaseMask & bit) == 0ULL || subMask == 0ULL)
-                                continue;
-                            const FastCache::OpenSiteCacheKey subKey{subMask, eSpendable, true};
-                            if (m_fast->openSiteValueCache.contains(subKey))
-                                continue;
-                            if (!eBasePlan.budgetExhausted && !planBuiltAtTile(eBasePlan, m_static->enemyFactories[i]))
-                            {
-                                m_fast->openSiteValueCache.emplace(subKey, eBaseVal);
-                                continue;
-                            }
-                            m_fast->openSiteValueCache.emplace(
-                                subKey,
-                                m_productionModel->enemyMarginalOpenSitesValue(
-                                    buildMaskSites(m_static->enemyFactories, subMask), eSpendable, &m_work));
-                        }
-                    }
-                    else
-                    {
-                        const auto prewarmStaticEnemyMask = [&](std::uint64_t mask) {
-                            const FastCache::OpenSiteCacheKey eKey{mask, eSpendable, true};
-                            if (mask == 0ULL || m_work <= 0 || m_fast->openSiteValueCache.contains(eKey))
-                                return;
-                            m_fast->openSiteValueCache.emplace(
-                                eKey,
-                                m_productionModel->enemyMarginalOpenSitesValue(
-                                    buildMaskSites(m_static->enemyFactories, mask), eSpendable, &m_work));
-                        };
-                        prewarmStaticEnemyMask(eBaseMask);
-                        for (std::size_t i = 0; i < m_static->enemyFactories.size(); ++i)
-                        {
-                            const std::uint64_t bit = std::uint64_t{1} << i;
-                            if ((eBaseMask & bit) != 0ULL)
-                                prewarmStaticEnemyMask(eBaseMask & ~bit);
-                        }
-                    }
-                }
-            }
-        }
         m_combatTablesPrewarmed = true;
     }
 

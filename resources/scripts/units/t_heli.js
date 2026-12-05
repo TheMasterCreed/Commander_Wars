@@ -119,5 +119,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var T_HELI = new Constructor();
+T_HELI.dawnTransportRefillQuoteHandler = T_HELI.startOfTurn;
 T_HELI.dawnFuelQuoteHandler = T_HELI.startOfTurn;
 T_HELI.dawnFuelQuoteGetter = T_HELI.getDawnFuelUpkeep;

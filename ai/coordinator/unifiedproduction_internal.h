@@ -152,6 +152,8 @@ namespace Coordinator
             return enemy.canMoveAndFire;
         }
 
+        std::size_t hashFerryBoardings(std::span<const ProductionFerryBoarding> boardings) noexcept;
+
         struct CapperCacheKey
         {
             int siteIdx{0};
@@ -165,6 +167,7 @@ namespace Coordinator
             DynamicBitMask capperFerrySeatState;
             DynamicBitMask guardedIslandUncoveredMask;
             ArenaSpan claimsSpan;
+            std::vector<ProductionFerryBoarding> ferryBoardings;
         };
         struct CapperCacheKeyView
         {
@@ -179,6 +182,7 @@ namespace Coordinator
             DynamicBitMaskView capperFerrySeatState;
             DynamicBitMaskView guardedIslandUncoveredMask;
             std::span<const std::int32_t> claims;
+            std::span<const ProductionFerryBoarding> ferryBoardings;
         };
         struct CapperCacheKeyHash
         {
@@ -206,6 +210,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtTotalCapperTransportSlots));
                 prodHashCombine(h, bitMaskHash(k.capperFerrySeatState));
                 prodHashCombine(h, bitMaskHash(k.guardedIslandUncoveredMask));
+                prodHashCombine(h, hashFerryBoardings(k.ferryBoardings));
                 for (const std::int32_t c : claimsOf(k))
                     prodHashCombine(h, static_cast<std::size_t>(c));
                 return h;
@@ -234,6 +239,7 @@ namespace Coordinator
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
                     bitMaskEqual(a.capperFerrySeatState, b.capperFerrySeatState) &&
                     bitMaskEqual(a.guardedIslandUncoveredMask, b.guardedIslandUncoveredMask) &&
+                    std::ranges::equal(a.ferryBoardings, b.ferryBoardings) &&
                     spanEqual<std::int32_t>(claimsOf(a), claimsOf(b));
             }
         };
@@ -242,6 +248,7 @@ namespace Coordinator
             MilliFunds gain{0};
             std::ptrdiff_t usedCapperFerrySeat{-1};
             bool usedBoughtCapperTransport{false};
+            std::optional<ProductionFerryBoarding> ferryBoarding;
             TilePoint lastCapTile{INVALID_TILE};
             std::int32_t lastCapDoneTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
             std::vector<std::pair<std::size_t, std::int32_t>> claimDeltas;
@@ -735,6 +742,133 @@ namespace Coordinator
 
     using namespace ProdInternal;
 
+    struct ProductionFerryWork
+    {
+        std::int64_t & used;
+        std::int64_t limit;
+        mutable bool exhausted{false};
+
+        bool charge(std::int64_t cost = 1) const noexcept
+        {
+            if (cost > limit - used)
+            {
+                used = limit;
+                exhausted = true;
+                return false;
+            }
+            used += cost;
+            return true;
+        }
+    };
+
+    using ProductionFerryVisitor = std::function<bool(const ProductionFerryBoarding &)>;
+
+    using ProductionFerryOfferVisitor = std::function<bool(const ProductionFerryBoarding &, MilliFunds)>;
+
+    struct ProductionFerryEnumeration
+    {
+        const ProductionFerryWork & work;
+        const ProductionFerryOfferVisitor & visit;
+        bool expandFootprints{true};
+    };
+
+    // Optimistic dates ignore occupied transit and competing bookings. Keep
+    // a preferred embark witness for the greedy seed, and keep all indexed stops for exact search.
+    struct PaidFerryDockLabel
+    {
+        std::int32_t unloadLowerBound{UNIFIED_PROD_UNREACHABLE_TURNS};
+        TilePoint embark{INVALID_TILE};
+    };
+
+    std::vector<PaidFerryDockLabel> buildOptimisticPaidFerryDockField(
+        const MobilityCostGrid & grid, std::span<const std::pair<TilePoint, std::int32_t>> embarks,
+        std::int32_t movePoints, std::int32_t horizon);
+
+    bool paidFerryPassengerFuelIsAmple(const ProductionUnitTemplate & rider, std::int32_t horizon);
+    std::int32_t paidFerryPassengerFuelAtUnload(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        const ProductionUnitTemplate & hull, TilePoint origin, std::int32_t firstTurn, const ProductionFerryBoarding & ride,
+        const ProductionFerryWork * work);
+    std::int32_t paidFerryPassengerFuelAfterMove(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t fromTurn, bool afterMovement, std::int32_t fuel, TilePoint to, std::int32_t arrival,
+        const ProductionFerryWork * work,
+        std::optional<std::int32_t> clearSourceAfterTurn = std::nullopt);
+    // One movement query can try several clearance days. Keep its last
+    // complete opening frontier before clearance, at the same origin/target.
+    struct PaidFerryArrivalPrefix
+    {
+        std::int32_t turn{0};
+        std::vector<std::int32_t> openingFuel;
+        std::vector<std::shared_ptr<const std::vector<std::int32_t>>> openingHistory;
+    };
+    struct PaidFerryArrivalWitnesses
+    {
+        std::span<std::vector<ProductionFerryMovementStop>> routes;
+        std::optional<std::span<const ProductionFerryMovementStop>> required;
+        bool exactClearance{false};
+    };
+    bool paidFerryPassengerFuelAtArrivals(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t fromTurn, bool afterMovement, std::int32_t fuel, TilePoint to,
+        std::int32_t firstArrival, std::span<std::int32_t> arrivals, const ProductionFerryWork * work,
+        std::optional<std::int32_t> clearSourceAfterTurn, std::span<const std::uint8_t> acquiredService = {},
+        std::span<const ProductionFerryBoarding> bookings = {}, bool ignoreFuel = false,
+        PaidFerryArrivalPrefix * prefix = nullptr, PaidFerryArrivalWitnesses witnesses = {});
+    struct PaidFerryArrivalLeg
+    {
+        const ProductionModelInput & input;
+        const ProductionUnitTemplate & rider;
+        TilePoint from;
+        std::int32_t fromTurn;
+        bool afterMovement;
+        std::int32_t fuel;
+        TilePoint to;
+        std::int32_t arrival;
+        const ProductionFerryWork * work;
+        std::optional<std::int32_t> clearSourceAfterTurn;
+        std::span<const std::uint8_t> acquiredService;
+        std::span<const ProductionFerryBoarding> bookings;
+        bool ignoreFuel;
+    };
+    using PaidFerryFootprintVisitor = std::function<bool(std::int32_t, std::span<const ProductionFerryMovementStop>)>;
+    bool visitAlternatePaidFerryFootprints(const PaidFerryArrivalLeg & leg,
+        std::span<const ProductionFerryMovementStop> approach, const PaidFerryFootprintVisitor & visit);
+    bool paidFerryRouteCanMeetBookings(const UnifiedProductionModel & model, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t firstMove, std::int32_t deadline,
+        std::span<const ProductionFerryBoarding> bookings, const ProductionFerryWork * work);
+    std::int32_t ferryLandingReleaseDeadline(const ProductionModelInput & input,
+        std::span<const ProductionFerryBoarding> bookings, TilePoint landing, std::int32_t unload,
+        std::int32_t release, const ProductionFerryWork * work);
+    bool ferryPassengerOccupiesTile(const ProductionModelInput & input, std::span<const ProductionFerryBoarding> bookings,
+        TilePoint tile,
+        std::int32_t begin, std::int32_t end, const ProductionFerryWork * work);
+    struct PaidFerryVacateEndpoint
+    {
+        std::size_t cell;
+        std::int32_t fuel;
+    };
+    // Local to a single rider template and production input snapshot.
+    using PaidFerryVacateCache = std::map<std::pair<std::size_t, std::int32_t>, std::vector<PaidFerryVacateEndpoint>>;
+    bool visitPaidFerryPassengerVacateStops(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
+        TilePoint from, std::int32_t firstTurn, std::int32_t departureTurn, std::int32_t fuel, bool captured,
+        std::span<const ProductionFerryBoarding> committed, const ProductionFerryWork * work,
+        PaidFerryVacateCache & cache, TilePoint requiredStop, const std::function<bool(TilePoint)> & visit);
+    struct PaidFerryCaptureFuel
+    {
+        bool captured{false};
+        std::int32_t departure{-1};
+    };
+    PaidFerryCaptureFuel paidFerryPassengerFuelThroughCapture(const ProductionModelInput & input,
+        const ProductionUnitTemplate & rider, const ProductionCapturableProperty & property, std::int32_t arrival,
+        std::int32_t completion, std::int32_t available, const ProductionFerryWork * work);
+
+    std::optional<ProductionFerryBoarding> findProductionFerryBoarding(
+        const UnifiedProductionModel & model, const ProductionUnitTemplate & hull, TilePoint origin,
+        std::int32_t firstActiveTurn, std::int32_t freeSeats, std::span<const ProductionFerryBoarding> committed,
+        ProductionFerryBoarding route, std::int32_t firstBoard, std::int32_t unloadDeadline, std::int32_t sailTurns,
+        bool captureOnLanding, bool refreshedPassenger = false,
+        const ProductionFerryBoarding * requiredBoarding = nullptr,
+        const ProductionFerryVisitor * visit = nullptr, const ProductionFerryWork * work = nullptr,
+        int hullTemplate = -1);
+
     struct UnifiedProductionModel::FastCache
     {
         struct TomorrowArenaKey
@@ -1201,6 +1335,11 @@ namespace Coordinator
             std::int32_t capperMove{1};
             std::ptrdiff_t slotStart{0};
             int slotCount{0};
+            int hullTemplate{-1};
+            TilePoint hullOrigin{INVALID_TILE};
+            TilePoint embark{INVALID_TILE};
+            TilePoint dock{INVALID_TILE};
+            std::size_t paidEmbarksRow{std::numeric_limits<std::size_t>::max()};
         };
 
         struct WaitingTransportCombatLeg
@@ -1388,6 +1527,7 @@ namespace Coordinator
             ArenaSpan claimsSpan;
             ArenaSpan stopSpan;
             ArenaSpan frontCapSpan;
+            std::vector<ProductionFerryBoarding> ferryBoardings;
         };
         struct GreedyMemoKeyView
         {
@@ -1419,6 +1559,7 @@ namespace Coordinator
             std::span<const std::int32_t> claims;
             std::span<const std::int32_t> stopTurns;
             std::span<const MilliFunds> frontBoughtCap;
+            std::span<const ProductionFerryBoarding> ferryBoardings;
         };
         struct GreedyMemoKeyHash
         {
@@ -1471,6 +1612,7 @@ namespace Coordinator
                 prodHashCombine(h, bitMaskHash(k.boughtCombatTrSiteMask));
                 prodHashCombine(h, bitMaskHash(k.supportReservationMask));
                 prodHashCombine(h, bitMaskHash(k.capperFerrySeatState));
+                prodHashCombine(h, hashFerryBoardings(k.ferryBoardings));
                 prodHashCombine(h, bitMaskHash(k.absorbedE0StrikerMask));
                 for (const int s : sitesOf(k)) prodHashCombine(h, static_cast<std::size_t>(s));
                 for (const std::uint64_t b : covOf(k)) prodHashCombine(h, static_cast<std::size_t>(b));
@@ -1517,6 +1659,7 @@ namespace Coordinator
                     bitMaskEqual(a.boughtCombatTrSiteMask, b.boughtCombatTrSiteMask) &&
                     bitMaskEqual(a.supportReservationMask, b.supportReservationMask) &&
                     bitMaskEqual(a.capperFerrySeatState, b.capperFerrySeatState) &&
+                    std::ranges::equal(a.ferryBoardings, b.ferryBoardings) &&
                     bitMaskEqual(a.absorbedE0StrikerMask, b.absorbedE0StrikerMask) &&
                     spanEqual<int>(sitesOf(a), sitesOf(b)) &&
                     spanEqual<std::uint64_t>(covOf(a), covOf(b)) &&
@@ -1637,6 +1780,10 @@ namespace Coordinator
             std::vector<std::int32_t> liveTransportClaimTurns;
             std::vector<std::vector<WaitingTransportBoardingLeg>> waitingTransportBySiteCapTmpl;
             std::vector<std::vector<WaitingTransportBoardingLeg>> boughtTransportBySiteCapTmpl;
+            // Sorted by earliest activation or walk duration. These rows retain spatial alternatives.
+            using FerryStopRow = std::vector<std::pair<TilePoint, std::int32_t>>;
+            std::vector<FerryStopRow> paidFerryEmbarks;
+            std::map<std::tuple<std::size_t, int, std::int32_t>, std::vector<FerryStopRow>> paidFerryDocks;
             std::vector<std::vector<WaitingTransportCombatLeg>> waitingTransportCombatBySiteTmpl;
             std::vector<std::vector<WaitingTransportCombatLeg>> boughtTransportCombatBySiteTmpl;
             std::int32_t totalWaitingLiveTransportSlots{0};
@@ -1805,6 +1952,9 @@ namespace Coordinator
         const FastCache * masterCarryReadCache{nullptr};
         std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> workerTileForwardCost;
         std::unordered_map<TurnSteppedKey, std::vector<std::int32_t>, TurnSteppedKeyHash> workerTurnSteppedTurns;
+        std::map<std::tuple<int, int, int, int, bool>, std::vector<std::int32_t>> paidFerryTurnFields;
+        using PaidFerryFuelPrefix = std::vector<std::tuple<std::int32_t, bool, int, int>>;
+        std::map<std::pair<int, PaidFerryFuelPrefix>, std::int32_t> paidFerryFuelByPrefix;
         std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> workerTarget2MoveCache;
         std::unordered_map<HardCounterSqKey, std::vector<std::pair<int, double>>, HardCounterSqKeyHash> workerHardCounterAtSqCache;
         std::unordered_map<std::size_t, E0Spawn0Result> workerSiteTmplE0Spawn0;
@@ -1963,6 +2113,11 @@ namespace Coordinator
             return m.findBestEnemyApproachSquare(
                 origin, enemyTile, tmpl, fwd, tsPtr, originEnterable, minR, maxR, hasSpatialRange, scanMaxR);
         }
+        static std::int32_t exactPaidFerryMoveTurns(const UnifiedProductionModel & m,
+            const ProductionUnitTemplate & unit, TilePoint origin, std::size_t destCell, const ProductionFerryWork * work)
+        {
+            return m.exactPaidFerryMoveTurns(unit, origin, destCell, work);
+        }
         static std::int32_t exactMoveTurns(
             const UnifiedProductionModel & m, int gridId, TilePoint origin, std::size_t cellIdx,
             std::int32_t mp, const std::vector<std::int32_t> * fwdPtr)
@@ -2059,9 +2214,9 @@ namespace Coordinator
         }
         static UnifiedProductionModel::CandidateScore quotePurchaseReadOnly(
             const UnifiedProductionModel & m, int site, int ti, int wave,
-            const UnifiedProductionModel::GreedyTurnOutcome & state)
+            const UnifiedProductionModel::GreedyTurnOutcome & state, const ProductionFerryWork * ferryWork = nullptr)
         {
-            return m.quotePurchaseReadOnly(site, ti, wave, state);
+            return m.quotePurchaseReadOnly(site, ti, wave, state, ferryWork);
         }
         static std::int32_t effectiveScreenBodies(const UnifiedProductionModel & m)
         {
@@ -2110,12 +2265,17 @@ namespace Coordinator
                                              std::int32_t boughtCapperTransportSlots,
                                              const DynamicBitMask & capperFerrySeatState,
                                              std::ptrdiff_t * usedFerrySeatOut, bool * usedBoughtTrOut,
-                                             TilePoint * lastCapTileOut, std::int32_t * lastCapDoneTurnOut)
+                                             TilePoint * lastCapTileOut, std::int32_t * lastCapDoneTurnOut,
+                                             std::span<const ProductionFerryBoarding> ferryBoardings,
+                                             std::optional<ProductionFerryBoarding> * ferryBoardingOut,
+                                             const ProductionFerryBoarding * requiredBoarding = nullptr,
+                                             const ProductionFerryWork * ferryWork = nullptr, bool allowPaidFerry = true)
         {
             return m.evaluateCapperGain(
                 siteIdx, tmplIdx, spawnTurn, hasCombatPresence, friendlyCapperCount, claims,
                 hasDirectArmor, coverage, boughtCapperTransportSlots, capperFerrySeatState,
-                usedFerrySeatOut, usedBoughtTrOut, lastCapTileOut, lastCapDoneTurnOut);
+                usedFerrySeatOut, usedBoughtTrOut, lastCapTileOut, lastCapDoneTurnOut, ferryBoardings, ferryBoardingOut,
+                requiredBoarding, nullptr, ferryWork, allowPaidFerry);
         }
         static MilliFunds evaluateScreenGainFrom(const UnifiedProductionModel & m, int siteIdx, int tmplIdx,
                                                  std::int32_t spawnTurn, TilePoint originTile,
@@ -2204,9 +2364,18 @@ namespace Coordinator
         }
         static UnifiedProductionModel::CandidateScore quotePurchase(
             const UnifiedProductionModel & m, int site, int ti, int wave,
-            UnifiedProductionModel::GreedyTurnOutcome & state, bool commit)
+            UnifiedProductionModel::GreedyTurnOutcome & state, bool commit,
+            const ProductionFerryBoarding * requiredBoarding = nullptr, const ProductionFerryWork * ferryWork = nullptr,
+            bool allowPaidFerry = true, std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt)
         {
-            return m.quotePurchase(site, ti, wave, state, commit);
+            return m.quotePurchase(site, ti, wave, state, commit, requiredBoarding, ferryWork, allowPaidFerry,
+                enumeratedCaptureGain);
+        }
+        static void visitPaidFerryCaptures(const UnifiedProductionModel & m, int site, int ti,
+                                          const UnifiedProductionModel::GreedyTurnOutcome & state,
+                                          const ProductionFerryEnumeration & enumerate)
+        {
+            m.visitPaidFerryCaptures(site, ti, state, enumerate);
         }
         static ProductionBuildOrder purchaseOrder(const UnifiedProductionModel & m, int site,
                                                   const UnifiedProductionModel::CandidateScore & sc)
@@ -2241,9 +2410,9 @@ namespace Coordinator
         static UnifiedProductionModel::CandidateScore scoreSiteTemplateIncremental(
             const UnifiedProductionModel & m, int siteIdx, int tmplIdx, std::int32_t spawnTurn,
             const UnifiedProductionModel::GreedyTurnOutcome & state,
-            UnifiedProductionModel::CachedTemplateScore & slot)
+            UnifiedProductionModel::CachedTemplateScore & slot, const ProductionFerryWork * ferryWork = nullptr)
         {
-            return m.scoreSiteTemplateIncremental(siteIdx, tmplIdx, spawnTurn, state, slot);
+            return m.scoreSiteTemplateIncremental(siteIdx, tmplIdx, spawnTurn, state, slot, ferryWork);
         }
         static std::vector<UnifiedProductionModel::CandidateScore> paretoScoresForSite(
             const UnifiedProductionModel & m, int siteIdx, MilliFunds budget, std::int32_t spawnTurn,

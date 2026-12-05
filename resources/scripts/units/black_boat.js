@@ -111,5 +111,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var BLACK_BOAT = new Constructor();
+BLACK_BOAT.dawnTransportRefillQuoteHandler = BLACK_BOAT.startOfTurn;
 BLACK_BOAT.dawnFuelQuoteHandler = BLACK_BOAT.startOfTurn;
 BLACK_BOAT.dawnFuelQuoteGetter = BLACK_BOAT.getDawnFuelUpkeep;

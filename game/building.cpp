@@ -770,6 +770,16 @@ std::optional<qint32> Building::quoteDawnBaseRepairSteps()
     return static_cast<qint32>(steps);
 }
 
+std::optional<double> Building::quoteOwnDawnFuelShare()
+{
+    const QJSValueList arguments{m_jsThis, GameMap::getMapJsThis(m_pMap)};
+    const auto quote = Interpreter::getInstance()->doFunction(m_BuildingID, QStringLiteral("quoteOwnDawnFuelShare"), arguments);
+    if (!quote.isNumber())
+        return std::nullopt;
+    const auto share = quote.toNumber();
+    return share >= 0.0 && share <= 1.0 ? std::optional(share) : std::nullopt;
+}
+
 QStringList Building::getConstructionList()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();

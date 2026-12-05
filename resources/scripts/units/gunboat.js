@@ -127,5 +127,8 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var GUNBOAT = new Constructor();
+GUNBOAT.dawnTransportRefillQuoteHandler = GUNBOAT.startOfTurn;
+GUNBOAT.dawnPreservesPassengerActivationHandler = GUNBOAT.startOfTurn;
+GUNBOAT.dawnFuelSkipsCargoHandler = GUNBOAT.startOfTurn;
 GUNBOAT.dawnFuelQuoteHandler = GUNBOAT.startOfTurn;
 GUNBOAT.dawnFuelQuoteGetter = GUNBOAT.getDawnFuelUpkeep;

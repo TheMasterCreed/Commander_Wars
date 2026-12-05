@@ -1555,7 +1555,7 @@ namespace Coordinator
         return computeSideForwardCombat(eval, state, f1Res, vacateKills, applyStockCommitments, false);
     }
 
-    MilliFunds UnifiedTeamEvaluator::computeSideOpenSiteValue(
+    std::optional<MilliFunds> UnifiedTeamEvaluator::computeSideOpenSiteValue(
         const ReplyPassEvaluation & eval, const PostReplyBoardState & state, bool forEnemy) const
     {
         if (m_productionModel == nullptr || !m_productionModel->valid() || !m_static)
@@ -1612,8 +1612,7 @@ namespace Coordinator
             }
         }
 
-        static constexpr std::size_t MAX_OPEN_SITE_MASK_BITS = 64;
-        std::uint64_t openMask = 0;
+        DynamicBitMask openMask;
         std::vector<TilePoint> openOwnSites;
         openOwnSites.reserve(ownSites.size());
         for (std::size_t i = 0; i < ownSites.size(); ++i)
@@ -1621,8 +1620,7 @@ namespace Coordinator
             if (occOwn[i] == 0)
             {
                 openOwnSites.push_back(ownSites[i]);
-                if (i < MAX_OPEN_SITE_MASK_BITS)
-                    openMask |= (std::uint64_t{1} << i);
+                openMask.set(i);
             }
         }
         if (openOwnSites.empty())
@@ -1640,23 +1638,29 @@ namespace Coordinator
             }
         }
         const MilliFunds spendable = std::max<MilliFunds>(0, baseFunds - spentOnServices);
-        if (m_fast != nullptr && ownSites.size() <= MAX_OPEN_SITE_MASK_BITS)
+        // Candidate batches are synchronous. Workers may read completed quotes
+        // while the main evaluator is idle and defer misses for canonical replay.
+        FastCache::OpenSiteCacheKey key{std::move(openMask), spendable, forEnemy};
+        const auto * cached = m_masterOwner == nullptr ? m_fast.get() : m_masterOwner->m_fast.get();
+        if (cached != nullptr)
         {
-            const FastCache::OpenSiteCacheKey cacheKey{openMask, spendable, forEnemy};
-            if (const auto it = m_fast->openSiteValueCache.find(cacheKey);
-                it != m_fast->openSiteValueCache.end())
-            {
+            if (const auto it = cached->openSiteValueCache.find(key); it != cached->openSiteValueCache.end())
                 return it->second;
-            }
-            const MilliFunds openVal = forEnemy
-                ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable, &m_work)
-                : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable, {}, &m_work);
-            m_fast->openSiteValueCache.emplace(cacheKey, openVal);
-            return openVal;
         }
-        return forEnemy
-            ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable, &m_work)
-            : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable, {}, &m_work);
+        if (m_isWorkerClone)
+        {
+            m_workerNeedsMainThread = true;
+            return std::nullopt;
+        }
+        bool exhausted = false;
+        const MilliFunds value = forEnemy
+            ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable, &m_work, &exhausted)
+            : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable, {}, &m_work, &exhausted);
+        if (exhausted)
+            return std::nullopt;
+        if (m_fast != nullptr)
+            m_fast->openSiteValueCache.emplace(std::move(key), value);
+        return value;
     }
 
     MilliFunds UnifiedTeamEvaluator::computeProductionOpenSiteValue(
@@ -1666,7 +1670,10 @@ namespace Coordinator
             (m_fast && m_fast->postReplyState.sourceEval == &eval && deterredShooters.empty())
             ? m_fast->postReplyState
             : buildPostReplyBoardState(eval, {}, deterredShooters);
-        return computeSideOpenSiteValue(eval, state, false) -
-            computeSideOpenSiteValue(eval, state, true);
+        const auto own = computeSideOpenSiteValue(eval, state, false);
+        if (!own)
+            return 0;
+        const auto enemy = computeSideOpenSiteValue(eval, state, true);
+        return enemy ? *own - *enemy : 0;
     }
 } // namespace Coordinator

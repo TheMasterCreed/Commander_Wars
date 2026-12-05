@@ -1017,7 +1017,7 @@ namespace Coordinator
             bool forEnemy) const;
 
         // Module 5: Open-site production Phi (symmetric by forEnemy).
-        MilliFunds computeSideOpenSiteValue(
+        std::optional<MilliFunds> computeSideOpenSiteValue(
             const ReplyPassEvaluation & eval,
             const PostReplyBoardState & state,
             bool forEnemy) const;
@@ -1329,7 +1329,7 @@ namespace Coordinator
             ForwardFlowMemo replyFlow;
             struct OpenSiteCacheKey
             {
-                std::uint64_t openMask{0};
+                DynamicBitMask openMask;
                 MilliFunds spendable{0};
                 bool forEnemy{false};
                 friend bool operator==(const OpenSiteCacheKey &, const OpenSiteCacheKey &) = default;
@@ -1339,7 +1339,7 @@ namespace Coordinator
                 std::size_t operator()(const OpenSiteCacheKey & k) const noexcept
                 {
                     const std::size_t h = hashCombine(
-                        static_cast<std::size_t>(k.openMask), static_cast<std::size_t>(k.spendable));
+                        DynamicBitMask::hashMask(k.openMask.lo, k.openMask.hi), static_cast<std::size_t>(k.spendable));
                     return hashCombine(h, static_cast<std::size_t>(k.forEnemy ? 1U : 0U));
                 }
             };

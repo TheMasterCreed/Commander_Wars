@@ -114,5 +114,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var FRIGATE = new Constructor();
+FRIGATE.dawnTransportRefillQuoteHandler = FRIGATE.startOfTurn;
 FRIGATE.dawnFuelQuoteHandler = FRIGATE.startOfTurn;
 FRIGATE.dawnFuelQuoteGetter = FRIGATE.getDawnFuelUpkeep;

@@ -129,5 +129,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var TRANSPORTPLANE = new Constructor();
+TRANSPORTPLANE.dawnTransportRefillQuoteHandler = TRANSPORTPLANE.startOfTurn;
 TRANSPORTPLANE.dawnFuelQuoteHandler = TRANSPORTPLANE.startOfTurn;
 TRANSPORTPLANE.dawnFuelQuoteGetter = TRANSPORTPLANE.getDawnFuelUpkeep;

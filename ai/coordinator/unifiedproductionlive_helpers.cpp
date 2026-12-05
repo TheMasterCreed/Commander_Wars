@@ -870,6 +870,7 @@ namespace Coordinator::ProdLiveInternal
                 ? ctx.queryUnitDailyFuel(roster.viewer, unitId, true)
                 : tmpl.dailyFuelBurn;
         }
+        tmpl.preservesPassengerActivationAtDawn = tmpl.canCapture && probe.preservesPassengerActivationAtDawn();
         tmpl.unitType = probe.getUnitType();
         tmpl.bypassesGroundDefense = !probe.useTerrainDefense();
         tmpl.ignoresCollision = probe.getIgnoreUnitCollision();
@@ -936,14 +937,76 @@ namespace Coordinator::ProdLiveInternal
         std::span<Unit * const> probes,
         const std::map<QString, int> & tmplById)
     {
+        struct DawnFuelBuilding
+        {
+            TilePoint tile;
+            Building * building;
+            double tankShare;
+        };
+        std::vector<DawnFuelBuilding> dawnFuelBuildings;
+        bool collectedFuelBuildings = false;
+        std::vector<QStringList> passengersByHull(templates.size());
+        std::vector<std::uint8_t> eligibleCapper(templates.size(), 0);
+        for (std::size_t ti = 0; ti < templates.size() && ti < probes.size(); ++ti)
+        {
+            if (!templates[ti].isTransporter || templates[ti].loadingPlace <= 0 || probes[ti] == nullptr)
+                continue;
+            passengersByHull[ti] = probes[ti]->getTransportUnits();
+            for (const auto & id : passengersByHull[ti])
+            {
+                if (const auto entry = tmplById.find(id); entry != tmplById.end() && templates[entry->second].canCapture)
+                    eligibleCapper[entry->second] = 1;
+            }
+        }
         for (std::size_t ti = 0; ti < templates.size() && ti < probes.size(); ++ti)
         {
             auto & tmpl = templates[ti];
-            if (!tmpl.isTransporter || tmpl.loadingPlace <= 0 || probes[ti] == nullptr)
+            if (probes[ti] == nullptr || (!eligibleCapper[ti] && (!tmpl.isTransporter || tmpl.loadingPlace <= 0)))
                 continue;
             Unit & trans = *probes[ti];
+            if (tmpl.maxFuel > 0)
+            {
+                tmpl.moveFuelByPathCost.resize(static_cast<std::size_t>(tmpl.movementPoints) + 1);
+                for (std::int32_t mp = 0; mp <= tmpl.movementPoints; ++mp)
+                {
+                    const auto cost = static_cast<std::int64_t>(mp) + trans.getMovementFuelCostModifier(mp);
+                    tmpl.moveFuelByPathCost[mp] = static_cast<std::int32_t>(
+                        std::clamp<std::int64_t>(cost, 0, std::numeric_limits<std::int32_t>::max()));
+                }
+                if (!collectedFuelBuildings)
+                {
+                    for (const auto tile : ctx.allBuildingTiles)
+                    {
+                        auto * building = ctx.map.getTerrain(tile.x, tile.y)->getBuilding();
+                        if (building == nullptr || (building->getOwner() != nullptr && building->getOwner()->getIsDefeated()))
+                            continue;
+                        if (const auto share = building->quoteOwnDawnFuelShare(); share && *share > 0.0)
+                            dawnFuelBuildings.push_back({tile, building, *share});
+                    }
+                    collectedFuelBuildings = true;
+                }
+                for (const auto & [tile, building, tankShare] : dawnFuelBuildings)
+                {
+                    auto * owner = building->getOwner();
+                    const bool ownsService = owner == &ownerPlayer;
+                    if ((owner != nullptr && !ownsService && !ownerPlayer.isEnemy(owner)) ||
+                        !building->canRepair(&trans, !ownsService) ||
+                        !trans.canBeRepaired(QPoint(tile.x, tile.y)))
+                        continue;
+                    if (tmpl.dawnFuelServiceByCell.empty())
+                        tmpl.dawnFuelServiceByCell.resize(ctx.liveMapCells);
+                    tmpl.dawnFuelServiceByCell[ctx.maskIdxOf(tile)] = {
+                        ownsService ? OwnerSign::Ours : (owner == nullptr ? OwnerSign::Neutral : OwnerSign::Enemy), tankShare};
+                }
+            }
+            if (tmpl.canCapture)
+                tmpl.loadedDawnFuelBurn = trans.quoteLoadedDawnFuelBurn();
+            if (!tmpl.isTransporter || tmpl.loadingPlace <= 0)
+                continue;
+            tmpl.refreshesTransportPassengersAtDawn = trans.refreshesTransportPassengersAtDawn();
+            tmpl.refillsTransportPassengersAtDawn = trans.refillsTransportPassengersAtDawn();
             tmpl.hasExplicitTransportList = true;
-            for (const QString & cid : trans.getTransportUnits())
+            for (const auto & cid : passengersByHull[ti])
             {
                 if (const auto it = tmplById.find(cid); it != tmplById.end())
                     tmpl.transportableTemplateIndices.push_back(it->second);

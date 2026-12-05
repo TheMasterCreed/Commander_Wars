@@ -129,5 +129,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var AIRCRAFTCARRIER = new Constructor();
+AIRCRAFTCARRIER.dawnTransportRefillQuoteHandler = AIRCRAFTCARRIER.startOfTurn;
 AIRCRAFTCARRIER.dawnFuelQuoteHandler = AIRCRAFTCARRIER.startOfTurn;
 AIRCRAFTCARRIER.dawnFuelQuoteGetter = AIRCRAFTCARRIER.getDawnFuelUpkeep;

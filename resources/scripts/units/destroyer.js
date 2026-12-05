@@ -111,5 +111,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var DESTROYER = new Constructor();
+DESTROYER.dawnTransportRefillQuoteHandler = DESTROYER.startOfTurn;
 DESTROYER.dawnFuelQuoteHandler = DESTROYER.startOfTurn;
 DESTROYER.dawnFuelQuoteGetter = DESTROYER.getDawnFuelUpkeep;

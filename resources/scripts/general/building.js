@@ -482,3 +482,12 @@ BUILDING.quoteDawnBaseRepairSteps = (function(standardStartOfTurn, standardRepai
             ? standardRepairSteps(building, map) : null;
     };
 })(BUILDING.startOfTurn, BUILDING.getDefaultRepairSteps);
+
+BUILDING.quoteOwnDawnFuelShare = (function(standardStartOfTurn)
+{
+    return function(building, map)
+    {
+        const script = Global[building.getBuildingID()];
+        return script.startOfTurn === standardStartOfTurn && BUILDING.usesStandardRepair() ? 1 : null;
+    };
+})(BUILDING.startOfTurn);

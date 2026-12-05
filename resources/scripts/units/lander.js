@@ -121,5 +121,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var LANDER = new Constructor();
+LANDER.dawnTransportRefillQuoteHandler = LANDER.startOfTurn;
 LANDER.dawnFuelQuoteHandler = LANDER.startOfTurn;
 LANDER.dawnFuelQuoteGetter = LANDER.getDawnFuelUpkeep;

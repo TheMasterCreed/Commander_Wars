@@ -32,6 +32,8 @@ AIRCRAFTCARRIER.startOfTurn = function (unit, map) {
     }
 }
 
+AIRCRAFTCARRIER.dawnAlwaysRefreshPassengersHandler = AIRCRAFTCARRIER.startOfTurn;
+
 if (AIRCRAFTCARRIER.dawnFuelQuoteHandler === AIRCRAFTCARRIER.startOfTurnOldAWDCUnit)
 {
     AIRCRAFTCARRIER.dawnFuelQuoteHandler = AIRCRAFTCARRIER.startOfTurn;

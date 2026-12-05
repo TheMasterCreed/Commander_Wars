@@ -76,3 +76,4 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var APC = new Constructor();
+APC.dawnTransportRefillQuoteHandler = APC.startOfTurn;

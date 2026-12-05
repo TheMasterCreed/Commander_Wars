@@ -2026,6 +2026,50 @@ std::optional<qint32> Unit::quoteDawnFuelUpkeep(QPoint position, bool hidden)
     return readDawnFuelUpkeep(position, hidden);
 }
 
+bool Unit::refreshesTransportPassengersAtDawn() const
+{
+    auto * interpreter = Interpreter::getInstance();
+    const auto rules = interpreter->getGlobal(m_UnitID);
+    const auto dawn = rules.property(QStringLiteral("startOfTurn"));
+    if (!dawn.isCallable())
+        return false;
+    if (dawn.strictlyEquals(rules.property(QStringLiteral("dawnAlwaysRefreshPassengersHandler"))))
+        return true;
+    if (m_pMap == nullptr || m_pMap->getGameRules() == nullptr || !m_pMap->getGameRules()->getTransporterRefresh())
+        return false;
+    const auto shared = interpreter->getGlobal(QStringLiteral("UNIT"));
+    const auto refill = shared.property(QStringLiteral("transporterRefilling"));
+    return refill.isCallable() && refill.strictlyEquals(shared.property(QStringLiteral("transportRefillQuoteHandler"))) &&
+           dawn.strictlyEquals(rules.property(QStringLiteral("dawnTransportRefillQuoteHandler")));
+}
+
+bool Unit::refillsTransportPassengersAtDawn() const
+{
+    auto * interpreter = Interpreter::getInstance();
+    const auto unit = interpreter->getGlobal(m_UnitID);
+    const auto shared = interpreter->getGlobal(QStringLiteral("UNIT"));
+    const auto refill = shared.property(QStringLiteral("transporterRefilling"));
+    const auto dawn = unit.property(QStringLiteral("startOfTurn"));
+    return refill.isCallable() && refill.strictlyEquals(shared.property(QStringLiteral("transportRefillQuoteHandler"))) &&
+        dawn.isCallable() && dawn.strictlyEquals(unit.property(QStringLiteral("dawnTransportRefillQuoteHandler")));
+}
+
+std::optional<qint32> Unit::quoteLoadedDawnFuelBurn() const
+{
+    const auto unit = Interpreter::getInstance()->getGlobal(m_UnitID);
+    const auto dawn = unit.property(QStringLiteral("startOfTurn"));
+    if (!dawn.isCallable() || dawn.strictlyEquals(unit.property(QStringLiteral("dawnFuelSkipsCargoHandler"))))
+        return 0;
+    return std::nullopt;
+}
+
+bool Unit::preservesPassengerActivationAtDawn() const
+{
+    const auto rules = Interpreter::getInstance()->getGlobal(m_UnitID);
+    const auto dawn = rules.property(QStringLiteral("startOfTurn"));
+    return !dawn.isCallable() || dawn.strictlyEquals(rules.property(QStringLiteral("dawnPreservesPassengerActivationHandler")));
+}
+
 void Unit::startOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();

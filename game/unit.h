@@ -793,6 +793,10 @@ public:
     Q_INVOKABLE qint32 getDawnFuelUpkeep(QPoint position, bool hidden);
     // Scripts register the dawn handler and its matching read-only quote together.
     std::optional<qint32> quoteDawnFuelUpkeep(QPoint position, bool hidden);
+    bool refreshesTransportPassengersAtDawn() const;
+    bool refillsTransportPassengersAtDawn() const;
+    std::optional<qint32> quoteLoadedDawnFuelBurn() const;
+    bool preservesPassengerActivationAtDawn() const;
     /**
      * @brief updateIconDuration
      * @param player

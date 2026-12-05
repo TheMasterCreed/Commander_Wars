@@ -126,5 +126,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var CANNONBOAT = new Constructor();
+CANNONBOAT.dawnTransportRefillQuoteHandler = CANNONBOAT.startOfTurn;
 CANNONBOAT.dawnFuelQuoteHandler = CANNONBOAT.startOfTurn;
 CANNONBOAT.dawnFuelQuoteGetter = CANNONBOAT.getDawnFuelUpkeep;
