@@ -2877,7 +2877,7 @@ namespace Coordinator
         {
             const auto & member = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
             const int ki = member.knowledgeUnitIndex;
-            if (ki < 0 || static_cast<std::size_t>(ki) >= m_unitCount || state.aliveAfterReply[static_cast<std::size_t>(ki)] == 0)
+            if (ki < 0 || static_cast<std::size_t>(ki) >= m_unitCount || actor.stepsAfterOwnActions <= 0)
                 continue;
             const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
             if (!cand.capture.has_value() || cand.capture->turnsUntilOwned > 0)
@@ -2886,15 +2886,17 @@ namespace Coordinator
             {
                 if (ep.tile != cand.destination || ep.owner == OwnerSign::Ours)
                     continue;
+                if (std::ranges::find(finishedStratTiles, ep.tile) != finishedStratTiles.end())
+                    continue;
+                finishedStratTiles.push_back(ep.tile);
+                if (matchedOwnTurnOut != nullptr)
+                    matchedOwnTurnOut->emplace_back(ep.tile, 0);
                 if (m_stockContext.valid() && ep.isFromProductionModel)
                     continue;
                 const MilliFunds val = StockHelper::strategicPropNetAtTurn(
                     *this, ep, false, 0, baseHorizon, liveEnemySilos, liveSiloValue);
                 if (val > 0)
-                {
                     checkedAdd(finishNowStratBonus, val);
-                    finishedStratTiles.push_back(ep.tile);
-                }
             }
         }
 
