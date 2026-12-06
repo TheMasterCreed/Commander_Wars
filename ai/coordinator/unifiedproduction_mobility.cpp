@@ -378,16 +378,72 @@ namespace Coordinator
             return phaseFlow;
         }
 
+        bool accumulateDinicSourceNeighbors(
+            const MobilityCostGrid & grid, int width, int height,
+            std::span<const std::uint8_t> passable, std::size_t dirCount,
+            const std::vector<std::uint8_t> & inSource, const std::vector<std::uint8_t> & inSink,
+            std::size_t u, std::vector<std::uint8_t> & srcNeighborMark, std::int32_t & capSrcOut)
+        {
+            const int ux = static_cast<int>(u % static_cast<std::size_t>(width));
+            const int uy = static_cast<int>(u / static_cast<std::size_t>(width));
+            for (std::size_t di = 0; di < dirCount; ++di)
+            {
+                const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
+                const int vx = ux + st.dx;
+                const int vy = uy + st.dy;
+                if (vx < 0 || vx >= width || vy < 0 || vy >= height)
+                    continue;
+                const std::size_t v = static_cast<std::size_t>(vy) * static_cast<std::size_t>(width) +
+                    static_cast<std::size_t>(vx);
+                if (passable[v] == 0 || grid.uncheckedCost(v, ENTRY_DIRECTIONS[di]) == IMPASSABLE_COST)
+                    continue;
+                if (inSink[v] != 0)
+                    return true;
+                if (inSource[v] == 0 && srcNeighborMark[v] == 0)
+                {
+                    srcNeighborMark[v] = 1;
+                    ++capSrcOut;
+                }
+            }
+            return false;
+        }
+
+        void accumulateDinicSinkNeighbors(
+            const MobilityCostGrid & grid, int width, int height,
+            std::span<const std::uint8_t> passable, std::size_t dirCount, std::span<const int> oppDir,
+            const std::vector<std::uint8_t> & inSource, const std::vector<std::uint8_t> & inSink,
+            std::size_t u, std::vector<std::uint8_t> & snkNeighborMark, std::int32_t & capSnkOut)
+        {
+            const int ux = static_cast<int>(u % static_cast<std::size_t>(width));
+            const int uy = static_cast<int>(u / static_cast<std::size_t>(width));
+            for (std::size_t di = 0; di < dirCount; ++di)
+            {
+                const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
+                const int wx = ux + st.dx;
+                const int wy = uy + st.dy;
+                if (wx < 0 || wx >= width || wy < 0 || wy >= height)
+                    continue;
+                const std::size_t w = static_cast<std::size_t>(wy) * static_cast<std::size_t>(width) +
+                    static_cast<std::size_t>(wx);
+                if (passable[w] == 0 || inSource[w] != 0 || inSink[w] != 0)
+                    continue;
+                const int dirWToU = oppDir[di];
+                if (grid.uncheckedCost(u, ENTRY_DIRECTIONS[static_cast<std::size_t>(dirWToU)]) == IMPASSABLE_COST)
+                    continue;
+                if (snkNeighborMark[w] == 0)
+                {
+                    snkNeighborMark[w] = 1;
+                    ++capSnkOut;
+                }
+            }
+        }
+
         std::int32_t runVertexDinicFlow(
             const MobilityCostGrid & grid, int width, int height, std::size_t cells,
             std::span<const std::uint8_t> passable, std::size_t dirCount, std::span<const int> oppDir,
             const std::vector<std::uint8_t> & inSource, const std::vector<std::uint8_t> & inSink,
             std::int32_t & capSrcOut, std::int32_t & capSnkOut, bool & directAdjOut)
         {
-            const auto cellOf = [width](TilePoint t) -> std::size_t {
-                return static_cast<std::size_t>(t.y) * static_cast<std::size_t>(width) +
-                       static_cast<std::size_t>(t.x);
-            };
             capSrcOut = 0;
             capSnkOut = 0;
             directAdjOut = false;
@@ -408,53 +464,17 @@ namespace Coordinator
             {
                 if (passable[u] == 0)
                     continue;
-                const int ux = static_cast<int>(u % static_cast<std::size_t>(width));
-                const int uy = static_cast<int>(u / static_cast<std::size_t>(width));
-                if (inSource[u] != 0)
+                if (inSource[u] != 0 &&
+                    accumulateDinicSourceNeighbors(
+                        grid, width, height, passable, dirCount, inSource, inSink, u, srcNeighborMark, capSrcOut))
                 {
-                    for (std::size_t di = 0; di < dirCount; ++di)
-                    {
-                        const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
-                        const int vx = ux + st.dx;
-                        const int vy = uy + st.dy;
-                        if (vx < 0 || vx >= width || vy < 0 || vy >= height)
-                            continue;
-                        const std::size_t v = cellOf({vx, vy});
-                        if (passable[v] == 0 || grid.uncheckedCost(v, ENTRY_DIRECTIONS[di]) == IMPASSABLE_COST)
-                            continue;
-                        if (inSink[v] != 0)
-                        {
-                            directAdjOut = true;
-                            return 0;
-                        }
-                        if (inSource[v] == 0 && srcNeighborMark[v] == 0)
-                        {
-                            srcNeighborMark[v] = 1;
-                            ++capSrcOut;
-                        }
-                    }
+                    directAdjOut = true;
+                    return 0;
                 }
-                else if (inSink[u] != 0)
+                if (inSource[u] == 0 && inSink[u] != 0)
                 {
-                    for (std::size_t di = 0; di < dirCount; ++di)
-                    {
-                        const StepVector st = entryStep(ENTRY_DIRECTIONS[di]);
-                        const int wx = ux + st.dx;
-                        const int wy = uy + st.dy;
-                        if (wx < 0 || wx >= width || wy < 0 || wy >= height)
-                            continue;
-                        const std::size_t w = cellOf({wx, wy});
-                        const int dirWToU = oppDir[di];
-                        if (passable[w] == 0 || inSource[w] != 0 || inSink[w] != 0)
-                            continue;
-                        if (grid.uncheckedCost(u, ENTRY_DIRECTIONS[static_cast<std::size_t>(dirWToU)]) == IMPASSABLE_COST)
-                            continue;
-                        if (snkNeighborMark[w] == 0)
-                        {
-                            snkNeighborMark[w] = 1;
-                            ++capSnkOut;
-                        }
-                    }
+                    accumulateDinicSinkNeighbors(
+                        grid, width, height, passable, dirCount, oppDir, inSource, inSink, u, snkNeighborMark, capSnkOut);
                 }
             }
             if (capSrcOut <= 0 || capSnkOut <= 0)

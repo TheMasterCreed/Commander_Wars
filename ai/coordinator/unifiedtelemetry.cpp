@@ -46,6 +46,8 @@ namespace Coordinator
             {"enemyDenial", qint64(s.enemyDenial)},
             {"ownCaptureRisk", qint64(s.ownCaptureRisk)},
             {"factoryValue", qint64(s.factoryValue)},
+            {"ownFactoryValue", qint64(s.ownFactoryValue)},
+            {"ownServiceSpend", qint64(s.ownServiceSpend)},
             {"transportValue", qint64(s.transportValue)}};
     }
 

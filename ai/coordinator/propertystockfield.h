@@ -143,6 +143,11 @@ namespace Coordinator
             return m_originStock;
         }
 
+        MilliFunds ourOptimum() const
+        {
+            return m_ourOptimum;
+        }
+
         MilliFunds enemyOptimum() const
         {
             return m_enemyOptimum;

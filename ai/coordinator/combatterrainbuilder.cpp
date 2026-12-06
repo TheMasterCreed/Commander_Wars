@@ -319,13 +319,15 @@ namespace Coordinator
             std::shared_ptr<std::vector<double>> weaponD1;
             std::shared_ptr<std::vector<std::uint8_t>> weaponD1Filled;
 
+            static constexpr double INVALID_QUERY_DAMAGE = -1.0;
+
             double operator()(TownStockWeapon::Map & cache, int a, int b, int distance)
             {
                 if (pMap == nullptr || pKnowledge == nullptr ||
                     a < 0 || b < 0 || static_cast<std::size_t>(a) >= unitCount ||
                     static_cast<std::size_t>(b) >= unitCount)
                 {
-                    return -1.0;
+                    return INVALID_QUERY_DAMAGE;
                 }
                 if (distance == 1)
                 {
@@ -343,7 +345,7 @@ namespace Coordinator
                         }
                         else
                         {
-                            (*weaponD1)[idx] = -1.0;
+                            (*weaponD1)[idx] = INVALID_QUERY_DAMAGE;
                         }
                         (*weaponD1Filled)[idx] = 1;
                     }
@@ -363,7 +365,7 @@ namespace Coordinator
                     }
                     else
                     {
-                        it->second = -1.0;
+                        it->second = INVALID_QUERY_DAMAGE;
                     }
                 }
                 return it->second;
@@ -382,13 +384,15 @@ namespace Coordinator
             std::shared_ptr<std::vector<std::array<double, 2>>> weaponSlotsD1;
             std::shared_ptr<std::vector<std::uint8_t>> weaponSlotsD1Filled;
 
+            static constexpr double INVALID_SLOT_DAMAGE = -1.0;
+
             std::array<double, 2> operator()(TownStockSlots::Map & cache, int actor, int target, int distance)
             {
                 if (pMap == nullptr || pKnowledge == nullptr ||
                     actor < 0 || target < 0 || static_cast<std::size_t>(actor) >= unitCount ||
                     static_cast<std::size_t>(target) >= unitCount)
                 {
-                    return {-1.0, -1.0};
+                    return {INVALID_SLOT_DAMAGE, INVALID_SLOT_DAMAGE};
                 }
                 if (distance == 1)
                 {
@@ -411,7 +415,7 @@ namespace Coordinator
                         }
                         else
                         {
-                            (*weaponSlotsD1)[idx] = {-1.0, -1.0};
+                            (*weaponSlotsD1)[idx] = {INVALID_SLOT_DAMAGE, INVALID_SLOT_DAMAGE};
                         }
                         (*weaponSlotsD1Filled)[idx] = 1;
                     }
@@ -435,7 +439,7 @@ namespace Coordinator
                     }
                     else
                     {
-                        it->second = {-1.0, -1.0};
+                        it->second = {INVALID_SLOT_DAMAGE, INVALID_SLOT_DAMAGE};
                     }
                 }
                 return it->second;

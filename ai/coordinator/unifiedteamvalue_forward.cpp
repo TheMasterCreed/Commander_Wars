@@ -1779,7 +1779,7 @@ namespace Coordinator
                 for (const auto & prop : self.m_properties)
                 {
                     const TilePoint pt{prop.x, prop.y};
-                    const int pd = adj == pt ? 0 : self.gridTileDistance(effGrid, adj, pt, true);
+                    const int pd = adj == pt ? 0 : self.gridTurnSteppedTurns(effGrid, adj, pt, s.move, true);
                     if (pd < UNIFIED_UNREACHABLE_COST)
                         propDist = std::min(propDist, pd);
                 }
@@ -1792,7 +1792,7 @@ namespace Coordinator
                     const TilePoint uPos = self.m_local.units[uKi].tile;
                     if (uPos != INVALID_TILE)
                     {
-                        const int ud = adj == uPos ? 0 : self.gridTileDistance(effGrid, adj, uPos, true);
+                        const int ud = adj == uPos ? 0 : self.gridTurnSteppedTurns(effGrid, adj, uPos, s.move, true);
                         if (ud < UNIFIED_UNREACHABLE_COST)
                             otherUnitDist = std::min(otherUnitDist, ud);
                     }
@@ -3150,8 +3150,11 @@ namespace Coordinator
     }
 
     std::optional<MilliFunds> UnifiedTeamEvaluator::computeSideOpenSiteValue(
-        const ReplyPassEvaluation & eval, const PostReplyBoardState & state, bool forEnemy) const
+        const ReplyPassEvaluation & eval, const PostReplyBoardState & state, bool forEnemy,
+        MilliFunds * serviceSpendOut) const
     {
+        if (serviceSpendOut != nullptr)
+            *serviceSpendOut = 0;
         if (m_productionModel == nullptr || !m_productionModel->valid() || !m_static)
             return 0;
         const auto & prodIn = m_productionModel->input();
@@ -3171,6 +3174,8 @@ namespace Coordinator
                         checkedAdd(spentOnServices, comp.service.repairFundsCost);
                 }
             }
+            if (serviceSpendOut != nullptr)
+                *serviceSpendOut = spentOnServices;
         }
 
         const auto & ownSites = forEnemy ? m_static->enemyFactories : m_static->friendlyFactories;

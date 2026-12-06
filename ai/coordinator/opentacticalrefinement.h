@@ -46,7 +46,7 @@ namespace Coordinator
         MilliFunds actorWorstReplyLoss{0};
         std::set<int> killedAllies;
         int economicTargetKnowledge{NO_UNIT};
-        double economicTargetAfterHp{-1.0};
+        double economicTargetAfterHp{UNSET_REAL_HP};
     };
 
     bool openRefinementEnemyBuildingAt(const BattlefieldKnowledge & knowledge, TilePoint tile);

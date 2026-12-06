@@ -2718,6 +2718,7 @@ namespace Coordinator
         std::vector<CapperCap> cappers;
         std::vector<AttackerCap> attackers;
         const bool hasWeaponModel = static_cast<bool>(m_local.weapon || m_local.weaponSlots);
+        const bool hasEnvWeaponModel = static_cast<bool>(m_local.envWeapon || m_prewarmed);
         for (int ki = 0; ki < static_cast<int>(m_local.units.size()); ++ki)
         {
             const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
@@ -2734,7 +2735,7 @@ namespace Coordinator
                     : UNIT_HP_STEPS;
                 cappers.push_back({gridId, pawn.tile, move, std::max(0, (capPts + capRate - 1) / capRate - 1)});
             }
-            else if (hasWeaponModel)
+            if (hasWeaponModel || hasEnvWeaponModel)
             {
                 const auto [minR, maxR] = unitAttackRange(ki);
                 const double hp = pawn.realHp >= 0.0 ? pawn.realHp
@@ -2774,19 +2775,24 @@ namespace Coordinator
             OwnerSign ownerBefore = OwnerSign::Neutral;
             if (prop.ownerId != NO_OWNER)
                 ownerBefore = forEnemy ? OwnerSign::Ours : OwnerSign::Enemy;
-            if (!forEnemy)
+            if (const int colSlot = m_stockField.columnSlotAt({prop.x, prop.y}); colSlot != NO_STOCK_COLUMN)
             {
-                if (const int colSlot = m_stockField.columnSlotAt({prop.x, prop.y});
-                    colSlot != NO_STOCK_COLUMN && m_stockField.enemyOptimum() > 0)
+                if (!forEnemy && m_stockField.enemyOptimum() > 0)
                 {
                     const auto col = mirroredColumn(m_stockField.enemyColumn(colSlot));
+                    inc = col.income;
+                    ownerBefore = col.ownerBefore;
+                }
+                else if (forEnemy && m_stockField.ourOptimum() > 0)
+                {
+                    const auto & col = m_stockField.ourColumn(colSlot);
                     inc = col.income;
                     ownerBefore = col.ownerBefore;
                 }
             }
             propInfos.push_back({{prop.x, prop.y}, inc, ownerBefore});
         }
-        if (m_properties.empty() && !forEnemy)
+        if (m_properties.empty())
         {
             for (const TilePoint p : cache.unownedProperties)
                 propInfos.push_back({p, PropertyIncome{}, OwnerSign::Neutral});
@@ -2834,23 +2840,44 @@ namespace Coordinator
             BreakableProfile prof;
             prof.targetId = targetId;
             prof.tile = bt.tile;
-            std::int32_t maxSingle = 0;
+            std::int32_t maxActorSingle = 0;
             for (const auto & entry : maxDmgByTarget)
             {
                 if (entry.first == targetId)
                 {
-                    maxSingle = entry.second;
+                    maxActorSingle = entry.second;
                     break;
                 }
             }
-            if (maxSingle <= 0 && (m_local.envWeapon || m_prewarmed))
+            std::int32_t maxReachZero = 0;
+            std::int32_t maxReachAny = 0;
+            if (m_local.envWeapon || m_prewarmed)
             {
                 for (const auto & att : attackers)
                 {
-                    maxSingle = std::max(maxSingle, terrainShotDamage(queryEnvWeaponDamage(att.ki, bt.tile)));
+                    const std::int32_t shotDmg = terrainShotDamage(queryEnvWeaponDamage(att.ki, bt.tile));
+                    if (shotDmg <= 0)
+                        continue;
+                    const int reachTurns = gridAttackRingTurnSteppedTurns(
+                        att.gridId, att.origin, bt.tile, att.move, att.minR, att.maxR);
+                    if (reachTurns >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    const int firstShotTurns = (reachTurns > 0 && att.tmpl.canMoveAndFire)
+                        ? (reachTurns - 1)
+                        : reachTurns;
+                    prof.breachAttackers.push_back({firstShotTurns, shotDmg});
+                    maxReachAny = std::max(maxReachAny, shotDmg);
+                    if (firstShotTurns == 0)
+                        maxReachZero = std::max(maxReachZero, shotDmg);
                 }
             }
-            prof.maxSingleTurnDamage = maxSingle;
+            if (prof.breachAttackers.empty() && maxActorSingle > 0)
+            {
+                prof.breachAttackers.push_back({0, maxActorSingle});
+                maxReachZero = maxActorSingle;
+                maxReachAny = maxActorSingle;
+            }
+            prof.maxSingleTurnDamage = maxReachZero > 0 ? maxReachZero : maxReachAny;
             prof.surplusByBreachDelay.assign(static_cast<std::size_t>(horizon) + 2, 0);
 
             std::vector<std::optional<MobilityCostGrid>> openGrids(m_local.grids.size());
@@ -2910,19 +2937,20 @@ namespace Coordinator
                 }
                 if (openBestTurns < closedBestTurns)
                 {
+                    const auto signedSwing = [&](int remaining) {
+                        const MilliFunds raw = incomeSwing(pInfo.income, remaining, pInfo.ownerBefore, targetSign);
+                        return forEnemy ? -raw : raw;
+                    };
                     const MilliFunds closedGain = closedBestTurns < horizon
-                        ? scalePaybackToRelevanceHorizon(
-                              incomeSwing(pInfo.income, horizon - closedBestTurns, pInfo.ownerBefore, targetSign),
-                              horizon)
+                        ? scalePaybackToRelevanceHorizon(signedSwing(horizon - closedBestTurns), horizon)
                         : 0;
                     for (int d = 0; d < horizon; ++d)
                     {
                         const int turnsAtD = d + openBestTurns;
                         if (turnsAtD < closedBestTurns && turnsAtD < horizon)
                         {
-                            const MilliFunds openGain = scalePaybackToRelevanceHorizon(
-                                incomeSwing(pInfo.income, horizon - turnsAtD, pInfo.ownerBefore, targetSign),
-                                horizon);
+                            const MilliFunds openGain =
+                                scalePaybackToRelevanceHorizon(signedSwing(horizon - turnsAtD), horizon);
                             if (openGain > closedGain)
                                 checkedAdd(
                                     prof.surplusByBreachDelay[static_cast<std::size_t>(d)], openGain - closedGain);
@@ -2931,7 +2959,9 @@ namespace Coordinator
                 }
             }
 
-            for (const auto & [eKi, eTile] : oppUnits)
+            if (hasWeaponModel)
+            {
+                for (const auto & [eKi, eTile] : oppUnits)
             {
                 const auto & ep = m_local.units[static_cast<std::size_t>(eKi)];
                 if (ep.replacementCost <= 0)
@@ -3029,8 +3059,9 @@ namespace Coordinator
                     }
                 }
             }
+            }
 
-            if (bt.directWeaponStake > 0)
+            if (!forEnemy && bt.directWeaponStake > 0)
             {
                 for (int d = 0; d < horizon; ++d)
                 {
@@ -3050,12 +3081,48 @@ namespace Coordinator
         });
     }
 
+    const UnifiedTeamEvaluator::BreakableProfile * UnifiedTeamEvaluator::findBreakableProfile(
+        const std::vector<BreakableProfile> & list, int targetId)
+    {
+        const auto it = std::lower_bound(
+            list.begin(), list.end(), targetId,
+            [](const BreakableProfile & p, int id) { return p.targetId < id; });
+        if (it == list.end() || it->targetId != targetId ||
+            it->surplusByBreachDelay.empty() || it->surplusByBreachDelay.front() <= 0)
+            return nullptr;
+        return &(*it);
+    }
+
+    MilliFunds UnifiedTeamEvaluator::sampleBreakableSurplus(
+        const BreakableProfile * prof, std::int64_t hp)
+    {
+        if (prof == nullptr)
+            return 0;
+        if (hp <= 0)
+            return prof->surplusByBreachDelay.front();
+        std::size_t bestDelay = prof->surplusByBreachDelay.size() - 1;
+        for (const auto & att : prof->breachAttackers)
+        {
+            if (att.shotDamage <= 0)
+                continue;
+            const std::size_t delay = static_cast<std::size_t>(att.firstShotTurns) + 1 +
+                static_cast<std::size_t>((hp - 1) / att.shotDamage);
+            bestDelay = std::min(bestDelay, delay);
+        }
+        if (prof->breachAttackers.empty() && prof->maxSingleTurnDamage > 0)
+        {
+            const std::size_t delay = static_cast<std::size_t>(1 + (hp - 1) / prof->maxSingleTurnDamage);
+            bestDelay = std::min(bestDelay, delay);
+        }
+        return prof->surplusByBreachDelay[bestDelay];
+    }
+
     MilliFunds UnifiedTeamEvaluator::computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const
     {
         if (!m_static)
             return 0;
         const bool anyActiveHazard = m_static->hasActiveBreakableHazard;
-        if (m_static->breakableProfilesFriendly.empty() && !anyActiveHazard)
+        if (m_static->breakableProfilesFriendly.empty() && m_static->breakableProfilesEnemy.empty() && !anyActiveHazard)
             return 0;
         struct TerrainDamage
         {
@@ -3083,24 +3150,13 @@ namespace Coordinator
         MilliFunds total = 0;
         for (const auto & [targetId, startHp, remainingHp] : dealtByTarget)
         {
-            const auto it = std::lower_bound(
-                m_static->breakableProfilesFriendly.begin(), m_static->breakableProfilesFriendly.end(),
-                targetId, [](const BreakableProfile & p, int id) { return p.targetId < id; });
-            if (it == m_static->breakableProfilesFriendly.end() || it->targetId != targetId ||
-                it->surplusByBreachDelay.empty() || it->surplusByBreachDelay.front() <= 0)
-                continue;
-            const auto & prof = *it;
-            const auto sampleSurplus = [&](std::int64_t hp) -> MilliFunds {
-                if (hp <= 0)
-                    return prof.surplusByBreachDelay.front();
-                if (prof.maxSingleTurnDamage <= 0)
-                    return 0;
-                const auto delay = static_cast<std::size_t>(1 + (hp - 1) / prof.maxSingleTurnDamage);
-                return prof.surplusByBreachDelay[std::min(delay, prof.surplusByBreachDelay.size() - 1)];
-            };
-            const MilliFunds gain = sampleSurplus(remainingHp) - sampleSurplus(startHp);
-            if (gain > 0)
-                checkedAdd(total, gain);
+            const BreakableProfile * profFriendly = findBreakableProfile(m_static->breakableProfilesFriendly, targetId);
+            const BreakableProfile * profEnemy = findBreakableProfile(m_static->breakableProfilesEnemy, targetId);
+            const MilliFunds dOurs =
+                sampleBreakableSurplus(profFriendly, remainingHp) - sampleBreakableSurplus(profFriendly, startHp);
+            const MilliFunds dOpps =
+                sampleBreakableSurplus(profEnemy, remainingHp) - sampleBreakableSurplus(profEnemy, startHp);
+            checkedAdd(total, dOurs - dOpps);
         }
         if (anyActiveHazard)
         {

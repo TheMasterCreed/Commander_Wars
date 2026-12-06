@@ -33,7 +33,6 @@ namespace Coordinator
     inline constexpr std::int64_t UNIFIED_SEARCH_WORK_PER_ACTOR = 40'000'000;
     inline constexpr std::int64_t UNIFIED_FINAL_REPLAY_WORK_FLOOR = 2'000'000;
     inline constexpr std::int32_t UNIFIED_STOCK_TUNE_ROUNDS = 40;
-    inline constexpr double UNSET_REAL_HP = -1.0;
     inline constexpr std::int32_t UNIFIED_CITY_REPAIR_STEPS = 2;
     inline constexpr std::int32_t UNIFIED_UNREACHABLE_COST = std::numeric_limits<std::int32_t>::max() / 4;
     inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_CAP = 10'000;
@@ -164,6 +163,8 @@ namespace Coordinator
         MilliFunds enemyDenial{0};
         MilliFunds ownCaptureRisk{0};
         MilliFunds factoryValue{0};
+        MilliFunds ownFactoryValue{0};
+        MilliFunds ownServiceSpend{0};
         MilliFunds transportValue{0};
         int affordableBuildSlots{0};
         TacticalReply bindingPolicy{TacticalReply::Economic};
@@ -686,11 +687,18 @@ namespace Coordinator
             std::vector<VirtualFactoryPassenger> virtualPassengers;
         };
 
+        struct BreakableAttackerTiming
+        {
+            int firstShotTurns{0};
+            std::int32_t shotDamage{0};
+        };
+
         struct BreakableProfile
         {
             std::int32_t targetId{NO_UNIT};
             TilePoint tile{INVALID_TILE};
             std::int64_t maxSingleTurnDamage{0};
+            std::vector<BreakableAttackerTiming> breachAttackers;
             std::vector<MilliFunds> surplusByBreachDelay;
         };
 
@@ -938,6 +946,9 @@ namespace Coordinator
         void precomputeSideDailyFuel(StaticCache & cache, bool forEnemy);
         void precomputeForwardEnemies(StaticCache & cache, bool forEnemy);
         void computeBreakableProfiles(StaticCache & cache, bool forEnemy);
+        static const BreakableProfile * findBreakableProfile(
+            const std::vector<BreakableProfile> & list, int targetId);
+        static MilliFunds sampleBreakableSurplus(const BreakableProfile * prof, std::int64_t hp);
         void precomputeTransportFerry(StaticCache & cache, const ContinuationKey & initCapKey = {});
         void precomputeContestedNeutrals(StaticCache & cache);
         void ensureFastCache() const;
@@ -1047,7 +1058,8 @@ namespace Coordinator
         std::optional<MilliFunds> computeSideOpenSiteValue(
             const ReplyPassEvaluation & eval,
             const PostReplyBoardState & state,
-            bool forEnemy) const;
+            bool forEnemy,
+            MilliFunds * serviceSpendOut = nullptr) const;
         MilliFunds computeProductionOpenSiteValue(const ReplyPassEvaluation & eval,
                                                   std::span<const int> deterredShooters = {}) const;
 

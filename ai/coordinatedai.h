@@ -20,9 +20,9 @@
 #include "ai/coordinator/propertyeconomics.h"
 #include "ai/coordinator/propertystockbuilder.h"
 #include "ai/coordinator/unifiedproduction.h"
+#include "ai/coordinator/unifiedteamvalue.h"
 
 #ifdef COW_CREEDFISH_COACH
-#include "ai/coordinator/unifiedteamvalue.h"
 class GameMenue;
 #endif
 
@@ -100,6 +100,7 @@ public slots:
 private:
     static constexpr qint32 UNBUILT_DAY = -1;
     static constexpr qint32 COORDINATED_STEALTH_MEMORY_VERSION = 11;
+    static constexpr qint32 COORDINATED_STEALTH_COLLISION_VERSION = 12;
     static constexpr qint32 COORDINATED_SERIALIZE_VERSION = 12;
     static constexpr qint32 DEFAULT_STEALTH_DAILY_FUEL = 1;
 
@@ -146,6 +147,17 @@ private:
     bool tryPostPlanSpecialActions();
     bool tryExecuteUnifiedBuildingActions(bool allowFriendlySplash);
     bool tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash);
+    struct CounterfactualCoPlanSnapshot;
+    class ScopedCoBoardingStateGuard;
+    struct CounterfactualCoEval
+    {
+        bool valid{false};
+        std::tuple<Coordinator::TerminalClass, int, int, Coordinator::MilliFunds> worstHqRank{};
+        Coordinator::MilliFunds combinedEconomicValue{0};
+    };
+    CounterfactualCoEval evaluateCounterfactualCoBoarding(
+        CO* pCo, Unit* pCandidateUnit, qint32 boardFunds, std::int64_t probeWorkBudget,
+        CounterfactualCoPlanSnapshot* baselinePlanOut = nullptr);
     bool tryExecuteUnifiedCoBoarding();
     bool tryExecuteUnifiedUnitSpecialActions();
     std::int64_t & ensureTurnWorkPool(bool * freshlySeededOut = nullptr);
@@ -243,11 +255,9 @@ private:
     std::int64_t m_factLayersNanos{0};
     std::int64_t m_propertyStockBuildNanos{0};
     std::int64_t m_coPowerCheckNanos{0};
-#ifdef COW_CREEDFISH_COACH
     bool m_coachQuietMode{false};
     Coordinator::UnifiedTeamScore m_lastCoachBaselineScore;
     Coordinator::UnifiedTeamScore m_lastCoachSelectedScore;
-#endif
 };
 
 #endif // COORDINATEDAI_H

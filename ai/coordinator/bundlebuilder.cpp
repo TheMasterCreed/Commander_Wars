@@ -1179,7 +1179,7 @@ namespace
                     .targetBestShotAfter = 0,
                     .targetRealHp = static_cast<double>(targetRawHp) / Coordinator::TERRAIN_HP_PER_STEP,
                     .targetAmmo = {-1, -1},
-                    .isolated = Coordinator::OwnFireReport{envReport.x(), -1.0, static_cast<int>(envReport.y()), -1},
+                    .isolated = Coordinator::OwnFireReport{envReport.x(), Coordinator::UNSET_REAL_HP, static_cast<int>(envReport.y()), -1},
                     .reservesTerrainHp = true,
                 };
                 Coordinator::CandidateBundle candidate = makeCandidate(actor, option, actor.hpSteps, VictimOverride{});

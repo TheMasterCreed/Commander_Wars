@@ -12,6 +12,7 @@ namespace Coordinator
     constexpr std::int32_t TERRAIN_TARGET_ID_BASE = 100'000'000;
     constexpr std::int32_t TERRAIN_TARGET_STRIDE = 10'000;
     constexpr std::int32_t TERRAIN_HP_PER_STEP = 10;
+    inline constexpr double UNSET_REAL_HP = -1.0;
     constexpr char SILO_ROCKET_BUILDING_ID[] = "SILO_ROCKET";
 
     struct TilePoint

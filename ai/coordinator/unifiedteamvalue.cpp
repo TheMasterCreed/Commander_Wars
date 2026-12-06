@@ -987,7 +987,8 @@ namespace Coordinator
                 terminal = TerminalClass::Unresolved;
 
             profile.next(Profile::Phase::Factory);
-            const auto ourOpenSites = self.computeSideOpenSiteValue(eval, state, false);
+            MilliFunds ownServices = 0;
+            const auto ourOpenSites = self.computeSideOpenSiteValue(eval, state, false, &ownServices);
             if (!ourOpenSites)
                 return {};
             const auto enemyOpenSites = self.computeSideOpenSiteValue(eval, state, true);
@@ -1026,6 +1027,8 @@ namespace Coordinator
             score.postReplyStock = postStock - enemyStratRisk;
             score.forwardCoverage = fwdCov;
             score.factoryValue = openSites;
+            score.ownFactoryValue = *ourOpenSites;
+            score.ownServiceSpend = ownServices;
             score.transportValue = *transportVal;
             // WAVE1-TEST-SHIM: telemetry mirrors for test visibility without altering worstEconomicValue.
             score.enemyDenial = enemyDenialTelemetry;
@@ -2114,7 +2117,7 @@ namespace Coordinator
                     return master.m_local.ownFire(a, from, b, actorHp, targetHp, targetAmmo);
                 m_workerNeedsMainThread = true;
                 OwnFireReport abortReport{};
-                abortReport.damage = -1.0;
+                abortReport.damage = UNSET_REAL_HP;
                 return abortReport;
             };
         }
