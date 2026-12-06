@@ -705,6 +705,7 @@ namespace Coordinator
             std::ptrdiff_t usedCapperFerrySeat{-1};
             bool usedBoughtCapperTransport{false};
             std::optional<ProductionFerryBoarding> ferryBoarding;
+            MilliFunds residualScreenGain{0};
             bool usedResidualScreen{false};
             double coveredReliefShare{1.0};
             int transportCapperSeats{};

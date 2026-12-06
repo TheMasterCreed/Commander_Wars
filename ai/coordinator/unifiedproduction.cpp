@@ -2138,6 +2138,9 @@ namespace Coordinator
             if (prop.income > 0 && claims[p] > 0 && claims[p] <= wave)
                 inc += prop.income;
         }
+        if (m_fast && m_fast->relaxPaidFerryPassengerCollisions && wave >= 0 &&
+            static_cast<std::size_t>(wave) < m_fast->paidFerryRelaxedExtraIncomeByWave.size())
+            inc += m_fast->paidFerryRelaxedExtraIncomeByWave[static_cast<std::size_t>(wave)];
         return inc;
     }
 

@@ -503,11 +503,60 @@ namespace Coordinator
             const FerryCaptureVisitor & visit;
             bool visitAlternatives;
             bool expandFootprints;
+            bool compactHullOffers;
+            bool lastRiderFast;
+            MilliFunds minRequiredGain;
             std::span<const ProductionFerryCaptureStop> required;
             const ProductionFerryWork * work;
             std::span<const ProductionFerryBoarding> committed;
             std::vector<std::uint8_t> acquiredService;
+            using StaticApproachKey = std::tuple<std::size_t, std::size_t, std::int32_t>;
+            using StaticApproachCache = std::map<StaticApproachKey, std::optional<std::vector<TilePoint>>>;
+            StaticApproachCache * staticApproaches{nullptr};
         };
+
+        bool lookupStaticFerryApproach(
+            const ProductionModelInput & input, const ProductionUnitTemplate & tmpl,
+            TilePoint from, TilePoint to, std::int32_t startMoveTurn, std::int32_t firstArrival,
+            bool exactClearance, const ProductionFerryWork * work,
+            FerryChainCtx::StaticApproachCache & cache,
+            std::vector<ProductionFerryMovementStop> & outApproach)
+        {
+            outApproach.clear();
+            const std::int32_t steps = firstArrival - startMoveTurn;
+            if (steps <= 0)
+                return true;
+            const auto w = static_cast<std::size_t>(input.width);
+            const auto fromCell = static_cast<std::size_t>(from.y) * w + static_cast<std::size_t>(from.x);
+            const auto toCell = static_cast<std::size_t>(to.y) * w + static_cast<std::size_t>(to.x);
+            const FerryChainCtx::StaticApproachKey key{fromCell, toCell, exactClearance ? steps : -steps};
+            auto it = cache.find(key);
+            if (it == cache.end())
+            {
+                std::array<std::int32_t, 1> arrFuel{};
+                std::array<std::vector<ProductionFerryMovementStop>, 1> arrStops{};
+                const PaidFerryArrivalWitnesses wit{arrStops, std::nullopt, exactClearance};
+                const auto clearOpt = exactClearance ? std::optional<std::int32_t>(startMoveTurn) : std::nullopt;
+                if (!paidFerryPassengerFuelAtArrivals(input, tmpl, from, startMoveTurn, false, 0, to, firstArrival,
+                        arrFuel, work, clearOpt, {}, {}, true, nullptr, wit))
+                    return false;
+                std::optional<std::vector<TilePoint>> tiles;
+                if (arrFuel[0] >= 0)
+                {
+                    tiles.emplace();
+                    tiles->reserve(arrStops[0].size());
+                    for (const auto & stop : arrStops[0])
+                        tiles->push_back(stop.tile);
+                }
+                it = cache.emplace(key, std::move(tiles)).first;
+            }
+            if (!it->second.has_value())
+                return false;
+            outApproach.reserve(it->second->size());
+            for (std::size_t i = 0; i < it->second->size(); ++i)
+                outApproach.push_back({(*it->second)[i], startMoveTurn + static_cast<std::int32_t>(i)});
+            return true;
+        }
 
         MilliFunds ferryGainAt(const FerryChainCtx & ctx, std::size_t pi, std::int32_t t)
         {
@@ -566,11 +615,33 @@ namespace Coordinator
         {
             if (firstArrival >= deadline)
                 return true;
+            const bool compactEmpty = ctx.compactHullOffers && !departureFuel && ctx.committed.empty();
+            const bool lastRiderUnblocked = ctx.lastRiderFast && !departureFuel && !clearanceLimit &&
+                !paidFerryRouteCanMeetBookings(ctx.model, ctx.tmpl, from, firstMove, ctx.horizon, ctx.committed, ctx.work);
+            if (compactEmpty || lastRiderUnblocked)
+                deadline = std::min(deadline, firstArrival + 1);
+            if (firstArrival >= deadline)
+                return true;
+            if (isBought && !departureFuel && !clearanceLimit && ctx.required.empty() &&
+                deadline == firstArrival + 1 && (compactEmpty || lastRiderUnblocked) &&
+                ctx.staticApproaches != nullptr)
+            {
+                std::vector<ProductionFerryMovementStop> approach;
+                if (firstArrival > firstMove)
+                {
+                    if (!lookupStaticFerryApproach(ctx.input, ctx.tmpl, from, to, firstMove, firstArrival,
+                            compactEmpty, ctx.work, *ctx.staticApproaches, approach))
+                        return ctx.work == nullptr || !ctx.work->exhausted;
+                }
+                const auto release = ferryReleaseFromApproach(from, firstMove, approach);
+                return visit(firstArrival, release, 0, approach);
+            }
             const bool replayMovement = departureFuel.has_value() || (isBought &&
                 (deadline > earliestArrival + 1 || deadline > firstMove + 1 ||
                  paidFerryRouteCanMeetBookings(ctx.model, ctx.tmpl, from, firstMove, deadline, ctx.committed, ctx.work)));
+            const bool skipReleaseLoop = compactEmpty || (ctx.lastRiderFast && !departureFuel && !clearanceLimit);
             auto earliestClear = firstMove;
-            auto latestClear = replayMovement ? deadline - 1 : firstMove;
+            auto latestClear = (replayMovement && !skipReleaseLoop) ? (deadline - 1) : firstMove;
             if (clearanceLimit)
                 latestClear = std::min(latestClear, *clearanceLimit);
             if (!ctx.required.empty())
@@ -615,9 +686,11 @@ namespace Coordinator
                 const auto witnesses = isBought && replayMovement ?
                     PaidFerryArrivalWitnesses{std::span(approaches).subspan(first - firstArrival), requiredApproach, true} :
                     PaidFerryArrivalWitnesses{};
+                const auto clearOpt = (ctx.lastRiderFast && !departureFuel && !clearanceLimit)
+                    ? std::optional<std::int32_t>{} : std::optional<std::int32_t>(clear);
                 if (replayMovement && !paidFerryPassengerFuelAtArrivals(ctx.input, ctx.tmpl, from, firstMove, false,
                         departureFuel.value_or(0), to, first, std::span(fuelAtArrival).subspan(first - firstArrival), ctx.work,
-                        clear, ctx.acquiredService, ctx.committed, !departureFuel, &prefix, witnesses))
+                        clearOpt, ctx.acquiredService, ctx.committed, !departureFuel, &prefix, witnesses))
                     return false;
                 for (auto arrive = first; arrive < deadline; ++arrive)
                 {
@@ -646,6 +719,9 @@ namespace Coordinator
                             {ctx.input, ctx.tmpl, from, firstMove, false, departureFuel.value_or(0), to, arrive,
                              ctx.work, clear, ctx.acquiredService, ctx.committed, !departureFuel}, approach, priceFootprint))
                         return false;
+                    if (ctx.lastRiderFast && !departureFuel &&
+                        !ferryPassengerOccupiesTile(ctx.input, ctx.committed, to, arrive, ctx.horizon - 1, ctx.work))
+                        break;
                 }
             }
             return ctx.work == nullptr || !ctx.work->exhausted;
@@ -683,7 +759,11 @@ namespace Coordinator
                 if (!ctx.visit(ctx.captures, nextG))
                     return false;
                 ctx.fVis[st.ri] = 1;
-                if (ctx.visitAlternatives || !ctx.required.empty() || nextG + ferryTailUpperBound(ctx, st.freeT) > ctx.bestFerryGain)
+                const bool chainCanContinue = !ctx.required.empty() ||
+                    (ctx.visitAlternatives
+                        ? (ctx.minRequiredGain <= 0 || nextG + ferryTailUpperBound(ctx, st.freeT) >= ctx.minRequiredGain)
+                        : (nextG + ferryTailUpperBound(ctx, st.freeT) > ctx.bestFerryGain));
+                if (chainCanContinue)
                 {
                     const auto & property = ctx.input.properties[st.pi];
                     const auto cell = static_cast<std::size_t>(property.tile.y) * ctx.input.width + property.tile.x;
@@ -807,6 +887,78 @@ namespace Coordinator
                             b.firstProperty, b.arrivalTurn, b.vacateStop, b.unloadOpening);
         }
 
+        MilliFunds optimisticSinglePropChainUpperBound(
+            const UnifiedProductionModel & model,
+            std::size_t startPi,
+            std::int32_t startArrive,
+            std::int32_t horizon,
+            std::int32_t capTurns,
+            std::span<const double> coverage,
+            std::span<const std::int32_t> origClaims,
+            std::span<const MilliFunds> ferryBaseVal,
+            bool hasP2p,
+            int gridId)
+        {
+            const auto & input = Access::input(model);
+            const auto & pr0 = input.properties[startPi];
+            const std::int32_t startOwn = pr0.singleTurnStepActivate ? startArrive : (startArrive + capTurns);
+            if (startOwn >= horizon || startOwn >= origClaims[startPi])
+                return 0;
+            const MilliFunds val0 = rolePropertyStreamValue(
+                model, startPi, startOwn, !Access::isPropHqBlocked(model, startPi, coverage));
+            const MilliFunds startGain = val0 > ferryBaseVal[startPi] ? (val0 - ferryBaseVal[startPi]) : 0;
+            if (startGain <= 0 || !hasP2p)
+                return startGain;
+            const auto & p2p = Access::fast(model).sc->propToPropByGrid[static_cast<std::size_t>(gridId)];
+            const std::int32_t startFree = pr0.singleTurnStepActivate ? (startArrive + 1) : startOwn;
+            std::vector<std::size_t> reach;
+            bool anySingle = false;
+            for (std::size_t pi = 0; pi < ferryBaseVal.size(); ++pi)
+            {
+                if (pi == startPi)
+                    continue;
+                const auto & facts = input.properties[pi];
+                if (facts.blocked || (facts.owner == OwnerSign::Ours && !facts.singleTurnStepActivate))
+                    continue;
+                if (Access::isPropGuardedUncovered(model, pi, coverage))
+                    continue;
+                if (p2p[startPi][pi] < std::numeric_limits<std::int32_t>::max())
+                {
+                    reach.push_back(pi);
+                    if (facts.singleTurnStepActivate)
+                        anySingle = true;
+                }
+            }
+            if (reach.empty())
+                return startGain;
+            const std::int32_t minStep = anySingle ? 1 : capTurns;
+            const std::int32_t firstNext = startFree + (anySingle ? 0 : minStep);
+            if (firstNext >= horizon)
+                return startGain;
+            const std::int32_t remSteps = (horizon - 1 - startFree) / minStep + (anySingle ? 1 : 0);
+            MilliFunds tail = 0;
+            for (std::int32_t k = 1; k <= remSteps; ++k)
+            {
+                const std::int32_t tk = firstNext + (k - 1) * minStep;
+                if (tk >= horizon)
+                    break;
+                MilliFunds maxK = 0;
+                for (const std::size_t pi : reach)
+                {
+                    if (tk >= origClaims[pi])
+                        continue;
+                    const MilliFunds av = rolePropertyStreamValue(
+                        model, pi, tk, !Access::isPropHqBlocked(model, pi, coverage));
+                    if (av > ferryBaseVal[pi])
+                        maxK = std::max(maxK, av - ferryBaseVal[pi]);
+                }
+                if (maxK <= 0)
+                    break;
+                tail += maxK;
+            }
+            return startGain + tail;
+        }
+
         void evaluateCapperBoardingLegs(const UnifiedProductionModel & model,
                                         const ProductionUnitTemplate & tmpl, TilePoint capperOrigin,
                                         std::int32_t spawnTurn, std::int32_t horizon, std::int32_t capTurns,
@@ -830,10 +982,30 @@ namespace Coordinator
             const auto & fast = Access::fast(model);
             const auto & sc = *fast.sc;
             const bool finiteRider = isBought && !paidFerryPassengerFuelIsAmple(tmpl, horizon);
+            const bool allowFast = !input.disableSearchBounds;
+            const bool compactOffers = enumerate != nullptr && enumerate->compactHullOffers;
+            const bool soloQuoteFast = allowFast && enumerate == nullptr && requiredBoarding == nullptr && !finiteRider;
+            const bool lastRiderFast = (allowFast && enumerate != nullptr && !enumerate->expandFootprints && !compactOffers && !finiteRider) || soloQuoteFast;
+            const MilliFunds minReqGain = enumerate != nullptr ? enumerate->minRequiredGain : 0;
+            const PaidFerryLegFilter * const legFilter = enumerate != nullptr ? enumerate->legFilter : nullptr;
+            constexpr int FERRY_START_KEY_PROP_SHIFT = 32;
             PaidFerryVacateCache vacateCache;
+            FerryChainCtx::StaticApproachCache staticApproaches;
             std::unordered_set<ProductionFerryBoarding, FerryBookingHash> visitedBookings;
             using ClaimSchedule = std::vector<std::pair<std::size_t, std::int32_t>>;
             std::set<std::pair<MilliFunds, ClaimSchedule>> visitedClaimSchedules;
+            std::unordered_set<std::uint64_t> visitedLastRiderStarts;
+            std::vector<std::int32_t> bestUnblockedArrive(
+                lastRiderFast ? ferryBaseVal.size() : 0, UNIFIED_PROD_UNREACHABLE_TURNS);
+            using HullItineraryKey = std::tuple<
+                std::ptrdiff_t, int, int, int, int, int, int, std::int32_t, std::int32_t, int, int>;
+            struct BestItineraryOffer
+            {
+                MilliFunds gain{0};
+                ProductionFerryBoarding boarding;
+                ClaimSchedule schedule;
+            };
+            std::map<HullItineraryKey, BestItineraryOffer> bestByItinerary;
             std::map<std::size_t, std::int32_t> firstCaptureDeadlines;
             const auto firstUsefulCaptureDeadline = [&](std::size_t prop) {
                 const auto lookup = 1 + static_cast<std::int64_t>(std::bit_width(firstCaptureDeadlines.size()));
@@ -874,14 +1046,24 @@ namespace Coordinator
                                           std::span<const ProductionFerryMovementStop> approach = {}) -> bool {
                 if (!canClaim(startPi))
                     return work == nullptr || !work->exhausted;
+                const auto & pr0 = input.properties[startPi];
+                const bool releaseCaptureLanding = boarding && boarding->landing == pr0.tile &&
+                    boarding->landingReleaseTurn < horizon;
+                const bool endsAfterVacating = boarding && boarding->vacateStop != INVALID_TILE;
                 if (boarding)
                 {
                     boarding->firstProperty = startPi;
                     boarding->arrivalTurn = arriveT;
                     if (requiredBoarding != nullptr && !sameFerryBookingSchedule(*boarding, *requiredBoarding))
                         return work == nullptr || !work->exhausted;
+                    if (lastRiderFast && requiredBoarding == nullptr && !releaseCaptureLanding && !endsAfterVacating)
+                    {
+                        const auto startKey = (static_cast<std::uint64_t>(startPi) << FERRY_START_KEY_PROP_SHIFT) |
+                            static_cast<std::uint64_t>(static_cast<std::uint32_t>(arriveT));
+                        if (!visitedLastRiderStarts.insert(startKey).second)
+                            return work == nullptr || !work->exhausted;
+                    }
                 }
-                const auto & pr0 = input.properties[startPi];
                 if (pr0.owner == OwnerSign::Neutral && pr0.enemyCapperTurn < UNIFIED_PROD_UNREACHABLE_TURNS &&
                     (pr0.singleTurnStepActivate ? (pr0.enemyCapperTurn <= arriveT)
                                                 : (pr0.enemyCapperTurn + 1 < arriveT)))
@@ -908,11 +1090,18 @@ namespace Coordinator
                 const MilliFunds startGain = std::max<MilliFunds>(0, startVal - ferryBaseVal[startPi]);
                 if (startGain <= 0)
                     return work == nullptr || !work->exhausted;
-                const bool releaseCaptureLanding = boarding && boarding->landing == pr0.tile &&
-                    boarding->landingReleaseTurn < horizon;
-                const bool endsAfterVacating = boarding && boarding->vacateStop != INVALID_TILE;
                 const auto required = requiredBoarding == nullptr ? std::span<const ProductionFerryCaptureStop>{} :
                     std::span<const ProductionFerryCaptureStop>(requiredBoarding->captures);
+                BestItineraryOffer * bestItPtr = nullptr;
+                if (compactOffers && boarding)
+                {
+                    const HullItineraryKey hKey{
+                        boarding->hull, boarding->embark.x, boarding->embark.y,
+                        boarding->dock.x, boarding->dock.y, boarding->landing.x, boarding->landing.y,
+                        boarding->boardTurn, boarding->unloadTurn,
+                        boarding->unloadOpening.x, boarding->unloadOpening.y};
+                    bestItPtr = &bestByItinerary[hKey];
+                }
                 const FerryCaptureVisitor visitChain = [&](std::span<const ProductionFerryCaptureStop> captures, MilliFunds gain) {
                     if (!required.empty() && !std::ranges::equal(required, captures))
                         return true;
@@ -926,6 +1115,29 @@ namespace Coordinator
                     }
                     if (enumerate != nullptr)
                     {
+                        if (gain < minReqGain)
+                            return true;
+                        if (compactOffers && bestItPtr != nullptr)
+                        {
+                            if (gain < bestItPtr->gain)
+                                return true;
+                            ClaimSchedule schedule;
+                            schedule.reserve(captures.size());
+                            for (const auto & stop : captures)
+                                schedule.emplace_back(stop.property, stop.completionTurn);
+                            if (gain == bestItPtr->gain && !bestItPtr->schedule.empty() && !(schedule < bestItPtr->schedule))
+                                return true;
+                            if (!work->charge(2 * ferryCaptureJournalSize(captures)))
+                                return false;
+                            auto candidate = *boarding;
+                            candidate.captures.assign(captures.begin(), captures.end());
+                            if (captures.size() > 1 && candidate.landing == pr0.tile)
+                                candidate.landingReleaseTurn = captures.front().releaseTurn;
+                            bestItPtr->gain = gain;
+                            bestItPtr->boarding = std::move(candidate);
+                            bestItPtr->schedule = std::move(schedule);
+                            return true;
+                        }
                         if (!enumerate->expandFootprints)
                         {
                             // With no other paid rider, only the ordered payment dates,
@@ -977,11 +1189,14 @@ namespace Coordinator
                     return false;
                 if (!hasP2p || endsAfterVacating || required.size() == 1)
                     return true;
+                const bool emitAlternatives = enumerate != nullptr && !compactOffers;
+                MilliFunds & chainBestGain = bestItPtr != nullptr ? bestItPtr->gain : bestFerryGain;
                 const auto & p2p = sc.propToPropByGrid[static_cast<std::size_t>(tmpl.gridId)];
                 FerryChainCtx fCtx{
                     model, input, tmpl, spawnTurn, horizon, capTurns, coverage, origClaims, ferryBaseVal,
-                    p2p, {}, {}, {start}, capTurns, false, bestFerryGain, visitChain, enumerate != nullptr,
-                    enumerate != nullptr && enumerate->expandFootprints, required, work, committed, {}};
+                    p2p, {}, {}, {start}, capTurns, false, chainBestGain, visitChain, emitAlternatives,
+                    enumerate != nullptr && enumerate->expandFootprints, compactOffers, lastRiderFast, minReqGain,
+                    required, work, committed, {}, &staticApproaches};
                 if (departureFuel && !tmpl.dawnFuelServiceByCell.empty())
                 {
                     if (work != nullptr && !work->charge(static_cast<std::int64_t>(tmpl.dawnFuelServiceByCell.size())))
@@ -1008,7 +1223,12 @@ namespace Coordinator
                 }
                 fCtx.minFStep = fCtx.anyFerrySingleTurn ? 1 : capTurns;
                 fCtx.fVis.assign(fCtx.reachProps.size(), 0);
-                if (enumerate != nullptr || !required.empty() || startGain + ferryTailUpperBound(fCtx, startFreeT) > bestFerryGain)
+                const MilliFunds tailUb = ferryTailUpperBound(fCtx, startFreeT);
+                const bool startCanChain = !required.empty() ||
+                    (emitAlternatives
+                        ? (minReqGain <= 0 || startGain + tailUb >= minReqGain)
+                        : (startGain + tailUb > chainBestGain && (minReqGain <= 0 || startGain + tailUb >= minReqGain)));
+                if (startCanChain)
                 {
                     const auto clearance = releaseCaptureLanding ?
                         std::optional<std::int32_t>(boarding->landingReleaseTurn - 1) : std::nullopt;
@@ -1038,6 +1258,8 @@ namespace Coordinator
                 if (requiredBoarding != nullptr &&
                     (requiredBoarding->hull != hull || requiredBoarding->firstProperty != prop))
                     continue;
+                if (legFilter != nullptr && legFilter->hull != hull)
+                    continue;
                 int freeSeats = 0;
                 for (int seat = 0; seat < leg.slotCount; ++seat)
                     freeSeats += !capperFerrySeatState.test(static_cast<std::size_t>(leg.slotStart + seat));
@@ -1050,6 +1272,16 @@ namespace Coordinator
                     continue;
                 const auto captureBefore = firstUsefulCaptureDeadline(prop);
                 if (completionLowerBound >= captureBefore)
+                    continue;
+                if (minReqGain > 0 &&
+                    optimisticSinglePropChainUpperBound(
+                        model, prop, optimisticArrival, horizon, capTurns, coverage, origClaims, ferryBaseVal,
+                        hasP2p, tmpl.gridId) < minReqGain)
+                    continue;
+                if (soloQuoteFast && bestFerryGain > 0 &&
+                    optimisticSinglePropChainUpperBound(
+                        model, prop, optimisticArrival, horizon, capTurns, coverage, origClaims, ferryBaseVal,
+                        hasP2p, tmpl.gridId) <= bestFerryGain)
                     continue;
                 const auto & capperGrid = input.grids[static_cast<std::size_t>(tmpl.gridId)];
                 const auto & vesselGrid = input.grids[static_cast<std::size_t>(vessel.gridId)];
@@ -1087,10 +1319,12 @@ namespace Coordinator
                 // Embark alternatives can reach the same witnessed unload state.
                 // Jobs that observe the hull schedule must keep all histories.
                 const bool mergeUnloadStates = requiredBoarding == nullptr &&
-                    (enumerate == nullptr || !enumerate->expandFootprints);
+                    (enumerate == nullptr || (!enumerate->expandFootprints && !compactOffers));
                 using UnloadPhase = std::tuple<std::size_t, std::size_t, bool, std::int32_t>;
                 std::map<UnloadPhase, std::int32_t> pricedUnloadFuel;
                 const auto quoteRoute = [&](TilePoint embark, TilePoint dock, std::optional<std::int32_t> sailHint = std::nullopt) {
+                    if (legFilter != nullptr && (embark != legFilter->embark || dock != legFilter->dock))
+                        return;
                     if (!allowedStop(embark, vessel.canLoadAtCell) || !allowedStop(dock, vessel.canUnloadAtCell))
                         return;
                     const auto walkToBoard = Access::exactPaidFerryMoveTurns(model, tmpl, capperOrigin, cellOf(embark), work);
@@ -1107,6 +1341,7 @@ namespace Coordinator
                         const StepVector step = entryStep(direction);
                         const TilePoint landing{dock.x + step.dx, dock.y + step.dy};
                         if ((requiredBoarding != nullptr && requiredBoarding->landing != landing) ||
+                            (legFilter != nullptr && legFilter->landing != landing) ||
                             capperGrid.cost(landing.x, landing.y, direction) <= 0 || immobileOccupant(landing))
                             continue;
                         const auto target = input.properties[prop].tile;
@@ -1131,6 +1366,10 @@ namespace Coordinator
                                 return;
                             }
                             const ProductionFerryVisitor visit = [&](ProductionFerryBoarding ride) {
+                                if (legFilter != nullptr &&
+                                    ((legFilter->boardTurn != PaidFerryLegFilter::INVALID_TURN && ride.boardTurn != legFilter->boardTurn) ||
+                                     (legFilter->unloadTurn != PaidFerryLegFilter::INVALID_TURN && ride.unloadTurn != legFilter->unloadTurn)))
+                                    return true;
                                 ride.firstProperty = prop;
                                 const auto firstArrival = ride.unloadTurn + landToTarget;
                                 const auto unloadFuel = finiteRider || departBeforeBoarding
@@ -1158,11 +1397,69 @@ namespace Coordinator
                                     ride.arrivalTurn = firstArrival;
                                     return priceLanding(prop, firstArrival, -1, ride);
                                 }
+                                const bool compactFastPath = compactOffers && !finiteRider && committed.empty();
+                                const bool singlePassNoVacate = compactFastPath || lastRiderFast;
                                 const auto arrivalMin = requiredBoarding == nullptr ? firstArrival :
                                     std::max(firstArrival, requiredBoarding->arrivalTurn);
-                                const auto quoteEnd = std::min(captureBefore - capture, datedMovement ? horizon : firstArrival + 1);
+                                const auto quoteEnd = std::min(captureBefore - capture,
+                                    (datedMovement && !compactFastPath) ? horizon : firstArrival + 1);
                                 const auto arrivalEnd = requiredBoarding == nullptr ? quoteEnd :
                                     std::min(quoteEnd, requiredBoarding->arrivalTurn + 1);
+                                if (arrivalMin >= arrivalEnd)
+                                    return true;
+                                if (soloQuoteFast && bestFerryGain > 0 &&
+                                    optimisticSinglePropChainUpperBound(
+                                        model, prop, firstArrival, horizon, capTurns, coverage, origClaims,
+                                        ferryBaseVal, hasP2p, tmpl.gridId) <= bestFerryGain)
+                                    return false;
+                                if (lastRiderFast && requiredBoarding == nullptr &&
+                                    !paidFerryRouteCanMeetBookings(model, tmpl, landing,
+                                        ride.unloadTurn + !refreshedPassenger, horizon, committed, work))
+                                {
+                                    bestUnblockedArrive[prop] = std::min(bestUnblockedArrive[prop], firstArrival);
+                                    const auto fastKey = (static_cast<std::uint64_t>(prop) << FERRY_START_KEY_PROP_SHIFT) |
+                                        static_cast<std::uint64_t>(static_cast<std::uint32_t>(firstArrival));
+                                    if (visitedLastRiderStarts.contains(fastKey))
+                                        return false;
+                                    ride.arrivalTurn = firstArrival;
+                                    if (capturesOnLanding)
+                                    {
+                                        ride.landingReleaseTurn = horizon;
+                                        priceLanding(prop, firstArrival, -1, ride);
+                                        return false;
+                                    }
+                                    if (walk <= 1)
+                                    {
+                                        priceLanding(prop, firstArrival, -1, ride);
+                                        return false;
+                                    }
+                                    std::vector<ProductionFerryMovementStop> singleApproach;
+                                    if (lookupStaticFerryApproach(input, tmpl, landing, target,
+                                            ride.unloadTurn + !refreshedPassenger, firstArrival, false, work,
+                                            staticApproaches, singleApproach))
+                                    {
+                                        ride.landingReleaseTurn = ferryReleaseFromApproach(
+                                            landing, ride.unloadTurn + !refreshedPassenger, singleApproach);
+                                        priceLanding(prop, firstArrival, -1, ride, std::nullopt, singleApproach);
+                                    }
+                                    // Earliest feasible unload dominates all later unloads when no committed rider reaches this island.
+                                    return false;
+                                }
+                                if (compactFastPath && !capturesOnLanding && requiredBoarding == nullptr)
+                                {
+                                    std::vector<ProductionFerryMovementStop> compactApproach;
+                                    if (walk > 1)
+                                    {
+                                        if (!lookupStaticFerryApproach(input, tmpl, landing, target,
+                                                ride.unloadTurn + !refreshedPassenger, firstArrival, true, work,
+                                                staticApproaches, compactApproach))
+                                            return work == nullptr || !work->exhausted;
+                                    }
+                                    ride.arrivalTurn = firstArrival;
+                                    ride.landingReleaseTurn = ferryReleaseFromApproach(
+                                        landing, ride.unloadTurn + !refreshedPassenger, compactApproach);
+                                    return priceLanding(prop, firstArrival, -1, ride, std::nullopt, compactApproach);
+                                }
                                 const bool replayMovement = finiteRider || arrivalEnd > ride.unloadTurn + !refreshedPassenger + 1 ||
                                     paidFerryRouteCanMeetBookings(model, tmpl, landing, ride.unloadTurn + !refreshedPassenger,
                                         arrivalEnd, committed, work);
@@ -1178,8 +1475,8 @@ namespace Coordinator
                                     std::max(ride.landingReleaseTurn, requiredBoarding->landingReleaseTurn);
                                 if (requiredBoarding != nullptr)
                                     lastRelease = std::min(lastRelease, requiredBoarding->landingReleaseTurn);
-                                if (arrivalMin >= arrivalEnd)
-                                    return true;
+                                if (compactFastPath && !capturesOnLanding)
+                                    lastRelease = std::min(lastRelease, firstRelease);
                                 std::vector<std::int32_t> arrivalFuel(static_cast<std::size_t>(arrivalEnd - arrivalMin));
                                 std::vector<std::vector<ProductionFerryMovementStop>> approaches(arrivalFuel.size());
                                 const auto requiredApproach = requiredBoarding == nullptr || requiredBoarding->captures.empty() ?
@@ -1205,7 +1502,9 @@ namespace Coordinator
                                             if (!captured.captured)
                                                 return work == nullptr || !work->exhausted;
                                             const auto firstDeparture = arrive + (stepActivation ? 1 : capture);
-                                            for (auto release = std::max(firstRelease, firstDeparture + 1); release <= lastRelease; ++release)
+                                            const auto relStart = std::max(firstRelease, firstDeparture + 1);
+                                            const auto relBegin = (singlePassNoVacate && lastRelease >= relStart) ? lastRelease : relStart;
+                                            for (auto release = relBegin; release <= lastRelease; ++release)
                                             {
                                                 if (work != nullptr && !work->charge())
                                                     return false;
@@ -1219,7 +1518,8 @@ namespace Coordinator
                                                     if (!evaluateRide())
                                                         return false;
                                                 }
-                                                if (release < horizon && (requiredBoarding == nullptr || requiredBoarding->vacateStop != INVALID_TILE))
+                                                if (!singlePassNoVacate && release < horizon &&
+                                                    (requiredBoarding == nullptr || requiredBoarding->vacateStop != INVALID_TILE))
                                                 {
                                                     const bool visited = visitPaidFerryPassengerVacateStops(input, tmpl, landing,
                                                         firstDeparture, release - 1, captured.departure, !stepActivation, committed, work,
@@ -1242,21 +1542,49 @@ namespace Coordinator
                                                 !refreshedPassenger, unloadFuel, target, arrive, work, std::nullopt, {}, committed,
                                                 !finiteRider}, approach, priceFootprint))
                                             return false;
+                                        if (lastRiderFast &&
+                                            !ferryPassengerOccupiesTile(input, committed, target, arrive, horizon - 1, work))
+                                            break;
                                     }
                                     return work == nullptr || !work->exhausted;
                                 }
                                 PaidFerryArrivalPrefix prefix;
-                                for (auto release = firstRelease; release <= lastRelease; ++release)
+                                const bool singleFreeRelease = lastRiderFast && lastRelease >= arrivalEnd;
+                                if (singleFreeRelease && replayMovement && requiredBoarding == nullptr &&
+                                    !ferryPassengerOccupiesTile(input, committed, target, arrivalMin, horizon - 1, work))
+                                {
+                                    // Probe earliest arrival alone before scanning all later turns up to arrivalEnd.
+                                    std::array<std::int32_t, 1> firstFuel{};
+                                    std::array<std::vector<ProductionFerryMovementStop>, 1> firstApproach{};
+                                    const PaidFerryArrivalWitnesses firstWit{firstApproach, std::nullopt, true};
+                                    if (!paidFerryPassengerFuelAtArrivals(input, tmpl, landing, ride.unloadTurn,
+                                            !refreshedPassenger, unloadFuel, target, arrivalMin, firstFuel, work,
+                                            std::nullopt, {}, committed, !finiteRider, nullptr, firstWit))
+                                        return false;
+                                    if (firstFuel[0] >= 0)
+                                    {
+                                        ride.arrivalTurn = arrivalMin;
+                                        if (work != nullptr && !work->charge(static_cast<std::int64_t>(firstApproach[0].size())))
+                                            return false;
+                                        ride.landingReleaseTurn = ferryReleaseFromApproach(
+                                            landing, ride.unloadTurn + !refreshedPassenger, firstApproach[0]);
+                                        return priceLanding(prop, arrivalMin, -1, ride, std::nullopt, firstApproach[0]);
+                                    }
+                                }
+                                const auto relLoopEnd = singleFreeRelease ? firstRelease : lastRelease;
+                                for (auto release = firstRelease; release <= relLoopEnd; ++release)
                                 {
                                     const auto clearAfter = release - 1;
-                                    const auto first = std::max(arrivalMin, clearAfter);
+                                    const auto first = singleFreeRelease ? arrivalMin : std::max(arrivalMin, clearAfter);
                                     if (first >= arrivalEnd)
                                         continue;
                                     const auto arrivals = std::span(arrivalFuel).subspan(first - arrivalMin);
                                     const auto witnesses = PaidFerryArrivalWitnesses{std::span(approaches).subspan(first - arrivalMin),
                                         requiredApproach, true};
+                                    const auto clearOpt = singleFreeRelease
+                                        ? std::optional<std::int32_t>{} : std::optional<std::int32_t>(clearAfter);
                                     if (replayMovement && !paidFerryPassengerFuelAtArrivals(input, tmpl, landing, ride.unloadTurn,
-                                            !refreshedPassenger, unloadFuel, target, first, arrivals, work, clearAfter, {}, committed,
+                                            !refreshedPassenger, unloadFuel, target, first, arrivals, work, clearOpt, {}, committed,
                                             !finiteRider, &prefix, witnesses))
                                         return false;
                                     for (auto arrive = first; arrive < arrivalEnd; ++arrive)
@@ -1284,6 +1612,9 @@ namespace Coordinator
                                                 !refreshedPassenger, unloadFuel, target, arrive, work, clearAfter, {}, committed,
                                                 !finiteRider}, approach, priceFootprint))
                                             return false;
+                                        if (lastRiderFast &&
+                                            !ferryPassengerOccupiesTile(input, committed, target, arrive, horizon - 1, work))
+                                            break;
                                     }
                                 }
                                 return work == nullptr || !work->exhausted;
@@ -1299,6 +1630,11 @@ namespace Coordinator
                 };
                 if (enumerate != nullptr)
                 {
+                    if (legFilter != nullptr)
+                    {
+                        quoteRoute(legFilter->embark, legFilter->dock);
+                        continue;
+                    }
                     const auto & snapshot = fast.snap();
                     const auto stops = snapshot.paidFerryDocks.find(
                         std::tuple{static_cast<std::size_t>(leg.hullTemplate), tmpl.gridId, tmpl.movementPoints});
@@ -1322,8 +1658,15 @@ namespace Coordinator
                             if (firstSail + walk >= finishBefore)
                                 break;
                             const auto sail = Access::exactPaidFerryMoveTurns(model, vessel, embark, cellOf(dock), work);
-                            if (sail >= UNIFIED_PROD_UNREACHABLE_TURNS ||
-                                firstSail + std::max(1, sail) - 1 + walk >= finishBefore)
+                            const auto routeArrive = firstSail + std::max(1, sail) - 1 + walk;
+                            if (sail >= UNIFIED_PROD_UNREACHABLE_TURNS || routeArrive >= finishBefore)
+                                continue;
+                            if (lastRiderFast && routeArrive - canRefresh >= bestUnblockedArrive[prop])
+                                continue;
+                            if (minReqGain > 0 &&
+                                optimisticSinglePropChainUpperBound(
+                                    model, prop, routeArrive - canRefresh, horizon, capTurns, coverage, origClaims,
+                                    ferryBaseVal, hasP2p, tmpl.gridId) < minReqGain)
                                 continue;
                             quoteRoute(embark, dock, sail);
                         }
@@ -1333,6 +1676,24 @@ namespace Coordinator
                 {
                     for (const auto & [embark, dock] : routes)
                         quoteRoute(embark, dock);
+                }
+            }
+            if (compactOffers && enumerate != nullptr && !bestByItinerary.empty())
+            {
+                std::vector<const BestItineraryOffer *> ordered;
+                ordered.reserve(bestByItinerary.size());
+                for (const auto & [_, offer] : bestByItinerary)
+                {
+                    if (offer.gain >= minReqGain && !offer.boarding.captures.empty())
+                        ordered.push_back(&offer);
+                }
+                std::stable_sort(ordered.begin(), ordered.end(), [](const BestItineraryOffer * a, const BestItineraryOffer * b) {
+                    return a->gain > b->gain;
+                });
+                for (const BestItineraryOffer * offer : ordered)
+                {
+                    if (!enumerate->visit(offer->boarding, offer->gain))
+                        break;
                 }
             }
         }
@@ -1846,7 +2207,7 @@ namespace Coordinator
             auto * fast = const_cast<FastCache *>(&Access::fast(model));
             const bool profOn = fast != nullptr && fast->prof.enabled;
             FastCache::ScopedTimer capTimer(profOn, fast != nullptr ? &fast->prof.capNs : nullptr);
-            if (requiredBoarding != nullptr || fast == nullptr)
+            if (requiredBoarding != nullptr || fast == nullptr || fast->relaxPaidFerryPassengerCollisions)
             {
                 out.localClaims.assign(state.claimedTurns.begin(), state.claimedTurns.end());
                 out.gain = Access::evaluateCapperGain(
@@ -3441,10 +3802,13 @@ namespace Coordinator
                 }
             }
         }
-        out.screenGain = evaluateScreenGain(
-            siteIdx, tmplIdx, spawnTurn, state.directCapital, state.directVehicles,
-            state.indirectCount, state.screens.additionalBodies + state.screens.assignedVehicles,
-            state.coverage);
+        if (requiredBoarding == nullptr)
+        {
+            out.screenGain = evaluateScreenGain(
+                siteIdx, tmplIdx, spawnTurn, state.directCapital, state.directVehicles,
+                state.indirectCount, state.screens.additionalBodies + state.screens.assignedVehicles,
+                state.coverage);
+        }
         MilliFunds residualScreenGain = 0;
         if (out.capperGain > 0 && capComp.lastTile != INVALID_TILE && capComp.lastDoneTurn < m_input.horizonTurns)
         {
@@ -3453,13 +3817,20 @@ namespace Coordinator
                 state.directCapital, state.directVehicles, state.indirectCount,
                 state.screens.additionalBodies + state.screens.assignedVehicles, state.coverage);
             if (residualScreenGain > 0)
+            {
                 out.capperGain += residualScreenGain;
+                out.residualScreenGain = residualScreenGain;
+            }
         }
-        TransportComponentOut trComp = computeTransportScoreComponent(
-            *this, siteIdx, tmplIdx, spawnTurn, state, commitClaimsOut != nullptr);
-        out.transportGain = trComp.gain;
+        TransportComponentOut trComp;
+        if (requiredBoarding == nullptr)
+        {
+            trComp = computeTransportScoreComponent(
+                *this, siteIdx, tmplIdx, spawnTurn, state, commitClaimsOut != nullptr);
+            out.transportGain = trComp.gain;
+        }
         DynamicBitMask newlyRescuedMask;
-        if (tmpl.canResupplyUnits && !m_input.fuelEndangeredUnits.empty())
+        if (requiredBoarding == nullptr && tmpl.canResupplyUnits && !m_input.fuelEndangeredUnits.empty())
         {
             const DynamicBitMask emptyRescuedMask;
             const DynamicBitMask & rescuedMask = state.supportReservationMask ? *state.supportReservationMask : emptyRescuedMask;
@@ -3609,6 +3980,7 @@ namespace Coordinator
             out.usedCapperFerrySeat = -1;
             out.usedBoughtCapperTransport = false;
             out.ferryBoarding.reset();
+            out.residualScreenGain = 0;
             out.usedResidualScreen = false;
         }
         if (out.role != ProductionRole::Combat)
@@ -4159,6 +4531,7 @@ namespace Coordinator
         out.usedBoughtCombatTransport = false;
         out.usedCapperFerrySeat = -1;
         out.usedBoughtCapperTransport = false;
+        out.residualScreenGain = 0;
         out.usedResidualScreen = false;
         out.supportReservationMask.clear();
         out.absorbedE0StrikerMask.clear();
@@ -4229,6 +4602,7 @@ namespace Coordinator
         out.usedCapperFerrySeat = (out.role == ProductionRole::Capture) ? slot.capperUsedFerrySeat : -1;
         out.usedBoughtCapperTransport = (out.role == ProductionRole::Capture) && slot.capperUsedBoughtTransport;
         out.ferryBoarding = out.role == ProductionRole::Capture ? slot.capperFerryBoarding : std::nullopt;
+        out.residualScreenGain = (out.role == ProductionRole::Capture) ? std::max<MilliFunds>(0, slot.rawResidualScreen) : 0;
         out.usedResidualScreen = (out.role == ProductionRole::Capture) && (slot.rawResidualScreen > 0);
         if (!m_fast || !m_fast->skipClaimedCopy)
         {

@@ -490,9 +490,19 @@ namespace Coordinator
                 eInp, ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false));
             UnifiedProductionModel & eModel0 = *eModel0Ptr;
             eModel0.clearStoredWorkPointer();
+            std::int64_t * const sideWork = ownRoster.input.workLeft;
+            const std::int64_t sideBudget = sideWork != nullptr ? std::max<std::int64_t>(0, *sideWork) : 0;
+            const std::int64_t wave0Share = sideBudget / 2;
+            std::int64_t wave0Work = wave0Share;
             const ProductionPlan ePlan0 = enemyRoster.openWave0Tiles.empty()
                 ? ProductionPlan{.remainingFunds = eWave0Budget}
-                : eModel0.planBuilds(enemyRoster.openWave0Tiles, eWave0Budget, {}, ownRoster.input.workLeft);
+                : eModel0.planBuilds(enemyRoster.openWave0Tiles, eWave0Budget, {},
+                                     sideWork != nullptr ? &wave0Work : nullptr);
+            if (sideWork != nullptr)
+            {
+                const std::int64_t used0 = std::max<std::int64_t>(0, wave0Share - std::max<std::int64_t>(0, wave0Work));
+                *sideWork = std::max<std::int64_t>(0, *sideWork - used0);
+            }
             if (reusedEnemyModelOut != nullptr)
                 *reusedEnemyModelOut = eModel0Ptr;
             const bool enemyHasActivePower = ctx.playerHasActivePower(enemyPlayer);
@@ -559,12 +569,21 @@ namespace Coordinator
                         });
                     if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0 && !hasPendingClaimIncome)
                         break;
+                    const std::int32_t remWaves = std::max<std::int32_t>(1, (eRollH - 1) - tau);
+                    const std::int64_t curRem = sideWork != nullptr ? std::max<std::int64_t>(0, *sideWork) : 0;
+                    const std::int64_t tauShare = curRem / static_cast<std::int64_t>(remWaves);
+                    std::int64_t tauWork = tauShare;
                     curEInp.currentFunds = waveBudget;
-                    curEInp.workLeft = ownRoster.input.workLeft;
+                    curEInp.workLeft = sideWork != nullptr ? &tauWork : nullptr;
                     UnifiedProductionModel nextMdl = curModelPtr->cloneForNextWave(curEInp);
                     nextMdl.clearStoredWorkPointer();
                     const ProductionPlan tauPlan = nextMdl.planBuilds(
-                        enemyRoster.ownSiteTiles, waveBudget, {}, ownRoster.input.workLeft);
+                        enemyRoster.ownSiteTiles, waveBudget, {}, sideWork != nullptr ? &tauWork : nullptr);
+                    if (sideWork != nullptr)
+                    {
+                        const std::int64_t tauUsed = std::max<std::int64_t>(0, tauShare - std::max<std::int64_t>(0, tauWork));
+                        *sideWork = std::max<std::int64_t>(0, *sideWork - tauUsed);
+                    }
                     if (tau == 1)
                     {
                         ePlan1 = tauPlan;
@@ -889,17 +908,30 @@ namespace Coordinator
         std::map<std::pair<int, int>, MilliFunds> enemyBlockDenialByTile;
         std::shared_ptr<UnifiedProductionModel> reusedEnemyModel;
         const bool canReuseSingleEnemyModel = enemyOwnerIds.size() == 1 && input.computeEnemySiteSurpluses;
+        // Partition half of *workLeft deterministically across enemies so own prewarm/plan0 are never starved.
+        const std::int64_t enemyPool = std::max<std::int64_t>(0, *workLeft) / 2;
+        const std::size_t enemyCount = enemyOwnerIds.size();
+        std::size_t enemyOrd = 0;
         for (const int oid : enemyOwnerIds)
         {
+            const std::int64_t baseShare = enemyCount > 0 ? (enemyPool / static_cast<std::int64_t>(enemyCount)) : 0;
+            const std::int64_t remShare = enemyCount > 0 ? (enemyPool % static_cast<std::int64_t>(enemyCount)) : 0;
+            const std::int64_t enemyShare = baseShare + (static_cast<std::int64_t>(enemyOrd) < remShare ? 1 : 0);
+            ++enemyOrd;
             Player * pEnemy = (oid >= 0 && oid < map.getPlayerCount()) ? map.getPlayer(oid) : nullptr;
             if (pEnemy != nullptr)
             {
+                std::int64_t enemyWork = enemyShare;
+                ownRoster.input.workLeft = &enemyWork;
                 rolloutSingleEnemyAndProject(
                     ctx, ownRoster, *pEnemy, computeEnemyBlockDenial, ownFutureCombatCap,
                     ownProdSiteCnt, liveSiloSwingOwn, liveSiloSwingEnemy,
                     totalEnemyFutureCombatCap, totalEnemyProdSiteCnt, enemyBlockDenialByTile,
                     plS3Prep, plS3Em0, plS3Em1, plS3Blk, timer,
                     canReuseSingleEnemyModel ? &reusedEnemyModel : nullptr);
+                ownRoster.input.workLeft = workLeft;
+                const std::int64_t enemyUsed = std::max<std::int64_t>(0, enemyShare - std::max<std::int64_t>(0, enemyWork));
+                *workLeft = std::max<std::int64_t>(0, *workLeft - enemyUsed);
             }
         }
 

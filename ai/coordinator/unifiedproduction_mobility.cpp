@@ -1092,7 +1092,12 @@ namespace Coordinator
                 if (origin == tiles.end() || destination == tiles.end())
                     return false;
                 if (isForest)
-                    return origin->enter <= destination->enter && destination->enter < origin->leave;
+                {
+                    const bool hit = origin->enter <= destination->enter && destination->enter < origin->leave;
+                    if (hit && work != nullptr)
+                        work->noteCollision();
+                    return hit;
+                }
 
                 // An unload writes both the dock and the landing. Follow all
                 // predecessors when the dated action graph is not a forest.
@@ -1106,7 +1111,11 @@ namespace Coordinator
                     const auto cell = pending.back();
                     pending.pop_back();
                     if (cell == goal)
+                    {
+                        if (work != nullptr)
+                            work->noteCollision();
                         return true;
+                    }
                     if (reached[cell])
                         continue;
                     reached[cell] = 1;
@@ -1424,6 +1433,8 @@ namespace Coordinator
             std::int32_t firstTurn, std::int32_t lastTurn, const ProductionFerryWork * work,
             std::vector<FerryPassengerOccupation> & occupied, std::optional<std::ptrdiff_t> movingHull = std::nullopt)
         {
+            if (work != nullptr && work->relaxPassengerCollisions)
+                return true;
             if (!visitFerryPassengerOccupations(input, bookings, work, [&](const FerryPassengerOccupation & interval) {
                     if (interval.end > firstTurn && interval.begin <= lastTurn && grid.onGrid(interval.tile.x, interval.tile.y))
                         occupied.push_back(interval);
@@ -1458,7 +1469,7 @@ namespace Coordinator
             std::span<const ProductionFerryBoarding> bookings, std::int32_t first, std::int32_t last,
             const ProductionFerryWork * work, DatedFerryExchanges & exchanges)
         {
-            if (bookings.empty() || first > last)
+            if (bookings.empty() || first > last || (work != nullptr && work->relaxPassengerCollisions))
                 return true;
             const auto count = static_cast<std::size_t>(last - first + 1);
             const auto stopLookupCost = 1 + static_cast<std::int64_t>(std::bit_width(bookings.size()));
@@ -1751,6 +1762,11 @@ namespace Coordinator
                     if (journey.movingHull && turn == interval.end - 1 && turn > interval.begin &&
                         ferryExchangesOn(exchanges, turn - from.turn).hasDeparture(cell))
                         continue;
+                    if (after[cell] >= 0 || (arrivalFuel != nullptr && target == cell && *arrivalFuel >= 0))
+                    {
+                        if (work != nullptr)
+                            work->noteCollision();
+                    }
                     after[cell] = -1;
                     if (arrivalFuel != nullptr && target == cell)
                         *arrivalFuel = -1;
@@ -2177,7 +2193,7 @@ namespace Coordinator
         TilePoint from, std::int32_t firstMove, std::int32_t deadline,
         std::span<const ProductionFerryBoarding> bookings, const ProductionFerryWork * work)
     {
-        if (bookings.empty() || firstMove >= deadline)
+        if (bookings.empty() || firstMove >= deadline || (work != nullptr && work->relaxPassengerCollisions))
             return false;
         const auto & input = UnifiedProductionInternalAccess::input(model);
         const auto & grid = input.grids[rider.gridId];
@@ -2204,8 +2220,13 @@ namespace Coordinator
         std::span<const ProductionFerryBoarding> bookings, TilePoint landing, std::int32_t unload,
         std::int32_t release, const ProductionFerryWork * work)
     {
+        if (work != nullptr && work->relaxPassengerCollisions)
+            return release;
         const auto clipAt = [&](std::int32_t firstOccupied) {
-            release = std::min(release, std::max(unload, firstOccupied));
+            const std::int32_t clipped = std::min(release, std::max(unload, firstOccupied));
+            if (clipped < release && work != nullptr)
+                work->noteCollision();
+            release = clipped;
         };
         if (!visitFerryPassengerOccupations(input, bookings, work, [&](const FerryPassengerOccupation & occupied) {
                 if (occupied.tile == landing && occupied.end > unload)
@@ -2231,17 +2252,24 @@ namespace Coordinator
     bool ferryPassengerOccupiesTile(const ProductionModelInput & input, std::span<const ProductionFerryBoarding> bookings,
         TilePoint tile, std::int32_t begin, std::int32_t end, const ProductionFerryWork * work)
     {
-        if (end < begin)
+        if (end < begin || (work != nullptr && work->relaxPassengerCollisions))
             return false;
         if (!visitFerryPassengerOccupations(input, bookings, work, [&](const FerryPassengerOccupation & occupied) {
                 return occupied.tile != tile || occupied.begin > end || begin >= occupied.end;
             }))
+        {
+            if (work != nullptr && !work->exhausted)
+                work->noteCollision();
             return true;
+        }
         if (work != nullptr && !work->charge(static_cast<std::int64_t>(bookings.size())))
             return true;
-        return std::ranges::any_of(bookings, [&](const ProductionFerryBoarding & ride) {
+        const bool hitDock = std::ranges::any_of(bookings, [&](const ProductionFerryBoarding & ride) {
             return ride.dock == tile && begin <= ride.unloadTurn && ride.unloadTurn <= end;
         });
+        if (hitDock && work != nullptr)
+            work->noteCollision();
+        return hitDock;
     }
 
     namespace
@@ -2661,6 +2689,8 @@ namespace Coordinator
                 if (ride.dock == route.dock)
                     closeDay(unloadable, ride.unloadTurn);
             }
+            if (work != nullptr && work->relaxPassengerCollisions)
+                continue;
             const auto avoidOccupiedLanding = [&](std::int32_t from, std::int32_t until) {
                 const auto start = captureOnLanding ? 0 : std::max(0, from - landingHold + 1);
                 const auto end = std::min(unloadDeadline, until);

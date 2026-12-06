@@ -381,9 +381,15 @@ namespace Coordinator
                 : std::numeric_limits<int>::max();
             purchaseWindow.treasury = toMilliFunds(std::max<qint32>(0, pObserver->getFunds()));
             DamageOracle prodOracle(map);
+            // Reserve half of unifiedWork for repair-replacement prewarm and tactical search.
+            const std::int64_t prodModelShare = unifiedWork / 2;
+            std::int64_t prodModelWork = prodModelShare;
             prodModel = buildLiveUnifiedProductionModel(
                 map, *pObserver, knowledge, mobility, prodOracle, properties, field, true,
-                rememberedStealth, &unifiedWork);
+                rememberedStealth, &prodModelWork);
+            const std::int64_t prodModelUsed =
+                std::max<std::int64_t>(0, prodModelShare - std::max<std::int64_t>(0, prodModelWork));
+            unifiedWork = std::max<std::int64_t>(0, unifiedWork - prodModelUsed);
             if (prodModel && prodModel->valid())
             {
                 for (const auto & site : prodModel->input().sites)

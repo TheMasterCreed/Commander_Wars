@@ -777,6 +777,14 @@ namespace Coordinator
         std::int64_t & used;
         std::int64_t limit;
         mutable bool exhausted{false};
+        bool * collisionSink{nullptr};
+        bool relaxPassengerCollisions{false};
+
+        void noteCollision() const noexcept
+        {
+            if (collisionSink != nullptr)
+                *collisionSink = true;
+        }
 
         bool charge(std::int64_t cost = 1) const noexcept
         {
@@ -795,11 +803,27 @@ namespace Coordinator
 
     using ProductionFerryOfferVisitor = std::function<bool(const ProductionFerryBoarding &, MilliFunds)>;
 
+    struct PaidFerryLegFilter
+    {
+        static constexpr std::ptrdiff_t INVALID_HULL = -1;
+        static constexpr std::int32_t INVALID_TURN = -1;
+        std::ptrdiff_t hull{INVALID_HULL};
+        TilePoint embark{INVALID_TILE};
+        TilePoint dock{INVALID_TILE};
+        TilePoint landing{INVALID_TILE};
+        std::int32_t boardTurn{INVALID_TURN};
+        std::int32_t unloadTurn{INVALID_TURN};
+        bool operator==(const PaidFerryLegFilter &) const = default;
+    };
+
     struct ProductionFerryEnumeration
     {
         const ProductionFerryWork & work;
         const ProductionFerryOfferVisitor & visit;
         bool expandFootprints{true};
+        bool compactHullOffers{false};
+        MilliFunds minRequiredGain{0};
+        const PaidFerryLegFilter * legFilter{nullptr};
     };
 
     // Optimistic dates ignore occupied transit and competing bookings. Keep
@@ -1999,6 +2023,12 @@ namespace Coordinator
             std::vector<ProdInternal::LpSlopeSeg> carryAboveOrdMergedHull;
             std::vector<ProdInternal::LpSlopeSeg> allCarryMergedHull;
             std::vector<ProdInternal::LpSlopeSeg> allFutureHull;
+            std::vector<ProdInternal::LpSlopeSeg> tailWave1Hull;
+            std::vector<ProdInternal::LpSlopeSeg> tailJointHull;
+            std::vector<ProdInternal::LpSlopeSeg> tailAllFutureHull;
+            MilliFunds wave1BaseU{0};
+            MilliFunds jointBaseU{0};
+            MilliFunds allFutureBaseU{0};
             MilliFunds carryWaveSum{0};
             MilliFunds carrySynergyAndJumpAllowance{0};
             MilliFunds allCarryCumOrd{0};
@@ -2040,6 +2070,13 @@ namespace Coordinator
         const FastCache * masterTomorrowReadCache{nullptr};
         const FastCache * masterCarryReadCache{nullptr};
         const FastCache * masterExactPlanReadCache{nullptr};
+        mutable std::vector<ProdInternal::LpSlopeSeg> scratchCustomToday;
+        mutable std::vector<ProdInternal::LpSlopeSeg> scratchMergeTmp;
+        mutable std::vector<CarryoverLpSiteHullItem> scratchFilteredItems;
+        mutable std::vector<CarryoverLpSiteHullItem> scratchFilteredHull;
+        mutable bool * paidFerryCollisionSink{nullptr};
+        mutable bool relaxPaidFerryPassengerCollisions{false};
+        mutable std::span<const MilliFunds> paidFerryRelaxedExtraIncomeByWave;
         std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> workerTileForwardCost;
         std::unordered_map<TurnSteppedKey, std::vector<std::int32_t>, TurnSteppedKeyHash> workerTurnSteppedTurns;
         std::map<std::tuple<int, int, int, int, bool>, std::vector<std::int32_t>> paidFerryTurnFields;

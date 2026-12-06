@@ -2268,9 +2268,14 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
             const auto rememberedStealth = rememberedStealthEnemies();
             std::int64_t & turnWork = ensureTurnWorkPool();
             const std::int64_t prodAllowanceBefore = turnWork;
+            // Reserve half of turnWork for own planBuilds so enemy rollouts cannot starve it.
+            const std::int64_t modelShare = turnWork / 2;
+            std::int64_t modelWork = modelShare;
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedStealth, &turnWork);
+                rememberedStealth, &modelWork);
+            const std::int64_t modelUsed = std::max<std::int64_t>(0, modelShare - std::max<std::int64_t>(0, modelWork));
+            turnWork = std::max<std::int64_t>(0, turnWork - modelUsed);
             if (profileEnabled)
             {
                 const auto now = ProfileClock::now();
