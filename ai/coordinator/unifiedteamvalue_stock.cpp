@@ -482,6 +482,36 @@ namespace Coordinator
             }
         }
 
+        static double postOvermatchSurvivalHp(
+            const UnifiedTeamEvaluator & self,
+            int ki,
+            bool forEnemy,
+            double baseHp,
+            MilliFunds cost,
+            int checkTurn)
+        {
+            if (baseHp <= 0.0 || !self.m_fast || ki < 0)
+                return baseHp;
+            const auto & ov = self.m_fast->overmatch;
+            const auto & cMask = forEnemy ? ov.enemyConcededMask : ov.friendlyConcededMask;
+            const auto & oTurn = forEnemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
+            const auto & oLoss = forEnemy ? ov.enemyOvermatchLoss : ov.friendlyOvermatchLoss;
+            const std::size_t idx = static_cast<std::size_t>(ki);
+            if (idx >= cMask.size() || cMask[idx] == 0)
+                return baseHp;
+            if (idx < oTurn.size() && oTurn[idx] > checkTurn)
+                return baseHp;
+            const MilliFunds ovLoss = (idx < oLoss.size()) ? oLoss[idx] : 0;
+            if (ovLoss <= 0)
+                return baseHp;
+            if (cost <= 0)
+                return 0.0;
+            const MilliFunds liveCap = combatCapitalLoss(cost, baseHp, 0.0);
+            if (liveCap <= 0 || ovLoss >= liveCap)
+                return 0.0;
+            return baseHp * std::max(0.0, 1.0 - static_cast<double>(ovLoss) / static_cast<double>(liveCap));
+        }
+
         static void resolveOvermatchSurplusOverruns(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
@@ -515,8 +545,6 @@ namespace Coordinator
                 if (!ep.enemy || state.aliveAfterReply[e] == 0 || state.hpAfterReply[e] <= 0.0 ||
                     state.posAfterReply[e] == INVALID_TILE || ep.capper || !self.unitHasNativeWeapon(static_cast<int>(e)))
                     continue;
-                if (e < ov.enemyConcededMask.size() && ov.enemyConcededMask[e] != 0)
-                    continue;
                 const bool uncommittedE0 = (state.firedInE0[e] == 0 || state.isDeterredShooter[e] != 0);
                 const int readyT = uncommittedE0 ? 1 : 2;
                 const auto [eMinR, eMaxR] = self.unitAttackRange(static_cast<int>(e));
@@ -547,8 +575,6 @@ namespace Coordinator
                 if (fc.ki < 0 || fc.hp <= 0.0)
                     continue;
                 const std::size_t kiIdx = static_cast<std::size_t>(fc.ki);
-                if (kiIdx < ov.friendlyConcededMask.size() && ov.friendlyConcededMask[kiIdx] != 0)
-                    continue;
                 if (kiIdx < ov.friendlyUncommittedMask.size() && ov.friendlyUncommittedMask[kiIdx] == 0)
                     continue;
                 coverPool.push_back({
@@ -561,8 +587,6 @@ namespace Coordinator
                 if (sc.ki < 0 || static_cast<std::size_t>(sc.ki) >= self.m_unitCount || sc.realHp <= 0.0)
                     continue;
                 const std::size_t kiIdx = static_cast<std::size_t>(sc.ki);
-                if (kiIdx < ov.friendlyConcededMask.size() && ov.friendlyConcededMask[kiIdx] != 0)
-                    continue;
                 if (kiIdx < ov.friendlyUncommittedMask.size() && ov.friendlyUncommittedMask[kiIdx] == 0)
                     continue;
                 const auto & fp = self.m_local.units[kiIdx];
@@ -623,6 +647,9 @@ namespace Coordinator
                     const int eArrive = arriveTurnWithMove(r.canMoveAndFire, eTurns, r.readyTurn, r.move, horizon);
                     if (eArrive > candNode.capFinishTurn || eArrive >= horizon)
                         continue;
+                    const double rHp = postOvermatchSurvivalHp(self, r.ki, true, r.hp, r.cost, eArrive);
+                    if (rHp <= 0.0)
+                        continue;
 
                     std::size_t matchedCover = coverPool.size();
                     const TerrainDefenseRule rDef = self.m_local.defense
@@ -647,12 +674,15 @@ namespace Coordinator
                         }
                         if (cArrive >= UNIFIED_UNREACHABLE_COST || cArrive > eArrive)
                             continue;
-                        const double cRaw = terrainReducedDamage(rDef, cBase, fc.hp, ceilHpSteps(r.hp));
+                        const double fcHp = postOvermatchSurvivalHp(self, fc.ki, false, fc.hp, fc.cost, cArrive);
+                        if (fcHp <= 0.0)
+                            continue;
+                        const double cRaw = terrainReducedDamage(rDef, cBase, fcHp, ceilHpSteps(rHp));
                         const double cHit = engineShotDamage(cRaw);
                         if (cHit <= 0.0)
                             continue;
-                        const double rAfter = engineHpAfterReply(r.hp, cHit);
-                        const MilliFunds rLoss = combatCapitalLoss(r.cost, r.hp, rAfter);
+                        const double rAfter = engineHpAfterReply(rHp, cHit);
+                        const MilliFunds rLoss = combatCapitalLoss(r.cost, rHp, rAfter);
                         MilliFunds fcCtr = 0;
                         if (rAfter > 0.0 && self.unitCanCounterAtDistance(r.ki, fc.strikeRange))
                         {
@@ -661,8 +691,8 @@ namespace Coordinator
                             {
                                 const TerrainDefenseRule fcDef = self.m_local.defense
                                     ? self.m_local.defense(fc.ki, fc.pos) : TerrainDefenseRule{};
-                                const double rawRet = sameActionCounterDamage(fcDef, rRet, r.hp, cRaw, ceilHpSteps(fc.hp));
-                                fcCtr = combatCapitalLoss(fc.cost, fc.hp, engineHpAfterReply(fc.hp, engineShotDamage(rawRet)));
+                                const double rawRet = sameActionCounterDamage(fcDef, rRet, rHp, cRaw, ceilHpSteps(fcHp));
+                                fcCtr = combatCapitalLoss(fc.cost, fcHp, engineHpAfterReply(fcHp, engineShotDamage(rawRet)));
                             }
                         }
                         if (rLoss > 0 && rLoss >= fcCtr)
@@ -679,7 +709,7 @@ namespace Coordinator
                     }
                     const double capRetBase = (r.minR <= 1 && self.unitCanCounterAtDistance(candNode.capKi, r.minR))
                         ? self.maxWeaponBaseDamage(candNode.capKi, r.ki, r.minR) : 0.0;
-                    hittingRaiders.push_back({ri, eArrive, r.hp, bDmg, r.minR, capRetBase, false});
+                    hittingRaiders.push_back({ri, eArrive, rHp, bDmg, r.minR, capRetBase, false});
                 }
                 if (hittingRaiders.empty())
                     continue;
@@ -2232,8 +2262,11 @@ namespace Coordinator
             {
                 if (fd.ki == capKi)
                     continue;
-                if (hasConcededMask && fd.ki >= 0 && static_cast<std::size_t>(fd.ki) < self.m_unitCount &&
-                    self.m_fast->overmatch.friendlyConcededMask[static_cast<std::size_t>(fd.ki)] != 0)
+                // Continuous post-overmatch survival HP prevents non-lethal forward chips from erasing defenders.
+                const double fdHp = hasConcededMask
+                    ? postOvermatchSurvivalHp(self, fd.ki, false, fd.hp, fd.cost, arrT)
+                    : fd.hp;
+                if (fdHp <= 0.0)
                     continue;
                 const double bD = self.maxWeaponBaseDamage(fd.ki, capKi, fd.minR);
                 if (bD <= 0.0)
@@ -2250,7 +2283,7 @@ namespace Coordinator
                     if (cBase > 0.0)
                         cDef = self.bestMeleeFiringDefense(fd.ki, fd.pos, tile, fd.moveBudget, std::max(1, fd.moveBudget));
                 }
-                simDefs.push_back({&fd, fd.hp, bD, at, cDef, cBase});
+                simDefs.push_back({&fd, fdHp, bD, at, cDef, cBase});
             }
             std::stable_sort(simDefs.begin(), simDefs.end(), [](const CapThreatDef & a, const CapThreatDef & b) {
                 const double sa = a.baseDmg * a.hp;
