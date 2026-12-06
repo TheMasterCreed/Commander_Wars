@@ -221,6 +221,9 @@ namespace Coordinator
 
         OwnerSign nodeOwner(std::size_t node) const;
 
+        std::int32_t enemyClaimedNeutralTurn(std::size_t node,
+                                             std::span<const std::int32_t> killedEnemyKnowledge = {}) const;
+
         bool enemyClaimsNeutralBeforeUs(std::size_t node,
                                         std::span<const std::int32_t> killedEnemyKnowledge = {}) const;
 

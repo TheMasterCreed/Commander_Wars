@@ -401,7 +401,9 @@ namespace Coordinator::ProdLiveInternal
         const std::vector<std::int32_t> * propEnemyStrikeTurn,
         const std::vector<std::int32_t> * propEnemyCapperTurn,
         std::vector<std::uint8_t> * claimedAnyOut,
-        std::span<const int> canonToLocal = {});
+        std::span<const int> canonToLocal = {},
+        bool allowSiteSurplusModel = true,
+        bool forEnemy = false);
 
     void runThreatAndTerritoryPassForSide(
         LiveBoardFactCache & ctx, SideUnitRoster & roster,

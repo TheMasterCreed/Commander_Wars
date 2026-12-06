@@ -1026,7 +1026,9 @@ namespace Coordinator
             std::span<const int> vacateKills = {},
             std::span<const int> deterredShooters = {},
             std::vector<std::uint8_t> * unstartedPokedStepsOut = nullptr,
-            const PostReplyBoardState * stateOverride = nullptr) const;
+            const PostReplyBoardState * stateOverride = nullptr,
+            std::vector<std::uint8_t> * enemyBlockedColsOut = nullptr,
+            std::vector<std::uint8_t> * finishingNowOut = nullptr) const;
         MilliFunds cachedPostReplyStock(const ReplyPassEvaluation & eval,
                                         std::span<const int> vacateKills = {},
                                         std::span<const int> deterredShooters = {},

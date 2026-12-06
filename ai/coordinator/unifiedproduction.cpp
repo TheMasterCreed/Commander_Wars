@@ -1050,12 +1050,20 @@ namespace Coordinator
                     mp.owner = OwnerSign::Enemy;
                 else if (p.owner == OwnerSign::Enemy)
                     mp.owner = OwnerSign::Ours;
-                mp.claimedTurn = p.enemyCapperTurn < src.horizonTurns
-                    ? std::max<std::int32_t>(0, p.enemyCapperTurn)
+                mp.blocked = p.hasEnemyBlocked ? p.enemyBlocked : false;
+                mp.enemyBlocked = p.blocked;
+                mp.hasEnemyBlocked = true;
+                const std::int32_t enemyClaim = p.hasEnemySequentialClaimedTurn
+                    ? p.enemySequentialClaimedTurn
+                    : p.enemyCapperTurn;
+                mp.claimedTurn = enemyClaim < src.horizonTurns
+                    ? std::max<std::int32_t>(0, enemyClaim)
                     : src.horizonTurns;
                 mp.enemyCapperTurn = (hasFriendlyLiveCappers && p.claimedTurn < src.horizonTurns)
                     ? std::max<std::int32_t>(0, p.claimedTurn)
                     : UNIFIED_PROD_UNREACHABLE_TURNS;
+                mp.enemySequentialClaimedTurn = p.claimedTurn;
+                mp.hasEnemySequentialClaimedTurn = true;
                 mirror.properties.push_back(std::move(mp));
             }
 

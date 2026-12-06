@@ -28,6 +28,7 @@ namespace Coordinator
         {
             ContinuationKey key;
             std::vector<std::uint64_t> blockedWords;
+            std::vector<std::uint64_t> enemyBlockedWords;
             std::vector<std::int32_t> removedEnemyIndices;
 
             friend bool operator==(const SeqStockCacheKey &, const SeqStockCacheKey &) = default;
@@ -41,6 +42,8 @@ namespace Coordinator
                 for (const auto & a : k.key)
                     h = hashCombine(h, a.hashValue());
                 for (const std::uint64_t w : k.blockedWords)
+                    h = hashCombine(h, w);
+                for (const std::uint64_t w : k.enemyBlockedWords)
                     h = hashCombine(h, w);
                 for (const auto enemy : k.removedEnemyIndices)
                     h = hashCombine(h, static_cast<std::size_t>(enemy));
@@ -1443,6 +1446,13 @@ namespace Coordinator
             if (!completedInHorizon)
             {
                 blocked[n] = 1;
+                for (const auto & [ui, postCounterHp] : e1HitItems)
+                {
+                    (void)postCounterHp;
+                    const int dKi = uncovered[ui].d->ki;
+                    if (dKi >= 0 && static_cast<std::size_t>(dKi) < unstartedPokeSpent.size())
+                        unstartedPokeSpent[static_cast<std::size_t>(dKi)] = 1;
+                }
             }
             else if (simSteps < capOrigHp)
             {
@@ -1596,6 +1606,7 @@ namespace Coordinator
             std::span<const std::int32_t> witTurns,
             std::span<const std::pair<TilePoint, int>> matchedStratTurns,
             std::span<const std::uint8_t> blocked,
+            std::span<const std::uint8_t> enemyBlockedCols,
             std::int32_t hDelay)
         {
             MilliFunds denialVal = 0;
@@ -1660,10 +1671,17 @@ namespace Coordinator
                 }
                 if (ourTurn >= hDelay || ourTurn > eEta)
                     continue;
-                const MilliFunds deniedIncome = scalePaybackToRelevanceHorizon(
-                    cn.rawIncomePerTurn * static_cast<MilliFunds>(hDelay - eEta), hDelay);
-                if (deniedIncome > 0)
-                    checkedAdd(denialVal, deniedIncome);
+                const std::int32_t col = self.m_stockField.columnSlotAt(cn.tile);
+                const bool blockedInEnemyVal = col >= 0 &&
+                    static_cast<std::size_t>(col) < enemyBlockedCols.size() &&
+                    enemyBlockedCols[static_cast<std::size_t>(col)] != 0;
+                if (!blockedInEnemyVal)
+                {
+                    const MilliFunds deniedIncome = scalePaybackToRelevanceHorizon(
+                        cn.rawIncomePerTurn * static_cast<MilliFunds>(hDelay - eEta), hDelay);
+                    if (deniedIncome > 0)
+                        checkedAdd(denialVal, deniedIncome);
+                }
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid())
                 {
                     const MilliFunds deniedProd =
@@ -1969,7 +1987,9 @@ namespace Coordinator
         std::span<const int> vacateKills,
         std::span<const int> deterredShooters,
         std::vector<std::uint8_t> * unstartedPokedStepsOut,
-        const PostReplyBoardState * stateOverride) const
+        const PostReplyBoardState * stateOverride,
+        std::vector<std::uint8_t> * enemyBlockedColsOut,
+        std::vector<std::uint8_t> * finishingNowOut) const
     {
         if (!m_stockContext.valid() || m_stockContext.nodeCount() == 0)
             return {};
@@ -2183,16 +2203,25 @@ namespace Coordinator
         std::vector<UncoveredDefender> uncovered;
         std::vector<std::pair<std::size_t, double>> e1HitItems;
         const bool hasLiveOvermatch = m_fast && m_fast->overmatch.friendlyConcededMask.size() == m_unitCount;
+        std::vector<std::int32_t> ourLiveOwnTurnByNode(nodeCount, UNIFIED_UNREACHABLE_COST);
+        std::vector<std::int32_t> enemyClaimTurnByNode(nodeCount, std::numeric_limits<std::int32_t>::max());
 
         for (std::size_t n = 0; n < nodeCount; ++n)
         {
             if (finishingNow[n] != 0)
+            {
+                ourLiveOwnTurnByNode[n] = 0;
                 continue;
+            }
             const TilePoint tile = m_stockContext.nodeTile(n);
             if (tile == INVALID_TILE)
                 continue;
             const std::int32_t tileHazardDmg = StockHelper::activeAoeHazardDmgAt(*this, activeAoeHazards, tile);
             const OwnerSign owner = m_stockContext.nodeOwner(n);
+            const std::int32_t enemyNeutralTurn = (owner == OwnerSign::Neutral)
+                ? m_stockContext.enemyClaimedNeutralTurn(n, killedInF0)
+                : std::numeric_limits<std::int32_t>::max();
+            enemyClaimTurnByNode[n] = enemyNeutralTurn;
             const bool nearUnblockedEnemyFac = std::ranges::any_of(m_static->enemyCapperFactories, [&](TilePoint f) {
                 if (f.x >= 0 && f.x < m_local.width && f.y >= 0 && f.y < m_local.height)
                 {
@@ -2220,17 +2249,13 @@ namespace Coordinator
                 baseSteps = activeCapper[n]->steps;
                 capOrigRate = activeCapper[n]->capRate;
                 capOrigHp = activeCapper[n]->origHp;
+                const int remPts = std::max(0, capPts - baseCarried);
+                ourLiveOwnTurnByNode[n] = remPts <= 0 ? 0 : roundUpCapTurns(remPts, std::max(1, capOrigRate));
             }
             else
             {
                 if (owner != OwnerSign::Neutral && owner != OwnerSign::Enemy)
                     continue;
-                if (owner == OwnerSign::Neutral &&
-                    (nearUnblockedEnemyFac || m_stockContext.enemyClaimsNeutralBeforeUs(n, killedInF0)))
-                {
-                    blocked[n] = 1;
-                    continue;
-                }
                 int minArrive = UNIFIED_UNREACHABLE_COST;
                 int bestCapKi = NO_UNIT;
                 for (const auto & sc : survivingCappers)
@@ -2254,6 +2279,15 @@ namespace Coordinator
                 }
                 capKi = bestCapKi;
                 capperArriveTurns = std::max(1, minArrive);
+                const std::int32_t ourLiveOwnTurn = capperArriveTurns + roundUpCapTurns(capPts, std::max(1, capOrigRate)) - 1;
+                ourLiveOwnTurnByNode[n] = ourLiveOwnTurn;
+                if (owner == OwnerSign::Neutral &&
+                    (nearUnblockedEnemyFac ||
+                     (enemyNeutralTurn < std::numeric_limits<std::int32_t>::max() && enemyNeutralTurn < ourLiveOwnTurn)))
+                {
+                    blocked[n] = 1;
+                    continue;
+                }
                 if (owner == OwnerSign::Neutral && tileHazardDmg > 0 &&
                     StockHelper::hazardKillsWithinHorizon(
                         tileHazardDmg, horizon, capPts, hazardMinHp, true, baseHp, baseSteps,
@@ -2435,6 +2469,44 @@ namespace Coordinator
         StockHelper::resolveSingleTargetHazards(*this, singleTargetCands, activeSingleHazards, horizon, capPts, hazardMinHp, blocked);
         StockHelper::resolveOvermatchSurplusOverruns(
             *this, state, surplusCandidates, coverUnits, survivingCappers, occEnemyGen, occFriendlyGen, horizon, capPts, blocked);
+        if (enemyBlockedColsOut != nullptr)
+        {
+            enemyBlockedColsOut->assign(m_stockField.columnCount(), 0);
+            for (std::size_t n = 0; n < nodeCount; ++n)
+            {
+                if (m_stockContext.nodeOwner(n) != OwnerSign::Neutral)
+                    continue;
+                const TilePoint tile = m_stockContext.nodeTile(n);
+                if (tile == INVALID_TILE)
+                    continue;
+                const std::int32_t col = m_stockField.columnSlotAt(tile);
+                if (col < 0 || static_cast<std::size_t>(col) >= enemyBlockedColsOut->size())
+                    continue;
+                const bool enemyActiveHere = tile.x >= 0 && tile.x < m_local.width &&
+                    tile.y >= 0 && tile.y < m_local.height &&
+                    m_occEnemyGen[static_cast<std::size_t>(tile.y) * static_cast<std::size_t>(m_local.width) +
+                                  static_cast<std::size_t>(tile.x)] == occEnemyGen;
+                const bool nearUnblockedOwnFac = !enemyActiveHere &&
+                    std::ranges::any_of(m_static->friendlyCapperFactories, [&](TilePoint f) {
+                        if (f.x >= 0 && f.x < m_local.width && f.y >= 0 && f.y < m_local.height)
+                        {
+                            const std::size_t fIdx = static_cast<std::size_t>(f.y) * static_cast<std::size_t>(m_local.width) +
+                                static_cast<std::size_t>(f.x);
+                            if (m_occEnemyGen[fIdx] == occEnemyGen)
+                                return false;
+                        }
+                        return enemyFactoryThreatensTile(f, tile);
+                    });
+                const bool ourSurvivingClaim = finishingNow[n] != 0 ||
+                    (activeCapper[n].has_value() && blocked[n] == 0) ||
+                    (blocked[n] == 0 && ourLiveOwnTurnByNode[n] < enemyClaimTurnByNode[n]) ||
+                    nearUnblockedOwnFac;
+                if (ourSurvivingClaim)
+                    (*enemyBlockedColsOut)[static_cast<std::size_t>(col)] = 1;
+            }
+        }
+        if (finishingNowOut != nullptr)
+            *finishingNowOut = std::move(finishingNow);
         return blocked;
     }
 
@@ -2481,8 +2553,11 @@ namespace Coordinator
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
 
         std::vector<std::uint8_t> unstartedPokedSteps;
+        std::vector<std::uint8_t> enemyBlockedCols;
+        std::vector<std::uint8_t> finishingNow;
         const std::vector<std::uint8_t> blocked =
-            computeBlockedStockNodes(eval, vacateKills, deterredShooters, &unstartedPokedSteps, &state);
+            computeBlockedStockNodes(eval, vacateKills, deterredShooters, &unstartedPokedSteps, &state,
+                                     &enemyBlockedCols, &finishingNow);
 
         ContinuationKey key = eval.afterReply;
         for (const auto & actor : eval.actors)
@@ -2647,6 +2722,15 @@ namespace Coordinator
                 cacheKey.blockedWords[i / TeamValueDetail::TEAM_BITS_PER_WORD] |=
                     (std::uint64_t{1} << (i % TeamValueDetail::TEAM_BITS_PER_WORD));
         }
+        const std::size_t enemyBlockedWordsCount =
+            (enemyBlockedCols.size() + TeamValueDetail::TEAM_BITS_PER_WORD - 1) / TeamValueDetail::TEAM_BITS_PER_WORD;
+        cacheKey.enemyBlockedWords.assign(enemyBlockedWordsCount, 0ULL);
+        for (std::size_t i = 0; i < enemyBlockedCols.size(); ++i)
+        {
+            if (enemyBlockedCols[i] != 0)
+                cacheKey.enemyBlockedWords[i / TeamValueDetail::TEAM_BITS_PER_WORD] |=
+                    (std::uint64_t{1} << (i % TeamValueDetail::TEAM_BITS_PER_WORD));
+        }
         // Only actual removals affect enemyStockLoss. An enemy capper that fired
         // can have the same interrupted-capture status while remaining in stock.
         for (std::size_t e = 0; e < m_local.units.size(); ++e)
@@ -2682,8 +2766,10 @@ namespace Coordinator
                 key, m_baselineFloor.status == ReplyStockStatus::Valid ? &m_baselineFloor : nullptr, blocked, true);
             const MilliFunds ownVal = (owned.status == ReplyStockStatus::Valid ? owned.owned : 0) +
                 (fl.status == ReplyStockStatus::Valid ? fl.floor : 0);
-            const MilliFunds enemyLoss = m_stockField.enemyStockLoss(cacheKey.removedEnemyIndices);
-            const MilliFunds enemyVal = std::max<MilliFunds>(0, m_stockContext.enemyOptimum() - enemyLoss);
+            // Keep OwnerSign::Ours plain-income threat strictly in computeEnemyStrategicPropertyRisk and apply 1:1 enemy neutral blocking.
+            const bool excludeOurOwnedCols = !m_static->ownCapturableProperties.empty();
+            const MilliFunds enemyVal = m_stockField.enemyStockValue(
+                cacheKey.removedEnemyIndices, enemyBlockedCols, excludeOurOwnedCols);
             const MilliFunds spawnGain = (fl.status == ReplyStockStatus::Valid && !m_properties.empty())
                 ? m_stockContext.futureFactorySpawnGain(key, fl, m_properties, m_knowledge.observerId(), blocked)
                 : 0;
@@ -2728,6 +2814,12 @@ namespace Coordinator
                     }
                     if (firstTurn > 0 && firstTile != INVALID_TILE)
                         localEntry.rowFirstSteps.push_back({rw.row, firstTurn, firstTile, lastTurn, lastTile});
+                }
+                // Record Turn-0 completed captures so contested-neutral denial and strategic risk see ourTurn = 0.
+                for (std::size_t nIdx = 0; nIdx < finishingNow.size() && nIdx < localEntry.witnessTurnByNode.size(); ++nIdx)
+                {
+                    if (finishingNow[nIdx] != 0)
+                        localEntry.witnessTurnByNode[nIdx] = 0;
                 }
             }
             if (m_fast && m_fast->stockMemo && !m_workerNeedsMainThread)
@@ -2819,7 +2911,7 @@ namespace Coordinator
         if (!m_static->contestedNeutrals.empty() && entry.hasValidFloor)
         {
             const MilliFunds neutralDenial = StockHelper::computeConservedNeutralDenial(
-                *this, state, witTurns, matchedStratTurns, blocked, hDelay);
+                *this, state, witTurns, matchedStratTurns, blocked, enemyBlockedCols, hDelay);
             if (neutralDenial > 0)
                 checkedAdd(val, neutralDenial);
         }

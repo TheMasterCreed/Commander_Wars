@@ -752,6 +752,69 @@ namespace Coordinator
         return loss;
     }
 
+    MilliFunds PropertyStockField::enemyStockValue(std::span<const std::int32_t> removedEnemyKnowledgeIndices,
+                                                   std::span<const std::uint8_t> enemyBlockedCols,
+                                                   bool excludeOurOwnedCols) const
+    {
+        const std::size_t rowCount = m_theirs.rows.size();
+        const std::size_t colCount = m_theirs.columns.size();
+        if (rowCount == 0 || colCount == 0 || m_theirs.weights.size() < rowCount * colCount)
+        {
+            return 0;
+        }
+        std::vector<std::uint8_t> removedRowMask(rowCount, 0);
+        std::size_t keptRows = rowCount;
+        for (const std::int32_t knowledgeIndex : removedEnemyKnowledgeIndices)
+        {
+            const std::int32_t row = enemyRowOf(knowledgeIndex);
+            if (row != NO_STOCK_ROW && static_cast<std::size_t>(row) < rowCount &&
+                removedRowMask[static_cast<std::size_t>(row)] == 0)
+            {
+                removedRowMask[static_cast<std::size_t>(row)] = 1;
+                --keptRows;
+            }
+        }
+        if (keptRows == 0)
+        {
+            return 0;
+        }
+        std::vector<std::size_t> keptCols;
+        keptCols.reserve(colCount);
+        for (std::size_t c = 0; c < colCount; ++c)
+        {
+            if (excludeOurOwnedCols && c < m_ours.columns.size() && m_ours.columns[c].ownerBefore == OwnerSign::Ours)
+            {
+                continue;
+            }
+            if (c < enemyBlockedCols.size() && enemyBlockedCols[c] != 0)
+            {
+                continue;
+            }
+            keptCols.push_back(c);
+        }
+        if (keptCols.empty())
+        {
+            return 0;
+        }
+        std::vector<MilliFunds> subWeights;
+        subWeights.reserve(keptRows * keptCols.size());
+        for (std::size_t r = 0; r < rowCount; ++r)
+        {
+            if (removedRowMask[r] != 0)
+            {
+                continue;
+            }
+            const std::size_t rowOffset = r * colCount;
+            for (const std::size_t c : keptCols)
+            {
+                subWeights.push_back(m_theirs.weights[rowOffset + c]);
+            }
+        }
+        AssignmentSolver localSolver;
+        return localSolver.solveValue(static_cast<std::int32_t>(keptRows),
+                                      static_cast<std::int32_t>(keptCols.size()), subWeights);
+    }
+
     std::vector<PlanRowAction> JointPlanStockValuer::planActions(
         const ContinuationKey & key)
     {
@@ -2683,13 +2746,14 @@ namespace Coordinator
         return ReplyStockStatus::Valid;
     }
 
-    bool ReplyStockContext::enemyClaimsNeutralBeforeUs(std::size_t node,
-                                                       std::span<const std::int32_t> killedEnemyKnowledge) const
+    std::int32_t ReplyStockContext::enemyClaimedNeutralTurn(std::size_t node,
+                                                            std::span<const std::int32_t> killedEnemyKnowledge) const
     {
+        constexpr std::int32_t UNCLAIMED = std::numeric_limits<std::int32_t>::max();
         if (!valid() || node >= m_base->nodeSlots.size() || node >= m_base->nodeColumns.size() ||
             m_base->nodeColumns[node].ownerBefore != OwnerSign::Neutral)
         {
-            return false;
+            return UNCLAIMED;
         }
         const std::int32_t slot = m_base->nodeSlots[node];
         const std::size_t colCount = m_base->field.m_theirs.columns.size();
@@ -2697,12 +2761,7 @@ namespace Coordinator
         if (slot < 0 || static_cast<std::size_t>(slot) >= colCount || rowCount == 0 ||
             m_base->baseClaimedEnemyTurn.size() < colCount)
         {
-            return false;
-        }
-        const std::int32_t minOurTurn = m_base->minOurDayTurn[node];
-        if (minOurTurn <= 1)
-        {
-            return false;
+            return UNCLAIMED;
         }
         const auto colSlot = static_cast<std::size_t>(slot);
         std::int32_t enemyTurn = m_base->baseClaimedEnemyTurn[colSlot];
@@ -2724,7 +2783,7 @@ namespace Coordinator
             }
             if (aliveRows < rowCount)
             {
-                enemyTurn = std::numeric_limits<std::int32_t>::max();
+                enemyTurn = UNCLAIMED;
                 if (aliveRows > 0)
                 {
                     std::vector<std::uint8_t> colClaimed(colCount, 0);
@@ -2750,6 +2809,22 @@ namespace Coordinator
                 }
             }
         }
+        return enemyTurn;
+    }
+
+    bool ReplyStockContext::enemyClaimsNeutralBeforeUs(std::size_t node,
+                                                       std::span<const std::int32_t> killedEnemyKnowledge) const
+    {
+        if (!valid() || node >= m_base->minOurDayTurn.size())
+        {
+            return false;
+        }
+        const std::int32_t minOurTurn = m_base->minOurDayTurn[node];
+        if (minOurTurn <= 1)
+        {
+            return false;
+        }
+        const std::int32_t enemyTurn = enemyClaimedNeutralTurn(node, killedEnemyKnowledge);
         return enemyTurn < std::numeric_limits<std::int32_t>::max() && enemyTurn < minOurTurn;
     }
 

@@ -165,6 +165,13 @@ namespace Coordinator
         JointStockDecomposition jointStockDecomposition(
             std::span<const PlanRowAction> actions);
         MilliFunds enemyStockLoss(std::span<const std::int32_t> removedEnemyKnowledgeIndices);
+        MilliFunds enemyStockValue(std::span<const std::int32_t> removedEnemyKnowledgeIndices,
+                                   std::span<const std::uint8_t> enemyBlockedCols,
+                                   bool excludeOurOwnedCols) const;
+        std::size_t columnCount() const
+        {
+            return m_ours.columns.size();
+        }
         MilliFunds stockCeiling() const;
 
         std::int32_t propertyIndexAt(const TilePoint & tile) const;

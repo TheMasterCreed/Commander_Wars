@@ -390,6 +390,27 @@ namespace Coordinator
                 claims[claim.property] = claim.after;
         }
 
+        static bool tryAugmentGuardMatch(
+            std::size_t ci,
+            std::span<const std::vector<std::size_t>> adj,
+            std::vector<int> & matchGuard,
+            std::vector<std::uint8_t> & seen)
+        {
+            for (const std::size_t gi : adj[ci])
+            {
+                if (seen[gi] != 0)
+                    continue;
+                seen[gi] = 1;
+                if (matchGuard[gi] == NO_UNIT ||
+                    tryAugmentGuardMatch(static_cast<std::size_t>(matchGuard[gi]), adj, matchGuard, seen))
+                {
+                    matchGuard[gi] = static_cast<int>(ci);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         static bool isDropPropertyGuardedAndUncovered(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
@@ -403,11 +424,20 @@ namespace Coordinator
         {
             if (propTile == INVALID_TILE)
                 return false;
-            int minOppArrive = UNIFIED_UNREACHABLE_COST;
-            int guardCount = 0;
+            const int guardHorizon = std::max(1, capFinishTurn);
+            struct GuardEntry
+            {
+                int ki{NO_UNIT};
+                TilePoint pos{INVALID_TILE};
+                double hp{0.0};
+                MilliFunds cost{0};
+                int minR{1};
+                int maxR{1};
+                bool hasWeapon{false};
+                bool occupiesProp{false};
+            };
+            std::vector<GuardEntry> guards;
             bool hasMeleeOrDirectGuard = false;
-            double totalGuardHp = 0.0;
-            int bestGuardKi = NO_UNIT;
             for (std::size_t e = 0; e < self.m_local.units.size(); ++e)
             {
                 const auto & ep = self.m_local.units[e];
@@ -415,33 +445,47 @@ namespace Coordinator
                     continue;
                 if (!ep.enemy && state.isLoadBundled[e] != 0)
                     continue;
-                if (!self.unitHasNativeWeapon(static_cast<int>(e)))
-                    continue;
                 const double eHp = state.hpAfterReply[e];
                 const TilePoint ePos = state.posAfterReply[e];
                 if (eHp <= 0.0 || ePos == INVALID_TILE)
                     continue;
-                const auto [eMinR, eMaxR] = self.unitAttackRange(static_cast<int>(e));
-                if (excludingCargoKi >= 0 &&
-                    self.maxWeaponBaseDamage(static_cast<int>(e), excludingCargoKi, eMinR) <= 0.0)
-                    continue;
-                const int eMv = self.unitCanMoveAndFire(static_cast<int>(e)) ? std::max(0, ep.movement) : 0;
-                const int arr = self.unitAttackRingTurnSteppedTurns(
-                    static_cast<int>(e), ePos, propTile, eMv, eMinR, eMaxR);
-                static constexpr int GUARD_PROXIMITY_TURNS = 2;
-                if (arr <= std::min(std::max(1, capFinishTurn), GUARD_PROXIMITY_TURNS))
+                const bool eHasWeapon = self.unitHasNativeWeapon(static_cast<int>(e));
+                const auto [eMinR, eMaxR] = eHasWeapon ? self.unitAttackRange(static_cast<int>(e)) : std::pair{1, 1};
+                const bool occupiesProp = (ePos == propTile);
+                bool threatensProp = occupiesProp;
+                if (!threatensProp && eHasWeapon)
                 {
-                    ++guardCount;
-                    minOppArrive = std::min(minOppArrive, arr);
-                    totalGuardHp += eHp;
-                    bestGuardKi = static_cast<int>(e);
-                    if (eMinR <= 1)
-                        hasMeleeOrDirectGuard = true;
+                    if (excludingCargoKi < 0 ||
+                        self.maxWeaponBaseDamage(static_cast<int>(e), excludingCargoKi, eMinR) > 0.0)
+                    {
+                        const int eMv = self.unitCanMoveAndFire(static_cast<int>(e)) ? std::max(0, ep.movement) : 0;
+                        const int arr = self.unitAttackRingTurnSteppedTurns(
+                            static_cast<int>(e), ePos, propTile, eMv, eMinR, eMaxR);
+                        if (arr <= guardHorizon)
+                            threatensProp = true;
+                    }
                 }
+                if (!threatensProp)
+                    continue;
+                guards.push_back({static_cast<int>(e), ePos, eHp, ep.replacementCost, eMinR, eMaxR, eHasWeapon, occupiesProp});
+                if (eHasWeapon && eMinR <= 1)
+                    hasMeleeOrDirectGuard = true;
             }
-            if (guardCount == 0)
+            if (guards.empty())
                 return false;
-            int friendlyCoverPower = convoyPoolBonus;
+
+            struct CoverEntry
+            {
+                int ki{NO_UNIT};
+                TilePoint pos{INVALID_TILE};
+                double hp{0.0};
+                MilliFunds cost{0};
+                int mv{0};
+                int minR{1};
+                int maxR{1};
+                bool isConvoy{false};
+            };
+            std::vector<CoverEntry> covers;
             bool hasFriendlyMeleeScreen = convoyPoolBonus > 0;
             for (const int cKi : convoyGuardAttackers)
             {
@@ -450,14 +494,15 @@ namespace Coordinator
                 const auto & cp = self.m_local.units[static_cast<std::size_t>(cKi)];
                 if (!cp.present && cp.carrierKnowledgeIndex == NO_UNIT)
                     continue;
-                if (self.unitHasNativeWeapon(cKi))
-                {
-                    const auto [cMinR, cMaxR] = self.unitAttackRange(cKi);
-                    if (bestGuardKi != NO_UNIT && self.maxWeaponBaseDamage(cKi, bestGuardKi, cMinR) > 0.0)
-                        ++friendlyCoverPower;
-                    if (cMinR <= 1)
-                        hasFriendlyMeleeScreen = true;
-                }
+                if (!self.unitHasNativeWeapon(cKi))
+                    continue;
+                const double cHp = cp.realHp > 0.0 ? cp.realHp : UNIFIED_HP_STEPS_DOUBLE;
+                if (cHp <= 0.0)
+                    continue;
+                const auto [cMinR, cMaxR] = self.unitAttackRange(cKi);
+                if (cMinR <= 1)
+                    hasFriendlyMeleeScreen = true;
+                covers.push_back({cKi, propTile, cHp, cp.replacementCost, std::max(0, cp.movement), cMinR, cMaxR, true});
             }
             for (std::size_t f = 0; f < self.m_local.units.size(); ++f)
             {
@@ -468,30 +513,100 @@ namespace Coordinator
                     continue;
                 if (!self.unitHasNativeWeapon(static_cast<int>(f)) || static_cast<int>(f) == excludingCargoKi)
                     continue;
-                const auto [fMinR, fMaxR] = self.unitAttackRange(static_cast<int>(f));
+                const double fHp = state.hpAfterReply[f];
                 const TilePoint fPos = state.posAfterReply[f];
-                if (fPos == INVALID_TILE)
+                if (fHp <= 0.0 || fPos == INVALID_TILE)
                     continue;
+                const auto [fMinR, fMaxR] = self.unitAttackRange(static_cast<int>(f));
                 const int fMv = self.unitCanMoveAndFire(static_cast<int>(f)) ? std::max(0, fp.movement) : 0;
-                if (bestGuardKi != NO_UNIT && self.maxWeaponBaseDamage(static_cast<int>(f), bestGuardKi, fMinR) > 0.0)
+                covers.push_back({static_cast<int>(f), fPos, fHp, fp.replacementCost, fMv, fMinR, fMaxR, false});
+            }
+
+            std::vector<std::vector<std::size_t>> adj(covers.size());
+            for (std::size_t ci = 0; ci < covers.size(); ++ci)
+            {
+                const auto & cov = covers[ci];
+                const int fireDist = cov.minR;
+                for (std::size_t gi = 0; gi < guards.size(); ++gi)
                 {
-                    const TilePoint targetPt = state.posAfterReply[static_cast<std::size_t>(bestGuardKi)];
-                    if (targetPt != INVALID_TILE &&
-                        self.unitAttackRingTurnSteppedTurns(static_cast<int>(f), fPos, targetPt, fMv, fMinR, fMaxR) <=
-                            std::max(1, capFinishTurn))
+                    const auto & gd = guards[gi];
+                    const double baseDmg = self.maxWeaponBaseDamage(cov.ki, gd.ki, fireDist);
+                    if (baseDmg <= 0.0)
+                        continue;
+                    const int covArr = cov.isConvoy
+                        ? 1
+                        : self.unitAttackRingTurnSteppedTurns(cov.ki, cov.pos, gd.pos, cov.mv, cov.minR, cov.maxR);
+                    if (covArr > guardHorizon)
+                        continue;
+                    const TerrainDefenseRule gDef = self.m_local.defense ? self.m_local.defense(gd.ki, gd.pos) : TerrainDefenseRule{};
+                    const TerrainDefenseRule cDef = self.m_local.defense ? self.m_local.defense(cov.ki, cov.pos) : TerrainDefenseRule{};
+                    const bool gCtr = gd.hasWeapon && (fireDist == 1
+                        ? self.unitCanCounterAtDistance(gd.ki, 1)
+                        : (self.unitCanCounterOnRangeAttacks(gd.ki) && self.unitCanCounterAtDistance(gd.ki, fireDist)));
+                    const double cBase = gCtr ? self.maxWeaponBaseDamage(gd.ki, cov.ki, fireDist) : 0.0;
+                    const double rawDmg = terrainReducedDamage(gDef, baseDmg, cov.hp, ceilHpSteps(gd.hp));
+                    const double hit = engineShotDamage(rawDmg);
+                    if (hit <= 0.0)
+                        continue;
+                    const double gAfter = engineHpAfterReply(gd.hp, hit);
+                    bool favorable = (gAfter <= 0.0);
+                    if (!favorable && gd.occupiesProp)
                     {
-                        ++friendlyCoverPower;
-                        if (fMinR <= 1)
-                            hasFriendlyMeleeScreen = true;
+                        // Physically occupying propTile blocks capture until lethally cleared within guardHorizon turns.
+                        double simG = gd.hp;
+                        double simC = cov.hp;
+                        const int maxShots = std::max(1, guardHorizon - std::max(1, covArr) + 1);
+                        for (int shot = 0; shot < maxShots && simG > 0.0 && simC > 0.0; ++shot)
+                        {
+                            const double sRaw = terrainReducedDamage(gDef, baseDmg, simC, ceilHpSteps(simG));
+                            const double sHit = engineShotDamage(sRaw);
+                            if (sHit <= 0.0)
+                                break;
+                            const double nextG = engineHpAfterReply(simG, sHit);
+                            if (nextG > 0.0 && cBase > 0.0)
+                            {
+                                const double sCtr = sameActionCounterDamage(cDef, cBase, simG, sRaw, ceilHpSteps(simC));
+                                simC = engineHpAfterReply(simC, engineShotDamage(sCtr));
+                            }
+                            simG = nextG;
+                        }
+                        favorable = (simG <= 0.0);
                     }
+                    else if (!favorable)
+                    {
+                        const MilliFunds gLoss = combatCapitalLoss(gd.cost, gd.hp, gAfter);
+                        MilliFunds cLoss = 0;
+                        if (cBase > 0.0)
+                        {
+                            const double rawC = sameActionCounterDamage(cDef, cBase, gd.hp, rawDmg, ceilHpSteps(cov.hp));
+                            cLoss = combatCapitalLoss(cov.cost, cov.hp, engineHpAfterReply(cov.hp, engineShotDamage(rawC)));
+                        }
+                        favorable = (gLoss >= cLoss);
+                    }
+                    if (!favorable)
+                        continue;
+                    adj[ci].push_back(gi);
+                    if (cov.minR <= 1)
+                        hasFriendlyMeleeScreen = true;
                 }
             }
+
             if (requireMeleeScreenForArtillery && hasMeleeOrDirectGuard && !hasFriendlyMeleeScreen)
                 return true;
-            if (totalGuardHp > 0.0 && friendlyCoverPower < guardCount)
-                return true;
-            (void)minOppArrive;
-            return false;
+
+            // 1-to-1 per-guard bipartite matching so one friendly unit cannot cover multiple guards simultaneously.
+            std::vector<int> matchGuard(guards.size(), NO_UNIT);
+            std::vector<std::uint8_t> seen(guards.size(), 0);
+            int matchedGuards = 0;
+            for (std::size_t ci = 0; ci < covers.size(); ++ci)
+            {
+                if (adj[ci].empty())
+                    continue;
+                std::fill(seen.begin(), seen.end(), std::uint8_t{0});
+                if (tryAugmentGuardMatch(ci, adj, matchGuard, seen))
+                    ++matchedGuards;
+            }
+            return (matchedGuards + convoyPoolBonus) < static_cast<int>(guards.size());
         }
 
         static std::optional<MilliFunds> dropValueFor(
@@ -625,47 +740,39 @@ namespace Coordinator
             });
         }
 
-        static std::optional<MilliFunds> evaluateUnloadAfterE0Combo(
+        static bool simulateInterceptionAt(
             const UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
-            int cargoKi, TilePoint uTile, TilePoint transportTile,
-            const UnifiedTeamEvaluator::FerryDropOption & drop,
-            int actTurn, int horizon,
-            std::vector<int> & claimedProps,
-            std::vector<FerryPropertyReservation> * propertyReservations,
             bool forEnemy,
-            std::vector<MilliFunds> & remTargetCap,
-            std::vector<std::pair<int, MilliFunds>> * usedTargetsOut,
-            std::span<const int> convoyGuardAttackers = {})
+            int interceptionTurns,
+            int targetKi,
+            double startHp,
+            TilePoint targetTile,
+            TilePoint blockedAdjTile,
+            bool markSpent,
+            std::vector<std::uint8_t> & spentOnTransport,
+            double & remHpOut,
+            MilliFunds & oppCtrOut)
         {
-            if (cargoKi < 0 || static_cast<std::size_t>(cargoKi) >= self.m_local.units.size() || uTile == INVALID_TILE)
-                return 0;
-            const auto & cp = self.m_local.units[static_cast<std::size_t>(cargoKi)];
-            const double cargoHp = cp.realHp > 0.0 ? cp.realHp : UNIFIED_HP_STEPS_DOUBLE;
-            if (cargoHp <= 0.0)
-                return 0;
-
-            const TerrainDefenseRule defRule = self.m_local.defense ? self.m_local.defense(cargoKi, uTile) : TerrainDefenseRule{};
-            const auto [cMinR, cMaxR] = self.unitAttackRange(cargoKi);
-            (void)cMinR;
-            (void)cMaxR;
-            const bool cargoCtrMelee = self.unitHasNativeWeapon(cargoKi) && self.unitCanCounterAtDistance(cargoKi, 1);
-            const bool cargoCtrRange = self.unitHasNativeWeapon(cargoKi) && self.unitCanCounterOnRangeAttacks(cargoKi);
-
-            double remHp = cargoHp;
-            MilliFunds oppCtrLoss = 0;
+            remHpOut = startHp;
+            oppCtrOut = 0;
+            const TerrainDefenseRule tDefRule = self.m_local.defense ? self.m_local.defense(targetKi, targetTile) : TerrainDefenseRule{};
+            const bool tCtrMelee = self.unitHasNativeWeapon(targetKi) && self.unitCanCounterAtDistance(targetKi, 1);
+            const bool tCtrRange = self.unitHasNativeWeapon(targetKi) && self.unitCanCounterOnRangeAttacks(targetKi);
             std::uint8_t usedAdj = 0;
-            for (std::size_t a = 0; a < self.m_local.units.size() && remHp > 0.0; ++a)
+            for (std::size_t a = 0; a < self.m_local.units.size() && remHpOut > 0.0; ++a)
             {
                 if (!fundFerryChoice(self))
-                    return std::nullopt;
+                    return false;
+                if (!markSpent && spentOnTransport[a] != 0)
+                    continue;
                 const auto & ap = self.m_local.units[a];
                 if (!ap.present || ap.enemy == forEnemy || state.aliveAfterReply[a] == 0)
                     continue;
                 if (!ap.enemy && state.isLoadBundled[a] != 0)
                     continue;
-                if (spentFerryAttack(self, eval, state, a))
+                if (interceptionTurns <= 1 && spentFerryAttack(self, eval, state, a))
                     continue;
                 const double aHp = state.hpAfterReply[a];
                 const TilePoint aPos = state.posAfterReply[a];
@@ -673,17 +780,25 @@ namespace Coordinator
                     continue;
                 const auto [aMinR, aMaxR] = self.unitAttackRange(static_cast<int>(a));
                 const int aMove = self.unitCanMoveAndFire(static_cast<int>(a)) ? std::max(0, ap.movement) : 0;
-                const int mDist = manhattanDistance(aPos, uTile);
+                const int mDist = manhattanDistance(aPos, targetTile);
                 const bool ranged = aMaxR > 1 && (aMinR > 1 || mDist > 1);
                 const int fireDist = ranged ? std::clamp(mDist, aMinR, aMaxR) : 1;
-                const double bDmg = self.maxWeaponBaseDamage(static_cast<int>(a), cargoKi, fireDist);
+                const double bDmg = self.maxWeaponBaseDamage(static_cast<int>(a), targetKi, fireDist);
                 if (bDmg <= 0.0)
                     continue;
                 TerrainDefenseRule aDef{};
                 if (ranged)
                 {
-                    if (!self.canUnitReachAttack(static_cast<int>(a), aPos, uTile, aMove, aMinR, aMaxR))
+                    if (interceptionTurns <= 1)
+                    {
+                        if (!self.canUnitReachAttack(static_cast<int>(a), aPos, targetTile, aMove, aMinR, aMaxR))
+                            continue;
+                    }
+                    else if (self.unitAttackRingTurnSteppedTurns(static_cast<int>(a), aPos, targetTile, aMove, aMinR, aMaxR) >
+                             interceptionTurns)
+                    {
                         continue;
+                    }
                     aDef = self.m_local.defense ? self.m_local.defense(static_cast<int>(a), aPos) : TerrainDefenseRule{};
                 }
                 else
@@ -696,11 +811,24 @@ namespace Coordinator
                         if ((usedAdj & bit) != 0)
                             continue;
                         const StepVector sv = entryStep(ENTRY_DIRECTIONS[d]);
-                        const TilePoint adj{uTile.x + sv.dx, uTile.y + sv.dy};
-                        if (adj == transportTile || adj.x < 0 || adj.x >= self.m_local.width ||
+                        const TilePoint adj{targetTile.x + sv.dx, targetTile.y + sv.dy};
+                        if (adj == blockedAdjTile || adj.x < 0 || adj.x >= self.m_local.width ||
                             adj.y < 0 || adj.y >= self.m_local.height)
                             continue;
-                        if (aPos == adj || (aMove > 0 && self.gridTileDistance(UnifiedTeamEvaluator::pawnTravelGrid(ap), aPos, adj, false) <= aMove))
+                        bool canReachAdj = false;
+                        if (aPos == adj)
+                        {
+                            canReachAdj = true;
+                        }
+                        else if (aMove > 0)
+                        {
+                            if (interceptionTurns <= 1)
+                                canReachAdj = self.gridTileDistance(UnifiedTeamEvaluator::pawnTravelGrid(ap), aPos, adj, false) <= aMove;
+                            else
+                                canReachAdj = self.gridTurnSteppedTurns(UnifiedTeamEvaluator::pawnTravelGrid(ap), aPos, adj, aMove, false) <=
+                                    interceptionTurns;
+                        }
+                        if (canReachAdj)
                         {
                             freeBit = bit;
                             chosenSq = adj;
@@ -712,36 +840,95 @@ namespace Coordinator
                     usedAdj |= freeBit;
                     aDef = self.m_local.defense ? self.m_local.defense(static_cast<int>(a), chosenSq) : TerrainDefenseRule{};
                 }
-                const double rawH = terrainReducedDamage(defRule, bDmg, aHp, ceilHpSteps(remHp));
+                const double rawH = terrainReducedDamage(tDefRule, bDmg, aHp, ceilHpSteps(remHpOut));
                 const double hit = engineShotDamage(rawH);
                 if (hit <= 0.0)
                     continue;
-                const double nextHp = engineHpAfterReply(remHp, hit);
+                if (markSpent)
+                    spentOnTransport[a] = 1;
+                const double nextHp = engineHpAfterReply(remHpOut, hit);
                 if (nextHp > 0.0)
                 {
-                    const bool ctrs = fireDist == 1 ? cargoCtrMelee : (cargoCtrRange && self.unitCanCounterAtDistance(cargoKi, fireDist));
+                    const bool ctrs = fireDist == 1 ? tCtrMelee : (tCtrRange && self.unitCanCounterAtDistance(targetKi, fireDist));
                     if (ctrs)
                     {
-                        const double cBase = self.maxWeaponBaseDamage(cargoKi, static_cast<int>(a), fireDist);
+                        const double cBase = self.maxWeaponBaseDamage(targetKi, static_cast<int>(a), fireDist);
                         if (cBase > 0.0)
                         {
-                            const double rawC = sameActionCounterDamage(aDef, cBase, remHp, rawH, ceilHpSteps(aHp));
+                            const double rawC = sameActionCounterDamage(aDef, cBase, remHpOut, rawH, ceilHpSteps(aHp));
                             checkedAdd(
-                                oppCtrLoss, combatCapitalLoss(ap.replacementCost, aHp, engineHpAfterReply(aHp, engineShotDamage(rawC))));
+                                oppCtrOut, combatCapitalLoss(ap.replacementCost, aHp, engineHpAfterReply(aHp, engineShotDamage(rawC))));
                         }
                     }
                 }
-                remHp = nextHp;
+                remHpOut = nextHp;
             }
+            return true;
+        }
+
+        static std::optional<MilliFunds> evaluateDeliveryWithInterception(
+            const UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            int trKi, TilePoint trDest,
+            int cargoKi, double cargoHp, TilePoint uTile, TilePoint transportTile,
+            const UnifiedTeamEvaluator::FerryDropOption & drop,
+            int unloadTurn, int actTurn, int horizon,
+            bool isImmediateUnload,
+            bool passengerRemovedFromStock,
+            std::vector<int> & claimedProps,
+            std::vector<FerryPropertyReservation> * propertyReservations,
+            bool forEnemy,
+            std::vector<MilliFunds> & remTargetCap,
+            std::vector<std::pair<int, MilliFunds>> * usedTargetsOut,
+            std::span<const int> convoyGuardAttackers = {})
+        {
+            if (cargoKi < 0 || static_cast<std::size_t>(cargoKi) >= self.m_local.units.size() || uTile == INVALID_TILE)
+                return 0;
+            const auto & cp = self.m_local.units[static_cast<std::size_t>(cargoKi)];
+            if (cargoHp <= 0.0)
+                return 0;
+
+            const int interceptionTurns = isImmediateUnload ? 1 : std::max(1, unloadTurn);
+            std::vector<std::uint8_t> spentOnTransport(self.m_local.units.size(), 0);
+            MilliFunds trHullLoss = 0;
+            MilliFunds oppTrCtrLoss = 0;
+
+            // Price future-turn transport hull interception at dropTile without double-charging E0 damage at trDest.
+            if (!isImmediateUnload && trKi >= 0 && static_cast<std::size_t>(trKi) < self.m_local.units.size() &&
+                transportTile != INVALID_TILE && transportTile != trDest)
+            {
+                const auto & trPawn = self.m_local.units[static_cast<std::size_t>(trKi)];
+                const double trStartHp = state.hpAfterReply[static_cast<std::size_t>(trKi)];
+                if (trStartHp > 0.0)
+                {
+                    double trRemHp = trStartHp;
+                    if (!simulateInterceptionAt(self, eval, state, forEnemy, interceptionTurns,
+                                                trKi, trStartHp, transportTile, INVALID_TILE, true,
+                                                spentOnTransport, trRemHp, oppTrCtrLoss))
+                        return std::nullopt;
+                    trHullLoss = combatCapitalLoss(trPawn.replacementCost, trStartHp, trRemHp);
+                    if (trRemHp <= 0.0)
+                        return oppTrCtrLoss - trHullLoss - combatCapitalLoss(cp.replacementCost, cargoHp, 0.0);
+                }
+            }
+
+            double remHp = cargoHp;
+            MilliFunds oppCtrLoss = 0;
+            if (!simulateInterceptionAt(self, eval, state, forEnemy, interceptionTurns,
+                                        cargoKi, cargoHp, uTile, transportTile, false,
+                                        spentOnTransport, remHp, oppCtrLoss))
+                return std::nullopt;
             const MilliFunds cargoLoss = combatCapitalLoss(cp.replacementCost, cargoHp, remHp);
+            const MilliFunds netIntercept = (oppTrCtrLoss + oppCtrLoss) - (trHullLoss + cargoLoss);
             if (remHp <= 0.0)
-                return oppCtrLoss - cargoLoss;
+                return netIntercept;
             const auto contGain = dropValueFor(self, state, cargoKi, drop, actTurn, remHp, horizon,
                 claimedProps, propertyReservations, forEnemy, remTargetCap, usedTargetsOut,
-                convoyGuardAttackers, true, false);
+                convoyGuardAttackers, passengerRemovedFromStock, false);
             if (!contGain)
                 return std::nullopt;
-            return oppCtrLoss - cargoLoss + *contGain;
+            return netIntercept + *contGain;
         }
 
         static void populateVirtualPassengers(
@@ -1158,6 +1345,7 @@ namespace Coordinator
 
         static std::optional<FerryBoardingBid> quoteFreeFerrySeat(
             const UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
             const UnifiedTeamEvaluator::FriendlyTransportPlanInfo & info,
             const CombatPawn & trPawn, TilePoint trDest, bool forEnemy, int horizon, int unloadDelay,
@@ -1189,10 +1377,12 @@ namespace Coordinator
                     std::vector<FerryPropertyReservation> trialProperties;
                     const auto & drop = info.drops[static_cast<std::size_t>(cand.dropIdx)];
                     std::vector<std::pair<int, MilliFunds>> trialReservations;
-                    const auto quote = dropValueFor(
-                        self, state, pKi, drop, cand.actTurn, pHp, horizon,
-                        claimedProps, &trialProperties, forEnemy, remTargetCap, &trialReservations, convoyCombatKis,
-                        !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0);
+                    const int deliveryTurn = std::max(1, cand.actTurn - unloadDelay);
+                    const auto quote = evaluateDeliveryWithInterception(
+                        self, eval, state, info.trKi, trDest, pKi, pHp, drop.unloadTile, drop.dropTile, drop,
+                        deliveryTurn, cand.actTurn, horizon, false,
+                        !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0,
+                        claimedProps, &trialProperties, forEnemy, remTargetCap, &trialReservations, convoyCombatKis);
                     changeDropTargetReservations(trialReservations, remTargetCap, false);
                     restoreDropPropertyClaims(trialProperties, claimedProps);
                     if (!quote)
@@ -1396,6 +1586,7 @@ namespace Coordinator
 
         static std::optional<FerryAssignmentResult> tryIndependentFerryAssignment(
             const UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
             std::span<const int> transportIndexOrder,
             std::span<const UnloadDropRecord> unloadDrops, std::span<const LoadActionRecord> loadActions,
@@ -1508,7 +1699,7 @@ namespace Coordinator
                         return std::nullopt;
                     if (passenger < 0 || static_cast<std::size_t>(passenger) >= self.m_unitCount)
                         continue;
-                    auto bid = quoteFreeFerrySeat(self, state, info, pawn, state.posAfterReply[ki], forEnemy, horizon,
+                    auto bid = quoteFreeFerrySeat(self, eval, state, info, pawn, state.posAfterReply[ki], forEnemy, horizon,
                         unloadDelay, {}, {}, {}, {}, claimedProps, remTargetCap, passenger);
                     if (!bid)
                         return std::nullopt;
@@ -1588,7 +1779,7 @@ namespace Coordinator
             if (!self.m_static || self.m_static->friendlyTransports.empty())
                 return 0;
             const int unloadDelay = self.m_local.transporterRefresh ? UNLOAD_DELAY_SAME_TURN_REFRESH : UNLOAD_DELAY_NEXT_TURN;
-            const auto independent = tryIndependentFerryAssignment(self, state, transportIndexOrder, unloadDrops, loadActions,
+            const auto independent = tryIndependentFerryAssignment(self, eval, state, transportIndexOrder, unloadDrops, loadActions,
                 forEnemy, horizon, unloadDelay, claimedProps, remTargetCap, winEntriesOut);
             if (!independent)
                 return std::nullopt;
@@ -1719,8 +1910,9 @@ namespace Coordinator
                             dropPtr = &dropObj;
                         }
                     }
-                    const auto unloadGain = evaluateUnloadAfterE0Combo(
-                        self, eval, state, cKi, ud.unloadTile, trDest, *dropPtr, actTurn, horizon,
+                    const auto unloadGain = evaluateDeliveryWithInterception(
+                        self, eval, state, trKi, trDest, cKi, cargoHpFallback(cp), ud.unloadTile, trDest, *dropPtr,
+                        0, actTurn, horizon, true, true,
                         claimedProps, nullptr, forEnemy, remTargetCap, nullptr, convoyCombatKis);
                     if (!unloadGain)
                         return std::nullopt;
@@ -1767,7 +1959,9 @@ namespace Coordinator
                         if (cKi < 0 || static_cast<std::size_t>(cKi) >= self.m_local.units.size())
                             continue;
                         const auto & cp = self.m_local.units[static_cast<std::size_t>(cKi)];
-                        const double cHp = cp.realHp > 0.0 ? cp.realHp : UNIFIED_HP_STEPS_DOUBLE;
+                        const double cHp = isNewlyLoaded
+                            ? state.hpAfterReply[static_cast<std::size_t>(cKi)]
+                            : (cp.realHp > 0.0 ? cp.realHp : UNIFIED_HP_STEPS_DOUBLE);
                         if (cHp <= 0.0)
                             continue;
                         const int cGrid = UnifiedTeamEvaluator::pawnTravelGrid(cp);
@@ -1818,14 +2012,10 @@ namespace Coordinator
                                 continue;
                             std::vector<FerryPropertyReservation> trialProperties;
                             std::vector<std::pair<int, MilliFunds>> combatTargetsOut;
-                            const bool usedE0Combo = (unloadTurn <= 1 && !isNewlyLoaded);
-                            const auto quote = usedE0Combo
-                                ? evaluateUnloadAfterE0Combo(
-                                      self, eval, state, cKi, drop.unloadTile, drop.dropTile, drop, actTurn, horizon,
-                                      claimedProps, &trialProperties, forEnemy, remTargetCap, &combatTargetsOut, convoyCombatKis)
-                                : dropValueFor(
-                                      self, state, cKi, drop, actTurn, cHp, horizon,
-                                      claimedProps, &trialProperties, forEnemy, remTargetCap, &combatTargetsOut, convoyCombatKis);
+                            const auto quote = evaluateDeliveryWithInterception(
+                                self, eval, state, trKi, trDest, cKi, cHp, drop.unloadTile, drop.dropTile, drop,
+                                std::max(1, unloadTurn), actTurn, horizon, false, true,
+                                claimedProps, &trialProperties, forEnemy, remTargetCap, &combatTargetsOut, convoyCombatKis);
                             changeDropTargetReservations(combatTargetsOut, remTargetCap, false);
                             restoreDropPropertyClaims(trialProperties, claimedProps);
                             if (!quote)
@@ -1885,7 +2075,7 @@ namespace Coordinator
                 // 3. Evaluate open boarding slots for compatible live passengers (symmetric across both sides, no 1-pass cap).
                 for (int slotIdx = 0; slotIdx < freeSlots; ++slotIdx)
                 {
-                    const auto bid = quoteFreeFerrySeat(self, state, info, trPawn, trDest, forEnemy, horizon, unloadDelay,
+                    const auto bid = quoteFreeFerrySeat(self, eval, state, info, trPawn, trDest, forEnemy, horizon, unloadDelay,
                         usedPassenger, usedVirtualCount, loadedNowMask, convoyCombatKis, claimedProps, remTargetCap);
                     if (!bid)
                         return std::nullopt;

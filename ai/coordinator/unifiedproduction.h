@@ -215,6 +215,10 @@ namespace Coordinator
         MilliFunds oneShotStrategicSwing{0};
         bool singleTurnStepActivate{false};
         std::int32_t enemyCapperTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+        std::int32_t enemySequentialClaimedTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+        bool hasEnemySequentialClaimedTurn{false};
+        bool enemyBlocked{false};
+        bool hasEnemyBlocked{false};
     };
 
     struct EnemySiteCounterThreat

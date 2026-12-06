@@ -312,12 +312,13 @@ namespace Coordinator::ProdLiveInternal
 
         MilliFunds propHorizonValue(const LiveBoardFactCache & ctx, std::int32_t horizon,
                                     const ProductionModelInput & modelInp,
+                                    const ProductionCapturableProperty & cp,
                                     const UnifiedProductionModel * siteSurplusModel,
-                                    MilliFunds armyScale, std::size_t pi, std::int32_t ownTurn)
+                                    MilliFunds armyScale, std::int32_t ownTurn,
+                                    bool forEnemy = false)
         {
-            if (ownTurn < 0 || ownTurn >= horizon || pi >= modelInp.properties.size())
+            if (ownTurn < 0 || ownTurn >= horizon)
                 return 0;
-            const auto & cp = modelInp.properties[pi];
             const std::int32_t remTurns = std::max<std::int32_t>(0, horizon - ownTurn);
             const std::int32_t denomH = std::max<std::int32_t>(1, horizon);
             const MilliFunds enemyLost = cp.enemyLostIncome >= 0 ? cp.enemyLostIncome : cp.income;
@@ -335,13 +336,13 @@ namespace Coordinator::ProdLiveInternal
             if (bonusPctInt > 0)
             {
                 const double bonusFrac = static_cast<double>(bonusPctInt) / UNIFIED_PROD_PERCENT_SCALE;
-                total += propAuraSide(ctx, horizon, ownTurn, modelInp.totalFriendlyCombatCapital,
-                                      modelInp.futureCombatCapByTurn, armyScale, bonusFrac);
+                const MilliFunds selfCap = forEnemy ? modelInp.totalEnemyCombatCapital : modelInp.totalFriendlyCombatCapital;
+                const auto & selfCurve = forEnemy ? modelInp.enemyFutureCombatCapByTurn : modelInp.futureCombatCapByTurn;
+                const MilliFunds oppCap = forEnemy ? modelInp.totalFriendlyCombatCapital : modelInp.totalEnemyCombatCapital;
+                const auto & oppCurve = forEnemy ? modelInp.futureCombatCapByTurn : modelInp.enemyFutureCombatCapByTurn;
+                total += propAuraSide(ctx, horizon, ownTurn, selfCap, selfCurve, armyScale, bonusFrac);
                 if (cp.owner == OwnerSign::Enemy)
-                {
-                    total += propAuraSide(ctx, horizon, ownTurn, modelInp.totalEnemyCombatCapital,
-                                          modelInp.enemyFutureCombatCapByTurn, armyScale, bonusFrac);
-                }
+                    total += propAuraSide(ctx, horizon, ownTurn, oppCap, oppCurve, armyScale, bonusFrac);
             }
             if (siteSurplusModel != nullptr && ownTurn < horizon - 1)
                 total += siteSurplusModel->siteCaptureProductionSurplus(cp.tile, ownTurn, horizon);
@@ -1824,13 +1825,16 @@ namespace Coordinator::ProdLiveInternal
         const std::vector<std::int32_t> * propEnemyStrikeTurn,
         const std::vector<std::int32_t> * propEnemyCapperTurn,
         std::vector<std::uint8_t> * claimedAnyOut,
-        std::span<const int> canonToLocal)
+        std::span<const int> canonToLocal,
+        bool allowSiteSurplusModel,
+        bool forEnemy)
     {
+        const MilliFunds sideCombatCap = forEnemy ? modelInp.totalEnemyCombatCapital : modelInp.totalFriendlyCombatCapital;
         const MilliFunds armyScale = std::max(
-            modelInp.totalFriendlyCombatCapital,
+            sideCombatCap,
             modelInp.nextTurnIncome * static_cast<MilliFunds>(std::max<std::int32_t>(1, horizon / UNIT_COST_MOD_SHIFT)));
         bool hasCapturableSite = false;
-        if (!cappers.empty())
+        if (allowSiteSurplusModel && !cappers.empty())
         {
             for (const auto & s : modelInp.sites)
             {
@@ -1921,8 +1925,8 @@ namespace Coordinator::ProdLiveInternal
                     if (ownTurn >= horizon)
                         continue;
                     const MilliFunds val = propHorizonValue(
-                        ctx, horizon, modelInp, siteSurplusModel ? &(*siteSurplusModel) : nullptr,
-                        armyScale, static_cast<std::size_t>(p), ownTurn);
+                        ctx, horizon, modelInp, cp, siteSurplusModel ? &(*siteSurplusModel) : nullptr,
+                        armyScale, ownTurn, forEnemy);
                     if (val > bestVal ||
                         (val == bestVal &&
                          (ownTurn < bestOwnTurn ||
@@ -2076,6 +2080,7 @@ namespace Coordinator::ProdLiveInternal
 
         std::vector<std::int32_t> propEnemyStrikeTurn(inp.properties.size(), UNIFIED_PROD_UNREACHABLE_TURNS);
         std::vector<std::int32_t> propEnemyCapperTurn(inp.properties.size(), UNIFIED_PROD_UNREACHABLE_TURNS);
+        std::vector<std::int32_t> propOwnCapperTurn(inp.properties.size(), UNIFIED_PROD_UNREACHABLE_TURNS);
 
         if (!inp.properties.empty() && capperCanonGridId >= 0)
         {
@@ -2186,19 +2191,26 @@ namespace Coordinator::ProdLiveInternal
             for (std::size_t pi = 0; pi < inp.properties.size(); ++pi)
             {
                 auto & cp = inp.properties[pi];
-                if (cp.owner != OwnerSign::Neutral || ownAnchors.empty())
+                if (cp.owner != OwnerSign::Neutral)
                     continue;
-                const std::int32_t minOwn = minAnchorTurns(ctx, ownAnchors, capperCanonGridId, cp.tile);
+                const std::int32_t minOwn = ownAnchors.empty()
+                    ? UNIFIED_PROD_UNREACHABLE_TURNS
+                    : minAnchorTurns(ctx, ownAnchors, capperCanonGridId, cp.tile);
                 std::int32_t minOwnEff = minOwn;
+                const std::int32_t minEnemy = enemyAnchors.empty()
+                    ? UNIFIED_PROD_UNREACHABLE_TURNS
+                    : minAnchorTurns(ctx, enemyAnchors, capperCanonGridId, cp.tile);
+                const std::int32_t minAlly = alliedAnchors.empty()
+                    ? UNIFIED_PROD_UNREACHABLE_TURNS
+                    : minAnchorTurns(ctx, alliedAnchors, capperCanonGridId, cp.tile);
                 const auto losesRace = [&](std::int32_t otherT, std::int32_t ownT) {
                     return cp.singleTurnStepActivate ? (otherT <= ownT) : (otherT + 1 < ownT);
                 };
                 if (!enemyAnchors.empty())
                 {
-                    const std::int32_t minEnemy = minAnchorTurns(ctx, enemyAnchors, capperCanonGridId, cp.tile);
                     cp.enemyCapperTurn = minEnemy;
                     propEnemyCapperTurn[pi] = minEnemy;
-                    if (minEnemy < UNIFIED_PROD_UNREACHABLE_TURNS && losesRace(minEnemy, minOwnEff))
+                    if (!ownAnchors.empty() && minEnemy < UNIFIED_PROD_UNREACHABLE_TURNS && losesRace(minEnemy, minOwnEff))
                     {
                         if (!inp.friendlyTransports.empty())
                         {
@@ -2214,9 +2226,8 @@ namespace Coordinator::ProdLiveInternal
                             cp.blocked = true;
                     }
                 }
-                if (!cp.blocked && !alliedAnchors.empty())
+                if (!ownAnchors.empty() && !cp.blocked && !alliedAnchors.empty())
                 {
-                    const std::int32_t minAlly = minAnchorTurns(ctx, alliedAnchors, capperCanonGridId, cp.tile);
                     if (minAlly < UNIFIED_PROD_UNREACHABLE_TURNS && losesRace(minAlly, minOwnEff))
                     {
                         if (!inp.friendlyTransports.empty() && propOwnFerryArrive[pi] >= UNIFIED_PROD_UNREACHABLE_TURNS)
@@ -2233,7 +2244,7 @@ namespace Coordinator::ProdLiveInternal
                             cp.blocked = true;
                     }
                 }
-                if (cp.singleTurnStepActivate)
+                if (cp.singleTurnStepActivate && !ownAnchors.empty())
                 {
                     if (!inp.friendlyTransports.empty() && minOwnEff >= horizon &&
                         propOwnFerryArrive[pi] >= UNIFIED_PROD_UNREACHABLE_TURNS)
@@ -2259,6 +2270,11 @@ namespace Coordinator::ProdLiveInternal
                     if (minOwnEff >= horizon)
                         cp.blocked = true;
                 }
+                const std::int32_t minFriendlyEff = std::min(minOwnEff, minAlly);
+                propOwnCapperTurn[pi] = minFriendlyEff;
+                cp.hasEnemyBlocked = true;
+                cp.enemyBlocked = (minFriendlyEff < UNIFIED_PROD_UNREACHABLE_TURNS && losesRace(minFriendlyEff, minEnemy)) ||
+                    (cp.singleTurnStepActivate && minEnemy >= horizon);
             }
 
             const std::size_t propCount = inp.properties.size();
@@ -2600,6 +2616,80 @@ namespace Coordinator::ProdLiveInternal
         const std::int32_t busyOwnCappers = claimLiveCappersSimultaneously(
             ctx, horizon, inp, ownLiveCappers, inp.properties, nullptr, hasCombatPresence,
             &propEnemyStrikeTurn, &propEnemyCapperTurn, &ownClaimedOnFoot, roster.canonToLocal);
+
+        // Conserved 1:1 sequential enemy capper claims so mirrored production never treats 2 cappers as claiming 30 cities.
+        {
+            std::vector<ProductionCapturableProperty> mirroredProps = inp.properties;
+            for (auto & mp : mirroredProps)
+            {
+                if (mp.owner == OwnerSign::Ours)
+                    mp.owner = OwnerSign::Enemy;
+                else if (mp.owner == OwnerSign::Enemy)
+                    mp.owner = OwnerSign::Ours;
+                mp.blocked = mp.hasEnemyBlocked ? mp.enemyBlocked : false;
+                mp.claimedTurn = horizon;
+            }
+            std::vector<ActiveLiveCapper> enemyLiveCappers;
+            bool enemyHasCombatPresence = false;
+            for (std::size_t ei = 0; ei < inp.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
+            {
+                const auto & eu = inp.enemies[ei];
+                Unit * pEu = roster.hostileLiveUnits[ei];
+                if (eu.isProjected || eu.hp <= 0.0 || pEu == nullptr || pEu->getOwner() == nullptr)
+                    continue;
+                if (!eu.canCapture && eu.replacementCost > 0)
+                    enemyHasCombatPresence = true;
+                if (!eu.canCapture || eu.movementPoints <= 0)
+                    continue;
+                const std::int32_t rate = std::max<std::int32_t>(1, eu.captureRate > 0 ? eu.captureRate : UNIT_HP_STEPS);
+                const std::int32_t capTurns = std::max<std::int32_t>(1, (capPts + rate - 1) / rate);
+                std::int32_t curTurn = 1;
+                bool busyInitial = false;
+                if (eu.knowledgeUnitIndex >= 0 &&
+                    static_cast<std::size_t>(eu.knowledgeUnitIndex) < ctx.knowledge.units().size())
+                {
+                    const auto & ek = ctx.knowledge.units()[static_cast<std::size_t>(eu.knowledgeUnitIndex)];
+                    if (ek.capturePoints > 0)
+                    {
+                        busyInitial = true;
+                        const std::int32_t remTurns = std::max<std::int32_t>(1, (capPts - ek.capturePoints + rate - 1) / rate);
+                        curTurn += remTurns;
+                        for (auto & mp : mirroredProps)
+                        {
+                            if (mp.tile == eu.tile && mp.owner != OwnerSign::Ours)
+                            {
+                                mp.claimedTurn = std::min(mp.claimedTurn, curTurn);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (curTurn < horizon - 1)
+                {
+                    const int eCid = (eu.gridId >= 0 && static_cast<std::size_t>(eu.gridId) < roster.localToCanon.size())
+                        ? roster.localToCanon[static_cast<std::size_t>(eu.gridId)]
+                        : ctx.ensurePlayerUnitCanonGrid(*pEu->getOwner(), pEu->getUnitID());
+                    enemyLiveCappers.push_back(ActiveLiveCapper{
+                        .curTile = eu.tile,
+                        .curTurn = curTurn,
+                        .move = std::max<int>(1, eu.movementPoints),
+                        .capTurns = capTurns,
+                        .canonGridId = eCid,
+                        .fwd = nullptr,
+                        .busyInitial = busyInitial,
+                        .passengerIdx = NO_UNIT,
+                    });
+                }
+            }
+            claimLiveCappersSimultaneously(
+                ctx, horizon, inp, enemyLiveCappers, mirroredProps, nullptr, enemyHasCombatPresence,
+                nullptr, &propOwnCapperTurn, nullptr, roster.canonToLocal, false, true);
+            for (std::size_t pi = 0; pi < inp.properties.size() && pi < mirroredProps.size(); ++pi)
+            {
+                inp.properties[pi].enemySequentialClaimedTurn = mirroredProps[pi].claimedTurn;
+                inp.properties[pi].hasEnemySequentialClaimedTurn = true;
+            }
+        }
         std::vector<std::uint8_t> committedCapperMask(ctx.knowledge.units().size(), 0);
         for (std::size_t ci = 0; ci < ownLiveCappers.size() && ci < ownClaimedOnFoot.size(); ++ci)
         {
