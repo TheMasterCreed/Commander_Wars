@@ -2925,10 +2925,16 @@ namespace Coordinator
                 if (cand.capture.has_value())
                 {
                     if (cand.capture->turnsUntilOwned <= 0)
-                        continue;
-                    baseDelay = 1;
-                    activeTile = cand.destination;
-                    carried = (cand.origin == cand.destination ? known.capturePoints : 0) + known.captureRate;
+                    {
+                        // Capper finishes on Turn 0 and is free to move on Turn 1 with zero carried points.
+                        carried = 0;
+                    }
+                    else
+                    {
+                        baseDelay = 1;
+                        activeTile = cand.destination;
+                        carried = (cand.origin == cand.destination ? known.capturePoints : 0) + known.captureRate;
+                    }
                 }
             }
             else if (known.capturePoints > 0)
@@ -2963,8 +2969,6 @@ namespace Coordinator
                 finishedStratTiles.push_back(ep.tile);
                 if (matchedOwnTurnOut != nullptr)
                     matchedOwnTurnOut->emplace_back(ep.tile, 0);
-                if (m_stockContext.valid() && ep.isFromProductionModel)
-                    continue;
                 const MilliFunds val = StockHelper::strategicPropNetAtTurn(
                     *this, ep, false, 0, baseHorizon, liveEnemySilos, liveSiloValue);
                 if (val > 0)
