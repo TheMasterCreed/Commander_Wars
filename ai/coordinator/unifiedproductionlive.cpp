@@ -470,8 +470,10 @@ namespace Coordinator
             std::size_t eOwnProdSiteCnt = 0;
             const MilliFunds eSiteMaxCapSum = computeSiteMaxCapSum(eInp.sites, eInp.templates, OwnerSign::Ours, eOwnProdSiteCnt);
             totalEnemyProdSiteCnt += eOwnProdSiteCnt;
+            const std::vector<MilliFunds> eProjectedIncome =
+                projectSideCaptureIncomeCurve(ctx, enemyRoster, eIncome, eInp.horizonTurns);
             eInp.futureCombatCapByTurn = buildProjectedCombatCapCurve(
-                eInp.totalFriendlyCombatCapital, eWave0Budget, eIncome, eSiteMaxCapSum, eInp.horizonTurns);
+                eInp.totalFriendlyCombatCapital, eWave0Budget, eIncome, eSiteMaxCapSum, eInp.horizonTurns, eProjectedIncome);
             eInp.enemyFutureCombatCapByTurn = ownFutureCombatCap;
             collectVictoryAndPropertiesForSide(ctx, enemyRoster, eInp.futureCombatCapByTurn, ownFutureCombatCap);
             reserveEnemyConnectedGroundSites(ctx, enemyRoster);
@@ -865,8 +867,11 @@ namespace Coordinator
 
         std::size_t ownProdSiteCnt = 0;
         const MilliFunds ownSiteMaxCapSum = computeSiteMaxCapSum(input.sites, input.templates, OwnerSign::Ours, ownProdSiteCnt);
+        const std::vector<MilliFunds> ownProjectedIncome =
+            projectSideCaptureIncomeCurve(ctx, ownRoster, input.nextTurnIncome, input.horizonTurns);
         const std::vector<MilliFunds> ownFutureCombatCap = buildProjectedCombatCapCurve(
-            input.totalFriendlyCombatCapital, input.currentFunds, input.nextTurnIncome, ownSiteMaxCapSum, input.horizonTurns);
+            input.totalFriendlyCombatCapital, input.currentFunds, input.nextTurnIncome, ownSiteMaxCapSum,
+            input.horizonTurns, ownProjectedIncome);
         std::vector<MilliFunds> totalEnemyFutureCombatCap(
             static_cast<std::size_t>(std::max<std::int32_t>(1, input.horizonTurns)), input.totalEnemyCombatCapital);
         const MilliFunds liveSiloSwingOwn = computeLiveSiloSwing(

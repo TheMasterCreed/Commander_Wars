@@ -609,6 +609,11 @@ namespace Coordinator
         MilliFunds combatBonusCaptureValue(TilePoint tile, std::int32_t ownTurn, std::int32_t horizon,
                                            bool forEnemy = false, bool includeOneShotAndHq = true) const;
 
+        // SSOT aura horizon conservation: Class 1 live stock + Class 2 turnover flow normalized once.
+        static MilliFunds computeAuraSideValue(MilliFunds liveCap, std::span<const MilliFunds> futureByTurn,
+                                               MilliFunds fallbackPerTurnFlow, double bonusFrac,
+                                               std::int32_t startTurn, std::int32_t horizon);
+
         // Lists all unowned strategic bonus sites (HQ, Factories, Airports, Ports, Com Towers) for capture valuation.
         std::vector<std::pair<TilePoint, OwnerSign>> strategicCaptureTiles() const;
 

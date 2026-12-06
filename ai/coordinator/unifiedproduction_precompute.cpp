@@ -6661,43 +6661,9 @@ namespace Coordinator
             : 0;
         if (parentSurplusWork != nullptr)
             *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - baseSurplusUsed);
-        std::vector<std::int32_t> futureClaimed(propCount, H);
-        for (std::size_t pi = 0; pi < propCount && pi < futureClaimed.size(); ++pi)
-        {
-            const bool walkReachable =
-                pi < fast.ownSiteCapperWalkFloorBase.size() &&
-                fast.ownSiteCapperWalkFloorBase[pi] < UNIFIED_PROD_UNREACHABLE_TURNS;
-            if (m_input.properties[pi].owner == OwnerSign::Ours || walkReachable)
-                futureClaimed[pi] = 0;
-        }
-        std::vector<double> futureCoverage = baseCoverage;
-        const std::size_t enemyCount = m_input.enemies.size();
-        for (std::size_t ei = 0; ei < enemyCount && ei < futureCoverage.size(); ++ei)
-        {
-            if (futureCoverage[ei] >= 1.0 || m_input.enemies[ei].hp <= 0.0 || m_input.enemies[ei].isProjected)
-                continue;
-            bool reachableFromOwn = false;
-            for (const int osi : ownSites)
-            {
-                for (const int ti : m_input.sites[static_cast<std::size_t>(osi)].buildableTemplateIndices)
-                {
-                    if (ti < 0 || static_cast<std::size_t>(ti) >= tmplCount)
-                        continue;
-                    const auto & tmpl = m_input.templates[static_cast<std::size_t>(ti)];
-                    if (!tmpl.hasWeapons || ei >= tmpl.baseDamageVsEnemy.size() || tmpl.baseDamageVsEnemy[ei] <= 0.0)
-                        continue;
-                    if (moveTurnsSiteToEnemy(osi, tmpl, ei) < UNIFIED_PROD_UNREACHABLE_TURNS)
-                    {
-                        reachableFromOwn = true;
-                        break;
-                    }
-                }
-                if (reachableFromOwn)
-                    break;
-            }
-            if (reachableFromOwn)
-                futureCoverage[ei] = 1.0;
-        }
+        // Let the multi-wave rollout itself claim properties and cover enemies turn-by-turn from true physical state.
+        const std::vector<std::int32_t> & futureClaimed = baseClaimed;
+        const std::vector<double> & futureCoverage = baseCoverage;
         const std::int32_t rolloutWaves = incWaves;
         std::int64_t futSurplusUsed = 0;
         const std::int64_t futShare = currentAvailPool();

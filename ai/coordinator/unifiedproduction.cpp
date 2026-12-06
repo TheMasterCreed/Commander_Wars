@@ -1279,32 +1279,66 @@ namespace Coordinator
         return buildMirroredEnemyProductionInput(src, workLeft);
     }
 
+    MilliFunds UnifiedProductionModel::computeAuraSideValue(MilliFunds liveCap,
+                                                            std::span<const MilliFunds> futureByTurn,
+                                                            MilliFunds fallbackPerTurnFlow,
+                                                            double bonusFrac, std::int32_t startTurn,
+                                                            std::int32_t horizon)
+    {
+        if (bonusFrac <= 0.0 || startTurn < 0 || startTurn >= horizon || horizon <= 0)
+            return 0;
+        const std::int32_t denomH = std::max<std::int32_t>(1, horizon);
+        const MilliFunds safeLive = std::max<MilliFunds>(0, liveCap);
+        // Class 1 live army stock scales linearly by remaining horizon fraction with no double /H.
+        const MilliFunds liveAura = static_cast<MilliFunds>(std::llround(
+            (static_cast<double>(safeLive) * bonusFrac * static_cast<double>(denomH - startTurn)) /
+            static_cast<double>(denomH)));
+        // Class 2 steady-state production turnover flow normalized once over the relevance horizon.
+        double flowAuraSum = 0.0;
+        for (std::int32_t tau = startTurn; tau < horizon; ++tau)
+        {
+            MilliFunds flow = 0;
+            if (!futureByTurn.empty())
+            {
+                const std::size_t idx = static_cast<std::size_t>(tau);
+                if (idx == 0)
+                    flow = std::max<MilliFunds>(0, futureByTurn[0] - safeLive);
+                else if (idx < futureByTurn.size())
+                    flow = std::max<MilliFunds>(0, futureByTurn[idx] - futureByTurn[idx - 1]);
+                else if (futureByTurn.size() >= 2)
+                    flow = std::max<MilliFunds>(0, futureByTurn.back() - futureByTurn[futureByTurn.size() - 2]);
+            }
+            else
+            {
+                flow = std::max<MilliFunds>(0, fallbackPerTurnFlow);
+            }
+            flowAuraSum += static_cast<double>(flow) * bonusFrac;
+        }
+        const MilliFunds flowAura = scalePaybackToRelevanceHorizon(
+            static_cast<MilliFunds>(std::llround(flowAuraSum)), denomH);
+        return liveAura + flowAura;
+    }
+
     MilliFunds UnifiedProductionModel::auraCaptureSideValue(MilliFunds liveCap,
                                                             const std::vector<MilliFunds> & futureByTurn,
                                                             double bonusFrac, std::int32_t startTurn,
                                                             std::int32_t horizon) const
     {
-        if (bonusFrac <= 0.0 || startTurn < 0 || startTurn >= horizon || horizon <= 0)
-            return 0;
-        const std::int32_t denomH = std::max<std::int32_t>(1, horizon);
-        double engagedAuraSum = 0.0;
-        for (std::int32_t tau = startTurn; tau < horizon; ++tau)
+        const bool isEnemyCurve = (&futureByTurn == &m_input.enemyFutureCombatCapByTurn);
+        const OwnerSign sideOwner = isEnemyCurve ? OwnerSign::Enemy : OwnerSign::Ours;
+        bool hasSideSite = false;
+        MilliFunds enemySiteIncome = 0;
+        for (const UnifiedProductionSite & s : m_input.sites)
         {
-            MilliFunds standing = liveCap;
-            if (!futureByTurn.empty())
-            {
-                const MilliFunds proj = static_cast<std::size_t>(tau) < futureByTurn.size()
-                    ? futureByTurn[static_cast<std::size_t>(tau)]
-                    : futureByTurn.back();
-                standing = std::max(liveCap, proj);
-            }
-            else
-            {
-                standing = liveCap + m_input.nextTurnIncome * static_cast<MilliFunds>(tau);
-            }
-            engagedAuraSum += (static_cast<double>(standing) / static_cast<double>(denomH)) * bonusFrac;
+            if (s.owner != sideOwner || s.buildableTemplateIndices.empty())
+                continue;
+            hasSideSite = true;
+            if (isEnemyCurve && s.ownerIncome > enemySiteIncome)
+                enemySiteIncome = s.ownerIncome;
         }
-        return scalePaybackToRelevanceHorizon(static_cast<MilliFunds>(std::llround(engagedAuraSum)), denomH);
+        const MilliFunds sideIncome = isEnemyCurve ? enemySiteIncome : m_input.nextTurnIncome;
+        const MilliFunds fallbackFlow = hasSideSite ? std::max<MilliFunds>(0, sideIncome) : 0;
+        return computeAuraSideValue(liveCap, futureByTurn, fallbackFlow, bonusFrac, startTurn, horizon);
     }
 
     MilliFunds UnifiedProductionModel::ownStrategicCaptureLoss(TilePoint ownTile, std::int32_t captureTurn,

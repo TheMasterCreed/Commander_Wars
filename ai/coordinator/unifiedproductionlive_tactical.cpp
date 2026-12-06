@@ -289,25 +289,9 @@ namespace Coordinator::ProdLiveInternal
             if (bonusFrac <= 0.0 || ownTurn < 0 || ownTurn >= horizon || horizon <= 0)
                 return 0;
             const std::int32_t denomH = std::max<std::int32_t>(1, horizon);
-            if (!futureCurve.empty())
-            {
-                __int128 armySum = 0;
-                for (std::int32_t tau = ownTurn; tau < horizon; ++tau)
-                {
-                    const MilliFunds proj = static_cast<std::size_t>(tau) < futureCurve.size()
-                        ? futureCurve[static_cast<std::size_t>(tau)]
-                        : futureCurve.back();
-                    armySum += std::max(liveCap, proj);
-                }
-                const MilliFunds rawAura = static_cast<MilliFunds>(std::llround(
-                    static_cast<double>(armySum) * bonusFrac));
-                return scalePaybackToRelevanceHorizon(rawAura, denomH);
-            }
-            const std::int32_t remTurns = std::max<std::int32_t>(0, horizon - ownTurn);
-            const MilliFunds sideArmy = std::max(liveCap, armyScale);
-            const MilliFunds rawAura = static_cast<MilliFunds>(std::llround(
-                static_cast<double>(sideArmy) * bonusFrac * static_cast<double>(remTurns)));
-            return scalePaybackToRelevanceHorizon(rawAura, denomH);
+            const MilliFunds fallbackFlow = futureCurve.empty() ? std::max<MilliFunds>(0, armyScale / denomH) : 0;
+            return UnifiedProductionModel::computeAuraSideValue(
+                liveCap, futureCurve, fallbackFlow, bonusFrac, ownTurn, horizon);
         }
 
         MilliFunds propHorizonValue(const LiveBoardFactCache & ctx, std::int32_t horizon,
@@ -1379,19 +1363,155 @@ namespace Coordinator::ProdLiveInternal
         }
     }
 
-    std::vector<MilliFunds> buildProjectedCombatCapCurve(
-        MilliFunds liveCap, MilliFunds curFunds, MilliFunds perTurnIncome,
-        MilliFunds siteMaxCapSum, std::int32_t horizon)
+    namespace
+    {
+        struct ProjectedCapAnchor
+        {
+            TilePoint tile{INVALID_TILE};
+            int canonGrid{NO_UNIT};
+            std::int32_t move{1};
+        };
+
+        void collectLiveCapperAnchors(
+            LiveBoardFactCache & ctx, std::span<Unit * const> units, std::span<const int> kis,
+            std::vector<ProjectedCapAnchor> & dst, std::int32_t & capRateOut, std::size_t * countOut)
+        {
+            for (std::size_t i = 0; i < units.size() && i < kis.size(); ++i)
+            {
+                Unit * pU = units[i];
+                const int ki = kis[i];
+                if (pU == nullptr || pU->getOwner() == nullptr || ki < 0 ||
+                    static_cast<std::size_t>(ki) >= ctx.knowledge.units().size())
+                    continue;
+                const auto & ku = ctx.knowledge.units()[static_cast<std::size_t>(ki)];
+                if (!ku.canCapture || ku.hpRounded <= 0)
+                    continue;
+                const int canonG = ctx.ensurePlayerUnitCanonGrid(*pU->getOwner(), pU->getUnitID());
+                const std::int32_t mv = std::max<std::int32_t>(1, ku.movementPoints);
+                if (ku.captureRate > 0)
+                    capRateOut = std::max(capRateOut, ku.captureRate);
+                dst.push_back({{pU->getX(), pU->getY()}, canonG, mv});
+                if (countOut != nullptr)
+                    ++(*countOut);
+            }
+        }
+    } // namespace
+
+    std::vector<MilliFunds> projectSideCaptureIncomeCurve(
+        LiveBoardFactCache & ctx, const SideUnitRoster & roster,
+        MilliFunds baseIncome, std::int32_t horizon)
     {
         const std::size_t hSz = static_cast<std::size_t>(std::max<std::int32_t>(1, horizon));
-        std::vector<MilliFunds> curve(hSz, liveCap);
-        const MilliFunds capPerTurn = siteMaxCapSum > 0 ? siteMaxCapSum : std::max(curFunds, perTurnIncome);
-        MilliFunds acc = liveCap + std::min(std::max<MilliFunds>(0, curFunds), capPerTurn);
+        std::vector<MilliFunds> curve(hSz, std::max<MilliFunds>(0, baseIncome));
+        if (ctx.properties.empty() || hSz <= 1)
+            return curve;
+        std::vector<ProjectedCapAnchor> ownAnchors;
+        std::vector<ProjectedCapAnchor> oppAnchors;
+        std::size_t ownCapSiteCnt = 0;
+        std::int32_t capRate = UNIT_HP_STEPS;
+        // Dynamically filter sites to those able to build a capper template (zero non-capper Airports/Harbours).
+        for (const auto & s : roster.input.sites)
+        {
+            if (s.owner != OwnerSign::Ours && s.owner != OwnerSign::Enemy)
+                continue;
+            int bestCanon = NO_UNIT;
+            std::int32_t bestMove = 0;
+            for (const int ti : s.buildableTemplateIndices)
+            {
+                if (ti < 0 || static_cast<std::size_t>(ti) >= roster.input.templates.size())
+                    continue;
+                const auto & t = roster.input.templates[static_cast<std::size_t>(ti)];
+                if (!t.canCapture || t.captureRate <= 0 || t.movementPoints <= 0)
+                    continue;
+                capRate = std::max(capRate, t.captureRate);
+                if (t.gridId >= 0 && static_cast<std::size_t>(t.gridId) < roster.localToCanon.size() &&
+                    t.movementPoints > bestMove)
+                {
+                    bestMove = t.movementPoints;
+                    bestCanon = roster.localToCanon[static_cast<std::size_t>(t.gridId)];
+                }
+            }
+            if (bestCanon < 0 || bestMove <= 0)
+                continue;
+            if (s.owner == OwnerSign::Ours)
+            {
+                ownAnchors.push_back({s.tile, bestCanon, bestMove});
+                ++ownCapSiteCnt;
+            }
+            else
+            {
+                oppAnchors.push_back({s.tile, bestCanon, bestMove});
+            }
+        }
+        std::size_t ownCapperCnt = 0;
+        collectLiveCapperAnchors(ctx, roster.ownLiveUnits, roster.ownLiveUnitKis, ownAnchors, capRate, &ownCapperCnt);
+        collectLiveCapperAnchors(ctx, roster.hostileLiveUnits, roster.hostileLiveUnitKis, oppAnchors, capRate, nullptr);
+        if (ownAnchors.empty())
+            return curve;
+        const std::int32_t capTurns = std::max<std::int32_t>(
+            1, (std::max<std::int32_t>(1, ctx.defaultCapPoints) + capRate - 1) / capRate);
+        std::vector<std::pair<std::int32_t, MilliFunds>> closerNeutrals;
+        for (const auto & prop : ctx.properties)
+        {
+            if (prop.ownerId != NO_OWNER || !prop.capturable)
+                continue;
+            const MilliFunds inc = toMilliFunds(std::max<qint32>(0, prop.incomePerTurn > 0 ? prop.incomePerTurn : prop.baseIncome));
+            if (inc <= 0)
+                continue;
+            const TilePoint pt{prop.x, prop.y};
+            // Use exact turn-stepped MP reset via cached mobility grids so unreachable islands are skipped cleanly.
+            std::int32_t ownT = UNIFIED_PROD_UNREACHABLE_TURNS;
+            for (const auto & a : ownAnchors)
+                ownT = std::min(ownT, ctx.liveMoveTurnsBetween(a.canonGrid, a.tile, a.move, pt));
+            if (ownT >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                continue;
+            std::int32_t oppT = UNIFIED_PROD_UNREACHABLE_TURNS;
+            for (const auto & a : oppAnchors)
+                oppT = std::min(oppT, ctx.liveMoveTurnsBetween(a.canonGrid, a.tile, a.move, pt));
+            if (ownT < oppT)
+            {
+                const std::int32_t eta = std::max<std::int32_t>(1, ownT) + capTurns;
+                if (eta < horizon)
+                    closerNeutrals.emplace_back(eta, inc);
+            }
+        }
+        std::stable_sort(closerNeutrals.begin(), closerNeutrals.end(),
+                         [](const std::pair<std::int32_t, MilliFunds> & a, const std::pair<std::int32_t, MilliFunds> & b) {
+                             return a.first != b.first ? (a.first < b.first) : (a.second > b.second);
+                         });
+        // Conserve capture growth by capper-capable sites and live cappers so Day-2 aura sees realistic income ramp.
+        const std::size_t slotCnt = std::max<std::size_t>(1, ownCapSiteCnt + ownCapperCnt);
+        std::vector<std::int32_t> slotAvail(slotCnt, 0);
+        for (const auto & [eta, inc] : closerNeutrals)
+        {
+            auto bestSlot = std::ranges::min_element(slotAvail);
+            const std::int32_t fin = std::max(eta, *bestSlot + capTurns);
+            if (fin >= horizon)
+                continue;
+            *bestSlot = fin;
+            for (std::size_t tau = static_cast<std::size_t>(fin); tau < hSz; ++tau)
+                curve[tau] += inc;
+        }
+        return curve;
+    }
+
+    std::vector<MilliFunds> buildProjectedCombatCapCurve(
+        MilliFunds liveCap, MilliFunds curFunds, MilliFunds perTurnIncome,
+        MilliFunds siteMaxCapSum, std::int32_t horizon,
+        std::span<const MilliFunds> projectedWaveIncome)
+    {
+        const std::size_t hSz = static_cast<std::size_t>(std::max<std::int32_t>(1, horizon));
+        const MilliFunds safeLive = std::max<MilliFunds>(0, liveCap);
+        std::vector<MilliFunds> curve(hSz, safeLive);
+        // Zero-factory sides have zero build turnover and reduce purely to Class 1 live army stock.
+        if (siteMaxCapSum <= 0)
+            return curve;
+        MilliFunds acc = safeLive + std::min(std::max<MilliFunds>(0, curFunds), siteMaxCapSum);
         curve[0] = acc;
-        const MilliFunds stepInc = std::min(std::max<MilliFunds>(0, perTurnIncome), capPerTurn);
         for (std::size_t tau = 1; tau < hSz; ++tau)
         {
-            acc += stepInc;
+            const MilliFunds incTau = tau < projectedWaveIncome.size() ? projectedWaveIncome[tau] : perTurnIncome;
+            acc += std::min(std::max<MilliFunds>(0, incTau), siteMaxCapSum);
             curve[tau] = acc;
         }
         return curve;

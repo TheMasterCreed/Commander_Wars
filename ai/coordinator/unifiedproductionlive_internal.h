@@ -365,9 +365,14 @@ namespace Coordinator::ProdLiveInternal
         std::span<const MilliFunds> ownFutureCombatCap,
         std::span<const MilliFunds> totalEnemyFutureCombatCap);
 
+    std::vector<MilliFunds> projectSideCaptureIncomeCurve(
+        LiveBoardFactCache & ctx, const SideUnitRoster & roster,
+        MilliFunds baseIncome, std::int32_t horizon);
+
     std::vector<MilliFunds> buildProjectedCombatCapCurve(
         MilliFunds liveCap, MilliFunds curFunds, MilliFunds perTurnIncome,
-        MilliFunds siteMaxCapSum, std::int32_t horizon);
+        MilliFunds siteMaxCapSum, std::int32_t horizon,
+        std::span<const MilliFunds> projectedWaveIncome = {});
 
     MilliFunds computeSiteMaxCapSum(
         const std::vector<UnifiedProductionSite> & sites,
