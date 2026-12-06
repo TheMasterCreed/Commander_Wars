@@ -153,6 +153,7 @@ namespace Coordinator
             int guardHorizon{1};
             int excludingCargoKi{NO_UNIT};
             int convoyPoolBonus{0};
+            qint32 transportOwnerId{NO_OWNER};
             bool forEnemy{false};
             bool requireMeleeScreen{false};
             std::vector<int> convoyAttackers;
@@ -169,6 +170,7 @@ namespace Coordinator
                 h = hashCombine(h, static_cast<std::size_t>(k.guardHorizon));
                 h = hashCombine(h, static_cast<std::size_t>(k.excludingCargoKi));
                 h = hashCombine(h, static_cast<std::size_t>(k.convoyPoolBonus));
+                h = hashCombine(h, static_cast<std::size_t>(k.transportOwnerId));
                 h = hashCombine(h, (static_cast<std::size_t>(k.forEnemy) << 1) |
                                        static_cast<std::size_t>(k.requireMeleeScreen));
                 h = hashCombine(h, k.convoyAttackers.size());
@@ -578,6 +580,55 @@ namespace Coordinator
             return false;
         }
 
+        static bool guardPreventsDropCapture(
+            const UnifiedTeamEvaluator & self,
+            int guardKi,
+            double guardHp,
+            int guardMinR,
+            int cargoKi,
+            TilePoint propTile,
+            int arrTurn,
+            int capFinishTurn,
+            int horizon)
+        {
+            const double baseDmg = self.maxWeaponBaseDamage(guardKi, cargoKi, guardMinR);
+            if (baseDmg <= 0.0)
+                return false;
+            if (cargoKi < 0 || static_cast<std::size_t>(cargoKi) >= self.m_local.units.size())
+                return true;
+            const auto & cp = self.m_local.units[static_cast<std::size_t>(cargoKi)];
+            if (!cp.capper)
+                return true;
+            const int capPts = self.m_stockField.capturePointsToCapture() > 0
+                ? self.m_stockField.capturePointsToCapture() : DEFAULT_FERRY_CAP_PTS;
+            const auto & known = self.m_knowledge.units()[static_cast<std::size_t>(cargoKi)];
+            const int origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
+            const int origRate = known.captureRate > 0 ? known.captureRate : origHp;
+            double curHp = cp.realHp >= 0.0 ? cp.realHp : static_cast<double>(origHp);
+            const int initSteps = std::max(1, ceilHpSteps(curHp));
+            const int firstRate = std::max(1, replyCaptureRate(origRate, std::max(0, origHp - initSteps), false, origHp));
+            const int capTurns = std::max(1, (capPts + firstRate - 1) / firstRate);
+            const int capStartTurn = std::max(1, capFinishTurn - capTurns + 1);
+            const int stepsBeforeHit = std::max(1, arrTurn - capStartTurn + 1);
+            int carried = firstRate * stepsBeforeHit;
+            if (carried >= capPts)
+                return false;
+            const TerrainDefenseRule defRule = self.m_local.defense ? self.m_local.defense(cargoKi, propTile) : TerrainDefenseRule{};
+            const int simEnd = std::max(capFinishTurn + 1, horizon);
+            for (int t = std::max(arrTurn, capStartTurn); t < simEnd; ++t)
+            {
+                const double raw = terrainReducedDamage(defRule, baseDmg, guardHp, ceilHpSteps(curHp));
+                curHp = engineHpAfterReply(curHp, engineShotDamage(raw));
+                if (curHp <= 0.0)
+                    return true;
+                const int remSteps = std::max(1, ceilHpSteps(curHp));
+                carried += std::max(1, replyCaptureRate(origRate, std::max(0, origHp - remSteps), false, origHp));
+                if (carried >= capPts)
+                    return false;
+            }
+            return true;
+        }
+
         static bool isDropPropertyGuardedAndUncovered(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
@@ -588,13 +639,17 @@ namespace Coordinator
             bool forEnemy,
             bool requireMeleeScreenForArtillery,
             int convoyPoolBonus,
-            InterceptionEvalCache * evalCache = nullptr)
+            InterceptionEvalCache * evalCache = nullptr,
+            qint32 transportOwnerId = NO_OWNER)
         {
             if (propTile == INVALID_TILE)
                 return false;
             const int guardHorizon = std::max(1, capFinishTurn);
+            const int horizon = self.m_stockField.horizonTurns() > 0
+                ? self.m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
             const GuardedPropKey gKey{
-                propTile, guardHorizon, excludingCargoKi, convoyPoolBonus, forEnemy, requireMeleeScreenForArtillery,
+                propTile, guardHorizon, excludingCargoKi, convoyPoolBonus, transportOwnerId,
+                forEnemy, requireMeleeScreenForArtillery,
                 std::vector<int>(convoyGuardAttackers.begin(), convoyGuardAttackers.end())};
             if (evalCache != nullptr)
             {
@@ -622,7 +677,11 @@ namespace Coordinator
             for (std::size_t e = 0; e < self.m_local.units.size(); ++e)
             {
                 const auto & ep = self.m_local.units[e];
-                if (!ep.present || ep.enemy == forEnemy || state.aliveAfterReply[e] == 0)
+                // Distinguish distinct hostile players in 3+ player maps so P2 and P3 never treat each other as allies.
+                const bool sameTeamAsTransport = (transportOwnerId != NO_OWNER && e < self.m_knowledge.units().size())
+                    ? (self.m_knowledge.units()[e].ownerId == transportOwnerId || (!forEnemy && !ep.enemy))
+                    : (ep.enemy == forEnemy);
+                if (!ep.present || sameTeamAsTransport || state.aliveAfterReply[e] == 0)
                     continue;
                 if (!ep.enemy && state.isLoadBundled[e] != 0)
                     continue;
@@ -642,7 +701,11 @@ namespace Coordinator
                         const int eMv = self.unitCanMoveAndFire(static_cast<int>(e)) ? std::max(0, ep.movement) : 0;
                         const int arr = self.unitAttackRingTurnSteppedTurns(
                             static_cast<int>(e), ePos, propTile, eMv, eMinR, eMaxR);
-                        if (arr <= guardHorizon)
+                        // Non-occupying guard must arrive strictly before capture completion and actually prevent capture.
+                        if (arr < guardHorizon &&
+                            (excludingCargoKi < 0 || guardPreventsDropCapture(
+                                self, static_cast<int>(e), eHp, eMinR, excludingCargoKi,
+                                propTile, std::max(1, arr), guardHorizon, horizon)))
                             threatensProp = true;
                     }
                 }
@@ -688,7 +751,10 @@ namespace Coordinator
             for (std::size_t f = 0; f < self.m_local.units.size(); ++f)
             {
                 const auto & fp = self.m_local.units[f];
-                if (!fp.present || fp.enemy != forEnemy || state.aliveAfterReply[f] == 0)
+                const bool sameTeamAsTransport = (transportOwnerId != NO_OWNER && f < self.m_knowledge.units().size())
+                    ? (self.m_knowledge.units()[f].ownerId == transportOwnerId || (!forEnemy && !fp.enemy))
+                    : (fp.enemy == forEnemy);
+                if (!fp.present || !sameTeamAsTransport || state.aliveAfterReply[f] == 0)
                     continue;
                 if (!fp.enemy && state.isLoadBundled[f] != 0)
                     continue;
@@ -888,9 +954,11 @@ namespace Coordinator
                         continue;
                     const int convoyPoolBonus = (!forEnemy && usedTargetsOut != nullptr)
                         ? static_cast<int>(usedTargetsOut->size()) : 0;
+                    const qint32 passOwnerId = (pKi >= 0 && static_cast<std::size_t>(pKi) < self.m_knowledge.units().size())
+                        ? self.m_knowledge.units()[static_cast<std::size_t>(pKi)].ownerId : NO_OWNER;
                     if (!skipGuardCheck && isDropPropertyGuardedAndUncovered(
                             self, state, fp.tile, ownTurn, pKi, convoyGuardAttackers, forEnemy, false, convoyPoolBonus,
-                            evalCache))
+                            evalCache, passOwnerId))
                         continue;
                     checkedAdd(totalGain, gain);
                     if (propertyReservations != nullptr)
@@ -2324,6 +2392,8 @@ namespace Coordinator
                             if (!quote)
                                 return std::nullopt;
                             const MilliFunds dVal = *quote;
+                            const qint32 cargoOwnerId = (cKi >= 0 && static_cast<std::size_t>(cKi) < self.m_knowledge.units().size())
+                                ? self.m_knowledge.units()[static_cast<std::size_t>(cKi)].ownerId : NO_OWNER;
                             if (cIsCapper && dVal > 0 && !trialProperties.empty())
                             {
                                 bool guardedProp = false;
@@ -2332,7 +2402,7 @@ namespace Coordinator
                                     const auto & fp = self.m_static->ferryProperties[reservation.property];
                                     if (isDropPropertyGuardedAndUncovered(
                                             self, state, fp.tile, actTurn + capTurnsAtHp(self, cKi, cHp), cKi,
-                                            convoyCombatKis, forEnemy, false, 0, &interceptCache))
+                                            convoyCombatKis, forEnemy, false, 0, &interceptCache, cargoOwnerId))
                                     {
                                         guardedProp = true;
                                         break;
@@ -2346,7 +2416,7 @@ namespace Coordinator
                                 const auto [uMinR, uMaxR] = self.unitAttackRange(cKi);
                                 if (uMinR > 1 && isDropPropertyGuardedAndUncovered(
                                         self, state, drop.unloadTile, actTurn, cKi, convoyCombatKis, forEnemy, true, 0,
-                                        &interceptCache))
+                                        &interceptCache, cargoOwnerId))
                                     continue;
                             }
                             if (dVal > bestVal || (dVal == bestVal && dVal > 0 && sailT < bestSailT))

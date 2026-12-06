@@ -361,6 +361,7 @@ namespace Coordinator
             std::int32_t spawnTurn{0};
             std::int32_t combatTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
+            std::int32_t boughtCapperCount{0};
             std::vector<std::int32_t> claims;
             std::vector<std::uint64_t> guardCovBits;
             DynamicBitMask reservedPassengers;
@@ -374,6 +375,7 @@ namespace Coordinator
             std::int32_t spawnTurn{0};
             std::int32_t combatTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
+            std::int32_t boughtCapperCount{0};
             std::span<const std::int32_t> claims;
             std::span<const std::uint64_t> guardCovBits;
             DynamicBitMaskView reservedPassengers;
@@ -390,6 +392,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.combatTransportSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtTotalCapperTransportSlots));
+                prodHashCombine(h, static_cast<std::size_t>(k.boughtCapperCount));
                 for (const std::int32_t c : k.claims)
                     prodHashCombine(h, static_cast<std::size_t>(c));
                 for (const std::uint64_t b : k.guardCovBits)
@@ -412,6 +415,7 @@ namespace Coordinator
                     a.spawnTurn == b.spawnTurn &&
                     a.combatTransportSlots == b.combatTransportSlots &&
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
+                    a.boughtCapperCount == b.boughtCapperCount &&
                     spanEqual<std::int32_t>(a.claims, b.claims) &&
                     spanEqual<std::uint64_t>(a.guardCovBits, b.guardCovBits);
             }
@@ -2382,12 +2386,13 @@ namespace Coordinator
                                                 UnifiedProductionModel::SmallClaimedCoverage * claimedOut,
                                                 std::int32_t boughtTotalCapperTransportSlots,
                                                 const DynamicBitMask & supportReservationMask,
-                                                DynamicBitMask * reservedPassengers, int * usedCapperSeats)
+                                                DynamicBitMask * reservedPassengers, int * usedCapperSeats,
+                                                std::int32_t boughtCapperCount = 0)
         {
             return m.evaluateTransportGain(
                 siteIdx, tmplIdx, spawnTurn, claims, coverage,
                 combatTransportSlots, claimedOut, boughtTotalCapperTransportSlots,
-                supportReservationMask, reservedPassengers, usedCapperSeats);
+                supportReservationMask, reservedPassengers, usedCapperSeats, boughtCapperCount);
         }
         static MilliFunds evaluateResupplyGain(const UnifiedProductionModel & m, int siteIdx, int tmplIdx,
                                                std::int32_t spawnTurn, const DynamicBitMask & supportReservationMask,
@@ -2533,9 +2538,10 @@ namespace Coordinator
         static bool canStageCapperFerryBase(
             const UnifiedProductionModel & m, int siteIdx, int tmplIdx,
             const UnifiedProductionModel::GreedyTurnOutcome & st,
-            const UnifiedProductionModel::CandidateScore & sc, std::int32_t additionalCappers)
+            const UnifiedProductionModel::CandidateScore & sc, std::int32_t additionalCappers,
+            std::int32_t spawnTurn = 0)
         {
-            return m.canStageCapperFerryBase(siteIdx, tmplIdx, st, sc, additionalCappers);
+            return m.canStageCapperFerryBase(siteIdx, tmplIdx, st, sc, additionalCappers, spawnTurn);
         }
         static std::int32_t siteMinCaptureArrival(const UnifiedProductionModel & m, int siteIdx)
         {

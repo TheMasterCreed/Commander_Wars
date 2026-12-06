@@ -219,6 +219,7 @@ namespace Coordinator
         bool hasEnemySequentialClaimedTurn{false};
         bool enemyBlocked{false};
         bool hasEnemyBlocked{false};
+        std::int32_t defenseStars{UNIFIED_PROD_DEFAULT_SITE_DEFENSE_STARS};
     };
 
     struct EnemySiteCounterThreat
@@ -891,7 +892,8 @@ namespace Coordinator
                                          std::int32_t boughtTotalCapperTransportSlots = 0,
                                          const DynamicBitMask & supportReservationMask = {},
                                          DynamicBitMask * reservedPassengers = nullptr,
-                                         int * usedCapperSeats = nullptr) const;
+                                         int * usedCapperSeats = nullptr,
+                                         std::int32_t boughtCapperCount = 0) const;
 
         // Exact Section 13 conserved rescue credit for fuel-endangered friendly units reachable before crashDay.
         MilliFunds evaluateResupplyGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -1116,7 +1118,8 @@ namespace Coordinator
                                       IncrementalDirtyFlags & d) const;
 
         bool canStageCapperFerryBase(int siteIdx, int tmplIdx, const GreedyTurnOutcome & st,
-                                     const CandidateScore & sc, std::int32_t additionalCappers) const;
+                                     const CandidateScore & sc, std::int32_t additionalCappers,
+                                     std::int32_t spawnTurn = 0) const;
 
         IncrementalDirtyFlags computeDirtyFlags(const GreedyScalarSnapshot & before,
                                                 const GreedyTurnOutcome & after,

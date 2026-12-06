@@ -1336,7 +1336,9 @@ namespace Coordinator::ProdLiveInternal
             }
             if (ctx.map.onMap(prop.x, prop.y))
             {
-                if (Building * pBuilding = ctx.map.getTerrain(prop.x, prop.y)->getBuilding())
+                Terrain * pTerr = ctx.map.getTerrain(prop.x, prop.y);
+                cp.defenseStars = std::max<qint32>(0, pTerr->getBaseDefense());
+                if (Building * pBuilding = pTerr->getBuilding())
                 {
                     cp.income = ctx.computeBuildingIncomeForOwner(*pBuilding, roster.viewer);
                     cp.offensiveBonus = std::max<qint32>(0, pBuilding->getOffensiveBonus());

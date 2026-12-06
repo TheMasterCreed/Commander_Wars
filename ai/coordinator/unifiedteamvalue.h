@@ -877,6 +877,7 @@ namespace Coordinator
             MilliFunds siloLaunchValueEnemy{0};
             MilliFunds siloFerrySwingOwn{0};
             MilliFunds siloFerrySwingEnemy{0};
+            MilliFunds ownedStrategicBaseline{0};
 
             std::vector<std::pair<int, int>> unitRanges;
             std::vector<double> baseDmgRange1;
@@ -1402,6 +1403,7 @@ namespace Coordinator
                 std::vector<MilliFunds> enemyOvermatchLoss;
                 std::vector<int> enemyOvermatchTurn;
                 std::vector<std::uint8_t> enemyConcededMask;
+                std::vector<std::uint8_t> enemyUncommittedMask;
             };
             OvermatchState overmatch;
         };

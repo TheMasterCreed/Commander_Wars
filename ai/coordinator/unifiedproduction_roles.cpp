@@ -131,11 +131,71 @@ namespace Coordinator
             MilliFunds baseVal{0};
         };
 
+        struct CapperDoomThreat
+        {
+            std::size_t enemyIdx{0};
+            double remShare{0.0};
+        };
+
+        constexpr std::size_t CAPPER_DOOM_HP_BITS = 4;
+        constexpr double CAPPER_DOOM_HP_EPS = 1e-9;
+
+        bool capperPreventedByEnemyOnProp(
+            const UnifiedProductionModel & model,
+            const ProductionUnitTemplate & tmpl,
+            const ProductionCapturableProperty & prop,
+            std::size_t ei,
+            double remShare,
+            std::int32_t horizon)
+        {
+            const auto & input = Access::input(model);
+            const auto & e = input.enemies[ei];
+            const double eStrike = (ei < tmpl.enemyFirstStrikeVsMe.size() && Access::enemyCanStrikeTemplate(model, tmpl, ei, e))
+                ? tmpl.enemyFirstStrikeVsMe[ei] : 0.0;
+            if (eStrike <= 0.0 || remShare <= 0.0)
+                return false;
+            const std::int32_t origSteps = static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP);
+            const std::int32_t effEnemySteps = std::clamp<std::int32_t>(
+                static_cast<std::int32_t>(std::ceil(e.hp * remShare - CAPPER_DOOM_HP_EPS)), 0, origSteps);
+            if (effEnemySteps <= 0)
+                return false;
+            const double effEnemyHp = static_cast<double>(effEnemySteps);
+            if (prop.singleTurnStepActivate)
+                return eStrike * (effEnemyHp / UNIFIED_PROD_FULL_HP) >= UNIFIED_PROD_PERCENT_SCALE;
+            const std::int32_t capPts = std::max<std::int32_t>(1, input.capturePointsToCapture);
+            const std::int32_t origRate = std::max<std::int32_t>(1, tmpl.captureRate);
+            double curHp = UNIFIED_PROD_FULL_HP;
+            std::int32_t carried = origRate;
+            if (carried >= capPts)
+                return false;
+            const std::int32_t defStars = std::max<std::int32_t>(0, prop.defenseStars);
+            for (std::int32_t step = 0; step < horizon; ++step)
+            {
+                const double defFactor = Access::modelUnitDefenseFactor(model, tmpl, defStars, curHp);
+                const double hitHp = (eStrike * (effEnemyHp / UNIFIED_PROD_FULL_HP) * defFactor) /
+                    UNIFIED_PROD_HP_PERCENT_PER_STEP;
+                curHp -= hitHp;
+                if (curHp <= CAPPER_DOOM_HP_EPS)
+                    return true;
+                const std::int32_t remSteps = std::clamp<std::int32_t>(
+                    static_cast<std::int32_t>(std::ceil(curHp - CAPPER_DOOM_HP_EPS)), 1, origSteps);
+                const std::int32_t nextRate = origRate == origSteps
+                    ? remSteps
+                    : static_cast<std::int32_t>((static_cast<std::int64_t>(origRate) * remSteps) / origSteps);
+                carried += std::max<std::int32_t>(1, nextRate);
+                if (carried >= capPts)
+                    return false;
+            }
+            return true;
+        }
+
         void appendCapPropMeta(
             const UnifiedProductionModel & model, int p,
-            std::int32_t startTurn, std::int32_t capTurns, const CapperWalkDomain & walkDomain,
+            const ProductionUnitTemplate & tmpl,
+            std::int32_t startTurn, std::int32_t capTurns, std::int32_t horizon,
+            const CapperWalkDomain & walkDomain,
             bool hasCombatPresence, bool hasDirectArmor, std::span<const std::int32_t> claims, std::span<const double> coverage,
-            std::span<const std::size_t> deadlyEnemies,
+            std::span<const CapperDoomThreat> deadlyEnemies,
             std::vector<CapPropMeta> & metas, bool & anySingleTurnProp)
         {
             const auto & input = Access::input(model);
@@ -160,11 +220,13 @@ namespace Coordinator
                      ? (fastPtr->enemyContestsNeutralProp[static_cast<std::size_t>(p)] != 0)
                      : enemyContestsNeutralFallback(model, prop));
             std::int32_t minDoom = UNIFIED_PROD_UNREACHABLE_TURNS;
-            for (const std::size_t ei : deadlyEnemies)
+            for (const CapperDoomThreat & threat : deadlyEnemies)
             {
-                const auto & e = input.enemies[ei];
-                const std::int32_t atkT = (e.tile == prop.tile) ? 0 : Access::enemyAttackTurnsToTile(model, ei, prop.tile);
-                if (atkT < minDoom)
+                const auto & e = input.enemies[threat.enemyIdx];
+                const std::int32_t atkT = (e.tile == prop.tile) ? 0 : Access::enemyAttackTurnsToTile(model, threat.enemyIdx, prop.tile);
+                if (atkT >= minDoom)
+                    continue;
+                if (capperPreventedByEnemyOnProp(model, tmpl, prop, threat.enemyIdx, threat.remShare, horizon))
                     minDoom = atkT;
             }
             const bool hqBlk = Access::isPropHqBlocked(model, static_cast<std::size_t>(p), coverage);
@@ -982,7 +1044,7 @@ namespace Coordinator
                 const auto & vessel = input.templates[static_cast<std::size_t>(leg.hullTemplate)];
                 const auto & captureProperty = input.properties[prop];
                 const bool canRefresh = vessel.refreshesTransportPassengersAtDawn && tmpl.preservesPassengerActivationAtDawn;
-                const auto optimisticArrival = leg.arriveTurns - canRefresh;
+                const auto optimisticArrival = spawnTurn + leg.arriveTurns - canRefresh;
                 const auto completionLowerBound = optimisticArrival + (captureProperty.singleTurnStepActivate ? 0 : capTurns);
                 if (completionLowerBound >= std::min(horizon, origClaims[prop]))
                     continue;
@@ -1061,7 +1123,7 @@ namespace Coordinator
                             const bool datedMovement = finiteRider || !committed.empty() || enumerate != nullptr || requiredBoarding != nullptr;
                             if (!datedMovement && !departBeforeBoarding && !capturesOnLanding && walk <= 1)
                             {
-                                const auto ride = findProductionFerryBoarding(model, vessel, leg.hullOrigin, 1, freeSeats,
+                                const auto ride = findProductionFerryBoarding(model, vessel, leg.hullOrigin, spawnTurn + 1, freeSeats,
                                     committed, route, firstBoard, deadline, sailTurns, false, refreshedPassenger,
                                     requiredBoarding, nullptr, work, leg.hullTemplate);
                                 if (ride)
@@ -1226,7 +1288,7 @@ namespace Coordinator
                                 }
                                 return work == nullptr || !work->exhausted;
                             };
-                            findProductionFerryBoarding(model, vessel, leg.hullOrigin, 1, freeSeats,
+                            findProductionFerryBoarding(model, vessel, leg.hullOrigin, spawnTurn + 1, freeSeats,
                                 committed, route, firstBoard, deadline, sailTurns, false, refreshedPassenger,
                                 requiredBoarding, &visit, work, leg.hullTemplate);
                         };
@@ -1811,7 +1873,7 @@ namespace Coordinator
                     return firstFreeFerrySeat(ferrySeatState, leg.slotStart, leg.slotCount) >= 0;
                 });
             }
-            const bool checkBoughtTr = state.allowPaidFerry && spawnTurn == 0 && snap.transportTablesReady &&
+            const bool checkBoughtTr = state.allowPaidFerry && snap.transportTablesReady &&
                 state.boughtCapperTransportSlots > 0 &&
                 stKey < snap.boughtTransportBySiteCapTmpl.size() &&
                 !snap.boughtTransportBySiteCapTmpl[stKey].empty();
@@ -1854,8 +1916,18 @@ namespace Coordinator
                     const double rem = Access::enemyRemainingShare(model, de, c);
                     const double eStrike = (dei < tmpl.enemyFirstStrikeVsMe.size() && Access::enemyCanStrikeTemplate(model, tmpl, dei, de))
                         ? tmpl.enemyFirstStrikeVsMe[dei] : 0.0;
-                    if (rem > 0.0 && eStrike * (de.hp * rem / UNIFIED_PROD_FULL_HP) >= UNIFIED_PROD_PERCENT_SCALE)
-                        guardUncovMask.set(gFerryBits + hqBits + di);
+                    if (rem > 0.0 && eStrike > 0.0)
+                    {
+                        const auto effSteps = static_cast<std::uint32_t>(std::clamp<std::int32_t>(
+                            static_cast<std::int32_t>(std::ceil(de.hp * rem - CAPPER_DOOM_HP_EPS)),
+                            0, static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP)));
+                        const std::size_t baseBit = gFerryBits + hqBits + di * CAPPER_DOOM_HP_BITS;
+                        for (std::size_t b = 0; b < CAPPER_DOOM_HP_BITS; ++b)
+                        {
+                            if ((effSteps & (1u << b)) != 0)
+                                guardUncovMask.set(baseBit + b);
+                        }
+                    }
                 }
             }
             auto & activeClaims = fast->scratchCapClaims;
@@ -2025,9 +2097,12 @@ namespace Coordinator
                 for (const auto index : tsd.compatibleLiveCapperIndices)
                     record(index);
             }
+            const std::int32_t effBoughtCappers = (spawnTurn > 0 && tsd.hasOwnCapperFactory)
+                ? std::max<std::int32_t>(0, state.capperCount - input.friendlyCapperCount) : 0;
             const ProdInternal::TransportCacheKeyView tView{
                 siteIdx, tmplIdx, spawnTurn, effCombatSlots,
-                state.boughtTotalCapperTransportSlots, state.claimedTurns, trCovBits, reservedHere.view()};
+                state.boughtTotalCapperTransportSlots, effBoughtCappers,
+                state.claimedTurns, trCovBits, reservedHere.view()};
             if (const auto it = fast->transportCache.find(tView); it != fast->transportCache.end())
             {
                 if (profOn)
@@ -2046,7 +2121,7 @@ namespace Coordinator
             out.gain = Access::evaluateTransportGain(
                 model, siteIdx, tmplIdx, spawnTurn, computedClaims,
                 state.coverage, effCombatSlots, &out.localClaimed, state.boughtTotalCapperTransportSlots,
-                reservedHere, &tVal.reservedPassengers, &tVal.usedCapperSeats);
+                reservedHere, &tVal.reservedPassengers, &tVal.usedCapperSeats, effBoughtCappers);
             tVal.gain = out.gain;
             for (std::size_t i = 0; i < computedClaims.size() && i < state.claimedTurns.size(); ++i)
             {
@@ -2058,7 +2133,7 @@ namespace Coordinator
                 fast->transportCache.clear();
             ProdInternal::TransportCacheKey tKey{
                 siteIdx, tmplIdx, spawnTurn, effCombatSlots,
-                state.boughtTotalCapperTransportSlots,
+                state.boughtTotalCapperTransportSlots, effBoughtCappers,
                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
                 std::vector<std::uint64_t>(trCovBits.begin(), trCovBits.end()), std::move(reservedHere)};
             const auto [insIt, _] = fast->transportCache.emplace(std::move(tKey), std::move(tVal));
@@ -2495,7 +2570,7 @@ namespace Coordinator
                 }
             }
         }
-        const bool checkBoughtTransport = allowPaidFerry && spawnTurn == 0 && snapPtr != nullptr && snapPtr->transportTablesReady &&
+        const bool checkBoughtTransport = allowPaidFerry && snapPtr != nullptr && snapPtr->transportTablesReady &&
             boughtCapperTransportSlots > 0 &&
             bKey < snapPtr->boughtTransportBySiteCapTmpl.size() &&
             !snapPtr->boughtTransportBySiteCapTmpl[bKey].empty();
@@ -2515,7 +2590,7 @@ namespace Coordinator
             std::vector<CapPropMeta> metas;
             const bool checkDoomed = snapPtr != nullptr && !snapPtr->enemyLocalEnemyCap.empty() &&
                 (!m_input.friendlyCombatUnits.empty() || !m_input.friendlyPassengers.empty());
-            std::vector<std::size_t> deadlyEnemies;
+            std::vector<CapperDoomThreat> deadlyEnemies;
             if (checkDoomed)
             {
                 for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
@@ -2531,8 +2606,8 @@ namespace Coordinator
                         continue;
                     const double eStrike = (ei < tmpl.enemyFirstStrikeVsMe.size() && enemyCanStrikeTemplate(tmpl, ei, e))
                         ? tmpl.enemyFirstStrikeVsMe[ei] : 0.0;
-                    if (eStrike * (e.hp * rem / UNIFIED_PROD_FULL_HP) >= UNIFIED_PROD_PERCENT_SCALE)
-                        deadlyEnemies.push_back(ei);
+                    if (eStrike > 0.0)
+                        deadlyEnemies.push_back({ei, rem});
                 }
             }
             bool anySingleTurnProp = false;
@@ -2542,7 +2617,7 @@ namespace Coordinator
                 for (const int p : m_fast->activeCapperProps)
                 {
                     appendCapPropMeta(
-                        *this, p, startTurn, capTurns, walkDomain, hasCombatPresence, hasDirectArmor,
+                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence, hasDirectArmor,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }
@@ -2552,7 +2627,7 @@ namespace Coordinator
                 for (int p = 0; p < static_cast<int>(m_input.properties.size()); ++p)
                 {
                     appendCapPropMeta(
-                        *this, p, startTurn, capTurns, walkDomain, hasCombatPresence, hasDirectArmor,
+                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence, hasDirectArmor,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }
@@ -2935,7 +3010,8 @@ namespace Coordinator
                                                              SmallClaimedCoverage * claimedOut,
                                                              std::int32_t boughtTotalCapperTransportSlots,
                                                              const DynamicBitMask & supportReservationMask,
-                                                             DynamicBitMask * reservedPassengers, int * usedCapperSeats) const
+                                                             DynamicBitMask * reservedPassengers, int * usedCapperSeats,
+                                                             std::int32_t boughtCapperCount) const
     {
         if (claimedOut != nullptr)
             claimedOut->clear();
@@ -2998,8 +3074,11 @@ namespace Coordinator
         };
         const auto inheritedCapperReservations = std::ranges::count_if(tsd.compatibleLiveCapperIndices, isReserved);
         const auto liveCapperCount = tsd.compatibleLiveCappers - static_cast<std::int32_t>(inheritedCapperReservations);
+        // Include Wave-0/earlier bought cappers when scoring Wave-1+ transports so staged cappers unlock ferries.
+        const auto priorBoughtCappers = (spawnTurn > 0 && tsd.hasOwnCapperFactory)
+            ? std::max<std::int32_t>(0, boughtCapperCount) : 0;
         const auto compatibleCappers = tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory
-            ? liveCapperCount : m_input.friendlyCapperCount;
+            ? (liveCapperCount + priorBoughtCappers) : m_input.friendlyCapperCount;
         const auto totalCapperTransportSlots =
             tsd.liveCompatibleTransportSlots + std::max<std::int32_t>(0, boughtTotalCapperTransportSlots);
         const auto availCappers = std::max<std::int32_t>(0, compatibleCappers - totalCapperTransportSlots);
@@ -3618,7 +3697,8 @@ namespace Coordinator
                                              after.boughtCombatTrSiteMask != before.boughtCombatTrSiteMask);
             d.supportReservationsChanged = (after.supportReservationMask != before.supportReservationMask);
             d.capperTransportSlotsChanged = (after.boughtCapperTransportSlots != before.boughtCapperTransportSlots ||
-                                             after.boughtTotalCapperTransportSlots != before.boughtTotalCapperTransportSlots);
+                                             after.boughtTotalCapperTransportSlots != before.boughtTotalCapperTransportSlots ||
+                                             after.capperCount != before.capperCount);
             d.capperFerrySeatsChanged = after.capperFerrySeatState != before.capperFerrySeatState ||
                 after.ferryBoardings != before.ferryBoardings;
             d.absorbedE0Changed = (after.absorbedE0StrikerMask != before.absorbedE0StrikerMask);
@@ -3646,7 +3726,8 @@ namespace Coordinator
     }
 
     bool UnifiedProductionModel::canStageCapperFerryBase(int siteIdx, int tmplIdx, const GreedyTurnOutcome & st,
-                                                         const CandidateScore & sc, std::int32_t additionalCappers) const
+                                                         const CandidateScore & sc, std::int32_t additionalCappers,
+                                                         std::int32_t spawnTurn) const
     {
         if (!m_fast || !m_fast->anyTransportTemplate ||
             sc.survivingCapital <= 0 ||
@@ -3667,7 +3748,7 @@ namespace Coordinator
         const auto & tsd = snap.transportBySiteTmpl[stKey];
         const std::int32_t boughtCappers =
             std::max<std::int32_t>(0, st.capperCount - m_input.friendlyCapperCount);
-        const MilliFunds trCost = templateCostFor(siteIdx, tmplIdx, 0);
+        const MilliFunds trCost = templateCostFor(siteIdx, tmplIdx, spawnTurn);
         return tsd.boughtCapperSourceBit >= 0 && (boughtCappers > 0 || additionalCappers > 0) &&
             trCost > 0 && tsd.maxInterceptLoss < trCost;
     }
@@ -3787,7 +3868,7 @@ namespace Coordinator
                 !snap.guardedFerryEnemyList.empty() &&
                 ((stKey < snap.waitingTransportBySiteCapTmpl.size() &&
                   !snap.waitingTransportBySiteCapTmpl[stKey].empty()) ||
-                 (spawnTurn == 0 && stKey < snap.boughtTransportBySiteCapTmpl.size() &&
+                 (stKey < snap.boughtTransportBySiteCapTmpl.size() &&
                   !snap.boughtTransportBySiteCapTmpl[stKey].empty())) &&
                 dirty.covOrStopChangedMask.intersects(snap.guardedFerryEnemyMask);
             const bool hqGuardCapDirty = !snap.hqGuardEnemyList.empty() &&

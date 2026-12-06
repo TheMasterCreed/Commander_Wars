@@ -479,8 +479,7 @@ namespace Coordinator
                 st.claims,
                 stopBuf,
                 frontCapSpan,
-                h.spawnTurn == 0 ? std::span<const ProductionFerryBoarding>(st.ferryBoardings)
-                                 : std::span<const ProductionFerryBoarding>{}};
+                std::span<const ProductionFerryBoarding>(st.ferryBoardings)};
         }
 
         FastCache::GreedyMemoArenaKey commitGreedyMemoKeyHelper(
@@ -727,8 +726,8 @@ namespace Coordinator
                     });
                     forcedIsStaging = canStageCombatFerryHelper(
                         ctx.mdl, forcedSiteIdx, forcedTmpl, ctx.spawnTurn, out, committedSc) ||
-                        (ctx.spawnTurn == 0 && Access::canStageCapperFerryBase(ctx.mdl, forcedSiteIdx, forcedTmpl,
-                            out, committedSc, static_cast<std::int32_t>(ctx.siteIndices.size() - 1)));
+                        Access::canStageCapperFerryBase(ctx.mdl, forcedSiteIdx, forcedTmpl,
+                            out, committedSc, static_cast<std::int32_t>(ctx.siteIndices.size() - 1), ctx.spawnTurn);
                 }
                 if (committedSc.templateIndex < 0 || committedSc.cost > out.remainingFunds ||
                     (committedSc.utility <= 0 && !forcedIsStaging))
@@ -1202,11 +1201,11 @@ namespace Coordinator
             out.screenAndTr.indirectCount += kSites;
             out.screenAndTr.capperCount += kSites;
             out.screenAndTr.boughtCapperTransportSlots += maxSlots;
-            out.screenAndTr.boughtTotalCapperTransportSlots += maxSlots;
+            // Do not inflate boughtTotalCapperTransportSlots: evaluateTransportGain subtracts it from compatible cappers.
             out.screenAndTr.absorbedE0StrikerMask = allAbsorbedE0;
             out.capperUnlocked = out.screenAndTr;
             out.capperUnlocked.coverage.assign(input.enemies.size(), 1.0);
-            if (maxSlots > 0 && fast != nullptr && fast->snap().transportTablesReady &&
+            if ((maxSlots > 0 || base.boughtCapperTransportSlots > 0) && fast != nullptr && fast->snap().transportTablesReady &&
                 std::ranges::any_of(fast->snap().boughtTransportBySiteCapTmpl, [](const auto & legs) { return !legs.empty(); }))
                 out.paidFerryCaptureCeiling = paidFerryCaptureCeiling(mdl, *fast);
             return out;
@@ -1242,7 +1241,7 @@ namespace Coordinator
                 bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr).utility);
                 if (tmpl.canCapture || tmpl.isTransporter)
                     bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.capperUnlocked).utility);
-                if (wave == 0 && tmpl.canCapture && corners.paidFerryCaptureCeiling > 0)
+                if (tmpl.canCapture && corners.paidFerryCaptureCeiling > 0)
                 {
                     const auto & legs = fast->snap().boughtTransportBySiteCapTmpl;
                     const auto key = static_cast<std::size_t>(siteIdx) * input.templates.size() + static_cast<std::size_t>(ti);
@@ -1834,6 +1833,18 @@ namespace Coordinator
             return row.observesAll ? nullptr : &row.observed;
         }
 
+        DynamicBitMask keepLiveFerrySeats(const DynamicBitMask & seats, std::int32_t liveSlotCount)
+        {
+            DynamicBitMask out;
+            const std::size_t nLive = liveSlotCount > 0 ? static_cast<std::size_t>(liveSlotCount) : 0;
+            for (std::size_t b = 0; b < nLive; ++b)
+            {
+                if (seats.test(b))
+                    out.set(b);
+            }
+            return out;
+        }
+
         const FastCache::CarryoverLpCurve & ensureWaveCarryoverCurve(
             const UnifiedProductionModel & mdl, std::span<const int> allOwnSites,
             const GreedyTurnOutcome & postWave, std::int32_t wave, MilliFunds targetFunds,
@@ -1940,14 +1951,18 @@ namespace Coordinator
                 const std::int32_t normCapperCnt =
                     (fast->anyTransportTemplate || fast->snap().totalWaitingLiveTransportSlots > 0)
                         ? postWave.capperCount : 0;
+                const std::int32_t waveBoughtCapperSlots = (wave > 0) ? 0 : postWave.boughtCapperTransportSlots;
+                const DynamicBitMask waveFerrySeats = (wave > 0 && fast->snap().transportTablesReady)
+                    ? keepLiveFerrySeats(postWave.capperFerrySeatState, fast->snap().totalWaitingLiveTransportSlots)
+                    : postWave.capperFerrySeatState;
                 const FastCache::CarryoverLpKeyView view{
                     wave, postWave.directCapital, postWave.directVehicles, normCombatCnt,
                     postWave.screens.additionalBodies, postWave.screens.assignedVehicles,
                     postWave.indirectCount, normCapperCnt, postWave.antiAirCapital, postWave.naval, false,
                     postWave.combatTransportSlots, postWave.boughtCombatTransportSlots,
-                    postWave.boughtCapperTransportSlots, postWave.boughtTotalCapperTransportSlots,
+                    waveBoughtCapperSlots, postWave.boughtTotalCapperTransportSlots,
                     postWave.boughtCombatTrSiteMask.view(), postWave.supportReservationMask.view(),
-                    postWave.capperFerrySeatState.view(), postWave.absorbedE0StrikerMask.view(),
+                    waveFerrySeats.view(), postWave.absorbedE0StrikerMask.view(),
                     allOwnSites, covBits, datedClaims, stopKey, {}};
                 auto it = fast->carryoverLpCache.find(view);
                 if (it == fast->carryoverLpCache.end() && fast->masterCarryReadCache != nullptr)
@@ -2030,6 +2045,16 @@ namespace Coordinator
                     curve.spent = 0;
                 }
                 GreedyTurnOutcome initState = postWave;
+                if (wave > 0)
+                {
+                    initState.boughtCapperTransportSlots = 0;
+                    initState.ferryBoardings.clear();
+                    if (fast != nullptr && fast->snap().transportTablesReady)
+                    {
+                        initState.capperFerrySeatState = keepLiveFerrySeats(
+                            initState.capperFerrySeatState, fast->snap().totalWaitingLiveTransportSlots);
+                    }
+                }
                 initState.claims.assign(datedClaims.begin(), datedClaims.end());
                 initState.coverage.assign(datedCoverage.begin(), datedCoverage.end());
                 initState.threatStopTurns.assign(datedStops.begin(), datedStops.end());
@@ -2374,6 +2399,7 @@ namespace Coordinator
             const MckpWave0BoundTable * boundTable{nullptr};
             MilliFunds seedFloor{0};
             std::int64_t branchWorkBudget{UNBOUNDED_PROD_WORK_BUDGET};
+            MilliFunds minWave1CapperTransportCost{std::numeric_limits<MilliFunds>::max()};
         };
 
         bool canStageExactCapperFerry(const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
@@ -2392,18 +2418,24 @@ namespace Coordinator
 
         bool canStageWave0Capper(const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
                                  std::size_t pos, int siteIdx, int tmplIdx,
-                                 const CandidateScore & sc)
+                                 const GreedyTurnOutcome & st, const CandidateScore & sc)
         {
             const auto & input = Access::input(mdl);
             const auto & fast = Access::fast(mdl);
             const auto & snap = fast.snap();
             if (!snap.transportTablesReady || !fast.anyTransportTemplate ||
-                pos + 1 >= ctx.laterSiteHasCapperTransport.size() || ctx.laterSiteHasCapperTransport[pos + 1] == 0 ||
                 sc.survivingCapital <= 0 ||
                 !input.templates[static_cast<std::size_t>(tmplIdx)].canCapture)
             {
                 return false;
             }
+            const bool hasLaterW0Tr =
+                pos + 1 < ctx.laterSiteHasCapperTransport.size() && ctx.laterSiteHasCapperTransport[pos + 1] != 0;
+            const bool hasAffordableW1Tr =
+                ctx.minWave1CapperTransportCost < std::numeric_limits<MilliFunds>::max() &&
+                st.remainingFunds - sc.cost + input.nextTurnIncome >= ctx.minWave1CapperTransportCost;
+            if (!hasLaterW0Tr && !hasAffordableW1Tr)
+                return false;
             const std::size_t stKey =
                 static_cast<std::size_t>(siteIdx) * input.templates.size() + static_cast<std::size_t>(tmplIdx);
             return stKey < snap.boughtTransportBySiteCapTmpl.size() &&
@@ -2440,7 +2472,7 @@ namespace Coordinator
                     scored.push_back(sc);
                 else if (canStageCombatFerryHelper(mdl, siteIdx, ti, 0, st, sc) ||
                          canStageExactCapperFerry(ctx, mdl, pos, siteIdx, ti, st, sc) ||
-                         canStageWave0Capper(ctx, mdl, pos, siteIdx, ti, sc))
+                         canStageWave0Capper(ctx, mdl, pos, siteIdx, ti, st, sc))
                     staged.push_back(sc);
             }
             auto combined = sortedPositiveCandidates(std::move(scored));
@@ -2882,7 +2914,9 @@ namespace Coordinator
         {
             if (localOrders.empty())
                 return;
-            const bool directLeaf = !hasStagedCapper && !stagedCapTrPending;
+            const bool allowWave1StagedLeaf = hasStagedCapper && !stagedCapTrPending &&
+                ctx.minWave1CapperTransportCost < std::numeric_limits<MilliFunds>::max();
+            const bool directLeaf = (!hasStagedCapper && !stagedCapTrPending) || allowWave1StagedLeaf;
             if (directLeaf)
                 considerExactLeaf(ctx, mdl, state, localOrders, workSpent, localBest);
             if (localOrderSiteTmpl.size() < 2)
@@ -3455,7 +3489,7 @@ namespace Coordinator
                         committedSc = Access::quotePurchase(mdl, site, ti, 0, next, true, required, &quoteWork, allowPaidFerry, enumeratedCaptureGain);
                         if (quoteWork.exhausted || (required != nullptr && committedSc.ferryBoarding != *required))
                             return;
-                        stagedCap = committedSc.utility <= 0 && canStageWave0Capper(ctx, mdl, pos, site, ti, committedSc);
+                        stagedCap = committedSc.utility <= 0 && canStageWave0Capper(ctx, mdl, pos, site, ti, state, committedSc);
                         const bool stagedCombatTr =
                             committedSc.utility <= 0 && canStageCombatFerryHelper(mdl, site, ti, 0, state, committedSc);
                         stagedCapTr = committedSc.utility <= 0 && !stagedCombatTr &&
@@ -4672,7 +4706,7 @@ namespace Coordinator
             if (trKey < snapPtr->transportBySiteTmpl.size())
             {
                 const auto & route = snapPtr->transportBySiteTmpl[trKey];
-                if (spawnTurn == 0 && route.boughtCapperSourceBit >= 0)
+                if (route.boughtCapperSourceBit >= 0)
                 {
                     const auto sourceBit = static_cast<std::size_t>(route.boughtCapperSourceBit);
                     state.capperFerrySeatState.set(sourceBit);
@@ -4684,7 +4718,7 @@ namespace Coordinator
                 {
                     state.boughtCapperTransportSlots += freeSeats;
                 }
-                if (!route.capperLegs.empty() || (spawnTurn == 0 && route.boughtCapperSourceBit >= 0))
+                if (!route.capperLegs.empty() || route.boughtCapperSourceBit >= 0)
                     state.boughtTotalCapperTransportSlots += std::max(0, tmpl.loadingPlace - combatSeats);
             }
         }
@@ -4782,6 +4816,10 @@ namespace Coordinator
             initState.antiAirCapital >= 0 ? initState.antiAirCapital : m_input.friendlyAntiAirCapital;
         const NavalState initNaval = initState.navalState != nullptr ? *initState.navalState : initialNavalState();
         const DynamicBitMask emptyBitMask;
+        const DynamicBitMask initSeatsRaw = initState.capperFerrySeatState ? *initState.capperFerrySeatState : emptyBitMask;
+        const DynamicBitMask initSeatsWave = (spawnTurn > 0 && m_fast && m_fast->snap().transportTablesReady)
+            ? keepLiveFerrySeats(initSeatsRaw, m_fast->snap().totalWaitingLiveTransportSlots)
+            : initSeatsRaw;
         GreedyTurnOutcome emptyOut{
             0, std::max<MilliFunds>(0, budget),
             std::vector<double>(initState.coverage.begin(), initState.coverage.end()),
@@ -4790,13 +4828,14 @@ namespace Coordinator
             initState.screens, initState.indirectCount, initState.capperCount, initAntiAir,
             std::move(threatStopTurns), initNaval, initState.combatTransportSlots,
             initState.supportReservationMask ? *initState.supportReservationMask : emptyBitMask,
-            {}, initState.boughtCapperTransportSlots,
+            {}, spawnTurn > 0 ? 0 : initState.boughtCapperTransportSlots,
             initState.absorbedE0StrikerMask ? *initState.absorbedE0StrikerMask : emptyBitMask,
             initState.boughtTotalCapperTransportSlots, initState.boughtCombatTransportSlots,
             initState.boughtCombatTrSiteMask ? *initState.boughtCombatTrSiteMask : emptyBitMask,
-            initState.capperFerrySeatState ? *initState.capperFerrySeatState : emptyBitMask,
+            initSeatsWave,
             {initState.coveredRelief.begin(), initState.coveredRelief.end()},
-            {initState.ferryBoardings.begin(), initState.ferryBoardings.end()}};
+            spawnTurn > 0 ? std::vector<ProductionFerryBoarding>{}
+                          : std::vector<ProductionFerryBoarding>{initState.ferryBoardings.begin(), initState.ferryBoardings.end()}};
         if (siteIndices.empty() || budget <= 0)
             return emptyOut;
 
@@ -4968,8 +5007,7 @@ namespace Coordinator
             {
                 seedTemplates.push_back(topTmpl);
             }
-            if (m_fast && m_fast->snap().transportTablesReady &&
-                (spawnTurn == 0 ? m_fast->anyTransportTemplate : m_fast->anyCombatTransportTemplate))
+            if (m_fast && m_fast->snap().transportTablesReady && m_fast->anyTransportTemplate)
             {
                 const int sSiteIdx = siteIndices[static_cast<std::size_t>(seedS)];
                 const auto & snap = m_fast->snap();
@@ -4988,7 +5026,7 @@ namespace Coordinator
                     if (stKey >= snap.transportBySiteTmpl.size())
                         continue;
                     const auto & route = snap.transportBySiteTmpl[stKey];
-                    const bool stagesCapper = spawnTurn == 0 && nSites > 1 && route.boughtCapperSourceBit >= 0;
+                    const bool stagesCapper = nSites > 1 && route.boughtCapperSourceBit >= 0;
                     if ((stagesCapper || (stagesCombat && !route.factoryCombatLegs.empty())) &&
                         route.maxInterceptLoss < ctCost && std::ranges::find(seedTemplates, cti) == seedTemplates.end())
                     {
@@ -5522,15 +5560,18 @@ namespace Coordinator
             bool missingBudget = false;
             const auto budget = resolveCallerProdWorkBudget(m_input, nullptr, workBudgetOverride, missingBudget);
             subExhausted = missingBudget || budget <= 0;
+            const DynamicBitMask dawnSeats = (m_fast && m_fast->snap().transportTablesReady)
+                ? keepLiveFerrySeats(ferrySeatState, m_fast->snap().totalWaitingLiveTransportSlots)
+                : ferrySeatState;
             const GreedyTurnOutcome dawn{0, 0,
                 std::vector<double>(state.coverage.begin(), state.coverage.end()),
                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
                 state.directCapital, state.directVehicles, state.combatCount, state.screens,
                 state.indirectCount, state.capperCount, initAntiAir,
                 std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
-                initNaval, state.combatTransportSlots, supportReservationMask, {}, state.boughtCapperTransportSlots,
+                initNaval, state.combatTransportSlots, supportReservationMask, {}, 0,
                 absorbedE0Mask, state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
-                boughtCombatSiteMask, ferrySeatState, {state.coveredRelief.begin(), state.coveredRelief.end()}};
+                boughtCombatSiteMask, dawnSeats, {state.coveredRelief.begin(), state.coveredRelief.end()}};
             cashFloor = 0;
             cashCeiling = maxRangeFunds;
             const auto compare = [&](const GreedyTurnOutcome & out, MilliFunds epCost) {
@@ -5597,6 +5638,9 @@ namespace Coordinator
         else
         {
             const bool canAffordAny = waveFunds > 0 && (!m_fast || waveFunds >= m_fast->sc->minOwnBuildableCost);
+            const DynamicBitMask waveSeats = (startWave > 0 && m_fast && m_fast->snap().transportTablesReady)
+                ? keepLiveFerrySeats(ferrySeatState, m_fast->snap().totalWaitingLiveTransportSlots)
+                : ferrySeatState;
             GreedyTurnOutcome out = canAffordAny
                 ? evaluateSingleTurnGreedy(allOwnSites, waveFunds, startWave, state,
                                            startWave == 1, projectActiveClaims, false, true,
@@ -5608,9 +5652,9 @@ namespace Coordinator
                                     state.indirectCount, state.capperCount, initAntiAir,
                                     std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
                                     initNaval, state.combatTransportSlots, supportReservationMask,
-                                    {}, state.boughtCapperTransportSlots, absorbedE0Mask,
+                                    {}, startWave > 0 ? 0 : state.boughtCapperTransportSlots, absorbedE0Mask,
                                     state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
-                                    boughtCombatSiteMask, ferrySeatState, {state.coveredRelief.begin(), state.coveredRelief.end()}};
+                                    boughtCombatSiteMask, waveSeats, {state.coveredRelief.begin(), state.coveredRelief.end()}};
 
             totalFuture = out.utility;
             const std::int32_t nextWave = startWave + 1;
@@ -5930,10 +5974,37 @@ namespace Coordinator
             best.budgetExhausted = true;
             return;
         }
+        MilliFunds minWave1CapperTransportCost = std::numeric_limits<MilliFunds>::max();
+        if (m_input.horizonTurns > 1 && m_fast && m_fast->anyTransportTemplate && m_fast->snap().transportTablesReady)
+        {
+            const auto & snap = m_fast->snap();
+            for (const int fsIdx : futureSites)
+            {
+                for (const int ti : m_input.sites[static_cast<std::size_t>(fsIdx)].buildableTemplateIndices)
+                {
+                    if (ti < 0 || static_cast<std::size_t>(ti) >= nRootTmpls)
+                        continue;
+                    const auto & tmpl = m_input.templates[static_cast<std::size_t>(ti)];
+                    if (!tmpl.isTransporter || tmpl.loadingPlace <= 0)
+                        continue;
+                    const std::size_t stKey =
+                        static_cast<std::size_t>(fsIdx) * nRootTmpls + static_cast<std::size_t>(ti);
+                    if (stKey >= snap.transportBySiteTmpl.size())
+                        continue;
+                    const auto & route = snap.transportBySiteTmpl[stKey];
+                    const MilliFunds w1Cost = templateCostFor(fsIdx, ti, 1);
+                    if (w1Cost > 0 && route.maxInterceptLoss < w1Cost &&
+                        (route.boughtCapperSourceBit >= 0 || !route.capperLegs.empty()))
+                    {
+                        minWave1CapperTransportCost = std::min(minWave1CapperTransportCost, w1Cost);
+                    }
+                }
+            }
+        }
         ExactSearchCtx ctx{
             *this, sites, futureSites, funds, rootState, projectActiveClaims, cacheSubsets,
             laterSiteHasCapperTransport, laterMinEmbarkCapperCost, laterEmbarkCapperSites,
-            rootUtilBySiteTmpl, boundTablePtr, seedFloor, remPlanBudget};
+            rootUtilBySiteTmpl, boundTablePtr, seedFloor, remPlanBudget, minWave1CapperTransportCost};
 
         const int exactThreads = resolvedUnifiedThreadCount();
         bool ranParallel = false;
@@ -5982,7 +6053,7 @@ namespace Coordinator
                         if (rootWork.exhausted)
                             break;
                         stagedCap = committedSc.utility <= 0 &&
-                            canStageWave0Capper(ctx, *this, 0, site0, ti, committedSc);
+                            canStageWave0Capper(ctx, *this, 0, site0, ti, rootState, committedSc);
                         const bool stagedCombatTr =
                             committedSc.utility <= 0 && canStageCombatFerryHelper(*this, site0, ti, 0, rootState, committedSc);
                         stagedCapTr = committedSc.utility <= 0 && !stagedCombatTr &&
@@ -6044,7 +6115,7 @@ namespace Coordinator
                                 expanded0Exhausted = true;
                                 break;
                             }
-                            staged1 = cSc1.utility <= 0 && canStageWave0Capper(ctx, *this, 1, site1, ti, cSc1);
+                            staged1 = cSc1.utility <= 0 && canStageWave0Capper(ctx, *this, 1, site1, ti, topBr.state, cSc1);
                             if (cSc1.utility <= 0 && !staged1)
                                 continue;
                         }

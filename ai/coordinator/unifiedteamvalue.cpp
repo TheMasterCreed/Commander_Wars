@@ -968,8 +968,9 @@ namespace Coordinator
                 return {};
             profile.next(Profile::Phase::StrategicRisk);
             MilliFunds enemyDenialTelemetry = 0;
+            // Use pre-F1 post-E0 state because enemy E0 HQ and strategic captures precede our Turn-1 F1 attacks.
             const auto [hqSafe, enemyStratRisk] = self.computeEnemyStrategicPropertyRisk(
-                eval, postF1State, vacateKills, &enemyDenialTelemetry);
+                eval, state, vacateKills, &enemyDenialTelemetry);
             if (self.m_strategicTravelBudgetExhausted)
                 return {};
             profile.next(Profile::Phase::Headquarters);
@@ -1513,6 +1514,19 @@ namespace Coordinator
                 }
                 cache.evalStrategicProps.push_back(esp);
                 cache.strategicBonusTiles.emplace_back(pt, esp.owner);
+                // Baseline owned non-production strategic bonuses (e.g. ComTowers) for continuous Neutral->Owned transitions.
+                if (hasProdStrategic && !esp.isHq && !esp.isSilo && !prop.canProduce && (isOwn || isEnemy))
+                {
+                    const MilliFunds ownCom = m_productionModel->combatBonusCaptureValue(
+                        pt, 0, baseHorizon, isEnemy, true);
+                    if (ownCom > 0)
+                    {
+                        if (isOwn)
+                            checkedAdd(cache.ownedStrategicBaseline, ownCom);
+                        else
+                            checkedSubtract(cache.ownedStrategicBaseline, ownCom);
+                    }
+                }
             }
         }
         (void)armyCap;

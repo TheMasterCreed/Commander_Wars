@@ -2040,7 +2040,8 @@ namespace Coordinator
                     if (trFromSitePtr == nullptr || trFromSitePtr->size() < cells)
                         continue;
                     const auto & trFromSite = *trFromSitePtr;
-                    std::int32_t spawnPadWindow = 1;
+                    // Newly built units sit immobilized on their spawn pad for E0 only (1 turn before Turn-1 departure).
+                    constexpr std::int32_t spawnPadWindow = 1;
 
                     if (bestCapTi >= 0 && (tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory))
                     {
@@ -2141,8 +2142,6 @@ namespace Coordinator
                             }
                         }
                         embarks = std::move(keptEmbarks);
-                        if (!embarks.empty())
-                            spawnPadWindow = std::max(spawnPadWindow, std::min(m_input.horizonTurns, embarks.front().meetTurns));
 
                         for (std::size_t pi = 0; pi < propCount; ++pi)
                         {
@@ -2244,7 +2243,6 @@ namespace Coordinator
                                 }
                             }
                             if (bestEmbark == INVALID_TILE) continue;
-                            spawnPadWindow = std::max(spawnPadWindow, std::min(m_input.horizonTurns, bestEmbarkT + 1));
                             const auto * eFwdPtr = getTileForward(trTmpl.gridId, bestEmbark);
                             if (eFwdPtr == nullptr) continue;
                             const auto & eFwd = *eFwdPtr;
@@ -2284,7 +2282,7 @@ namespace Coordinator
                         }
                     }
 
-                    // Price spawn-pad interception over the live embark/launch window rather than a hardcoded cutoff.
+                    // Price E0 spawn-pad interception before the transport departs its pad on Turn 1.
                     MilliFunds maxInterceptLoss = 0;
                     for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
                     {

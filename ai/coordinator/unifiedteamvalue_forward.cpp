@@ -751,7 +751,8 @@ namespace Coordinator
             if (ft <= 1 || d.move <= 0 || d.usedInF1Ret || s.move >= d.move || d.grid < 0 ||
                 static_cast<std::size_t>(d.grid) >= self.m_local.grids.size())
                 return false;
-            if (s.maxR <= 1 && !s.capper && !d.fleeingE0)
+            // Unarmed faster targets evade slower pursuers at ft >= 2 regardless of E0 flee state.
+            if (s.maxR <= 1 && !s.capper && d.hasWeapons)
                 return false;
             const auto & dGrid = self.m_local.grids[static_cast<std::size_t>(d.grid)];
             for (const EntryDirection dir : ENTRY_DIRECTIONS)
@@ -3103,6 +3104,7 @@ namespace Coordinator
             ov.enemyOvermatchLoss.assign(m_unitCount, 0);
             ov.enemyOvermatchTurn.assign(m_unitCount, horizon);
             ov.enemyConcededMask.assign(m_unitCount, 0);
+            ov.enemyUncommittedMask.assign(m_unitCount, 1);
             for (std::size_t fi = 0; fi < ours.size(); ++fi)
             {
                 const int ki = ours[fi].ki;
@@ -3128,6 +3130,8 @@ namespace Coordinator
                 const std::int32_t eTurn = std::min(bestOurF1TurnOnOpp[ei], bestOurTurnOnOpp[ei]);
                 ov.enemyOvermatchLoss[static_cast<std::size_t>(ki)] = eLoss;
                 ov.enemyOvermatchTurn[static_cast<std::size_t>(ki)] = eTurn;
+                if (eEarned > 0)
+                    ov.enemyUncommittedMask[static_cast<std::size_t>(ki)] = 0;
                 if (eLoss > 0 && eLoss > eEarned)
                     ov.enemyConcededMask[static_cast<std::size_t>(ki)] = 1;
             }
