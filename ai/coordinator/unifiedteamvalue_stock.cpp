@@ -16,13 +16,13 @@ namespace Coordinator
     {
         constexpr int ADJACENT_DIRECTION_COUNT = static_cast<int>(ENTRY_DIRECTIONS.size());
         constexpr int ADJACENT_SUBSET_MASK_COUNT = 1 << ADJACENT_DIRECTION_COUNT;
-        constexpr std::size_t MAX_OPEN_FACTORY_BITS = TeamValueDetail::TEAM_BITS_PER_WORD;
         constexpr std::size_t HP_NIBBLE_BITS = 4;
         constexpr std::size_t HP_NIBBLES_PER_WORD = TeamValueDetail::TEAM_BITS_PER_WORD / HP_NIBBLE_BITS;
         constexpr std::size_t STOCK_MEMO_INITIAL_BUCKETS = 128;
         constexpr std::size_t ETA_CACHE_INITIAL_BUCKETS = 64;
         constexpr std::int32_t DEFAULT_CAP_PTS = UNIT_HP_STEPS * 2;
         constexpr std::uint64_t NIBBLE_MASK = 0xFULL;
+        constexpr std::int64_t STRATEGIC_TRAVEL_HIT_WORK = 1;
 
         struct SeqStockCacheKey
         {
@@ -311,6 +311,7 @@ namespace Coordinator
         };
         using TravelRecords = std::vector<StrategicTravelRecord>;
         std::array<TravelRecords, static_cast<std::size_t>(StrategicTravelContext::Count)> strategicTravel;
+        std::vector<std::pair<std::size_t, std::size_t>> workerTravelDeltaSlots;
 
         std::unordered_map<SeqStockCacheKey, SeqStockCacheEntry, SeqStockCacheKeyHash> seqStockCache;
         std::unordered_map<ConservedEnemyEtaKey, std::vector<int>, ConservedEnemyEtaKeyHash> conservedEnemyEtaCache;
@@ -327,6 +328,7 @@ namespace Coordinator
             conservedEnemyEtaCache.clear();
             for (auto & records : strategicTravel)
                 records.clear();
+            workerTravelDeltaSlots.clear();
         }
     };
 
@@ -1076,22 +1078,37 @@ namespace Coordinator
             auto pos = fields.turnsByProfile.find(profile);
             if (pos == fields.turnsByProfile.end())
             {
+                const std::size_t ctxIdx = static_cast<std::size_t>(fields.context);
+                const std::size_t uIdx = static_cast<std::size_t>(capper.ki);
+                const StrategicTravelRecord * hitRecord = nullptr;
                 StrategicTravelRecord * prior = nullptr;
                 if (from == capper.pos && self.m_fast && self.m_fast->stockMemo)
                 {
-                    auto & records = self.m_fast->stockMemo->strategicTravel[static_cast<std::size_t>(fields.context)];
+                    fields.prepareOccupancy(self.m_local.width);
+                    const auto matchesRecord = [&](const StrategicTravelRecord & rec) {
+                        return rec.grid == capper.grid && rec.origin == from &&
+                            rec.movement == capper.move && rec.window == fieldWindow &&
+                            rec.ignoresCollision == ignoresCollision && fields.matchesInputs(rec.inputs);
+                    };
+                    // Workers read the barrier-frozen master snapshot first so hit work matches 1T/4T/8T identically.
+                    if (self.m_isWorkerClone && self.m_masterOwner != nullptr &&
+                        self.m_masterOwner->m_fast && self.m_masterOwner->m_fast->stockMemo)
+                    {
+                        const auto & masterRecs = self.m_masterOwner->m_fast->stockMemo->strategicTravel[ctxIdx];
+                        if (uIdx < masterRecs.size() && matchesRecord(masterRecs[uIdx]))
+                            hitRecord = &masterRecs[uIdx];
+                    }
+                    auto & records = self.m_fast->stockMemo->strategicTravel[ctxIdx];
                     if (records.empty())
                         records.resize(self.m_unitCount);
-                    prior = &records[static_cast<std::size_t>(capper.ki)];
-                    fields.prepareOccupancy(self.m_local.width);
+                    prior = &records[uIdx];
+                    if (hitRecord == nullptr && matchesRecord(*prior))
+                        hitRecord = prior;
                 }
-                if (prior != nullptr && prior->grid == capper.grid && prior->origin == from &&
-                    prior->movement == capper.move && prior->window == fieldWindow &&
-                    prior->ignoresCollision == ignoresCollision && self.m_work >= prior->work &&
-                    fields.matchesInputs(prior->inputs))
+                if (hitRecord != nullptr && self.m_work >= STRATEGIC_TRAVEL_HIT_WORK)
                 {
-                    pos = fields.turnsByProfile.emplace(profile, prior->activations).first;
-                    self.m_work -= prior->work;
+                    pos = fields.turnsByProfile.emplace(profile, hitRecord->activations).first;
+                    self.m_work -= STRATEGIC_TRAVEL_HIT_WORK;
                 }
                 else
                 {
@@ -1126,10 +1143,12 @@ namespace Coordinator
                     turns.reserve(fields.targets.size());
                     for (const TilePoint tile : fields.targets)
                         turns.push_back(travel.activations(tile.x, tile.y));
-                    if (prior != nullptr)
+                    if (prior != nullptr && !self.m_workerNeedsMainThread)
                     {
                         *prior = StrategicTravelRecord{capper.grid, from, capper.move, fieldWindow, ignoresCollision,
                             fields.saveInputs(), turns, workBefore - self.m_work};
+                        if (self.m_isWorkerClone)
+                            self.m_fast->stockMemo->workerTravelDeltaSlots.emplace_back(ctxIdx, uIdx);
                     }
                     pos = fields.turnsByProfile.emplace(profile, std::move(turns)).first;
                 }
@@ -1882,6 +1901,52 @@ namespace Coordinator
     {
         if (state != nullptr)
             state->clear();
+    }
+
+    void UnifiedTeamEvaluator::beginWorkerStockEval(StockMemoState * state)
+    {
+        if (state == nullptr)
+            return;
+        for (const auto & [ctxIdx, uIdx] : state->workerTravelDeltaSlots)
+        {
+            if (ctxIdx < state->strategicTravel.size() && uIdx < state->strategicTravel[ctxIdx].size())
+                state->strategicTravel[ctxIdx][uIdx] = StockMemoState::StrategicTravelRecord{};
+        }
+        state->workerTravelDeltaSlots.clear();
+    }
+
+    std::shared_ptr<UnifiedTeamEvaluator::StockMemoState> UnifiedTeamEvaluator::extractWorkerStockDelta(
+        StockMemoState * state)
+    {
+        if (state == nullptr || state->workerTravelDeltaSlots.empty())
+            return nullptr;
+        auto delta = std::make_shared<StockMemoState>();
+        delta->workerTravelDeltaSlots = state->workerTravelDeltaSlots;
+        for (const auto & [ctxIdx, uIdx] : state->workerTravelDeltaSlots)
+        {
+            if (ctxIdx >= state->strategicTravel.size() || uIdx >= state->strategicTravel[ctxIdx].size())
+                continue;
+            auto & dstRecs = delta->strategicTravel[ctxIdx];
+            if (dstRecs.size() <= uIdx)
+                dstRecs.resize(uIdx + 1);
+            dstRecs[uIdx] = state->strategicTravel[ctxIdx][uIdx];
+        }
+        return delta;
+    }
+
+    void UnifiedTeamEvaluator::mergeStockMemoDelta(StockMemoState * dst, const StockMemoState * delta)
+    {
+        if (dst == nullptr || delta == nullptr || delta->workerTravelDeltaSlots.empty())
+            return;
+        for (const auto & [ctxIdx, uIdx] : delta->workerTravelDeltaSlots)
+        {
+            if (ctxIdx >= delta->strategicTravel.size() || uIdx >= delta->strategicTravel[ctxIdx].size())
+                continue;
+            auto & dstRecs = dst->strategicTravel[ctxIdx];
+            if (dstRecs.size() <= uIdx)
+                dstRecs.resize(uIdx + 1);
+            dstRecs[uIdx] = delta->strategicTravel[ctxIdx][uIdx];
+        }
     }
 
     std::optional<double> UnifiedTeamEvaluator::isOnlyHitByDeterred(

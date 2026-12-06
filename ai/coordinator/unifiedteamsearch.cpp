@@ -2031,6 +2031,11 @@ namespace Coordinator
                     wTrial, workerScratches[static_cast<std::size_t>(workerIdx)],
                     false, batchFloor, true, {}, true, batchStartWork, true);
             });
+        // Merge new worker cache entries into master in canonical item order at the chunk barrier for 1T/4T/8T parity.
+        for (std::size_t i = 0; i < itemCount; ++i)
+        {
+            evaluator.mergeWorkerMemoDeltas(batchResults[i]);
+        }
     }
 
     UnifiedTeamScore UnifiedSearchContext::resolveBatchItem(
@@ -2560,16 +2565,17 @@ namespace Coordinator
         }
     }
 
-    void UnifiedSearchContext::markTileAdjDirty(TilePoint t)
+    void UnifiedSearchContext::markTileAdjDirty(TilePoint t, std::vector<std::uint8_t> * targetDirty)
     {
         if (t == INVALID_TILE)
             return;
+        auto & dirty = targetDirty != nullptr ? *targetDirty : dirtyDescentSlots;
         auto markCell = [&](TilePoint cell) {
             const std::uint64_t key = packFactorTile(cell);
             for (auto it = std::ranges::lower_bound(factorTileSlots, std::pair{key, -1});
                  it != factorTileSlots.end() && it->first == key; ++it)
             {
-                dirtyDescentSlots[static_cast<std::size_t>(it->second)] = 1;
+                dirty[static_cast<std::size_t>(it->second)] = 1;
             }
         };
         markCell(t);
@@ -2582,42 +2588,44 @@ namespace Coordinator
 
     void UnifiedSearchContext::markTransitionDirty(
         int slot, int prevOpt, int nextOpt,
-        const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore)
+        const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
+        std::vector<std::uint8_t> * targetDirty)
     {
+        auto & dirty = targetDirty != nullptr ? *targetDirty : dirtyDescentSlots;
         if (isGlobalDescentChange(prevScore, nextScore, slot, prevOpt, nextOpt))
         {
-            markAllSlotsDirty();
+            markAllSlotsDirty(&dirty);
             return;
         }
         if (slot < 0 || static_cast<std::size_t>(slot) >= directPeerSlots.size())
             return;
         for (const int peer : directPeerSlots[static_cast<std::size_t>(slot)])
-            dirtyDescentSlots[static_cast<std::size_t>(peer)] = 1;
+            dirty[static_cast<std::size_t>(peer)] = 1;
         const auto & actor = problem.actors()[static_cast<std::size_t>(slot)];
         const auto & prevC = actor.candidates[static_cast<std::size_t>(prevOpt)];
         const auto & nextC = actor.candidates[static_cast<std::size_t>(nextOpt)];
-        markTileAdjDirty(prevC.destination);
-        markTileAdjDirty(nextC.destination);
-        markTileAdjDirty(prevC.target);
-        markTileAdjDirty(nextC.target);
+        markTileAdjDirty(prevC.destination, &dirty);
+        markTileAdjDirty(nextC.destination, &dirty);
+        markTileAdjDirty(prevC.target, &dirty);
+        markTileAdjDirty(nextC.target, &dirty);
         if (prevC.stockRow != nextC.stockRow || prevC.stockEndpoint != nextC.stockEndpoint ||
             prevScore.postReplyStock != nextScore.postReplyStock)
         {
             for (const int sSlot : stockActorSlots)
-                dirtyDescentSlots[static_cast<std::size_t>(sSlot)] = 1;
+                dirty[static_cast<std::size_t>(sSlot)] = 1;
         }
         if (prevScore.transportValue != nextScore.transportValue ||
             prevScore.ledger.transportMarginalPhi != nextScore.ledger.transportMarginalPhi)
         {
             for (const int tSlot : transportActorSlots)
-                dirtyDescentSlots[static_cast<std::size_t>(tSlot)] = 1;
+                dirty[static_cast<std::size_t>(tSlot)] = 1;
         }
         if (tileInVec(friendlyRepairSites, prevC.origin) ||
             tileInVec(friendlyRepairSites, prevC.destination) ||
             tileInVec(friendlyRepairSites, nextC.destination))
         {
             for (const int rSlot : repairActorSlots)
-                dirtyDescentSlots[static_cast<std::size_t>(rSlot)] = 1;
+                dirty[static_cast<std::size_t>(rSlot)] = 1;
         }
         for (const auto & eb : enemyBasins)
         {
@@ -2625,7 +2633,7 @@ namespace Coordinator
                 touchesEnemyBasin(slot, eb, prevC) || touchesEnemyBasin(slot, eb, nextC))
             {
                 for (const int s : eb.actorSlots)
-                    dirtyDescentSlots[static_cast<std::size_t>(s)] = 1;
+                    dirty[static_cast<std::size_t>(s)] = 1;
             }
         }
     }
@@ -2670,9 +2678,10 @@ namespace Coordinator
         return false;
     }
 
-    void UnifiedSearchContext::markAllSlotsDirty()
+    void UnifiedSearchContext::markAllSlotsDirty(std::vector<std::uint8_t> * targetDirty)
     {
-        std::fill(dirtyDescentSlots.begin(), dirtyDescentSlots.end(), 1);
+        auto & dirty = targetDirty != nullptr ? *targetDirty : dirtyDescentSlots;
+        std::fill(dirty.begin(), dirty.end(), 1);
     }
 
     bool UnifiedSearchContext::anyDirtyDescentSlot() const
@@ -2734,6 +2743,28 @@ namespace Coordinator
             const int slot = static_cast<int>(s);
             dirtyDescentSlots[s] = 1;
             markTransitionDirty(slot, lastDescentTeam[s], out.bestTeam[s], lastDescentScore, out.bestScore);
+        }
+    }
+
+    void UnifiedSearchContext::syncDirtyCoupledSlots()
+    {
+        dirtyCoupledSlots.assign(problem.actors().size(), 0);
+        if (disableDirtyDescent || !hasLastCoupledState ||
+            lastCoupledTeam.size() != out.bestTeam.size() ||
+            out.bestFireOrders != lastCoupledFireOrders ||
+            hasGlobalScoreShift(lastCoupledScore, out.bestScore))
+        {
+            markAllSlotsDirty(&dirtyCoupledSlots);
+            return;
+        }
+        for (std::size_t s = 0; s < out.bestTeam.size(); ++s)
+        {
+            if (out.bestTeam[s] == lastCoupledTeam[s])
+                continue;
+            const int slot = static_cast<int>(s);
+            dirtyCoupledSlots[s] = 1;
+            markTransitionDirty(slot, lastCoupledTeam[s], out.bestTeam[s],
+                                lastCoupledScore, out.bestScore, &dirtyCoupledSlots);
         }
     }
 
@@ -3235,6 +3266,14 @@ namespace Coordinator
 
         if (canParallelBatch(seedEntries.size()))
         {
+            std::vector<std::vector<int>> seedTeamVecs;
+            seedTeamVecs.reserve(seedEntries.size());
+            for (const auto & se : seedEntries)
+            {
+                if (se.team != out.bestTeam)
+                    seedTeamVecs.push_back(se.team);
+            }
+            evaluator.prewarmSeedOpenSiteValues(seedTeamVecs, searchThreads);
             const UnifiedTeamScore batchFloor = out.bestScore;
             const UnifiedTeamScore * batchFloorPtr = batchFloor.valid ? &batchFloor : nullptr;
             const std::int64_t batchStartWork = work;

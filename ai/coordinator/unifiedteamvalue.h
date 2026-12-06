@@ -417,6 +417,9 @@ namespace Coordinator
                                   std::span<const CombatFireOrder> fireOrdersOverride = {},
                                   bool useDefaultFireOrders = true);
 
+        struct TransportMemoState;
+        struct StockMemoState;
+
         struct WorkerEvalResult
         {
             struct PolicyStep
@@ -446,6 +449,8 @@ namespace Coordinator
             std::vector<PolicyStep> policyTrace;
             std::vector<TransportWinEntry> transportWinTargets;
             std::vector<std::uint8_t> econConcededMask;
+            std::shared_ptr<TransportMemoState> transportMemoDelta;
+            std::shared_ptr<StockMemoState> stockMemoDelta;
         };
 
         struct WorkerEvalScratch
@@ -484,6 +489,8 @@ namespace Coordinator
         void commitWorkerMetrics(std::int64_t workUsed, int evalsUsed, int prunedUsed);
         void commitWorkerTransportTargets(const WorkerEvalResult & res);
         void commitLastEvalTransportTargets();
+        void mergeWorkerMemoDeltas(const WorkerEvalResult & res);
+        void prewarmSeedOpenSiteValues(std::span<const std::vector<int>> seedTeams, int maxThreads);
 
         std::int64_t remainingWork() const;
         int evalCount() const;
@@ -1311,8 +1318,6 @@ namespace Coordinator
         };
 
         struct OccReachState;
-        struct TransportMemoState;
-        struct StockMemoState;
 
         struct FastCache
         {
@@ -1451,8 +1456,14 @@ namespace Coordinator
         static void resetOccReachState(OccReachState * state);
         static std::shared_ptr<TransportMemoState> createTransportMemoState();
         static void clearTransportMemoState(TransportMemoState * state);
+        static void beginWorkerTransportEval(TransportMemoState * state);
+        static std::shared_ptr<TransportMemoState> extractWorkerTransportDelta(TransportMemoState * state);
+        static void mergeTransportMemoDelta(TransportMemoState * dst, const TransportMemoState * delta);
         static std::shared_ptr<StockMemoState> createStockMemoState();
         static void clearStockMemoState(StockMemoState * state);
+        static void beginWorkerStockEval(StockMemoState * state);
+        static std::shared_ptr<StockMemoState> extractWorkerStockDelta(StockMemoState * state);
+        static void mergeStockMemoDelta(StockMemoState * dst, const StockMemoState * delta);
         void initSharedPathCache();
         void prewarmSharedPathTables();
     };

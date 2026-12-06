@@ -2230,6 +2230,7 @@ namespace Coordinator
             return 0;
         }
         const std::size_t nActors = problem.actors().size();
+        syncDirtyCoupledSlots();
         std::vector<std::vector<int>> regimeOpts(nActors);
         std::vector<std::vector<std::int32_t>> fireTargets(nActors);
         std::vector<std::vector<TilePoint>> capTiles(nActors);
@@ -2438,6 +2439,11 @@ namespace Coordinator
                 }
                 adj[static_cast<std::size_t>(slotA)].push_back(slotB);
                 adj[static_cast<std::size_t>(slotB)].push_back(slotA);
+                if (dirtyCoupledSlots[static_cast<std::size_t>(slotA)] == 0 &&
+                    dirtyCoupledSlots[static_cast<std::size_t>(slotB)] == 0)
+                {
+                    continue;
+                }
                 const auto & actB = problem.actors()[static_cast<std::size_t>(slotB)];
                 const int curA = out.bestTeam[static_cast<std::size_t>(slotA)];
                 const int curB = out.bestTeam[static_cast<std::size_t>(slotB)];
@@ -2585,6 +2591,13 @@ namespace Coordinator
                 {
                     continue;
                 }
+                const bool anyCompDirty = std::ranges::any_of(component, [&](int s) {
+                    return dirtyCoupledSlots[static_cast<std::size_t>(s)] != 0;
+                });
+                if (!anyCompDirty)
+                {
+                    continue;
+                }
                 CoupledComponentLocks locks(*this, component, regimeOpts);
                 std::vector<std::vector<int>> batchTrials;
                 std::unordered_set<std::vector<int>, TeamVectorHash> seenComp;
@@ -2603,6 +2616,10 @@ namespace Coordinator
         if (out.pairImprovements == beforeImp && !hitBudgetStop)
         {
             lastCoupledVersion = bestTeamVersion;
+            lastCoupledTeam = out.bestTeam;
+            lastCoupledFireOrders = out.bestFireOrders;
+            lastCoupledScore = out.bestScore;
+            hasLastCoupledState = true;
         }
         return out.pairImprovements - beforeImp;
     }

@@ -668,7 +668,7 @@ namespace Coordinator
                 if (!datedMovement)
                     deadline = std::min(deadline, firstArrival + 1);
                 if (pr.owner == OwnerSign::Neutral && pr.enemyCapperTurn < UNIFIED_PROD_UNREACHABLE_TURNS)
-                    deadline = std::min(deadline, pr.enemyCapperTurn + (pr.singleTurnStepActivate ? 0 : 2));
+                    deadline = std::min(deadline, pr.enemyCapperTurn + captureDuration);
                 if (nextRequired != nullptr)
                 {
                     firstArrival = std::max(firstArrival, nextRequired->arrivalTurn);

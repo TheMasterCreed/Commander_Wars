@@ -421,6 +421,11 @@ namespace Coordinator
         std::vector<CombatFireOrder> lastDescentFireOrders;
         UnifiedTeamScore lastDescentScore;
         bool hasLastDescentState{false};
+        std::vector<std::uint8_t> dirtyCoupledSlots;
+        std::vector<int> lastCoupledTeam;
+        std::vector<CombatFireOrder> lastCoupledFireOrders;
+        UnifiedTeamScore lastCoupledScore;
+        bool hasLastCoupledState{false};
         bool disableDirtyDescent{false};
 
         UnifiedSearchContext(
@@ -578,16 +583,18 @@ namespace Coordinator
                                               const std::function<void(int)> & addOpt);
         void addDirectPeerEdge(int slotA, int slotB);
         void buildFactorNeighbors();
-        void markTileAdjDirty(TilePoint t);
+        void markTileAdjDirty(TilePoint t, std::vector<std::uint8_t> * targetDirty = nullptr);
         bool touchesEnemyBasin(int slot, const EnemyBasinEntry & eb, const MasterCandidate & c) const;
         void markTransitionDirty(int slot, int prevOpt, int nextOpt,
-                                 const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore);
-        void markAllSlotsDirty();
+                                 const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
+                                 std::vector<std::uint8_t> * targetDirty = nullptr);
+        void markAllSlotsDirty(std::vector<std::uint8_t> * targetDirty = nullptr);
         bool anyDirtyDescentSlot() const;
         static bool hasGlobalScoreShift(const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore);
         bool isGlobalDescentChange(const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
                                    int slot, int prevOpt, int nextOpt) const;
         void syncDirtyDescentFromExternal();
+        void syncDirtyCoupledSlots();
         void runCoordinateDescent(bool enforceSweepCap = false);
 
         // unifiedteamsearch_vacate.cpp

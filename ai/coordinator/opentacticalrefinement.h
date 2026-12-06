@@ -23,11 +23,6 @@
 
 namespace Coordinator
 {
-    inline constexpr std::int32_t OPEN_REFINEMENT_MIN_CONTESTED_CAPTURE_HP = UNIT_HP_STEPS / 2;
-    inline constexpr std::int64_t OPEN_REFINEMENT_CONTESTED_LOSS_WEIGHT = 2;
-    inline constexpr std::int64_t OPEN_REFINEMENT_STOCK_OFFER = 200'000;
-    inline constexpr std::size_t OPEN_REFINEMENT_MAX_SAFE_MOVES = 12;
-    inline constexpr std::int32_t OPEN_REFINEMENT_MAX_VETO_ROUNDS = 4;
     inline constexpr std::int32_t OPEN_REFINEMENT_ENEMY_REPAIR_STEPS = 2;
 
     MilliFunds openRefinementCaptureContinuation(

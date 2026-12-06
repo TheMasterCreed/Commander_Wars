@@ -6,6 +6,40 @@ namespace Coordinator
 
     namespace
     {
+        struct NearestUnloadDrop
+        {
+            TilePoint tile{INVALID_TILE};
+            std::int32_t outTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+        };
+
+        NearestUnloadDrop findNearestUnloadDrop(
+            const UnifiedProductionModel & mdl, const ProductionModelInput & input,
+            const ProductionUnitTemplate & trTmpl, const MobilityCostGrid & trGrid,
+            TilePoint origin, const std::vector<std::int32_t> & trFwd)
+        {
+            NearestUnloadDrop best;
+            for (int dy = 0; dy < input.height; ++dy)
+            {
+                for (int dx = 0; dx < input.width; ++dx)
+                {
+                    const TilePoint d{dx, dy};
+                    const std::size_t dIdx =
+                        static_cast<std::size_t>(dy) * static_cast<std::size_t>(input.width) + static_cast<std::size_t>(dx);
+                    if (!trGrid.tileEnterable(d.x, d.y))
+                        continue;
+                    if (!trTmpl.canUnloadAtCell.empty() &&
+                        (dIdx >= trTmpl.canUnloadAtCell.size() || trTmpl.canUnloadAtCell[dIdx] == 0))
+                        continue;
+                    const std::int32_t outT = std::max<std::int32_t>(
+                        1, UnifiedProductionInternalAccess::exactMoveTurns(
+                               mdl, trTmpl.gridId, origin, dIdx, trTmpl.movementPoints, &trFwd));
+                    if (outT < best.outTurns)
+                        best = {d, outT};
+                }
+            }
+            return best;
+        }
+
         bool templateMatchesDomain(const ProductionUnitTemplate & t, bool navalDomain) noexcept
         {
             const bool isNaval = isNavalUnitType(t.unitType);
@@ -2002,30 +2036,11 @@ namespace Coordinator
                         if (sameCapRole)
                             tsd.liveCompatibleTransportSlots += freeSlots;
                     }
-                    // Precompute static site spawn-pad intercept loss for this transport template.
-                    MilliFunds maxInterceptLoss = 0;
-                    for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
-                    {
-                        const auto & enemy = m_input.enemies[ei];
-                        if (enemy.hp <= 0.0 || enemy.isProjected || enemy.replacementCost <= 0)
-                            continue;
-                        const double strike = (ei < trTmpl.enemyFirstStrikeVsMe.size() && enemyCanStrikeTemplate(trTmpl, ei, enemy))
-                            ? trTmpl.enemyFirstStrikeVsMe[ei] : 0.0;
-                        if (strike <= 0.0) continue;
-                        if (enemyAttackTurnsToTile(ei, site.tile) > 2) continue;
-                        const double hitHp = std::min(
-                            UNIFIED_PROD_FULL_HP,
-                            (strike * (enemy.hp / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                        const MilliFunds loss = static_cast<MilliFunds>(std::llround(
-                            (static_cast<double>(trTmpl.cost) * hitHp) / UNIFIED_PROD_FULL_HP));
-                        maxInterceptLoss = std::max(maxInterceptLoss, loss);
-                    }
-                    tsd.maxInterceptLoss = maxInterceptLoss;
-
                     const auto * trFromSitePtr = getSiteForward(trTmpl.gridId, static_cast<int>(si));
                     if (trFromSitePtr == nullptr || trFromSitePtr->size() < cells)
                         continue;
                     const auto & trFromSite = *trFromSitePtr;
+                    std::int32_t spawnPadWindow = 1;
 
                     if (bestCapTi >= 0 && (tsd.compatibleLiveCappers > 0 || tsd.hasOwnCapperFactory))
                     {
@@ -2126,6 +2141,8 @@ namespace Coordinator
                             }
                         }
                         embarks = std::move(keptEmbarks);
+                        if (!embarks.empty())
+                            spawnPadWindow = std::max(spawnPadWindow, std::min(m_input.horizonTurns, embarks.front().meetTurns));
 
                         for (std::size_t pi = 0; pi < propCount; ++pi)
                         {
@@ -2227,6 +2244,7 @@ namespace Coordinator
                                 }
                             }
                             if (bestEmbark == INVALID_TILE) continue;
+                            spawnPadWindow = std::max(spawnPadWindow, std::min(m_input.horizonTurns, bestEmbarkT + 1));
                             const auto * eFwdPtr = getTileForward(trTmpl.gridId, bestEmbark);
                             if (eFwdPtr == nullptr) continue;
                             const auto & eFwd = *eFwdPtr;
@@ -2265,6 +2283,26 @@ namespace Coordinator
                             }
                         }
                     }
+
+                    // Price spawn-pad interception over the live embark/launch window rather than a hardcoded cutoff.
+                    MilliFunds maxInterceptLoss = 0;
+                    for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+                    {
+                        const auto & enemy = m_input.enemies[ei];
+                        if (enemy.hp <= 0.0 || enemy.isProjected || enemy.replacementCost <= 0)
+                            continue;
+                        const double strike = (ei < trTmpl.enemyFirstStrikeVsMe.size() && enemyCanStrikeTemplate(trTmpl, ei, enemy))
+                            ? trTmpl.enemyFirstStrikeVsMe[ei] : 0.0;
+                        if (strike <= 0.0) continue;
+                        if (enemyAttackTurnsToTile(ei, site.tile) > spawnPadWindow) continue;
+                        const double hitHp = std::min(
+                            UNIFIED_PROD_FULL_HP,
+                            (strike * (enemy.hp / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                        const MilliFunds loss = static_cast<MilliFunds>(std::llround(
+                            (static_cast<double>(trTmpl.cost) * hitHp) / UNIFIED_PROD_FULL_HP));
+                        maxInterceptLoss = std::max(maxInterceptLoss, loss);
+                    }
+                    tsd.maxInterceptLoss = maxInterceptLoss;
                 }
     }
 
@@ -5021,9 +5059,23 @@ namespace Coordinator
                         const std::int32_t openCombatSlots = std::max<std::int32_t>(0, freeSlots - cFill - capFill);
                         if (openCombatSlots <= 0)
                             continue;
-                        // A transport already carrying cargo must discharge it before returning to embark a new factory build.
-                        const std::int32_t loadedDischargeTurns =
-                            liveTr.loadedCount > 0 ? LOADED_TRANSPORT_DISCHARGE_TURNS : 0;
+                        // A loaded transport must sail to its nearest reachable unload tile before returning to embark.
+                        TilePoint dischargeOrigin = liveTr.tile;
+                        std::int32_t dischargeOutTurns = 0;
+                        const std::vector<std::int32_t> * dischargeFwd = &trFromLive;
+                        if (liveTr.loadedCount > 0)
+                        {
+                            const NearestUnloadDrop drop = findNearestUnloadDrop(
+                                *this, m_input, lTmpl, trGrid, liveTr.tile, trFromLive);
+                            if (drop.tile == INVALID_TILE || drop.outTurns >= m_input.horizonTurns)
+                                continue;
+                            const auto * dropFwdPtr = getTileForward(lTmpl.gridId, drop.tile);
+                            if (dropFwdPtr == nullptr || dropFwdPtr->size() < cells)
+                                continue;
+                            dischargeOrigin = drop.tile;
+                            dischargeOutTurns = drop.outTurns;
+                            dischargeFwd = dropFwdPtr;
+                        }
                         dyn.totalWaitingLiveCombatTransportSlots += openCombatSlots;
                         for (std::size_t fsi = 0; fsi < siteCount; ++fsi)
                         {
@@ -5061,14 +5113,14 @@ namespace Coordinator
                                             continue;
                                         const std::size_t eIdx = cellIdxOf(e);
                                         const std::int32_t rawTr = exactMoveTurns(
-                                            lTmpl.gridId, liveTr.tile, eIdx, lTmpl.movementPoints, &trFromLive);
+                                            lTmpl.gridId, dischargeOrigin, eIdx, lTmpl.movementPoints, dischargeFwd);
                                         const std::int32_t tF = exactMoveTurns(
                                             cTmpl.gridId, fSite.tile, eIdx, cTmpl.movementPoints, &fFwd);
                                         if (rawTr >= UNIFIED_PROD_UNREACHABLE_TURNS || tF >= UNIFIED_PROD_UNREACHABLE_TURNS)
                                         {
                                             continue;
                                         }
-                                        const std::int32_t tTr = loadedDischargeTurns + rawTr;
+                                        const std::int32_t tTr = dischargeOutTurns + rawTr;
                                         const std::int32_t capT = std::max<std::int32_t>(1, tF);
                                         const std::int32_t boardDay = std::max(tTr, capT);
                                         const std::int32_t meetT =
@@ -5935,9 +5987,23 @@ namespace Coordinator
                 }
                 else if (unfilledSlots > 0)
                 {
-                    boardStartTile = effTrTile;
-                    boardStartDelay = liveTr.loadedCount > 0 ? LOADED_TRANSPORT_DISCHARGE_TURNS : 0;
-                    boardSlots = unfilledSlots;
+                    if (liveTr.loadedCount <= 0)
+                    {
+                        boardStartTile = effTrTile;
+                        boardStartDelay = 0;
+                        boardSlots = unfilledSlots;
+                    }
+                    else
+                    {
+                        const NearestUnloadDrop drop = findNearestUnloadDrop(
+                            *this, m_input, lTmpl, trGrid, effTrTile, trFromLive);
+                        if (drop.tile != INVALID_TILE && drop.outTurns < H)
+                        {
+                            boardStartTile = drop.tile;
+                            boardStartDelay = drop.outTurns;
+                            boardSlots = unfilledSlots;
+                        }
+                    }
                 }
                 if (boardSlots > 0 && boardStartTile != INVALID_TILE)
                 {

@@ -617,6 +617,7 @@ namespace Coordinator
     void UnifiedProductionModel::FastCache::clearDynamicCaches()
     {
         exactSubsetPlanCache.clear();
+        exactSubsetSupersetBuckets.clear();
         greedyMemo.clear();
         greedyMemoSiteArena.clear();
         greedyMemoCovArena.clear();
@@ -779,7 +780,7 @@ namespace Coordinator
         return out;
     }
 
-    UnifiedProductionModel UnifiedProductionModel::cloneForParallelWorker() const
+    UnifiedProductionModel UnifiedProductionModel::cloneForParallelWorker(bool bindMasterReadCaches) const
     {
         UnifiedProductionModel out;
         out.m_input = m_input;
@@ -853,9 +854,59 @@ namespace Coordinator
         fast->tileToProp = m_fast->tileToProp;
         fast->tileToNonOwnSite = m_fast->tileToNonOwnSite;
         fast->tileToOwnSite = m_fast->tileToOwnSite;
+        if (bindMasterReadCaches)
+        {
+            fast->masterTomorrowReadCache = m_fast.get();
+            fast->masterCarryReadCache = m_fast.get();
+            fast->masterExactPlanReadCache = m_fast.get();
+        }
         out.m_fast = std::move(fast);
         out.m_marginalCacheMutex = nullptr;
         return out;
+    }
+
+    void UnifiedProductionModel::installPrecomputedEnemyModel(
+        std::shared_ptr<UnifiedProductionModel> enemyModel, std::int64_t * liveWorkLeft) const
+    {
+        if (!valid() || !m_fast || !enemyModel || !enemyModel->valid())
+            return;
+        const auto & snap = m_fast->snap();
+        std::lock_guard<std::mutex> lock(*snap.enemySurplusMutex);
+        if (snap.enemySurplusSnap)
+            return;
+        enemyModel->prewarmForParallelEval(false, liveWorkLeft);
+        enemyModel->clearStoredWorkPointer();
+        auto built = std::make_shared<FastCache::EnemySurplusTable>();
+        const std::size_t nSites = m_input.sites.size();
+        built->surplusByIdx.assign(nSites, 0);
+        built->oneTimeByIdx.assign(nSites, 0);
+        built->ownLossByIdx.assign(nSites, 0);
+        built->ownLossOneTimeByIdx.assign(nSites, 0);
+        if (const auto * eFast = enemyModel->m_fast.get(); eFast != nullptr)
+        {
+            const auto & eSnap = eFast->snap();
+            const auto & eSites = enemyModel->input().sites;
+            for (std::size_t si = 0; si < nSites; ++si)
+            {
+                const TilePoint t = m_input.sites[si].tile;
+                for (std::size_t esi = 0; esi < eSites.size(); ++esi)
+                {
+                    if (eSites[esi].tile != t)
+                        continue;
+                    if (esi < eSnap.siteCaptureSurplusByIdx.size())
+                        built->surplusByIdx[si] = eSnap.siteCaptureSurplusByIdx[esi];
+                    if (esi < eSnap.siteCaptureOneTimeSurplusByIdx.size())
+                        built->oneTimeByIdx[si] = eSnap.siteCaptureOneTimeSurplusByIdx[esi];
+                    if (esi < eSnap.ownSiteLossSurplusByIdx.size())
+                        built->ownLossByIdx[si] = eSnap.ownSiteLossSurplusByIdx[esi];
+                    if (esi < eSnap.ownSiteLossOneTimeSurplusByIdx.size())
+                        built->ownLossOneTimeByIdx[si] = eSnap.ownSiteLossOneTimeSurplusByIdx[esi];
+                    break;
+                }
+            }
+        }
+        built->mirroredModel = std::move(enemyModel);
+        snap.enemySurplusSnap = std::move(built);
     }
 
     bool UnifiedProductionModel::valid() const
@@ -2180,6 +2231,7 @@ namespace Coordinator
         worker.m_fast->carryStopArena.clear();
         worker.m_fast->carryFrontCapArena.clear();
         worker.m_fast->exactSubsetPlanCache.clear();
+        worker.m_fast->exactSubsetSupersetBuckets.clear();
     }
 
 } // namespace Coordinator

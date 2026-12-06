@@ -2349,8 +2349,11 @@ namespace Coordinator
             std::vector<LpSlopeSeg> jointW1CarryHull;
             std::vector<std::pair<MilliFunds, MilliFunds>> carryWaveBounds;
             std::vector<LpSlopeSeg> carryAboveOrdMergedHull;
+            std::vector<LpSlopeSeg> allCarryMergedHull;
+            std::vector<LpSlopeSeg> allFutureHull;
             MilliFunds carryWaveSum{0};
             MilliFunds carrySynergyAndJumpAllowance{0};
+            MilliFunds allCarryCumOrd{0};
             bool hasCarryOrdSubBound{false};
             UnifiedProductionModel::ProdCarryBoundHint carryHint;
         };
@@ -2449,6 +2452,18 @@ namespace Coordinator
             return combined;
         }
 
+        constexpr MilliFunds NO_CARRY_OVERRIDE = -1;
+
+        void buildCarryWaveBoundsForState(
+            const UnifiedProductionModel & mdl, std::span<const int> futureSites,
+            std::span<const int> extraSites, MilliFunds maxW1Budget,
+            const GreedyTurnOutcome & baseState,
+            std::vector<LpSlopeSeg> & carryAboveOrdMergedHullOut,
+            std::vector<LpSlopeSeg> & allCarryMergedHullOut,
+            MilliFunds & carryWaveSumOut, MilliFunds & carryAllowanceOut,
+            MilliFunds & allCarryCumOrdOut,
+            std::vector<std::pair<MilliFunds, MilliFunds>> * carryWaveBoundsOut = nullptr);
+
         bool fillStateBoundEntry(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             std::size_t pos, const GreedyTurnOutcome & state,
@@ -2457,9 +2472,11 @@ namespace Coordinator
             const MckpWave0BoundTable & bt,
             std::span<const LpSlopeSeg> wave1Hull,
             std::span<const LpSlopeSeg> jointHull,
+            std::span<const LpSlopeSeg> allFutureHull,
             MilliFunds maxSavedFunds,
-            MilliFunds carryWaveSumOverride = -1,
-            MilliFunds carryAllowOverride = -1);
+            MilliFunds carryWaveSumOverride = NO_CARRY_OVERRIDE,
+            MilliFunds carryAllowOverride = NO_CARRY_OVERRIDE,
+            MilliFunds allCarryCumOrdOverride = NO_CARRY_OVERRIDE);
 
         MilliFunds evalCarryUbWithHint(const UnifiedProductionModel::ProdCarryBoundHint * carryHint,
                                          bool disableBounds, MilliFunds rem2)
@@ -2476,6 +2493,14 @@ namespace Coordinator
                 const __int128 sum = static_cast<__int128>(marg) + carryHint->synergyAndJumpAllowance;
                 if (sum < cap)
                     cap = static_cast<MilliFunds>(sum);
+            }
+            if (!carryHint->allCarryMergedHull.empty())
+            {
+                const MilliFunds allBudget = static_cast<MilliFunds>(std::min<__int128>(
+                    maxF, static_cast<__int128>(carryHint->allCarryCumOrd) + rem2));
+                const MilliFunds allCap = evalLpSlopeCeiling(carryHint->allCarryMergedHull, allBudget);
+                if (allCap < cap)
+                    cap = allCap;
             }
             return cap;
         }
@@ -2501,6 +2526,9 @@ namespace Coordinator
             const MilliFunds floorHint = (ctx.boundTable != nullptr && bestFloor > leafState.utility)
                 ? (bestFloor - leafState.utility) : 0;
             const UnifiedProductionModel::ProdCarryBoundHint * carryHint = nullptr;
+            FastCache::StateBoundEntry leafSb;
+            UnifiedProductionModel::ProdCarryBoundHint leafCarryHint;
+            bool hasLeafSb = false;
             if (ctx.boundTable != nullptr)
             {
                 if (floorHint > 0)
@@ -2509,18 +2537,34 @@ namespace Coordinator
                         return;
                     if (evalTomorrowUpperBoundAtBudget(
                             *ctx.boundTable, ctx.boundTable->wave1SlopeHull, ctx.boundTable->jointW1CarryHull,
-                            leafState.remainingFunds) < floorHint)
+                            ctx.boundTable->allFutureHull, leafState.remainingFunds) < floorHint)
                         return;
-                    FastCache::StateBoundEntry leafSb;
-                    if (fillStateBoundEntry(ctx, mdl, ctx.sites.size(), leafState, leafSb) &&
+                    hasLeafSb = fillStateBoundEntry(ctx, mdl, ctx.sites.size(), leafState, leafSb);
+                    if (hasLeafSb &&
                         evalTomorrowUpperBoundAtBudget(
                             *ctx.boundTable, leafSb.wave1Hull, leafSb.jointW1CarryHull,
-                            leafState.remainingFunds, leafSb.carryWaveSum,
-                            leafSb.carrySynergyAndJumpAllowance) < floorHint)
+                            leafSb.allFutureHull, leafState.remainingFunds, leafSb.carryWaveSum,
+                            leafSb.carrySynergyAndJumpAllowance, leafSb.allCarryCumOrd) < floorHint)
                         return;
                 }
                 if (ctx.boundTable->hasTomorrowBound && !ctx.boundTable->carryWaveBounds.empty())
-                    carryHint = &ctx.boundTable->carryHint;
+                {
+                    if (hasLeafSb)
+                    {
+                        leafCarryHint = UnifiedProductionModel::ProdCarryBoundHint{
+                            leafSb.carryAboveOrdMergedHull,
+                            leafSb.carrySynergyAndJumpAllowance,
+                            leafSb.carryWaveSum,
+                            ctx.boundTable->hasCarryOrdSubBound,
+                            leafSb.allCarryMergedHull,
+                            leafSb.allCarryCumOrd};
+                        carryHint = &leafCarryHint;
+                    }
+                    else
+                    {
+                        carryHint = &ctx.boundTable->carryHint;
+                    }
+                }
             }
             bool prunedByFloor = false;
             const MilliFunds tomorrow = Access::tomorrowAfter(
@@ -3007,11 +3051,17 @@ namespace Coordinator
             }
             const MilliFunds maxW1Budget = bt.wave1MaxIncome + ctx.funds;
             evalStateWave1UpperBound(ctx, mdl, pos, state, maxW1Budget, entry.wave1Hull);
+            entry.carryAboveOrdMergedHull = bt.carryAboveOrdMergedHull;
+            entry.allCarryMergedHull = bt.allCarryMergedHull;
             entry.carryWaveSum = bt.carryWaveSum;
             entry.carrySynergyAndJumpAllowance = bt.carrySynergyAndJumpAllowance;
+            entry.allCarryCumOrd = bt.allCarryCumOrd;
             entry.jointW1CarryHull = bt.hasCarryOrdSubBound
-                ? mergeTwoSlopeLists(entry.wave1Hull, bt.carryAboveOrdMergedHull)
+                ? mergeTwoSlopeLists(entry.wave1Hull, entry.carryAboveOrdMergedHull)
                 : entry.wave1Hull;
+            entry.allFutureHull = entry.allCarryMergedHull.empty()
+                ? entry.wave1Hull
+                : mergeTwoSlopeLists(entry.wave1Hull, entry.allCarryMergedHull);
             outEntry = entry;
             fast.stateBoundCache.emplace(makeTomorrowArenaKey(fast, view, true), std::move(entry));
             return true;
@@ -3046,9 +3096,11 @@ namespace Coordinator
             const MckpWave0BoundTable & bt,
             std::span<const LpSlopeSeg> wave1Hull,
             std::span<const LpSlopeSeg> jointHull,
+            std::span<const LpSlopeSeg> allFutureHull,
             MilliFunds maxSavedFunds,
             MilliFunds carryWaveSumOverride,
-            MilliFunds carryAllowOverride)
+            MilliFunds carryAllowOverride,
+            MilliFunds allCarryCumOrdOverride)
         {
             if (!bt.hasTomorrowBound)
                 return 0;
@@ -3058,6 +3110,7 @@ namespace Coordinator
                 return w1Full;
             const MilliFunds effCarrySum = carryWaveSumOverride >= 0 ? carryWaveSumOverride : bt.carryWaveSum;
             const MilliFunds effCarryAllow = carryAllowOverride >= 0 ? carryAllowOverride : bt.carrySynergyAndJumpAllowance;
+            const MilliFunds effCumOrd = allCarryCumOrdOverride >= 0 ? allCarryCumOrdOverride : bt.allCarryCumOrd;
             // Conserve w1Budget = s1 + c2 in O(|hull|) across w1Hull and jointHull.
             const __int128 rawCap = static_cast<__int128>(w1Full) + effCarrySum;
             MilliFunds upper = static_cast<MilliFunds>(std::min<__int128>(
@@ -3068,6 +3121,15 @@ namespace Coordinator
                 const __int128 ordBound = static_cast<__int128>(joint) + effCarryAllow;
                 if (ordBound < upper)
                     upper = static_cast<MilliFunds>(ordBound);
+            }
+            if (!allFutureHull.empty())
+            {
+                const MilliFunds totalFutBudget = static_cast<MilliFunds>(std::min<__int128>(
+                    std::numeric_limits<MilliFunds>::max(),
+                    static_cast<__int128>(w1Budget) + effCumOrd));
+                const MilliFunds futCap = evalLpSlopeCeiling(allFutureHull, totalFutBudget);
+                if (futCap < upper)
+                    upper = futCap;
             }
             return upper;
         }
@@ -3131,9 +3193,13 @@ namespace Coordinator
             const std::span<const LpSlopeSeg> jointHull = stateBoundOverride != nullptr
                 ? std::span<const LpSlopeSeg>(stateBoundOverride->jointW1CarryHull)
                 : std::span<const LpSlopeSeg>(bt.jointW1CarryHull);
-            auto evalJointMax = [&](std::span<const LpSlopeSeg> todayHull, std::span<const LpSlopeSeg> hull, MilliFunds extraOffset) {
-                const MilliFunds baseU = evalLpSlopeCeiling(hull, bt.wave1MaxIncome);
-                const auto tailHull = trimHullPrefix(hull, bt.wave1MaxIncome);
+            const std::span<const LpSlopeSeg> allFutureHull = stateBoundOverride != nullptr
+                ? std::span<const LpSlopeSeg>(stateBoundOverride->allFutureHull)
+                : std::span<const LpSlopeSeg>(bt.allFutureHull);
+            auto evalJointMax = [&](std::span<const LpSlopeSeg> todayHull, std::span<const LpSlopeSeg> hull,
+                                    MilliFunds extraOffset, MilliFunds fixedIncomePrefix) {
+                const MilliFunds baseU = evalLpSlopeCeiling(hull, fixedIncomePrefix);
+                const auto tailHull = trimHullPrefix(hull, fixedIncomePrefix);
                 const auto combined = mergeTwoSlopeLists(todayHull, tailHull);
                 const __int128 sum = static_cast<__int128>(evalLpSlopeCeiling(combined, remFunds)) +
                     baseU + extraOffset;
@@ -3144,14 +3210,23 @@ namespace Coordinator
                 stateBoundOverride != nullptr ? stateBoundOverride->carryWaveSum : bt.carryWaveSum;
             const MilliFunds effCarryAllow =
                 stateBoundOverride != nullptr ? stateBoundOverride->carrySynergyAndJumpAllowance : bt.carrySynergyAndJumpAllowance;
-            MilliFunds cap = evalJointMax(activeToday, w1Hull, effCarrySum);
+            const MilliFunds effCumOrd =
+                stateBoundOverride != nullptr ? stateBoundOverride->allCarryCumOrd : bt.allCarryCumOrd;
+            const MilliFunds fixedFutureBudget = static_cast<MilliFunds>(std::min<__int128>(
+                std::numeric_limits<MilliFunds>::max(),
+                static_cast<__int128>(bt.wave1MaxIncome) + effCumOrd));
+            MilliFunds cap = evalJointMax(activeToday, w1Hull, effCarrySum, bt.wave1MaxIncome);
             if (bt.hasCarryOrdSubBound)
-                cap = std::min(cap, evalJointMax(activeToday, jointHull, effCarryAllow));
+                cap = std::min(cap, evalJointMax(activeToday, jointHull, effCarryAllow, bt.wave1MaxIncome));
+            if (!allFutureHull.empty())
+                cap = std::min(cap, evalJointMax(activeToday, allFutureHull, 0, fixedFutureBudget));
             if (useStateW0)
             {
-                cap = std::min(cap, evalJointMax(stateBoundOverride->wave0SuffixHull, w1Hull, effCarrySum));
+                cap = std::min(cap, evalJointMax(stateBoundOverride->wave0SuffixHull, w1Hull, effCarrySum, bt.wave1MaxIncome));
                 if (bt.hasCarryOrdSubBound)
-                    cap = std::min(cap, evalJointMax(stateBoundOverride->wave0SuffixHull, jointHull, effCarryAllow));
+                    cap = std::min(cap, evalJointMax(stateBoundOverride->wave0SuffixHull, jointHull, effCarryAllow, bt.wave1MaxIncome));
+                if (!allFutureHull.empty())
+                    cap = std::min(cap, evalJointMax(stateBoundOverride->wave0SuffixHull, allFutureHull, 0, fixedFutureBudget));
             }
             return cap;
         }
@@ -3774,12 +3849,16 @@ namespace Coordinator
             std::span<const int> extraSites, MilliFunds maxW1Budget,
             const GreedyTurnOutcome & baseState,
             std::vector<LpSlopeSeg> & carryAboveOrdMergedHullOut,
+            std::vector<LpSlopeSeg> & allCarryMergedHullOut,
             MilliFunds & carryWaveSumOut, MilliFunds & carryAllowanceOut,
+            MilliFunds & allCarryCumOrdOut,
             std::vector<std::pair<MilliFunds, MilliFunds>> * carryWaveBoundsOut)
         {
             carryAboveOrdMergedHullOut.clear();
+            allCarryMergedHullOut.clear();
             carryWaveSumOut = 0;
             carryAllowanceOut = 0;
+            allCarryCumOrdOut = 0;
             if (carryWaveBoundsOut != nullptr)
                 carryWaveBoundsOut->clear();
             const auto & input = Access::input(mdl);
@@ -3793,6 +3872,7 @@ namespace Coordinator
             __int128 tailSum = 0;
             bool foundStartWave = false;
             MilliFunds startWaveMaxItem = 0;
+            MilliFunds startWaveCumOrd = 0;
             std::vector<LpSlopeSeg> startWaveHull;
 
             for (std::int32_t w = 2; w < input.horizonTurns - 1; ++w)
@@ -3802,8 +3882,10 @@ namespace Coordinator
                     0, Access::scheduledIncomeForWave(mdl, w, baseState.claims) - rep);
                 const MilliFunds ordW = std::max<MilliFunds>(
                     0, Access::scheduledIncomeForWave(mdl, w, allClaimed1) - rep);
-                cumOrd += ordW;
-                const MilliFunds maxWBudget = maxW1Budget + cumOrd;
+                cumOrd = static_cast<MilliFunds>(std::min<__int128>(
+                    std::numeric_limits<MilliFunds>::max(), static_cast<__int128>(cumOrd) + ordW));
+                const MilliFunds maxWBudget = static_cast<MilliFunds>(std::min<__int128>(
+                    std::numeric_limits<MilliFunds>::max(), static_cast<__int128>(maxW1Budget) + cumOrd));
                 const auto wCorners = buildOptimisticCornerStates(
                     mdl, futureSites, maxWBudget, baseState, extraSites);
 
@@ -3831,6 +3913,8 @@ namespace Coordinator
                     carryWaveBoundsOut->emplace_back(ordW, wMaxUtil);
                 if (wMaxUtil <= 0)
                     continue;
+                // Conserve cross-wave cash across all active carry waves for bestFunded upper bound.
+                allCarryMergedHullOut = mergeTwoSlopeLists(allCarryMergedHullOut, wHull);
                 // Before divergence, funded and ordinary share claims and curve; if minOrdW settles all sites, delta is 0.
                 if (!foundStartWave && static_cast<__int128>(minOrdW) >= maxSiteCostSum)
                     continue;
@@ -3839,6 +3923,7 @@ namespace Coordinator
                 {
                     foundStartWave = true;
                     startWaveMaxItem = wMaxItem;
+                    startWaveCumOrd = cumOrd;
                     startWaveHull = std::move(wHull);
                 }
                 else
@@ -3846,21 +3931,40 @@ namespace Coordinator
                     tailSum += wMaxUtil;
                 }
             }
+            allCarryCumOrdOut = cumOrd;
             carryWaveSumOut = static_cast<MilliFunds>(
                 std::min<__int128>(std::numeric_limits<MilliFunds>::max(), totalCarrySum));
             if (!foundStartWave)
                 return;
-            // Multi-site updatePrefixFrom(bk) can replay k > bk with unlocked cross-site boost, so only tighten for 1 site.
-            const __int128 rawAllow = static_cast<__int128>(startWaveMaxItem) + tailSum;
-            if (futureSites.size() > 1 || rawAllow >= totalCarrySum)
+            if (futureSites.size() == 1)
             {
-                carryAllowanceOut = carryWaveSumOut;
+                const __int128 rawAllow = static_cast<__int128>(startWaveMaxItem) + tailSum;
+                if (rawAllow >= totalCarrySum)
+                {
+                    carryAllowanceOut = carryWaveSumOut;
+                }
+                else
+                {
+                    carryAllowanceOut = static_cast<MilliFunds>(
+                        std::min<__int128>(std::numeric_limits<MilliFunds>::max(), rawAllow));
+                    carryAboveOrdMergedHullOut = std::move(startWaveHull);
+                }
             }
             else
             {
-                carryAllowanceOut = static_cast<MilliFunds>(
-                    std::min<__int128>(std::numeric_limits<MilliFunds>::max(), rawAllow));
-                carryAboveOrdMergedHullOut = std::move(startWaveHull);
+                // Multi-site admissible decomposition: U_fun(w*) <= wHull(startWaveCumOrd) + trim(wHull, startWaveCumOrd)(rem2).
+                const MilliFunds startWaveBaseOrd = evalLpSlopeCeiling(startWaveHull, startWaveCumOrd);
+                const __int128 multiAllow = static_cast<__int128>(startWaveBaseOrd) + tailSum;
+                if (multiAllow >= totalCarrySum)
+                {
+                    carryAllowanceOut = carryWaveSumOut;
+                }
+                else
+                {
+                    carryAllowanceOut = static_cast<MilliFunds>(
+                        std::min<__int128>(std::numeric_limits<MilliFunds>::max(), multiAllow));
+                    carryAboveOrdMergedHullOut = trimHullPrefix(startWaveHull, startWaveCumOrd);
+                }
             }
         }
 
@@ -3972,19 +4076,59 @@ namespace Coordinator
             if (input.horizonTurns <= MIN_HORIZON_FOR_WAVE2_SPAWN)
             {
                 table.jointW1CarryHull = table.wave1SlopeHull;
+                table.allFutureHull = table.wave1SlopeHull;
                 return;
             }
             buildCarryWaveBoundsForState(
                 mdl, futureSites, sites, maxW1Budget, rootState,
-                table.carryAboveOrdMergedHull, table.carryWaveSum,
-                table.carrySynergyAndJumpAllowance, &table.carryWaveBounds);
+                table.carryAboveOrdMergedHull, table.allCarryMergedHull,
+                table.carryWaveSum, table.carrySynergyAndJumpAllowance,
+                table.allCarryCumOrd, &table.carryWaveBounds);
             table.hasCarryOrdSubBound = true;
             table.jointW1CarryHull = mergeTwoSlopeLists(table.wave1SlopeHull, table.carryAboveOrdMergedHull);
+            table.allFutureHull = table.allCarryMergedHull.empty()
+                ? table.wave1SlopeHull
+                : mergeTwoSlopeLists(table.wave1SlopeHull, table.allCarryMergedHull);
             table.carryHint = UnifiedProductionModel::ProdCarryBoundHint{
                 table.carryAboveOrdMergedHull,
                 table.carrySynergyAndJumpAllowance,
                 table.carryWaveSum,
-                table.hasCarryOrdSubBound};
+                table.hasCarryOrdSubBound,
+                table.allCarryMergedHull,
+                table.allCarryCumOrd};
+        }
+
+        bool tryFindCachedExactOrSupersetPlan(
+            const FastCache & cache, const ExactSubsetPlanKey & exactKey,
+            std::span<const int> openSiteIndices, ProductionPlan & outPlan)
+        {
+            if (const auto it = cache.exactSubsetPlanCache.find(exactKey);
+                it != cache.exactSubsetPlanCache.end() && it->second.ready)
+            {
+                outPlan = it->second.plan;
+                return true;
+            }
+            const ExactSubsetSupersetBucketKey bucketKey{
+                exactKey.funds, exactKey.projectActiveClaims, exactKey.claimedTurns};
+            const auto bIt = cache.exactSubsetSupersetBuckets.find(bucketKey);
+            if (bIt == cache.exactSubsetSupersetBuckets.end() || bIt->second.empty())
+                return false;
+            std::vector<int> sortedQuery(openSiteIndices.begin(), openSiteIndices.end());
+            std::ranges::sort(sortedQuery);
+            for (const auto & candKey : bIt->second)
+            {
+                const auto it = cache.exactSubsetPlanCache.find(candKey);
+                if (it == cache.exactSubsetPlanCache.end() || !it->second.ready || it->second.plan.budgetExhausted)
+                    continue;
+                // Exact superset dominance: if optimal P* for S_big only uses U <= S_sub <= S_big, P* is optimal for S_sub.
+                if (std::ranges::includes(it->second.sortedOpenSites, sortedQuery) &&
+                    std::ranges::includes(sortedQuery, it->second.sortedUsedSites))
+                {
+                    outPlan = it->second.plan;
+                    return true;
+                }
+            }
+            return false;
         }
 
     } // namespace
@@ -4144,10 +4288,9 @@ namespace Coordinator
                 const ExactSubsetPlanKey key =
                     makeExactPlanKey(spendableFunds, projectClaimsFlag, openSiteIndices, baseClaimed);
                 std::shared_lock<std::shared_mutex> readLock(*m_marginalCacheMutex);
-                if (const auto it = m_fast->exactSubsetPlanCache.find(key);
-                    it != m_fast->exactSubsetPlanCache.end() && it->second.ready)
+                ProductionPlan hitPlan;
+                if (tryFindCachedExactOrSupersetPlan(*m_fast, key, openSiteIndices, hitPlan))
                 {
-                    ProductionPlan hitPlan = it->second.plan;
                     hitPlan.workUsed = 1;
                     deductEffWork(1);
                     return hitPlan;
@@ -4191,12 +4334,14 @@ namespace Coordinator
         {
             const ExactSubsetPlanKey key =
                 makeExactPlanKey(spendableFunds, projectClaimsFlag, openSiteIndices, baseClaimed);
-            if (const auto it = m_fast->exactSubsetPlanCache.find(key);
-                it != m_fast->exactSubsetPlanCache.end() && it->second.ready)
+            ProductionPlan hitPlan;
+            const bool localHit = tryFindCachedExactOrSupersetPlan(*m_fast, key, openSiteIndices, hitPlan);
+            const bool masterHit = !localHit && m_fast->masterExactPlanReadCache != nullptr &&
+                tryFindCachedExactOrSupersetPlan(*m_fast->masterExactPlanReadCache, key, openSiteIndices, hitPlan);
+            if (localHit || masterHit)
             {
                 if (profOn)
                     ++m_fast->prof.submaskHits;
-                ProductionPlan hitPlan = it->second.plan;
                 hitPlan.workUsed = 1;
                 deductEffWork(1);
                 return hitPlan;
@@ -6080,7 +6225,10 @@ namespace Coordinator
         mergePlanByValue(best, greedyFallback);
 
         if (m_fast && m_fast->exactSubsetPlanCache.size() >= PROD_EXACT_CACHE_MAX_ENTRIES)
+        {
             m_fast->exactSubsetPlanCache.clear();
+            m_fast->exactSubsetSupersetBuckets.clear();
+        }
         if (!best.budgetExhausted && cacheSubsets && m_fast && !sites.empty())
         {
             const ExactSubsetPlanKey key = makeExactPlanKey(funds, projectActiveClaims, sites, claims);
@@ -6089,8 +6237,25 @@ namespace Coordinator
             auto & entry = m_fast->exactSubsetPlanCache[key];
             if (!entry.ready)
             {
+                std::vector<int> sortedOpen(sites.begin(), sites.end());
+                std::ranges::sort(sortedOpen);
+                std::vector<int> sortedUsed;
+                sortedUsed.reserve(cachedPlan.orders.size());
+                for (const auto & ord : cachedPlan.orders)
+                {
+                    const int usedIdx = findSiteIndex(ord.tile, OwnerSign::Ours);
+                    if (usedIdx >= 0)
+                        sortedUsed.push_back(usedIdx);
+                }
+                std::ranges::sort(sortedUsed);
+                sortedUsed.erase(std::unique(sortedUsed.begin(), sortedUsed.end()), sortedUsed.end());
                 entry.plan = std::move(cachedPlan);
+                entry.sortedOpenSites = std::move(sortedOpen);
+                entry.sortedUsedSites = std::move(sortedUsed);
                 entry.ready = true;
+                const ExactSubsetSupersetBucketKey bucketKey{
+                    key.funds, key.projectActiveClaims, key.claimedTurns};
+                m_fast->exactSubsetSupersetBuckets[bucketKey].push_back(key);
             }
         }
     }

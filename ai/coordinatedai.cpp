@@ -304,6 +304,34 @@ struct ScopedUnpoweredCos
     }
 };
 
+constexpr std::int64_t PROD_WORK_RESERVE_DIVISOR = 4;
+
+bool hasAffordableOwnedProductionSite(GameMap * pMap, Player * pPlayer)
+{
+    if (pMap == nullptr || pPlayer == nullptr)
+        return false;
+    const qint32 funds = pPlayer->getFunds();
+    if (funds <= 0)
+        return false;
+    spQmlVectorBuilding pBuildings = pPlayer->getSpBuildings();
+    if (pBuildings.get() == nullptr)
+        return false;
+    for (qint32 i = 0; i < pBuildings->size(); ++i)
+    {
+        Building * pBuilding = pBuildings->at(i);
+        if (pBuilding == nullptr || !pBuilding->isProductionBuilding())
+            continue;
+        const QPoint pos(pBuilding->Building::getX(), pBuilding->Building::getY());
+        for (const QString & unitId : pBuilding->getConstructionList())
+        {
+            const qint32 cost = pPlayer->getCosts(unitId, pos);
+            if (cost > 0 && cost <= funds)
+                return true;
+        }
+    }
+    return false;
+}
+
 std::vector<Coordinator::TilePoint> collectOpenProductionSites(GameMap * pMap, Player * pPlayer)
 {
     std::vector<Coordinator::TilePoint> openSites;
@@ -1236,6 +1264,13 @@ void CoordinatedAi::seedAndSolveUnifiedAssignment(TurnPlanWorkspace & ws)
         {
             bool seedTurnPool = false;
             std::int64_t & turnWork = ensureTurnWorkPool(&seedTurnPool);
+            // Reserve a deterministic production slice so tactical search cannot starve buildUnits to zero work.
+            std::int64_t prodReserve = 0;
+            if (hasAffordableOwnedProductionSite(m_pMap, m_pPlayer) && turnWork > 0)
+            {
+                prodReserve = turnWork / PROD_WORK_RESERVE_DIVISOR;
+                turnWork -= prodReserve;
+            }
             const std::int64_t combatAllowance = turnWork;
             const auto rememberedStealth = rememberedStealthEnemies();
             const bool logCombat = isCombatJsonlEnabled();
@@ -1245,6 +1280,7 @@ void CoordinatedAi::seedAndSolveUnifiedAssignment(TurnPlanWorkspace & ws)
                 ws.traceIdentity, *m_pMap, m_dayStartKnowledge, m_mobilityFields, *handoff.handoff,
                 *ws.replyBoard, m_propertyStock, m_assignment, m_properties, combatAllowance,
                 &ws.replyFacts, m_turnLuckNonce, rememberedStealth, &turnWork, seedTurnPool);
+            turnWork += prodReserve;
             ws.combatCompareNanos = planningNanosSince(combatStart, timeCombat);
             if (timeCombat)
             {

@@ -75,7 +75,6 @@ namespace Coordinator
         constexpr int PROD_PARALLEL_EXACT_MIN_BRANCHES = 3;
         constexpr std::size_t PROD_COMBAT_CLAIMED_ARENA_MAX_ELEMS = 4'194'304;
         constexpr std::size_t PROD_HASH_TAG_SHIFT = 32;
-        constexpr std::int32_t LOADED_TRANSPORT_DISCHARGE_TURNS = 2;
         constexpr std::int32_t COVER_HARD_COUNTER_RADIUS_TURNS = 1;
         constexpr std::int32_t MAX_DIAL_MP = 128;
 
@@ -652,10 +651,30 @@ namespace Coordinator
                 return h;
             }
         };
+        struct ExactSubsetSupersetBucketKey
+        {
+            MilliFunds funds{0};
+            bool projectActiveClaims{true};
+            std::vector<std::int32_t> claimedTurns;
+            friend bool operator==(const ExactSubsetSupersetBucketKey &, const ExactSubsetSupersetBucketKey &) = default;
+        };
+        struct ExactSubsetSupersetBucketKeyHash
+        {
+            std::size_t operator()(const ExactSubsetSupersetBucketKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.funds) * PROD_HASH_MIX;
+                prodHashCombine(h, static_cast<std::size_t>(k.projectActiveClaims));
+                for (const std::int32_t c : k.claimedTurns)
+                    prodHashCombine(h, static_cast<std::size_t>(c));
+                return h;
+            }
+        };
         struct ExactSubsetPlanVal
         {
             bool ready{false};
             ProductionPlan plan;
+            std::vector<int> sortedOpenSites;
+            std::vector<int> sortedUsedSites;
         };
 
         struct BaseT1Key
@@ -1973,8 +1992,12 @@ namespace Coordinator
             std::vector<ProdInternal::LpSlopeSeg> wave0SuffixHull;
             std::vector<ProdInternal::LpSlopeSeg> wave1Hull;
             std::vector<ProdInternal::LpSlopeSeg> jointW1CarryHull;
+            std::vector<ProdInternal::LpSlopeSeg> carryAboveOrdMergedHull;
+            std::vector<ProdInternal::LpSlopeSeg> allCarryMergedHull;
+            std::vector<ProdInternal::LpSlopeSeg> allFutureHull;
             MilliFunds carryWaveSum{0};
             MilliFunds carrySynergyAndJumpAllowance{0};
+            MilliFunds allCarryCumOrd{0};
         };
         struct ExactSubtreeEntry
         {
@@ -2005,11 +2028,14 @@ namespace Coordinator
         std::unordered_map<TransportCacheKey, TransportCacheVal, TransportCacheKeyHash, TransportCacheKeyEq> transportCache;
         std::unordered_map<ScreenCacheKey, MilliFunds, ScreenCacheKeyHash, ScreenCacheKeyEq> screenCache;
         std::unordered_map<ExactSubsetPlanKey, ExactSubsetPlanVal, ExactSubsetPlanKeyHash> exactSubsetPlanCache;
+        std::unordered_map<ExactSubsetSupersetBucketKey, std::vector<ExactSubsetPlanKey>, ExactSubsetSupersetBucketKeyHash>
+            exactSubsetSupersetBuckets;
         bool isParallelWorker{false};
         // Imported distances and shared next-wave rows lack current terrain provenance.
         bool hasFreshCapperTerrain{false};
         const FastCache * masterTomorrowReadCache{nullptr};
         const FastCache * masterCarryReadCache{nullptr};
+        const FastCache * masterExactPlanReadCache{nullptr};
         std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> workerTileForwardCost;
         std::unordered_map<TurnSteppedKey, std::vector<std::int32_t>, TurnSteppedKeyHash> workerTurnSteppedTurns;
         std::map<std::tuple<int, int, int, int, bool>, std::vector<std::int32_t>> paidFerryTurnFields;
@@ -2249,6 +2275,7 @@ namespace Coordinator
             {
                 worker.m_fast->masterTomorrowReadCache = master.m_fast.get();
                 worker.m_fast->masterCarryReadCache = master.m_fast.get();
+                worker.m_fast->masterExactPlanReadCache = master.m_fast.get();
             }
         }
         static void resetWorkerSearchCaches(UnifiedProductionModel & worker);

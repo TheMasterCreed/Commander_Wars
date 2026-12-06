@@ -43,13 +43,10 @@ namespace Coordinator
             return ownedUnits;
         }
 
-        std::int64_t unifiedDynamicWorkBudget(std::size_t ownedUnits, std::size_t actorCount,
-                                              std::int64_t replayTariff, std::int64_t allowance)
+        std::int64_t unifiedDynamicWorkBudget(std::size_t, std::size_t,
+                                              std::int64_t, std::int64_t allowance)
         {
-            const std::size_t effectiveCount = std::max(ownedUnits, actorCount);
-            const std::int64_t evalScaledWork =
-                replayTariff * static_cast<std::int64_t>(unifiedDynamicEvalBudget(static_cast<int>(effectiveCount)));
-            return std::max({std::max<std::int64_t>(allowance, 0), UNIFIED_FULL_SEARCH_WORK_BUDGET, evalScaledWork});
+            return std::max(std::max<std::int64_t>(allowance, 0), UNIFIED_FULL_SEARCH_WORK_BUDGET);
         }
 
         bool publish(const MasterPlanHandoff & handoff, const ReplyPassEvaluation & replay, int changed,

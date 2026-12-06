@@ -2224,6 +2224,10 @@ namespace Coordinator
         w.m_workerOwnedWork = startWork;
         w.m_evals = 0;
         w.m_pruned = 0;
+        if (w.m_fast && w.m_fast->transportMemo)
+            beginWorkerTransportEval(w.m_fast->transportMemo.get());
+        if (w.m_fast && w.m_fast->stockMemo)
+            beginWorkerStockEval(w.m_fast->stockMemo.get());
         w.m_committedTrWinTargets = m_committedTrWinTargets;
         w.m_committedConcededMask = m_committedConcededMask;
         w.m_hasCommittedConcededMask = m_hasCommittedConcededMask;
@@ -2252,6 +2256,10 @@ namespace Coordinator
                 res.economicEval = std::move(econEval);
             res.transportWinTargets = w.m_lastEconTrWinEntries;
             res.econConcededMask = w.m_lastEconConcededMask;
+            if (w.m_fast && w.m_fast->transportMemo)
+                res.transportMemoDelta = extractWorkerTransportDelta(w.m_fast->transportMemo.get());
+            if (w.m_fast && w.m_fast->stockMemo)
+                res.stockMemoDelta = extractWorkerStockDelta(w.m_fast->stockMemo.get());
         }
         return res;
     }
@@ -2409,6 +2417,16 @@ namespace Coordinator
         m_committedTrWinTargets = m_lastEconTrWinEntries;
         m_committedConcededMask = m_lastEconConcededMask;
         m_hasCommittedConcededMask = !m_lastEconConcededMask.empty();
+    }
+
+    void UnifiedTeamEvaluator::mergeWorkerMemoDeltas(const WorkerEvalResult & res)
+    {
+        if (res.needsMainThreadEval || !m_fast)
+            return;
+        if (res.transportMemoDelta && m_fast->transportMemo)
+            mergeTransportMemoDelta(m_fast->transportMemo.get(), res.transportMemoDelta.get());
+        if (res.stockMemoDelta && m_fast->stockMemo)
+            mergeStockMemoDelta(m_fast->stockMemo.get(), res.stockMemoDelta.get());
     }
 
     void UnifiedTeamEvaluator::refreshStockBaseline(const ReplyPassEvaluation & eval)

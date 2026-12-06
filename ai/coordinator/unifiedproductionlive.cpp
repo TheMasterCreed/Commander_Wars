@@ -401,7 +401,8 @@ namespace Coordinator
             std::size_t ownProdSiteCnt, MilliFunds liveSiloSwingOwn, MilliFunds liveSiloSwingEnemy,
             std::vector<MilliFunds> & totalEnemyFutureCombatCap, std::size_t & totalEnemyProdSiteCnt,
             std::map<std::pair<int, int>, MilliFunds> & enemyBlockDenialByTile,
-            double & plS3Prep, double & plS3Em0, double & plS3Em1, double & plS3Blk, ProfTimer & timer)
+            double & plS3Prep, double & plS3Em0, double & plS3Em1, double & plS3Blk, ProfTimer & timer,
+            std::shared_ptr<UnifiedProductionModel> * reusedEnemyModelOut = nullptr)
         {
             const qint32 unitLimit = ctx.pRules != nullptr ? ctx.pRules->getUnitLimit() : 0;
             if (unitLimit > 0 && ctx.ownerUnitCount(enemyPlayer) >= unitLimit)
@@ -434,7 +435,7 @@ namespace Coordinator
             eInp.enemyRolloutPreprojected = true;
             collectImmobileFerryOccupancy(eInp, ctx.map, ctx.knowledge, enemyPlayer);
             eInp.computeEnemySiteSurpluses = false;
-            eInp.computeOwnSiteSurpluses = false;
+            eInp.computeOwnSiteSurpluses = reusedEnemyModelOut != nullptr;
             eInp.workLeft = ownRoster.input.workLeft;
             eInp.planWorkBudget = ownRoster.input.planWorkBudget;
 
@@ -483,11 +484,15 @@ namespace Coordinator
                 liveSiloSwingEnemy, liveSiloSwingOwn, eOrder, eTrades);
             plS3Prep += timer.lapMs();
 
-            UnifiedProductionModel eModel0(eInp, ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false));
+            auto eModel0Ptr = std::make_shared<UnifiedProductionModel>(
+                eInp, ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false));
+            UnifiedProductionModel & eModel0 = *eModel0Ptr;
             eModel0.clearStoredWorkPointer();
             const ProductionPlan ePlan0 = enemyRoster.openWave0Tiles.empty()
                 ? ProductionPlan{.remainingFunds = eWave0Budget}
                 : eModel0.planBuilds(enemyRoster.openWave0Tiles, eWave0Budget, {}, ownRoster.input.workLeft);
+            if (reusedEnemyModelOut != nullptr)
+                *reusedEnemyModelOut = eModel0Ptr;
             const bool enemyHasActivePower = ctx.playerHasActivePower(enemyPlayer);
             projectWaveOrdersIntoInput(ctx, ownRoster, enemyPlayer, eInp, ePlan0, 0, enemyHasActivePower);
             if (computeEnemyBlockDenial && !ePlan0.orders.empty())
@@ -877,6 +882,8 @@ namespace Coordinator
         }
         std::size_t totalEnemyProdSiteCnt = 0;
         std::map<std::pair<int, int>, MilliFunds> enemyBlockDenialByTile;
+        std::shared_ptr<UnifiedProductionModel> reusedEnemyModel;
+        const bool canReuseSingleEnemyModel = enemyOwnerIds.size() == 1 && input.computeEnemySiteSurpluses;
         for (const int oid : enemyOwnerIds)
         {
             Player * pEnemy = (oid >= 0 && oid < map.getPlayerCount()) ? map.getPlayer(oid) : nullptr;
@@ -886,7 +893,8 @@ namespace Coordinator
                     ctx, ownRoster, *pEnemy, computeEnemyBlockDenial, ownFutureCombatCap,
                     ownProdSiteCnt, liveSiloSwingOwn, liveSiloSwingEnemy,
                     totalEnemyFutureCombatCap, totalEnemyProdSiteCnt, enemyBlockDenialByTile,
-                    plS3Prep, plS3Em0, plS3Em1, plS3Blk, timer);
+                    plS3Prep, plS3Em0, plS3Em1, plS3Blk, timer,
+                    canReuseSingleEnemyModel ? &reusedEnemyModel : nullptr);
             }
         }
 
@@ -928,6 +936,8 @@ namespace Coordinator
         plS8 += timer.lapMs();
 
         UnifiedProductionModel builtModel(input, ctx.collectPrecomputedForward(ownRoster.canonToLocal, true));
+        if (reusedEnemyModel != nullptr)
+            builtModel.installPrecomputedEnemyModel(std::move(reusedEnemyModel), workLeft);
         if (input.computeEnemySiteSurpluses)
             builtModel.prewarmForParallelEval(true, workLeft);
         builtModel.clearStoredWorkPointer();

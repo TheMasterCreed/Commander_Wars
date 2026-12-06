@@ -531,7 +531,10 @@ namespace Coordinator
 
         UnifiedProductionModel cloneForNextWave(ProductionModelInput next) const;
 
-        UnifiedProductionModel cloneForParallelWorker() const;
+        UnifiedProductionModel cloneForParallelWorker(bool bindMasterReadCaches = false) const;
+
+        void installPrecomputedEnemyModel(std::shared_ptr<UnifiedProductionModel> enemyModel,
+                                          std::int64_t * liveWorkLeft = nullptr) const;
 
         bool valid() const;
 
@@ -1169,6 +1172,8 @@ namespace Coordinator
             MilliFunds synergyAndJumpAllowance{0};
             MilliFunds carryWaveSum{0};
             bool hasOrdSubBound{false};
+            std::span<const ProdLpSlopeSeg> allCarryMergedHull;
+            MilliFunds allCarryCumOrd{0};
         };
 
     private:

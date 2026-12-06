@@ -1,5 +1,6 @@
 #include "ai/coordinator/unifiedteamvalue.h"
 #include "ai/coordinator/coordinatorcommon.h"
+#include "ai/coordinator/unifiedthreadpool.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -3276,5 +3277,187 @@ namespace Coordinator
             return 0;
         const auto enemy = computeSideOpenSiteValue(eval, state, true);
         return enemy ? *own - *enemy : 0;
+    }
+
+    void UnifiedTeamEvaluator::prewarmSeedOpenSiteValues(
+        std::span<const std::vector<int>> seedTeams, int maxThreads)
+    {
+        if (seedTeams.empty() || m_productionModel == nullptr || !m_productionModel->valid() ||
+            !m_static || !m_fast || m_work <= 0)
+        {
+            return;
+        }
+        const auto & prodIn = m_productionModel->input();
+        struct SeedOpenSiteRequest
+        {
+            FastCache::OpenSiteCacheKey key;
+            std::vector<TilePoint> openSites;
+        };
+        std::vector<SeedOpenSiteRequest> uniqueReqs;
+        const auto appendUnique = [&](DynamicBitMask && mask, std::vector<TilePoint> && sites,
+                                      MilliFunds spendable, bool forEnemy) {
+            if (sites.empty())
+                return;
+            FastCache::OpenSiteCacheKey key{std::move(mask), spendable, forEnemy};
+            if (m_fast->openSiteValueCache.contains(key))
+                return;
+            for (const auto & existing : uniqueReqs)
+            {
+                if (existing.key == key)
+                    return;
+            }
+            uniqueReqs.push_back(SeedOpenSiteRequest{std::move(key), std::move(sites)});
+        };
+
+        std::vector<std::uint8_t> isActorKi(m_local.units.size(), 0);
+        for (const auto & member : m_problem.actors())
+        {
+            if (member.knowledgeUnitIndex >= 0 &&
+                static_cast<std::size_t>(member.knowledgeUnitIndex) < isActorKi.size())
+            {
+                isActorKi[static_cast<std::size_t>(member.knowledgeUnitIndex)] = 1;
+            }
+        }
+        MilliFunds enemyBaseFunds = 0;
+        if (const auto modeledDawn = m_productionModel->enemyProjectedDawnFunds())
+        {
+            enemyBaseFunds = *modeledDawn;
+        }
+        else
+        {
+            const MilliFunds enemyModelFunds = m_productionModel->enemySpendableFunds();
+            enemyBaseFunds = enemyModelFunds > 0 ? enemyModelFunds : std::max<MilliFunds>(0, m_local.enemyFunds);
+        }
+
+        for (const auto & team : seedTeams)
+        {
+            if (team.size() != m_problem.actors().size())
+                continue;
+            MilliFunds spentOnServices = 0;
+            std::vector<std::uint8_t> occOwn(m_static->friendlyFactories.size(), 0);
+            std::vector<std::uint8_t> occEnemy(m_static->enemyFactories.size(), 0);
+            for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
+            {
+                const auto & up = m_local.units[ki];
+                if (!up.present || isActorKi[ki] != 0 || up.tile == INVALID_TILE)
+                    continue;
+                if (up.tile.x < 0 || up.tile.x >= m_local.width || up.tile.y < 0 || up.tile.y >= m_local.height)
+                    continue;
+                const std::size_t cell = static_cast<std::size_t>(up.tile.y) * static_cast<std::size_t>(m_local.width) +
+                    static_cast<std::size_t>(up.tile.x);
+                if (cell < m_static->friendlyFactoryIdxByCell.size())
+                {
+                    const std::int32_t sIdx = m_static->friendlyFactoryIdxByCell[cell];
+                    if (sIdx >= 0 && static_cast<std::size_t>(sIdx) < occOwn.size())
+                        occOwn[static_cast<std::size_t>(sIdx)] = 1;
+                }
+                if (!up.enemy && cell < m_static->enemyFactoryIdxByCell.size())
+                {
+                    const std::int32_t sIdx = m_static->enemyFactoryIdxByCell[cell];
+                    if (sIdx >= 0 && static_cast<std::size_t>(sIdx) < occEnemy.size())
+                        occEnemy[static_cast<std::size_t>(sIdx)] = 1;
+                }
+            }
+            for (std::size_t slot = 0; slot < m_problem.actors().size(); ++slot)
+            {
+                const auto & member = m_problem.actors()[slot];
+                const int opt = team[slot];
+                if (opt < 0 || static_cast<std::size_t>(opt) >= member.candidates.size())
+                    continue;
+                const auto & cand = member.candidates[static_cast<std::size_t>(opt)];
+                for (const auto & comp : cand.source.bundle.components)
+                {
+                    if (comp.kind == ComponentKind::Service && comp.service.repairFundsCost > 0)
+                        checkedAdd(spentOnServices, comp.service.repairFundsCost);
+                }
+                if (isTransportLoadBundle(cand.source.bundle) || cand.destination == INVALID_TILE)
+                    continue;
+                if (cand.destination.x < 0 || cand.destination.x >= m_local.width ||
+                    cand.destination.y < 0 || cand.destination.y >= m_local.height)
+                    continue;
+                const std::size_t cell = static_cast<std::size_t>(cand.destination.y) *
+                    static_cast<std::size_t>(m_local.width) + static_cast<std::size_t>(cand.destination.x);
+                if (cell < m_static->friendlyFactoryIdxByCell.size())
+                {
+                    const std::int32_t sIdx = m_static->friendlyFactoryIdxByCell[cell];
+                    if (sIdx >= 0 && static_cast<std::size_t>(sIdx) < occOwn.size())
+                        occOwn[static_cast<std::size_t>(sIdx)] = 1;
+                }
+                if (cell < m_static->enemyFactoryIdxByCell.size())
+                {
+                    const std::int32_t sIdx = m_static->enemyFactoryIdxByCell[cell];
+                    if (sIdx >= 0 && static_cast<std::size_t>(sIdx) < occEnemy.size())
+                        occEnemy[static_cast<std::size_t>(sIdx)] = 1;
+                }
+            }
+            if (!m_static->friendlyFactories.empty())
+            {
+                DynamicBitMask mask;
+                std::vector<TilePoint> sites;
+                sites.reserve(m_static->friendlyFactories.size());
+                for (std::size_t i = 0; i < m_static->friendlyFactories.size(); ++i)
+                {
+                    if (occOwn[i] == 0)
+                    {
+                        sites.push_back(m_static->friendlyFactories[i]);
+                        mask.set(i);
+                    }
+                }
+                appendUnique(std::move(mask), std::move(sites),
+                             std::max<MilliFunds>(0, prodIn.currentFunds - spentOnServices), false);
+            }
+            if (!m_static->enemyFactories.empty())
+            {
+                DynamicBitMask mask;
+                std::vector<TilePoint> sites;
+                sites.reserve(m_static->enemyFactories.size());
+                for (std::size_t i = 0; i < m_static->enemyFactories.size(); ++i)
+                {
+                    if (occEnemy[i] == 0)
+                    {
+                        sites.push_back(m_static->enemyFactories[i]);
+                        mask.set(i);
+                    }
+                }
+                appendUnique(std::move(mask), std::move(sites), std::max<MilliFunds>(0, enemyBaseFunds), true);
+            }
+        }
+        if (uniqueReqs.empty())
+            return;
+
+        struct SeedQuoteResult
+        {
+            MilliFunds value{0};
+            std::int64_t workUsed{0};
+            bool exhausted{false};
+        };
+        std::vector<SeedQuoteResult> results(uniqueReqs.size());
+        const std::int64_t startWork = m_work;
+        const int effThreads = std::clamp(maxThreads, 1, UNIFIED_HARD_MAX_THREADS);
+        // Each item runs on an isolated worker clone bound to frozen master caches for 1T == 4T == 8T bit-identity.
+        UnifiedThreadPool::instance().parallelFor(
+            static_cast<int>(uniqueReqs.size()), effThreads,
+            [&](int, int itemIdx) {
+                const auto & req = uniqueReqs[static_cast<std::size_t>(itemIdx)];
+                UnifiedProductionModel worker = m_productionModel->cloneForParallelWorker(true);
+                std::int64_t localWork = startWork;
+                bool exhausted = false;
+                const MilliFunds val = req.key.forEnemy
+                    ? worker.enemyMarginalOpenSitesValue(req.openSites, req.key.spendable, &localWork, &exhausted)
+                    : worker.marginalOpenSitesValue(req.openSites, req.key.spendable, {}, &localWork, &exhausted);
+                results[static_cast<std::size_t>(itemIdx)] = {
+                    val, std::max<std::int64_t>(0, startWork - localWork), exhausted};
+            });
+        for (std::size_t i = 0; i < uniqueReqs.size(); ++i)
+        {
+            if (m_work < results[i].workUsed)
+            {
+                m_work = 0;
+                break;
+            }
+            m_work -= results[i].workUsed;
+            if (!results[i].exhausted)
+                m_fast->openSiteValueCache.emplace(std::move(uniqueReqs[i].key), results[i].value);
+        }
     }
 } // namespace Coordinator
