@@ -147,11 +147,43 @@ namespace Coordinator
             MilliFunds oppCtr{0};
         };
 
+        struct GuardedPropKey
+        {
+            TilePoint tile{INVALID_TILE};
+            int guardHorizon{1};
+            int excludingCargoKi{NO_UNIT};
+            int convoyPoolBonus{0};
+            bool forEnemy{false};
+            bool requireMeleeScreen{false};
+            std::vector<int> convoyAttackers;
+
+            friend bool operator==(const GuardedPropKey &, const GuardedPropKey &) = default;
+        };
+
+        struct GuardedPropKeyHash
+        {
+            std::size_t operator()(const GuardedPropKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.tile.x);
+                h = hashCombine(h, static_cast<std::size_t>(k.tile.y));
+                h = hashCombine(h, static_cast<std::size_t>(k.guardHorizon));
+                h = hashCombine(h, static_cast<std::size_t>(k.excludingCargoKi));
+                h = hashCombine(h, static_cast<std::size_t>(k.convoyPoolBonus));
+                h = hashCombine(h, (static_cast<std::size_t>(k.forEnemy) << 1) |
+                                       static_cast<std::size_t>(k.requireMeleeScreen));
+                h = hashCombine(h, k.convoyAttackers.size());
+                for (const int cKi : k.convoyAttackers)
+                    h = hashCombine(h, static_cast<std::size_t>(cKi));
+                return h;
+            }
+        };
+
         struct InterceptionEvalCache
         {
             std::vector<InterceptAttacker> attackers;
             std::unordered_map<InterceptHullKey, InterceptHullVal, InterceptHullKeyHash> hullCache;
             std::unordered_map<InterceptCargoKey, InterceptCargoVal, InterceptCargoKeyHash> cargoCache;
+            std::unordered_map<GuardedPropKey, bool, GuardedPropKeyHash> guardedPropCache;
         };
 
         struct TransportContinueKey
@@ -555,11 +587,25 @@ namespace Coordinator
             std::span<const int> convoyGuardAttackers,
             bool forEnemy,
             bool requireMeleeScreenForArtillery,
-            int convoyPoolBonus)
+            int convoyPoolBonus,
+            InterceptionEvalCache * evalCache = nullptr)
         {
             if (propTile == INVALID_TILE)
                 return false;
             const int guardHorizon = std::max(1, capFinishTurn);
+            const GuardedPropKey gKey{
+                propTile, guardHorizon, excludingCargoKi, convoyPoolBonus, forEnemy, requireMeleeScreenForArtillery,
+                std::vector<int>(convoyGuardAttackers.begin(), convoyGuardAttackers.end())};
+            if (evalCache != nullptr)
+            {
+                if (const auto hit = evalCache->guardedPropCache.find(gKey); hit != evalCache->guardedPropCache.end())
+                    return hit->second;
+            }
+            const auto storeResult = [&](bool guarded) {
+                if (evalCache != nullptr)
+                    evalCache->guardedPropCache.emplace(gKey, guarded);
+                return guarded;
+            };
             struct GuardEntry
             {
                 int ki{NO_UNIT};
@@ -607,7 +653,7 @@ namespace Coordinator
                     hasMeleeOrDirectGuard = true;
             }
             if (guards.empty())
-                return false;
+                return storeResult(false);
 
             struct CoverEntry
             {
@@ -727,7 +773,7 @@ namespace Coordinator
             }
 
             if (requireMeleeScreenForArtillery && hasMeleeOrDirectGuard && !hasFriendlyMeleeScreen)
-                return true;
+                return storeResult(true);
 
             // 1-to-1 per-guard bipartite matching so one friendly unit cannot cover multiple guards simultaneously.
             std::vector<int> matchGuard(guards.size(), NO_UNIT);
@@ -741,7 +787,7 @@ namespace Coordinator
                 if (tryAugmentGuardMatch(ci, adj, matchGuard, seen))
                     ++matchedGuards;
             }
-            return (matchedGuards + convoyPoolBonus) < static_cast<int>(guards.size());
+            return storeResult((matchedGuards + convoyPoolBonus) < static_cast<int>(guards.size()));
         }
 
         static std::optional<MilliFunds> dropValueFor(
@@ -757,7 +803,8 @@ namespace Coordinator
             std::vector<std::pair<int, MilliFunds>> * usedTargetsOut,
             std::span<const int> convoyGuardAttackers = {},
             bool passengerRemovedFromStock = true,
-            bool skipGuardCheck = false)
+            bool skipGuardCheck = false,
+            InterceptionEvalCache * evalCache = nullptr)
         {
             if (!self.m_static || pKi < 0 || static_cast<std::size_t>(pKi) >= self.m_local.units.size() ||
                 passHp <= 0.0 || actTurn >= horizon)
@@ -787,7 +834,7 @@ namespace Coordinator
                         gain = dropValueFor(
                             self, state, nKi, drop, actTurn + unloadDelay, nHp, horizon,
                             claimedProps, propertyReservations, forEnemy, remTargetCap, usedTargetsOut,
-                            convoyGuardAttackers, passengerRemovedFromStock);
+                            convoyGuardAttackers, passengerRemovedFromStock, false, evalCache);
                     }
                     else if (!drop.forCapper && self.unitHasNativeWeapon(nKi))
                     {
@@ -829,11 +876,6 @@ namespace Coordinator
                     if (finish >= previousClaim)
                         continue;
                     const int ownTurn = static_cast<int>(finish);
-                    const int convoyPoolBonus = (!forEnemy && usedTargetsOut != nullptr)
-                        ? static_cast<int>(usedTargetsOut->size()) : 0;
-                    if (!skipGuardCheck && isDropPropertyGuardedAndUncovered(
-                            self, state, fp.tile, ownTurn, pKi, convoyGuardAttackers, forEnemy, false, convoyPoolBonus))
-                        continue;
                     const bool useSecond = !forEnemy && passengerRemovedFromStock && fp.bestWalkerKi == pKi;
                     const int walkClaim = useSecond ? fp.secondBestWalkTurn : fp.walkClaimTurn;
                     // The committed ferry still supplies this property in the new passenger's no-load alternative.
@@ -843,6 +885,12 @@ namespace Coordinator
                     const MilliFunds gain = propValueAtTurn(self, *self.m_static, pi, ownTurn, horizon) -
                         propValueAtTurn(self, *self.m_static, pi, withoutFerry, horizon);
                     if (gain <= 0)
+                        continue;
+                    const int convoyPoolBonus = (!forEnemy && usedTargetsOut != nullptr)
+                        ? static_cast<int>(usedTargetsOut->size()) : 0;
+                    if (!skipGuardCheck && isDropPropertyGuardedAndUncovered(
+                            self, state, fp.tile, ownTurn, pKi, convoyGuardAttackers, forEnemy, false, convoyPoolBonus,
+                            evalCache))
                         continue;
                     checkedAdd(totalGain, gain);
                     if (propertyReservations != nullptr)
@@ -1118,7 +1166,7 @@ namespace Coordinator
                 return netIntercept;
             const auto contGain = dropValueFor(self, state, cargoKi, drop, actTurn, remHp, horizon,
                 claimedProps, propertyReservations, forEnemy, remTargetCap, usedTargetsOut,
-                convoyGuardAttackers, passengerRemovedFromStock, false);
+                convoyGuardAttackers, passengerRemovedFromStock, false, &interceptCache);
             if (!contGain)
                 return std::nullopt;
             return netIntercept + *contGain;
@@ -1261,7 +1309,8 @@ namespace Coordinator
             int actTurn, int spawnOffset, int horizon,
             std::vector<int> & claimedProps,
             std::vector<FerryPropertyReservation> * propertyReservations,
-            bool forEnemy)
+            bool forEnemy,
+            InterceptionEvalCache * evalCache = nullptr)
         {
             if (!self.m_static || !drop.forCapper || !vp.isCapper || actTurn >= horizon || vp.gridId < 0 ||
                 vp.capTurns >= horizon)
@@ -1291,9 +1340,6 @@ namespace Coordinator
                 if (finish >= previousClaim)
                     continue;
                 const int ownTurn = static_cast<int>(finish);
-                if (isDropPropertyGuardedAndUncovered(
-                        self, state, fp.tile, ownTurn, NO_UNIT, {}, forEnemy, false, 0))
-                    continue;
                 int footFinish = fp.walkClaimTurn;
                 if (self.m_productionModel != nullptr && self.m_productionModel->valid() &&
                     vp.siteTile != INVALID_TILE)
@@ -1311,6 +1357,9 @@ namespace Coordinator
                 const MilliFunds gain = propValueAtTurn(self, *self.m_static, pi, ownTurn, horizon) -
                     propValueAtTurn(self, *self.m_static, pi, withoutFerry, horizon);
                 if (gain <= 0)
+                    continue;
+                if (isDropPropertyGuardedAndUncovered(
+                        self, state, fp.tile, ownTurn, NO_UNIT, {}, forEnemy, false, 0, evalCache))
                     continue;
                 checkedAdd(totalGain, gain);
                 if (propertyReservations != nullptr)
@@ -1739,7 +1788,7 @@ namespace Coordinator
                     const auto & drop = info.drops[static_cast<std::size_t>(cand.dropIdx)];
                     const auto quote = virtualDropValueFor(
                         self, state, vp, drop, cand.actTurn, spawnOffset, horizon,
-                        claimedProps, &trialProperties, forEnemy);
+                        claimedProps, &trialProperties, forEnemy, &interceptCache);
                     restoreDropPropertyClaims(trialProperties, claimedProps);
                     if (!quote)
                         return std::nullopt;
@@ -2283,7 +2332,7 @@ namespace Coordinator
                                     const auto & fp = self.m_static->ferryProperties[reservation.property];
                                     if (isDropPropertyGuardedAndUncovered(
                                             self, state, fp.tile, actTurn + capTurnsAtHp(self, cKi, cHp), cKi,
-                                            convoyCombatKis, forEnemy, false, 0))
+                                            convoyCombatKis, forEnemy, false, 0, &interceptCache))
                                     {
                                         guardedProp = true;
                                         break;
@@ -2296,7 +2345,8 @@ namespace Coordinator
                             {
                                 const auto [uMinR, uMaxR] = self.unitAttackRange(cKi);
                                 if (uMinR > 1 && isDropPropertyGuardedAndUncovered(
-                                        self, state, drop.unloadTile, actTurn, cKi, convoyCombatKis, forEnemy, true, 0))
+                                        self, state, drop.unloadTile, actTurn, cKi, convoyCombatKis, forEnemy, true, 0,
+                                        &interceptCache))
                                     continue;
                             }
                             if (dVal > bestVal || (dVal == bestVal && dVal > 0 && sailT < bestSailT))
