@@ -333,6 +333,8 @@ namespace Coordinator
             return std::ranges::lexicographical_compare(a.frontCap, b.frontCap);
         }
 
+        void insertTomorrowCashInterval(FastCache::TomorrowValue & dst, FastCache::TomorrowCashInterval iv);
+
         void mergeWorkerTomorrowCache(FastCache & dst, FastCache & workerFast)
         {
             workerFast.masterTomorrowReadCache = nullptr;
@@ -367,8 +369,13 @@ namespace Coordinator
                     wKey.boughtCombatTrSiteMask.view(), wKey.supportReservationMask.view(),
                     wKey.capperFerrySeatState.view(), wKey.absorbedE0StrikerMask.view(),
                     e.sites, e.qcov, e.claims, e.stops, e.frontCap};
-                if (dst.tomorrowCache.contains(wView))
+                if (const auto found = dst.tomorrowCache.find(wView); found != dst.tomorrowCache.end())
+                {
+                    insertTomorrowCashInterval(found->second, {e.val.value, e.val.minFunds, e.val.maxFunds});
+                    for (const auto & iv : e.val.extra)
+                        insertTomorrowCashInterval(found->second, iv);
                     continue;
+                }
                 FastCache::TomorrowArenaKey mKey = wKey;
                 mKey.sitesSpan = appendToArena(dst.tomorrowSiteArena, e.sites);
                 mKey.qcovSpan = appendToArena(dst.tomorrowQcovArena, e.qcov);
@@ -540,11 +547,7 @@ namespace Coordinator
             }
         }
 
-        struct LpSlopeSeg
-        {
-            MilliFunds dU{0};
-            MilliFunds dC{1};
-        };
+        using LpSlopeSeg = ProdInternal::LpSlopeSeg;
 
         MilliFunds evalLpSlopeCeiling(std::span<const LpSlopeSeg> segs, MilliFunds budget) noexcept
         {
@@ -1139,15 +1142,10 @@ namespace Coordinator
                 s.frontBoughtCap.assign(compCnt, maxSpend);
         }
 
-        OptimisticCornerStates buildOptimisticCornerStates(
-            const UnifiedProductionModel & mdl, std::span<const int> sites,
-            MilliFunds maxSpend, const GreedyTurnOutcome & base)
+        void accumulateSiteTransportSlots(
+            const ProductionModelInput & input, std::span<const int> sites,
+            std::int32_t & maxSlots, DynamicBitMask & allTrSiteMask)
         {
-            const auto & input = Access::input(mdl);
-            const auto * fast = Access::fastPtr(mdl);
-            const std::int32_t kSites = static_cast<std::int32_t>(sites.size());
-            std::int32_t maxSlots = 0;
-            DynamicBitMask allTrSiteMask = base.boughtCombatTrSiteMask;
             for (const int si : sites)
             {
                 if (si < 0 || static_cast<std::size_t>(si) >= input.sites.size())
@@ -1167,6 +1165,21 @@ namespace Coordinator
                     allTrSiteMask.set(static_cast<std::size_t>(si));
                 }
             }
+        }
+
+        OptimisticCornerStates buildOptimisticCornerStates(
+            const UnifiedProductionModel & mdl, std::span<const int> sites,
+            MilliFunds maxSpend, const GreedyTurnOutcome & base,
+            std::span<const int> extraSites = {})
+        {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            const std::int32_t kSites =
+                static_cast<std::int32_t>(sites.size() + extraSites.size());
+            std::int32_t maxSlots = 0;
+            DynamicBitMask allTrSiteMask = base.boughtCombatTrSiteMask;
+            accumulateSiteTransportSlots(input, sites, maxSlots, allTrSiteMask);
+            accumulateSiteTransportSlots(input, extraSites, maxSlots, allTrSiteMask);
             DynamicBitMask allAbsorbedE0 = base.absorbedE0StrikerMask;
             for (std::size_t ei = 0; ei < input.enemies.size(); ++ei)
                 allAbsorbedE0.set(ei);
@@ -1199,7 +1212,7 @@ namespace Coordinator
             return out;
         }
 
-        std::vector<LpSlopeSeg> buildOptimisticSiteSlopeHull(
+        std::vector<FastCache::CarryoverLpSiteHullItem> buildOptimisticSiteHullItems(
             const UnifiedProductionModel & mdl, int siteIdx, std::int32_t wave,
             MilliFunds maxSpend, const GreedyTurnOutcome & base,
             const OptimisticCornerStates & corners)
@@ -1246,6 +1259,15 @@ namespace Coordinator
                 if (bestU > 0)
                     items.push_back({ti, c, bestU});
             }
+            return items;
+        }
+
+        std::vector<LpSlopeSeg> buildOptimisticSiteSlopeHull(
+            const UnifiedProductionModel & mdl, int siteIdx, std::int32_t wave,
+            MilliFunds maxSpend, const GreedyTurnOutcome & base,
+            const OptimisticCornerStates & corners)
+        {
+            auto items = buildOptimisticSiteHullItems(mdl, siteIdx, wave, maxSpend, base, corners);
             std::vector<FastCache::CarryoverLpSiteHullItem> hull;
             buildCarrySiteConcaveHull(0, 0, items, hull);
             return hullToSlopeSegments(hull);
@@ -1627,6 +1649,19 @@ namespace Coordinator
                         return false;
                     baseForK = &replayBuf;
                 }
+                if (wave > 0 && fast != nullptr)
+                {
+                    const MilliFunds fbCap = ProdInternal::frontBoughtCapAt(
+                        fast->snap().siteFrontComp, site, baseForK->frontBoughtCap);
+                    if (Access::isSiteOverrunAt(mdl, site, wave, baseForK->coverage, fbCap))
+                    {
+                        siteHasPrevBase[k] = 0;
+                        ++siteHullGen[k];
+                        curve.siteHulls[k].clear();
+                        curve.siteHullPos[k] = 1;
+                        return true;
+                    }
+                }
                 candBuf.clear();
                 if (fast != nullptr)
                 {
@@ -1831,6 +1866,26 @@ namespace Coordinator
                     datedCoverage = coverage;
                     datedStops = stops;
                 }
+                if (wave > 0 && !allOwnSites.empty())
+                {
+                    bool allOverrun = true;
+                    for (const int s : allOwnSites)
+                    {
+                        if (!Access::isSiteOverrunAt(mdl, s, wave, datedCoverage, 0))
+                        {
+                            allOverrun = false;
+                            break;
+                        }
+                    }
+                    if (allOverrun)
+                    {
+                        // frontBoughtCap resets to 0 each wave, so an all-overrun wave can never score.
+                        localCurve = {};
+                        localCurve.exhausted = true;
+                        localCurve.solvedUpTo = std::numeric_limits<MilliFunds>::max();
+                        return localCurve;
+                    }
+                }
                 auto & covBits = fast->scratchCoverageBits;
                 covBits.resize(datedCoverage.size());
                 std::ranges::transform(datedCoverage, covBits.begin(), [](double value) {
@@ -1840,18 +1895,55 @@ namespace Coordinator
                 {
                     auto & normalized = fast->scratchDatedClaims;
                     normalized.resize(datedClaims.size());
-                    std::ranges::transform(datedClaims, normalized.begin(), [wave](std::int32_t claim) {
-                        return claim > 0 && claim < wave ? wave : claim;
-                    });
+                    const bool canClampWalkFloor = !fast->anyTransportTemplate &&
+                        fast->snap().totalWaitingLiveTransportSlots <= 0 &&
+                        fast->snap().guardedFerryEnemyList.empty() &&
+                        std::ranges::none_of(input.templates, [](const auto & t) {
+                            return t.canCapture && t.futureMovementPoints > t.movementPoints;
+                        });
+                    for (std::size_t i = 0; i < datedClaims.size(); ++i)
+                    {
+                        const std::int32_t claim = datedClaims[i];
+                        if (claim <= 0)
+                        {
+                            normalized[i] = claim;
+                            continue;
+                        }
+                        std::int32_t floorT = wave;
+                        if (canClampWalkFloor && i < input.properties.size() &&
+                            i < fast->ownSiteCapperWalkFloorBase.size() &&
+                            !input.properties[i].singleTurnStepActivate)
+                        {
+                            const std::int32_t wf = fast->ownSiteCapperWalkFloorBase[i];
+                            floorT = wf >= UNIFIED_PROD_UNREACHABLE_TURNS
+                                ? input.horizonTurns
+                                : std::min<std::int32_t>(input.horizonTurns, wave + wf - 1);
+                            if (i < fast->indirectZoneMinMoveByProp.size() &&
+                                fast->indirectZoneMinMoveByProp[i] < UNIFIED_PROD_UNREACHABLE_TURNS)
+                            {
+                                // Indirect zone denial compares claim against arrival - 1 = wave + 1 + moveTurn.
+                                const std::int32_t zoneFloor = static_cast<std::int32_t>(std::min<std::int64_t>(
+                                    input.horizonTurns,
+                                    static_cast<std::int64_t>(wave) + 1 + fast->indirectZoneMinMoveByProp[i]));
+                                floorT = std::min(floorT, zoneFloor);
+                            }
+                        }
+                        normalized[i] = claim < floorT ? floorT : claim;
+                    }
                     datedClaims = normalized;
                 }
                 auto & stopKey = fast->scratchStopTurns;
                 stopKey.assign(datedStops.begin(), datedStops.end());
                 appendCoveredReliefKey(stopKey, postWave.coveredRelief, observed);
+                const std::int32_t normCombatCnt =
+                    (postWave.directCapital > 0 || postWave.combatCount > 0 || input.totalFriendlyCombatCapital > 0) ? 1 : 0;
+                const std::int32_t normCapperCnt =
+                    (fast->anyTransportTemplate || fast->snap().totalWaitingLiveTransportSlots > 0)
+                        ? postWave.capperCount : 0;
                 const FastCache::CarryoverLpKeyView view{
-                    wave, postWave.directCapital, postWave.directVehicles, postWave.combatCount,
+                    wave, postWave.directCapital, postWave.directVehicles, normCombatCnt,
                     postWave.screens.additionalBodies, postWave.screens.assignedVehicles,
-                    postWave.indirectCount, postWave.capperCount, postWave.antiAirCapital, postWave.naval, false,
+                    postWave.indirectCount, normCapperCnt, postWave.antiAirCapital, postWave.naval, false,
                     postWave.combatTransportSlots, postWave.boughtCombatTransportSlots,
                     postWave.boughtCapperTransportSlots, postWave.boughtTotalCapperTransportSlots,
                     postWave.boughtCombatTrSiteMask.view(), postWave.supportReservationMask.view(),
@@ -2158,10 +2250,9 @@ namespace Coordinator
             }
             auto chosen = winner->outcome;
             chosen.remainingFunds += funds;
-            // Pre-dawn claims cannot be advanced by a new build. Recover
-            // their real dates for scheduled income and the physical witness.
+            // Sub-floor claims cannot be advanced by a new build; recover real dates for scheduled income.
             for (std::size_t i = 0; i < chosen.claims.size() && i < state.claims.size(); ++i)
-                if (state.claims[i] > 0 && state.claims[i] < wave)
+                if (state.claims[i] > 0)
                     chosen.claims[i] = std::min(chosen.claims[i], state.claims[i]);
             if (observed != nullptr)
             {
@@ -2210,7 +2301,7 @@ namespace Coordinator
 
         bool compareCanonSiteOrderPair(
             const UnifiedProductionModel & mdl, const std::vector<MilliFunds> & rootUtilBySiteTmpl,
-            std::size_t nRootTmpls, const std::vector<std::pair<int, int>> & localOrderSiteTmpl,
+            std::size_t nRootTmpls, std::span<const std::pair<int, int>> localOrderSiteTmpl,
             std::size_t a, std::size_t b)
         {
             const auto & input = Access::input(mdl);
@@ -2246,8 +2337,22 @@ namespace Coordinator
 
         struct MckpWave0BoundTable
         {
+            std::vector<std::vector<FastCache::CarryoverLpSiteHullItem>> siteOptItems;
+            std::vector<MilliFunds> siteMaxCost;
             std::vector<std::vector<LpSlopeSeg>> siteSlopeHulls;
             std::vector<std::vector<LpSlopeSeg>> suffixSlopeHulls;
+            std::vector<std::vector<LpSlopeSeg>> refillSiteSlopeHulls;
+            std::vector<std::uint8_t> suffixCanUnlockRefill;
+            bool hasTomorrowBound{false};
+            MilliFunds wave1MaxIncome{0};
+            std::vector<LpSlopeSeg> wave1SlopeHull;
+            std::vector<LpSlopeSeg> jointW1CarryHull;
+            std::vector<std::pair<MilliFunds, MilliFunds>> carryWaveBounds;
+            std::vector<LpSlopeSeg> carryAboveOrdMergedHull;
+            MilliFunds carryWaveSum{0};
+            MilliFunds carrySynergyAndJumpAllowance{0};
+            bool hasCarryOrdSubBound{false};
+            UnifiedProductionModel::ProdCarryBoundHint carryHint;
         };
 
         struct ExactSearchCtx
@@ -2344,6 +2449,37 @@ namespace Coordinator
             return combined;
         }
 
+        bool fillStateBoundEntry(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::size_t pos, const GreedyTurnOutcome & state,
+            FastCache::StateBoundEntry & outEntry);
+        MilliFunds evalTomorrowUpperBoundAtBudget(
+            const MckpWave0BoundTable & bt,
+            std::span<const LpSlopeSeg> wave1Hull,
+            std::span<const LpSlopeSeg> jointHull,
+            MilliFunds maxSavedFunds,
+            MilliFunds carryWaveSumOverride = -1,
+            MilliFunds carryAllowOverride = -1);
+
+        MilliFunds evalCarryUbWithHint(const UnifiedProductionModel::ProdCarryBoundHint * carryHint,
+                                         bool disableBounds, MilliFunds rem2)
+        {
+            if (rem2 <= 0)
+                return 0;
+            constexpr auto maxF = std::numeric_limits<MilliFunds>::max();
+            if (carryHint == nullptr || disableBounds)
+                return maxF;
+            MilliFunds cap = carryHint->carryWaveSum;
+            if (carryHint->hasOrdSubBound)
+            {
+                const MilliFunds marg = evalLpSlopeCeiling(carryHint->aboveOrdMergedHull, rem2);
+                const __int128 sum = static_cast<__int128>(marg) + carryHint->synergyAndJumpAllowance;
+                if (sum < cap)
+                    cap = static_cast<MilliFunds>(sum);
+            }
+            return cap;
+        }
+
         void considerExactLeaf(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const GreedyTurnOutcome & leafState, const std::vector<ProductionBuildOrder> & leafOrders,
@@ -2361,11 +2497,40 @@ namespace Coordinator
             const std::int64_t remSubBudget = std::max<std::int64_t>(1, ctx.branchWorkBudget - workSpent);
             bool tmrwExhausted = false;
             std::int64_t tmrwWork = 0;
+            const MilliFunds bestFloor = std::max(localBest.totalValue, ctx.seedFloor);
+            const MilliFunds floorHint = (ctx.boundTable != nullptr && bestFloor > leafState.utility)
+                ? (bestFloor - leafState.utility) : 0;
+            const UnifiedProductionModel::ProdCarryBoundHint * carryHint = nullptr;
+            if (ctx.boundTable != nullptr)
+            {
+                if (floorHint > 0)
+                {
+                    if (!ctx.boundTable->hasTomorrowBound)
+                        return;
+                    if (evalTomorrowUpperBoundAtBudget(
+                            *ctx.boundTable, ctx.boundTable->wave1SlopeHull, ctx.boundTable->jointW1CarryHull,
+                            leafState.remainingFunds) < floorHint)
+                        return;
+                    FastCache::StateBoundEntry leafSb;
+                    if (fillStateBoundEntry(ctx, mdl, ctx.sites.size(), leafState, leafSb) &&
+                        evalTomorrowUpperBoundAtBudget(
+                            *ctx.boundTable, leafSb.wave1Hull, leafSb.jointW1CarryHull,
+                            leafState.remainingFunds, leafSb.carryWaveSum,
+                            leafSb.carrySynergyAndJumpAllowance) < floorHint)
+                        return;
+                }
+                if (ctx.boundTable->hasTomorrowBound && !ctx.boundTable->carryWaveBounds.empty())
+                    carryHint = &ctx.boundTable->carryHint;
+            }
+            bool prunedByFloor = false;
             const MilliFunds tomorrow = Access::tomorrowAfter(
-                mdl, ctx.futureSites, leafState, ctx.projectActiveClaims, remSubBudget, &tmrwExhausted, &tmrwWork);
+                mdl, ctx.futureSites, leafState, ctx.projectActiveClaims, remSubBudget,
+                &tmrwExhausted, &tmrwWork, floorHint, &prunedByFloor, carryHint);
             workSpent += tmrwWork;
             if (tmrwExhausted)
                 localBest.budgetExhausted = true;
+            if (prunedByFloor && leafState.utility + tomorrow < bestFloor)
+                return;
             const MilliFunds total = leafState.utility + tomorrow;
             if (std::tie(total, leafState.remainingFunds, leafState.utility) >
                 std::tie(localBest.totalValue, localBest.remainingFunds, localBest.todayUtility))
@@ -2589,6 +2754,82 @@ namespace Coordinator
             }
         }
 
+        void replayExactLeafOrder(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::span<const std::pair<int, int>> localOrderSiteTmpl, std::span<const std::size_t> order,
+            std::size_t pos, const GreedyTurnOutcome & leaf, bool pending, bool directLeaf,
+            const GreedyTurnOutcome & directState, std::span<const std::uint8_t> usedSites,
+            std::int32_t capperOrders, std::vector<ProductionBuildOrder> & canonOrders,
+            std::int64_t & workSpent, ProductionPlan & localBest);
+
+        std::optional<ProductionFerryBoarding> advanceCanonOrderStep(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::span<const std::pair<int, int>> localOrderSiteTmpl, std::span<const std::size_t> order,
+            std::size_t pos, const GreedyTurnOutcome & leaf, bool pending, bool directLeaf,
+            const GreedyTurnOutcome & directState, std::span<const std::uint8_t> usedSites,
+            std::int32_t capperOrders, std::vector<ProductionBuildOrder> & canonOrders,
+            std::int64_t & workSpent, ProductionPlan & localBest,
+            const ProductionFerryBoarding * boarding, bool allowPaidFerry,
+            std::optional<MilliFunds> enumeratedCaptureGain)
+        {
+            const auto & input = Access::input(mdl);
+            const auto [site, ti] = localOrderSiteTmpl[order[pos]];
+            const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
+            if (!work.charge(elementaryProdEvalCost(input)))
+                return std::nullopt;
+            GreedyTurnOutcome next = leaf;
+            const auto sc = Access::quotePurchase(mdl, site, ti, 0, next, true, boarding, &work, allowPaidFerry, enumeratedCaptureGain);
+            if (work.exhausted || (boarding != nullptr && sc.ferryBoarding != *boarding))
+                return std::nullopt;
+            const bool stagedCombatTr = sc.utility <= 0 && canStageCombatFerryHelper(mdl, site, ti, 0, leaf, sc);
+            const bool stagedCapTr = sc.utility <= 0 && !stagedCombatTr && capperOrders > 0 &&
+                Access::canStageCapperFerryBase(mdl, site, ti, leaf, sc, capperOrders);
+            if (sc.utility <= 0 && !stagedCombatTr && !stagedCapTr)
+                return std::nullopt;
+            Access::advancePurchase(mdl, next, sc, site);
+            canonOrders.push_back(Access::purchaseOrder(mdl, site, sc));
+            replayExactLeafOrder(ctx, mdl, localOrderSiteTmpl, order, pos + 1, next,
+                (pending || stagedCapTr) && !sc.usedBoughtCapperTransport, directLeaf,
+                directState, usedSites, capperOrders, canonOrders, workSpent, localBest);
+            canonOrders.pop_back();
+            return sc.ferryBoarding;
+        }
+
+        void replayExactLeafOrder(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::span<const std::pair<int, int>> localOrderSiteTmpl, std::span<const std::size_t> order,
+            std::size_t pos, const GreedyTurnOutcome & leaf, bool pending, bool directLeaf,
+            const GreedyTurnOutcome & directState, std::span<const std::uint8_t> usedSites,
+            std::int32_t capperOrders, std::vector<ProductionBuildOrder> & canonOrders,
+            std::int64_t & workSpent, ProductionPlan & localBest)
+        {
+            if (workSpent >= ctx.branchWorkBudget)
+            {
+                localBest.budgetExhausted = true;
+                return;
+            }
+            if (pos == order.size())
+            {
+                if (!pending && (!directLeaf || leaf != directState))
+                {
+                    considerExactLeaf(ctx, mdl, leaf, canonOrders, workSpent, localBest);
+                    extendEarlierExactSites(ctx, mdl, leaf, canonOrders, usedSites, workSpent, localBest);
+                }
+                return;
+            }
+            const auto [site, ti] = localOrderSiteTmpl[order[pos]];
+            const auto preferred = advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
+                directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, localBest, nullptr, true, std::nullopt);
+            if (preferred)
+                advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
+                    directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, localBest, nullptr, false, std::nullopt);
+            visitExactPaidFerryChoices(ctx, mdl, site, ti, leaf, preferred, canonOrders, workSpent,
+                [&](const auto & boarding, MilliFunds gain) {
+                    advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
+                        directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, localBest, &boarding, true, gain);
+                });
+        }
+
         void evaluateExactLeafClosure(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const GreedyTurnOutcome & state, const std::vector<ProductionBuildOrder> & localOrders,
@@ -2620,50 +2861,8 @@ namespace Coordinator
             {
                 std::vector<ProductionBuildOrder> canonOrders;
                 canonOrders.reserve(order.size());
-                const auto replay = [&](auto && self, std::size_t pos, const GreedyTurnOutcome & leaf, bool pending) -> void {
-                    if (workSpent >= ctx.branchWorkBudget)
-                    {
-                        localBest.budgetExhausted = true;
-                        return;
-                    }
-                    if (pos == order.size())
-                    {
-                        if (!pending && (!directLeaf || leaf != state))
-                        {
-                            considerExactLeaf(ctx, mdl, leaf, canonOrders, workSpent, localBest);
-                            extendEarlierExactSites(ctx, mdl, leaf, canonOrders, usedSites, workSpent, localBest);
-                        }
-                        return;
-                    }
-                    const auto [site, ti] = localOrderSiteTmpl[order[pos]];
-                    const auto advance = [&](const ProductionFerryBoarding * boarding, bool allowPaidFerry = true,
-                                             std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt)
-                        -> std::optional<ProductionFerryBoarding> {
-                        const ProductionFerryWork work{workSpent, ctx.branchWorkBudget};
-                        if (!work.charge(elementaryProdEvalCost(input)))
-                            return std::nullopt;
-                        GreedyTurnOutcome next = leaf;
-                        const auto sc = Access::quotePurchase(mdl, site, ti, 0, next, true, boarding, &work, allowPaidFerry, enumeratedCaptureGain);
-                        if (work.exhausted || (boarding != nullptr && sc.ferryBoarding != *boarding))
-                            return std::nullopt;
-                        const bool stagedCombatTr = sc.utility <= 0 && canStageCombatFerryHelper(mdl, site, ti, 0, leaf, sc);
-                        const bool stagedCapTr = sc.utility <= 0 && !stagedCombatTr && capperOrders > 0 &&
-                            Access::canStageCapperFerryBase(mdl, site, ti, leaf, sc, capperOrders);
-                        if (sc.utility <= 0 && !stagedCombatTr && !stagedCapTr)
-                            return std::nullopt;
-                        Access::advancePurchase(mdl, next, sc, site);
-                        canonOrders.push_back(Access::purchaseOrder(mdl, site, sc));
-                        self(self, pos + 1, next, (pending || stagedCapTr) && !sc.usedBoughtCapperTransport);
-                        canonOrders.pop_back();
-                        return sc.ferryBoarding;
-                    };
-                    const auto preferred = advance(nullptr);
-                    if (preferred)
-                        advance(nullptr, false);
-                    visitExactPaidFerryChoices(ctx, mdl, site, ti, leaf, preferred, canonOrders, workSpent,
-                        [&](const auto & boarding, MilliFunds gain) { advance(&boarding, true, gain); });
-                };
-                replay(replay, 0, ctx.rootState, false);
+                replayExactLeafOrder(ctx, mdl, localOrderSiteTmpl, order, 0, ctx.rootState, false,
+                    directLeaf, state, usedSites, capperOrders, canonOrders, workSpent, localBest);
             }
             if (directLeaf)
                 extendEarlierExactSites(ctx, mdl, state, localOrders, usedSites, workSpent, localBest);
@@ -2671,24 +2870,346 @@ namespace Coordinator
 
         using ExactScoreFrame = std::vector<std::vector<CachedTemplateScore>>;
 
+        MilliFunds evalFilteredSiteHull(
+            std::span<const FastCache::CarryoverLpSiteHullItem> items,
+            std::span<const LpSlopeSeg> fullHull,
+            MilliFunds maxItemCost,
+            MilliFunds budget)
+        {
+            if (budget <= 0 || fullHull.empty())
+                return 0;
+            if (budget >= maxItemCost)
+                return evalLpSlopeCeiling(fullHull, budget);
+            std::vector<FastCache::CarryoverLpSiteHullItem> filtered;
+            filtered.reserve(items.size());
+            for (const auto & item : items)
+            {
+                if (item.cost <= budget)
+                    filtered.push_back(item);
+            }
+            if (filtered.empty())
+                return 0;
+            std::vector<FastCache::CarryoverLpSiteHullItem> hull;
+            buildCarrySiteConcaveHull(0, 0, filtered, hull);
+            return evalLpSlopeCeiling(hullToSlopeSegments(hull), budget);
+        }
+
+        void mergeSiteBoundSegs(
+            std::span<const FastCache::CarryoverLpSiteHullItem> items,
+            std::span<const LpSlopeSeg> fullHull,
+            MilliFunds maxItemCost,
+            MilliFunds maxAffordable,
+            std::vector<LpSlopeSeg> & accum)
+        {
+            if (fullHull.empty() || maxAffordable <= 0)
+                return;
+            if (maxAffordable >= maxItemCost)
+            {
+                accum = mergeTwoSlopeLists(accum, fullHull);
+                return;
+            }
+            std::vector<FastCache::CarryoverLpSiteHullItem> filtered;
+            filtered.reserve(items.size());
+            for (const auto & item : items)
+            {
+                if (item.cost <= maxAffordable)
+                    filtered.push_back(item);
+            }
+            if (filtered.empty())
+                return;
+            std::vector<FastCache::CarryoverLpSiteHullItem> hull;
+            buildCarrySiteConcaveHull(0, 0, filtered, hull);
+            accum = mergeTwoSlopeLists(accum, hullToSlopeSegments(hull));
+        }
+
+        MilliFunds evalStateWave1UpperBound(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::size_t pos, const GreedyTurnOutcome & state, MilliFunds wave1Budget,
+            std::vector<LpSlopeSeg> & scratchHull)
+        {
+            scratchHull.clear();
+            if (wave1Budget <= 0 || ctx.futureSites.empty())
+                return 0;
+            const auto corners = buildOptimisticCornerStates(
+                mdl, ctx.futureSites, wave1Budget, state, ctx.sites.subspan(pos));
+            for (const int fs : ctx.futureSites)
+            {
+                auto segs = buildOptimisticSiteSlopeHull(mdl, fs, 1, wave1Budget, state, corners);
+                scratchHull = mergeTwoSlopeLists(scratchHull, segs);
+            }
+            return evalLpSlopeCeiling(scratchHull, wave1Budget);
+        }
+
+        FastCache::TomorrowArenaKey makeTomorrowArenaKey(
+            FastCache & fast, const FastCache::TomorrowCacheKeyView & view, bool useSubCacheArena = false);
+        void clearTomorrowCachesAndArenas(FastCache & fast);
+        void populateCarryTomorrowKeyView(const UnifiedProductionModel & mdl, const GreedyTurnOutcome & state,
+                                          std::span<const int> sites, std::int32_t cacheWave,
+                                          std::vector<std::uint64_t> & coverageBits,
+                                          std::vector<std::int32_t> & stopKey,
+                                          FastCache::TomorrowCacheKeyView & view);
+
+        bool anyFutureSiteOverrun(
+            const UnifiedProductionModel & mdl, const GreedyTurnOutcome & state,
+            std::span<const int> futureSites)
+        {
+            const auto & fast = Access::fast(mdl);
+            const auto & snap = fast.snap();
+            for (const int fs : futureSites)
+            {
+                const MilliFunds fbCap = ProdInternal::frontBoughtCapAt(snap.siteFrontComp, fs, state.frontBoughtCap);
+                if (Access::isSiteOverrunAt(mdl, fs, 1, state.coverage, fbCap))
+                    return true;
+            }
+            return false;
+        }
+
+        void buildCarryWaveBoundsForState(
+            const UnifiedProductionModel & mdl, std::span<const int> futureSites,
+            std::span<const int> extraSites, MilliFunds maxW1Budget,
+            const GreedyTurnOutcome & baseState,
+            std::vector<LpSlopeSeg> & carryAboveOrdMergedHullOut,
+            MilliFunds & carryWaveSumOut, MilliFunds & carryAllowanceOut,
+            std::vector<std::pair<MilliFunds, MilliFunds>> * carryWaveBoundsOut = nullptr);
+
+        bool fillStateBoundEntry(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::size_t pos, const GreedyTurnOutcome & state,
+            FastCache::StateBoundEntry & outEntry)
+        {
+            if (anyFutureSiteOverrun(mdl, state, ctx.futureSites))
+                return false;
+            const auto & bt = *ctx.boundTable;
+            auto & fast = const_cast<FastCache &>(Access::fast(mdl));
+            std::vector<std::int32_t> stopKey;
+            std::vector<std::uint64_t> covBits;
+            FastCache::TomorrowCacheKeyView view;
+            const std::int32_t remTag =
+                PROD_STATE_BOUND_KEY_TAG - static_cast<std::int32_t>(ctx.sites.size() - pos);
+            populateCarryTomorrowKeyView(mdl, state, ctx.futureSites, remTag, covBits, stopKey, view);
+            view.tomorrowFunds = bt.wave1MaxIncome + ctx.funds;
+            view.projectedClaims = ctx.projectActiveClaims;
+            if (const auto it = fast.stateBoundCache.find(view); it != fast.stateBoundCache.end())
+            {
+                outEntry = it->second;
+                return true;
+            }
+            FastCache::StateBoundEntry entry;
+            if (pos < ctx.sites.size())
+            {
+                const auto w0RemSites = ctx.sites.subspan(pos);
+                const auto w0Corners = buildOptimisticCornerStates(mdl, w0RemSites, ctx.funds, state);
+                for (const int sIdx : w0RemSites)
+                {
+                    auto segs = buildOptimisticSiteSlopeHull(mdl, sIdx, 0, ctx.funds, state, w0Corners);
+                    entry.wave0SuffixHull = mergeTwoSlopeLists(entry.wave0SuffixHull, segs);
+                }
+            }
+            const MilliFunds maxW1Budget = bt.wave1MaxIncome + ctx.funds;
+            evalStateWave1UpperBound(ctx, mdl, pos, state, maxW1Budget, entry.wave1Hull);
+            entry.carryWaveSum = bt.carryWaveSum;
+            entry.carrySynergyAndJumpAllowance = bt.carrySynergyAndJumpAllowance;
+            entry.jointW1CarryHull = bt.hasCarryOrdSubBound
+                ? mergeTwoSlopeLists(entry.wave1Hull, bt.carryAboveOrdMergedHull)
+                : entry.wave1Hull;
+            outEntry = entry;
+            fast.stateBoundCache.emplace(makeTomorrowArenaKey(fast, view, true), std::move(entry));
+            return true;
+        }
+
+        std::vector<LpSlopeSeg> trimHullPrefix(std::span<const LpSlopeSeg> segs, MilliFunds skipCost)
+        {
+            std::vector<LpSlopeSeg> out;
+            MilliFunds remSkip = std::max<MilliFunds>(0, skipCost);
+            for (const auto & s : segs)
+            {
+                if (s.dC <= remSkip)
+                {
+                    remSkip -= s.dC;
+                    continue;
+                }
+                if (remSkip > 0)
+                {
+                    const __int128 remC = s.dC - remSkip;
+                    const MilliFunds remU = static_cast<MilliFunds>(
+                        (static_cast<__int128>(s.dU) * remC + s.dC - 1) / s.dC);
+                    out.push_back({remU, static_cast<MilliFunds>(remC)});
+                    remSkip = 0;
+                }
+                else
+                    out.push_back(s);
+            }
+            return out;
+        }
+
+        MilliFunds evalTomorrowUpperBoundAtBudget(
+            const MckpWave0BoundTable & bt,
+            std::span<const LpSlopeSeg> wave1Hull,
+            std::span<const LpSlopeSeg> jointHull,
+            MilliFunds maxSavedFunds,
+            MilliFunds carryWaveSumOverride,
+            MilliFunds carryAllowOverride)
+        {
+            if (!bt.hasTomorrowBound)
+                return 0;
+            const MilliFunds w1Budget = bt.wave1MaxIncome + std::max<MilliFunds>(0, maxSavedFunds);
+            const MilliFunds w1Full = evalLpSlopeCeiling(wave1Hull, w1Budget);
+            if (bt.carryWaveBounds.empty())
+                return w1Full;
+            const MilliFunds effCarrySum = carryWaveSumOverride >= 0 ? carryWaveSumOverride : bt.carryWaveSum;
+            const MilliFunds effCarryAllow = carryAllowOverride >= 0 ? carryAllowOverride : bt.carrySynergyAndJumpAllowance;
+            // Conserve w1Budget = s1 + c2 in O(|hull|) across w1Hull and jointHull.
+            const __int128 rawCap = static_cast<__int128>(w1Full) + effCarrySum;
+            MilliFunds upper = static_cast<MilliFunds>(std::min<__int128>(
+                std::numeric_limits<MilliFunds>::max(), rawCap));
+            if (bt.hasCarryOrdSubBound)
+            {
+                const MilliFunds joint = evalLpSlopeCeiling(jointHull, w1Budget);
+                const __int128 ordBound = static_cast<__int128>(joint) + effCarryAllow;
+                if (ordBound < upper)
+                    upper = static_cast<MilliFunds>(ordBound);
+            }
+            return upper;
+        }
+
         MilliFunds evalWave0SubtreeUpperBound(
-            const ExactSearchCtx & ctx, std::size_t pos, std::span<const std::uint8_t> usedSites,
-            bool skippedEarlierSite, MilliFunds remFunds)
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::size_t pos, const GreedyTurnOutcome & state,
+            std::span<const std::uint8_t> usedSites,
+            bool skippedEarlierSite, MilliFunds remFunds,
+            const FastCache::StateBoundEntry * stateBoundOverride = nullptr,
+            bool allowRefillFromCurrentPos = false)
         {
             const auto & bt = *ctx.boundTable;
-            std::vector<LpSlopeSeg> mergedSkipped;
-            std::span<const LpSlopeSeg> activeToday = bt.suffixSlopeHulls[pos];
-            if (skippedEarlierSite)
+            const auto & fast = Access::fast(mdl);
+            const std::size_t refillCheckPos =
+                (allowRefillFromCurrentPos && pos > 0) ? (pos - 1) : pos;
+            const bool canUnlockRefill = refillCheckPos < bt.suffixCanUnlockRefill.size() &&
+                (bt.suffixCanUnlockRefill[refillCheckPos] != 0 ||
+                 state.directCapital > ctx.rootState.directCapital ||
+                 state.boughtCapperTransportSlots > ctx.rootState.boughtCapperTransportSlots ||
+                 state.boughtCombatTransportSlots > ctx.rootState.boughtCombatTransportSlots ||
+                 !fast.snap().guardedFerryEnemyList.empty());
+            bool needCustomMerge = skippedEarlierSite && canUnlockRefill;
+            if (!needCustomMerge)
             {
-                mergedSkipped.assign(activeToday.begin(), activeToday.end());
-                for (std::size_t p = 0; p < pos; ++p)
+                for (std::size_t p = pos; p < ctx.sites.size(); ++p)
                 {
-                    if (usedSites[p] == 0 && !bt.siteSlopeHulls[p].empty())
-                        mergedSkipped = mergeTwoSlopeLists(mergedSkipped, bt.siteSlopeHulls[p]);
+                    if (remFunds < bt.siteMaxCost[p])
+                    {
+                        needCustomMerge = true;
+                        break;
+                    }
                 }
-                activeToday = mergedSkipped;
             }
-            return evalLpSlopeCeiling(activeToday, remFunds);
+            std::vector<LpSlopeSeg> customToday;
+            std::span<const LpSlopeSeg> activeToday = bt.suffixSlopeHulls[pos];
+            if (needCustomMerge)
+            {
+                for (std::size_t p = pos; p < ctx.sites.size(); ++p)
+                    mergeSiteBoundSegs(bt.siteOptItems[p], bt.siteSlopeHulls[p], bt.siteMaxCost[p], remFunds, customToday);
+                if (skippedEarlierSite && canUnlockRefill)
+                {
+                    for (std::size_t p = 0; p < pos; ++p)
+                    {
+                        if (usedSites[p] == 0 && !bt.refillSiteSlopeHulls[p].empty())
+                            customToday = mergeTwoSlopeLists(customToday, bt.refillSiteSlopeHulls[p]);
+                    }
+                }
+                activeToday = customToday;
+            }
+            const bool useStateW0 = stateBoundOverride != nullptr &&
+                !stateBoundOverride->wave0SuffixHull.empty() && !(skippedEarlierSite && canUnlockRefill);
+            if (!bt.hasTomorrowBound)
+            {
+                const MilliFunds uRoot = evalLpSlopeCeiling(activeToday, remFunds);
+                return useStateW0 ? std::min(uRoot, evalLpSlopeCeiling(stateBoundOverride->wave0SuffixHull, remFunds)) : uRoot;
+            }
+            const std::span<const LpSlopeSeg> w1Hull = stateBoundOverride != nullptr
+                ? std::span<const LpSlopeSeg>(stateBoundOverride->wave1Hull)
+                : std::span<const LpSlopeSeg>(bt.wave1SlopeHull);
+            const std::span<const LpSlopeSeg> jointHull = stateBoundOverride != nullptr
+                ? std::span<const LpSlopeSeg>(stateBoundOverride->jointW1CarryHull)
+                : std::span<const LpSlopeSeg>(bt.jointW1CarryHull);
+            auto evalJointMax = [&](std::span<const LpSlopeSeg> todayHull, std::span<const LpSlopeSeg> hull, MilliFunds extraOffset) {
+                const MilliFunds baseU = evalLpSlopeCeiling(hull, bt.wave1MaxIncome);
+                const auto tailHull = trimHullPrefix(hull, bt.wave1MaxIncome);
+                const auto combined = mergeTwoSlopeLists(todayHull, tailHull);
+                const __int128 sum = static_cast<__int128>(evalLpSlopeCeiling(combined, remFunds)) +
+                    baseU + extraOffset;
+                return static_cast<MilliFunds>(std::min<__int128>(
+                    std::numeric_limits<MilliFunds>::max(), sum));
+            };
+            const MilliFunds effCarrySum =
+                stateBoundOverride != nullptr ? stateBoundOverride->carryWaveSum : bt.carryWaveSum;
+            const MilliFunds effCarryAllow =
+                stateBoundOverride != nullptr ? stateBoundOverride->carrySynergyAndJumpAllowance : bt.carrySynergyAndJumpAllowance;
+            MilliFunds cap = evalJointMax(activeToday, w1Hull, effCarrySum);
+            if (bt.hasCarryOrdSubBound)
+                cap = std::min(cap, evalJointMax(activeToday, jointHull, effCarryAllow));
+            if (useStateW0)
+            {
+                cap = std::min(cap, evalJointMax(stateBoundOverride->wave0SuffixHull, w1Hull, effCarrySum));
+                if (bt.hasCarryOrdSubBound)
+                    cap = std::min(cap, evalJointMax(stateBoundOverride->wave0SuffixHull, jointHull, effCarryAllow));
+            }
+            return cap;
+        }
+
+        int siteIndexForOrderTile(
+            const ProductionModelInput & input, std::span<const int> sites, TilePoint tile)
+        {
+            for (const int sIdx : sites)
+            {
+                if (sIdx >= 0 && static_cast<std::size_t>(sIdx) < input.sites.size() &&
+                    input.sites[static_cast<std::size_t>(sIdx)].tile == tile)
+                {
+                    return sIdx;
+                }
+            }
+            return -1;
+        }
+
+        bool suffixOrdersCanonicalAfterPrefix(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl, std::size_t pos,
+            std::span<const std::pair<int, int>> prefixSiteTmpl,
+            std::span<const ProductionBuildOrder> suffixOrders)
+        {
+            const auto & input = Access::input(mdl);
+            const std::size_t nRootTmpls = input.templates.size();
+            const auto suffixSites = ctx.sites.subspan(pos);
+            for (const auto & ord : suffixOrders)
+            {
+                const int sIdx = siteIndexForOrderTile(input, suffixSites, ord.tile);
+                if (sIdx < 0)
+                    return false;
+                if (!prefixSiteTmpl.empty())
+                {
+                    const std::array<std::pair<int, int>, 2> pair{{prefixSiteTmpl.back(), {sIdx, ord.templateIndex}}};
+                    if (compareCanonSiteOrderPair(mdl, ctx.rootUtilBySiteTmpl, nRootTmpls, pair, 1, 0))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        bool ordersMatchPrefix(
+            std::span<const ProductionBuildOrder> fullOrders,
+            std::span<const ProductionBuildOrder> prefixOrders)
+        {
+            if (fullOrders.size() < prefixOrders.size())
+                return false;
+            for (std::size_t i = 0; i < prefixOrders.size(); ++i)
+            {
+                if (fullOrders[i].tile != prefixOrders[i].tile ||
+                    fullOrders[i].templateIndex != prefixOrders[i].templateIndex ||
+                    fullOrders[i].cost != prefixOrders[i].cost ||
+                    fullOrders[i].ferryBoarding != prefixOrders[i].ferryBoarding)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         void runExactSubtreeVisit(
@@ -2718,16 +3239,95 @@ namespace Coordinator
                 return;
             }
             const MilliFunds bestFloor = std::max(localBest.totalValue, ctx.seedFloor);
+            FastCache::StateBoundEntry stateBoundStorage;
+            const FastCache::StateBoundEntry * stateBoundPtr = nullptr;
             if (ctx.boundTable != nullptr && bestFloor > 0 && !hasStagedCapper && !stagedCapTrPending)
             {
-                const MilliFunds ubRem = evalWave0SubtreeUpperBound(
-                    ctx, pos, usedSites, localOrders.size() < pos, state.remainingFunds);
-                if (state.utility + ubRem < bestFloor)
+                const MilliFunds ubFast = evalWave0SubtreeUpperBound(
+                    ctx, mdl, pos, state, usedSites, localOrders.size() < pos, state.remainingFunds);
+                if (state.utility + ubFast < bestFloor)
                     return;
+                if (pos >= 2 && fillStateBoundEntry(ctx, mdl, pos, state, stateBoundStorage))
+                {
+                    stateBoundPtr = &stateBoundStorage;
+                    const MilliFunds ubTight = evalWave0SubtreeUpperBound(
+                        ctx, mdl, pos, state, usedSites, localOrders.size() < pos, state.remainingFunds,
+                        stateBoundPtr);
+                    if (state.utility + ubTight < bestFloor)
+                        return;
+                }
             }
             const auto & input = Access::input(mdl);
             const auto & fast = Access::fast(mdl);
             const auto & snap = fast.snap();
+            auto & mutFast = const_cast<FastCache &>(fast);
+            const bool canMemoSubtree = pos >= 1 && !hasStagedCapper && !stagedCapTrPending &&
+                state.ferryBoardings.empty() &&
+                state.boughtCapperTransportSlots == ctx.rootState.boughtCapperTransportSlots &&
+                state.boughtCombatTransportSlots == ctx.rootState.boughtCombatTransportSlots;
+            std::vector<int> usedPrefixSites;
+            std::vector<std::uint64_t> subCovBits;
+            std::vector<std::int32_t> subStopKey;
+            FastCache::TomorrowCacheKeyView subView;
+            const std::size_t baseOrderCount = localOrders.size();
+            const MilliFunds beforeTotal = localBest.totalValue;
+            const MilliFunds beforeRem = localBest.remainingFunds;
+            const MilliFunds beforeToday = localBest.todayUtility;
+            const bool beforeExh = localBest.budgetExhausted;
+            bool canonPrefixSorted = true;
+            if (canMemoSubtree && localOrderSiteTmpl.size() >= 2)
+            {
+                const std::size_t nRootTmpls = input.templates.size();
+                for (std::size_t i = 1; i < localOrderSiteTmpl.size(); ++i)
+                {
+                    if (compareCanonSiteOrderPair(mdl, ctx.rootUtilBySiteTmpl, nRootTmpls, localOrderSiteTmpl, i, i - 1))
+                    {
+                        canonPrefixSorted = false;
+                        break;
+                    }
+                }
+            }
+            if (canMemoSubtree && canonPrefixSorted)
+            {
+                usedPrefixSites.reserve(pos);
+                for (std::size_t p = 0; p < pos; ++p)
+                    usedPrefixSites.push_back(usedSites[p] != 0 ? 1 : 0);
+                populateCarryTomorrowKeyView(
+                    mdl, state, usedPrefixSites, PROD_EXACT_SUBTREE_KEY_TAG_BASE - static_cast<std::int32_t>(pos),
+                    subCovBits, subStopKey, subView);
+                subView.projectedClaims = ctx.projectActiveClaims;
+                if (const auto subIt = mutFast.exactSubtreeCache.find(subView); subIt != mutFast.exactSubtreeCache.end())
+                {
+                    const auto & entry = subIt->second;
+                    if (entry.exactSolved &&
+                        suffixOrdersCanonicalAfterPrefix(ctx, mdl, pos, localOrderSiteTmpl, entry.suffixOrders))
+                    {
+                        if (mutFast.prof.enabled)
+                            ++mutFast.prof.submaskHits;
+                        const MilliFunds candTotal = state.utility + entry.bestLeafTotal;
+                        const MilliFunds candToday = state.utility + entry.bestTodayUtility;
+                        if (std::tie(candTotal, entry.bestRemainingFunds, candToday) >
+                            std::tie(localBest.totalValue, localBest.remainingFunds, localBest.todayUtility))
+                        {
+                            localBest.orders = localOrders;
+                            localBest.orders.insert(
+                                localBest.orders.end(), entry.suffixOrders.begin(), entry.suffixOrders.end());
+                            localBest.totalValue = candTotal;
+                            localBest.todayUtility = candToday;
+                            localBest.tomorrowUtility = candTotal - candToday;
+                            localBest.remainingFunds = entry.bestRemainingFunds;
+                            localBest.spentFunds = ctx.funds - entry.bestRemainingFunds;
+                        }
+                        return;
+                    }
+                    if (!entry.exactSolved && bestFloor >= state.utility + entry.upperFloor)
+                    {
+                        if (mutFast.prof.enabled)
+                            ++mutFast.prof.submaskHits;
+                        return;
+                    }
+                }
+            }
             const int site = ctx.sites[pos];
             const bool canAffordSite = static_cast<std::size_t>(site) >= fast.siteMinBuildableCost.size() ||
                 state.remainingFunds >= fast.siteMinBuildableCost[static_cast<std::size_t>(site)];
@@ -2747,6 +3347,24 @@ namespace Coordinator
                     const MilliFunds tCost = Access::templateCostFor(mdl, site, ti, 0);
                     if (tCost <= 0 || tCost > state.remainingFunds)
                         return;
+                    if (ctx.boundTable != nullptr && bestFloor > 0 && !hasStagedCapper && !stagedCapTrPending &&
+                        required == nullptr && !enumeratedCaptureGain.has_value())
+                    {
+                        MilliFunds optItemU = preSc.utility;
+                        for (const auto & item : ctx.boundTable->siteOptItems[pos])
+                        {
+                            if (item.tmplIdx == ti)
+                            {
+                                optItemU = std::max(optItemU, item.util);
+                                break;
+                            }
+                        }
+                        const MilliFunds ubAfter = evalWave0SubtreeUpperBound(
+                            ctx, mdl, pos + 1, state, usedSites, localOrders.size() < pos,
+                            state.remainingFunds - tCost, stateBoundPtr, true);
+                        if (state.utility + optItemU + ubAfter < bestFloor)
+                            return;
+                    }
                     auto next = state;
                     CandidateScore committedSc = preSc;
                     bool stagedCap = false;
@@ -2830,6 +3448,40 @@ namespace Coordinator
                 ctx, mdl, pos + 1, state, usedSites, frameDepth, hasStagedCapper,
                 stagedCapTrPending, workSpent, scoreStack,
                 localOrders, localOrderSiteTmpl, localBest);
+            if (canMemoSubtree && canonPrefixSorted && !localBest.budgetExhausted && !beforeExh)
+            {
+                const bool improved =
+                    std::tie(localBest.totalValue, localBest.remainingFunds, localBest.todayUtility) >
+                    std::tie(beforeTotal, beforeRem, beforeToday);
+                FastCache::ExactSubtreeEntry entry;
+                if (improved && localBest.totalValue >= bestFloor &&
+                    ordersMatchPrefix(localBest.orders, localOrders))
+                {
+                    if (baseOrderCount <= localBest.orders.size())
+                        entry.suffixOrders.assign(
+                            localBest.orders.begin() + static_cast<std::ptrdiff_t>(baseOrderCount),
+                            localBest.orders.end());
+                    if (suffixOrdersCanonicalAfterPrefix(ctx, mdl, pos, localOrderSiteTmpl, entry.suffixOrders) &&
+                        mutFast.exactSubtreeCache.size() < PROD_EXACT_CACHE_MAX_ENTRIES)
+                    {
+                        entry.exactSolved = true;
+                        entry.bestLeafTotal = localBest.totalValue - state.utility;
+                        entry.bestTodayUtility = localBest.todayUtility - state.utility;
+                        entry.bestRemainingFunds = localBest.remainingFunds;
+                        mutFast.exactSubtreeCache.insert_or_assign(
+                            makeTomorrowArenaKey(mutFast, subView, true), std::move(entry));
+                    }
+                }
+                else if (!improved && bestFloor > state.utility &&
+                         mutFast.exactSubtreeCache.size() < PROD_EXACT_CACHE_MAX_ENTRIES)
+                {
+                    // No suffix improved on bestFloor; store upperFloor strictly for failed queries.
+                    const bool lostTieAtFloor = localBest.totalValue == bestFloor;
+                    entry.upperFloor = (bestFloor - state.utility) + (lostTieAtFloor ? 1 : 0);
+                    mutFast.exactSubtreeCache.insert_or_assign(
+                        makeTomorrowArenaKey(mutFast, subView, true), std::move(entry));
+                }
+            }
         }
 
         void runExactSubtree(
@@ -2994,23 +3646,44 @@ namespace Coordinator
             return scoreGreedyStateValue(ctx, outState);
         }
 
-        void storeTomorrowValue(FastCache & fast, const FastCache::TomorrowCacheKeyView & view,
-                                FastCache::TomorrowValue value)
+        FastCache::TomorrowArenaKey makeTomorrowArenaKey(
+            FastCache & fast, const FastCache::TomorrowCacheKeyView & view, bool useSubCacheArena)
         {
-        if (const auto found = fast.tomorrowCache.find(view); found != fast.tomorrowCache.end())
-        {
-            auto & earlier = found->second;
-            const bool contiguous = value.minFunds <= static_cast<__int128>(earlier.maxFunds) + 1 &&
-                earlier.minFunds <= static_cast<__int128>(value.maxFunds) + 1;
-            if (value.value == earlier.value && contiguous)
-            {
-                value.minFunds = std::min(value.minFunds, earlier.minFunds);
-                value.maxFunds = std::max(value.maxFunds, earlier.maxFunds);
-            }
-            earlier = value;
-            return;
+            FastCache::TomorrowArenaKey key;
+            key.startWave = view.startWave;
+            key.tomorrowFunds = view.tomorrowFunds;
+            key.directCapital = view.directCapital;
+            key.directVehicles = view.directVehicles;
+            key.combatCount = view.combatCount;
+            key.screenBodies = view.screenBodies;
+            key.screenVehicles = view.screenVehicles;
+            key.indirectCount = view.indirectCount;
+            key.capperCount = view.capperCount;
+            key.antiAirCapital = view.antiAirCapital;
+            key.naval = view.naval;
+            key.projectedClaims = view.projectedClaims;
+            key.combatTransportSlots = view.combatTransportSlots;
+            key.boughtCombatTransportSlots = view.boughtCombatTransportSlots;
+            key.boughtCapperTransportSlots = view.boughtCapperTransportSlots;
+            key.boughtTotalCapperTransportSlots = view.boughtTotalCapperTransportSlots;
+            key.boughtCombatTrSiteMask = DynamicBitMask::fromView(view.boughtCombatTrSiteMask);
+            key.supportReservationMask = DynamicBitMask::fromView(view.supportReservationMask);
+            key.capperFerrySeatState = DynamicBitMask::fromView(view.capperFerrySeatState);
+            key.absorbedE0StrikerMask = DynamicBitMask::fromView(view.absorbedE0StrikerMask);
+            auto & siteArena = useSubCacheArena ? fast.subCacheSiteArena : fast.tomorrowSiteArena;
+            auto & qcovArena = useSubCacheArena ? fast.subCacheQcovArena : fast.tomorrowQcovArena;
+            auto & claimsArena = useSubCacheArena ? fast.subCacheClaimsArena : fast.tomorrowClaimsArena;
+            auto & stopArena = useSubCacheArena ? fast.subCacheStopArena : fast.tomorrowStopArena;
+            auto & frontCapArena = useSubCacheArena ? fast.subCacheFrontCapArena : fast.tomorrowFrontCapArena;
+            key.sitesSpan = appendToArena(siteArena, view.sites);
+            key.qcovSpan = appendToArena(qcovArena, view.quantizedCoverage);
+            key.claimsSpan = appendToArena(claimsArena, view.claims);
+            key.stopSpan = appendToArena(stopArena, view.threatStopTurns);
+            key.frontCapSpan = appendToArena(frontCapArena, view.frontBoughtCap);
+            return key;
         }
-        if (fast.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
+
+        void clearTomorrowCachesAndArenas(FastCache & fast)
         {
             fast.tomorrowCache.clear();
             fast.tomorrowSiteArena.clear();
@@ -3019,40 +3692,66 @@ namespace Coordinator
             fast.tomorrowStopArena.clear();
             fast.tomorrowFrontCapArena.clear();
         }
-        FastCache::TomorrowArenaKey key;
-        key.startWave = view.startWave;
-        key.tomorrowFunds = view.tomorrowFunds;
-        key.directCapital = view.directCapital;
-        key.directVehicles = view.directVehicles;
-        key.combatCount = view.combatCount;
-        key.screenBodies = view.screenBodies;
-        key.screenVehicles = view.screenVehicles;
-        key.indirectCount = view.indirectCount;
-        key.capperCount = view.capperCount;
-        key.antiAirCapital = view.antiAirCapital;
-        key.naval = view.naval;
-        key.projectedClaims = view.projectedClaims;
-        key.combatTransportSlots = view.combatTransportSlots;
-        key.boughtCombatTransportSlots = view.boughtCombatTransportSlots;
-        key.boughtCapperTransportSlots = view.boughtCapperTransportSlots;
-        key.boughtTotalCapperTransportSlots = view.boughtTotalCapperTransportSlots;
-        key.boughtCombatTrSiteMask = DynamicBitMask::fromView(view.boughtCombatTrSiteMask);
-        key.supportReservationMask = DynamicBitMask::fromView(view.supportReservationMask);
-        key.capperFerrySeatState = DynamicBitMask::fromView(view.capperFerrySeatState);
-        key.absorbedE0StrikerMask = DynamicBitMask::fromView(view.absorbedE0StrikerMask);
-        key.sitesSpan = appendToArena(fast.tomorrowSiteArena, view.sites);
-        key.qcovSpan = appendToArena(fast.tomorrowQcovArena, view.quantizedCoverage);
-        key.claimsSpan = appendToArena(fast.tomorrowClaimsArena, view.claims);
-        key.stopSpan = appendToArena(fast.tomorrowStopArena, view.threatStopTurns);
-        key.frontCapSpan = appendToArena(fast.tomorrowFrontCapArena, view.frontBoughtCap);
-        fast.tomorrowCache.emplace(std::move(key), value);
+
+        void insertTomorrowCashInterval(FastCache::TomorrowValue & dst, FastCache::TomorrowCashInterval iv)
+        {
+            if (iv.value == dst.value &&
+                iv.minFunds <= static_cast<__int128>(dst.maxFunds) + 1 &&
+                dst.minFunds <= static_cast<__int128>(iv.maxFunds) + 1)
+            {
+                dst.minFunds = std::min(dst.minFunds, iv.minFunds);
+                dst.maxFunds = std::max(dst.maxFunds, iv.maxFunds);
+                return;
+            }
+            for (auto & prev : dst.extra)
+            {
+                if (iv.value == prev.value &&
+                    iv.minFunds <= static_cast<__int128>(prev.maxFunds) + 1 &&
+                    prev.minFunds <= static_cast<__int128>(iv.maxFunds) + 1)
+                {
+                    prev.minFunds = std::min(prev.minFunds, iv.minFunds);
+                    prev.maxFunds = std::max(prev.maxFunds, iv.maxFunds);
+                    return;
+                }
+            }
+            if (dst.extra.size() < PROD_MAX_TOMORROW_EXTRA_INTERVALS)
+                dst.extra.push_back(iv);
+            else
+            {
+                dst.value = iv.value;
+                dst.minFunds = iv.minFunds;
+                dst.maxFunds = iv.maxFunds;
+            }
         }
 
-        void populateCarryTomorrowKeyView(const GreedyTurnOutcome & state, std::span<const int> sites,
-                                          std::int32_t cacheWave, std::vector<std::uint64_t> & coverageBits,
+        void storeTomorrowValue(FastCache & fast, const FastCache::TomorrowCacheKeyView & view,
+                                FastCache::TomorrowValue value)
+        {
+            if (const auto found = fast.tomorrowCache.find(view); found != fast.tomorrowCache.end())
+            {
+                insertTomorrowCashInterval(found->second, {value.value, value.minFunds, value.maxFunds});
+                for (const auto & iv : value.extra)
+                    insertTomorrowCashInterval(found->second, iv);
+                return;
+            }
+            if (fast.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
+                clearTomorrowCachesAndArenas(fast);
+            fast.tomorrowCache.emplace(makeTomorrowArenaKey(fast, view), std::move(value));
+        }
+
+        void populateCarryTomorrowKeyView(const UnifiedProductionModel & mdl, const GreedyTurnOutcome & state,
+                                          std::span<const int> sites, std::int32_t cacheWave,
+                                          std::vector<std::uint64_t> & coverageBits,
                                           std::vector<std::int32_t> & stopKey,
                                           FastCache::TomorrowCacheKeyView & view)
         {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            const std::int32_t normCombatCnt =
+                (state.directCapital > 0 || state.combatCount > 0 || input.totalFriendlyCombatCapital > 0) ? 1 : 0;
+            const std::int32_t normCapperCnt =
+                (fast == nullptr || fast->anyTransportTemplate || fast->snap().totalWaitingLiveTransportSlots > 0)
+                    ? state.capperCount : 0;
             coverageBits.resize(state.coverage.size());
             std::ranges::transform(state.coverage, coverageBits.begin(), [](double coverage) {
                 return std::bit_cast<std::uint64_t>(coverage);
@@ -3061,13 +3760,231 @@ namespace Coordinator
             appendCoveredReliefKey(stopKey, state.coveredRelief);
             view = FastCache::TomorrowCacheKeyView{
                 cacheWave, state.remainingFunds, state.directCapital, state.directVehicles,
-                state.combatCount, state.screens.additionalBodies, state.screens.assignedVehicles,
-                state.indirectCount, state.capperCount, state.antiAirCapital, state.naval, false,
+                normCombatCnt, state.screens.additionalBodies, state.screens.assignedVehicles,
+                state.indirectCount, normCapperCnt, state.antiAirCapital, state.naval, false,
                 state.combatTransportSlots, state.boughtCombatTransportSlots,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 state.boughtCombatTrSiteMask.view(), state.supportReservationMask.view(),
                 state.capperFerrySeatState.view(), state.absorbedE0StrikerMask.view(),
                 sites, coverageBits, state.claims, stopKey, state.frontBoughtCap};
+        }
+
+        void buildCarryWaveBoundsForState(
+            const UnifiedProductionModel & mdl, std::span<const int> futureSites,
+            std::span<const int> extraSites, MilliFunds maxW1Budget,
+            const GreedyTurnOutcome & baseState,
+            std::vector<LpSlopeSeg> & carryAboveOrdMergedHullOut,
+            MilliFunds & carryWaveSumOut, MilliFunds & carryAllowanceOut,
+            std::vector<std::pair<MilliFunds, MilliFunds>> * carryWaveBoundsOut)
+        {
+            carryAboveOrdMergedHullOut.clear();
+            carryWaveSumOut = 0;
+            carryAllowanceOut = 0;
+            if (carryWaveBoundsOut != nullptr)
+                carryWaveBoundsOut->clear();
+            const auto & input = Access::input(mdl);
+            if (input.horizonTurns <= MIN_HORIZON_FOR_WAVE2_SPAWN || futureSites.empty())
+                return;
+
+            const std::size_t nProps = input.properties.size();
+            std::vector<std::int32_t> allClaimed1(nProps, 1);
+            MilliFunds cumOrd = 0;
+            __int128 totalCarrySum = 0;
+            __int128 tailSum = 0;
+            bool foundStartWave = false;
+            MilliFunds startWaveMaxItem = 0;
+            std::vector<LpSlopeSeg> startWaveHull;
+
+            for (std::int32_t w = 2; w < input.horizonTurns - 1; ++w)
+            {
+                const MilliFunds rep = w == 2 ? input.wave2RepairBill : 0;
+                const MilliFunds minOrdW = std::max<MilliFunds>(
+                    0, Access::scheduledIncomeForWave(mdl, w, baseState.claims) - rep);
+                const MilliFunds ordW = std::max<MilliFunds>(
+                    0, Access::scheduledIncomeForWave(mdl, w, allClaimed1) - rep);
+                cumOrd += ordW;
+                const MilliFunds maxWBudget = maxW1Budget + cumOrd;
+                const auto wCorners = buildOptimisticCornerStates(
+                    mdl, futureSites, maxWBudget, baseState, extraSites);
+
+                std::vector<LpSlopeSeg> wHull;
+                MilliFunds wMaxItem = 0;
+                __int128 maxSiteCostSum = 0;
+                for (const int fs : futureSites)
+                {
+                    auto items = buildOptimisticSiteHullItems(mdl, fs, w, maxWBudget, baseState, wCorners);
+                    if (items.empty())
+                        continue;
+                    MilliFunds siteMaxCost = 0;
+                    for (const auto & it : items)
+                    {
+                        wMaxItem = std::max(wMaxItem, it.util);
+                        siteMaxCost = std::max(siteMaxCost, it.cost);
+                    }
+                    maxSiteCostSum += siteMaxCost;
+                    std::vector<FastCache::CarryoverLpSiteHullItem> hull;
+                    buildCarrySiteConcaveHull(0, 0, items, hull);
+                    wHull = mergeTwoSlopeLists(wHull, hullToSlopeSegments(hull));
+                }
+                const MilliFunds wMaxUtil = evalLpSlopeCeiling(wHull, maxWBudget);
+                if (carryWaveBoundsOut != nullptr)
+                    carryWaveBoundsOut->emplace_back(ordW, wMaxUtil);
+                if (wMaxUtil <= 0)
+                    continue;
+                // Before divergence, funded and ordinary share claims and curve; if minOrdW settles all sites, delta is 0.
+                if (!foundStartWave && static_cast<__int128>(minOrdW) >= maxSiteCostSum)
+                    continue;
+                totalCarrySum += wMaxUtil;
+                if (!foundStartWave)
+                {
+                    foundStartWave = true;
+                    startWaveMaxItem = wMaxItem;
+                    startWaveHull = std::move(wHull);
+                }
+                else
+                {
+                    tailSum += wMaxUtil;
+                }
+            }
+            carryWaveSumOut = static_cast<MilliFunds>(
+                std::min<__int128>(std::numeric_limits<MilliFunds>::max(), totalCarrySum));
+            if (!foundStartWave)
+                return;
+            // Multi-site updatePrefixFrom(bk) can replay k > bk with unlocked cross-site boost, so only tighten for 1 site.
+            const __int128 rawAllow = static_cast<__int128>(startWaveMaxItem) + tailSum;
+            if (futureSites.size() > 1 || rawAllow >= totalCarrySum)
+            {
+                carryAllowanceOut = carryWaveSumOut;
+            }
+            else
+            {
+                carryAllowanceOut = static_cast<MilliFunds>(
+                    std::min<__int128>(std::numeric_limits<MilliFunds>::max(), rawAllow));
+                carryAboveOrdMergedHullOut = std::move(startWaveHull);
+            }
+        }
+
+        void buildMckpWave0BoundTable(
+            const UnifiedProductionModel & mdl, std::span<const int> sites, std::span<const int> futureSites,
+            MilliFunds funds, const GreedyTurnOutcome & rootState,
+            std::span<const MilliFunds> rootUtilBySiteTmpl, MckpWave0BoundTable & table)
+        {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            const std::size_t nSites = sites.size();
+            const std::size_t nRootTmpls = input.templates.size();
+            table.siteOptItems.resize(nSites);
+            table.siteMaxCost.assign(nSites, 0);
+            table.siteSlopeHulls.resize(nSites);
+            table.suffixSlopeHulls.resize(nSites + 1);
+            table.refillSiteSlopeHulls.resize(nSites);
+            table.suffixCanUnlockRefill.assign(nSites + 1, 0);
+            const auto corners = buildOptimisticCornerStates(mdl, sites, funds, rootState);
+            const bool hasGuarded = fast != nullptr && !fast->snap().guardedFerryEnemyList.empty();
+            bool anySuffixUnlock = hasGuarded;
+            const auto emptyLegs = decltype(fast->snap().boughtTransportBySiteCapTmpl){};
+            const auto & legs = fast != nullptr ? fast->snap().boughtTransportBySiteCapTmpl : emptyLegs;
+            for (std::size_t p = nSites; p-- > 0;)
+            {
+                const int sIdx = sites[p];
+                auto items = buildOptimisticSiteHullItems(mdl, sIdx, 0, funds, rootState, corners);
+                MilliFunds maxC = 0;
+                std::vector<FastCache::CarryoverLpSiteHullItem> refillItems;
+                for (const auto & it : items)
+                {
+                    maxC = std::max(maxC, it.cost);
+                    const std::size_t stKey =
+                        static_cast<std::size_t>(sIdx) * nRootTmpls + static_cast<std::size_t>(it.tmplIdx);
+                    const bool isRefill = rootUtilBySiteTmpl[stKey] <= 0 ||
+                        (input.templates[static_cast<std::size_t>(it.tmplIdx)].canCapture &&
+                         stKey < legs.size() && !legs[stKey].empty());
+                    if (isRefill)
+                        refillItems.push_back(it);
+                }
+                for (const int ti : input.sites[static_cast<std::size_t>(sIdx)].buildableTemplateIndices)
+                {
+                    if (ti < 0 || static_cast<std::size_t>(ti) >= nRootTmpls)
+                        continue;
+                    const auto & t = input.templates[static_cast<std::size_t>(ti)];
+                    if (Access::templateCostFor(mdl, sIdx, ti, 0) <= funds &&
+                        ((t.hasWeapons && !t.isTransporter && t.minRange <= 1) || t.isTransporter))
+                    {
+                        anySuffixUnlock = true;
+                    }
+                }
+                table.suffixCanUnlockRefill[p] = anySuffixUnlock ? 1 : 0;
+                std::vector<FastCache::CarryoverLpSiteHullItem> hull;
+                buildCarrySiteConcaveHull(0, 0, items, hull);
+                table.siteSlopeHulls[p] = hullToSlopeSegments(hull);
+                table.suffixSlopeHulls[p] = mergeTwoSlopeLists(
+                    table.siteSlopeHulls[p], table.suffixSlopeHulls[p + 1]);
+                table.siteOptItems[p] = std::move(items);
+                table.siteMaxCost[p] = maxC;
+                if (!refillItems.empty())
+                {
+                    std::vector<FastCache::CarryoverLpSiteHullItem> rHull;
+                    buildCarrySiteConcaveHull(0, 0, refillItems, rHull);
+                    table.refillSiteSlopeHulls[p] = hullToSlopeSegments(rHull);
+                }
+            }
+            if (input.horizonTurns <= 2 || futureSites.empty())
+                return;
+
+            table.hasTomorrowBound = true;
+            MilliFunds maxExtraTurn1Inc = 0;
+            for (std::size_t pi = 0; pi < input.properties.size(); ++pi)
+            {
+                const auto & prop = input.properties[pi];
+                if (prop.income <= 0 || (pi < rootState.claims.size() && rootState.claims[pi] > 0 && rootState.claims[pi] <= 1))
+                    continue;
+                for (const int sIdx : sites)
+                {
+                    const TilePoint sTile = input.sites[static_cast<std::size_t>(sIdx)].tile;
+                    const int dist = manhattanDistance(sTile, prop.tile);
+                    bool reachable = false;
+                    for (const int ti : input.sites[static_cast<std::size_t>(sIdx)].buildableTemplateIndices)
+                    {
+                        if (ti >= 0 && static_cast<std::size_t>(ti) < nRootTmpls &&
+                            input.templates[static_cast<std::size_t>(ti)].canCapture &&
+                            dist <= input.templates[static_cast<std::size_t>(ti)].movementPoints &&
+                            Access::templateCostFor(mdl, sIdx, ti, 0) <= funds)
+                        {
+                            reachable = true;
+                            break;
+                        }
+                    }
+                    if (reachable)
+                    {
+                        maxExtraTurn1Inc += prop.income;
+                        break;
+                    }
+                }
+            }
+            table.wave1MaxIncome = std::max<MilliFunds>(
+                0, Access::scheduledIncomeForWave(mdl, 1, rootState.claims) - input.nextTurnRepairBill + maxExtraTurn1Inc);
+            const MilliFunds maxW1Budget = funds + table.wave1MaxIncome;
+            const auto fCorners = buildOptimisticCornerStates(mdl, futureSites, maxW1Budget, rootState, sites);
+            for (const int fs : futureSites)
+            {
+                auto segs = buildOptimisticSiteSlopeHull(mdl, fs, 1, maxW1Budget, rootState, fCorners);
+                table.wave1SlopeHull = mergeTwoSlopeLists(table.wave1SlopeHull, segs);
+            }
+            if (input.horizonTurns <= MIN_HORIZON_FOR_WAVE2_SPAWN)
+            {
+                table.jointW1CarryHull = table.wave1SlopeHull;
+                return;
+            }
+            buildCarryWaveBoundsForState(
+                mdl, futureSites, sites, maxW1Budget, rootState,
+                table.carryAboveOrdMergedHull, table.carryWaveSum,
+                table.carrySynergyAndJumpAllowance, &table.carryWaveBounds);
+            table.hasCarryOrdSubBound = true;
+            table.jointW1CarryHull = mergeTwoSlopeLists(table.wave1SlopeHull, table.carryAboveOrdMergedHull);
+            table.carryHint = UnifiedProductionModel::ProdCarryBoundHint{
+                table.carryAboveOrdMergedHull,
+                table.carrySynergyAndJumpAllowance,
+                table.carryWaveSum,
+                table.hasCarryOrdSubBound};
         }
 
     } // namespace
@@ -3240,16 +4157,11 @@ namespace Coordinator
 
         if (m_fast && !m_fast->isParallelWorker && detail::threadLocalInUnifiedPool())
         {
-            UnifiedProductionModel worker;
+            // Hold shared_lock across worker.planBuilds so read-only master cache lookups cannot race a unique_lock writer.
+            std::shared_lock<std::shared_mutex> readLock;
             if (m_marginalCacheMutex)
-            {
-                std::shared_lock<std::shared_mutex> readLock(*m_marginalCacheMutex);
-                worker = cloneForParallelWorker();
-            }
-            else
-            {
-                worker = cloneForParallelWorker();
-            }
+                readLock = std::shared_lock<std::shared_mutex>(*m_marginalCacheMutex);
+            UnifiedProductionModel worker = cloneForParallelWorker();
             Access::bindWorkerMasterReadCaches(worker, *this);
             if (effWorkBudget < UNBOUNDED_PROD_WORK_BUDGET)
             {
@@ -4117,13 +5029,26 @@ namespace Coordinator
 
     MilliFunds UnifiedProductionModel::evaluateWaveCarryoverLp(
         std::span<const int> allOwnSites, const GreedyTurnOutcome & postWave, std::int32_t nextWave,
-        bool, std::int64_t * workUsedOut, std::int64_t workBudgetOverride, bool * budgetExhaustedOut) const
+        bool, std::int64_t * workUsedOut, std::int64_t workBudgetOverride, bool * budgetExhaustedOut,
+        std::pair<MilliFunds, MilliFunds> * cashRangeOut,
+        MilliFunds floorHint, bool * prunedByFloorOut) const
     {
+        if (prunedByFloorOut != nullptr)
+            *prunedByFloorOut = false;
+        (void)floorHint;
         const bool profOn = m_fast && m_fast->prof.enabled;
         FastCache::ScopedTimer carryTimer(profOn, m_fast ? &m_fast->prof.carryNs : nullptr);
-        if (allOwnSites.empty() || postWave.remainingFunds <= 0 ||
-            nextWave <= 0 || nextWave >= m_input.horizonTurns - 1)
+        constexpr auto maxCarryFunds = std::numeric_limits<MilliFunds>::max();
+        if (allOwnSites.empty() || nextWave <= 0 || nextWave >= m_input.horizonTurns - 1)
         {
+            if (cashRangeOut != nullptr)
+                *cashRangeOut = {0, maxCarryFunds};
+            return 0;
+        }
+        if (postWave.remainingFunds <= 0)
+        {
+            if (cashRangeOut != nullptr)
+                *cashRangeOut = {0, 0};
             return 0;
         }
 
@@ -4134,13 +5059,13 @@ namespace Coordinator
         FastCache::TomorrowCacheKeyView view;
         if (m_fast != nullptr)
         {
-            populateCarryTomorrowKeyView(postWave, allOwnSites, -nextWave, coverageBits, stopKey, view);
+            populateCarryTomorrowKeyView(*this, postWave, allOwnSites, -nextWave, coverageBits, stopKey, view);
             if (reuseCashRange)
                 view.tomorrowFunds = 0;
-            const auto cachedAt = [&](const FastCache & source) -> std::optional<MilliFunds> {
+            const auto cachedAt = [&](const FastCache & source) -> std::optional<FastCache::TomorrowCashInterval> {
                 const auto it = source.tomorrowCache.find(view);
-                if (it != source.tomorrowCache.end() && it->second.includes(openingCash))
-                    return it->second.value;
+                if (it != source.tomorrowCache.end())
+                    return it->second.find(openingCash);
                 return std::nullopt;
             };
             const auto local = cachedAt(*m_fast);
@@ -4150,7 +5075,9 @@ namespace Coordinator
             {
                 if (profOn)
                     ++m_fast->prof.tmrwHit;
-                return *cached;
+                if (cashRangeOut != nullptr)
+                    *cashRangeOut = {cached->minFunds, cached->maxFunds};
+                return cached->value;
             }
             if (profOn)
                 ++m_fast->prof.tmrwMiss;
@@ -4294,19 +5221,66 @@ namespace Coordinator
                 *budgetExhaustedOut = true;
             return 0;
         }
+        const MilliFunds rangeMin = reuseCashRange ? (openingCash - cheaperBy) : openingCash;
+        const MilliFunds rangeMax = reuseCashRange ? (openingCash + richerBy) : openingCash;
+        if (cashRangeOut != nullptr)
+            *cashRangeOut = {rangeMin, rangeMax};
         if (m_fast != nullptr)
-            storeTomorrowValue(*m_fast, view, reuseCashRange
-                ? FastCache::TomorrowValue{bestValue, openingCash - cheaperBy, openingCash + richerBy}
-                : FastCache::TomorrowValue{bestValue, openingCash, openingCash});
+            storeTomorrowValue(*m_fast, view, {bestValue, rangeMin, rangeMax});
         return bestValue;
     }
+
+    namespace
+    {
+        void compareTomorrowOutcome(
+            const UnifiedProductionModel & mdl, std::span<const int> allOwnSites,
+            bool projectActiveClaims, bool reuseCashRange, MilliFunds waveFunds,
+            const GreedyTurnOutcome & out, MilliFunds epCost, std::int64_t budget,
+            std::int64_t & subWork, bool & subExhausted, MilliFunds & cashFloor,
+            MilliFunds & cashCeiling, MilliFunds & totalFuture)
+        {
+            if (subWork >= budget)
+            {
+                subExhausted = true;
+                return;
+            }
+            ++subWork;
+            constexpr auto maxRangeFunds = std::numeric_limits<MilliFunds>::max();
+            __int128 total = out.utility;
+            if (out.remainingFunds > 0 && mdl.input().horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
+            {
+                if (subWork == budget)
+                {
+                    subExhausted = true;
+                    return;
+                }
+                std::pair<MilliFunds, MilliFunds> epRange{out.remainingFunds, out.remainingFunds};
+                total += Access::evaluateWaveCarryoverLp(mdl, allOwnSites, out, 2, projectActiveClaims,
+                    &subWork, budget - subWork, &subExhausted, reuseCashRange ? &epRange : nullptr);
+                if (reuseCashRange && !subExhausted)
+                {
+                    cashFloor = std::max(cashFloor, epCost + epRange.first);
+                    cashCeiling = std::min(cashCeiling,
+                        epRange.second > maxRangeFunds - epCost ? maxRangeFunds : (epCost + epRange.second));
+                }
+            }
+            else if (reuseCashRange && out.remainingFunds <= 0 && mdl.input().horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
+                cashCeiling = std::min(cashCeiling, waveFunds);
+            if (!subExhausted)
+                totalFuture = std::max(totalFuture, static_cast<MilliFunds>(std::min<__int128>(maxRangeFunds, total)));
+        }
+    } // namespace
 
     MilliFunds UnifiedProductionModel::evaluateTomorrowBest(
         std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
         const ProductionSearchState & state, std::int32_t startWave,
         bool projectActiveClaims, std::int64_t workBudgetOverride,
-        bool * budgetExhaustedOut, std::int64_t * workUsedOut) const
+        bool * budgetExhaustedOut, std::int64_t * workUsedOut,
+        MilliFunds floorHint, bool * prunedByFloorOut,
+        const ProdCarryBoundHint * carryHint) const
     {
+        if (prunedByFloorOut != nullptr)
+            *prunedByFloorOut = false;
         const bool profOn = m_fast && m_fast->prof.enabled;
         const bool outerTmrw = profOn && m_fast->prof.tmrwDepth == 0;
         if (profOn)
@@ -4340,6 +5314,7 @@ namespace Coordinator
         std::vector<std::uint64_t> coverageBits;
         std::vector<std::int32_t> stopKey;
         FastCache::TomorrowCacheKeyView view;
+        const bool reuseCashRange = !m_input.disableSearchBounds && startWave == 1;
         if (m_fast)
         {
             stopKey.assign(initStopTurns.begin(), initStopTurns.end());
@@ -4348,27 +5323,42 @@ namespace Coordinator
             std::ranges::transform(state.coverage, coverageBits.begin(), [](double value) {
                 return std::bit_cast<std::uint64_t>(value);
             });
+            const std::int32_t normCombatCnt =
+                (state.directCapital > 0 || state.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0) ? 1 : 0;
+            const std::int32_t normCapperCnt =
+                (m_fast->anyTransportTemplate || m_fast->snap().totalWaitingLiveTransportSlots > 0)
+                    ? state.capperCount : 0;
             view = FastCache::TomorrowCacheKeyView{
-                startWave, waveFunds, state.directCapital, state.directVehicles, state.combatCount,
+                startWave, reuseCashRange ? 0 : waveFunds, state.directCapital, state.directVehicles, normCombatCnt,
                 state.screens.additionalBodies, state.screens.assignedVehicles, state.indirectCount,
-                state.capperCount, initAntiAir, initNaval, projectActiveClaims, state.combatTransportSlots,
+                normCapperCnt, initAntiAir, initNaval, projectActiveClaims, state.combatTransportSlots,
                 state.boughtCombatTransportSlots, state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 boughtCombatSiteMask.view(), supportReservationMask.view(), ferrySeatState.view(), absorbedE0Mask.view(),
                 allOwnSites, coverageBits, state.claimedTurns, stopKey, {}};
             if (const auto it = m_fast->tomorrowCache.find(view); it != m_fast->tomorrowCache.end())
             {
-                if (profOn)
-                    ++m_fast->prof.tmrwHit;
-                return it->second.value;
+                if (const auto hit = reuseCashRange
+                    ? it->second.find(waveFunds)
+                    : std::optional<FastCache::TomorrowCashInterval>{{it->second.value, it->second.minFunds, it->second.maxFunds}})
+                {
+                    if (profOn)
+                        ++m_fast->prof.tmrwHit;
+                    return hit->value;
+                }
             }
             if (m_fast->masterTomorrowReadCache != nullptr)
             {
                 if (const auto it = m_fast->masterTomorrowReadCache->tomorrowCache.find(view);
                     it != m_fast->masterTomorrowReadCache->tomorrowCache.end())
                 {
-                    if (profOn)
-                        ++m_fast->prof.tmrwHit;
-                    return it->second.value;
+                    if (const auto hit = reuseCashRange
+                        ? it->second.find(waveFunds)
+                        : std::optional<FastCache::TomorrowCashInterval>{{it->second.value, it->second.minFunds, it->second.maxFunds}})
+                    {
+                        if (profOn)
+                            ++m_fast->prof.tmrwHit;
+                        return hit->value;
+                    }
                 }
             }
             if (profOn)
@@ -4376,14 +5366,18 @@ namespace Coordinator
         }
 
         bool subExhausted = false;
+        bool prunedByFloor = false;
         std::int64_t subWork = 0;
         MilliFunds totalFuture = 0;
+        constexpr auto maxRangeFunds = std::numeric_limits<MilliFunds>::max();
+        MilliFunds cashFloor = waveFunds;
+        MilliFunds cashCeiling = waveFunds;
         if (startWave == 1)
         {
             bool missingBudget = false;
             const auto budget = resolveCallerProdWorkBudget(m_input, nullptr, workBudgetOverride, missingBudget);
             subExhausted = missingBudget || budget <= 0;
-            const GreedyTurnOutcome dawn{0, waveFunds,
+            const GreedyTurnOutcome dawn{0, 0,
                 std::vector<double>(state.coverage.begin(), state.coverage.end()),
                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
                 state.directCapital, state.directVehicles, state.combatCount, state.screens,
@@ -4392,38 +5386,29 @@ namespace Coordinator
                 initNaval, state.combatTransportSlots, supportReservationMask, {}, state.boughtCapperTransportSlots,
                 absorbedE0Mask, state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
                 boughtCombatSiteMask, ferrySeatState, {state.coveredRelief.begin(), state.coveredRelief.end()}};
-            const auto compare = [&](const GreedyTurnOutcome & out) {
-                if (subWork >= budget)
-                {
-                    subExhausted = true;
-                    return;
-                }
-                ++subWork;
-                __int128 total = out.utility;
-                if (out.remainingFunds > 0 && m_input.horizonTurns > 3)
-                {
-                    if (subWork == budget)
-                    {
-                        subExhausted = true;
-                        return;
-                    }
-                    total += evaluateWaveCarryoverLp(allOwnSites, out, 2, projectActiveClaims,
-                            &subWork, budget - subWork, &subExhausted);
-                }
-                if (!subExhausted)
-                {
-                    const auto saturated = static_cast<MilliFunds>(std::min<__int128>(
-                        std::numeric_limits<MilliFunds>::max(), total));
-                    totalFuture = std::max(totalFuture, saturated);
-                }
+            cashFloor = 0;
+            cashCeiling = maxRangeFunds;
+            const auto compare = [&](const GreedyTurnOutcome & out, MilliFunds epCost) {
+                compareTomorrowOutcome(*this, allOwnSites, projectActiveClaims, reuseCashRange, waveFunds,
+                    out, epCost, budget, subWork, subExhausted, cashFloor, cashCeiling, totalFuture);
             };
             if (!subExhausted)
             {
                 FastCache::CarryoverLpCurve local;
-                const auto & curve = ensureWaveCarryoverCurve(*this, allOwnSites, dawn, startWave, waveFunds,
+                const MilliFunds probeFunds = (reuseCashRange && waveFunds < maxRangeFunds)
+                    ? (waveFunds + 1) : waveFunds;
+                const auto & curve = ensureWaveCarryoverCurve(*this, allOwnSites, dawn, startWave, probeFunds,
                     local, subWork, budget, subExhausted, nullptr);
                 const auto end = std::ranges::upper_bound(curve.bestEndpoints, waveFunds, {},
                                                            &FastCache::CarryoverLpEndpoint::nominalCost);
+                if (reuseCashRange)
+                {
+                    cashFloor = (end == curve.bestEndpoints.begin()) ? 0 : std::prev(end)->nominalCost;
+                    if (end != curve.bestEndpoints.end())
+                        cashCeiling = std::min(cashCeiling, end->nominalCost - 1);
+                    else if (!curve.exhausted)
+                        cashCeiling = std::min(cashCeiling, waveFunds);
+                }
                 // Late queries can evict the wave-one curve. Retain the
                 // affordable prefix that can still be compared after defer.
                 const auto endpointCount = end - curve.bestEndpoints.begin();
@@ -4431,15 +5416,34 @@ namespace Coordinator
                     std::max<std::int64_t>(0, budget - subWork - 1));
                 const auto retainedEnd = curve.bestEndpoints.begin() + static_cast<std::ptrdiff_t>(allowed);
                 const std::vector<FastCache::CarryoverLpEndpoint> affordable(curve.bestEndpoints.begin(), retainedEnd);
-                if (!subExhausted)
-                    compare(dawn);
-                for (const auto & endpoint : affordable)
+                bool skippedRem2ByCarryBound = false;
+                auto tryEndpoint = [&](const GreedyTurnOutcome & outcome, MilliFunds epCost, MilliFunds rem2, bool isDefer) {
+                    const MilliFunds carryUb = evalCarryUbWithHint(carryHint, m_input.disableSearchBounds, rem2);
+                    const MilliFunds maxTot = carryUb > maxRangeFunds - outcome.utility
+                        ? maxRangeFunds : (outcome.utility + carryUb);
+                    if (maxTot < totalFuture) { if (rem2 > 0) skippedRem2ByCarryBound = true; return; }
+                    if (floorHint > totalFuture && !m_input.disableSearchBounds && maxTot < floorHint) { prunedByFloor = true; return; }
+                    if (isDefer) { compare(outcome, epCost); return; }
+                    auto wallet = outcome;
+                    wallet.remainingFunds += waveFunds;
+                    compare(wallet, epCost);
+                };
+                for (auto it = affordable.rbegin(); it != affordable.rend(); ++it)
                 {
                     if (subExhausted)
                         break;
-                    auto wallet = endpoint.outcome;
-                    wallet.remainingFunds += waveFunds;
-                    compare(wallet);
+                    tryEndpoint(it->outcome, it->nominalCost, waveFunds - it->nominalCost, false);
+                }
+                if (!subExhausted)
+                {
+                    auto deferDawn = dawn;
+                    deferDawn.remainingFunds = waveFunds;
+                    tryEndpoint(deferDawn, 0, waveFunds, true);
+                }
+                if (reuseCashRange && skippedRem2ByCarryBound)
+                {
+                    cashFloor = waveFunds;
+                    cashCeiling = waveFunds;
                 }
                 if (allowed < endpointCount)
                     subExhausted = true;
@@ -4484,8 +5488,12 @@ namespace Coordinator
         if (budgetExhaustedOut != nullptr && subExhausted)
             *budgetExhaustedOut = true;
 
-        if (m_fast && !subExhausted)
-            storeTomorrowValue(*m_fast, view, {totalFuture});
+        if (prunedByFloorOut != nullptr && prunedByFloor)
+            *prunedByFloorOut = true;
+        if (m_fast && !subExhausted && !prunedByFloor)
+            storeTomorrowValue(*m_fast, view, reuseCashRange
+                ? FastCache::TomorrowValue{totalFuture, cashFloor, std::max(cashFloor, cashCeiling)}
+                : FastCache::TomorrowValue{totalFuture});
         return totalFuture;
     }
 
@@ -4563,15 +5571,19 @@ namespace Coordinator
 
     MilliFunds UnifiedProductionModel::tomorrowAfter(std::span<const int> sites, const GreedyTurnOutcome & state,
                                                      bool projectActiveClaims, std::int64_t workBudgetOverride,
-                                                     bool * budgetExhaustedOut, std::int64_t * workUsedOut) const
+                                                     bool * budgetExhaustedOut, std::int64_t * workUsedOut,
+                                                     MilliFunds floorHint, bool * prunedByFloorOut,
+                                                     const ProdCarryBoundHint * carryHint) const
     {
+        if (prunedByFloorOut != nullptr)
+            *prunedByFloorOut = false;
         if (m_input.horizonTurns <= 2)
             return 0;
         const MilliFunds tomorrowFunds = std::max<MilliFunds>(
             0, state.remainingFunds + scheduledIncomeForWave(1, state.claims) - m_input.nextTurnRepairBill);
         return evaluateTomorrowBest(
             sites, tomorrowFunds, searchStateFromOutcome(state), 1, projectActiveClaims,
-            workBudgetOverride, budgetExhaustedOut, workUsedOut);
+            workBudgetOverride, budgetExhaustedOut, workUsedOut, floorHint, prunedByFloorOut, carryHint);
     }
 
     ProductionBuildOrder UnifiedProductionModel::purchaseOrder(int site, const CandidateScore & sc) const
@@ -4593,6 +5605,12 @@ namespace Coordinator
         if (profOn)
             ++m_fast->prof.exactCalls;
         FastCache::ScopedTimer exactTimer(profOn, m_fast ? &m_fast->prof.exactNs : nullptr);
+        if (m_fast)
+            m_fast->clearSubtreeCaches();
+        const auto clearSubCachesGuard = qScopeGuard([&] {
+            if (m_fast)
+                m_fast->clearSubtreeCaches();
+        });
         // Early budget exits still contribute to total exact wall time.
         auto phaseStart = profOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const auto finishPhase = [&](std::int64_t FastCache::ProdProfileStats::* duration) {
@@ -4668,18 +5686,10 @@ namespace Coordinator
         MilliFunds seedFloor = best.totalValue;
         if (nSites >= 1)
         {
-            if (!m_input.disableSearchBounds && (m_input.horizonTurns <= 2 || futureSites.empty()))
+            if (!m_input.disableSearchBounds)
             {
-                boundTableStorage.siteSlopeHulls.resize(nSites);
-                boundTableStorage.suffixSlopeHulls.resize(nSites + 1);
-                const auto corners = buildOptimisticCornerStates(*this, sites, funds, rootState);
-                for (std::size_t p = nSites; p-- > 0;)
-                {
-                    boundTableStorage.siteSlopeHulls[p] = buildOptimisticSiteSlopeHull(
-                        *this, sites[p], 0, funds, rootState, corners);
-                    boundTableStorage.suffixSlopeHulls[p] = mergeTwoSlopeLists(
-                        boundTableStorage.siteSlopeHulls[p], boundTableStorage.suffixSlopeHulls[p + 1]);
-                }
+                buildMckpWave0BoundTable(
+                    *this, sites, futureSites, funds, rootState, rootUtilBySiteTmpl, boundTableStorage);
                 boundTablePtr = &boundTableStorage;
             }
 
@@ -4791,6 +5801,7 @@ namespace Coordinator
                 std::vector<std::pair<int, int>> orderSiteTmpl;
                 bool stagedCapper{false};
                 bool stagedCapTrPending{false};
+                std::size_t startPos{1};
             };
             std::vector<ExactRootBranch> rootBranches;
             const int site0 = sites[0];
@@ -4849,6 +5860,71 @@ namespace Coordinator
                 skipBr.state = rootState;
                 rootBranches.push_back(std::move(skipBr));
             }
+            const int initialBranchCount = static_cast<int>(rootBranches.size());
+            if (initialBranchCount >= PROD_PARALLEL_EXACT_MIN_BRANCHES && nSites > 1 &&
+                !m_fast->anyTransportTemplate && m_fast->snap().guardedFerryEnemyList.empty() &&
+                !rootBranches[0].stagedCapper && !rootBranches[0].stagedCapTrPending)
+            {
+                const ExactRootBranch topBr = rootBranches[0];
+                const int site1 = sites[1];
+                std::vector<ExactRootBranch> expanded0;
+                bool expanded0Exhausted = false;
+                if (static_cast<std::size_t>(site1) >= m_fast->siteMinBuildableCost.size() ||
+                    topBr.state.remainingFunds >= m_fast->siteMinBuildableCost[static_cast<std::size_t>(site1)])
+                {
+                    std::vector<CachedTemplateScore> s1Slots(
+                        m_input.sites[static_cast<std::size_t>(site1)].buildableTemplateIndices.size());
+                    const auto combined1 = buildExactSiteCandidates(ctx, *this, 1, site1, topBr.state, &s1Slots, rootCandWork);
+                    for (const auto & sc1 : combined1)
+                    {
+                        const int ti = sc1.templateIndex;
+                        if (ti < 0 || ti >= static_cast<int>(m_input.templates.size()))
+                            continue;
+                        const MilliFunds tCost = templateCostFor(site1, ti, 0);
+                        if (tCost <= 0 || tCost > topBr.state.remainingFunds)
+                            continue;
+                        auto next1 = topBr.state;
+                        CandidateScore cSc1 = sc1;
+                        bool staged1 = false;
+                        if (m_input.templates[static_cast<std::size_t>(ti)].canCapture)
+                        {
+                            if (!rootWork.charge(elementaryProdEvalCost(m_input)))
+                            {
+                                expanded0Exhausted = true;
+                                break;
+                            }
+                            cSc1 = quotePurchase(site1, ti, 0, next1, true, nullptr, &rootWork);
+                            if (rootWork.exhausted)
+                            {
+                                expanded0Exhausted = true;
+                                break;
+                            }
+                            staged1 = cSc1.utility <= 0 && canStageWave0Capper(ctx, *this, 1, site1, ti, cSc1);
+                            if (cSc1.utility <= 0 && !staged1)
+                                continue;
+                        }
+                        advancePurchase(next1, cSc1, site1);
+                        ExactRootBranch ch{std::move(next1), topBr.orders, topBr.orderSiteTmpl, staged1, false, 2};
+                        ch.orders.push_back(purchaseOrder(site1, cSc1));
+                        ch.orderSiteTmpl.emplace_back(site1, ti);
+                        expanded0.push_back(std::move(ch));
+                    }
+                }
+                if (expanded0Exhausted)
+                {
+                    best.budgetExhausted = true;
+                }
+                else
+                {
+                    expanded0.push_back(ExactRootBranch{topBr.state, topBr.orders, topBr.orderSiteTmpl, false, false, 2});
+                    if (!expanded0.empty())
+                    {
+                        rootBranches[0] = std::move(expanded0[0]);
+                        for (std::size_t ei = 1; ei < expanded0.size(); ++ei)
+                            rootBranches.push_back(std::move(expanded0[ei]));
+                    }
+                }
+            }
             best.workUsed += rootCandWork;
             remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - rootCandWork);
             const int branchCount = static_cast<int>(rootBranches.size());
@@ -4868,9 +5944,9 @@ namespace Coordinator
                     b0Out.budgetExhausted = false;
                     std::int64_t b0Work = 0;
                     runExactSubtree(
-                        ctx, *this, 1, rootBranches[0].state, rootBranches[0].orders, rootBranches[0].orderSiteTmpl,
-                        rootBranches[0].stagedCapper, rootBranches[0].stagedCapTrPending,
-                        b0Out, &b0Work);
+                        ctx, *this, rootBranches[0].startPos, rootBranches[0].state, rootBranches[0].orders,
+                        rootBranches[0].orderSiteTmpl, rootBranches[0].stagedCapper,
+                        rootBranches[0].stagedCapTrPending, b0Out, &b0Work);
                     mergePlanByValue(best, b0Out);
                     ctx.seedFloor = std::max(ctx.seedFloor, best.totalValue);
                     remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - b0Work);
@@ -4927,7 +6003,7 @@ namespace Coordinator
                         ExactSearchCtx taskCtx = ctx;
                         taskCtx.branchWorkBudget = taskBudgets[k];
                         runExactSubtree(
-                            taskCtx, taskModels[k], 1, br.state, br.orders, br.orderSiteTmpl,
+                            taskCtx, taskModels[k], br.startPos, br.state, br.orders, br.orderSiteTmpl,
                             br.stagedCapper, br.stagedCapTrPending,
                             taskOuts[k], &taskWorkUsed[k]);
                     };
@@ -4988,7 +6064,7 @@ namespace Coordinator
                     ctx.branchWorkBudget = remPlanBudget;
                     std::int64_t brWork = 0;
                     runExactSubtree(
-                        ctx, *this, 1, br.state, std::move(br.orders), std::move(br.orderSiteTmpl),
+                        ctx, *this, br.startPos, br.state, std::move(br.orders), std::move(br.orderSiteTmpl),
                         br.stagedCapper, br.stagedCapTrPending, best, &brWork);
                     ctx.seedFloor = std::max(ctx.seedFloor, best.totalValue);
                     remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - brWork);

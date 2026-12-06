@@ -1489,8 +1489,10 @@ namespace Coordinator
         {
             return;
         }
+        syncDirtyDescentFromExternal();
         std::size_t consecutiveUnchanged = 0;
         bool stoppedEarly = false;
+        std::vector<int> dropMutatedSlots;
         for (int sweep = 0;; ++sweep)
         {
             if (work < replayTariff)
@@ -1504,7 +1506,11 @@ namespace Coordinator
                 stoppedEarly = true;
                 break;
             }
-            if (sweep > 0 && consecutiveUnchanged >= order.size())
+            if (!disableDirtyDescent && !anyDirtyDescentSlot())
+            {
+                break;
+            }
+            if (disableDirtyDescent && sweep > 0 && consecutiveUnchanged >= order.size())
             {
                 break;
             }
@@ -1512,7 +1518,7 @@ namespace Coordinator
             ++out.sweeps;
             for (std::size_t idx = 0; idx < order.size(); ++idx)
             {
-                if (sweep > 0 && consecutiveUnchanged >= order.size())
+                if (disableDirtyDescent && sweep > 0 && consecutiveUnchanged >= order.size())
                 {
                     break;
                 }
@@ -1528,8 +1534,16 @@ namespace Coordinator
                     break;
                 }
                 const int slot = order[idx];
+                if (!disableDirtyDescent && dirtyDescentSlots[static_cast<std::size_t>(slot)] == 0)
+                {
+                    continue;
+                }
                 const auto & member = problem.actors()[static_cast<std::size_t>(slot)];
                 const int currentOpt = out.bestTeam[static_cast<std::size_t>(slot)];
+                const UnifiedTeamScore preSlotScore = out.bestScore;
+                const std::vector<CombatFireOrder> preSlotFireOrders = out.bestFireOrders;
+                const std::vector<int> preSlotTeamSnapshot = out.bestTeam;
+                dropMutatedSlots.clear();
                 const std::vector<int> candidates = shortlistForActor(member, slot, currentOpt);
                 trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
                 int chosenOpt = currentOpt;
@@ -1767,6 +1781,7 @@ namespace Coordinator
                                 chosenOpt = opt;
                                 sweepChanged = true;
                                 baseMutatedByDrop = true;
+                                dropMutatedSlots.push_back(oSlot);
                                 droppedPartner = true;
                                 break;
                             }
@@ -1793,10 +1808,19 @@ namespace Coordinator
                                     chosenOpt = opt;
                                     sweepChanged = true;
                                     baseMutatedByDrop = true;
+                                    for (const auto & [oSlot, oNonFireOpt] : dropAllWaitOpts)
+                                    {
+                                        (void)oNonFireOpt;
+                                        dropMutatedSlots.push_back(oSlot);
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                if (!brokeCandidateLoop)
+                {
+                    dirtyDescentSlots[static_cast<std::size_t>(slot)] = 0;
                 }
                 if (chosenOpt != currentOpt)
                 {
@@ -1816,15 +1840,56 @@ namespace Coordinator
                 {
                     consecutiveUnchanged = 0;
                 }
+                if (chosenOpt != currentOpt || baseMutatedByDrop)
+                {
+                    if (out.bestFireOrders != preSlotFireOrders)
+                    {
+                        markAllSlotsDirty();
+                    }
+                    else
+                    {
+                        if (chosenOpt != currentOpt)
+                        {
+                            markTransitionDirty(slot, currentOpt, chosenOpt, preSlotScore, out.bestScore);
+                        }
+                        for (const int dSlot : dropMutatedSlots)
+                        {
+                            if (dSlot >= 0 && static_cast<std::size_t>(dSlot) < dirtyDescentSlots.size())
+                            {
+                                dirtyDescentSlots[static_cast<std::size_t>(dSlot)] = 1;
+                                markTransitionDirty(dSlot, preSlotTeamSnapshot[static_cast<std::size_t>(dSlot)],
+                                                    out.bestTeam[static_cast<std::size_t>(dSlot)],
+                                                    preSlotScore, out.bestScore);
+                            }
+                        }
+                        if (baseMutatedByDrop)
+                        {
+                            dirtyDescentSlots[static_cast<std::size_t>(slot)] = 1;
+                        }
+                    }
+                    if (!baseMutatedByDrop && !brokeCandidateLoop && !disableDirtyDescent &&
+                        dirtyDescentSlots[static_cast<std::size_t>(slot)] != 0)
+                    {
+                        // Self only re-runs when a global shift could alter bestScore tie-breaks.
+                        if (!hasGlobalScoreShift(preSlotScore, out.bestScore))
+                            dirtyDescentSlots[static_cast<std::size_t>(slot)] = 0;
+                    }
+                }
             }
-            if (!sweepChanged || consecutiveUnchanged >= order.size())
+            if (!sweepChanged || (!disableDirtyDescent && !anyDirtyDescentSlot()) ||
+                (disableDirtyDescent && consecutiveUnchanged >= order.size()))
             {
                 break;
             }
         }
+        lastDescentTeam = out.bestTeam;
+        lastDescentFireOrders = out.bestFireOrders;
+        lastDescentScore = out.bestScore;
+        hasLastDescentState = true;
         if (!stoppedEarly)
         {
             lastDescentVersion = bestTeamVersion;
+            std::fill(dirtyDescentSlots.begin(), dirtyDescentSlots.end(), 0);
         }
     }
 }

@@ -3129,7 +3129,9 @@ namespace Coordinator
              dyn.activeCovMaskUnion[turnBucket].intersects(snap.guardedFerryEnemyMask));
         const bool needClaimed = !m_fast->skipClaimedCopy || needClaimedForUnlock;
         std::size_t combatKeyHash = 0;
-        if (m_fast->findCombatCache(combatView, combatKeyHash, outResult, needClaimed))
+        if (m_fast->findCombatCache(combatView, combatKeyHash, outResult, needClaimed) ||
+            (m_fast->masterTomorrowReadCache != nullptr &&
+             m_fast->masterTomorrowReadCache->findCombatCache(combatView, combatKeyHash, outResult, needClaimed)))
         {
             if (profOn)
                 ++m_fast->prof.cbtHit;

@@ -60,6 +60,13 @@ namespace Coordinator
         constexpr std::size_t PROD_SCREEN_CACHE_MAX_ENTRIES = 65536;
         constexpr std::size_t PROD_CARRY_CACHE_MAX_ENTRIES = 262144;
         constexpr std::size_t PROD_TMRW_CACHE_MAX_ENTRIES = 262144;
+        constexpr std::size_t PROD_MAX_TOMORROW_EXTRA_INTERVALS = 32;
+        constexpr std::int32_t PROD_STATE_BOUND_KEY_TAG = -100;
+        constexpr std::int32_t PROD_EXACT_SUBTREE_KEY_TAG_BASE = -2000;
+        constexpr std::size_t PROD_STATE_BOUND_CACHE_BUCKETS = 256;
+        constexpr std::size_t PROD_EXACT_SUBTREE_CACHE_BUCKETS = 512;
+
+        using LpSlopeSeg = UnifiedProductionModel::ProdLpSlopeSeg;
         constexpr std::size_t PROD_CAPPER_CACHE_MAX_ENTRIES = 65536;
         constexpr std::size_t PROD_TRANSPORT_CACHE_MAX_ENTRIES = 32768;
         constexpr std::size_t PROD_GREEDY_MEMO_MAX_ENTRIES = 65536;
@@ -1917,6 +1924,11 @@ namespace Coordinator
         std::vector<std::int32_t> tomorrowClaimsArena;
         std::vector<std::int32_t> tomorrowStopArena;
         std::vector<MilliFunds> tomorrowFrontCapArena;
+        std::vector<int> subCacheSiteArena;
+        std::vector<std::uint64_t> subCacheQcovArena;
+        std::vector<std::int32_t> subCacheClaimsArena;
+        std::vector<std::int32_t> subCacheStopArena;
+        std::vector<MilliFunds> subCacheFrontCapArena;
         std::vector<int> carrySiteArena;
         std::vector<std::uint64_t> carryCovArena;
         std::vector<std::int32_t> carryClaimsArena;
@@ -1926,18 +1938,66 @@ namespace Coordinator
         std::vector<std::uint64_t> scratchScreenCovBits;
         std::vector<MilliFunds> scratchScreenSurpluses;
         std::unordered_map<GreedyMemoArenaKey, GreedyMemoVal, GreedyMemoKeyHash, GreedyMemoKeyEq> greedyMemo;
+        struct TomorrowCashInterval
+        {
+            MilliFunds value{};
+            MilliFunds minFunds{};
+            MilliFunds maxFunds{};
+        };
         struct TomorrowValue
         {
             MilliFunds value{};
             MilliFunds minFunds{};
             MilliFunds maxFunds{std::numeric_limits<MilliFunds>::max()};
+            std::vector<TomorrowCashInterval> extra;
 
             bool includes(MilliFunds funds) const noexcept
             {
-                return minFunds <= funds && funds <= maxFunds;
+                return find(funds).has_value();
+            }
+
+            std::optional<TomorrowCashInterval> find(MilliFunds funds) const noexcept
+            {
+                if (minFunds <= funds && funds <= maxFunds)
+                    return TomorrowCashInterval{value, minFunds, maxFunds};
+                for (const auto & iv : extra)
+                {
+                    if (iv.minFunds <= funds && funds <= iv.maxFunds)
+                        return iv;
+                }
+                return std::nullopt;
             }
         };
+        struct StateBoundEntry
+        {
+            std::vector<ProdInternal::LpSlopeSeg> wave0SuffixHull;
+            std::vector<ProdInternal::LpSlopeSeg> wave1Hull;
+            std::vector<ProdInternal::LpSlopeSeg> jointW1CarryHull;
+            MilliFunds carryWaveSum{0};
+            MilliFunds carrySynergyAndJumpAllowance{0};
+        };
+        struct ExactSubtreeEntry
+        {
+            bool exactSolved{false};
+            MilliFunds bestLeafTotal{0};
+            MilliFunds bestRemainingFunds{0};
+            MilliFunds bestTodayUtility{0};
+            MilliFunds upperFloor{0};
+            std::vector<ProductionBuildOrder> suffixOrders;
+        };
         std::unordered_map<TomorrowArenaKey, TomorrowValue, TomorrowCacheKeyHash, TomorrowCacheKeyEq> tomorrowCache;
+        std::unordered_map<TomorrowArenaKey, StateBoundEntry, TomorrowCacheKeyHash, TomorrowCacheKeyEq> stateBoundCache;
+        std::unordered_map<TomorrowArenaKey, ExactSubtreeEntry, TomorrowCacheKeyHash, TomorrowCacheKeyEq> exactSubtreeCache;
+        void clearSubtreeCaches()
+        {
+            stateBoundCache.clear();
+            exactSubtreeCache.clear();
+            subCacheSiteArena.clear();
+            subCacheQcovArena.clear();
+            subCacheClaimsArena.clear();
+            subCacheStopArena.clear();
+            subCacheFrontCapArena.clear();
+        }
         std::unordered_map<CarryoverLpKey, CarryoverLpCurve, CarryoverLpKeyHash, CarryoverLpKeyEq> carryoverLpCache;
         std::map<std::int32_t, CarryRootQuotes> carryRootQuotes;
         std::map<std::int32_t, CarryCoverageReads> carryCoverageReads;
@@ -2387,18 +2447,27 @@ namespace Coordinator
                                         bool projectActiveClaims = true,
                                         std::int64_t workBudgetOverride = 0,
                                         bool * budgetExhaustedOut = nullptr,
-                                        std::int64_t * workUsedOut = nullptr)
+                                        std::int64_t * workUsedOut = nullptr,
+                                        MilliFunds floorHint = 0,
+                                        bool * prunedByFloorOut = nullptr,
+                                        const UnifiedProductionModel::ProdCarryBoundHint * carryHint = nullptr)
         {
-            return m.tomorrowAfter(sites, state, projectActiveClaims, workBudgetOverride, budgetExhaustedOut, workUsedOut);
+            return m.tomorrowAfter(sites, state, projectActiveClaims, workBudgetOverride, budgetExhaustedOut,
+                                   workUsedOut, floorHint, prunedByFloorOut, carryHint);
         }
         static MilliFunds evaluateWaveCarryoverLp(const UnifiedProductionModel & m, std::span<const int> allOwnSites,
                                                   const UnifiedProductionModel::GreedyTurnOutcome & postWave,
                                                   std::int32_t nextWave, bool projectActiveClaims = true,
                                                   std::int64_t * workUsedOut = nullptr,
-                                                  std::int64_t workBudgetOverride = 0, bool * budgetExhaustedOut = nullptr)
+                                                  std::int64_t workBudgetOverride = 0,
+                                                  bool * budgetExhaustedOut = nullptr,
+                                                  std::pair<MilliFunds, MilliFunds> * cashRangeOut = nullptr,
+                                                  MilliFunds floorHint = 0,
+                                                  bool * prunedByFloorOut = nullptr)
         {
             return m.evaluateWaveCarryoverLp(allOwnSites, postWave, nextWave, projectActiveClaims, workUsedOut,
-                                            workBudgetOverride, budgetExhaustedOut);
+                                            workBudgetOverride, budgetExhaustedOut, cashRangeOut, floorHint,
+                                            prunedByFloorOut);
         }
         static UnifiedProductionModel::CandidateScore scoreSiteTemplate(
             const UnifiedProductionModel & m, int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -2452,6 +2521,11 @@ namespace Coordinator
         static bool templateAntiSubCapable(const UnifiedProductionModel & m, int tmplIdx)
         {
             return m.templateAntiSubCapable(tmplIdx);
+        }
+        static bool isSiteOverrunAt(const UnifiedProductionModel & m, int siteIdx, std::int32_t turn,
+                                    std::span<const double> coverage, MilliFunds frontBoughtCap)
+        {
+            return m.isSiteOverrunAt(siteIdx, turn, coverage, frontBoughtCap);
         }
         struct SiteCaptureSurplusContext
         {

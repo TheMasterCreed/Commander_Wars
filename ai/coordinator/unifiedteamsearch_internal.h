@@ -398,7 +398,30 @@ namespace Coordinator
         std::vector<int> slPosSorted;
         std::vector<std::pair<StagingKeyTuple, int>> slStagingRanked;
 
+        struct EnemyBasinEntry
+        {
+            std::int32_t engineUnitId{NO_UNIT};
+            std::int32_t enemyKi{NO_UNIT};
+            TilePoint tile{INVALID_TILE};
+            std::int32_t movement{0};
+            int minR{0};
+            int maxR{0};
+            std::vector<int> actorSlots;
+        };
+
         std::vector<int> releasedByHandoff;
+        std::vector<std::vector<int>> directPeerSlots;
+        std::vector<std::pair<std::uint64_t, int>> factorTileSlots;
+        std::vector<EnemyBasinEntry> enemyBasins;
+        std::vector<int> stockActorSlots;
+        std::vector<int> transportActorSlots;
+        std::vector<int> repairActorSlots;
+        std::vector<std::uint8_t> dirtyDescentSlots;
+        std::vector<int> lastDescentTeam;
+        std::vector<CombatFireOrder> lastDescentFireOrders;
+        UnifiedTeamScore lastDescentScore;
+        bool hasLastDescentState{false};
+        bool disableDirtyDescent{false};
 
         UnifiedSearchContext(
             const MasterAssignmentProblem & prob,
@@ -413,7 +436,8 @@ namespace Coordinator
             std::int64_t & workRef,
             UnifiedTeamEvaluator & evalRef,
             UnifiedAllowedFn allowFn,
-            UnifiedTeamSearchResult & outRef);
+            UnifiedTeamSearchResult & outRef,
+            bool disableDirtyParam = false);
 
         bool allowedByPrior(const std::vector<int> & team) const;
         int findActorSlotByEngineId(std::int32_t engineId) const;
@@ -552,6 +576,18 @@ namespace Coordinator
                                               const std::vector<int> & safePositionals,
                                               const std::vector<int> & exposedPositionals,
                                               const std::function<void(int)> & addOpt);
+        void addDirectPeerEdge(int slotA, int slotB);
+        void buildFactorNeighbors();
+        void markTileAdjDirty(TilePoint t);
+        bool touchesEnemyBasin(int slot, const EnemyBasinEntry & eb, const MasterCandidate & c) const;
+        void markTransitionDirty(int slot, int prevOpt, int nextOpt,
+                                 const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore);
+        void markAllSlotsDirty();
+        bool anyDirtyDescentSlot() const;
+        static bool hasGlobalScoreShift(const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore);
+        bool isGlobalDescentChange(const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
+                                   int slot, int prevOpt, int nextOpt) const;
+        void syncDirtyDescentFromExternal();
         void runCoordinateDescent(bool enforceSweepCap = false);
 
         // unifiedteamsearch_vacate.cpp

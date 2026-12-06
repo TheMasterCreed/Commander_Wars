@@ -1903,19 +1903,28 @@ namespace Coordinator
                 ferrySeatKey, guardUncovMask.view(), activeClaims,
                 checkBoughtTr ? state.ferryBoardings : std::span<const ProductionFerryBoarding>{}};
             const auto * work = checkBoughtTr ? state.ferryWork : nullptr;
+            const ProdInternal::CapperCacheVal * cachedCap = nullptr;
             if (const auto it = fast->capperCache.find(cView); it != fast->capperCache.end())
+                cachedCap = &it->second;
+            else if (fast->masterTomorrowReadCache != nullptr)
+            {
+                if (const auto mIt = fast->masterTomorrowReadCache->capperCache.find(cView);
+                    mIt != fast->masterTomorrowReadCache->capperCache.end())
+                    cachedCap = &mIt->second;
+            }
+            if (cachedCap != nullptr)
             {
                 if (work != nullptr && !work->charge())
                     return out;
                 if (profOn)
                     ++fast->prof.capHit;
-                out.gain = it->second.gain;
-                out.usedFerrySeat = it->second.usedCapperFerrySeat;
-                out.usedBoughtTr = it->second.usedBoughtCapperTransport;
-                out.ferryBoarding = it->second.ferryBoarding;
-                out.lastTile = it->second.lastCapTile;
-                out.lastDoneTurn = it->second.lastCapDoneTurn;
-                out.deltasRef = &it->second.claimDeltas;
+                out.gain = cachedCap->gain;
+                out.usedFerrySeat = cachedCap->usedCapperFerrySeat;
+                out.usedBoughtTr = cachedCap->usedBoughtCapperTransport;
+                out.ferryBoarding = cachedCap->ferryBoarding;
+                out.lastTile = cachedCap->lastCapTile;
+                out.lastDoneTurn = cachedCap->lastCapDoneTurn;
+                out.deltasRef = &cachedCap->claimDeltas;
                 return out;
             }
             if (profOn)
@@ -2808,6 +2817,16 @@ namespace Coordinator
                 if (profOn)
                     ++m_fast->prof.scrHit;
                 return it->second;
+            }
+            if (m_fast->masterTomorrowReadCache != nullptr)
+            {
+                if (const auto mIt = m_fast->masterTomorrowReadCache->screenCache.find(screenView);
+                    mIt != m_fast->masterTomorrowReadCache->screenCache.end())
+                {
+                    if (profOn)
+                        ++m_fast->prof.scrHit;
+                    return mIt->second;
+                }
             }
             if (profOn)
                 ++m_fast->prof.scrMiss;

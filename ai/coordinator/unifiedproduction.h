@@ -1147,7 +1147,27 @@ namespace Coordinator
                                            bool projectActiveClaims = true,
                                            std::int64_t * workUsedOut = nullptr,
                                            std::int64_t workBudgetOverride = 0,
-                                           bool * budgetExhaustedOut = nullptr) const;
+                                           bool * budgetExhaustedOut = nullptr,
+                                           std::pair<MilliFunds, MilliFunds> * cashRangeOut = nullptr,
+                                           MilliFunds floorHint = 0,
+                                           bool * prunedByFloorOut = nullptr) const;
+
+    public:
+        struct ProdLpSlopeSeg
+        {
+            MilliFunds dU{0};
+            MilliFunds dC{1};
+        };
+
+        struct ProdCarryBoundHint
+        {
+            std::span<const ProdLpSlopeSeg> aboveOrdMergedHull;
+            MilliFunds synergyAndJumpAllowance{0};
+            MilliFunds carryWaveSum{0};
+            bool hasOrdSubBound{false};
+        };
+
+    private:
 
         MilliFunds evaluateTomorrowBest(std::span<const int> allOwnSites, MilliFunds tomorrowFunds,
                                         const ProductionSearchState & state,
@@ -1155,7 +1175,10 @@ namespace Coordinator
                                         bool projectActiveClaims = true,
                                         std::int64_t workBudgetOverride = 0,
                                         bool * budgetExhaustedOut = nullptr,
-                                        std::int64_t * workUsedOut = nullptr) const;
+                                        std::int64_t * workUsedOut = nullptr,
+                                        MilliFunds floorHint = 0,
+                                        bool * prunedByFloorOut = nullptr,
+                                        const ProdCarryBoundHint * carryHint = nullptr) const;
 
         GreedyTurnOutcome initialProductionState(MilliFunds funds, const std::vector<double> & coverage,
                                                 const std::vector<std::int32_t> & claims) const;
@@ -1164,7 +1187,10 @@ namespace Coordinator
                                  bool projectActiveClaims = true,
                                  std::int64_t workBudgetOverride = 0,
                                  bool * budgetExhaustedOut = nullptr,
-                                 std::int64_t * workUsedOut = nullptr) const;
+                                 std::int64_t * workUsedOut = nullptr,
+                                 MilliFunds floorHint = 0,
+                                 bool * prunedByFloorOut = nullptr,
+                                 const ProdCarryBoundHint * carryHint = nullptr) const;
 
         ProductionBuildOrder purchaseOrder(int site, const CandidateScore & sc) const;
 

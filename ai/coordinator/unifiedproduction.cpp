@@ -380,6 +380,16 @@ namespace Coordinator
                                              &tomorrowStopArena, &tomorrowFrontCapArena},
                         TomorrowCacheKeyEq{&tomorrowSiteArena, &tomorrowQcovArena, &tomorrowClaimsArena,
                                            &tomorrowStopArena, &tomorrowFrontCapArena}),
+          stateBoundCache(PROD_STATE_BOUND_CACHE_BUCKETS,
+                          TomorrowCacheKeyHash{&subCacheSiteArena, &subCacheQcovArena, &subCacheClaimsArena,
+                                               &subCacheStopArena, &subCacheFrontCapArena},
+                          TomorrowCacheKeyEq{&subCacheSiteArena, &subCacheQcovArena, &subCacheClaimsArena,
+                                             &subCacheStopArena, &subCacheFrontCapArena}),
+          exactSubtreeCache(PROD_EXACT_SUBTREE_CACHE_BUCKETS,
+                            TomorrowCacheKeyHash{&subCacheSiteArena, &subCacheQcovArena, &subCacheClaimsArena,
+                                                 &subCacheStopArena, &subCacheFrontCapArena},
+                            TomorrowCacheKeyEq{&subCacheSiteArena, &subCacheQcovArena, &subCacheClaimsArena,
+                                               &subCacheStopArena, &subCacheFrontCapArena}),
           carryoverLpCache(PROD_CARRYOVER_CACHE_INITIAL_BUCKETS,
                            CarryoverLpKeyHash{&carrySiteArena, &carryCovArena, &carryClaimsArena,
                                               &carryStopArena, &carryFrontCapArena},
@@ -619,6 +629,7 @@ namespace Coordinator
         tomorrowClaimsArena.clear();
         tomorrowStopArena.clear();
         tomorrowFrontCapArena.clear();
+        clearSubtreeCaches();
         carryoverLpCache.clear();
         carryRootQuotes.clear();
         carryCoverageReads.clear();
@@ -2151,6 +2162,7 @@ namespace Coordinator
         worker.m_fast->tomorrowClaimsArena.clear();
         worker.m_fast->tomorrowStopArena.clear();
         worker.m_fast->tomorrowFrontCapArena.clear();
+        worker.m_fast->clearSubtreeCaches();
         worker.m_fast->carryoverLpCache.clear();
         worker.m_fast->carryRootQuotes.clear();
         worker.m_fast->carryCoverageReads.clear();

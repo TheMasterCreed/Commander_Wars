@@ -1074,7 +1074,8 @@ namespace Coordinator
         std::int64_t & workRef,
         UnifiedTeamEvaluator & evalRef,
         UnifiedAllowedFn allowFn,
-        UnifiedTeamSearchResult & outRef)
+        UnifiedTeamSearchResult & outRef,
+        bool disableDirtyParam)
         : problem(prob),
           knowledge(know),
           field(fld),
@@ -1102,7 +1103,9 @@ namespace Coordinator
           capturableDestStamp(gridCells, 0),
           prioBySlot(prob.actors().size()),
           partialCapStayOptBySlot(prob.actors().size(), NO_CANDIDATE),
-          partialCapOriginBySlot(prob.actors().size(), INVALID_TILE)
+          partialCapOriginBySlot(prob.actors().size(), INVALID_TILE),
+          dirtyDescentSlots(prob.actors().size(), 1),
+          disableDirtyDescent(disableDirtyParam || qEnvironmentVariableIsSet("COW_DISABLE_DIRTY_DESCENT"))
     {
         initializeSearchGeometry();
     }
@@ -1414,6 +1417,7 @@ namespace Coordinator
                 }
             }
         }
+        buildFactorNeighbors();
     }
 
     int UnifiedSearchContext::findActorSlotByEngineId(std::int32_t engineId) const
@@ -2353,6 +2357,386 @@ namespace Coordinator
         ++econEvalVersion;
     }
 
+    namespace
+    {
+        std::uint64_t packFactorTile(TilePoint t) noexcept
+        {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(t.x)) << BLOCKED_FIRE_KEY_SHIFT) |
+                   static_cast<std::uint32_t>(t.y);
+        }
+    } // namespace
+
+    void UnifiedSearchContext::addDirectPeerEdge(int slotA, int slotB)
+    {
+        if (slotA < 0 || slotB < 0 || slotA == slotB)
+            return;
+        const auto n = directPeerSlots.size();
+        if (static_cast<std::size_t>(slotA) >= n || static_cast<std::size_t>(slotB) >= n)
+            return;
+        directPeerSlots[static_cast<std::size_t>(slotA)].push_back(slotB);
+        directPeerSlots[static_cast<std::size_t>(slotB)].push_back(slotA);
+    }
+
+    void UnifiedSearchContext::buildFactorNeighbors()
+    {
+        const std::size_t n = problem.actors().size();
+        directPeerSlots.assign(n, {});
+        factorTileSlots.clear();
+        enemyBasins.clear();
+        stockActorSlots.clear();
+        transportActorSlots.clear();
+        repairActorSlots.clear();
+        if (n <= 1)
+            return;
+        std::vector<std::pair<std::int32_t, int>> enemyIdSlots;
+        std::vector<std::pair<std::int32_t, int>> enemyKiSlots;
+        std::vector<std::vector<TilePoint>> uniqueDests(n);
+        auto pushTileAdj = [&](TilePoint t, int slot) {
+            if (t == INVALID_TILE)
+                return;
+            factorTileSlots.emplace_back(packFactorTile(t), slot);
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                factorTileSlots.emplace_back(packFactorTile({t.x + step.dx, t.y + step.dy}), slot);
+            }
+        };
+        for (const auto & actor : problem.actors())
+        {
+            const int slot = actor.canonicalSlot;
+            if (slot < 0 || static_cast<std::size_t>(slot) >= n)
+                continue;
+            if (actor.stockRow != NO_STOCK_ROW)
+                stockActorSlots.push_back(slot);
+            const int ki = actor.knowledgeUnitIndex;
+            bool isRepairRelated = false;
+            if (ki >= 0 && static_cast<std::size_t>(ki) < local.units.size())
+            {
+                const auto & kp = local.units[static_cast<std::size_t>(ki)];
+                if (kp.realHp < UNIT_HP_STEPS || (kp.maxFuel > 0 && kp.fuel < kp.maxFuel))
+                    isRepairRelated = true;
+                if (kp.transportCapacity)
+                {
+                    transportActorSlots.push_back(slot);
+                    for (const std::int32_t cKi : kp.compatiblePassengerKis)
+                    {
+                        if (cKi >= 0 && static_cast<std::size_t>(cKi) < slotByKi.size())
+                        {
+                            const int pSlot = slotByKi[static_cast<std::size_t>(cKi)];
+                            addDirectPeerEdge(slot, pSlot);
+                            if (pSlot >= 0)
+                                transportActorSlots.push_back(pSlot);
+                        }
+                    }
+                }
+            }
+            auto & slotDests = uniqueDests[static_cast<std::size_t>(slot)];
+            for (const auto & cand : actor.candidates)
+            {
+                pushTileAdj(cand.origin, slot);
+                pushTileAdj(cand.destination, slot);
+                if (cand.destination != INVALID_TILE)
+                    slotDests.push_back(cand.destination);
+                if (!isRepairRelated &&
+                    (tileInVec(friendlyRepairSites, cand.origin) ||
+                     tileInVec(friendlyRepairSites, cand.destination)))
+                {
+                    isRepairRelated = true;
+                }
+                if (cand.target != INVALID_TILE)
+                    factorTileSlots.emplace_back(packFactorTile(cand.target), slot);
+                if (cand.stockEndpoint != INVALID_TILE)
+                    factorTileSlots.emplace_back(packFactorTile(cand.stockEndpoint), slot);
+                if (cand.targetUnitId != NO_UNIT)
+                {
+                    const int tSlot = findActorSlotByEngineId(cand.targetUnitId);
+                    if (tSlot >= 0)
+                        addDirectPeerEdge(slot, tSlot);
+                    else
+                        enemyIdSlots.emplace_back(cand.targetUnitId, slot);
+                }
+                if (cand.source.replyFacts != nullptr && cand.source.replyFacts->tile != nullptr)
+                {
+                    for (const auto & sh : cand.source.replyFacts->tile->shooters)
+                    {
+                        if (sh.shooterIndex >= 0)
+                            enemyKiSlots.emplace_back(sh.shooterIndex, slot);
+                    }
+                }
+                for (const auto & dep : cand.dependencies)
+                    addDirectPeerEdge(slot, findActorSlotByEngineId(dep.occupantUnitId));
+                for (const std::int32_t ekId : cand.requiredKilledEnemyIds)
+                    enemyIdSlots.emplace_back(ekId, slot);
+                for (const std::int32_t ekKi : cand.requiredKilledKnowledgeIndices)
+                    enemyKiSlots.emplace_back(ekKi, slot);
+            }
+            if (isRepairRelated)
+                repairActorSlots.push_back(slot);
+            std::ranges::sort(slotDests, {}, packFactorTile);
+            slotDests.erase(std::unique(slotDests.begin(), slotDests.end()), slotDests.end());
+        }
+        std::ranges::sort(factorTileSlots);
+        factorTileSlots.erase(std::unique(factorTileSlots.begin(), factorTileSlots.end()), factorTileSlots.end());
+        std::ranges::sort(enemyIdSlots);
+        enemyIdSlots.erase(std::unique(enemyIdSlots.begin(), enemyIdSlots.end()), enemyIdSlots.end());
+        std::ranges::sort(enemyKiSlots);
+        enemyKiSlots.erase(std::unique(enemyKiSlots.begin(), enemyKiSlots.end()), enemyKiSlots.end());
+        std::ranges::sort(transportActorSlots);
+        transportActorSlots.erase(std::unique(transportActorSlots.begin(), transportActorSlots.end()),
+                                  transportActorSlots.end());
+        std::ranges::sort(repairActorSlots);
+        repairActorSlots.erase(std::unique(repairActorSlots.begin(), repairActorSlots.end()), repairActorSlots.end());
+        for (std::size_t eKi = 0; eKi < local.units.size(); ++eKi)
+        {
+            const auto & ep = local.units[eKi];
+            if (!ep.present || !ep.enemy)
+                continue;
+            EnemyBasinEntry basin;
+            basin.engineUnitId = ep.engineUnitId;
+            basin.enemyKi = static_cast<std::int32_t>(eKi);
+            basin.tile = ep.tile;
+            const auto [eMinR, eMaxR] = evaluator.unitRangePublic(static_cast<int>(eKi));
+            basin.movement = ep.movement;
+            basin.minR = eMinR;
+            basin.maxR = eMaxR;
+            const auto idLo = std::ranges::lower_bound(enemyIdSlots, std::pair{ep.engineUnitId, -1});
+            for (auto it = idLo; it != enemyIdSlots.end() && it->first == ep.engineUnitId; ++it)
+                basin.actorSlots.push_back(it->second);
+            const auto kiLo = std::ranges::lower_bound(enemyKiSlots, std::pair{static_cast<std::int32_t>(eKi), -1});
+            for (auto it = kiLo; it != enemyKiSlots.end() && it->first == static_cast<std::int32_t>(eKi); ++it)
+                basin.actorSlots.push_back(it->second);
+            const int horizon = std::max(1, field.horizonTurns());
+            for (std::size_t s = 0; s < n; ++s)
+            {
+                const int uKi = problem.actors()[s].knowledgeUnitIndex;
+                const TilePoint uOrigin = actorOriginOf(problem.actors()[s]);
+                if (uKi >= 0 && static_cast<std::size_t>(uKi) < local.units.size() &&
+                    local.units[static_cast<std::size_t>(uKi)].hasNativeWeapon &&
+                    ep.tile != INVALID_TILE)
+                {
+                    const auto [uMinR, uMaxR] = evaluator.unitRangePublic(uKi);
+                    const int uHorizonMp = std::max(1, local.units[static_cast<std::size_t>(uKi)].movement) * horizon;
+                    bool reaches = uOrigin != INVALID_TILE &&
+                        turnSteppedRingState(uKi, uOrigin, ep.tile, uMinR, uMaxR) <= uHorizonMp;
+                    if (!reaches)
+                    {
+                        for (const TilePoint dst : uniqueDests[s])
+                        {
+                            if (turnSteppedRingState(uKi, dst, ep.tile, uMinR, uMaxR) <= uHorizonMp)
+                            {
+                                reaches = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (reaches)
+                    {
+                        basin.actorSlots.push_back(static_cast<int>(s));
+                        continue;
+                    }
+                }
+                if (ep.hasNativeWeapon && ep.tile != INVALID_TILE)
+                {
+                    const int enemyHorizonMp = std::max(1, ep.movement) * horizon;
+                    for (const TilePoint dst : uniqueDests[s])
+                    {
+                        if (turnSteppedRingState(static_cast<int>(eKi), ep.tile, dst, eMinR, eMaxR) <= enemyHorizonMp)
+                        {
+                            basin.actorSlots.push_back(static_cast<int>(s));
+                            break;
+                        }
+                    }
+                }
+            }
+            std::ranges::sort(basin.actorSlots);
+            basin.actorSlots.erase(std::unique(basin.actorSlots.begin(), basin.actorSlots.end()), basin.actorSlots.end());
+            if (!basin.actorSlots.empty())
+                enemyBasins.push_back(std::move(basin));
+        }
+        for (auto & peers : directPeerSlots)
+        {
+            std::ranges::sort(peers);
+            peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
+        }
+    }
+
+    void UnifiedSearchContext::markTileAdjDirty(TilePoint t)
+    {
+        if (t == INVALID_TILE)
+            return;
+        auto markCell = [&](TilePoint cell) {
+            const std::uint64_t key = packFactorTile(cell);
+            for (auto it = std::ranges::lower_bound(factorTileSlots, std::pair{key, -1});
+                 it != factorTileSlots.end() && it->first == key; ++it)
+            {
+                dirtyDescentSlots[static_cast<std::size_t>(it->second)] = 1;
+            }
+        };
+        markCell(t);
+        for (const EntryDirection dir : ENTRY_DIRECTIONS)
+        {
+            const StepVector step = entryStep(dir);
+            markCell({t.x + step.dx, t.y + step.dy});
+        }
+    }
+
+    void UnifiedSearchContext::markTransitionDirty(
+        int slot, int prevOpt, int nextOpt,
+        const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore)
+    {
+        if (isGlobalDescentChange(prevScore, nextScore, slot, prevOpt, nextOpt))
+        {
+            markAllSlotsDirty();
+            return;
+        }
+        if (slot < 0 || static_cast<std::size_t>(slot) >= directPeerSlots.size())
+            return;
+        for (const int peer : directPeerSlots[static_cast<std::size_t>(slot)])
+            dirtyDescentSlots[static_cast<std::size_t>(peer)] = 1;
+        const auto & actor = problem.actors()[static_cast<std::size_t>(slot)];
+        const auto & prevC = actor.candidates[static_cast<std::size_t>(prevOpt)];
+        const auto & nextC = actor.candidates[static_cast<std::size_t>(nextOpt)];
+        markTileAdjDirty(prevC.destination);
+        markTileAdjDirty(nextC.destination);
+        markTileAdjDirty(prevC.target);
+        markTileAdjDirty(nextC.target);
+        if (prevC.stockRow != nextC.stockRow || prevC.stockEndpoint != nextC.stockEndpoint ||
+            prevScore.postReplyStock != nextScore.postReplyStock)
+        {
+            for (const int sSlot : stockActorSlots)
+                dirtyDescentSlots[static_cast<std::size_t>(sSlot)] = 1;
+        }
+        if (prevScore.transportValue != nextScore.transportValue ||
+            prevScore.ledger.transportMarginalPhi != nextScore.ledger.transportMarginalPhi)
+        {
+            for (const int tSlot : transportActorSlots)
+                dirtyDescentSlots[static_cast<std::size_t>(tSlot)] = 1;
+        }
+        if (tileInVec(friendlyRepairSites, prevC.origin) ||
+            tileInVec(friendlyRepairSites, prevC.destination) ||
+            tileInVec(friendlyRepairSites, nextC.destination))
+        {
+            for (const int rSlot : repairActorSlots)
+                dirtyDescentSlots[static_cast<std::size_t>(rSlot)] = 1;
+        }
+        for (const auto & eb : enemyBasins)
+        {
+            if (std::ranges::find(eb.actorSlots, slot) != eb.actorSlots.end() ||
+                touchesEnemyBasin(slot, eb, prevC) || touchesEnemyBasin(slot, eb, nextC))
+            {
+                for (const int s : eb.actorSlots)
+                    dirtyDescentSlots[static_cast<std::size_t>(s)] = 1;
+            }
+        }
+    }
+
+    bool UnifiedSearchContext::touchesEnemyBasin(int slot, const EnemyBasinEntry & eb, const MasterCandidate & c) const
+    {
+        if (c.targetUnitId == eb.engineUnitId)
+            return true;
+        if (std::ranges::find(c.requiredKilledEnemyIds, eb.engineUnitId) != c.requiredKilledEnemyIds.end())
+            return true;
+        if (std::ranges::find(c.requiredKilledKnowledgeIndices, eb.enemyKi) != c.requiredKilledKnowledgeIndices.end())
+            return true;
+        if (c.source.replyFacts != nullptr && c.source.replyFacts->tile != nullptr)
+        {
+            for (const auto & sh : c.source.replyFacts->tile->shooters)
+            {
+                if (sh.shooterIndex == eb.enemyKi)
+                    return true;
+            }
+        }
+        const int horizon = std::max(1, field.horizonTurns());
+        if (slot >= 0 && static_cast<std::size_t>(slot) < problem.actors().size() &&
+            eb.tile != INVALID_TILE && c.destination != INVALID_TILE)
+        {
+            const int uKi = problem.actors()[static_cast<std::size_t>(slot)].knowledgeUnitIndex;
+            if (uKi >= 0 && static_cast<std::size_t>(uKi) < local.units.size() &&
+                local.units[static_cast<std::size_t>(uKi)].hasNativeWeapon)
+            {
+                const auto [uMinR, uMaxR] = evaluator.unitRangePublic(uKi);
+                const int uHorizonMp = std::max(1, local.units[static_cast<std::size_t>(uKi)].movement) * horizon;
+                if (turnSteppedRingState(uKi, c.destination, eb.tile, uMinR, uMaxR) <= uHorizonMp)
+                    return true;
+            }
+        }
+        if (eb.enemyKi >= 0 && static_cast<std::size_t>(eb.enemyKi) < local.units.size() &&
+            local.units[static_cast<std::size_t>(eb.enemyKi)].hasNativeWeapon &&
+            eb.tile != INVALID_TILE && c.destination != INVALID_TILE)
+        {
+            return turnSteppedRingState(eb.enemyKi, eb.tile, c.destination, eb.minR, eb.maxR) <=
+                std::max(1, eb.movement) * horizon;
+        }
+        return false;
+    }
+
+    void UnifiedSearchContext::markAllSlotsDirty()
+    {
+        std::fill(dirtyDescentSlots.begin(), dirtyDescentSlots.end(), 1);
+    }
+
+    bool UnifiedSearchContext::anyDirtyDescentSlot() const
+    {
+        return std::ranges::any_of(dirtyDescentSlots, [](std::uint8_t d) { return d != 0; });
+    }
+
+    bool UnifiedSearchContext::hasGlobalScoreShift(
+        const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore)
+    {
+        return prevScore.worstHqRank != nextScore.worstHqRank ||
+               prevScore.bindingPolicy != nextScore.bindingPolicy ||
+               prevScore.bindingTargetUnit != nextScore.bindingTargetUnit ||
+               prevScore.ownServiceSpend != nextScore.ownServiceSpend ||
+               prevScore.affordableBuildSlots != nextScore.affordableBuildSlots ||
+               prevScore.factoryValue != nextScore.factoryValue ||
+               prevScore.ownFactoryValue != nextScore.ownFactoryValue ||
+               prevScore.ownCaptureRisk != nextScore.ownCaptureRisk ||
+               prevScore.ledger.breakableTerrainPhi != nextScore.ledger.breakableTerrainPhi;
+    }
+
+    bool UnifiedSearchContext::isGlobalDescentChange(
+        const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
+        int slot, int prevOpt, int nextOpt) const
+    {
+        if (hasGlobalScoreShift(prevScore, nextScore))
+            return true;
+        if (slot < 0 || static_cast<std::size_t>(slot) >= problem.actors().size())
+            return true;
+        const auto & actor = problem.actors()[static_cast<std::size_t>(slot)];
+        auto validOpt = [&](int opt) {
+            return opt >= 0 && static_cast<std::size_t>(opt) < actor.candidates.size();
+        };
+        if (!validOpt(prevOpt) || !validOpt(nextOpt))
+            return true;
+        const auto & prevC = actor.candidates[static_cast<std::size_t>(prevOpt)];
+        const auto & nextC = actor.candidates[static_cast<std::size_t>(nextOpt)];
+        return prevC.capture != nextC.capture ||
+               isTerrainTargetId(prevC.targetUnitId) ||
+               isTerrainTargetId(nextC.targetUnitId) ||
+               isFriendlyFactoryTile(prevC.destination) ||
+               isFriendlyFactoryTile(nextC.destination);
+    }
+
+    void UnifiedSearchContext::syncDirtyDescentFromExternal()
+    {
+        if (disableDirtyDescent || !hasLastDescentState ||
+            lastDescentTeam.size() != out.bestTeam.size() ||
+            out.bestFireOrders != lastDescentFireOrders ||
+            hasGlobalScoreShift(lastDescentScore, out.bestScore))
+        {
+            markAllSlotsDirty();
+            return;
+        }
+        for (std::size_t s = 0; s < out.bestTeam.size(); ++s)
+        {
+            if (out.bestTeam[s] == lastDescentTeam[s])
+                continue;
+            const int slot = static_cast<int>(s);
+            dirtyDescentSlots[s] = 1;
+            markTransitionDirty(slot, lastDescentTeam[s], out.bestTeam[s], lastDescentScore, out.bestScore);
+        }
+    }
+
     void UnifiedSearchContext::refreshThreatCache()
     {
         if (cachedThreatVersion == econEvalVersion)
@@ -3044,7 +3428,8 @@ namespace Coordinator
         UnifiedBuildSlotsFn buildSlotsFn,
         UnifiedAllowedFn allowedByPrior,
         const UnifiedProductionModel * productionModel,
-        UnifiedHqRankWorkerFactory hqRankWorkerFactory)
+        UnifiedHqRankWorkerFactory hqRankWorkerFactory,
+        bool disableDirtyDescent)
     {
         UnifiedTeamSearchResult out;
         UnifiedTeamEvaluator evaluator(
@@ -3058,7 +3443,7 @@ namespace Coordinator
         UnifiedSearchContext ctx(
             problem, knowledge, field, properties, local, actingBoard,
             startingTeam, stockProposed, replayTariff, work, evaluator,
-            std::move(allowedByPrior), out);
+            std::move(allowedByPrior), out, disableDirtyDescent);
 
         QFile profile(qEnvironmentVariable("COW_UNIFIED_SEARCH_PROFILE"));
         const auto reportProfileError = [&] {

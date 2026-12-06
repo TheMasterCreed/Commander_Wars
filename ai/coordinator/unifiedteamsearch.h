@@ -112,5 +112,6 @@ namespace Coordinator
         UnifiedBuildSlotsFn buildSlotsFn,
         UnifiedAllowedFn allowedByPrior,
         const UnifiedProductionModel * productionModel = nullptr,
-        UnifiedHqRankWorkerFactory hqRankWorkerFactory = {});
+        UnifiedHqRankWorkerFactory hqRankWorkerFactory = {},
+        bool disableDirtyDescent = false);
 }
