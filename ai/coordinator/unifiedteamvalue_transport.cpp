@@ -611,6 +611,8 @@ namespace Coordinator
             const UnifiedTeamEvaluator & self, const ReplyPassEvaluation & eval,
             const UnifiedTeamEvaluator::PostReplyBoardState & state, std::size_t ki)
         {
+            if (ki < state.usedInF1.size() && state.usedInF1[ki] != 0)
+                return true;
             if (self.m_local.units[ki].enemy)
                 return (state.firedInE0[ki] != 0 && state.isDeterredShooter[ki] == 0);
             if (state.actorSlotForKi[ki] == NO_UNIT)
@@ -2856,14 +2858,12 @@ namespace Coordinator
     std::optional<MilliFunds> UnifiedTeamEvaluator::computeTransportContinuationValue(
         const ReplyPassEvaluation & eval,
         std::span<const int> vacateKills,
-        std::span<const int> deterredShooters) const
+        std::span<const int> deterredShooters,
+        const PostReplyBoardState * stateOverride) const
     {
         if (!m_static || m_static->friendlyTransports.empty())
             return 0;
-        const PostReplyBoardState state =
-            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
-            ? m_fast->postReplyState
-            : buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+        const PostReplyBoardState state = resolvePostReplyState(eval, vacateKills, deterredShooters, stateOverride);
 
         const int horizon = m_static->ferryHorizon > 0 ? m_static->ferryHorizon : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
         std::vector<UnloadDropRecord> unloadDrops;

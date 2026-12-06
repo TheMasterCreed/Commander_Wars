@@ -765,6 +765,7 @@ namespace Coordinator
                 .captures = action.captures(),
                 .stepsLost = action.stepsLost(),
                 .destroyed = action.destroyed(),
+                .delayed = action.delayed(),
             });
         }
         return actions;
@@ -1272,13 +1273,17 @@ namespace Coordinator
         const std::size_t nodeCount = nodeSlots.size();
         result.weight.assign(nodeCount, 0);
         result.ownedTurn.assign(nodeCount, NO_CAPTURE_TURNS);
-        const auto approachOf = [&result, &nodeSlots, nodeCount](const PropertyStockField::ArrivalVectors & arrivals)
+        const auto approachOf = [&result, &nodeSlots, nodeCount, pMover](const PropertyStockField::ArrivalVectors & arrivals)
         {
+            const std::int32_t delay = (pMover != nullptr && pMover->delayed) ? 1 : 0;
             result.approach.resize(nodeCount);
             for (std::size_t node = 0; node < nodeCount; ++node)
             {
                 const std::size_t slot = static_cast<std::size_t>(nodeSlots[node]);
-                result.approach[node] = {arrivals.activations[slot], arrivals.spent[slot]};
+                const std::int32_t act = arrivals.activations[slot];
+                const std::int32_t delayedAct =
+                    (delay > 0 && act >= 0 && act < UNREACHABLE) ? (act + delay) : act;
+                result.approach[node] = {delayedAct, arrivals.spent[slot]};
             }
         };
         const std::int32_t horizon = field.m_horizonTurns;
@@ -1693,6 +1698,7 @@ namespace Coordinator
                 .captures = act.captures(),
                 .stepsLost = act.stepsLost(),
                 .destroyed = act.destroyed(),
+                .delayed = act.delayed(),
             };
             const std::size_t classesBefore = m_classTables.size();
             const std::int32_t classIndex = JointPlanStockValuer::actionClassIndexFor(

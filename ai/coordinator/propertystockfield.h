@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <span>
 #include <unordered_map>
@@ -62,6 +63,7 @@ namespace Coordinator
         ActorSurvival survival{ActorSurvival::Alive};
         std::int32_t stepsLost{0};
         bool destroyed{false};
+        bool delayed{false};
 
         std::int32_t effectiveCaptureRate(std::int32_t originalRate) const
         {
@@ -82,13 +84,20 @@ namespace Coordinator
         bool captures{false};
         std::int32_t stepsLost{0};
         bool destroyed{false};
+        bool delayed{false};
     };
+
+    inline constexpr std::int32_t UNREACHABLE_ARRIVAL_ACTIVATIONS = std::numeric_limits<std::int32_t>::max();
 
     inline ArrivalFacts planRowArrival(const PropertyStockActor & mover, std::int32_t originalRate,
                                        const TilePoint & columnTile, std::int32_t arrivalActivations)
     {
+        const std::int32_t effectiveActivations =
+            (mover.delayed && arrivalActivations >= 0 && arrivalActivations < UNREACHABLE_ARRIVAL_ACTIVATIONS)
+                ? (arrivalActivations + 1)
+                : arrivalActivations;
         return ArrivalFacts{
-            .arrivalActivations = arrivalActivations,
+            .arrivalActivations = effectiveActivations,
             .carriedPoints = columnTile == mover.tile ? mover.carriedCapturePoints : 0,
             .ratePerTurn = mover.effectiveCaptureRate(originalRate),
         };
@@ -105,6 +114,7 @@ namespace Coordinator
             .survival = action.destroyed ? ActorSurvival::Destroyed : ActorSurvival::Alive,
             .stepsLost = action.stepsLost,
             .destroyed = action.destroyed,
+            .delayed = action.delayed,
         };
     }
 

@@ -956,18 +956,20 @@ namespace Coordinator
             profile.next(Profile::Phase::Forward);
             const auto state = self.buildPostReplyBoardState(eval, vacateKills, deterredShooters);
             const F1RetaliationResult * fwdF1 = deterredShooters.empty() ? &f1Res : nullptr;
-            // Compute forward combat first so m_fast->overmatch reflects the current outcome for stock/risk/transport.
-            const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false);
+            // Compute forward combat first so m_fast->overmatch and post-F1 state stay consistent downstream.
+            F1ForwardOutcome f1FwdOut;
+            const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false, &f1FwdOut);
+            const auto postF1State = self.reconcilePostF1BoardState(state, fwdF1, f1FwdOut);
 
             profile.next(Profile::Phase::Stock);
             self.m_strategicTravelBudgetExhausted = false;
-            const MilliFunds postStock = self.cachedPostReplyStock(eval, vacateKills, deterredShooters);
+            const MilliFunds postStock = self.cachedPostReplyStock(eval, vacateKills, deterredShooters, &postF1State);
             if (self.m_strategicTravelBudgetExhausted)
                 return {};
             profile.next(Profile::Phase::StrategicRisk);
             MilliFunds enemyDenialTelemetry = 0;
             const auto [hqSafe, enemyStratRisk] = self.computeEnemyStrategicPropertyRisk(
-                eval, state, vacateKills, &enemyDenialTelemetry);
+                eval, postF1State, vacateKills, &enemyDenialTelemetry);
             if (self.m_strategicTravelBudgetExhausted)
                 return {};
             profile.next(Profile::Phase::Headquarters);
@@ -993,17 +995,17 @@ namespace Coordinator
                 return {};
             const MilliFunds openSites = *ourOpenSites - *enemyOpenSites;
             profile.next(Profile::Phase::Repair);
-            const MilliFunds repFuel = self.computeSideRepairAndFuelValue(eval, state, false) -
-                self.computeSideRepairAndFuelValue(eval, state, true);
+            const MilliFunds repFuel = self.computeSideRepairAndFuelValue(eval, postF1State, false) -
+                self.computeSideRepairAndFuelValue(eval, postF1State, true);
             profile.next(Profile::Phase::Transport);
-            const auto transportVal = self.computeTransportContinuationValue(eval, vacateKills, deterredShooters);
+            const auto transportVal = self.computeTransportContinuationValue(eval, vacateKills, deterredShooters, &postF1State);
             if (!transportVal)
                 return {};
             profile.next(Profile::Phase::Breakable);
             const MilliFunds breakableVal = self.computeBreakableTerrainValue(eval);
             profile.next(Profile::Phase::Stealth);
-            const MilliFunds stealthVal = self.computeSideStealthUncertainty(eval, state, false) -
-                self.computeSideStealthUncertainty(eval, state, true);
+            const MilliFunds stealthVal = self.computeSideStealthUncertainty(eval, postF1State, false) -
+                self.computeSideStealthUncertainty(eval, postF1State, true);
             profile.finish();
             if (self.m_workerNeedsMainThread)
                 return UnifiedTeamScore{};

@@ -26,7 +26,7 @@ namespace Coordinator
 
         static constexpr std::optional<CanonicalPlanActionKey> checkedFromAction(
             std::int32_t row, std::int32_t x, std::int32_t y, bool captures,
-            std::int32_t stepsLost, bool destroyed)
+            std::int32_t stepsLost, bool destroyed, bool delayed = false)
         {
             if (stepsLost < 0 || stepsLost > MAX_STEPS_LOST)
             {
@@ -35,6 +35,7 @@ namespace Coordinator
             auto key = fromAction(row, x, y, captures);
             key.m_limbs[1] |= static_cast<std::uint64_t>(stepsLost) << STEPS_LOST_SHIFT;
             key.m_limbs[1] |= static_cast<std::uint64_t>(destroyed) << DESTROYED_SHIFT;
+            key.m_limbs[1] |= static_cast<std::uint64_t>(delayed) << DELAYED_SHIFT;
             return key;
         }
 
@@ -46,6 +47,11 @@ namespace Coordinator
         constexpr bool destroyed() const
         {
             return ((m_limbs[1] >> DESTROYED_SHIFT) & 1ULL) != 0;
+        }
+
+        constexpr bool delayed() const
+        {
+            return ((m_limbs[1] >> DELAYED_SHIFT) & 1ULL) != 0;
         }
 
         static constexpr CanonicalPlanActionKey fromAction(std::int32_t row, std::int32_t x, std::int32_t y,
@@ -95,13 +101,14 @@ namespace Coordinator
         friend constexpr std::strong_ordering operator<=>(const CanonicalPlanActionKey & lhs,
                                                            const CanonicalPlanActionKey & rhs)
         {
-            return std::tuple{lhs.row(), lhs.x(), lhs.y(), lhs.captures(), lhs.stepsLost(), lhs.destroyed()} <=>
-                   std::tuple{rhs.row(), rhs.x(), rhs.y(), rhs.captures(), rhs.stepsLost(), rhs.destroyed()};
+            return std::tuple{lhs.row(), lhs.x(), lhs.y(), lhs.captures(), lhs.stepsLost(), lhs.destroyed(), lhs.delayed()} <=>
+                   std::tuple{rhs.row(), rhs.x(), rhs.y(), rhs.captures(), rhs.stepsLost(), rhs.destroyed(), rhs.delayed()};
         }
 
     private:
         static constexpr std::int32_t STEPS_LOST_SHIFT = 33;
         static constexpr std::int32_t DESTROYED_SHIFT = 37;
+        static constexpr std::int32_t DELAYED_SHIFT = 38;
         static constexpr std::uint64_t STEPS_LOST_MASK = 15;
 
         constexpr CanonicalPlanActionKey(std::uint64_t first, std::uint64_t second)

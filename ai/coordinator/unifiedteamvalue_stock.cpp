@@ -1266,9 +1266,10 @@ namespace Coordinator
                     ? self.m_knowledge.units()[ki].captureRate : origHp;
                 const int effRate = std::max(1, replyCaptureRate(
                     origRate, std::max(0, origHp - ceilHpSteps(hp)), false, origHp));
+                const int f1Delay = (ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 1 : 0;
                 if (uPos == pt && ki < self.m_knowledge.units().size() && self.m_knowledge.units()[ki].capturePoints > 0)
                 {
-                    const int remT = roundUpCapTurns(std::max(0, capPts - self.m_knowledge.units()[ki].capturePoints), effRate);
+                    const int remT = f1Delay + roundUpCapTurns(std::max(0, capPts - self.m_knowledge.units()[ki].capturePoints), effRate);
                     bestFin = std::min(bestFin, remT);
                 }
                 else
@@ -1277,7 +1278,7 @@ namespace Coordinator
                     if (mt < UNIFIED_UNREACHABLE_COST)
                     {
                         const int capT = roundUpCapTurns(capPts, effRate);
-                        bestFin = std::min(bestFin, std::max(1, mt) + capT - 1);
+                        bestFin = std::min(bestFin, f1Delay + std::max(1, mt) + capT - 1);
                     }
                 }
             }
@@ -1346,7 +1347,8 @@ namespace Coordinator
                     const int distT = self.unitTurnSteppedTurns(static_cast<int>(ki), uPos, pd.tile, std::max(1, up.movement), false);
                     if (distT >= UNIFIED_UNREACHABLE_COST)
                         continue;
-                    const int effT = std::max(pd.readyTurn, distT);
+                    const int f1Delay = (ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 1 : 0;
+                    const int effT = std::max(pd.readyTurn, distT + f1Delay);
                     if (effT < bestMetric)
                         bestMetric = effT;
                 }
@@ -1966,7 +1968,8 @@ namespace Coordinator
         const ReplyPassEvaluation & eval,
         std::span<const int> vacateKills,
         std::span<const int> deterredShooters,
-        std::vector<std::uint8_t> * unstartedPokedStepsOut) const
+        std::vector<std::uint8_t> * unstartedPokedStepsOut,
+        const PostReplyBoardState * stateOverride) const
     {
         if (!m_stockContext.valid() || m_stockContext.nodeCount() == 0)
             return {};
@@ -1977,10 +1980,7 @@ namespace Coordinator
         if (m_local.width <= 0 || m_local.height <= 0 || !m_static)
             return blocked;
 
-        const PostReplyBoardState state =
-            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
-            ? m_fast->postReplyState
-            : buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+        const PostReplyBoardState state = resolvePostReplyState(eval, vacateKills, deterredShooters, stateOverride);
 
         const int capPts = m_stockField.capturePointsToCapture() > 0
             ? m_stockField.capturePointsToCapture() : DEFAULT_CAP_PTS;
@@ -2062,7 +2062,8 @@ namespace Coordinator
                     }
                 }
                 // Include units finishing capture within 1 turn so they still cover other unstarted nodes afterwards.
-                if ((!cand.capture.has_value() || cand.capture->turnsUntilOwned <= 1) &&
+                const bool usedF1 = ki < state.usedInF1.size() && state.usedInF1[ki] != 0;
+                if (!usedF1 && (!cand.capture.has_value() || cand.capture->turnsUntilOwned <= 1) &&
                     unitHasNativeWeapon(static_cast<int>(ki)) && u.replacementCost > 0)
                 {
                     const auto [minR, maxR] = unitAttackRange(static_cast<int>(ki));
@@ -2080,6 +2081,7 @@ namespace Coordinator
                 const int origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
                 const int origRate = known.captureRate > 0 ? known.captureRate : origHp;
                 const bool onActiveProp = known.capturePoints > 0 && findNodeAt(pos) >= 0;
+                const bool usedF1 = ki < state.usedInF1.size() && state.usedInF1[ki] != 0;
                 if (onActiveProp)
                 {
                     const std::int32_t node = findNodeAt(pos);
@@ -2089,7 +2091,7 @@ namespace Coordinator
                             static_cast<int>(ki), known.capturePoints, hp, ceilHpSteps(hp), origRate, origHp};
                     }
                 }
-                else if (unitHasNativeWeapon(static_cast<int>(ki)) && u.replacementCost > 0)
+                else if (!usedF1 && unitHasNativeWeapon(static_cast<int>(ki)) && u.replacementCost > 0)
                 {
                     const auto [minR, maxR] = unitAttackRange(static_cast<int>(ki));
                     coverUnits.push_back({static_cast<int>(ki), pos, hp, 0, minR, maxR,
@@ -2101,9 +2103,10 @@ namespace Coordinator
                 const auto & known = m_knowledge.units()[ki];
                 const int origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
                 const int origRate = known.captureRate > 0 ? known.captureRate : origHp;
+                const int f1Busy = (ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 1 : 0;
                 survivingCappers.push_back({
                     static_cast<int>(ki), static_cast<int>(ki), pos, hp, ceilHpSteps(hp),
-                    u.movement, pawnTravelGrid(u), 0, origRate, origHp, 0, false, false});
+                    u.movement, pawnTravelGrid(u), 0, origRate, origHp, f1Busy, false, false});
             }
         }
 
@@ -2232,7 +2235,8 @@ namespace Coordinator
                 int bestCapKi = NO_UNIT;
                 for (const auto & sc : survivingCappers)
                 {
-                    const int arrT = unitTurnSteppedTurns(sc.ki, sc.pos, tile, sc.move, false);
+                    const int rawMt = unitTurnSteppedTurns(sc.ki, sc.pos, tile, sc.move, false);
+                    const int arrT = rawMt < UNIFIED_UNREACHABLE_COST ? (rawMt + sc.busyTurns) : UNIFIED_UNREACHABLE_COST;
                     if (arrT < minArrive)
                     {
                         minArrive = arrT;
@@ -2437,7 +2441,8 @@ namespace Coordinator
     MilliFunds UnifiedTeamEvaluator::cachedPostReplyStock(
         const ReplyPassEvaluation & eval,
         std::span<const int> vacateKills,
-        std::span<const int> deterredShooters)
+        std::span<const int> deterredShooters,
+        const PostReplyBoardState * stateOverride)
     {
         if (!m_static)
         {
@@ -2446,10 +2451,7 @@ namespace Coordinator
             m_lastStockWitnessTurnByNode.clear();
             return 0;
         }
-        const PostReplyBoardState state =
-            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
-            ? m_fast->postReplyState
-            : buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+        const PostReplyBoardState state = resolvePostReplyState(eval, vacateKills, deterredShooters, stateOverride);
 
         if (!m_stockContext.valid() || m_stockContext.nodeCount() == 0)
         {
@@ -2459,7 +2461,7 @@ namespace Coordinator
             const std::int32_t hDelay = m_stockField.horizonTurns() > 0
                 ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
             MilliFunds noCtxVal = computeStrategicCaptureBonus(
-                eval, {}, nullptr, vacateKills, deterredShooters, {}, {}, &matchedStratTurns);
+                eval, {}, nullptr, vacateKills, deterredShooters, {}, {}, &matchedStratTurns, {}, {}, &state);
             m_lastStockStratTurnByTile = std::move(matchedStratTurns);
             for (const auto & actor : eval.actors)
             {
@@ -2480,7 +2482,7 @@ namespace Coordinator
 
         std::vector<std::uint8_t> unstartedPokedSteps;
         const std::vector<std::uint8_t> blocked =
-            computeBlockedStockNodes(eval, vacateKills, deterredShooters, &unstartedPokedSteps);
+            computeBlockedStockNodes(eval, vacateKills, deterredShooters, &unstartedPokedSteps, &state);
 
         ContinuationKey key = eval.afterReply;
         for (const auto & actor : eval.actors)
@@ -2553,6 +2555,82 @@ namespace Coordinator
                             row, act.x(), act.y(), false, act.stepsLost(), true);
                         upd.has_value())
                         act = *upd;
+                }
+            }
+        }
+        if (stateOverride != nullptr)
+        {
+            for (const auto & actor : eval.actors)
+            {
+                if (actor.stockRow == NO_STOCK_ROW)
+                    continue;
+                const auto & member = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                const int ki = member.knowledgeUnitIndex;
+                if (ki < 0 || static_cast<std::size_t>(ki) >= m_unitCount)
+                    continue;
+                const std::size_t u = static_cast<std::size_t>(ki);
+                const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                if (isTransportLoadBundle(cand.source.bundle))
+                    continue;
+                const bool aliveF1 = state.aliveAfterReply[u] != 0 && state.hpAfterReply[u] > 0.0;
+                const bool finishedF1CapBeforeE1 = cand.capture.has_value() && cand.capture->turnsUntilOwned == 1 &&
+                    u < state.diedInF1Counter.size() && state.diedInF1Counter[u] == 0;
+                const bool deadF1 = !aliveF1 && !finishedF1CapBeforeE1;
+                const bool f1Used = u < state.usedInF1.size() && state.usedInF1[u] != 0;
+                const TilePoint postPos = aliveF1 ? state.posAfterReply[u] : INVALID_TILE;
+                const double preHp = u < state.preF1HpAfterReply.size() ? state.preF1HpAfterReply[u] : state.hpAfterReply[u];
+                const int f1Steps = aliveF1
+                    ? std::clamp(actor.dayStartSteps - ceilHpSteps(state.hpAfterReply[u]), 0, CanonicalPlanActionKey::MAX_STEPS_LOST)
+                    : actor.dayStartSteps;
+                const bool finishedTurn0Cap =
+                    cand.capture.has_value() && cand.capture->turnsUntilOwned == 0 && !deadF1;
+                for (CanonicalPlanActionKey & act : key)
+                {
+                    if (act.row() != actor.stockRow || act.destroyed())
+                        continue;
+                    const bool keepCompletedTurn0Cap = finishedTurn0Cap && act.captures();
+                    const int nx = (keepCompletedTurn0Cap || postPos == INVALID_TILE) ? act.x() : postPos.x;
+                    const int ny = (keepCompletedTurn0Cap || postPos == INVALID_TILE) ? act.y() : postPos.y;
+                    const bool posChanged = (nx != act.x() || ny != act.y());
+                    const bool hpChanged = state.hpAfterReply[u] < preHp;
+                    if (!deadF1 && !hpChanged && !f1Used && !posChanged)
+                        continue;
+                    const int newLost = std::max(act.stepsLost(), f1Steps);
+                    const bool nextCaptures = keepCompletedTurn0Cap || (act.captures() && !deadF1 && !f1Used);
+                    if (const auto upd = CanonicalPlanActionKey::checkedFromAction(
+                            actor.stockRow, nx, ny, nextCaptures, newLost, deadF1, f1Used);
+                        upd.has_value())
+                        act = *upd;
+                }
+            }
+            for (std::size_t u = 0; u < m_unitCount; ++u)
+            {
+                if (state.actorSlotForKi[u] != NO_UNIT || m_local.units[u].enemy)
+                    continue;
+                const std::int32_t row = m_stockField.ourRowOf(static_cast<std::int32_t>(u));
+                if (row == NO_STOCK_ROW)
+                    continue;
+                const bool f1Used = u < state.usedInF1.size() && state.usedInF1[u] != 0;
+                const bool diedF1 = u < state.diedInF1Counter.size() && state.diedInF1Counter[u] != 0;
+                const double preHp = u < state.preF1HpAfterReply.size() ? state.preF1HpAfterReply[u] : state.hpAfterReply[u];
+                if (!f1Used && !diedF1 && state.hpAfterReply[u] >= preHp)
+                    continue;
+                const auto & known = m_knowledge.units()[u];
+                const int origSteps = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
+                const bool deadF1 = state.aliveAfterReply[u] == 0 || state.hpAfterReply[u] <= 0.0;
+                const int lost = deadF1
+                    ? std::clamp(origSteps, 0, CanonicalPlanActionKey::MAX_STEPS_LOST)
+                    : std::clamp(origSteps - ceilHpSteps(state.hpAfterReply[u]), 0, CanonicalPlanActionKey::MAX_STEPS_LOST);
+                const TilePoint p = state.posAfterReply[u] != INVALID_TILE ? state.posAfterReply[u] : m_local.units[u].tile;
+                const auto found = std::ranges::find_if(key, [row](const CanonicalPlanActionKey & k) { return k.row() == row; });
+                if (const auto nonActKey = CanonicalPlanActionKey::checkedFromAction(
+                        row, p.x, p.y, false, lost, deadF1, f1Used);
+                    nonActKey.has_value())
+                {
+                    if (found != key.end())
+                        *found = *nonActKey;
+                    else
+                        key.push_back(*nonActKey);
                 }
             }
         }
@@ -2680,7 +2758,7 @@ namespace Coordinator
 
         const MilliFunds strategicBonus = computeStrategicCaptureBonus(
             eval, blocked, nullptr, vacateKills, deterredShooters,
-            witTurns, witRows, &matchedStratTurns, witRowSteps, unstartedPokedSteps);
+            witTurns, witRows, &matchedStratTurns, witRowSteps, unstartedPokedSteps, &state);
         m_lastStockStratTurnByTile = matchedStratTurns;
         if (!matchedStratTurns.empty() && !m_lastStockWitnessTurnByNode.empty())
         {
@@ -2758,7 +2836,8 @@ namespace Coordinator
         std::span<const std::int32_t> cachedWitnessRowByNode,
         std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut,
         std::span<const SequentialRowWitness> cachedWitnessRows,
-        std::span<const std::uint8_t> unstartedPokedSteps) const
+        std::span<const std::uint8_t> unstartedPokedSteps,
+        const PostReplyBoardState * stateOverride) const
     {
         (void)floor;
         (void)cachedWitnessRows;
@@ -2771,10 +2850,7 @@ namespace Coordinator
             ? m_stockField.capturePointsToCapture() : DEFAULT_CAP_PTS;
         const int baseHorizon = m_stockField.horizonTurns() > 0
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-        const PostReplyBoardState state =
-            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
-            ? m_fast->postReplyState
-            : buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+        const PostReplyBoardState state = resolvePostReplyState(eval, vacateKills, deterredShooters, stateOverride);
 
         const auto enemyDefs = StockHelper::buildSideDefenders(*this, state, true);
         const auto friendlyDefs = StockHelper::buildSideDefenders(*this, state, false);
@@ -2859,6 +2935,8 @@ namespace Coordinator
             {
                 activeTile = state.posAfterReply[ki];
             }
+            if (activeTile == INVALID_TILE && ki < state.usedInF1.size() && state.usedInF1[ki] != 0)
+                baseDelay = std::max(baseDelay, 1);
             friendlyCappers.push_back({
                 static_cast<int>(ki), row, state.posAfterReply[ki], activeTile, fp.movement,
                 pawnTravelGrid(fp), state.hpAfterReply[ki], steps, origRate, origHp, carried,
@@ -3432,11 +3510,13 @@ namespace Coordinator
                 const int origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
                 const int origRate = known.captureRate > 0 ? known.captureRate : origHp;
                 const int effRate = std::max(1, replyCaptureRate(origRate, std::max(0, origHp - steps), false, origHp));
+                const int eF1Busy = (e < state.usedInF1.size() && state.usedInF1[e] != 0) ? 1 : 0;
+                const int eBaseDelay = (known.capturePoints <= 0 && eF1Busy != 0) ? 1 : 0;
                 enemyCappers.push_back({
                     static_cast<int>(e), NO_STOCK_ROW, state.posAfterReply[e],
                     known.capturePoints > 0 ? state.posAfterReply[e] : INVALID_TILE,
                     ep.movement, pawnTravelGrid(ep), state.hpAfterReply[e], steps, origRate, origHp,
-                    known.capturePoints, roundUpCapTurns(capPts, effRate), 0, UNIFIED_UNREACHABLE_COST, false});
+                    known.capturePoints, roundUpCapTurns(capPts, effRate), eBaseDelay, UNIFIED_UNREACHABLE_COST, false});
             }
             else if (ep.transportCapacity && !ep.loadedCargoKis.empty())
             {
@@ -3472,7 +3552,13 @@ namespace Coordinator
                     continue;
                 const auto & known = m_knowledge.units()[e];
                 const double baseHpE = ep.realHp >= 0.0 ? ep.realHp : static_cast<double>(std::max(1, known.hpRounded));
-                const double postHpE = (state.aliveAfterReply[e] != 0) ? state.hpAfterReply[e] : 0.0;
+                const bool preAlive = e < state.preF1AliveAfterReply.size()
+                    ? (state.preF1AliveAfterReply[e] != 0)
+                    : (state.aliveAfterReply[e] != 0);
+                const double preHp = e < state.preF1HpAfterReply.size()
+                    ? state.preF1HpAfterReply[e]
+                    : state.hpAfterReply[e];
+                const double postHpE = preAlive ? preHp : 0.0;
                 if (postHpE >= baseHpE)
                     continue;
                 const int origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
@@ -3778,9 +3864,13 @@ namespace Coordinator
                 hpStartReal = pawn.realHp;
             else if (ki < m_knowledge.units().size())
                 hpStartReal = static_cast<double>(m_knowledge.units()[ki].hpRounded);
-            const double clampedAfter = state.aliveAfterReply[ki] == 0
-                ? 0.0
-                : std::max(0.0, state.hpAfterReply[ki]);
+            const bool preAlive = ki < state.preF1AliveAfterReply.size()
+                ? (state.preF1AliveAfterReply[ki] != 0)
+                : (state.aliveAfterReply[ki] != 0);
+            const double preHp = ki < state.preF1HpAfterReply.size()
+                ? state.preF1HpAfterReply[ki]
+                : state.hpAfterReply[ki];
+            const double clampedAfter = !preAlive ? 0.0 : std::max(0.0, preHp);
             if (pawn.tile != INVALID_TILE && clampedAfter < hpStartReal)
             {
                 const int deployTurns = deployTurnsFromFactories(static_cast<int>(ki), pawn.tile, horizon);
@@ -3874,7 +3964,7 @@ namespace Coordinator
             TilePoint bestPadTile = INVALID_TILE;
             queryPadBestTurns(static_cast<int>(ki), dest, std::max(1, pawn.movement), onHealPad, turnsToRepair, chosenSteps, unusedReq, bestPadTile, false);
             if (!onHealPad && turnsToRepair < UNIFIED_UNREACHABLE_COST)
-                turnsToRepair += 1;
+                turnsToRepair += (ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 2 : 1;
             for (const auto & pad : capturingPads)
             {
                 const bool ok = m_local.canRepairOnTerrain ? m_local.canRepairOnTerrain(static_cast<int>(ki), pad.tile)

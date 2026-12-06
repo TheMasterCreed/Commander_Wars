@@ -2023,7 +2023,6 @@ namespace Coordinator
         st.hpAfterReply.assign(m_unitCount, 0.0);
         st.posAfterOwn.assign(m_unitCount, INVALID_TILE);
         st.posAfterReply.assign(m_unitCount, INVALID_TILE);
-        constexpr double UNSET_REAL_HP = -1.0;
         st.isLoadBundled.assign(m_unitCount, 0);
         st.isVacateKilled.assign(m_unitCount, 0);
         st.isDeterredShooter.assign(m_unitCount, 0);
@@ -2035,6 +2034,8 @@ namespace Coordinator
         st.ownTargetShotCount.assign(m_unitCount, 0);
         st.ownTargetSingleShooter.assign(m_unitCount, NO_UNIT);
         st.ownTargetFirstRealBefore.assign(m_unitCount, UNSET_REAL_HP);
+        st.usedInF1.assign(m_unitCount, 0);
+        st.diedInF1Counter.assign(m_unitCount, 0);
 
         for (const int vk : vacateKills)
         {
@@ -2255,6 +2256,112 @@ namespace Coordinator
             }
             st.aliveAfterOwn[u] = (st.hpAfterOwn[u] > 0.0 && st.posAfterOwn[u] != INVALID_TILE) ? 1 : 0;
             st.aliveAfterReply[u] = (st.hpAfterReply[u] > 0.0 && st.posAfterReply[u] != INVALID_TILE) ? 1 : 0;
+        }
+        st.preF1AliveAfterReply = st.aliveAfterReply;
+        st.preF1HpAfterReply = st.hpAfterReply;
+        return st;
+    }
+
+    UnifiedTeamEvaluator::PostReplyBoardState UnifiedTeamEvaluator::resolvePostReplyState(
+        const ReplyPassEvaluation & eval,
+        std::span<const int> vacateKills,
+        std::span<const int> deterredShooters,
+        const PostReplyBoardState * stateOverride) const
+    {
+        if (stateOverride != nullptr)
+            return *stateOverride;
+        if (m_fast && m_fast->postReplyState.sourceEval == &eval &&
+            vacateKills.empty() && deterredShooters.empty())
+            return m_fast->postReplyState;
+        return buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+    }
+
+    UnifiedTeamEvaluator::PostReplyBoardState UnifiedTeamEvaluator::reconcilePostF1BoardState(
+        const PostReplyBoardState & baseState,
+        const F1RetaliationResult * f1Res,
+        const F1ForwardOutcome & f1Fwd) const
+    {
+        PostReplyBoardState st = baseState;
+        st.preF1AliveAfterReply = baseState.aliveAfterReply;
+        st.preF1HpAfterReply = baseState.hpAfterReply;
+        if (st.usedInF1.size() != m_unitCount)
+            st.usedInF1.assign(m_unitCount, 0);
+        if (st.diedInF1Counter.size() != m_unitCount)
+            st.diedInF1Counter.assign(m_unitCount, 0);
+
+        if (f1Res != nullptr)
+        {
+            for (const int uKi : f1Res->usedFriendlies)
+            {
+                if (uKi >= 0 && static_cast<std::size_t>(uKi) < m_unitCount)
+                    st.usedInF1[static_cast<std::size_t>(uKi)] = 1;
+            }
+            for (const auto & [uKi, nPos] : f1Res->friendlyNextPos)
+            {
+                if (uKi >= 0 && static_cast<std::size_t>(uKi) < m_unitCount && nPos != INVALID_TILE)
+                    st.posAfterReply[static_cast<std::size_t>(uKi)] = nPos;
+            }
+            for (const auto & [uKi, hp] : f1Res->friendlyAfterF1)
+            {
+                if (uKi >= 0 && static_cast<std::size_t>(uKi) < m_unitCount)
+                {
+                    const std::size_t u = static_cast<std::size_t>(uKi);
+                    st.hpAfterReply[u] = std::max(0.0, std::min(st.hpAfterReply[u], hp));
+                    if (st.hpAfterReply[u] <= 0.0)
+                    {
+                        st.aliveAfterReply[u] = 0;
+                        st.diedInF1Counter[u] = 1;
+                    }
+                }
+            }
+            for (const auto & [eKi, hp] : f1Res->enemyAfterF1)
+            {
+                if (eKi >= 0 && static_cast<std::size_t>(eKi) < m_unitCount)
+                {
+                    const std::size_t e = static_cast<std::size_t>(eKi);
+                    st.hpAfterReply[e] = std::max(0.0, std::min(st.hpAfterReply[e], hp));
+                    if (st.hpAfterReply[e] <= 0.0)
+                        st.aliveAfterReply[e] = 0;
+                }
+            }
+        }
+
+        const int capPts = m_stockField.capturePointsToCapture() > 0
+            ? m_stockField.capturePointsToCapture() : UNIFIED_PROD_DEFAULT_CAP_POINTS;
+        for (std::size_t ki = 0; ki < m_unitCount; ++ki)
+        {
+            const bool isEnemy = ki < m_local.units.size() && m_local.units[ki].enemy;
+            bool e0CapCompleted = false;
+            if (isEnemy && ki < m_knowledge.units().size())
+            {
+                const auto & known = m_knowledge.units()[ki];
+                if (m_local.units[ki].capper && known.capturePoints > 0 && st.firedInE0[ki] == 0 &&
+                    st.aliveAfterReply[ki] != 0)
+                {
+                    const int origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
+                    const int origRate = known.captureRate > 0 ? known.captureRate : origHp;
+                    const int curSteps = std::max(1, ceilHpSteps(st.hpAfterReply[ki]));
+                    const int e0Rate = std::max(
+                        1, replyCaptureRate(origRate, std::max(0, origHp - curSteps), false, origHp));
+                    e0CapCompleted = (known.capturePoints + e0Rate >= capPts);
+                }
+            }
+            if (ki < f1Fwd.unitUsedInF1.size() && f1Fwd.unitUsedInF1[ki] != 0)
+                st.usedInF1[ki] = 1;
+            if (!isEnemy && ki < f1Fwd.unitPosAfterF1.size() && f1Fwd.unitPosAfterF1[ki] != INVALID_TILE)
+                st.posAfterReply[ki] = f1Fwd.unitPosAfterF1[ki];
+            // Keep E0-completing cappers and leave E1 forward hits to downstream E1 evaluators.
+            if (!e0CapCompleted && ki < f1Fwd.unitHpAfterF1.size() && f1Fwd.unitHpAfterF1[ki] >= 0.0)
+            {
+                if (isEnemy || (ki < f1Fwd.unitUsedInF1.size() && f1Fwd.unitUsedInF1[ki] != 0))
+                {
+                    st.hpAfterReply[ki] = std::max(0.0, std::min(st.hpAfterReply[ki], f1Fwd.unitHpAfterF1[ki]));
+                    if (st.hpAfterReply[ki] <= 0.0)
+                        st.aliveAfterReply[ki] = 0;
+                }
+            }
+            if (ki < f1Fwd.unitDiedInF1Counter.size() && f1Fwd.unitDiedInF1Counter[ki] != 0)
+                st.diedInF1Counter[ki] = 1;
         }
         return st;
     }

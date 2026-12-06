@@ -36,7 +36,7 @@ namespace Coordinator
             action.row,
             action.destination.x,
             action.destination.y,
-            action.captures, action.stepsLost, action.destroyed).value();
+            action.captures, action.stepsLost, action.destroyed, action.delayed).value();
     }
 
     inline ContinuationKey canonicalPlanKey(

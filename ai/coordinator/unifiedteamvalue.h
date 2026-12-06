@@ -33,6 +33,7 @@ namespace Coordinator
     inline constexpr std::int64_t UNIFIED_SEARCH_WORK_PER_ACTOR = 40'000'000;
     inline constexpr std::int64_t UNIFIED_FINAL_REPLAY_WORK_FLOOR = 2'000'000;
     inline constexpr std::int32_t UNIFIED_STOCK_TUNE_ROUNDS = 40;
+    inline constexpr double UNSET_REAL_HP = -1.0;
     inline constexpr std::int32_t UNIFIED_CITY_REPAIR_STEPS = 2;
     inline constexpr std::int32_t UNIFIED_UNREACHABLE_COST = std::numeric_limits<std::int32_t>::max() / 4;
     inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_CAP = 10'000;
@@ -220,6 +221,14 @@ namespace Coordinator
         FlatIntMap<double> executedEnemyAfterF1;
         std::vector<int> executedUsedFriendlies;
         FlatIntMap<TilePoint> executedFriendlyNextPos;
+    };
+
+    struct F1ForwardOutcome
+    {
+        std::vector<std::uint8_t> unitUsedInF1;
+        std::vector<TilePoint> unitPosAfterF1;
+        std::vector<double> unitHpAfterF1;
+        std::vector<std::uint8_t> unitDiedInF1Counter;
     };
 
     using UnifiedHqRankFn = std::function<std::optional<std::tuple<TerminalClass, int, int, MilliFunds>>(const ReplyPassEvaluation &)>;
@@ -498,6 +507,7 @@ namespace Coordinator
         std::int64_t testComputeGeodesicProgress(std::span<const int> choices) const;
         MilliFunds breakableTerrainStake(int targetId) const;
         std::int32_t breakableTerrainHpSteps(int targetId) const;
+        void setTestDisableF1Pruning(bool disable);
 
         struct CaptureCoverActor
         {
@@ -784,6 +794,10 @@ namespace Coordinator
             std::vector<std::uint8_t> ownTargetShotCount;
             std::vector<int> ownTargetSingleShooter;
             std::vector<double> ownTargetFirstRealBefore;
+            std::vector<std::uint8_t> usedInF1;
+            std::vector<std::uint8_t> diedInF1Counter;
+            std::vector<std::uint8_t> preF1AliveAfterReply;
+            std::vector<double> preF1HpAfterReply;
         };
 
         // Turn-invariant data built once on master and shared zero-copy with all worker clones.
@@ -932,6 +946,15 @@ namespace Coordinator
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills = {},
             std::span<const int> deterredShooters = {}) const;
+        PostReplyBoardState reconcilePostF1BoardState(
+            const PostReplyBoardState & baseState,
+            const F1RetaliationResult * f1Res,
+            const F1ForwardOutcome & f1Fwd) const;
+        PostReplyBoardState resolvePostReplyState(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> vacateKills = {},
+            std::span<const int> deterredShooters = {},
+            const PostReplyBoardState * stateOverride = nullptr) const;
 
         MilliFunds propertyIncomeOneTurnSwingAt(TilePoint tile) const;
         MilliFunds propertyOneTurnSwingAt(TilePoint tile) const;
@@ -976,7 +999,8 @@ namespace Coordinator
             const F1RetaliationResult * f1Res,
             std::span<const int> vacateKills,
             bool applyStockCommitments,
-            bool forEnemy) const;
+            bool forEnemy,
+            F1ForwardOutcome * f1Out = nullptr) const;
         MilliFunds computeForwardBoardCoverageValue(
             const ReplyPassEvaluation & eval,
             const F1RetaliationResult * f1Res = nullptr,
@@ -990,10 +1014,12 @@ namespace Coordinator
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills = {},
             std::span<const int> deterredShooters = {},
-            std::vector<std::uint8_t> * unstartedPokedStepsOut = nullptr) const;
+            std::vector<std::uint8_t> * unstartedPokedStepsOut = nullptr,
+            const PostReplyBoardState * stateOverride = nullptr) const;
         MilliFunds cachedPostReplyStock(const ReplyPassEvaluation & eval,
                                         std::span<const int> vacateKills = {},
-                                        std::span<const int> deterredShooters = {});
+                                        std::span<const int> deterredShooters = {},
+                                        const PostReplyBoardState * stateOverride = nullptr);
         MilliFunds computeStrategicCaptureBonus(const ReplyPassEvaluation & eval,
                                                 std::span<const std::uint8_t> blocked,
                                                 const ReplyStockFloor * floor = nullptr,
@@ -1003,7 +1029,8 @@ namespace Coordinator
                                                 std::span<const std::int32_t> cachedWitnessRowByNode = {},
                                                 std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut = nullptr,
                                                 std::span<const SequentialRowWitness> cachedWitnessRows = {},
-                                                std::span<const std::uint8_t> unstartedPokedSteps = {}) const;
+                                                std::span<const std::uint8_t> unstartedPokedSteps = {},
+                                                const PostReplyBoardState * stateOverride = nullptr) const;
         std::pair<bool, MilliFunds> computeEnemyStrategicPropertyRisk(
             const ReplyPassEvaluation & eval,
             const PostReplyBoardState & state,
@@ -1039,7 +1066,8 @@ namespace Coordinator
         MilliFunds computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
         std::optional<MilliFunds> computeTransportContinuationValue(const ReplyPassEvaluation & eval,
                                                      std::span<const int> vacateKills = {},
-                                                     std::span<const int> deterredShooters = {}) const;
+                                                     std::span<const int> deterredShooters = {},
+                                                     const PostReplyBoardState * stateOverride = nullptr) const;
 
         // Shared weapon, path, occupancy, and escape primitives.
         double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const;
@@ -1394,6 +1422,7 @@ namespace Coordinator
         struct SharedPathCache;
         mutable std::shared_ptr<SharedPathCache> m_sharedPathCache;
         bool m_combatTablesPrewarmed{false};
+        bool m_disableF1Pruning{false};
         std::uint64_t m_stockBaselineVersion{0};
 
         // Shared helpers across physical TU shards.
