@@ -2951,6 +2951,26 @@ namespace Coordinator
         return m_work;
     }
 
+    std::uint64_t UnifiedTeamEvaluator::strategicTravelCacheHits() const noexcept
+    {
+        return m_fast ? m_fast->strategicTravelHits : 0;
+    }
+
+    std::uint64_t UnifiedTeamEvaluator::strategicTravelCacheMisses() const noexcept
+    {
+        return m_fast ? m_fast->strategicTravelMisses : 0;
+    }
+
+    std::uint64_t UnifiedTeamEvaluator::transportValCacheHits() const noexcept
+    {
+        return m_fast ? m_fast->trValHits : 0;
+    }
+
+    std::uint64_t UnifiedTeamEvaluator::transportValCacheMisses() const noexcept
+    {
+        return m_fast ? m_fast->trValMisses : 0;
+    }
+
     int UnifiedTeamEvaluator::evalCount() const
     {
         return m_evals;

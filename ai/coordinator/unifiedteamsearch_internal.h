@@ -426,6 +426,11 @@ namespace Coordinator
         std::vector<CombatFireOrder> lastCoupledFireOrders;
         UnifiedTeamScore lastCoupledScore;
         bool hasLastCoupledState{false};
+        std::vector<std::uint8_t> dirtyVacateSlots;
+        std::vector<int> lastVacateTeam;
+        std::vector<CombatFireOrder> lastVacateFireOrders;
+        UnifiedTeamScore lastVacateScore;
+        bool hasLastVacateState{false};
         bool disableDirtyDescent{false};
 
         UnifiedSearchContext(
@@ -595,6 +600,9 @@ namespace Coordinator
                                    int slot, int prevOpt, int nextOpt) const;
         void syncDirtyDescentFromExternal();
         void syncDirtyCoupledSlots();
+        void propagateDirtyVacateChains();
+        void markVacateDeltaDirty(const std::vector<int> & prevTeam, const UnifiedTeamScore & prevScore);
+        void syncDirtyVacateSlots();
         void runCoordinateDescent(bool enforceSweepCap = false);
 
         // unifiedteamsearch_vacate.cpp

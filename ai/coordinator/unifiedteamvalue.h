@@ -493,6 +493,10 @@ namespace Coordinator
         void prewarmSeedOpenSiteValues(std::span<const std::vector<int>> seedTeams, int maxThreads);
 
         std::int64_t remainingWork() const;
+        std::uint64_t strategicTravelCacheHits() const noexcept;
+        std::uint64_t strategicTravelCacheMisses() const noexcept;
+        std::uint64_t transportValCacheHits() const noexcept;
+        std::uint64_t transportValCacheMisses() const noexcept;
         int evalCount() const;
         int prunedCount() const;
         void refreshStockBaseline(const ReplyPassEvaluation & eval);
@@ -940,6 +944,7 @@ namespace Coordinator
             std::size_t friendlyFerryPropEnd{0};
             std::size_t friendlyGuardedPropEnd{0};
             std::vector<FriendlyTransportPlanInfo> friendlyTransports;
+            std::vector<int> transportRelevantUnitKis;
             bool hasOwnFriendlyTransport{false};
             int ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
         };
@@ -1367,6 +1372,10 @@ namespace Coordinator
             std::shared_ptr<OccReachState> enemyReach;
             std::shared_ptr<TransportMemoState> transportMemo;
             std::shared_ptr<StockMemoState> stockMemo;
+            std::uint64_t strategicTravelHits{0};
+            std::uint64_t strategicTravelMisses{0};
+            std::uint64_t trValHits{0};
+            std::uint64_t trValMisses{0};
             struct ForwardFlowMemo
             {
                 TeamValueDetail::BipartiteFlowScratch scratch;

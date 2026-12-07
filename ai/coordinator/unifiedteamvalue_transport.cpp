@@ -2637,6 +2637,214 @@ namespace Coordinator
             return std::tuple{rdvTurns + sailExtra, effPassTurns, effPassCost, e.sailCostToBestDrop, minPropDist,
                               minPropManh, trTurns, trDist, e.embarkTile.y, e.embarkTile.x};
         }
+
+        static void addUniqueTile(std::vector<TilePoint> & vec, TilePoint tile)
+        {
+            if (tile != INVALID_TILE && std::ranges::find(vec, tile) == vec.end())
+                vec.push_back(tile);
+        }
+
+        static void markRelevantCargoTree(
+            const UnifiedTeamEvaluator & self, int rootKi, std::vector<std::uint8_t> & relevant)
+        {
+            const std::size_t nUnits = self.m_local.units.size();
+            std::vector<int> stack{rootKi};
+            while (!stack.empty())
+            {
+                const int cur = stack.back();
+                stack.pop_back();
+                if (cur < 0 || static_cast<std::size_t>(cur) >= nUnits || relevant[static_cast<std::size_t>(cur)] != 0)
+                    continue;
+                relevant[static_cast<std::size_t>(cur)] = 1;
+                for (const int subKi : self.m_local.units[static_cast<std::size_t>(cur)].loadedCargoKis)
+                    stack.push_back(subKi);
+            }
+        }
+
+        static bool unitReachesAnyZoneTile(
+            const UnifiedTeamEvaluator & self, std::size_t u,
+            std::span<const TilePoint> possibleTiles, std::span<const TilePoint> targets,
+            bool hasWep, int uMv, int uMinR, int uMaxR, int manhattanCap, int baseHorizon)
+        {
+            for (const TilePoint ut : possibleTiles)
+            {
+                for (const TilePoint zt : targets)
+                {
+                    if (ut == zt)
+                        return true;
+                    if (!hasWep || manhattanDistance(ut, zt) > manhattanCap)
+                        continue;
+                    if (self.unitAttackRingTurnSteppedTurns(static_cast<int>(u), ut, zt, uMv, uMinR, uMaxR) <= baseHorizon)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        static void collectTransportActorRelevance(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::StaticCache & cache,
+            std::vector<std::uint8_t> & relevant,
+            std::vector<TilePoint> & trZoneTiles)
+        {
+            const std::size_t nUnits = self.m_local.units.size();
+            for (const auto & actor : self.m_problem.actors())
+            {
+                const int ki = actor.knowledgeUnitIndex;
+                if (ki < 0 || static_cast<std::size_t>(ki) >= nUnits)
+                    continue;
+                const bool isTr = self.m_local.units[static_cast<std::size_t>(ki)].transportCapacity;
+                for (const auto & cand : actor.candidates)
+                {
+                    for (const auto & comp : cand.source.bundle.components)
+                    {
+                        if (comp.kind != ComponentKind::Service)
+                            continue;
+                        if (comp.service.serviceKind == ServiceActionKind::Load)
+                        {
+                            relevant[static_cast<std::size_t>(ki)] = 1;
+                            continue;
+                        }
+                        if (!isTr || comp.service.serviceKind != ServiceActionKind::Unload ||
+                            comp.service.unloadTile == INVALID_TILE)
+                            continue;
+                        addUniqueTile(trZoneTiles, comp.service.unloadTile);
+                        const int cKi = comp.service.cargoKnowledgeIndex;
+                        if (cKi < 0 || static_cast<std::size_t>(cKi) >= nUnits)
+                            continue;
+                        markRelevantCargoTree(self, cKi, relevant);
+                        if (transportHasCapperCargo(self, cKi))
+                            continue;
+                        const int cGrid = UnifiedTeamEvaluator::pawnTravelGrid(self.m_local.units[static_cast<std::size_t>(cKi)]);
+                        const auto & foes = self.m_local.units[static_cast<std::size_t>(ki)].enemy
+                            ? cache.forwardFriendlies : cache.forwardEnemies;
+                        for (const auto & fe : foes)
+                        {
+                            if (fe.ki >= 0 && static_cast<std::size_t>(fe.ki) < nUnits &&
+                                self.gridTileDistance(cGrid, comp.service.unloadTile, fe.initialTile, true) < UNIFIED_UNREACHABLE_COST)
+                                relevant[static_cast<std::size_t>(fe.ki)] = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build conservative relevant-unit closure for trValCache so distant unrelated units never invalidate hits.
+        static void buildTransportRelevantUnitKis(
+            const UnifiedTeamEvaluator & self,
+            UnifiedTeamEvaluator::StaticCache & cache,
+            int baseHorizon)
+        {
+            if (cache.friendlyTransports.empty())
+                return;
+            const std::size_t nUnits = self.m_local.units.size();
+            std::vector<std::uint8_t> relevant(nUnits, 0);
+            std::vector<std::uint8_t> guardCand(nUnits, 0);
+            std::vector<std::vector<TilePoint>> unitPossibleTiles(nUnits);
+            for (std::size_t u = 0; u < nUnits; ++u)
+            {
+                if (self.m_local.units[u].present && self.m_local.units[u].tile != INVALID_TILE)
+                    unitPossibleTiles[u].push_back(self.m_local.units[u].tile);
+            }
+            for (const auto & actor : self.m_problem.actors())
+            {
+                const int ki = actor.knowledgeUnitIndex;
+                if (ki < 0 || static_cast<std::size_t>(ki) >= nUnits)
+                    continue;
+                auto & tiles = unitPossibleTiles[static_cast<std::size_t>(ki)];
+                for (const auto & cand : actor.candidates)
+                    addUniqueTile(tiles, cand.destination);
+            }
+            std::vector<TilePoint> trZoneTiles;
+            std::vector<TilePoint> guardTargetTiles;
+            for (std::size_t u = 0; u < nUnits; ++u)
+            {
+                const auto & up = self.m_local.units[u];
+                if (!up.present || !up.transportCapacity || up.loadingPlace <= 0)
+                    continue;
+                markRelevantCargoTree(self, static_cast<int>(u), relevant);
+                for (const int pKi : up.compatiblePassengerKis)
+                    markRelevantCargoTree(self, pKi, relevant);
+                for (const TilePoint t : unitPossibleTiles[u])
+                    addUniqueTile(trZoneTiles, t);
+            }
+            collectTransportActorRelevance(self, cache, relevant, trZoneTiles);
+            for (const auto & fp : cache.ferryProperties)
+            {
+                addUniqueTile(trZoneTiles, fp.tile);
+                addUniqueTile(guardTargetTiles, fp.tile);
+            }
+            for (const auto & info : cache.friendlyTransports)
+            {
+                for (const auto & drop : info.drops)
+                {
+                    addUniqueTile(trZoneTiles, drop.dropTile);
+                    addUniqueTile(trZoneTiles, drop.unloadTile);
+                    addUniqueTile(guardTargetTiles, drop.unloadTile);
+                    for (const auto & [pi, _] : drop.propWalkCosts)
+                    {
+                        if (pi >= 0 && static_cast<std::size_t>(pi) < cache.ferryProperties.size())
+                        {
+                            addUniqueTile(trZoneTiles, cache.ferryProperties[static_cast<std::size_t>(pi)].tile);
+                            addUniqueTile(guardTargetTiles, cache.ferryProperties[static_cast<std::size_t>(pi)].tile);
+                        }
+                    }
+                    for (const auto & [eKi, _] : drop.reachableEnemies)
+                    {
+                        if (eKi >= 0 && static_cast<std::size_t>(eKi) < nUnits)
+                            relevant[static_cast<std::size_t>(eKi)] = 1;
+                    }
+                }
+                for (const auto & emb : info.embarks)
+                    addUniqueTile(trZoneTiles, emb.embarkTile);
+                for (const auto & vp : info.virtualPassengers)
+                    addUniqueTile(trZoneTiles, vp.siteTile);
+            }
+            for (std::size_t u = 0; u < nUnits; ++u)
+            {
+                if (!self.m_local.units[u].present || unitPossibleTiles[u].empty())
+                    continue;
+                const bool hasWep = self.unitHasNativeWeapon(static_cast<int>(u));
+                const auto [uMinR, uMaxR] = hasWep ? self.unitAttackRange(static_cast<int>(u)) : std::pair{0, 0};
+                const int uMv = (hasWep && self.unitCanMoveAndFire(static_cast<int>(u)))
+                    ? std::max(0, self.m_local.units[u].movement) : 0;
+                const int attackReach = hasWep ? (baseHorizon * uMv + uMaxR) : 0;
+                if (unitReachesAnyZoneTile(self, u, unitPossibleTiles[u], trZoneTiles, hasWep, uMv, uMinR, uMaxR, attackReach, baseHorizon))
+                    relevant[u] = 1;
+                if (unitReachesAnyZoneTile(self, u, unitPossibleTiles[u], guardTargetTiles, hasWep, uMv, uMinR, uMaxR, attackReach, baseHorizon))
+                    guardCand[u] = 1;
+            }
+            // Include any armed unit able to cover/counter a potential property guard (isDropPropertyGuarded).
+            std::vector<TilePoint> guardTiles;
+            for (std::size_t u = 0; u < nUnits; ++u)
+            {
+                if (guardCand[u] != 0)
+                {
+                    for (const TilePoint gt : unitPossibleTiles[u])
+                        addUniqueTile(guardTiles, gt);
+                }
+            }
+            if (!guardTiles.empty())
+            {
+                for (std::size_t u = 0; u < nUnits; ++u)
+                {
+                    if (relevant[u] != 0 || !self.m_local.units[u].present || unitPossibleTiles[u].empty() ||
+                        !self.unitHasNativeWeapon(static_cast<int>(u)))
+                        continue;
+                    const auto [uMinR, uMaxR] = self.unitAttackRange(static_cast<int>(u));
+                    const int uMv = self.unitCanMoveAndFire(static_cast<int>(u))
+                        ? std::max(0, self.m_local.units[u].movement) : 0;
+                    const int coverReach = baseHorizon * uMv + uMaxR;
+                    if (unitReachesAnyZoneTile(self, u, unitPossibleTiles[u], guardTiles, true, uMv, uMinR, uMaxR, coverReach, baseHorizon))
+                        relevant[u] = 1;
+                }
+            }
+            for (std::size_t u = 0; u < nUnits; ++u)
+            {
+                if (relevant[u] != 0)
+                    cache.transportRelevantUnitKis.push_back(static_cast<int>(u));
+            }
+        }
     };
 
     std::shared_ptr<UnifiedTeamEvaluator::TransportMemoState> UnifiedTeamEvaluator::createTransportMemoState()
@@ -2762,6 +2970,7 @@ namespace Coordinator
         cache.ferryProperties.clear();
         cache.guardedFerryProperties.clear();
         cache.friendlyTransports.clear();
+        cache.transportRelevantUnitKis.clear();
         cache.hasOwnFriendlyTransport = false;
 
         std::vector<int> transportKis;
@@ -3176,6 +3385,7 @@ namespace Coordinator
                 cache.friendlyTransports.push_back(std::move(info));
             }
         }
+        TransportHelper::buildTransportRelevantUnitKis(*this, cache, baseHorizon);
         (void)initCapKey;
     }
 
@@ -3512,11 +3722,14 @@ namespace Coordinator
             return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(first)) << PACKED_HALF_BITS) |
                 static_cast<std::uint32_t>(second);
         };
+        constexpr std::size_t TR_KEY_WORDS_PER_UNIT = 3;
         TransportContinueKey cKey;
-        cKey.words.reserve(m_unitCount * 3 + unloadDrops.size() * 2 + loadActions.size() * 2 + 2);
+        const auto & relUnits = m_static->transportRelevantUnitKis;
+        cKey.words.reserve(relUnits.size() * TR_KEY_WORDS_PER_UNIT + unloadDrops.size() * 2 + loadActions.size() * 2 + 2);
         cKey.words.push_back(pairWord(horizon, static_cast<std::int32_t>(unloadDrops.size())));
-        for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
+        for (const int kiInt : relUnits)
         {
+            const auto ki = static_cast<std::size_t>(kiInt);
             const bool alive = state.aliveAfterReply[ki] != 0;
             const auto [conceded, overmatchTurn] = TransportHelper::ferryPassengerOvermatch(*this, ki, horizon);
             cKey.words.push_back(packHpBits(alive ? state.hpAfterReply[ki] : 0.0));
@@ -3561,10 +3774,14 @@ namespace Coordinator
                 m_work = 0;
                 return std::nullopt;
             }
+            if (m_fast)
+                ++m_fast->trValHits;
             m_work -= TRANSPORT_CACHE_HIT_WORK;
             const_cast<UnifiedTeamEvaluator *>(this)->m_lastEconTrWinEntries = trHit->winEntries;
             return trHit->total;
         }
+        if (m_fast)
+            ++m_fast->trValMisses;
 
         std::vector<int> trOrder(m_static->friendlyTransports.size());
         std::iota(trOrder.begin(), trOrder.end(), 0);

@@ -330,6 +330,8 @@ namespace Coordinator
             TilePoint moverSnapshotTile{INVALID_TILE};
             // A collision bypass allows enemy transit while preserving the occupied endpoint rule.
             std::span<const std::uint32_t> transitOnlyOpponents;
+            // Optional inspected-cell bitmask populated during build for exact local cache validation.
+            std::vector<std::uint64_t> * visitedMask{nullptr};
         };
 
         // An empty read set settles at once, since nothing is read from the result.

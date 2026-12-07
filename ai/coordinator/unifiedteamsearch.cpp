@@ -2768,6 +2768,94 @@ namespace Coordinator
         }
     }
 
+    void UnifiedSearchContext::propagateDirtyVacateChains()
+    {
+        // Reverse-propagate along current occupancy edges so arbitrary-length augmenting vacate chains stay lossless.
+        const std::size_t nActors = problem.actors().size();
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            for (std::size_t s = 0; s < nActors; ++s)
+            {
+                if (dirtyVacateSlots[s] != 0)
+                    continue;
+                const int slotA = static_cast<int>(s);
+                const auto & actorA = problem.actors()[s];
+                for (const auto & c : actorA.candidates)
+                {
+                    if (!c.plannable)
+                        continue;
+                    const int occ = occupantSlotAt(c.destination, slotA);
+                    if (occ >= 0 && dirtyVacateSlots[static_cast<std::size_t>(occ)] != 0)
+                    {
+                        dirtyVacateSlots[s] = 1;
+                        changed = true;
+                        break;
+                    }
+                    if (isMultiOrSingleUnloadBundle(c.source.bundle))
+                    {
+                        bool hitsDirty = false;
+                        forEachUnloadTile(c, [&](TilePoint uTile) {
+                            const int uOcc = occupantSlotAt(uTile, slotA);
+                            if (uOcc >= 0 && dirtyVacateSlots[static_cast<std::size_t>(uOcc)] != 0)
+                                hitsDirty = true;
+                        });
+                        if (hitsDirty)
+                        {
+                            dirtyVacateSlots[s] = 1;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void UnifiedSearchContext::markVacateDeltaDirty(
+        const std::vector<int> & prevTeam, const UnifiedTeamScore & prevScore)
+    {
+        if (hasGlobalScoreShift(prevScore, out.bestScore))
+        {
+            markAllSlotsDirty(&dirtyVacateSlots);
+            return;
+        }
+        for (std::size_t s = 0; s < out.bestTeam.size() && s < prevTeam.size(); ++s)
+        {
+            if (out.bestTeam[s] != prevTeam[s])
+            {
+                dirtyVacateSlots[s] = 1;
+                markTransitionDirty(static_cast<int>(s), prevTeam[s], out.bestTeam[s],
+                                    prevScore, out.bestScore, &dirtyVacateSlots);
+            }
+        }
+        propagateDirtyVacateChains();
+    }
+
+    void UnifiedSearchContext::syncDirtyVacateSlots()
+    {
+        dirtyVacateSlots.assign(problem.actors().size(), 0);
+        if (disableDirtyDescent || !hasLastVacateState ||
+            lastVacateTeam.size() != out.bestTeam.size() ||
+            out.bestFireOrders != lastVacateFireOrders ||
+            hasGlobalScoreShift(lastVacateScore, out.bestScore))
+        {
+            markAllSlotsDirty(&dirtyVacateSlots);
+            return;
+        }
+        for (std::size_t s = 0; s < out.bestTeam.size(); ++s)
+        {
+            if (out.bestTeam[s] == lastVacateTeam[s])
+                continue;
+            const int slot = static_cast<int>(s);
+            dirtyVacateSlots[s] = 1;
+            markTransitionDirty(slot, lastVacateTeam[s], out.bestTeam[s],
+                                lastVacateScore, out.bestScore, &dirtyVacateSlots);
+        }
+        propagateDirtyVacateChains();
+    }
+
     void UnifiedSearchContext::refreshThreatCache()
     {
         if (cachedThreatVersion == econEvalVersion)
@@ -3544,6 +3632,9 @@ namespace Coordinator
         profilePass("embark_vacate_dock", [&] { ctx.runEmbarkVacateDockPass(); });
         profilePass("capture_helper", [&] { ctx.runOpenCaptureHelperPass(); });
         profilePass("retreat_and_plug_swap", [&] { ctx.runE0RetreatAndPlugSwapPass(); });
+        profilePass("fire_handoff", [&] { ctx.runFireHandoffPass(); });
+        profilePass("focus_fire_wave", [&] { ctx.runFocusFireWavePass(); });
+        profilePass("wallbreak", [&] { ctx.runWallbreakPass(); });
         if (out.pairImprovements == 0 && work >= replayTariff)
         {
             profilePass("coupled_component_escape_with_followup_descent", [&] {
@@ -3553,9 +3644,6 @@ namespace Coordinator
                 }
             });
         }
-        profilePass("fire_handoff", [&] { ctx.runFireHandoffPass(); });
-        profilePass("focus_fire_wave", [&] { ctx.runFocusFireWavePass(); });
-        profilePass("wallbreak", [&] { ctx.runWallbreakPass(); });
         SearchPhaseProfile convergenceProfile;
         if (profile.isOpen())
         {

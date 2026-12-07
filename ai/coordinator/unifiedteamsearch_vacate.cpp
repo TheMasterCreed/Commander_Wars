@@ -337,48 +337,60 @@ namespace Coordinator
             return safeOpts;
         }
 
+        void recordEscapeRegimeCandidate(
+            const CombatTerrain & local,
+            std::span<const std::pair<std::int32_t, TilePoint>> activeE0Shots,
+            const MasterCandidate & c,
+            std::vector<TilePoint> & rTiles,
+            std::vector<std::int32_t> & fTgts,
+            std::vector<TilePoint> & cTiles,
+            std::vector<std::int32_t> & e0Set)
+        {
+            if (!tileInVec(rTiles, c.destination))
+                rTiles.push_back(c.destination);
+            if (c.targetUnitId != NO_UNIT && std::ranges::find(fTgts, c.targetUnitId) == fTgts.end())
+                fTgts.push_back(c.targetUnitId);
+            if (c.capture.has_value() && !tileInVec(cTiles, c.destination))
+                cTiles.push_back(c.destination);
+            for (const auto & [eShooterIdx, eFiringTile] : activeE0Shots)
+            {
+                const int eEngId = (eShooterIdx >= 0 && static_cast<std::size_t>(eShooterIdx) < local.units.size())
+                    ? local.units[static_cast<std::size_t>(eShooterIdx)].engineUnitId : NO_UNIT;
+                if (((c.targetUnitId != NO_UNIT && c.targetUnitId == eEngId) || c.destination == eFiringTile) &&
+                    std::ranges::find(e0Set, eShooterIdx) == e0Set.end())
+                    e0Set.push_back(eShooterIdx);
+            }
+        }
+
         bool areSlotsCoupledForEscape(
-            const UnifiedSearchContext & ctx,
-            const std::vector<std::vector<TilePoint>> & reachTiles,
+            const std::vector<std::vector<TilePoint>> & regimeTiles,
             const std::vector<std::vector<std::int32_t>> & bindingE0Shooters,
             const std::vector<std::vector<std::int32_t>> & fireTargets,
             const std::vector<std::vector<TilePoint>> & capTiles,
             int slotA,
             int slotB)
         {
-            const auto & actA = ctx.problem.actors()[static_cast<std::size_t>(slotA)];
-            const auto & actB = ctx.problem.actors()[static_cast<std::size_t>(slotB)];
-            const TilePoint curDestA =
-                actA.candidates[static_cast<std::size_t>(ctx.out.bestTeam[static_cast<std::size_t>(slotA)])].destination;
-            const TilePoint curDestB =
-                actB.candidates[static_cast<std::size_t>(ctx.out.bestTeam[static_cast<std::size_t>(slotB)])].destination;
-            if (tileInVec(reachTiles[static_cast<std::size_t>(slotA)], curDestB) ||
-                tileInVec(reachTiles[static_cast<std::size_t>(slotB)], curDestA))
+            const auto sA = static_cast<std::size_t>(slotA);
+            const auto sB = static_cast<std::size_t>(slotB);
+            for (const TilePoint rt : regimeTiles[sA])
             {
-                return true;
-            }
-            for (const std::int32_t e0 : bindingE0Shooters[static_cast<std::size_t>(slotA)])
-            {
-                if (std::ranges::find(bindingE0Shooters[static_cast<std::size_t>(slotB)], e0) !=
-                    bindingE0Shooters[static_cast<std::size_t>(slotB)].end())
-                {
+                if (tileInVec(regimeTiles[sB], rt))
                     return true;
-                }
             }
-            for (const std::int32_t tgt : fireTargets[static_cast<std::size_t>(slotA)])
+            for (const std::int32_t e0 : bindingE0Shooters[sA])
             {
-                if (std::ranges::find(fireTargets[static_cast<std::size_t>(slotB)], tgt) !=
-                    fireTargets[static_cast<std::size_t>(slotB)].end())
-                {
+                if (std::ranges::find(bindingE0Shooters[sB], e0) != bindingE0Shooters[sB].end())
                     return true;
-                }
             }
-            for (const TilePoint ct : capTiles[static_cast<std::size_t>(slotA)])
+            for (const std::int32_t tgt : fireTargets[sA])
             {
-                if (tileInVec(capTiles[static_cast<std::size_t>(slotB)], ct))
-                {
+                if (std::ranges::find(fireTargets[sB], tgt) != fireTargets[sB].end())
                     return true;
-                }
+            }
+            for (const TilePoint ct : capTiles[sA])
+            {
+                if (tileInVec(capTiles[sB], ct))
+                    return true;
             }
             return false;
         }
@@ -392,22 +404,18 @@ namespace Coordinator
         struct CoupledComponentLocks
         {
             std::vector<std::vector<CoupledLockOption>> optionsByIndex;
-            std::vector<std::size_t> lastIndexByDestination;
-            std::vector<std::size_t> distinctSuffixDestinations;
             std::vector<std::uint8_t> claimedDestinations;
-            std::vector<std::size_t> lockedDestinations;
             std::vector<std::pair<int, int>> lockedMoves;
 
             CoupledComponentLocks(const UnifiedSearchContext & ctx,
                                   std::span<const int> component,
                                   const std::vector<std::vector<int>> & regimeOpts)
-                : optionsByIndex(component.size()), distinctSuffixDestinations(component.size() + 1)
+                : optionsByIndex(component.size())
             {
                 // Intern complete tile coordinates so equality is identical even for off-grid tiles.
                 std::map<std::pair<std::int32_t, std::int32_t>, std::size_t> destinationIds;
-                for (std::size_t end = component.size(); end > 0; --end)
+                for (std::size_t idx = 0; idx < component.size(); ++idx)
                 {
-                    const std::size_t idx = end - 1;
                     const auto slot = static_cast<std::size_t>(component[idx]);
                     const auto & actor = ctx.problem.actors()[slot];
                     auto & options = optionsByIndex[idx];
@@ -416,52 +424,28 @@ namespace Coordinator
                     {
                         const TilePoint tile = actor.candidates[static_cast<std::size_t>(choice)].destination;
                         const auto [it, inserted] = destinationIds.try_emplace({tile.x, tile.y}, destinationIds.size());
-                        if (inserted)
-                            lastIndexByDestination.push_back(idx);
+                        (void)inserted;
                         options.push_back({choice, it->second});
                     }
-                    distinctSuffixDestinations[idx] = destinationIds.size();
                 }
                 claimedDestinations.resize(destinationIds.size());
-                lockedDestinations.reserve(component.size());
                 lockedMoves.reserve(component.size());
-            }
-
-            bool canReachCoupledSize(std::size_t idx) const
-            {
-                if (lockedMoves.size() > COUPLED_PAIR_MIN_SIZE ||
-                    distinctSuffixDestinations[idx] > COUPLED_PAIR_MIN_SIZE)
-                {
-                    return true;
-                }
-                // Each additional lock needs a distinct tile. Only subtract existing
-                // claims that still occur among the remaining options.
-                auto freeDestinations = distinctSuffixDestinations[idx];
-                for (const auto destination : lockedDestinations)
-                {
-                    if (lastIndexByDestination[destination] >= idx)
-                        --freeDestinations;
-                }
-                return lockedMoves.size() + freeDestinations > COUPLED_PAIR_MIN_SIZE;
             }
         };
 
-        void searchCoupledComponentTrials(
+        void searchSubgraphAssignments(
             UnifiedSearchContext & ctx,
             std::span<const int> component,
-            std::size_t idx,
+            std::span<const std::size_t> subIndices,
+            std::size_t pos,
             CoupledComponentLocks & locks,
             std::unordered_set<std::vector<int>, TeamVectorHash> & seenComp,
             std::vector<std::vector<int>> & batchTrials,
             bool & compWon)
         {
-            if (compWon || ctx.work < ctx.replayTariff ||
-                locks.lockedMoves.size() + (component.size() - idx) <= COUPLED_PAIR_MIN_SIZE ||
-                !locks.canReachCoupledSize(idx))
-            {
+            if (compWon || ctx.work < ctx.replayTariff)
                 return;
-            }
-            if (idx == component.size())
+            if (pos == subIndices.size())
             {
                 std::vector<int> resolvedTeam;
                 if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, locks.lockedMoves, resolvedTeam) &&
@@ -477,27 +461,80 @@ namespace Coordinator
                 }
                 return;
             }
-            const int slot = component[idx];
-            searchCoupledComponentTrials(ctx, component, idx + 1, locks, seenComp, batchTrials, compWon);
-            if (compWon || ctx.work < ctx.replayTariff)
-            {
-                return;
-            }
-            for (const auto & [choice, destination] : locks.optionsByIndex[idx])
+            const std::size_t compIdx = subIndices[pos];
+            const int slot = component[compIdx];
+            for (const auto & [choice, destination] : locks.optionsByIndex[compIdx])
             {
                 if (locks.claimedDestinations[destination])
                     continue;
                 locks.claimedDestinations[destination] = 1;
-                locks.lockedDestinations.push_back(destination);
                 locks.lockedMoves.emplace_back(slot, choice);
-                searchCoupledComponentTrials(ctx, component, idx + 1, locks, seenComp, batchTrials, compWon);
+                searchSubgraphAssignments(ctx, component, subIndices, pos + 1, locks, seenComp, batchTrials, compWon);
                 locks.lockedMoves.pop_back();
-                locks.lockedDestinations.pop_back();
                 locks.claimedDestinations[destination] = 0;
                 if (compWon || ctx.work < ctx.replayTariff)
-                {
                     return;
+            }
+        }
+
+        // Canonical Wernicke ESU: visits every connected targetK-vertex induced subgraph exactly once without caps.
+        void enumerateConnectedSubgraphsEsu(
+            UnifiedSearchContext & ctx,
+            std::span<const int> component,
+            const std::vector<std::vector<std::size_t>> & compAdj,
+            std::size_t root,
+            std::size_t targetK,
+            std::vector<std::size_t> & sub,
+            const std::vector<std::size_t> & ext,
+            std::vector<std::uint8_t> & inSub,
+            std::vector<std::uint16_t> & subNbrCount,
+            CoupledComponentLocks & locks,
+            std::unordered_set<std::vector<int>, TeamVectorHash> & seenComp,
+            std::vector<std::vector<int>> & batchTrials,
+            bool & compWon)
+        {
+            if (compWon || ctx.work < ctx.replayTariff)
+                return;
+            if (sub.size() == targetK)
+            {
+                bool anyDirty = false;
+                for (const std::size_t idx : sub)
+                {
+                    if (ctx.dirtyCoupledSlots[static_cast<std::size_t>(component[idx])] != 0)
+                    {
+                        anyDirty = true;
+                        break;
+                    }
                 }
+                if (anyDirty)
+                    searchSubgraphAssignments(ctx, component, sub, 0, locks, seenComp, batchTrials, compWon);
+                return;
+            }
+            for (std::size_t ei = 0; ei < ext.size(); ++ei)
+            {
+                if (compWon || ctx.work < ctx.replayTariff)
+                    return;
+                const std::size_t w = ext[ei];
+                std::vector<std::size_t> nextExt;
+                nextExt.reserve(ext.size() - ei + compAdj[w].size());
+                for (std::size_t j = ei + 1; j < ext.size(); ++j)
+                    nextExt.push_back(ext[j]);
+                for (const std::size_t u : compAdj[w])
+                {
+                    if (u > root && inSub[u] == 0 && subNbrCount[u] == 0)
+                        nextExt.push_back(u);
+                }
+                sub.push_back(w);
+                inSub[w] = 1;
+                for (const std::size_t u : compAdj[w])
+                    ++subNbrCount[u];
+                enumerateConnectedSubgraphsEsu(
+                    ctx, component, compAdj, root, targetK, sub, nextExt, inSub, subNbrCount,
+                    locks, seenComp, batchTrials, compWon);
+                for (const std::size_t u : compAdj[w])
+                    --subNbrCount[u];
+                inSub[w] = 0;
+                sub.pop_back();
             }
         }
 
@@ -1378,6 +1415,7 @@ namespace Coordinator
         {
             return 0;
         }
+        syncDirtyVacateSlots();
         const int beforeImp = out.pairImprovements;
         bool hitBudgetStop = false;
         std::vector<std::vector<int>> vacateTrials;
@@ -1387,6 +1425,10 @@ namespace Coordinator
             {
                 hitBudgetStop = true;
                 break;
+            }
+            if (dirtyVacateSlots[static_cast<std::size_t>(slotA)] == 0)
+            {
+                continue;
             }
             const auto & actorA = problem.actors()[static_cast<std::size_t>(slotA)];
             const int curOptA = out.bestTeam[static_cast<std::size_t>(slotA)];
@@ -1544,12 +1586,15 @@ namespace Coordinator
                             const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
                             if (score.strictlyBetterThan(out.bestScore))
                             {
+                                const std::vector<int> prevTeam = out.bestTeam;
+                                const UnifiedTeamScore prevScore = out.bestScore;
                                 evaluator.commitLastEvalTransportTargets();
                                 setBestTeam(trialBuf);
                                 out.bestScore = score;
                                 out.bestFireOrders.clear();
                                 setBestEconEval(std::move(econEval));
                                 ++out.pairImprovements;
+                                markVacateDeltaDirty(prevTeam, prevScore);
                             }
                             else if (trackLosingTeams)
                             {
@@ -1570,12 +1615,15 @@ namespace Coordinator
                         const auto score = evaluator.evaluate(multiTeam, &out.bestScore, &econEval);
                         if (score.strictlyBetterThan(out.bestScore))
                         {
+                            const std::vector<int> prevTeam = out.bestTeam;
+                            const UnifiedTeamScore prevScore = out.bestScore;
                             evaluator.commitLastEvalTransportTargets();
                             setBestTeam(multiTeam);
                             out.bestScore = score;
                             out.bestFireOrders.clear();
                             setBestEconEval(std::move(econEval));
                             ++out.pairImprovements;
+                            markVacateDeltaDirty(prevTeam, prevScore);
                         }
                         else if (trackLosingTeams)
                         {
@@ -1607,6 +1655,8 @@ namespace Coordinator
                 }
                 collectAugmentingVacateTrials(slotA, optA, slotB, vacateTrials);
                 bool improvedChain = false;
+                const std::vector<int> prevChainTeam = out.bestTeam;
+                const UnifiedTeamScore prevChainScore = out.bestScore;
                 runParallelCandidates(
                     vacateTrials.size(), out.bestScore,
                     [&]() { return evaluator.evalCount() < maxEvals && work >= replayTariff; },
@@ -1623,12 +1673,17 @@ namespace Coordinator
                 if (improvedChain)
                 {
                     ++out.pairImprovements;
+                    markVacateDeltaDirty(prevChainTeam, prevChainScore);
                 }
             }
         }
         if (out.pairImprovements == beforeImp && !hitBudgetStop)
         {
             lastVacateVersion = bestTeamVersion;
+            lastVacateTeam = out.bestTeam;
+            lastVacateFireOrders = out.bestFireOrders;
+            lastVacateScore = out.bestScore;
+            hasLastVacateState = true;
         }
         return out.pairImprovements - beforeImp;
     }
@@ -2234,7 +2289,7 @@ namespace Coordinator
         std::vector<std::vector<int>> regimeOpts(nActors);
         std::vector<std::vector<std::int32_t>> fireTargets(nActors);
         std::vector<std::vector<TilePoint>> capTiles(nActors);
-        std::vector<std::vector<TilePoint>> reachTiles(nActors);
+        std::vector<std::vector<TilePoint>> regimeTiles(nActors);
         std::vector<std::vector<std::int32_t>> bindingE0Shooters(nActors);
         std::vector<std::pair<std::int32_t, TilePoint>> activeE0Shots;
         activeE0Shots.reserve(bestEconEval.shots.size());
@@ -2269,7 +2324,7 @@ namespace Coordinator
             VacateRankKey bestOriginKey{};
             auto & fTgts = fireTargets[static_cast<std::size_t>(slot)];
             auto & cTiles = capTiles[static_cast<std::size_t>(slot)];
-            auto & rTiles = reachTiles[static_cast<std::size_t>(slot)];
+            auto & rTiles = regimeTiles[static_cast<std::size_t>(slot)];
             auto & e0Set = bindingE0Shooters[static_cast<std::size_t>(slot)];
             for (const auto & s : bestEconEval.shots)
             {
@@ -2281,40 +2336,16 @@ namespace Coordinator
             }
             for (int opt = 0; opt < static_cast<int>(act.candidates.size()); ++opt)
             {
+                if (opt == curOpt)
+                {
+                    continue;
+                }
                 const auto & c = act.candidates[static_cast<std::size_t>(opt)];
                 if (!c.plannable || isTransportLoadBundle(c.source.bundle) ||
                     isMultiOrSingleUnloadBundle(c.source.bundle) ||
                     isDisallowedPartialCapAbandonAt(act, c) ||
                     isDisallowedNoopCondUnload(act, c) ||
                     !breakthroughDepsMetBest(slot, c))
-                {
-                    continue;
-                }
-                if (!tileInVec(rTiles, c.destination))
-                {
-                    rTiles.push_back(c.destination);
-                }
-                if (c.targetUnitId != NO_UNIT && std::ranges::find(fTgts, c.targetUnitId) == fTgts.end())
-                {
-                    fTgts.push_back(c.targetUnitId);
-                }
-                if (c.capture.has_value() && !tileInVec(cTiles, c.destination))
-                {
-                    cTiles.push_back(c.destination);
-                }
-                for (const auto & [eShooterIdx, eFiringTile] : activeE0Shots)
-                {
-                    const int eEngId = (eShooterIdx >= 0 && static_cast<std::size_t>(eShooterIdx) < local.units.size())
-                        ? local.units[static_cast<std::size_t>(eShooterIdx)].engineUnitId : NO_UNIT;
-                    if ((c.targetUnitId != NO_UNIT && c.targetUnitId == eEngId) || c.destination == eFiringTile)
-                    {
-                        if (std::ranges::find(e0Set, eShooterIdx) == e0Set.end())
-                        {
-                            e0Set.push_back(eShooterIdx);
-                        }
-                    }
-                }
-                if (opt == curOpt)
                 {
                     continue;
                 }
@@ -2410,6 +2441,14 @@ namespace Coordinator
             pushUnique(bestCoverOpt);
             pushUnique(bestRingOpt);
             pushUnique(bestOriginOpt);
+
+            // Derive coupling strictly from curOpt plus selected regimeOpts so unrelated units never merge into one clique.
+            recordEscapeRegimeCandidate(local, activeE0Shots, curCand, rTiles, fTgts, cTiles, e0Set);
+            for (const int o : opts)
+            {
+                recordEscapeRegimeCandidate(
+                    local, activeE0Shots, act.candidates[static_cast<std::size_t>(o)], rTiles, fTgts, cTiles, e0Set);
+            }
         }
 
         bool hitBudgetStop = false;
@@ -2433,7 +2472,7 @@ namespace Coordinator
                 const int slotB = order[ib];
                 const auto & optsB = regimeOpts[static_cast<std::size_t>(slotB)];
                 if (optsB.empty() || !areSlotsCoupledForEscape(
-                        *this, reachTiles, bindingE0Shooters, fireTargets, capTiles, slotA, slotB))
+                        regimeTiles, bindingE0Shooters, fireTargets, capTiles, slotA, slotB))
                 {
                     continue;
                 }
@@ -2599,14 +2638,56 @@ namespace Coordinator
                     continue;
                 }
                 CoupledComponentLocks locks(*this, component, regimeOpts);
+                std::vector<int> localIndexBySlot(nActors, NO_CANDIDATE);
+                for (std::size_t li = 0; li < component.size(); ++li)
+                    localIndexBySlot[static_cast<std::size_t>(component[li])] = static_cast<int>(li);
+                std::vector<std::vector<std::size_t>> compAdj(component.size());
+                for (std::size_t li = 0; li < component.size(); ++li)
+                {
+                    for (const int nbSlot : adj[static_cast<std::size_t>(component[li])])
+                    {
+                        const int nbLocal = localIndexBySlot[static_cast<std::size_t>(nbSlot)];
+                        if (nbLocal >= 0 && static_cast<std::size_t>(nbLocal) != li)
+                            compAdj[li].push_back(static_cast<std::size_t>(nbLocal));
+                    }
+                    std::ranges::sort(compAdj[li]);
+                    compAdj[li].erase(std::unique(compAdj[li].begin(), compAdj[li].end()), compAdj[li].end());
+                }
                 std::vector<std::vector<int>> batchTrials;
                 std::unordered_set<std::vector<int>, TeamVectorHash> seenComp;
+                std::vector<std::size_t> sub;
+                std::vector<std::uint8_t> inSub(component.size(), 0);
+                std::vector<std::uint16_t> subNbrCount(component.size(), 0);
                 bool compWon = false;
-                searchCoupledComponentTrials(*this, component, 0, locks, seenComp, batchTrials, compWon);
-                if (!compWon && runBatchFirstImprovement(batchTrials))
+                for (std::size_t targetK = COUPLED_PAIR_MIN_SIZE + 1;
+                     targetK <= component.size() && !compWon && work >= replayTariff;
+                     ++targetK)
                 {
-                    compWon = true;
+                    for (std::size_t root = 0; root + targetK <= component.size() && !compWon && work >= replayTariff; ++root)
+                    {
+                        std::vector<std::size_t> ext;
+                        for (const std::size_t u : compAdj[root])
+                        {
+                            if (u > root)
+                                ext.push_back(u);
+                        }
+                        sub.clear();
+                        sub.push_back(root);
+                        inSub[root] = 1;
+                        for (const std::size_t u : compAdj[root])
+                            ++subNbrCount[u];
+                        enumerateConnectedSubgraphsEsu(
+                            *this, component, compAdj, root, targetK, sub, ext, inSub, subNbrCount,
+                            locks, seenComp, batchTrials, compWon);
+                        for (const std::size_t u : compAdj[root])
+                            --subNbrCount[u];
+                        inSub[root] = 0;
+                    }
+                    if (!compWon && !batchTrials.empty() && runBatchFirstImprovement(batchTrials))
+                        compWon = true;
                 }
+                if (work < replayTariff || evaluator.evalCount() >= maxEvals)
+                    hitBudgetStop = true;
                 if (compWon)
                 {
                     return out.pairImprovements - beforeImp;

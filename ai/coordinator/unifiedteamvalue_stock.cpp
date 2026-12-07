@@ -295,25 +295,28 @@ namespace Coordinator
         };
 
         enum class StrategicTravelContext { OwnCapture, EnemyCapture, EnemySiloRace, Count };
-        struct StrategicTravelInputs
-        {
-            bool hasOccupiedStops{false};
-            std::vector<std::size_t> opposing;
-            std::vector<std::size_t> allied;
-            std::vector<TilePoint> targets;
-        };
         struct StrategicTravelRecord
         {
-            int grid{-1};
+            static constexpr int INVALID_GRID = -1;
+            int grid{INVALID_GRID};
             TilePoint origin{INVALID_TILE};
             int movement{0};
             int window{0};
             bool ignoresCollision{false};
-            std::shared_ptr<const StrategicTravelInputs> inputs;
+            bool hasOccupiedStops{false};
+            std::shared_ptr<const std::vector<TilePoint>> targets;
+            std::vector<std::uint64_t> oppCheckMask;
+            std::vector<std::uint64_t> oppMasked;
+            std::vector<std::uint64_t> alliedCheckMask;
+            std::vector<std::uint64_t> alliedMasked;
             std::vector<int> activations;
             std::int64_t work{0};
         };
-        using TravelRecords = std::vector<StrategicTravelRecord>;
+        struct StrategicTravelSlot
+        {
+            std::array<StrategicTravelRecord, 2> entries;
+        };
+        using TravelRecords = std::vector<StrategicTravelSlot>;
         std::array<TravelRecords, static_cast<std::size_t>(StrategicTravelContext::Count)> strategicTravel;
         std::vector<std::pair<std::size_t, std::size_t>> workerTravelDeltaSlots;
 
@@ -995,10 +998,14 @@ namespace Coordinator
 
         using StrategicTravelContext = UnifiedTeamEvaluator::StockMemoState::StrategicTravelContext;
         using StrategicTravelRecord = UnifiedTeamEvaluator::StockMemoState::StrategicTravelRecord;
-        using StrategicTravelInputs = UnifiedTeamEvaluator::StockMemoState::StrategicTravelInputs;
+        using StrategicTravelSlot = UnifiedTeamEvaluator::StockMemoState::StrategicTravelSlot;
 
         struct StrategicTravelFields
         {
+            static constexpr std::size_t BIT_WORD_BITS = 64;
+            static constexpr std::size_t BIT_WORD_SHIFT = 6;
+            static constexpr std::size_t BIT_WORD_MASK = 63;
+
             StrategicTravelContext context;
             std::span<const StockDefUnitPair> alliedUnits;
             std::span<const StockDefUnitPair> opposingUnits;
@@ -1019,50 +1026,72 @@ namespace Coordinator
                        static_cast<std::size_t>(tile.x);
             }
 
-            static void fillOccupancy(std::span<const StockDefUnitPair> units, int width, std::vector<std::size_t> & cells)
+            static void setBit(std::vector<std::uint64_t> & bits, std::size_t cell)
             {
-                cells.reserve(units.size());
-                for (const auto & unit : units)
-                    cells.push_back(cellOf(unit.pos, width));
-                std::ranges::sort(cells);
-                cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+                const std::size_t word = cell >> BIT_WORD_SHIFT;
+                if (word < bits.size())
+                    bits[word] |= (std::uint64_t{1} << (cell & BIT_WORD_MASK));
             }
 
-            void prepareOccupancy(int width)
+            static void clearBit(std::vector<std::uint64_t> & bits, std::size_t cell)
+            {
+                const std::size_t word = cell >> BIT_WORD_SHIFT;
+                if (word < bits.size())
+                    bits[word] &= ~(std::uint64_t{1} << (cell & BIT_WORD_MASK));
+            }
+
+            void prepareOccupancy(int width, int height)
             {
                 if (occupancyPrepared)
                     return;
-                fillOccupancy(alliedUnits, width, alliedCells);
-                fillOccupancy(opposingUnits, width, opposingCells);
+                const std::size_t cellCount = static_cast<std::size_t>(std::max(0, width)) *
+                    static_cast<std::size_t>(std::max(0, height));
+                const std::size_t words = (cellCount + BIT_WORD_BITS - 1) / BIT_WORD_BITS;
+                alliedBits.assign(words, 0);
+                opposingBits.assign(words, 0);
+                for (const auto & unit : alliedUnits)
+                    setBit(alliedBits, cellOf(unit.pos, width));
+                for (const auto & unit : opposingUnits)
+                    setBit(opposingBits, cellOf(unit.pos, width));
                 occupancyPrepared = true;
             }
 
-            bool matchesInputs(const std::shared_ptr<const StrategicTravelInputs> & previous)
+            bool matchesMask(const StrategicTravelRecord & rec) const
             {
-                if (!previous)
+                if (rec.activations.empty() || rec.hasOccupiedStops != !occupiedStops.empty() || !rec.targets)
                     return false;
-                if (inputs == previous)
-                    return true;
-                if (previous->hasOccupiedStops != !occupiedStops.empty() || previous->targets != targets ||
-                    previous->opposing != opposingCells || previous->allied != alliedCells)
+                if (targetsPtr != rec.targets && *rec.targets != targets)
                     return false;
-                inputs = previous;
+                if (rec.oppCheckMask.size() != opposingBits.size())
+                    return false;
+                for (std::size_t w = 0; w < opposingBits.size(); ++w)
+                {
+                    if ((opposingBits[w] & rec.oppCheckMask[w]) != rec.oppMasked[w])
+                        return false;
+                }
+                if (!rec.alliedCheckMask.empty())
+                {
+                    if (rec.alliedCheckMask.size() != alliedBits.size())
+                        return false;
+                    for (std::size_t w = 0; w < alliedBits.size(); ++w)
+                    {
+                        if ((alliedBits[w] & rec.alliedCheckMask[w]) != rec.alliedMasked[w])
+                            return false;
+                    }
+                }
                 return true;
             }
 
-            const std::shared_ptr<const StrategicTravelInputs> & saveInputs()
+            const std::shared_ptr<const std::vector<TilePoint>> & saveTargets()
             {
-                if (!inputs)
-                {
-                    inputs = std::make_shared<const StrategicTravelInputs>(StrategicTravelInputs{
-                        !occupiedStops.empty(), opposingCells, alliedCells, targets});
-                }
-                return inputs;
+                if (!targetsPtr)
+                    targetsPtr = std::make_shared<const std::vector<TilePoint>>(targets);
+                return targetsPtr;
             }
 
-            std::vector<std::size_t> alliedCells;
-            std::vector<std::size_t> opposingCells;
-            std::shared_ptr<const StrategicTravelInputs> inputs;
+            std::vector<std::uint64_t> alliedBits;
+            std::vector<std::uint64_t> opposingBits;
+            std::shared_ptr<const std::vector<TilePoint>> targetsPtr;
             bool occupancyPrepared{false};
 
             // Fields are scoped to one side and one post-reply occupancy generation.
@@ -1121,56 +1150,75 @@ namespace Coordinator
                 const std::size_t ctxIdx = static_cast<std::size_t>(fields.context);
                 const std::size_t uIdx = static_cast<std::size_t>(capper.ki);
                 const StrategicTravelRecord * hitRecord = nullptr;
-                StrategicTravelRecord * prior = nullptr;
+                StrategicTravelSlot * priorSlot = nullptr;
                 if (from == capper.pos && self.m_fast && self.m_fast->stockMemo)
                 {
-                    fields.prepareOccupancy(self.m_local.width);
-                    const auto matchesRecord = [&](const StrategicTravelRecord & rec) {
-                        return rec.grid == capper.grid && rec.origin == from &&
-                            rec.movement == capper.move && rec.window == fieldWindow &&
-                            rec.ignoresCollision == ignoresCollision && fields.matchesInputs(rec.inputs);
+                    fields.prepareOccupancy(self.m_local.width, self.m_local.height);
+                    const auto matchSlot = [&](const StrategicTravelSlot & slot) -> const StrategicTravelRecord * {
+                        for (const auto & rec : slot.entries)
+                        {
+                            if (rec.grid == capper.grid && rec.origin == from &&
+                                rec.movement == capper.move && rec.window == fieldWindow &&
+                                rec.ignoresCollision == ignoresCollision && fields.matchesMask(rec))
+                                return &rec;
+                        }
+                        return nullptr;
                     };
                     // Workers read the barrier-frozen master snapshot first so hit work matches 1T/4T/8T identically.
                     if (self.m_isWorkerClone && self.m_masterOwner != nullptr &&
                         self.m_masterOwner->m_fast && self.m_masterOwner->m_fast->stockMemo)
                     {
                         const auto & masterRecs = self.m_masterOwner->m_fast->stockMemo->strategicTravel[ctxIdx];
-                        if (uIdx < masterRecs.size() && matchesRecord(masterRecs[uIdx]))
-                            hitRecord = &masterRecs[uIdx];
+                        if (uIdx < masterRecs.size())
+                            hitRecord = matchSlot(masterRecs[uIdx]);
                     }
                     auto & records = self.m_fast->stockMemo->strategicTravel[ctxIdx];
                     if (records.empty())
                         records.resize(self.m_unitCount);
-                    prior = &records[uIdx];
-                    if (hitRecord == nullptr && matchesRecord(*prior))
-                        hitRecord = prior;
+                    priorSlot = &records[uIdx];
+                    if (hitRecord == nullptr)
+                        hitRecord = matchSlot(*priorSlot);
                 }
                 if (hitRecord != nullptr && self.m_work >= STRATEGIC_TRAVEL_HIT_WORK)
                 {
+                    if (self.m_fast)
+                        ++self.m_fast->strategicTravelHits;
                     pos = fields.turnsByProfile.emplace(profile, hitRecord->activations).first;
                     self.m_work -= STRATEGIC_TRAVEL_HIT_WORK;
                 }
                 else
                 {
+                    if (self.m_fast && from == capper.pos)
+                        ++self.m_fast->strategicTravelMisses;
+                    const bool recordMask = priorSlot != nullptr && !self.m_workerNeedsMainThread;
+                    std::vector<std::uint64_t> targetReachMask;
+                    if (recordMask)
+                        targetReachMask.assign(fields.opposingBits.size(), 0);
                     std::vector<TilePoint> readTiles;
                     readTiles.reserve(fields.targets.size());
                     for (const TilePoint tile : fields.targets)
                     {
                         if (terrain.onGrid(tile.x, tile.y) &&
-                            (!hasStepFloor || fieldWindow == UNBOUNDED_ACTIVATIONS || !outsideTurnReach(tile, fieldWindow)) &&
-                            !unavailableStop(StrategicTravelFields::cellOf(tile, self.m_local.width), tile) &&
-                            (tile == from || UnifiedTeamEvaluator::tileEnterable(terrain, tile)))
-                            readTiles.push_back(tile);
+                            (!hasStepFloor || fieldWindow == UNBOUNDED_ACTIVATIONS || !outsideTurnReach(tile, fieldWindow)))
+                        {
+                            const std::size_t tCell = StrategicTravelFields::cellOf(tile, self.m_local.width);
+                            if (recordMask)
+                                StrategicTravelFields::setBit(targetReachMask, tCell);
+                            if (!unavailableStop(tCell, tile) &&
+                                (tile == from || UnifiedTeamEvaluator::tileEnterable(terrain, tile)))
+                                readTiles.push_back(tile);
+                        }
                     }
                     const std::span<const std::uint32_t> opposing = occGrid;
                     const std::span<const std::uint32_t> freeStops;
-                    // Requests already exclude occupied destinations. A single activation needs no
-                    // intermediate stopping tile, so only transit collision can affect the answer.
+                    // Single activation needs no intermediate stop, so only opposing transit affects the BFS.
                     const auto occupancy = ignoresCollision ? freeStops : opposing;
                     const auto alliedStops = fieldWindow == 1 ? freeStops : fields.occupiedStops;
                     const auto transitOnlyOpponents = ignoresCollision && fieldWindow > 1 ? opposing : freeStops;
+                    std::vector<std::uint64_t> visitedMask;
                     const ActivationField::Limits limits{occupancy, occGen, &self.m_work,
-                        alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents};
+                        alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents,
+                        recordMask ? &visitedMask : nullptr};
                     ActivationField localField;
                     auto & travel = self.m_fast ? self.m_fast->strategicTravel : localField;
                     const auto workBefore = self.m_work;
@@ -1183,10 +1231,42 @@ namespace Coordinator
                     turns.reserve(fields.targets.size());
                     for (const TilePoint tile : fields.targets)
                         turns.push_back(travel.activations(tile.x, tile.y));
-                    if (prior != nullptr && !self.m_workerNeedsMainThread)
+                    if (recordMask)
                     {
-                        *prior = StrategicTravelRecord{capper.grid, from, capper.move, fieldWindow, ignoresCollision,
-                            fields.saveInputs(), turns, workBefore - self.m_work};
+                        const std::size_t words = fields.opposingBits.size();
+                        std::vector<std::uint64_t> oppCheck = targetReachMask;
+                        if (!ignoresCollision || fieldWindow > 1)
+                        {
+                            for (std::size_t w = 0; w < words && w < visitedMask.size(); ++w)
+                                oppCheck[w] |= visitedMask[w];
+                        }
+                        std::vector<std::uint64_t> oppMasked(words, 0);
+                        for (std::size_t w = 0; w < words; ++w)
+                            oppMasked[w] = fields.opposingBits[w] & oppCheck[w];
+                        std::vector<std::uint64_t> alliedCheck;
+                        std::vector<std::uint64_t> alliedMasked;
+                        if (!fields.occupiedStops.empty())
+                        {
+                            alliedCheck = targetReachMask;
+                            if (fieldWindow > 1)
+                            {
+                                for (std::size_t w = 0; w < words && w < visitedMask.size(); ++w)
+                                    alliedCheck[w] |= visitedMask[w];
+                            }
+                            StrategicTravelFields::clearBit(alliedCheck, StrategicTravelFields::cellOf(capper.pos, self.m_local.width));
+                            alliedMasked.resize(words, 0);
+                            for (std::size_t w = 0; w < words; ++w)
+                                alliedMasked[w] = fields.alliedBits[w] & alliedCheck[w];
+                        }
+                        StrategicTravelRecord rec{capper.grid, from, capper.move, fieldWindow, ignoresCollision,
+                            !fields.occupiedStops.empty(), fields.saveTargets(), std::move(oppCheck),
+                            std::move(oppMasked), std::move(alliedCheck), std::move(alliedMasked),
+                            turns, workBefore - self.m_work};
+                        // Preserve slot 0 baseline against failed-trial thrash; store subsequent misses in slot 1.
+                        if (priorSlot->entries[0].activations.empty())
+                            priorSlot->entries[0] = std::move(rec);
+                        else
+                            priorSlot->entries[1] = std::move(rec);
                         if (self.m_isWorkerClone)
                             self.m_fast->stockMemo->workerTravelDeltaSlots.emplace_back(ctxIdx, uIdx);
                     }
@@ -2690,7 +2770,7 @@ namespace Coordinator
         for (const auto & [ctxIdx, uIdx] : state->workerTravelDeltaSlots)
         {
             if (ctxIdx < state->strategicTravel.size() && uIdx < state->strategicTravel[ctxIdx].size())
-                state->strategicTravel[ctxIdx][uIdx] = StockMemoState::StrategicTravelRecord{};
+                state->strategicTravel[ctxIdx][uIdx] = StockMemoState::StrategicTravelSlot{};
         }
         state->workerTravelDeltaSlots.clear();
     }
@@ -2725,7 +2805,15 @@ namespace Coordinator
             auto & dstRecs = dst->strategicTravel[ctxIdx];
             if (dstRecs.size() <= uIdx)
                 dstRecs.resize(uIdx + 1);
-            dstRecs[uIdx] = delta->strategicTravel[ctxIdx][uIdx];
+            auto & dstSlot = dstRecs[uIdx];
+            const auto & srcSlot = delta->strategicTravel[ctxIdx][uIdx];
+            // Preserve master slot 0 incumbent while absorbing the latest worker miss into slot 1.
+            if (dstSlot.entries[0].activations.empty())
+                dstSlot = srcSlot;
+            else if (!srcSlot.entries[1].activations.empty())
+                dstSlot.entries[1] = srcSlot.entries[1];
+            else if (!srcSlot.entries[0].activations.empty())
+                dstSlot.entries[1] = srcSlot.entries[0];
         }
     }
 

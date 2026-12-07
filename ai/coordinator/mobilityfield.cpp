@@ -679,6 +679,9 @@ namespace Coordinator
                                 std::int32_t activationLimit, std::span<const TilePoint> readTiles,
                                 const Limits & limits)
     {
+        constexpr std::size_t VISITED_WORD_BITS = 64;
+        constexpr std::size_t VISITED_WORD_SHIFT = 6;
+        constexpr std::size_t VISITED_WORD_MASK = 63;
         const auto spendSettlement = [&] {
             if (limits.workLeft == nullptr)
                 return true;
@@ -690,7 +693,13 @@ namespace Coordinator
         const auto blocked = [&](std::size_t cell) {
             return cell < limits.occupancy.size() && limits.occupancy[cell] == limits.generation;
         };
+        const auto markVisited = [&](std::size_t cell) {
+            if (limits.visitedMask != nullptr)
+                (*limits.visitedMask)[cell >> VISITED_WORD_SHIFT] |= (std::uint64_t{1} << (cell & VISITED_WORD_MASK));
+        };
         resize(grid.width(), grid.height());
+        if (limits.visitedMask != nullptr)
+            limits.visitedMask->assign((m_states.size() + VISITED_WORD_BITS - 1) / VISITED_WORD_BITS, 0);
         ++m_generation;
         m_heap.clear();
         m_origin = origin;
@@ -698,6 +707,7 @@ namespace Coordinator
         {
             return true;
         }
+        markVisited(index(origin.x, origin.y));
         std::int32_t unsettledReadTiles = 0;
         for (const TilePoint & tile : readTiles)
         {
@@ -772,6 +782,7 @@ namespace Coordinator
                             continue;
                         }
                         const std::size_t neighbourIdx = index(neighbourX, neighbourY);
+                        markVisited(neighbourIdx);
                         if (blocked(neighbourIdx))
                             continue;
                         const std::int32_t cost = grid.uncheckedCost(neighbourIdx, direction);
@@ -838,6 +849,7 @@ namespace Coordinator
                     continue;
                 }
                 const std::size_t neighbourIdx = index(neighbourX, neighbourY);
+                markVisited(neighbourIdx);
                 if (blocked(neighbourIdx))
                     continue;
                 const std::int32_t cost = grid.cost(neighbourX, neighbourY, direction);
@@ -875,6 +887,12 @@ namespace Coordinator
                                                   std::int32_t activationLimit, std::int32_t unsettledReadTiles,
                                                   const Limits & limits)
     {
+        constexpr std::size_t VISITED_WORD_SHIFT = 6;
+        constexpr std::size_t VISITED_WORD_MASK = 63;
+        const auto markVisited = [&](std::size_t cell) {
+            if (limits.visitedMask != nullptr)
+                (*limits.visitedMask)[cell >> VISITED_WORD_SHIFT] |= (std::uint64_t{1} << (cell & VISITED_WORD_MASK));
+        };
         auto & origin = freshState(index(m_origin.x, m_origin.y));
         if (origin.read)
             --unsettledReadTiles;
@@ -923,6 +941,7 @@ namespace Coordinator
                     --*limits.workLeft;
                 }
                 TileState & state = freshState(cell);
+                markVisited(cell);
                 const TilePoint tile{current.x, current.y};
                 const bool occupiedByAlly = cell < limits.occupiedStops.size() &&
                     limits.occupiedStops[cell] == limits.stopGeneration && tile != limits.moverSnapshotTile;
@@ -945,6 +964,7 @@ namespace Coordinator
                     if (!grid.onGrid(x, y))
                         continue;
                     const std::size_t next = index(x, y);
+                    markVisited(next);
                     if (next < limits.occupancy.size() && limits.occupancy[next] == limits.generation)
                         continue;
                     const std::int32_t cost = grid.uncheckedCost(next, direction);
