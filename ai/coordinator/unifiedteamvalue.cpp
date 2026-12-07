@@ -2834,9 +2834,22 @@ namespace Coordinator
             // Evaluate Execute outcome under unified single-owner ledger.
             UnifiedTeamScore polScore = EvalCoreHelper::evaluateOutcome(
                 *this, eval, vacRes.kills, vacRes, f1Res, {}, abandonedCapPts, 0);
+            if (!polScore.valid || m_workerNeedsMainThread)
+                return worstScore;
+            // Deterred counterfactuals only take min(polScore, detScore), so an Execute loss to pruneFloor is already proved.
+            const auto losesToFloorBeforeDeter = [&](const UnifiedTeamScore & score) noexcept {
+                if (pruneFloor == nullptr || !pruneFloor->valid)
+                    return false;
+                const auto pointPrefix = score.primaryRankingKey();
+                const auto floorPrefix = pruneFloor->primaryRankingKey();
+                return pointPrefix < floorPrefix ||
+                    (pointPrefix == floorPrefix &&
+                     pruneFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress);
+            };
+            const bool prunedBeforeDeter = losesToFloorBeforeDeter(polScore);
 
             // P0-4: if any enemy E0 shooter is deterred, re-evaluate full deterred counterfactual preserving HQ safety & all caches.
-            if (polScore.valid && !f1Res.deterredShooters.empty())
+            if (!prunedBeforeDeter && !f1Res.deterredShooters.empty())
             {
                 const VacateRetaliationResult detVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredShooters);
                 const UnifiedTeamScore detScore = EvalCoreHelper::evaluateOutcome(
@@ -2846,7 +2859,8 @@ namespace Coordinator
                 if (!detScore.valid || polScore.strictlyBetterThan(detScore))
                     polScore = detScore;
             }
-            if (polScore.valid && !f1Res.deterredCapShooters.empty() &&
+            if (!prunedBeforeDeter && polScore.valid && !losesToFloorBeforeDeter(polScore) &&
+                !f1Res.deterredCapShooters.empty() &&
                 f1Res.deterredCapShooters.size() < f1Res.deterredShooters.size())
             {
                 const VacateRetaliationResult detCapVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredCapShooters);

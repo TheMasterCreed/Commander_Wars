@@ -1409,6 +1409,53 @@ namespace Coordinator
         }
     }
 
+    namespace
+    {
+        void syncSeenVacatePass(
+            std::uint64_t bestVersion, std::uint64_t & seenVersion,
+            std::unordered_set<std::vector<int>, TeamVectorHash> & seenLosing)
+        {
+            if (bestVersion != seenVersion)
+            {
+                seenLosing.clear();
+                seenVersion = bestVersion;
+            }
+        }
+
+        void flushUnblockedVacateTrials(
+            UnifiedSearchContext & ctx, std::vector<std::vector<int>> & unblockedTrials,
+            std::uint64_t & seenVersion,
+            std::unordered_set<std::vector<int>, TeamVectorHash> & seenLosing)
+        {
+            if (unblockedTrials.empty())
+                return;
+            syncSeenVacatePass(ctx.bestTeamVersion, seenVersion, seenLosing);
+            bool improvedUnblocked = false;
+            ctx.runParallelCandidates(
+                unblockedTrials.size(), ctx.out.bestScore,
+                [&]() { return ctx.evaluator.evalCount() < ctx.maxEvals && ctx.work >= ctx.replayTariff; },
+                [&](std::vector<int> & buf, std::size_t ui) { buf = unblockedTrials[ui]; },
+                [&](std::size_t, const std::vector<int> & trial, const UnifiedTeamScore & score,
+                    ReplyPassEvaluation && econEval) {
+                    const std::vector<int> prevTeam = ctx.out.bestTeam;
+                    const UnifiedTeamScore prevScore = ctx.out.bestScore;
+                    ctx.setBestTeam(trial);
+                    ctx.out.bestScore = score;
+                    ctx.out.bestFireOrders.clear();
+                    ctx.setBestEconEval(std::move(econEval));
+                    ++ctx.out.pairImprovements;
+                    ctx.markVacateDeltaDirty(prevTeam, prevScore);
+                    improvedUnblocked = true;
+                    return true;
+                });
+            if (!improvedUnblocked && ctx.evaluator.evalCount() < ctx.maxEvals && ctx.work >= ctx.replayTariff)
+                seenLosing.insert(unblockedTrials.begin(), unblockedTrials.end());
+            else
+                syncSeenVacatePass(ctx.bestTeamVersion, seenVersion, seenLosing);
+            unblockedTrials.clear();
+        }
+    } // namespace
+
     int UnifiedSearchContext::runGeneralVacateAndCyclePass()
     {
         if (bestTeamVersion == lastVacateVersion)
@@ -1419,6 +1466,10 @@ namespace Coordinator
         const int beforeImp = out.pairImprovements;
         bool hitBudgetStop = false;
         std::vector<std::vector<int>> vacateTrials;
+        std::vector<std::vector<int>> unblockedTrials;
+        // Deduplicate symmetric swaps/cycles within the same bestTeamVersion where floor and committed masks are frozen.
+        std::unordered_set<std::vector<int>, TeamVectorHash> seenPassLosing;
+        std::uint64_t seenPassVersion = bestTeamVersion;
         for (const int slotA : order)
         {
             if (evaluator.evalCount() >= maxEvals || work < replayTariff)
@@ -1537,6 +1588,7 @@ namespace Coordinator
                     pairOptsA.push_back(be.opt);
                 }
             }
+            unblockedTrials.clear();
             for (const int optA : pairOptsA)
             {
                 if (optA == out.bestTeam[static_cast<std::size_t>(slotA)])
@@ -1577,39 +1629,35 @@ namespace Coordinator
                     if ((candA.capture.has_value() || candA.targetUnitId != NO_UNIT || isUnloadA ||
                          isMissileLaunchBundle(candA.source.bundle)) && allFreeA)
                     {
+                        syncSeenVacatePass(bestTeamVersion, seenPassVersion, seenPassLosing);
                         trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
                         trialBuf[static_cast<std::size_t>(slotA)] = optA;
                         if ((!trackLosingTeams || !evaluatedLosingTeams.contains(trialBuf)) &&
-                            allowedByPrior(trialBuf))
+                            !seenPassLosing.contains(trialBuf) && allowedByPrior(trialBuf))
                         {
-                            ReplyPassEvaluation econEval;
-                            const auto score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
-                            if (score.strictlyBetterThan(out.bestScore))
-                            {
-                                const std::vector<int> prevTeam = out.bestTeam;
-                                const UnifiedTeamScore prevScore = out.bestScore;
-                                evaluator.commitLastEvalTransportTargets();
-                                setBestTeam(trialBuf);
-                                out.bestScore = score;
-                                out.bestFireOrders.clear();
-                                setBestEconEval(std::move(econEval));
-                                ++out.pairImprovements;
-                                markVacateDeltaDirty(prevTeam, prevScore);
-                            }
-                            else if (trackLosingTeams)
-                            {
-                                evaluatedLosingTeams.insert(trialBuf);
-                            }
+                            unblockedTrials.push_back(trialBuf);
                         }
                     }
                     continue;
                 }
+                flushUnblockedVacateTrials(*this, unblockedTrials, seenPassVersion, seenPassLosing);
+                if (optA == out.bestTeam[static_cast<std::size_t>(slotA)])
+                {
+                    continue;
+                }
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                {
+                    hitBudgetStop = true;
+                    break;
+                }
                 if (multiDistinctOcc)
                 {
+                    syncSeenVacatePass(bestTeamVersion, seenPassVersion, seenPassLosing);
                     const std::array<std::pair<int, int>, 1> lockedA{{{slotA, optA}}};
                     std::vector<int> multiTeam;
                     if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedA, multiTeam) &&
-                        (!trackLosingTeams || !evaluatedLosingTeams.contains(multiTeam)))
+                        (!trackLosingTeams || !evaluatedLosingTeams.contains(multiTeam)) &&
+                        !seenPassLosing.contains(multiTeam))
                     {
                         ReplyPassEvaluation econEval;
                         const auto score = evaluator.evaluate(multiTeam, &out.bestScore, &econEval);
@@ -1624,10 +1672,13 @@ namespace Coordinator
                             setBestEconEval(std::move(econEval));
                             ++out.pairImprovements;
                             markVacateDeltaDirty(prevTeam, prevScore);
+                            syncSeenVacatePass(bestTeamVersion, seenPassVersion, seenPassLosing);
                         }
-                        else if (trackLosingTeams)
+                        else
                         {
-                            evaluatedLosingTeams.insert(multiTeam);
+                            if (trackLosingTeams)
+                                evaluatedLosingTeams.insert(multiTeam);
+                            seenPassLosing.insert(multiTeam);
                         }
                     }
                     continue;
@@ -1653,7 +1704,13 @@ namespace Coordinator
                 {
                     continue;
                 }
+                syncSeenVacatePass(bestTeamVersion, seenPassVersion, seenPassLosing);
                 collectAugmentingVacateTrials(slotA, optA, slotB, vacateTrials);
+                std::erase_if(vacateTrials, [&](const std::vector<int> & t) { return seenPassLosing.contains(t); });
+                if (vacateTrials.empty())
+                {
+                    continue;
+                }
                 bool improvedChain = false;
                 const std::vector<int> prevChainTeam = out.bestTeam;
                 const UnifiedTeamScore prevChainScore = out.bestScore;
@@ -1674,8 +1731,14 @@ namespace Coordinator
                 {
                     ++out.pairImprovements;
                     markVacateDeltaDirty(prevChainTeam, prevChainScore);
+                    syncSeenVacatePass(bestTeamVersion, seenPassVersion, seenPassLosing);
+                }
+                else if (evaluator.evalCount() < maxEvals && work >= replayTariff)
+                {
+                    seenPassLosing.insert(vacateTrials.begin(), vacateTrials.end());
                 }
             }
+            flushUnblockedVacateTrials(*this, unblockedTrials, seenPassVersion, seenPassLosing);
         }
         if (out.pairImprovements == beforeImp && !hitBudgetStop)
         {
