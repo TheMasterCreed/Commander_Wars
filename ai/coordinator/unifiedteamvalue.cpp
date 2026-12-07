@@ -700,15 +700,26 @@ namespace Coordinator
                     continue;
                 if (p.objective == ObjectiveKind::Headquarters)
                     ++ownerHqs;
+                // Exclude the HQ tile itself: postReplyStock and ferry propValueAtTurn already price its own income.
+                if (p.x == prop.x && p.y == prop.y)
+                    continue;
                 checkedAdd(ownerPropIncome, std::max<MilliFunds>(0, toMilliFunds(p.rawIncomePerTurn)));
             }
             if (ownerHqs != 1)
                 return 0;
             const bool enemyOwner = (rel == Relation::Enemy);
+            const auto & knownUnits = knowledge.units();
             MilliFunds unitCap = 0;
-            for (const auto & u : units)
+            for (std::size_t ki = 0; ki < units.size(); ++ki)
             {
-                if (!u.present || u.enemy != enemyOwner || u.replacementCost <= 0)
+                const auto & u = units[ki];
+                if (!u.present || u.replacementCost <= 0)
+                    continue;
+                // Attribute elimination capital strictly to prop.ownerId so teammates are not double-counted in 3+P games.
+                const bool sameOwner = (ki < knownUnits.size() && knownUnits[ki].ownerId != NO_OWNER)
+                    ? (knownUnits[ki].ownerId == prop.ownerId)
+                    : (u.enemy == enemyOwner);
+                if (!sameOwner)
                     continue;
                 const double hp = u.realHp >= 0.0 ? u.realHp : UNIFIED_HP_STEPS_DOUBLE;
                 checkedAdd(
