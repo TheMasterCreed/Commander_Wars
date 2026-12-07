@@ -974,6 +974,48 @@ namespace Coordinator
             return baseStream * uncovered + accel;
         }
 
+        double capTurnsAtHp(const ProductionEnemyUnit & enemy, std::int32_t capturePointsToCapture,
+                            std::int32_t horizon, double hp) noexcept
+        {
+            if (hp <= 0.0)
+                return static_cast<double>(horizon);
+            const double effRate = std::max(
+                1.0, (static_cast<double>(enemy.captureRate) * std::ceil(hp)) / UNIFIED_PROD_FULL_HP);
+            return std::ceil(static_cast<double>(capturePointsToCapture) / effRate);
+        }
+
+        // Non-lethal capper hits save only capture-turn delay (after repair), never full linear stake.
+        double incrementalDenialFrac(const ProductionEnemyUnit & enemy, std::int32_t capturePointsToCapture,
+                                     std::int32_t horizon, std::int32_t simTurn,
+                                     double startEnemyHp, double threatHpNorm,
+                                     double netProgressHp, double afterEnemyHp,
+                                     double & creditedDenialFrac) noexcept
+        {
+            const double maxFrac = std::min(1.0, startEnemyHp / threatHpNorm);
+            if (maxFrac <= 0.0 || creditedDenialFrac >= maxFrac)
+                return 0.0;
+            if (!enemy.canCapture || enemy.captureRate <= 0)
+            {
+                const double delta = std::min(maxFrac - creditedDenialFrac, std::max(0.0, netProgressHp / threatHpNorm));
+                creditedDenialFrac += delta;
+                return delta;
+            }
+            double targetFrac = maxFrac;
+            if (afterEnemyHp > 0.0)
+            {
+                const double repSteps = ProdInternal::enemyRepairSteps(enemy);
+                const double effAfterHp = std::min(UNIFIED_PROD_FULL_HP, afterEnemyHp + repSteps);
+                const double baseTurns = capTurnsAtHp(enemy, capturePointsToCapture, horizon, startEnemyHp);
+                const double afterTurns = capTurnsAtHp(enemy, capturePointsToCapture, horizon, effAfterHp);
+                const double delayTurns = std::max(0.0, afterTurns - baseTurns);
+                const double remTurns = static_cast<double>(std::max<std::int32_t>(1, horizon - simTurn));
+                targetFrac = std::min(maxFrac, maxFrac * (delayTurns / remTurns));
+            }
+            const double delta = std::max(0.0, targetFrac - creditedDenialFrac);
+            creditedDenialFrac += delta;
+            return delta;
+        }
+
         std::uint8_t slotForEnemy(const ProductionUnitTemplate & tmpl, bool hasSplitAmmo, int enemyIdx) noexcept
         {
             if (!hasSplitAmmo || enemyIdx < 0 || static_cast<std::size_t>(enemyIdx) >= tmpl.weaponSlotVsEnemy.size())
@@ -1197,9 +1239,11 @@ namespace Coordinator
 
         void applyEnemyOwnTurnReply(const CombatSimContext & ctx, const ProductionEnemyUnit & enemy,
                                     double eStrike, double counterDmg, bool speculativeUnbuiltAir,
-                                    double threatStreamAtTurn, double threatHpNorm, double bookFrac,
+                                    double threatStreamAtTurn, double startEnemyHp, double threatHpNorm,
+                                    std::int32_t simTurn, double bookFrac,
                                     double & simHp, double & simEnemyHp,
                                     double & minEnemyHpReached, double & remainingCapHp,
+                                    double & creditedDenialFrac,
                                     double & targetGain, double & targetDenialGain)
         {
             const double ourDefF = Access::modelUnitDefenseFactor(ctx.model, ctx.tmpl, 0, simHp);
@@ -1213,6 +1257,7 @@ namespace Coordinator
             double cDenial = 0.0;
             double afterE = simEnemyHp;
             double cCredited = 0.0;
+            double trialDenialFrac = creditedDenialFrac;
             bool countered = false;
             if (afterUs > 0.0 && counterDmg > 0.0 &&
                 ProdInternal::canDefenderCounter(enemy.minRange, ctx.tmpl.minRange, ctx.tmpl.maxRange,
@@ -1229,26 +1274,34 @@ namespace Coordinator
                 cCapLoss = speculativeUnbuiltAir
                     ? 0.0
                     : (static_cast<double>(enemy.replacementCost) * cCredited) / UNIFIED_PROD_FULL_HP;
-                cDenial = threatStreamAtTurn * (cProgress / threatHpNorm);
+                const double cDenialFrac = incrementalDenialFrac(
+                    enemy, ctx.input.capturePointsToCapture, ctx.horizon, simTurn,
+                    startEnemyHp, threatHpNorm, cProgress, afterE, trialDenialFrac);
+                cDenial = threatStreamAtTurn * cDenialFrac;
                 countered = true;
             }
             if (eUsLoss <= cCapLoss)
                 return;
+            // Enemy-initiated attacks cannot manufacture net-positive gain via counter-fire denial.
+            const double effDenial = std::min(cDenial, std::max(0.0, (eUsLoss - cCapLoss) * bookFrac));
             if (countered)
             {
                 minEnemyHpReached = std::min(minEnemyHpReached, afterE);
                 remainingCapHp = std::max(0.0, remainingCapHp - cCredited);
+                creditedDenialFrac = trialDenialFrac;
                 simEnemyHp = afterE;
             }
             simHp = afterUs;
-            targetGain += (cCapLoss - eUsLoss) * bookFrac + cDenial;
-            targetDenialGain += cDenial;
+            targetGain += (cCapLoss - eUsLoss) * bookFrac + effDenial;
+            targetDenialGain += effDenial;
         }
 
         void applyFastApproachAmbush(const CombatSimContext & ctx, const ProductionEnemyUnit & enemy,
                                      double eStrike, double counterDmg, bool speculativeUnbuiltAir,
-                                     double threatStreamAtTurn, double threatHpNorm, double bookFrac,
+                                     double threatStreamAtTurn, double startEnemyHp, double threatHpNorm,
+                                     std::int32_t simTurn, double bookFrac,
                                      double & simHp, double & simEnemyHp,
+                                     double & creditedDenialFrac,
                                      double & targetGain, double & targetDenialGain)
         {
             if (eStrike <= 0.0 || simEnemyHp <= 0.0)
@@ -1263,6 +1316,7 @@ namespace Coordinator
             double cHp = 0.0;
             double cCapGain = 0.0;
             double cDenial = 0.0;
+            double trialDenialFrac = creditedDenialFrac;
             if (ProdInternal::canDefenderCounter(enemy.minRange, ctx.tmpl.minRange, ctx.tmpl.maxRange,
                                                  ctx.tmpl.canCounterOnRangeAttacks) &&
                 afterUs > 0.0)
@@ -1276,15 +1330,21 @@ namespace Coordinator
                 cCapGain = speculativeUnbuiltAir
                     ? 0.0
                     : (static_cast<double>(enemy.replacementCost) * cHp) / UNIFIED_PROD_FULL_HP;
-                cDenial = threatStreamAtTurn * (cHp / threatHpNorm);
+                const double afterE = std::max(0.0, simEnemyHp - cHp);
+                const double cDenialFrac = incrementalDenialFrac(
+                    enemy, ctx.input.capturePointsToCapture, ctx.horizon, simTurn,
+                    startEnemyHp, threatHpNorm, cHp, afterE, trialDenialFrac);
+                cDenial = threatStreamAtTurn * cDenialFrac;
             }
             // Enemy declines an ambush whose expected trade loses capital against our counter-fire.
             if (usLoss <= cCapGain)
                 return;
+            const double effDenial = std::min(cDenial, std::max(0.0, (usLoss - cCapGain) * bookFrac));
             simHp = afterUs;
             simEnemyHp = std::max(0.0, simEnemyHp - cHp);
-            targetGain += (cCapGain - usLoss) * bookFrac + cDenial;
-            targetDenialGain += cDenial;
+            creditedDenialFrac = trialDenialFrac;
+            targetGain += (cCapGain - usLoss) * bookFrac + effDenial;
+            targetDenialGain += effDenial;
         }
 
         std::int32_t factoryCounterArriveAtTile(const CombatSimContext & ctx,
@@ -1437,6 +1497,7 @@ namespace Coordinator
             double simEnemyHp = enemy.hp;
             double minEnemyReached = enemy.hp;
             double remCapHp = enemy.hp;
+            double creditedFullDenialFrac = 0.0;
             std::int32_t simTurn = fireTurn;
             std::int32_t simAmmo = startAmmo;
             double fullUncovRef = 0.0;
@@ -1464,7 +1525,11 @@ namespace Coordinator
                 const double baseStream =
                     (simTurn > 0 && static_cast<std::size_t>(simTurn) < threatFromTurn.size())
                     ? static_cast<double>(threatFromTurn[static_cast<std::size_t>(simTurn)]) : 0.0;
-                const double fullDenial = baseStream * (progressHp / enemyFullHp);
+                double trialDenialFrac = creditedFullDenialFrac;
+                const double fullDenialFrac = incrementalDenialFrac(
+                    enemy, ctx.input.capturePointsToCapture, ctx.horizon, simTurn,
+                    enemy.hp, enemyFullHp, progressHp, afterEnemyHp, trialDenialFrac);
+                const double fullDenial = baseStream * fullDenialFrac;
                 double ourCounterLoss = 0.0;
                 double retHp = 0.0;
                 if (canDirectCtr && afterEnemyHp > 0.0 && retDmg > 0.0)
@@ -1485,10 +1550,11 @@ namespace Coordinator
                 const double fullStepNet = (enemyCapLoss - ourCounterLoss) * bookFrac + fullDenial;
                 if (fullStepNet <= 0.0)
                     break;
+                creditedFullDenialFrac = trialDenialFrac;
                 fullUncovRef += fullStepNet;
                 const double coveredProgress = coveredShare * (progressHp / enemyFullHp);
                 const double accelDenial = simTurn < prevStopTurn
-                    ? std::max(0.0, baseStream - prevStream) * coveredProgress : 0.0;
+                    ? std::max(0.0, baseStream - prevStream) * coveredShare * fullDenialFrac : 0.0;
                 // A later quote can use only the remaining dated liability.
                 SmallClaimedCoverage stepRelief;
                 const double dKoursSaved = perTurnThreat * bookCoveredRelief(
@@ -1569,8 +1635,10 @@ namespace Coordinator
                 return false;
             const double uncovered = std::max(0.0, 1.0 - std::max(0.0, cov));
             const double arrivalBookFrac = shotTimeFracAt(ctx.horizon, fireTurn);
+            const double startEnemyHp = enemy.hp * remaining;
             double simHp = UNIFIED_PROD_FULL_HP;
-            double simEnemyHp = enemy.hp * remaining;
+            double simEnemyHp = startEnemyHp;
+            double creditedDenialFrac = 0.0;
             std::int32_t simTurn = fireTurn;
             std::int32_t simAmmo = startSlotAmmo;
             double targetGain = 0.0;
@@ -1613,8 +1681,8 @@ namespace Coordinator
                 applyFastApproachAmbush(
                     ctx, enemy, te.eStrike, te.counterDmg, specAir,
                     marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false),
-                    threatHpNorm, arrivalBookFrac,
-                    simHp, simEnemyHp, targetGain, targetDenialGain);
+                    startEnemyHp, threatHpNorm, simTurn, arrivalBookFrac,
+                    simHp, simEnemyHp, creditedDenialFrac, targetGain, targetDenialGain);
             }
             bool coverCounterApplied = false;
             double minEnemyHpReached = simEnemyHp;
@@ -1636,9 +1704,12 @@ namespace Coordinator
                 const double enemyCapLoss = specAir
                     ? 0.0
                     : (static_cast<double>(enemy.replacementCost) * creditedCapHp) / UNIFIED_PROD_FULL_HP;
+                double trialDenialFrac = creditedDenialFrac;
+                const double denialFrac = incrementalDenialFrac(
+                    enemy, ctx.input.capturePointsToCapture, ctx.horizon, simTurn,
+                    startEnemyHp, threatHpNorm, netProgressHp, afterEnemyHp, trialDenialFrac);
                 const double denialSaved =
-                    marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false) *
-                    (netProgressHp / threatHpNorm);
+                    marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false) * denialFrac;
                 double ourCounterLoss = 0.0;
                 double retHp = 0.0;
                 if (afterEnemyHp > 0.0 && te.retDmg > 0.0)
@@ -1652,6 +1723,7 @@ namespace Coordinator
                 const double stepNet = (enemyCapLoss - ourCounterLoss) * bookFrac + denialSaved;
                 if (stepNet <= 0.0)
                     break;
+                creditedDenialFrac = trialDenialFrac;
                 targetGain += stepNet;
                 targetDenialGain += denialSaved;
                 simEnemyHp = afterEnemyHp;
@@ -1673,8 +1745,9 @@ namespace Coordinator
                     applyEnemyOwnTurnReply(
                         ctx, enemy, te.eStrike, te.counterDmg, specAir,
                         marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false),
-                        threatHpNorm, bookFrac,
-                        simHp, simEnemyHp, minEnemyHpReached, remainingCapHp, targetGain, targetDenialGain);
+                        startEnemyHp, threatHpNorm, simTurn, bookFrac,
+                        simHp, simEnemyHp, minEnemyHpReached, remainingCapHp, creditedDenialFrac,
+                        targetGain, targetDenialGain);
                 }
                 ++simTurn;
                 --simAmmo;
@@ -1697,7 +1770,6 @@ namespace Coordinator
             if (targetGain <= 0.0)
                 return false;
             const std::int32_t turnsUsed = std::max<std::int32_t>(1, simTurn - (ctx.spawnTurn + 1));
-            const double startEnemyHp = enemy.hp * remaining;
             entryOut.ei = ei;
             entryOut.origIdx = origIdx;
             entryOut.rate = target1RiskAdjustedRate(
@@ -1917,8 +1989,10 @@ namespace Coordinator
                 ? bleg.firstTargetIndirectRetaliates
                 : (!ctx.tmpl.canMoveAndFire && enemy.canMoveAndFire && bestSq != INVALID_TILE &&
                    (Access::enemyAttackTurnsToTile(ctx.model, bleg.enemyIdx, bestSq) - enemy.spawnDelayTurns) <= 1);
+            const double startEnemyHp = enemy.hp * remaining;
             double minEnemyHpReached = simEnemyHp;
             double remainingCapHp = simEnemyHp;
+            double creditedDenialFrac = 0.0;
             while (simTurn < ctx.horizon && simHp > 0.0 && simEnemyHp > 0.0 && simAmmo > 0)
             {
                 if ((bleg.openFieldMobile || bleg.fasterFleeingEnemy) && simTurn > fireTurn)
@@ -1940,9 +2014,12 @@ namespace Coordinator
                 const double enemyCapLoss = specAir
                     ? 0.0
                     : (static_cast<double>(enemy.replacementCost) * creditedCapHp) / UNIFIED_PROD_FULL_HP;
+                double trialDenialFrac = creditedDenialFrac;
+                const double denialFrac = incrementalDenialFrac(
+                    enemy, ctx.input.capturePointsToCapture, ctx.horizon, simTurn,
+                    startEnemyHp, threatHpNorm, netProgressHp, afterEnemyHp, trialDenialFrac);
                 const double denialSaved =
-                    marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn) *
-                    (netProgressHp / threatHpNorm);
+                    marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn) * denialFrac;
                 double ourCounterLoss = 0.0;
                 double retHp = 0.0;
                 const std::int32_t attackDist = bestSq != INVALID_TILE
@@ -1968,6 +2045,7 @@ namespace Coordinator
                 const double stepNet = (enemyCapLoss - ourCounterLoss) * bookFrac + denialSaved;
                 if (stepNet <= 0.0 && (setupTurn == 0 || simTurn > fireTurn))
                     break;
+                creditedDenialFrac = trialDenialFrac;
                 targetGain += stepNet;
                 targetDenialGain += denialSaved;
                 simEnemyHp = afterEnemyHp;
@@ -1990,8 +2068,9 @@ namespace Coordinator
                     applyEnemyOwnTurnReply(
                         ctx, enemy, bleg.eStrike, bleg.counterDmg, specAir,
                         marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn),
-                        threatHpNorm, bookFrac,
-                        simHp, simEnemyHp, minEnemyHpReached, remainingCapHp, targetGain, targetDenialGain);
+                        startEnemyHp, threatHpNorm, simTurn, bookFrac,
+                        simHp, simEnemyHp, minEnemyHpReached, remainingCapHp, creditedDenialFrac,
+                        targetGain, targetDenialGain);
                 }
                 ++simTurn;
                 --simAmmo;
@@ -2015,7 +2094,6 @@ namespace Coordinator
                 pick.bestDenialGain = targetDenialGain;
                 pick.bestAfterHp = simHp;
                 pick.bestAfterScreenBodies = simScreenBodies;
-                const double startEnemyHp = enemy.hp * remaining;
                 pick.bestClaimedFrac = enemy.hp > 0.0
                     ? std::max(0.0, std::min(remaining, (startEnemyHp - minEnemyHpReached) / enemy.hp))
                     : 0.0;
@@ -3385,8 +3463,10 @@ namespace Coordinator
                         indirectCanBeRetaliated, covScreenIntact, te.eStrike);
                     if (remaining <= 0.0 && relief.netGain <= 0.0)
                         continue;
+                    const double startEnemyHp = enemy.hp * remaining;
                     double simHp = curHp;
-                    double simEnemyHp = enemy.hp * remaining;
+                    double simEnemyHp = startEnemyHp;
+                    double creditedDenialFrac = 0.0;
                     std::int32_t simTurn = fireTurn;
                     std::int32_t simAmmo = startSlotAmmo;
                     std::int32_t simScreenBodies = remScreenBodies;
@@ -3440,8 +3520,8 @@ namespace Coordinator
                         applyFastApproachAmbush(
                             simCtx, enemy, te.eStrike, te.counterDmg, specAir,
                             marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false),
-                            threatHpNorm, arrivalBookFrac,
-                            simHp, simEnemyHp, targetGain, targetDenialGain);
+                            startEnemyHp, threatHpNorm, simTurn, arrivalBookFrac,
+                            simHp, simEnemyHp, creditedDenialFrac, targetGain, targetDenialGain);
                     }
                     bool coverCounterApplied = false;
                     // Track lowest enemy HP reached so between-turn property repair cannot create phantom farming value.
@@ -3465,9 +3545,12 @@ namespace Coordinator
                         const double enemyCapLoss = specAir
                             ? 0.0
                             : (static_cast<double>(enemy.replacementCost) * creditedCapHp) / UNIFIED_PROD_FULL_HP;
+                        double trialDenialFrac = creditedDenialFrac;
+                        const double denialFrac = incrementalDenialFrac(
+                            enemy, m_input.capturePointsToCapture, horizon, simTurn,
+                            startEnemyHp, threatHpNorm, netProgressHp, afterEnemyHp, trialDenialFrac);
                         const double denialSaved =
-                            marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false) *
-                            (netProgressHp / threatHpNorm);
+                            marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false) * denialFrac;
                         double ourCounterLoss = 0.0;
                         double retHp = 0.0;
                         const bool needsFollowupEnemyTurn = afterEnemyHp > 0.0 && (!te.openFieldMobile || simTurn == fireTurn);
@@ -3503,6 +3586,7 @@ namespace Coordinator
                         const double stepNet = (enemyCapLoss - ourCounterLoss) * bookFrac + denialSaved;
                         if (stepNet <= 0.0 && (setupTurn == 0 || simTurn > fireTurn))
                             break;
+                        creditedDenialFrac = trialDenialFrac;
                         targetGain += stepNet;
                         targetDenialGain += denialSaved;
                         simEnemyHp = afterEnemyHp;
@@ -3525,8 +3609,9 @@ namespace Coordinator
                             applyEnemyOwnTurnReply(
                                 simCtx, enemy, te.eStrike, te.counterDmg, specAir,
                                 marginalThreatStreamAt(threatFromTurn, uncovered, prevStream, simTurn, false),
-                                threatHpNorm, bookFrac,
-                                simHp, simEnemyHp, minEnemyHpReached, remainingCapHp, targetGain, targetDenialGain);
+                                startEnemyHp, threatHpNorm, simTurn, bookFrac,
+                                simHp, simEnemyHp, minEnemyHpReached, remainingCapHp, creditedDenialFrac,
+                                targetGain, targetDenialGain);
                         }
                         ++simTurn;
                         --simAmmo;
@@ -3561,7 +3646,6 @@ namespace Coordinator
                         pick.bestRelief = std::move(relief.relief);
                         pick.bestAfterHp = simHp;
                         pick.bestAfterScreenBodies = simScreenBodies;
-                        const double startEnemyHp = enemy.hp * remaining;
                         pick.bestClaimedFrac = enemy.hp > 0.0
                             ? std::max(0.0, std::min(remaining, (startEnemyHp - minEnemyHpReached) / enemy.hp))
                             : 0.0;

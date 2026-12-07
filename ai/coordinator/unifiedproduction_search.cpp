@@ -2250,6 +2250,9 @@ namespace Coordinator
                     if (Access::isSiteOverrunAt(mdl, site, wave, baseForK->coverage, fbCap))
                     {
                         siteHasPrevBase[k] = 0;
+                        // Clearing siteHasPrevBase skips diff invalidation later, so drop stale restored slots.
+                        for (auto & slot : siteSlots[k])
+                            slot.validMask = 0;
                         ++siteHullGen[k];
                         curve.siteHulls[k].clear();
                         curve.siteHullPos[k] = 1;
@@ -5333,7 +5336,10 @@ namespace Coordinator
             }
             if (canMemoSubtree && canonPrefixSorted)
             {
-                usedPrefixSites.reserve(pos);
+                // Include full ctx.sites so exactSubtreeCache never collides across distinct open-site subsets.
+                usedPrefixSites.reserve(nSites + pos);
+                for (const int s : ctx.sites)
+                    usedPrefixSites.push_back(s);
                 for (std::size_t p = 0; p < pos; ++p)
                     usedPrefixSites.push_back(usedSites[p] != 0 ? 1 : 0);
                 populateProjectedSubtreeKeyView(
