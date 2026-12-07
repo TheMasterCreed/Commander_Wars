@@ -3220,6 +3220,58 @@ namespace Coordinator
                             effMinReqGain, preferredGain, prefUtility, prefFrac, relaxedBest.totalValue, curFloor);
                     }
                 }
+                else if (!fast.relaxPaidFerryPassengerCollisions)
+                {
+                    // When a live boat or walk wins preferred, compact Stage 1 finds the max-gain paid chain for the relaxed bound.
+                    std::optional<ProductionFerryBoarding> bestCompactBoarding;
+                    MilliFunds bestCompactGain = 0;
+                    std::vector<ProductionFerryBoarding> triedLastCompact;
+                    const ProductionFerryOfferVisitor visitLastCompact = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
+                        if (preferred != boarding)
+                        {
+                            triedLastCompact.push_back(boarding);
+                            if (gain > bestCompactGain && !boarding.captures.empty())
+                            {
+                                bestCompactGain = gain;
+                                bestCompactBoarding = boarding;
+                            }
+                            apply(boarding, gain);
+                        }
+                        return workSpent < ctx.branchWorkBudget;
+                    };
+                    const ProductionFerryEnumeration compactEnum{work, visitLastCompact, false, true, effMinReqGain, nullptr};
+                    Access::visitPaidFerryCaptures(mdl, site, ti, state, compactEnum);
+                    if (!bestCompactBoarding.has_value() || bestCompactGain <= 0 || workSpent >= ctx.branchWorkBudget)
+                        return;
+                    std::vector<MilliFunds> extraIncByWave;
+                    computePaidFerryExtraIncomeByWave(mdl, site, ti, state, extraIncByWave);
+                    const MilliFunds curFloor = std::max(localBest.totalValue, ctx.seedFloor);
+                    ProductionPlan relaxedBest = localBest;
+                    relaxedBest.totalValue = curFloor;
+                    relaxedBest.budgetExhausted = false;
+                    {
+                        ScopedPaidFerryRelaxGuard relax(fast, extraIncByWave);
+                        applyRelaxed(*bestCompactBoarding, bestCompactGain, relaxedBest, screenSlack, false);
+                    }
+                    if (!relaxedBest.budgetExhausted)
+                    {
+                        if (relaxedBest.totalValue <= curFloor)
+                            return;
+                        const bool noE0Pad = site >= 0 && static_cast<std::size_t>(site) < fast.siteHasE0PadEvent.size() &&
+                            fast.siteHasE0PadEvent[static_cast<std::size_t>(site)] == 0;
+                        if (noE0Pad)
+                            effMinReqGain = tightenPaidFerryMinGain(
+                                effMinReqGain, bestCompactGain, bestCompactGain, 1.0, relaxedBest.totalValue, curFloor);
+                    }
+                    const ProductionFerryOfferVisitor visitRest = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
+                        if (preferred != boarding && std::ranges::find(triedLastCompact, boarding) == triedLastCompact.end())
+                            apply(boarding, gain);
+                        return workSpent < ctx.branchWorkBudget;
+                    };
+                    const ProductionFerryEnumeration restEnum{work, visitRest, false, false, effMinReqGain, nullptr};
+                    Access::visitPaidFerryCaptures(mdl, site, ti, state, restEnum);
+                    return;
+                }
                 const ProductionFerryOfferVisitor visit = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
                     if (preferred != boarding)
                         apply(boarding, gain);
@@ -3300,9 +3352,36 @@ namespace Coordinator
             const MilliFunds curFloor2 = std::max(localBest.totalValue, ctx.seedFloor);
             if (hasGlobalRelax && globalRelaxVal <= curFloor2)
                 return;
-            const MilliFunds stage2MinGain = hasGlobalRelax
+            MilliFunds stage2MinGain = hasGlobalRelax
                 ? tightenPaidFerryMinGain(effMinReqGain, preferredGain, prefUtility, prefFrac, globalRelaxVal, curFloor2)
                 : effMinReqGain;
+            if (!hasGlobalRelax && workSpent < ctx.branchWorkBudget)
+            {
+                // When preferred was non-paid (e.g. live boat), use Stage 1's max-gain paid chain for the global hull-relaxed bound.
+                const auto bestIt = std::ranges::max_element(stage2Candidates, {}, &CollidingPaidFerryOffer::gain);
+                if (bestIt != stage2Candidates.end() && bestIt->gain > 0 && !bestIt->boarding.captures.empty())
+                {
+                    std::vector<MilliFunds> globalExtraInc;
+                    computePaidFerryExtraIncomeByWave(mdl, site, ti, state, globalExtraInc);
+                    ProductionPlan relaxedBest = localBest;
+                    relaxedBest.totalValue = curFloor2;
+                    relaxedBest.budgetExhausted = false;
+                    {
+                        ScopedPaidFerryRelaxGuard relax(fast, globalExtraInc);
+                        applyRelaxed(bestIt->boarding, bestIt->gain, relaxedBest, screenSlack, true);
+                    }
+                    if (!relaxedBest.budgetExhausted)
+                    {
+                        if (relaxedBest.totalValue <= curFloor2)
+                            return;
+                        const bool noE0Pad = site >= 0 && static_cast<std::size_t>(site) < fast.siteHasE0PadEvent.size() &&
+                            fast.siteHasE0PadEvent[static_cast<std::size_t>(site)] == 0;
+                        if (noE0Pad)
+                            stage2MinGain = tightenPaidFerryMinGain(
+                                stage2MinGain, bestIt->gain, bestIt->gain, 1.0, relaxedBest.totalValue, curFloor2);
+                    }
+                }
+            }
             std::stable_sort(stage2Candidates.begin(), stage2Candidates.end(),
                 [](const CollidingPaidFerryOffer & a, const CollidingPaidFerryOffer & b) {
                     return a.gain > b.gain;
