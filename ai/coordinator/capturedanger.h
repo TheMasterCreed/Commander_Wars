@@ -788,10 +788,7 @@ namespace Coordinator
         result.outcomes.resize(targets.size());
         while (true)
         {
-            std::optional<OneActionShot> best;
-            std::size_t bestEdge = 0;
-            double bestDamage = 0;
-            int bestPriority = 0;
+            int maxLivePriority = 0;
             for (std::size_t shooter = 0; shooter < shooterIndices.size(); ++shooter)
             {
                 if (result.chosen[shooter] != NO_ONE_ACTION_TARGET ||
@@ -804,38 +801,70 @@ namespace Coordinator
                 for (std::size_t edge = begin; edge < end; ++edge)
                 {
                     const std::size_t target = edgeTargets[edge];
-                    const std::int32_t hpSteps = ceilHpSteps(hp[target]);
-                    if (hpSteps <= 0 || !canFire(edge, shooter, target))
+                    if (ceilHpSteps(hp[target]) > 0)
+                    {
+                        maxLivePriority = std::max(maxLivePriority, priorityAt(shooter, target));
+                    }
+                }
+            }
+            std::optional<OneActionShot> best;
+            std::size_t bestEdge = 0;
+            double bestDamage = 0;
+            int bestPriority = 0;
+            // Probe highest-priority tiers first so lower-priority edges skip reachability when a priority shot exists.
+            for (int tier = maxLivePriority; tier >= 0 && !best; --tier)
+            {
+                for (std::size_t shooter = 0; shooter < shooterIndices.size(); ++shooter)
+                {
+                    if (result.chosen[shooter] != NO_ONE_ACTION_TARGET ||
+                        (!shooterAllowed.empty() && shooterAllowed[shooter] == 0))
                     {
                         continue;
                     }
-                    ++result.pairsExamined;
-                    const double damage = static_cast<double>(damageAt(edge, shooter, target, hpSteps));
-                    const double remaining = engineHpAfterReply(hp[target], engineShotDamage(damage));
-                    const std::int32_t hpStepsAfter = ceilHpSteps(remaining);
-                    const MilliFunds counter = counterCostAt(edge, shooter, target, hpStepsAfter);
-                    const MilliFunds capital = useRealCapital ? combatCapitalLoss(targets[target].cost, hp[target], remaining)
-                                                              : bookDamage(targets[target].cost, hpSteps - hpStepsAfter);
-                    const MilliFunds net = capital - counter - captureCostAt(edge, shooter, target);
-                    const int priority = priorityAt(shooter, target);
-                    if ((priority > 0 && engineShotDamage(damage) <= 0) || (net <= 0 && priority <= 0) ||
-                        (best && (priority < bestPriority ||
-                                  (priority == bestPriority &&
-                                   !oneActionShotBeats(net, shooterIndices[shooter], targets[target].unitId, best->net,
-                                                       shooterIndices[best->shooter], targets[best->target].unitId)))))
+                    const std::size_t begin = shooterOffsets[shooter];
+                    const std::size_t end = shooterOffsets[shooter + 1];
+                    for (std::size_t edge = begin; edge < end; ++edge)
                     {
-                        continue;
+                        const std::size_t target = edgeTargets[edge];
+                        const std::int32_t hpSteps = ceilHpSteps(hp[target]);
+                        if (hpSteps <= 0)
+                        {
+                            continue;
+                        }
+                        const int priority = priorityAt(shooter, target);
+                        if (priority != tier || !canFire(edge, shooter, target))
+                        {
+                            continue;
+                        }
+                        ++result.pairsExamined;
+                        const double damage = static_cast<double>(damageAt(edge, shooter, target, hpSteps));
+                        const double remaining = engineHpAfterReply(hp[target], engineShotDamage(damage));
+                        const std::int32_t hpStepsAfter = ceilHpSteps(remaining);
+                        const MilliFunds counter = counterCostAt(edge, shooter, target, hpStepsAfter);
+                        const MilliFunds capital = useRealCapital
+                            ? combatCapitalLoss(targets[target].cost, hp[target], remaining)
+                            : bookDamage(targets[target].cost, hpSteps - hpStepsAfter);
+                        const MilliFunds net = capital - counter - captureCostAt(edge, shooter, target);
+                        if ((priority > 0 && engineShotDamage(damage) <= 0) || (net <= 0 && priority <= 0) ||
+                            (best && (priority < bestPriority ||
+                                      (priority == bestPriority &&
+                                       !oneActionShotBeats(net, shooterIndices[shooter], targets[target].unitId,
+                                                           best->net, shooterIndices[best->shooter],
+                                                           targets[best->target].unitId)))))
+                        {
+                            continue;
+                        }
+                        best = OneActionShot{shooter, target, net, hpSteps, hpStepsAfter, counter, INVALID_TILE};
+                        if (useRealCapital)
+                        {
+                            best->realBefore = hp[target];
+                            best->realAfter = remaining;
+                            best->targetCapital = capital;
+                        }
+                        bestEdge = edge;
+                        bestDamage = damage;
+                        bestPriority = priority;
                     }
-                    best = OneActionShot{shooter, target, net, hpSteps, hpStepsAfter, counter, INVALID_TILE};
-                    if (useRealCapital)
-                    {
-                        best->realBefore = hp[target];
-                        best->realAfter = remaining;
-                        best->targetCapital = capital;
-                    }
-                    bestEdge = edge;
-                    bestDamage = damage;
-                    bestPriority = priority;
                 }
             }
             if (!best)

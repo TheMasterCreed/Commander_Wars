@@ -19,8 +19,6 @@ namespace Coordinator
             const auto & tAct = ctx.problem.actors()[static_cast<std::size_t>(termSlot)];
             const int baseTermOpt = chainTeam[static_cast<std::size_t>(termSlot)];
             const int origTermOpt = ctx.out.bestTeam[static_cast<std::size_t>(termSlot)];
-            const std::vector<TilePoint> enemiesT =
-                ctx.evaluator.liveEnemyPositionsFor(tAct.knowledgeUnitIndex, ctx.out.bestTeam);
             const std::size_t mapCells = ctx.gridCells;
             std::vector<std::uint8_t> chainOccupied(mapCells, 0);
             for (std::size_t s = 0; s < ctx.problem.actors().size(); ++s)
@@ -57,7 +55,7 @@ namespace Coordinator
                 {
                     continue;
                 }
-                const auto tKey = ctx.rankVacateCandidateWithEnemies(termSlot, cT, enemiesT);
+                const auto tKey = ctx.rankVacateCandidate(termSlot, tOpt);
                 const auto [rCap, rFire, rSafe, rOffProp, rOffFac, rInRing, rStars, rNegDist] = tKey;
                 (void)rCap;
                 (void)rFire;
@@ -105,32 +103,151 @@ namespace Coordinator
             }
         }
 
-        void indexDisplacementOccupants(
-            const MasterAssignmentProblem & problem, std::span<const int> baseTeam,
-            std::vector<DisplacementTileOccupant> & index)
+        std::uint32_t nextStamp(std::vector<std::uint32_t> & stamps, std::size_t size, std::uint32_t & gen)
         {
+            if (stamps.size() != size)
+            {
+                stamps.assign(size, 0U);
+                gen = 1U;
+                return gen;
+            }
+            if (++gen == 0U)
+            {
+                std::fill(stamps.begin(), stamps.end(), 0U);
+                gen = 1U;
+            }
+            return gen;
+        }
+
+        bool isTileStamped(const UnifiedSearchContext & ctx,
+                           const std::vector<std::uint32_t> & gridStamp,
+                           std::uint32_t gen,
+                           const std::vector<TilePoint> & offGrid,
+                           TilePoint tile)
+        {
+            if (ctx.onSearchGrid(tile))
+                return gridStamp[ctx.gridCell(tile)] == gen;
+            return tileInVec(offGrid, tile);
+        }
+
+        bool stampTileUnique(const UnifiedSearchContext & ctx,
+                             std::vector<std::uint32_t> & gridStamp,
+                             std::uint32_t gen,
+                             std::vector<TilePoint> & offGrid,
+                             TilePoint tile)
+        {
+            if (ctx.onSearchGrid(tile))
+            {
+                const std::size_t cell = ctx.gridCell(tile);
+                if (gridStamp[cell] == gen)
+                    return false;
+                gridStamp[cell] = gen;
+                return true;
+            }
+            if (tileInVec(offGrid, tile))
+                return false;
+            offGrid.push_back(tile);
+            return true;
+        }
+
+        void recordDisplacementOccupantTile(
+            const UnifiedSearchContext & ctx,
+            std::vector<DisplacementTileOccupant> & index,
+            std::uint32_t gen,
+            int slot,
+            TilePoint tile,
+            bool & noOverlap)
+        {
+            index.push_back({{tile.x, tile.y}, slot});
+            if (!ctx.onSearchGrid(tile))
+            {
+                noOverlap = false;
+                return;
+            }
+            const std::size_t cell = ctx.gridCell(tile);
+            if (ctx.dispCellStamp[cell] != gen)
+            {
+                ctx.dispCellStamp[cell] = gen;
+                ctx.dispCellSlot[cell] = slot;
+            }
+            else if (ctx.dispCellSlot[cell] != slot)
+            {
+                ctx.dispCellSlot[cell] = UnifiedSearchContext::MULTI_OCCUPANT_CELL;
+                noOverlap = false;
+            }
+        }
+
+        void indexDisplacementOccupants(
+            const UnifiedSearchContext & ctx, std::span<const int> baseTeam)
+        {
+            auto & index = ctx.displacementOccupants;
             index.clear();
-            index.reserve(problem.actors().size());
-            for (const auto & actor : problem.actors())
+            index.reserve(ctx.problem.actors().size());
+            const std::uint32_t gen = nextStamp(ctx.dispCellStamp, ctx.gridCells, ctx.dispOccupancyGen);
+            if (ctx.dispCellSlot.size() != ctx.gridCells)
+                ctx.dispCellSlot.resize(ctx.gridCells);
+            bool noOverlap = true;
+            for (const auto & actor : ctx.problem.actors())
             {
                 const int slot = actor.canonicalSlot;
                 if (slot < 0 || static_cast<std::size_t>(slot) >= baseTeam.size())
+                {
+                    noOverlap = false;
                     continue;
+                }
                 const int choice = baseTeam[static_cast<std::size_t>(slot)];
                 if (choice < 0 || static_cast<std::size_t>(choice) >= actor.candidates.size())
+                {
+                    noOverlap = false;
                     continue;
+                }
                 const auto & candidate = actor.candidates[static_cast<std::size_t>(choice)];
                 if (isTransportLoadBundle(candidate.source.bundle))
                     continue;
-                const auto recordTile = [&](TilePoint tile) {
-                    index.push_back({{tile.x, tile.y}, slot});
-                };
-                recordTile(candidate.destination);
+                recordDisplacementOccupantTile(ctx, index, gen, slot, candidate.destination, noOverlap);
                 if (isMultiOrSingleUnloadBundle(candidate.source.bundle))
-                    forEachUnloadTile(candidate, recordTile);
+                {
+                    forEachUnloadTile(candidate, [&](TilePoint uTile) {
+                        if (uTile != candidate.destination)
+                            recordDisplacementOccupantTile(ctx, index, gen, slot, uTile, noOverlap);
+                    });
+                }
             }
             // Preserve the original actor order among holders of the same tile.
             std::ranges::stable_sort(index, {}, &DisplacementTileOccupant::coordinates);
+            ctx.dispBaseTeamHasNoOverlap = noOverlap;
+        }
+
+        int lookupFastDisplacementOccupant(
+            const UnifiedSearchContext & ctx,
+            const std::vector<DisplacementTileOccupant> & index,
+            std::span<const std::uint8_t> locked,
+            int skipSlot,
+            TilePoint checkT)
+        {
+            if (ctx.onSearchGrid(checkT))
+            {
+                const std::size_t cell = ctx.gridCell(checkT);
+                if (ctx.dispCellStamp[cell] != ctx.dispOccupancyGen)
+                    return NO_REPLY_PASS_ACTOR;
+                const int occ = ctx.dispCellSlot[cell];
+                if (occ != UnifiedSearchContext::MULTI_OCCUPANT_CELL)
+                {
+                    const auto occIdx = static_cast<std::size_t>(occ);
+                    return (occ != skipSlot && (occIdx >= locked.size() || locked[occIdx] == 0))
+                        ? occ
+                        : NO_REPLY_PASS_ACTOR;
+                }
+            }
+            const auto coordinates = std::pair{checkT.x, checkT.y};
+            auto occupant = std::ranges::lower_bound(index, coordinates, {}, &DisplacementTileOccupant::coordinates);
+            for (; occupant != index.end() && occupant->coordinates == coordinates; ++occupant)
+            {
+                const auto slotIndex = static_cast<std::size_t>(occupant->slot);
+                if (occupant->slot != skipSlot && (slotIndex >= locked.size() || locked[slotIndex] == 0))
+                    return occupant->slot;
+            }
+            return NO_REPLY_PASS_ACTOR;
         }
 
         void inspectDisplacementTileOcc(
@@ -138,34 +255,20 @@ namespace Coordinator
             std::span<const int> trialTeam,
             const std::vector<DisplacementTileOccupant> * index,
             std::span<const std::uint8_t> locked,
-            std::span<const TilePoint> ancestorVacated,
+            const std::vector<std::uint32_t> & ancestorGridStamp,
+            std::uint32_t ancestorGen,
+            const std::vector<TilePoint> & ancestorOffGrid,
             int skipSlot,
             TilePoint checkT,
             int & nextV,
             TilePoint & vTile,
             bool & multiOccConflict)
         {
-            if (tileInVec(ancestorVacated, checkT))
+            if (isTileStamped(ctx, ancestorGridStamp, ancestorGen, ancestorOffGrid, checkT))
                 return;
-            int slot = NO_REPLY_PASS_ACTOR;
-            if (index == nullptr)
-            {
-                slot = ctx.occupantSlotInTeam(trialTeam, checkT, skipSlot, locked);
-            }
-            else
-            {
-                const auto coordinates = std::pair{checkT.x, checkT.y};
-                auto occupant = std::ranges::lower_bound(*index, coordinates, {}, &DisplacementTileOccupant::coordinates);
-                for (; occupant != index->end() && occupant->coordinates == coordinates; ++occupant)
-                {
-                    const auto slotIndex = static_cast<std::size_t>(occupant->slot);
-                    if (occupant->slot != skipSlot && (slotIndex >= locked.size() || locked[slotIndex] == 0))
-                    {
-                        slot = occupant->slot;
-                        break;
-                    }
-                }
-            }
+            const int slot = (index == nullptr)
+                ? ctx.occupantSlotInTeam(trialTeam, checkT, skipSlot, locked)
+                : lookupFastDisplacementOccupant(ctx, *index, locked, skipSlot, checkT);
             if (slot < 0)
                 return;
             if (nextV < 0)
@@ -399,18 +502,26 @@ namespace Coordinator
         {
             int choice;
             std::size_t destinationId;
+            int protectedOccSlot{NO_REPLY_PASS_ACTOR};
+            bool isEnemyHqCap{false};
         };
 
         struct CoupledComponentLocks
         {
             std::vector<std::vector<CoupledLockOption>> optionsByIndex;
+            std::vector<std::uint8_t> indexHasEnemyHqCap;
             std::vector<std::uint8_t> claimedDestinations;
+            std::vector<std::uint8_t> inSubSlotMask;
             std::vector<std::pair<int, int>> lockedMoves;
+            std::vector<int> resolvedTeamBuf;
+            bool subHasEnemyHqCap{false};
 
             CoupledComponentLocks(const UnifiedSearchContext & ctx,
                                   std::span<const int> component,
                                   const std::vector<std::vector<int>> & regimeOpts)
-                : optionsByIndex(component.size())
+                : optionsByIndex(component.size()),
+                  indexHasEnemyHqCap(component.size(), 0),
+                  inSubSlotMask(ctx.problem.actors().size(), 0)
             {
                 // Intern complete tile coordinates so equality is identical even for off-grid tiles.
                 std::map<std::pair<std::int32_t, std::int32_t>, std::size_t> destinationIds;
@@ -422,14 +533,32 @@ namespace Coordinator
                     options.reserve(regimeOpts[slot].size());
                     for (const int choice : regimeOpts[slot])
                     {
-                        const TilePoint tile = actor.candidates[static_cast<std::size_t>(choice)].destination;
+                        const auto & cand = actor.candidates[static_cast<std::size_t>(choice)];
+                        const TilePoint tile = cand.destination;
                         const auto [it, inserted] = destinationIds.try_emplace({tile.x, tile.y}, destinationIds.size());
                         (void)inserted;
-                        options.push_back({choice, it->second});
+                        const bool hqCap = cand.capture.has_value() && ctx.isEnemyHqTile(tile);
+                        if (hqCap)
+                            indexHasEnemyHqCap[idx] = 1;
+                        int protectedOcc = NO_REPLY_PASS_ACTOR;
+                        const int occ = ctx.occupantSlotAt(tile, static_cast<int>(slot));
+                        if (occ >= 0)
+                        {
+                            const auto & occAct = ctx.problem.actors()[static_cast<std::size_t>(occ)];
+                            const int occCh = ctx.out.bestTeam[static_cast<std::size_t>(occ)];
+                            if (occCh >= 0 && occCh < static_cast<int>(occAct.candidates.size()) &&
+                                ctx.isProtectedPartialCapperAt(
+                                    occAct, occAct.candidates[static_cast<std::size_t>(occCh)].destination))
+                            {
+                                protectedOcc = occ;
+                            }
+                        }
+                        options.push_back({choice, it->second, protectedOcc, hqCap});
                     }
                 }
                 claimedDestinations.resize(destinationIds.size());
                 lockedMoves.reserve(component.size());
+                resolvedTeamBuf.reserve(ctx.problem.actors().size());
             }
         };
 
@@ -447,12 +576,11 @@ namespace Coordinator
                 return;
             if (pos == subIndices.size())
             {
-                std::vector<int> resolvedTeam;
-                if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, locks.lockedMoves, resolvedTeam) &&
-                    (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(resolvedTeam)) &&
-                    seenComp.insert(resolvedTeam).second)
+                if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, locks.lockedMoves, locks.resolvedTeamBuf) &&
+                    (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(locks.resolvedTeamBuf)) &&
+                    seenComp.insert(locks.resolvedTeamBuf).second)
                 {
-                    batchTrials.push_back(std::move(resolvedTeam));
+                    batchTrials.push_back(locks.resolvedTeamBuf);
                     if (batchTrials.size() >= UNIFIED_PARALLEL_CHUNK_SIZE &&
                         ctx.runBatchFirstImprovement(batchTrials))
                     {
@@ -463,15 +591,20 @@ namespace Coordinator
             }
             const std::size_t compIdx = subIndices[pos];
             const int slot = component[compIdx];
-            for (const auto & [choice, destination] : locks.optionsByIndex[compIdx])
+            for (const auto & opt : locks.optionsByIndex[compIdx])
             {
-                if (locks.claimedDestinations[destination])
+                if (locks.claimedDestinations[opt.destinationId])
                     continue;
-                locks.claimedDestinations[destination] = 1;
-                locks.lockedMoves.emplace_back(slot, choice);
+                if (!locks.subHasEnemyHqCap && opt.protectedOccSlot >= 0 &&
+                    locks.inSubSlotMask[static_cast<std::size_t>(opt.protectedOccSlot)] == 0)
+                {
+                    continue;
+                }
+                locks.claimedDestinations[opt.destinationId] = 1;
+                locks.lockedMoves.emplace_back(slot, opt.choice);
                 searchSubgraphAssignments(ctx, component, subIndices, pos + 1, locks, seenComp, batchTrials, compWon);
                 locks.lockedMoves.pop_back();
-                locks.claimedDestinations[destination] = 0;
+                locks.claimedDestinations[opt.destinationId] = 0;
                 if (compWon || ctx.work < ctx.replayTariff)
                     return;
             }
@@ -498,16 +631,23 @@ namespace Coordinator
             if (sub.size() == targetK)
             {
                 bool anyDirty = false;
+                bool hasHqCap = false;
                 for (const std::size_t idx : sub)
                 {
                     if (ctx.dirtyCoupledSlots[static_cast<std::size_t>(component[idx])] != 0)
-                    {
                         anyDirty = true;
-                        break;
-                    }
+                    if (locks.indexHasEnemyHqCap[idx] != 0)
+                        hasHqCap = true;
                 }
                 if (anyDirty)
+                {
+                    locks.subHasEnemyHqCap = hasHqCap;
+                    for (const std::size_t idx : sub)
+                        locks.inSubSlotMask[static_cast<std::size_t>(component[idx])] = 1;
                     searchSubgraphAssignments(ctx, component, sub, 0, locks, seenComp, batchTrials, compWon);
+                    for (const std::size_t idx : sub)
+                        locks.inSubSlotMask[static_cast<std::size_t>(component[idx])] = 0;
+                }
                 return;
             }
             for (std::size_t ei = 0; ei < ext.size(); ++ei)
@@ -727,13 +867,19 @@ namespace Coordinator
         return VacateRankKey{isCap, isFire, safe, offProp, offFac, inRing, defStars, -objDist};
     }
 
-    VacateRankKey UnifiedSearchContext::rankVacateCandidate(int slot, int option) const
+    const std::vector<TilePoint> & UnifiedSearchContext::cachedVacateEnemies() const
     {
         if (vacateEnemyVersion != bestTeamVersion)
         {
             vacateEnemies = evaluator.liveEnemyPositions(out.bestTeam);
             vacateEnemyVersion = bestTeamVersion;
         }
+        return vacateEnemies;
+    }
+
+    VacateRankKey UnifiedSearchContext::rankVacateCandidate(int slot, int option) const
+    {
+        const auto & enemies = cachedVacateEnemies();
         if (vacateRanksBySlot.empty())
             vacateRanksBySlot.resize(problem.actors().size());
         const auto & actor = problem.actors()[static_cast<std::size_t>(slot)];
@@ -744,7 +890,7 @@ namespace Coordinator
         if (entry.teamVersion != bestTeamVersion)
         {
             entry.rank = rankVacateCandidateWithEnemies(
-                slot, actor.candidates[static_cast<std::size_t>(option)], vacateEnemies);
+                slot, actor.candidates[static_cast<std::size_t>(option)], enemies);
             entry.teamVersion = bestTeamVersion;
         }
         return entry.rank;
@@ -757,18 +903,19 @@ namespace Coordinator
     {
         const std::size_t nActors = problem.actors().size();
         outTeam = baseTeam;
-        std::vector<std::uint8_t> locked(nActors, 0);
-        std::vector<TilePoint> claimedTiles;
-        claimedTiles.reserve(nActors);
+        auto & scratch = dispScratch;
+        scratch.locked.assign(nActors, 0);
+        scratch.claimedTiles.clear();
+        scratch.claimedOffGrid.clear();
+        const std::uint32_t claimedGen = nextStamp(scratch.claimedGridStamp, gridCells, scratch.claimedGen);
         bool lockedHasHqCap = false;
         for (const auto & [s, opt] : lockedMoves)
         {
             if (s < 0 || static_cast<std::size_t>(s) >= nActors)
-            {
                 return false;
-            }
             const auto & act = problem.actors()[static_cast<std::size_t>(s)];
-            if (opt < 0 || opt >= static_cast<int>(act.candidates.size()) || locked[static_cast<std::size_t>(s)] != 0)
+            if (opt < 0 || opt >= static_cast<int>(act.candidates.size()) ||
+                scratch.locked[static_cast<std::size_t>(s)] != 0)
             {
                 return false;
             }
@@ -780,151 +927,177 @@ namespace Coordinator
                 return false;
             }
             if (c.capture.has_value() && isEnemyHqTile(c.destination))
-            {
                 lockedHasHqCap = true;
-            }
             outTeam[static_cast<std::size_t>(s)] = opt;
-            locked[static_cast<std::size_t>(s)] = 1;
+            scratch.locked[static_cast<std::size_t>(s)] = 1;
             if (!isTransportLoadBundle(c.source.bundle))
             {
-                if (tileInVec(claimedTiles, c.destination))
-                {
+                if (!stampTileUnique(*this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, c.destination))
                     return false;
-                }
-                claimedTiles.push_back(c.destination);
+                scratch.claimedTiles.push_back(c.destination);
                 if (isMultiOrSingleUnloadBundle(c.source.bundle))
                 {
                     bool dropConflict = false;
                     forEachUnloadTile(c, [&](TilePoint uTile) {
                         if (dropConflict || uTile == c.destination)
-                        {
                             return;
-                        }
-                        if (tileInVec(claimedTiles, uTile))
+                        if (!stampTileUnique(*this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, uTile))
                         {
                             dropConflict = true;
                             return;
                         }
-                        claimedTiles.push_back(uTile);
+                        scratch.claimedTiles.push_back(uTile);
                     });
                     if (dropConflict)
-                    {
                         return false;
-                    }
                 }
             }
         }
 
-        std::vector<int> displacedSlots;
-        for (std::size_t s = 0; s < nActors; ++s)
-        {
-            if (locked[s] != 0)
-            {
-                continue;
-            }
-            const auto & act = problem.actors()[s];
-            const int ch = outTeam[s];
-            if (ch < 0 || ch >= static_cast<int>(act.candidates.size()))
-            {
-                continue;
-            }
-            const auto & c = act.candidates[static_cast<std::size_t>(ch)];
-            if (isTransportLoadBundle(c.source.bundle))
-            {
-                continue;
-            }
-            bool displaced = tileInVec(claimedTiles, c.destination);
-            if (!displaced && isMultiOrSingleUnloadBundle(c.source.bundle))
-            {
-                forEachUnloadTile(c, [&](TilePoint uTile) {
-                    if (tileInVec(claimedTiles, uTile))
-                    {
-                        displaced = true;
-                    }
-                });
-            }
-            if (displaced)
-            {
-                displacedSlots.push_back(static_cast<int>(s));
-            }
-        }
-
         const std::vector<DisplacementTileOccupant> * occupiedTiles = nullptr;
-        if (!displacedSlots.empty() && &baseTeam == &out.bestTeam)
+        if (&baseTeam == &out.bestTeam)
         {
-            // Outgoing choices change only when a slot becomes locked. Occupancy
-            // queries ignore locked slots, so the base index remains authoritative.
+            // Outgoing choices change only when a slot becomes locked, so the base grid index stays authoritative.
             if (displacementOccupancyVersion != bestTeamVersion)
             {
-                indexDisplacementOccupants(problem, baseTeam, displacementOccupants);
+                indexDisplacementOccupants(*this, baseTeam);
                 displacementOccupancyVersion = bestTeamVersion;
             }
             occupiedTiles = &displacementOccupants;
         }
 
-        for (const int startSlot : displacedSlots)
+        scratch.displacedSlots.clear();
+        if (occupiedTiles != nullptr)
         {
-            if (locked[static_cast<std::size_t>(startSlot)] != 0)
+            const std::uint32_t dispGen = nextStamp(scratch.displacedStamp, nActors, scratch.displacedGen);
+            for (const TilePoint tile : scratch.claimedTiles)
             {
-                continue;
+                if (onSearchGrid(tile))
+                {
+                    const std::size_t cell = gridCell(tile);
+                    if (dispCellStamp[cell] != dispOccupancyGen)
+                        continue;
+                    const int occ = dispCellSlot[cell];
+                    if (occ != MULTI_OCCUPANT_CELL)
+                    {
+                        const auto occIdx = static_cast<std::size_t>(occ);
+                        if (scratch.locked[occIdx] == 0 && scratch.displacedStamp[occIdx] != dispGen)
+                        {
+                            scratch.displacedStamp[occIdx] = dispGen;
+                            scratch.displacedSlots.push_back(occ);
+                        }
+                        continue;
+                    }
+                }
+                const auto coords = std::pair{tile.x, tile.y};
+                auto it = std::ranges::lower_bound(*occupiedTiles, coords, {}, &DisplacementTileOccupant::coordinates);
+                for (; it != occupiedTiles->end() && it->coordinates == coords; ++it)
+                {
+                    const auto occIdx = static_cast<std::size_t>(it->slot);
+                    if (scratch.locked[occIdx] == 0 && scratch.displacedStamp[occIdx] != dispGen)
+                    {
+                        scratch.displacedStamp[occIdx] = dispGen;
+                        scratch.displacedSlots.push_back(it->slot);
+                    }
+                }
             }
+            if (scratch.displacedSlots.size() > 1)
+                std::sort(scratch.displacedSlots.begin(), scratch.displacedSlots.end());
+        }
+        else
+        {
+            for (std::size_t s = 0; s < nActors; ++s)
+            {
+                if (scratch.locked[s] != 0)
+                    continue;
+                const auto & act = problem.actors()[s];
+                const int ch = outTeam[s];
+                if (ch < 0 || ch >= static_cast<int>(act.candidates.size()))
+                    continue;
+                const auto & c = act.candidates[static_cast<std::size_t>(ch)];
+                if (isTransportLoadBundle(c.source.bundle))
+                    continue;
+                bool displaced = isTileStamped(
+                    *this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, c.destination);
+                if (!displaced && isMultiOrSingleUnloadBundle(c.source.bundle))
+                {
+                    forEachUnloadTile(c, [&](TilePoint uTile) {
+                        if (isTileStamped(*this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, uTile))
+                            displaced = true;
+                    });
+                }
+                if (displaced)
+                    scratch.displacedSlots.push_back(static_cast<int>(s));
+            }
+        }
+
+        if (!scratch.displacedSlots.empty())
+        {
+            if (scratch.parentSlot.size() != nActors)
+            {
+                scratch.parentSlot.resize(nActors);
+                scratch.parentOpt.resize(nActors);
+                scratch.bestEdgeKey.resize(nActors);
+                scratch.bestEdgeOpt.resize(nActors);
+            }
+        }
+
+        for (const int startSlot : scratch.displacedSlots)
+        {
+            if (scratch.locked[static_cast<std::size_t>(startSlot)] != 0)
+                continue;
             const auto & startAct = problem.actors()[static_cast<std::size_t>(startSlot)];
             if (!unifiedCanChangeSlot(problem, startAct))
-            {
                 return false;
-            }
             const int startCh = outTeam[static_cast<std::size_t>(startSlot)];
             if (!lockedHasHqCap && startCh >= 0 && startCh < static_cast<int>(startAct.candidates.size()) &&
                 isProtectedPartialCapperAt(startAct, startAct.candidates[static_cast<std::size_t>(startCh)].destination))
             {
                 return false;
             }
-            std::vector<std::uint8_t> visited(nActors, 0);
-            std::vector<int> parentSlot(nActors, -1);
-            std::vector<int> parentOpt(nActors, NO_CANDIDATE);
-            std::queue<int> bfs;
-            visited[static_cast<std::size_t>(startSlot)] = 1;
-            bfs.push(startSlot);
-            int termSlot = -1;
+            const std::uint32_t visGen = nextStamp(scratch.visitedStamp, nActors, scratch.visitedGen);
+            scratch.visitedStamp[static_cast<std::size_t>(startSlot)] = visGen;
+            scratch.parentSlot[static_cast<std::size_t>(startSlot)] = NO_REPLY_PASS_ACTOR;
+            scratch.parentOpt[static_cast<std::size_t>(startSlot)] = NO_CANDIDATE;
+            scratch.bfsQueue.clear();
+            scratch.bfsQueue.push_back(startSlot);
+            std::size_t qHead = 0;
+            int termSlot = NO_REPLY_PASS_ACTOR;
             int termOpt = NO_CANDIDATE;
             VacateRankKey bestTermKey{-1, -1, -1, -1, -1, -1, -1, std::numeric_limits<int>::min()};
 
-            while (!bfs.empty() && termSlot < 0)
+            while (qHead < scratch.bfsQueue.size() && termSlot < 0)
             {
-                const std::size_t layerSize = bfs.size();
-                for (std::size_t li = 0; li < layerSize; ++li)
+                const std::size_t layerEnd = scratch.bfsQueue.size();
+                for (; qHead < layerEnd; ++qHead)
                 {
-                    const int u = bfs.front();
-                    bfs.pop();
+                    const int u = scratch.bfsQueue[qHead];
                     const auto & uAct = problem.actors()[static_cast<std::size_t>(u)];
                     const int curUOpt = outTeam[static_cast<std::size_t>(u)];
-                    std::vector<TilePoint> ancestorVacated;
-                    for (int anc = parentSlot[static_cast<std::size_t>(u)]; anc >= 0;
-                         anc = parentSlot[static_cast<std::size_t>(anc)])
+                    const std::uint32_t ancGen = nextStamp(scratch.ancestorGridStamp, gridCells, scratch.ancestorGen);
+                    scratch.ancestorOffGrid.clear();
+                    for (int anc = scratch.parentSlot[static_cast<std::size_t>(u)]; anc >= 0;
+                         anc = scratch.parentSlot[static_cast<std::size_t>(anc)])
                     {
                         const auto & ancAct = problem.actors()[static_cast<std::size_t>(anc)];
                         const int ancCh = outTeam[static_cast<std::size_t>(anc)];
                         if (ancCh >= 0 && ancCh < static_cast<int>(ancAct.candidates.size()))
                         {
-                            ancestorVacated.push_back(ancAct.candidates[static_cast<std::size_t>(ancCh)].destination);
+                            stampTileUnique(*this, scratch.ancestorGridStamp, ancGen, scratch.ancestorOffGrid,
+                                            ancAct.candidates[static_cast<std::size_t>(ancCh)].destination);
                         }
                     }
-                    std::unordered_map<int, std::pair<VacateRankKey, int>> bestEdgeToNext;
+                    const std::uint32_t eGen = nextStamp(scratch.edgeStamp, nActors, scratch.edgeGen);
                     for (int opt = 0; opt < static_cast<int>(uAct.candidates.size()); ++opt)
                     {
                         if (opt == curUOpt)
-                        {
                             continue;
-                        }
                         const auto & c = uAct.candidates[static_cast<std::size_t>(opt)];
                         if (!c.plannable ||
                             const_cast<UnifiedSearchContext *>(this)->isDisallowedNoopCondUnload(uAct, c) ||
                             isDisallowedPartialCapAbandonAt(uAct, c) ||
-                            !breakthroughDepsMetBest(u, c))
-                        {
-                            continue;
-                        }
-                        if (hasAnyConditionalUnload(uAct, c))
+                            !breakthroughDepsMetBest(u, c) ||
+                            hasAnyConditionalUnload(uAct, c))
                         {
                             continue;
                         }
@@ -933,9 +1106,7 @@ namespace Coordinator
                         if (isLoad)
                         {
                             if (isForwardRendezvousLoad(c) && !isForwardRendezvousTransportAt(outTeam, c.origin, c))
-                            {
                                 continue;
-                            }
                             const auto key = rankVacateCandidate(u, opt);
                             if (termSlot < 0 || key > bestTermKey ||
                                 (key == bestTermKey && (u < termSlot || (u == termSlot && opt < termOpt))))
@@ -946,38 +1117,34 @@ namespace Coordinator
                             }
                             continue;
                         }
-                        if (tileInVec(claimedTiles, c.destination))
-                        {
+                        if (isTileStamped(*this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, c.destination))
                             continue;
-                        }
                         bool claimedDropConflict = false;
-                        int nextV = -1;
+                        int nextV = NO_REPLY_PASS_ACTOR;
                         TilePoint vTile = INVALID_TILE;
                         bool multiOccConflict = false;
                         inspectDisplacementTileOcc(
-                            *this, outTeam, occupiedTiles, locked, ancestorVacated,
+                            *this, outTeam, occupiedTiles, scratch.locked,
+                            scratch.ancestorGridStamp, ancGen, scratch.ancestorOffGrid,
                             u, c.destination, nextV, vTile, multiOccConflict);
                         if (isUnload)
                         {
                             forEachUnloadTile(c, [&](TilePoint uTile) {
                                 if (uTile == c.destination)
-                                {
                                     return;
-                                }
-                                if (tileInVec(claimedTiles, uTile))
+                                if (isTileStamped(*this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, uTile))
                                 {
                                     claimedDropConflict = true;
                                     return;
                                 }
                                 inspectDisplacementTileOcc(
-                                    *this, outTeam, occupiedTiles, locked, ancestorVacated,
+                                    *this, outTeam, occupiedTiles, scratch.locked,
+                                    scratch.ancestorGridStamp, ancGen, scratch.ancestorOffGrid,
                                     u, uTile, nextV, vTile, multiOccConflict);
                             });
                         }
                         if (claimedDropConflict)
-                        {
                             continue;
-                        }
                         if (nextV < 0 && !multiOccConflict)
                         {
                             const auto key = rankVacateCandidate(u, opt);
@@ -990,123 +1157,123 @@ namespace Coordinator
                             }
                             continue;
                         }
-                        if (termSlot >= 0 || multiOccConflict)
-                        {
-                            continue;
-                        }
-                        if (nextV < 0 || visited[static_cast<std::size_t>(nextV)] != 0)
+                        if (termSlot >= 0 || multiOccConflict || nextV < 0 ||
+                            scratch.visitedStamp[static_cast<std::size_t>(nextV)] == visGen)
                         {
                             continue;
                         }
                         const auto & vAct = problem.actors()[static_cast<std::size_t>(nextV)];
-                        if (!unifiedCanChangeSlot(problem, vAct))
-                        {
-                            continue;
-                        }
-                        if (!lockedHasHqCap && isProtectedPartialCapperAt(vAct, vTile))
+                        if (!unifiedCanChangeSlot(problem, vAct) ||
+                            (!lockedHasHqCap && isProtectedPartialCapperAt(vAct, vTile)))
                         {
                             continue;
                         }
                         const auto key = rankVacateCandidate(u, opt);
-                        auto it = bestEdgeToNext.find(nextV);
-                        if (it == bestEdgeToNext.end() || key > it->second.first ||
-                            (key == it->second.first && opt < it->second.second))
+                        const auto nvIdx = static_cast<std::size_t>(nextV);
+                        if (scratch.edgeStamp[nvIdx] != eGen || key > scratch.bestEdgeKey[nvIdx] ||
+                            (key == scratch.bestEdgeKey[nvIdx] && opt < scratch.bestEdgeOpt[nvIdx]))
                         {
-                            bestEdgeToNext[nextV] = {key, opt};
+                            scratch.edgeStamp[nvIdx] = eGen;
+                            scratch.bestEdgeKey[nvIdx] = key;
+                            scratch.bestEdgeOpt[nvIdx] = opt;
                         }
                     }
                     if (termSlot < 0)
                     {
                         for (const int candV : order)
                         {
-                            const auto it = bestEdgeToNext.find(candV);
-                            if (it == bestEdgeToNext.end() || visited[static_cast<std::size_t>(candV)] != 0)
-                            {
+                            const auto cvIdx = static_cast<std::size_t>(candV);
+                            if (scratch.edgeStamp[cvIdx] != eGen || scratch.visitedStamp[cvIdx] == visGen)
                                 continue;
-                            }
-                            visited[static_cast<std::size_t>(candV)] = 1;
-                            parentSlot[static_cast<std::size_t>(candV)] = u;
-                            parentOpt[static_cast<std::size_t>(candV)] = it->second.second;
-                            bfs.push(candV);
+                            scratch.visitedStamp[cvIdx] = visGen;
+                            scratch.parentSlot[cvIdx] = u;
+                            scratch.parentOpt[cvIdx] = scratch.bestEdgeOpt[cvIdx];
+                            scratch.bfsQueue.push_back(candV);
                         }
                     }
                 }
             }
             if (termSlot < 0)
-            {
                 return false;
-            }
-            std::vector<std::pair<int, int>> chainMoves;
-            chainMoves.emplace_back(termSlot, termOpt);
-            for (int cur = termSlot; cur != startSlot; cur = parentSlot[static_cast<std::size_t>(cur)])
+            scratch.chainMoves.clear();
+            scratch.chainMoves.emplace_back(termSlot, termOpt);
+            for (int cur = termSlot; cur != startSlot; cur = scratch.parentSlot[static_cast<std::size_t>(cur)])
             {
-                chainMoves.emplace_back(parentSlot[static_cast<std::size_t>(cur)],
-                                        parentOpt[static_cast<std::size_t>(cur)]);
+                scratch.chainMoves.emplace_back(scratch.parentSlot[static_cast<std::size_t>(cur)],
+                                                scratch.parentOpt[static_cast<std::size_t>(cur)]);
             }
-            for (const auto & [cSlot, cOpt] : chainMoves)
+            for (const auto & [cSlot, cOpt] : scratch.chainMoves)
             {
                 outTeam[static_cast<std::size_t>(cSlot)] = cOpt;
-                locked[static_cast<std::size_t>(cSlot)] = 1;
+                scratch.locked[static_cast<std::size_t>(cSlot)] = 1;
                 const auto & c = problem.actors()[static_cast<std::size_t>(cSlot)]
                     .candidates[static_cast<std::size_t>(cOpt)];
                 if (!isTransportLoadBundle(c.source.bundle))
                 {
-                    if (!tileInVec(claimedTiles, c.destination))
-                    {
-                        claimedTiles.push_back(c.destination);
-                    }
+                    if (stampTileUnique(*this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, c.destination))
+                        scratch.claimedTiles.push_back(c.destination);
+                    else
+                        return false;
                     if (isMultiOrSingleUnloadBundle(c.source.bundle))
                     {
+                        bool chainDropOverlap = false;
                         forEachUnloadTile(c, [&](TilePoint uTile) {
-                            if (uTile != c.destination && !tileInVec(claimedTiles, uTile))
-                            {
-                                claimedTiles.push_back(uTile);
-                            }
+                            if (chainDropOverlap || uTile == c.destination)
+                                return;
+                            if (stampTileUnique(*this, scratch.claimedGridStamp, claimedGen, scratch.claimedOffGrid, uTile))
+                                scratch.claimedTiles.push_back(uTile);
+                            else
+                                chainDropOverlap = true;
                         });
+                        if (chainDropOverlap)
+                            return false;
                     }
                 }
             }
         }
 
-        std::vector<TilePoint> finalOccupied;
-        finalOccupied.reserve(nActors);
+        if (occupiedTiles != nullptr && dispBaseTeamHasNoOverlap)
+        {
+            // Unlocked actors keep pairwise-disjoint baseTeam tiles, so only claimedTiles need overlap verification.
+            for (const TilePoint tile : scratch.claimedTiles)
+            {
+                if (!onSearchGrid(tile))
+                    return false;
+                const std::size_t cell = gridCell(tile);
+                if (dispCellStamp[cell] == dispOccupancyGen)
+                {
+                    const int occ = dispCellSlot[cell];
+                    if (occ >= 0 && scratch.locked[static_cast<std::size_t>(occ)] == 0)
+                        return false;
+                }
+            }
+            return allowedByPrior(outTeam);
+        }
+
+        const std::uint32_t finalGen = nextStamp(scratch.finalOccGridStamp, gridCells, scratch.finalOccGen);
+        scratch.finalOccOffGrid.clear();
         for (std::size_t s = 0; s < nActors; ++s)
         {
             const auto & act = problem.actors()[s];
             const int ch = outTeam[s];
             if (ch < 0 || ch >= static_cast<int>(act.candidates.size()))
-            {
                 return false;
-            }
             const auto & c = act.candidates[static_cast<std::size_t>(ch)];
             if (isTransportLoadBundle(c.source.bundle))
-            {
                 continue;
-            }
-            if (tileInVec(finalOccupied, c.destination))
-            {
+            if (!stampTileUnique(*this, scratch.finalOccGridStamp, finalGen, scratch.finalOccOffGrid, c.destination))
                 return false;
-            }
-            finalOccupied.push_back(c.destination);
             if (isMultiOrSingleUnloadBundle(c.source.bundle))
             {
                 bool dropOverlap = false;
                 forEachUnloadTile(c, [&](TilePoint uTile) {
                     if (dropOverlap || uTile == c.destination)
-                    {
                         return;
-                    }
-                    if (tileInVec(finalOccupied, uTile))
-                    {
+                    if (!stampTileUnique(*this, scratch.finalOccGridStamp, finalGen, scratch.finalOccOffGrid, uTile))
                         dropOverlap = true;
-                        return;
-                    }
-                    finalOccupied.push_back(uTile);
                 });
                 if (dropOverlap)
-                {
                     return false;
-                }
             }
         }
         return allowedByPrior(outTeam);
@@ -1138,8 +1305,6 @@ namespace Coordinator
                 outTrials.push_back(std::move(trial));
             }
         };
-        const std::vector<TilePoint> enemiesB =
-            evaluator.liveEnemyPositionsFor(actorB.knowledgeUnitIndex, out.bestTeam);
         std::unordered_map<DirectRegimeKey, std::pair<VacateRankKey, int>, DirectRegimeKeyHash> bestDirectByKey;
         std::unordered_map<int, std::pair<VacateRankKey, int>> bestPushPerOcc;
         std::vector<int> directSpecialOpts;
@@ -1188,7 +1353,7 @@ namespace Coordinator
             {
                 continue;
             }
-            const auto key = rankVacateCandidateWithEnemies(slotB, cB, enemiesB);
+            const auto key = rankVacateCandidate(slotB, optB);
             const bool directFree = isLoadB ||
                 (!teamIndex.destinationTaken(out.bestTeam, slotB, cB.destination) && allDropsFreeB);
             const bool swapsWithA = !isLoadB && cB.destination == curDestA && allDropsFreeB;
@@ -1268,7 +1433,7 @@ namespace Coordinator
         for (const int optB : directSpecialOpts)
         {
             orderedDirect.push_back({
-                rankVacateCandidateWithEnemies(slotB, actorB.candidates[static_cast<std::size_t>(optB)], enemiesB),
+                rankVacateCandidate(slotB, optB),
                 RANK_DIRECT_SPECIAL_TIER,
                 optB});
         }
@@ -1484,9 +1649,7 @@ namespace Coordinator
             const auto & actorA = problem.actors()[static_cast<std::size_t>(slotA)];
             const int curOptA = out.bestTeam[static_cast<std::size_t>(slotA)];
             const auto & curCandA = actorA.candidates[static_cast<std::size_t>(curOptA)];
-            const std::vector<TilePoint> enemiesA =
-                evaluator.liveEnemyPositionsFor(actorA.knowledgeUnitIndex, out.bestTeam);
-            const auto curRankA = rankVacateCandidateWithEnemies(slotA, curCandA, enemiesA);
+            const auto curRankA = rankVacateCandidate(slotA, curOptA);
             const auto [cCapA, cFireA, cSafeA, cOffPropA, cOffFacA, cInRingA, cStarsA, cNegDistA] = curRankA;
             (void)cCapA;
             (void)cFireA;
@@ -1500,6 +1663,9 @@ namespace Coordinator
                 int opt{NO_CANDIDATE};
             };
             std::vector<BlockedTileEntry> bestBlockedByTile;
+            const std::uint32_t blkGen = nextStamp(blockedTileStamp, gridCells, blockedTileGen);
+            if (blockedTileIdx.size() != gridCells)
+                blockedTileIdx.resize(gridCells);
             for (int optA = 0; optA < static_cast<int>(actorA.candidates.size()); ++optA)
             {
                 if (optA == curOptA)
@@ -1545,7 +1711,7 @@ namespace Coordinator
                 {
                     continue;
                 }
-                const auto rk = rankVacateCandidateWithEnemies(slotA, c, enemiesA);
+                const auto rk = rankVacateCandidate(slotA, optA);
                 const auto [rCap, rFire, rSafe, rOffProp, rOffFac, rInRing, rStars, rNegDist] = rk;
                 (void)rCap;
                 (void)rFire;
@@ -1560,17 +1726,39 @@ namespace Coordinator
                 {
                     continue;
                 }
-                auto bIt = std::ranges::find_if(bestBlockedByTile, [&](const BlockedTileEntry & e) {
-                    return e.tile == c.destination;
-                });
-                if (bIt == bestBlockedByTile.end())
+                if (onSearchGrid(c.destination))
                 {
-                    bestBlockedByTile.push_back({c.destination, rk, optA});
+                    const std::size_t cell = gridCell(c.destination);
+                    if (blockedTileStamp[cell] != blkGen)
+                    {
+                        blockedTileStamp[cell] = blkGen;
+                        blockedTileIdx[cell] = bestBlockedByTile.size();
+                        bestBlockedByTile.push_back({c.destination, rk, optA});
+                    }
+                    else
+                    {
+                        auto & entry = bestBlockedByTile[blockedTileIdx[cell]];
+                        if (rk > entry.key || (rk == entry.key && optA < entry.opt))
+                        {
+                            entry.key = rk;
+                            entry.opt = optA;
+                        }
+                    }
                 }
-                else if (rk > bIt->key || (rk == bIt->key && optA < bIt->opt))
+                else
                 {
-                    bIt->key = rk;
-                    bIt->opt = optA;
+                    auto bIt = std::ranges::find_if(bestBlockedByTile, [&](const BlockedTileEntry & e) {
+                        return e.tile == c.destination;
+                    });
+                    if (bIt == bestBlockedByTile.end())
+                    {
+                        bestBlockedByTile.push_back({c.destination, rk, optA});
+                    }
+                    else if (rk > bIt->key || (rk == bIt->key && optA < bIt->opt))
+                    {
+                        bIt->key = rk;
+                        bIt->opt = optA;
+                    }
                 }
             }
             std::stable_sort(bestBlockedByTile.begin(), bestBlockedByTile.end(),
@@ -2374,7 +2562,6 @@ namespace Coordinator
             }
             const auto & curCand = act.candidates[static_cast<std::size_t>(curOpt)];
             const int ki = act.knowledgeUnitIndex;
-            const std::vector<TilePoint> enemiesA = evaluator.liveEnemyPositionsFor(ki, out.bestTeam);
             std::map<std::int32_t, std::pair<VacateRankKey, int>> bestFireByTgt;
             std::vector<std::pair<TilePoint, std::pair<VacateRankKey, int>>> bestCapByTile;
             int bestSafeOpt = NO_CANDIDATE;
@@ -2412,7 +2599,7 @@ namespace Coordinator
                 {
                     continue;
                 }
-                const auto rk = rankVacateCandidateWithEnemies(slot, c, enemiesA);
+                const auto rk = rankVacateCandidate(slot, opt);
                 const auto [rCap, rFire, rSafe, rOffProp, rOffFac, rInRing, rStars, rNegDist] = rk;
                 (void)rFire;
                 (void)rOffProp;

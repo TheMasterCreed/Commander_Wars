@@ -2658,6 +2658,15 @@ namespace Coordinator
             std::ranges::sort(peers);
             peers.erase(std::unique(peers.begin(), peers.end()), peers.end());
         }
+        enemyBasinIndicesBySlot.assign(n, {});
+        for (std::size_t bIdx = 0; bIdx < enemyBasins.size(); ++bIdx)
+        {
+            for (const int s : enemyBasins[bIdx].actorSlots)
+            {
+                if (s >= 0 && static_cast<std::size_t>(s) < n)
+                    enemyBasinIndicesBySlot[static_cast<std::size_t>(s)].push_back(bIdx);
+            }
+        }
     }
 
     void UnifiedSearchContext::markTileAdjDirty(TilePoint t, std::vector<std::uint8_t> * targetDirty)
@@ -2776,68 +2785,15 @@ namespace Coordinator
             for (const int rSlot : repairActorSlots)
                 dirty[static_cast<std::size_t>(rSlot)] = 1;
         }
-        for (const auto & eb : enemyBasins)
+        // buildFactorNeighbors pre-records every enemy basin any candidate of slot can touch or reach.
+        if (static_cast<std::size_t>(slot) < enemyBasinIndicesBySlot.size())
         {
-            if (std::ranges::find(eb.actorSlots, slot) != eb.actorSlots.end() ||
-                touchesEnemyBasin(slot, eb, prevC) || touchesEnemyBasin(slot, eb, nextC))
+            for (const std::size_t bIdx : enemyBasinIndicesBySlot[static_cast<std::size_t>(slot)])
             {
-                for (const int s : eb.actorSlots)
+                for (const int s : enemyBasins[bIdx].actorSlots)
                     dirty[static_cast<std::size_t>(s)] = 1;
             }
         }
-    }
-
-    bool UnifiedSearchContext::touchesEnemyBasin(int slot, const EnemyBasinEntry & eb, const MasterCandidate & c) const
-    {
-        if (c.targetUnitId == eb.engineUnitId)
-            return true;
-        if (std::ranges::find(c.requiredKilledEnemyIds, eb.engineUnitId) != c.requiredKilledEnemyIds.end())
-            return true;
-        if (std::ranges::find(c.requiredKilledKnowledgeIndices, eb.enemyKi) != c.requiredKilledKnowledgeIndices.end())
-            return true;
-        if (c.source.replyFacts != nullptr && c.source.replyFacts->tile != nullptr)
-        {
-            for (const auto & sh : c.source.replyFacts->tile->shooters)
-            {
-                if (sh.shooterIndex == eb.enemyKi)
-                    return true;
-            }
-        }
-        const int horizon = std::max(1, field.horizonTurns());
-        int uKi = NO_UNIT;
-        if (slot >= 0 && static_cast<std::size_t>(slot) < problem.actors().size())
-            uKi = problem.actors()[static_cast<std::size_t>(slot)].knowledgeUnitIndex;
-        if (uKi >= 0 && static_cast<std::size_t>(uKi) < local.units.size() &&
-            eb.tile != INVALID_TILE && c.destination != INVALID_TILE &&
-            local.units[static_cast<std::size_t>(uKi)].hasNativeWeapon &&
-            evaluator.canUnitStrikePublic(uKi, eb.enemyKi))
-        {
-            const auto [uMinR, uMaxR] = evaluator.unitRangePublic(uKi);
-            const int uHorizonMp = std::max(1, local.units[static_cast<std::size_t>(uKi)].movement) * horizon;
-            if (turnSteppedRingState(uKi, c.destination, eb.tile, uMinR, uMaxR) <= uHorizonMp)
-                return true;
-        }
-        if (eb.enemyKi >= 0 && static_cast<std::size_t>(eb.enemyKi) < local.units.size() &&
-            eb.tile != INVALID_TILE && c.destination != INVALID_TILE)
-        {
-            const auto & ep = local.units[static_cast<std::size_t>(eb.enemyKi)];
-            const int enemyHorizonMp = std::max(1, eb.movement) * horizon;
-            const bool enemyThreatens =
-                ep.capper || (ep.hasNativeWeapon && evaluator.canUnitStrikePublic(eb.enemyKi, uKi));
-            if (enemyThreatens &&
-                turnSteppedRingState(eb.enemyKi, eb.tile, c.destination, eb.minR, eb.maxR) <= enemyHorizonMp)
-            {
-                return true;
-            }
-            const bool crossDomainBlocks = !ep.ignoresCollision && uKi >= 0 &&
-                static_cast<std::size_t>(uKi) < local.units.size();
-            if (crossDomainBlocks &&
-                turnSteppedState(eb.enemyKi, eb.tile, c.destination, false) <= enemyHorizonMp)
-            {
-                return true;
-            }
-        }
-        return false;
     }
 
     void UnifiedSearchContext::markAllSlotsDirty(std::vector<std::uint8_t> * targetDirty)

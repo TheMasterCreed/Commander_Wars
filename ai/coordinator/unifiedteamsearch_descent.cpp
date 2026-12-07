@@ -522,9 +522,9 @@ namespace Coordinator
                            !knowledge.units()[static_cast<std::size_t>(ki)].canMoveAndFire));
         if (isMoveOrFireIndirect && (!safePositionals.empty() || !exposedPositionals.empty()))
         {
-            const std::vector<TilePoint> f1Enemies = indirectActor
+            const std::vector<TilePoint> & f1Enemies = indirectActor
                 ? liveActorEnemies
-                : evaluator.liveEnemyPositionsFor(ki, out.bestTeam);
+                : cachedVacateEnemies();
             for (const int opt : safePositionals)
             {
                 if (isInF1FiringBand(member.candidates[static_cast<std::size_t>(opt)].destination,
@@ -1392,9 +1392,10 @@ namespace Coordinator
         const auto [uMinR, uMaxR] = evaluator.unitRangePublic(ki);
         const bool indirectActor = member.stockRow == NO_STOCK_ROW && uMinR > 1;
         const auto & actorEnemies = evaluator.enemyPositionsFor(ki);
-        const std::vector<TilePoint> liveActorEnemies = indirectActor
-            ? evaluator.liveEnemyPositionsFor(ki, out.bestTeam)
-            : std::vector<TilePoint>{};
+        const std::vector<TilePoint> emptyLiveEnemies;
+        const std::vector<TilePoint> & liveActorEnemies = indirectActor
+            ? cachedVacateEnemies()
+            : emptyLiveEnemies;
         const bool hasDeadF0Enemies = indirectActor && !liveActorEnemies.empty() &&
             liveActorEnemies.size() < actorEnemies.size();
         bool isTransportActor = false;

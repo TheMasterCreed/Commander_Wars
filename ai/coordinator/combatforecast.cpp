@@ -761,6 +761,15 @@ namespace Coordinator
                 {
                     return at == terrain.guardedHQ ? 2 : 0;
                 }
+                if (terrain.policy == TacticalReply::InterruptCapture)
+                {
+                    return 0;
+                }
+                if (terrain.policy == TacticalReply::TargetUnit &&
+                    (terrain.replyTarget == NO_UNIT || targets[victim].unitId != terrain.replyTarget))
+                {
+                    return 0;
+                }
                 // Never force a shooter to abandon an active capture below economic net break-even.
                 bool shooterAbandonsCapture = false;
                 for (std::size_t e = shooterOffsets[shooter]; e < shooterOffsets[shooter + 1]; ++e)
@@ -779,12 +788,7 @@ namespace Coordinator
                 }
                 if (terrain.policy == TacticalReply::TargetUnit)
                 {
-                    return terrain.replyTarget != NO_UNIT && targets[victim].unitId == terrain.replyTarget ? 1 : 0;
-                }
-                // Legacy InterruptCapture policy kept as Wave 1 shim without contestableSites work.
-                if (terrain.policy == TacticalReply::InterruptCapture)
-                {
-                    return 0;
+                    return 1;
                 }
                 const bool vehicle = !terrain.units[index].capper;
                 const bool infantry = terrain.units[run.pool[shooter]].capper;

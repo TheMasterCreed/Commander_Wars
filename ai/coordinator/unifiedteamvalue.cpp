@@ -954,30 +954,101 @@ namespace Coordinator
                 units, self.m_local.specialDestruction, self.m_local.siloRules.damageSteps, self.m_local.siloRules.blastRadius).netValue;
         }
 
-        static bool targetUnitHasLiveReplyEdge(const ResolvedPlanReply & resolved, int targetUnitId)
+        static bool targetUnitMatchesEconomicReply(
+            const ResolvedPlanReply & resolved,
+            int targetUnitId,
+            const ReplyPassEvaluation * economicEval)
         {
+            std::vector<std::pair<int, bool>> shooterCanPrioritize;
             for (std::size_t v = 0; v < resolved.targets.size() && v < resolved.entries.size(); ++v)
             {
                 if (resolved.targets[v].target.unitId != targetUnitId)
                     continue;
                 if (v < resolved.own.chain.outcomes.size() && resolved.own.chain.outcomes[v].hpSteps <= 0)
-                    return false;
+                    return true;
                 const auto * facts = resolved.entries[v].pFacts;
                 if (facts == nullptr || facts->tile == nullptr)
-                    return false;
-                for (const auto & sh : facts->tile->shooters)
+                    return true;
+                for (const std::size_t slot : resolved.entries[v].shooterSlots)
                 {
+                    const auto & sh = facts->tile->shooters[slot];
                     if (const auto sit = resolved.startHp.find(sh.shooterIndex);
                         sit != resolved.startHp.end() && sit->second <= 0)
+                    {
                         continue;
+                    }
                     if (const auto cit = resolved.own.chain.chain.find(sh.shooterIndex);
                         cit != resolved.own.chain.chain.end() && cit->second.after <= 0)
+                    {
                         continue;
-                    return true;
+                    }
+                    const bool prioritizes =
+                        !(sh.interruption != CaptureInterruption::None && sh.captureCost > 0);
+                    bool updated = false;
+                    for (auto & [sIdx, canPrio] : shooterCanPrioritize)
+                    {
+                        if (sIdx == sh.shooterIndex)
+                        {
+                            canPrio = prioritizes;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated)
+                        shooterCanPrioritize.emplace_back(sh.shooterIndex, prioritizes);
                 }
-                return false;
+                break;
             }
-            return false;
+            std::size_t prioCount = 0;
+            for (const auto & [sIdx, canPrio] : shooterCanPrioritize)
+            {
+                (void)sIdx;
+                if (canPrio)
+                    ++prioCount;
+            }
+            if (prioCount == 0)
+                return true;
+            if (economicEval == nullptr || economicEval->shots.empty())
+                return false;
+            std::size_t prefixLen = 0;
+            for (; prefixLen < economicEval->shots.size(); ++prefixLen)
+            {
+                const auto & shot = economicEval->shots[prefixLen];
+                if (shot.targetEngineUnitId != targetUnitId)
+                    break;
+                bool isPrioShooter = false;
+                for (const auto & [sIdx, canPrio] : shooterCanPrioritize)
+                {
+                    if (sIdx == shot.shooterIndex)
+                    {
+                        isPrioShooter = canPrio;
+                        break;
+                    }
+                }
+                if (!isPrioShooter)
+                    return false;
+            }
+            if (prefixLen == 0)
+                return false;
+            if (economicEval->shots[prefixLen - 1].hpStepsAfter <= 0)
+                return true;
+            for (const auto & [sIdx, canPrio] : shooterCanPrioritize)
+            {
+                if (!canPrio)
+                    continue;
+                bool firedInPrefix = false;
+                for (std::size_t i = 0; i < prefixLen; ++i)
+                {
+                    if (economicEval->shots[i].shooterIndex == sIdx)
+                    {
+                        firedInPrefix = true;
+                        break;
+                    }
+                }
+                if (!firedInPrefix)
+                    return false;
+            }
+            return true;
         }
 
         template <typename PhaseTimer>
@@ -2963,7 +3034,9 @@ namespace Coordinator
         {
             const auto [pol, tgt] = policies[pi];
             if (pi > 0 && hasPrepared && pol == TacticalReply::TargetUnit &&
-                !EvalCoreHelper::targetUnitHasLiveReplyEdge(sharedPrep.resolved, tgt))
+                EvalCoreHelper::targetUnitMatchesEconomicReply(
+                    sharedPrep.resolved, tgt,
+                    hasEconomic && !seenOutcomes.empty() ? &seenOutcomes.front() : nullptr))
             {
                 continue;
             }

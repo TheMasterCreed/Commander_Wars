@@ -368,11 +368,49 @@ namespace Coordinator
         mutable std::vector<TilePoint> vacateEnemies;
         mutable std::vector<std::vector<CachedVacateRank>> vacateRanksBySlot;
 
+        static constexpr int MULTI_OCCUPANT_CELL = NO_REPLY_PASS_ACTOR - 1;
+
+        struct DisplacementScratch
+        {
+            std::vector<std::uint8_t> locked;
+            std::vector<TilePoint> claimedTiles;
+            std::vector<std::uint32_t> claimedGridStamp;
+            std::vector<TilePoint> claimedOffGrid;
+            std::uint32_t claimedGen{0};
+            std::vector<int> displacedSlots;
+            std::vector<std::uint32_t> displacedStamp;
+            std::uint32_t displacedGen{0};
+            std::vector<std::uint32_t> visitedStamp;
+            std::uint32_t visitedGen{0};
+            std::vector<int> parentSlot;
+            std::vector<int> parentOpt;
+            std::vector<int> bfsQueue;
+            std::vector<std::uint32_t> ancestorGridStamp;
+            std::vector<TilePoint> ancestorOffGrid;
+            std::uint32_t ancestorGen{0};
+            std::vector<std::uint32_t> edgeStamp;
+            std::uint32_t edgeGen{0};
+            std::vector<VacateRankKey> bestEdgeKey;
+            std::vector<int> bestEdgeOpt;
+            std::vector<std::pair<int, int>> chainMoves;
+            std::vector<std::uint32_t> finalOccGridStamp;
+            std::vector<TilePoint> finalOccOffGrid;
+            std::uint32_t finalOccGen{0};
+        };
+
         std::vector<int> order;
         std::vector<SlotPrioKey> prioBySlot;
         std::uint64_t bestTeamVersion{1};
         mutable std::uint64_t displacementOccupancyVersion{0};
         mutable std::vector<DisplacementTileOccupant> displacementOccupants;
+        mutable std::vector<std::uint32_t> dispCellStamp;
+        mutable std::vector<int> dispCellSlot;
+        mutable std::uint32_t dispOccupancyGen{0};
+        mutable bool dispBaseTeamHasNoOverlap{false};
+        mutable DisplacementScratch dispScratch;
+        mutable std::vector<std::uint32_t> blockedTileStamp;
+        mutable std::vector<std::size_t> blockedTileIdx;
+        mutable std::uint32_t blockedTileGen{0};
         std::uint64_t lastDescentVersion{0};
         std::uint64_t lastVacateVersion{0};
         std::uint64_t lastCoupledVersion{0};
@@ -414,6 +452,7 @@ namespace Coordinator
         std::vector<std::vector<int>> directPeerSlots;
         std::vector<std::pair<std::uint64_t, int>> factorTileSlots;
         std::vector<EnemyBasinEntry> enemyBasins;
+        std::vector<std::vector<std::size_t>> enemyBasinIndicesBySlot;
         std::vector<int> stockActorSlots;
         std::vector<int> transportActorSlots;
         std::vector<int> repairActorSlots;
@@ -593,7 +632,6 @@ namespace Coordinator
         void addDirectPeerEdge(int slotA, int slotB);
         void buildFactorNeighbors();
         void markTileAdjDirty(TilePoint t, std::vector<std::uint8_t> * targetDirty = nullptr);
-        bool touchesEnemyBasin(int slot, const EnemyBasinEntry & eb, const MasterCandidate & c) const;
         void markScoreDeltaDirty(const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
                                  std::vector<std::uint8_t> * targetDirty = nullptr);
         void markTransitionDirty(int slot, int prevOpt, int nextOpt,
@@ -612,6 +650,7 @@ namespace Coordinator
         void runCoordinateDescent(bool enforceSweepCap = false);
 
         // unifiedteamsearch_vacate.cpp
+        const std::vector<TilePoint> & cachedVacateEnemies() const;
         VacateRankKey rankVacateCandidateWithEnemies(int uSlot, const MasterCandidate & c,
                                                      std::span<const TilePoint> enemiesForSlot) const;
         VacateRankKey rankVacateCandidate(int slot, int option) const;
