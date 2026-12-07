@@ -1441,6 +1441,40 @@ namespace Coordinator
             return out;
         }
 
+        struct CachedSidePairTiming
+        {
+            double baseDmg{0.0};
+            ArcReachTiming timing;
+            bool active{false};
+        };
+
+        static bool anyReachableShooterAffectedByCausalPreStrike(
+            std::span<const CachedSidePairTiming> cachedTimings,
+            std::span<const FwdUnitEntry> shooters,
+            std::size_t dCount,
+            std::span<const std::int32_t> attMinStrikeTurn,
+            std::span<const double> attPostStrikeHp)
+        {
+            const std::size_t sCount = shooters.size();
+            if (dCount == 0 || cachedTimings.size() < sCount * dCount ||
+                attMinStrikeTurn.size() < sCount || attPostStrikeHp.size() < sCount)
+                return true;
+            for (std::size_t si = 0; si < sCount; ++si)
+            {
+                const std::int32_t strikeT = attMinStrikeTurn[si];
+                if (attPostStrikeHp[si] == shooters[si].hp)
+                    continue;
+                const std::size_t rowBase = si * dCount;
+                for (std::size_t di = 0; di < dCount; ++di)
+                {
+                    const auto & entry = cachedTimings[rowBase + di];
+                    if (entry.active && entry.timing.ft > strikeT)
+                        return true;
+                }
+            }
+            return false;
+        }
+
         static MilliFunds buildSideFlow(
             const UnifiedTeamEvaluator & self,
             UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo, int horizon,
@@ -1459,7 +1493,9 @@ namespace Coordinator
             std::vector<int> & primaryTargetOut,
             std::vector<double> & t1StrikeDmgOut,
             std::vector<std::int32_t> & defCausalStrikeTurnOut,
-            std::vector<double> & defPostStrikeHpOut)
+            std::vector<double> & defPostStrikeHpOut,
+            std::vector<CachedSidePairTiming> * timingCacheOut = nullptr,
+            const std::vector<CachedSidePairTiming> * timingCacheIn = nullptr)
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
@@ -1471,6 +1507,8 @@ namespace Coordinator
             defPostStrikeHpOut.resize(dCount);
             for (std::size_t di = 0; di < dCount; ++di)
                 defPostStrikeHpOut[di] = defenders[di].hp;
+            if (timingCacheOut != nullptr)
+                timingCacheOut->assign(sCount * dCount, CachedSidePairTiming{});
             if (sCount == 0 || dCount == 0)
             {
                 rightProfitOut.assign(dCount, 0);
@@ -1478,6 +1516,7 @@ namespace Coordinator
                 leftProfitOut.assign(sCount, 0);
                 return 0;
             }
+            const bool useCachedTiming = timingCacheIn != nullptr && timingCacheIn->size() == sCount * dCount;
             std::vector<ForwardArcCandidate> candidates;
             std::vector<ForwardArcCandidate> indirectArcs;
             candidates.reserve(sCount * dCount);
@@ -1501,6 +1540,7 @@ namespace Coordinator
                 if (!s.hasWeapons || s.usedInF1Ret || s.readyTurn >= horizon || s.hp <= 0.0 ||
                     (s.f1ShotsUsed > 0 && s.f1ShotsUsed >= s.maxAmmo))
                     continue;
+                const std::size_t rowBase = si * dCount;
                 for (std::size_t di = 0; di < dCount; ++di)
                 {
                     if (defVisible[di] == 0)
@@ -1509,13 +1549,28 @@ namespace Coordinator
                     const double dBaseHp = d.hp;
                     if (dBaseHp <= 0.0 || d.cost <= 0)
                         continue;
-                    const double baseDmg = self.maxWeaponBaseDamage(s.ki, d.ki, s.minR);
-                    if (baseDmg <= 0.0)
-                        continue;
-                    const ArcReachTiming timing = computeArcReachTiming(
-                        self, horizon, minAllowedTurn, s, d, defOccGen, defOccGrid, defKiGrid, false);
-                    if (!timing.reachable)
-                        continue;
+                    double baseDmg = 0.0;
+                    ArcReachTiming timing;
+                    if (useCachedTiming)
+                    {
+                        const auto & cached = (*timingCacheIn)[rowBase + di];
+                        if (!cached.active)
+                            continue;
+                        baseDmg = cached.baseDmg;
+                        timing = cached.timing;
+                    }
+                    else
+                    {
+                        baseDmg = self.maxWeaponBaseDamage(s.ki, d.ki, s.minR);
+                        if (baseDmg <= 0.0)
+                            continue;
+                        timing = computeArcReachTiming(
+                            self, horizon, minAllowedTurn, s, d, defOccGen, defOccGrid, defKiGrid, false);
+                        if (!timing.reachable)
+                            continue;
+                        if (timingCacheOut != nullptr)
+                            (*timingCacheOut)[rowBase + di] = {baseDmg, timing, true};
+                    }
                     // Apply strictly-earlier causal pre-strike damage only (never preempt equal-turn shots).
                     double sEffHp = s.hp;
                     if (!attMinStrikeTurn.empty() && timing.ft > attMinStrikeTurn[si])
@@ -2663,6 +2718,37 @@ namespace Coordinator
                 }
             }
 
+            // Fast O(1)-per-pair F1 feasibility pre-check skips ft>=2 floor/pullback work when no F1 arc can exist.
+            bool anyPossibleF1 = false;
+            for (std::size_t si = 0; si < sCount && !anyPossibleF1; ++si)
+            {
+                const auto & s = shooters[si];
+                if (!s.hasWeapons || s.usedInF1Ret || s.readyTurn > 1 || s.hp <= 0.0)
+                    continue;
+                for (std::size_t di = 0; di < dCount; ++di)
+                {
+                    if (defVisible[di] == 0)
+                        continue;
+                    const auto & d = defenders[di];
+                    if (d.hp <= 0.0 || d.cost <= 0 || self.maxWeaponBaseDamage(s.ki, d.ki, s.minR) <= 0.0)
+                        continue;
+                    const int mc = self.attackRingPathCost(s.ki, s.pos, d.pos, s.minR, s.maxR);
+                    const bool hitsT1 = s.canMoveAndFire
+                        ? (mc == 0 || (s.move > 0 && mc <= s.move))
+                        : (mc == 0 && !s.mustVacateProp);
+                    if (hitsT1)
+                    {
+                        anyPossibleF1 = true;
+                        break;
+                    }
+                }
+            }
+            if (!anyPossibleF1)
+            {
+                laterFloorByShooterOut.assign(sCount, 0);
+                return;
+            }
+
             std::vector<std::tuple<std::size_t, std::size_t, MilliFunds>> laterDirectProfits;
             std::vector<std::uint8_t> targetHasF1Attacker(dCount, 0);
             std::vector<std::uint8_t> allyMatchedWingman(sCount, 0);
@@ -3383,11 +3469,12 @@ namespace Coordinator
         std::vector<double> t1HitOnOpp;
         std::vector<std::int32_t> oppCausalTurn;
         std::vector<double> oppCausalPostHp;
+        std::vector<ForwardCombatHelper::CachedSidePairTiming> ourTimings;
         MilliFunds dOurs2 = ForwardCombatHelper::buildSideFlow(
             *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2, oursPostF1, oppsPostF1, {}, {},
             occOppF1Gen, occOppGenGrid, occOppKiGrid,
             ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
-            t1HitOnOpp, oppCausalTurn, oppCausalPostHp);
+            t1HitOnOpp, oppCausalTurn, oppCausalPostHp, &ourTimings, nullptr);
 
         std::vector<MilliFunds> oppRightProfit;
         std::vector<std::int64_t> oppRightUsed;
@@ -3398,14 +3485,17 @@ namespace Coordinator
         std::vector<double> t1HitOnOur;
         std::vector<std::int32_t> ourCausalTurn;
         std::vector<double> ourCausalPostHp;
+        std::vector<ForwardCombatHelper::CachedSidePairTiming> oppTimings;
         MilliFunds dOpps2 = ForwardCombatHelper::buildSideFlow(
             *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2, oppsPostF1, oursPostF1, {}, {},
             occOurF1Gen, occOurGenGrid, occOurKiGrid,
             oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
-            t1HitOnOur, ourCausalTurn, ourCausalPostHp);
+            t1HitOnOur, ourCausalTurn, ourCausalPostHp, &oppTimings, nullptr);
 
-        const bool anyOurPreStrike = std::ranges::any_of(oppCausalTurn, [horizon](std::int32_t t) { return t < horizon; });
-        const bool anyOppPreStrike = std::ranges::any_of(ourCausalTurn, [horizon](std::int32_t t) { return t < horizon; });
+        const bool anyOppPreStrike = ForwardCombatHelper::anyReachableShooterAffectedByCausalPreStrike(
+            ourTimings, oursPostF1, oppsPostF1.size(), ourCausalTurn, ourCausalPostHp);
+        const bool anyOurPreStrike = ForwardCombatHelper::anyReachableShooterAffectedByCausalPreStrike(
+            oppTimings, oppsPostF1, oursPostF1.size(), oppCausalTurn, oppCausalPostHp);
         if (anyOppPreStrike)
         {
             std::vector<std::int32_t> dummyT;
@@ -3415,7 +3505,7 @@ namespace Coordinator
                 oursPostF1, oppsPostF1, ourCausalTurn, ourCausalPostHp,
                 occOppF1Gen, occOppGenGrid, occOppKiGrid,
                 ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
-                t1HitOnOpp, dummyT, dummyHp);
+                t1HitOnOpp, dummyT, dummyHp, nullptr, &ourTimings);
         }
         if (anyOurPreStrike)
         {
@@ -3426,7 +3516,7 @@ namespace Coordinator
                 oppsPostF1, oursPostF1, oppCausalTurn, oppCausalPostHp,
                 occOurF1Gen, occOurGenGrid, occOurKiGrid,
                 oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
-                t1HitOnOur, dummyT, dummyHp);
+                t1HitOnOur, dummyT, dummyHp, nullptr, &oppTimings);
         }
 
         const MilliFunds dOurs = ourF1.totalProfit + dOurs2;

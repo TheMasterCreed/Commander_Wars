@@ -871,6 +871,7 @@ namespace Coordinator
             std::size_t friendlyGuardedPropEnd{0};
             std::vector<FriendlyTransportPlanInfo> friendlyTransports;
             std::vector<int> transportRelevantUnitKis;
+            std::array<std::vector<int>, 2> transportRelevantUnitKisBySide;
             bool hasOwnFriendlyTransport{false};
             int ferryHorizon{DEFAULT_ECONOMIC_RELEVANCE_HORIZON};
         };

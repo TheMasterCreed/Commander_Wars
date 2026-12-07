@@ -2485,6 +2485,30 @@ namespace Coordinator::ProdLiveInternal
                     MilliFunds liveCap{0};
                     std::int32_t arriveTurn{0};
                 };
+                constexpr std::uint8_t ESCORT_GUARD_UNKNOWN = 0;
+                constexpr std::uint8_t ESCORT_GUARD_NO = 1;
+                constexpr std::uint8_t ESCORT_GUARD_YES = 2;
+                const std::size_t escortCount = liveEscorts.size();
+                const std::size_t guardCount = liveGuards.size();
+                std::vector<ProductionUnitTemplate> escortTemplates(escortCount);
+                for (std::size_t esi = 0; esi < escortCount; ++esi)
+                {
+                    const auto & esc = liveEscorts[esi];
+                    const std::int32_t fMinR = std::max<std::int32_t>(1, esc.known.minRange);
+                    const std::int32_t fMaxR = std::max(fMinR, esc.known.maxRange);
+                    Player & fOwner = esc.unit->getOwner() != nullptr ? *esc.unit->getOwner() : roster.viewer;
+                    auto & fTmpl = escortTemplates[esi];
+                    fTmpl.cost = esc.cost;
+                    fTmpl.minRange = fMinR;
+                    fTmpl.maxRange = fMaxR;
+                    fTmpl.canMoveAndFire = esc.known.canMoveAndFire;
+                    fTmpl.canCounterOnRangeAttacks = ctx.queryCanCounterOnRangeAttacks(fOwner, *esc.unit);
+                    fTmpl.hasWeapons = true;
+                }
+                // Cache (escort, guard) positive-trade predicate per escort tile to avoid O(P*E*G) oracle/JS queries.
+                std::vector<std::uint8_t> escortHurtsGuardCache(escortCount * guardCount, ESCORT_GUARD_UNKNOWN);
+                std::vector<TilePoint> cachedEscortTile(escortCount, INVALID_TILE);
+
                 std::vector<ReachableUnit> candGuards;
                 std::vector<ReachableUnit> candEscorts;
                 for (const auto & pc : propOrder)
@@ -2492,7 +2516,7 @@ namespace Coordinator::ProdLiveInternal
                     auto & cp = inp.properties[pc.pi];
                     candGuards.clear();
                     MilliFunds enemyGuardCap = 0;
-                    for (std::size_t gi = 0; gi < liveGuards.size(); ++gi)
+                    for (std::size_t gi = 0; gi < guardCount; ++gi)
                     {
                         const auto & g = liveGuards[gi];
                         const auto & eu = inp.enemies[g.ei];
@@ -2514,48 +2538,58 @@ namespace Coordinator::ProdLiveInternal
 
                     candEscorts.clear();
                     MilliFunds friendlyEscortCap = 0;
-                    for (std::size_t esi = 0; esi < liveEscorts.size(); ++esi)
+                    for (std::size_t esi = 0; esi < escortCount; ++esi)
                     {
                         const auto & esc = liveEscorts[esi];
                         const auto & etl = escortState[esi];
                         if (etl.curTurn > pc.capFinish)
                             continue;
-                        const std::int32_t fMinR = std::max<std::int32_t>(1, esc.known.minRange);
-                        const std::int32_t fMaxR = std::max(fMinR, esc.known.maxRange);
+                        const auto & fTmpl = escortTemplates[esi];
                         const std::int32_t tEscort = ctx.minTurnsToStrikeTile(
-                            etl.curFwd, etl.curTile, esc.known.movementPoints, esc.known.canMoveAndFire, fMinR, fMaxR, cp.tile);
+                            etl.curFwd, etl.curTile, esc.known.movementPoints, esc.known.canMoveAndFire,
+                            fTmpl.minRange, fTmpl.maxRange, cp.tile);
                         if (tEscort >= UNIFIED_PROD_UNREACHABLE_TURNS || etl.curTurn + tEscort > pc.capFinish)
                             continue;
-                        // Require escort to actually deal positive trade against at least one contesting guard.
-                        ProductionUnitTemplate fTmpl;
-                        fTmpl.cost = esc.cost;
-                        fTmpl.minRange = fMinR;
-                        fTmpl.maxRange = fMaxR;
-                        fTmpl.canMoveAndFire = esc.known.canMoveAndFire;
+                        const std::size_t rowOff = esi * guardCount;
+                        if (cachedEscortTile[esi] != etl.curTile)
+                        {
+                            std::fill(escortHurtsGuardCache.begin() + static_cast<std::ptrdiff_t>(rowOff),
+                                      escortHurtsGuardCache.begin() + static_cast<std::ptrdiff_t>(rowOff + guardCount),
+                                      ESCORT_GUARD_UNKNOWN);
+                            cachedEscortTile[esi] = etl.curTile;
+                        }
                         Player & fOwner = esc.unit->getOwner() != nullptr ? *esc.unit->getOwner() : roster.viewer;
-                        fTmpl.canCounterOnRangeAttacks = ctx.queryCanCounterOnRangeAttacks(fOwner, *esc.unit);
-                        fTmpl.hasWeapons = true;
                         bool canHurtAnyGuard = false;
                         for (const auto & rg : candGuards)
                         {
-                            const std::size_t ei = liveGuards[rg.idx].ei;
-                            Unit * pGuard = roster.hostileLiveUnits[ei];
-                            const auto & geu = inp.enemies[ei];
-                            const double rawDmg = ctx.oracle.baseDamageWithAmmo(*esc.unit, *pGuard, fMinR, fMinR, fMaxR);
-                            if (rawDmg <= 0.0)
-                                continue;
-                            const double bDmg = rawDmg * ctx.queryAttackOffenseScale(
-                                fOwner, *esc.unit, {etl.curTile.x, etl.curTile.y}, pGuard->getOwner(), pGuard, geu.tile == INVALID_TILE ? QPoint(0, 0) : QPoint(geu.tile.x, geu.tile.y), false, false, false) *
-                                (static_cast<double>(esc.unit->getHp()) / UNIFIED_PROD_FULL_HP);
-                            const double rawR = canCounterAtDist(fMinR, geu.minRange, geu.maxRange, geu.canCounterOnRangeAttacks)
-                                ? std::max(0.0, ctx.oracle.baseDamageWithAmmo(*pGuard, *esc.unit, fMinR, geu.minRange, geu.maxRange))
-                                : 0.0;
-                            const double rDmg = rawR > 0.0
-                                ? rawR * ctx.queryAttackOffenseScale(*pGuard->getOwner(), *pGuard, QPoint(geu.tile.x, geu.tile.y), &fOwner, esc.unit, {etl.curTile.x, etl.curTile.y}, true, false, false)
-                                : 0.0;
-                            if (UnifiedProductionModel::firstStrikeNetTrade(
-                                    fTmpl, geu, bDmg, rDmg, fMinR,
-                                    inp.useAdvanceWars4DamageFormula, inp.terrainDefensePerStarPct, inp.hpDefenseReduction) > 0.0)
+                            std::uint8_t & slot = escortHurtsGuardCache[rowOff + rg.idx];
+                            if (slot == ESCORT_GUARD_UNKNOWN)
+                            {
+                                const std::size_t ei = liveGuards[rg.idx].ei;
+                                Unit * pGuard = roster.hostileLiveUnits[ei];
+                                const auto & geu = inp.enemies[ei];
+                                const double rawDmg = ctx.oracle.baseDamageWithAmmo(
+                                    *esc.unit, *pGuard, fTmpl.minRange, fTmpl.minRange, fTmpl.maxRange);
+                                bool positive = false;
+                                if (rawDmg > 0.0)
+                                {
+                                    const QPoint gPt = geu.tile == INVALID_TILE ? QPoint(0, 0) : QPoint(geu.tile.x, geu.tile.y);
+                                    const double bDmg = rawDmg * ctx.queryAttackOffenseScale(
+                                        fOwner, *esc.unit, {etl.curTile.x, etl.curTile.y}, pGuard->getOwner(), pGuard, gPt, false, false, false) *
+                                        (static_cast<double>(esc.unit->getHp()) / UNIFIED_PROD_FULL_HP);
+                                    const double rawR = canCounterAtDist(fTmpl.minRange, geu.minRange, geu.maxRange, geu.canCounterOnRangeAttacks)
+                                        ? std::max(0.0, ctx.oracle.baseDamageWithAmmo(*pGuard, *esc.unit, fTmpl.minRange, geu.minRange, geu.maxRange))
+                                        : 0.0;
+                                    const double rDmg = rawR > 0.0
+                                        ? rawR * ctx.queryAttackOffenseScale(*pGuard->getOwner(), *pGuard, QPoint(geu.tile.x, geu.tile.y), &fOwner, esc.unit, {etl.curTile.x, etl.curTile.y}, true, false, false)
+                                        : 0.0;
+                                    positive = UnifiedProductionModel::firstStrikeNetTrade(
+                                        fTmpl, geu, bDmg, rDmg, fTmpl.minRange,
+                                        inp.useAdvanceWars4DamageFormula, inp.terrainDefensePerStarPct, inp.hpDefenseReduction) > 0.0;
+                                }
+                                slot = positive ? ESCORT_GUARD_YES : ESCORT_GUARD_NO;
+                            }
+                            if (slot == ESCORT_GUARD_YES)
                             {
                                 canHurtAnyGuard = true;
                                 break;
