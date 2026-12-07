@@ -111,7 +111,7 @@ void CoGeneratorMenu::writeModDescription(QTextStream & stream)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "writeModDescription";
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue erg = pInterpreter->doFunction(CO_GENERATOR_MENU_JSNAME, function1, args);
     stream << erg.toString();
 }
@@ -120,7 +120,7 @@ void CoGeneratorMenu::writeResXml(QTextStream & stream)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "writeResXml";
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue erg = pInterpreter->doFunction(CO_GENERATOR_MENU_JSNAME, function1, args);
     stream << erg.toString();
 }

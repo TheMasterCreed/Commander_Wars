@@ -22,7 +22,7 @@ GameAnimation::GameAnimation(quint32 frameTime, GameMap* pMap)
 #ifdef GRAPHICSUPPORT
     setObjectName("GameAnimation");
 #endif
-    Q_ASSERT(Mainapp::getInstance()->renderingPaused());
+    Q_ASSERT(Mainapp::getInstance()->isRenderThread() || Mainapp::getInstance()->renderingPaused());
     Interpreter::setCppOwnerShip(this);
     m_actionData.setVersion(QDataStream::Version::Qt_6_5);
     if (m_frameTime <= 0)
@@ -37,7 +37,7 @@ GameAnimation::GameAnimation(quint32 frameTime, GameMap* pMap)
 
 void GameAnimation::restart()
 {
-    Q_ASSERT(Mainapp::getInstance()->renderingPaused());
+    Q_ASSERT(Mainapp::getInstance()->isRenderThread() || Mainapp::getInstance()->renderingPaused());
     if (m_pMap != nullptr)
     {
         Mainapp::getInstance()->pauseRendering();
@@ -160,7 +160,7 @@ void GameAnimation::setRotation(float angle)
 
 void GameAnimation::queueAnimation(GameAnimation* pGameAnimation)
 {
-    Q_ASSERT(Mainapp::getInstance()->renderingPaused());
+    Q_ASSERT(Mainapp::getInstance()->isRenderThread() || Mainapp::getInstance()->renderingPaused());
     if (pGameAnimation != nullptr)
     {
         pGameAnimation->setPreviousAnimation(getSharedPtr<GameAnimation>());

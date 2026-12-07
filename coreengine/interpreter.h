@@ -169,10 +169,11 @@ private slots:
 private:
     friend class MemoryManagement;
     friend class JsThis;
-    explicit Interpreter(QObject* pParent);
+    explicit Interpreter(QObject* pParent);    
     QJSValue registerOwnedJsObject(QObject* pObject, JsThis* pThis);
     void unregisterOwnedJsObject(JsThis* pThis);
     void resetOwnedObjects();
+    void shutdownForRelease();
     /**
      * @brief init
      */

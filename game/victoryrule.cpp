@@ -37,7 +37,7 @@ void VictoryRule::init()
     Interpreter* pInterpreter = Interpreter::getInstance();
     Interpreter::setCppOwnerShip(this);
     QString function1 = "init";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_RuleID, function1, args);
 }
@@ -60,7 +60,7 @@ QStringList VictoryRule::getRuleType()
 QJSValue VictoryRule::getRuleUiValue(const QString & functionName)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     return pInterpreter->doFunction(m_RuleID, functionName, args);
 }
@@ -138,7 +138,7 @@ QString VictoryRule::getRuleName(qint32 itemNumber)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleName";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        itemNumber,
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
@@ -156,7 +156,7 @@ qint32 VictoryRule::getRuleTargetValue(qint32 itemNumber, Player* pPlayer)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleTargetValue";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap),
                        itemNumber,
                        JsThis::getJsThis(pPlayer)});
@@ -175,7 +175,7 @@ qint32 VictoryRule::getRuleTargetCount()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleTargetCount";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
     if (ret.isNumber())
@@ -238,7 +238,7 @@ qint32 VictoryRule::getRuleValue(qint32 itemNumber)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleValue";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       itemNumber,
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
@@ -256,7 +256,7 @@ qint32 VictoryRule::getMaxValue(qint32 itemNumber)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getMaxValue";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        itemNumber,
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
@@ -274,7 +274,7 @@ QString VictoryRule::getRuleDescription(qint32 itemNumber)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleDescription";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        itemNumber,
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
@@ -292,7 +292,7 @@ qint32 VictoryRule::getRuleProgress(qint32 itemNumber, Player* pPlayer)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleProgress";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pPlayer),
                        GameMap::getMapJsThis(m_pMap),
                        itemNumber});

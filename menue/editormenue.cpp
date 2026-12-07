@@ -939,7 +939,7 @@ void EditorMenue::keyInput(oxygine::KeyEvent event)
         if (!event.getContinousPress())
         {
             auto pInterpreter = Interpreter::getInstance();
-            QJSValueList args({m_jsThis,
+            QJSValueList args({getJsThis(),
                                m_EditorMode,
                                JsThis::getJsThis(m_pMap.get()),
                                static_cast<qint32>(cur),
@@ -1077,7 +1077,7 @@ void EditorMenue::cursorMoved(qint32 x, qint32 y)
         m_cursorActor->setPosition(x * GameMap::getImageSize(), y * GameMap::getImageSize());
     }
     auto pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        m_EditorMode,
         JsThis::getJsThis(m_pMap.get()),
         x,
@@ -1213,7 +1213,7 @@ void EditorMenue::onMapClickedRight(qint32 x, qint32 y)
     }
     CONSOLE_PRINT("EditorMenue::onMapClickedRight x=" + QString::number(x) + " y=" + QString::number(y), GameConsole::eDEBUG);
     auto pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        m_EditorMode,
                        JsThis::getJsThis(m_pMap.get()),
         x,
@@ -1285,7 +1285,7 @@ void EditorMenue::onMapClickedLeftDown(qint32 x, qint32 y)
     // resolve click
     m_placingState.active = true;
     auto pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        m_EditorMode,
                        JsThis::getJsThis(m_pMap.get()),
         x,
@@ -1333,7 +1333,7 @@ void EditorMenue::onMapClickedLeftUp(qint32 x, qint32 y)
     }
     CONSOLE_PRINT("EditorMenue::onMapClickedLeftUp x=" + QString::number(x) + " y=" + QString::number(y), GameConsole::eDEBUG);
     auto pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        m_EditorMode,
                        JsThis::getJsThis(m_pMap.get()),
         x,
@@ -1384,7 +1384,7 @@ void EditorMenue::onMapClickedLeft(qint32 x, qint32 y)
         Mainapp::getInstance()->pauseRendering();
         CONSOLE_PRINT("EditorMenue::onMapClickedLeft x=" + QString::number(x) + " y=" + QString::number(y), GameConsole::eDEBUG);
         auto pInterpreter = Interpreter::getInstance();
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            m_EditorMode,
                            JsThis::getJsThis(m_pMap.get()),
             x,
