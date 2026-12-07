@@ -8,6 +8,7 @@
 #include "game/player.h"
 #include "game/terrain.h"
 #include "coreengine/fileserializable.h"
+#include "coreengine/jscallbackregistry.h"
 #include "game/mapentityindex.h"
 #include "coreengine/scriptvariables.h"
 #include "coreengine/jsthis.h"
@@ -576,6 +577,7 @@ private:
     QVector<qint32> m_sortValues;
     std::size_t m_indexedOwnerBucket{MapEntityIndex::INVALID_ENTITY_BUCKET};
     std::int64_t m_indexedTileKey{MapEntityIndex::INVALID_ENTITY_TILE_KEY};
+    JsObjectRef m_jsObjectRef;
 };
 
 Q_DECLARE_INTERFACE(Building, "Building");

@@ -13,12 +13,12 @@
 
 namespace
 {
-    constexpr std::array<const char*, MapEntityIndex::BUILDING_BONUS_CALLBACK_COUNT> BUILDING_BONUS_CALLBACK_NAMES = {
-        "getOffensiveBonus",
-        "getDefensiveBonus",
-        "getVisionBonus",
-        "getCostReduction",
-        "getPowerChargeBonus"
+    constexpr std::array<JsCallbackId, MapEntityIndex::BUILDING_BONUS_CALLBACK_COUNT> BUILDING_BONUS_CALLBACK_IDS = {
+        JsCallbackId::GetOffensiveBonus,
+        JsCallbackId::GetDefensiveBonus,
+        JsCallbackId::GetVisionBonus,
+        JsCallbackId::GetCostReduction,
+        JsCallbackId::GetPowerChargeBonus
     };
 
     constexpr std::uint64_t HASH_MIX_MULT_1 = 0x9E3779B97F4A7C15ULL;
@@ -28,14 +28,14 @@ namespace
     constexpr unsigned int HASH_MIX_SHIFT_2 = 27U;
     constexpr unsigned int HASH_MIX_SHIFT_3 = 31U;
 
-    const char* callbackMethodName(BuildingBonusCallback callback)
+    JsCallbackId callbackIdForBuildingBonus(BuildingBonusCallback callback)
     {
         const std::size_t idx = static_cast<std::size_t>(callback);
-        if (idx < BUILDING_BONUS_CALLBACK_NAMES.size())
+        if (idx < BUILDING_BONUS_CALLBACK_IDS.size())
         {
-            return BUILDING_BONUS_CALLBACK_NAMES[idx];
+            return BUILDING_BONUS_CALLBACK_IDS[idx];
         }
-        return "";
+        return JsCallbackId::GetOffensiveBonus;
     }
 
     template <typename EntityT, typename FetchSpanFn, typename KeyFn, typename ReserveFn, typename EmitFn>
@@ -794,10 +794,11 @@ void MapEntityIndex::rebuildCallbackSubset(std::size_t bucket, BuildingBonusCall
     Interpreter* pInterpreter = Interpreter::exists() ? Interpreter::getInstance() : nullptr;
     if (pInterpreter != nullptr)
     {
-        const QString methodName = QString::fromLatin1(callbackMethodName(callback));
+        const JsCallbackId callbackId = callbackIdForBuildingBonus(callback);
+        JsCallbackRegistry& registry = pInterpreter->callbackRegistry();
         for (Building* pBuilding : m_buildingsByOwner[bucket])
         {
-            if (pBuilding != nullptr && pInterpreter->exists(pBuilding->getBuildingID(), methodName))
+            if (pBuilding != nullptr && registry.hasCallableSlot(pBuilding->m_jsObjectRef, pBuilding->getBuildingID(), callbackId))
             {
                 cache.buildings.push_back(pBuilding);
             }

@@ -601,6 +601,7 @@ public:
      * @return
      */
     Q_INVOKABLE qint32 getCoBonus(QPoint position, Unit* pUnit, const QString & function);
+    qint32 getCoBonus(QPoint position, Unit* pUnit, JsCallbackId id);
     /**
      * @brief getTeam
      * @return

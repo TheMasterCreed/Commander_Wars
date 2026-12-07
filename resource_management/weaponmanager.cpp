@@ -13,38 +13,32 @@ float WeaponManager::getBaseDamage(const QString & weaponID, Unit* pDefender)
     if (!weaponID.isEmpty())
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
-        QString function1 = "getBaseDamage";
-        QJSValueList args({JsThis::getJsThis(pDefender)});
-        QJSValue erg = pInterpreter->doFunction(weaponID, function1, args);
-        if (erg.isNumber())
+        if (QJSValue func = pInterpreter->tryResolveSlot(weaponID, JsCallbackId::GetBaseDamage);
+            func.isCallable())
         {
-            return erg.toNumber();
-        }
-        else
-        {
-            return -1.0f;
+            QJSValue erg = pInterpreter->invokeResolved(func, JsThis::getJsThis(pDefender));
+            if (erg.isNumber())
+            {
+                return erg.toNumber();
+            }
         }
     }
-    else
-    {
-        return -1.0f;
-    }
+    return -1.0f;
 }
 
 float WeaponManager::getEnviromentDamage(const QString & weaponID, const QString & terrainID)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getEnviromentDamage";
-    QJSValueList args({terrainID});
-    QJSValue erg = pInterpreter->doFunction(weaponID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(weaponID, JsCallbackId::GetEnviromentDamage);
+        func.isCallable())
     {
-        return erg.toNumber();
+        QJSValue erg = pInterpreter->invokeResolved(func, pInterpreter->internString(terrainID));
+        if (erg.isNumber())
+        {
+            return erg.toNumber();
+        }
     }
-    else
-    {
-        return -1.0f;
-    }
+    return -1.0f;
 }
 
 QString WeaponManager::getWeaponName(const QString & id)

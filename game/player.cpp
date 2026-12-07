@@ -50,7 +50,7 @@ void Player::init()
     m_team = getPlayerID();
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function = "loadDefaultPlayerColor";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction("PLAYER", function, args);
 }
@@ -467,7 +467,7 @@ void Player::createTable(QColor baseColor)
 
         erg = pInterpreter->doFunction("PLAYER", "getPositionForTable", args);
 
-        QPoint pos = erg.toVariant().toPoint();
+        QPoint pos = qjsvalue_cast<QPoint>(erg);
         for (qint32 x = -1; x <= 1; ++x)
         {
             qint32 pixelX = x + pos.x();
@@ -605,7 +605,7 @@ QString Player::getArmy()
     {
         // editor menu mode
         Interpreter* pInterpreter = Interpreter::getInstance();
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         QJSValue ret = pInterpreter->doFunction("PLAYER", "getDefaultArmy", args);
         if (ret.isString())
@@ -774,6 +774,19 @@ qint32 Player::getUnitCount(Unit* pUnit, const QString & unitID) const
     return ret;
 }
 
+qint32 Player::getCoBonus(QPoint position, Unit* pUnit, JsCallbackId id)
+{
+    qint32 ret = 0;
+    for (auto & pCO : m_playerCOs)
+    {
+        if (pCO.get() != nullptr)
+        {
+            ret += pCO->getCoBonus(position, pUnit, id);
+        }
+    }
+    return ret;
+}
+
 qint32 Player::getCoBonus(QPoint position, Unit* pUnit, const QString & function)
 {
     qint32 ret = 0;
@@ -891,7 +904,7 @@ void Player::onUnitDeath(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "onUnitDeath";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction("PLAYER", function1, args);
@@ -1004,7 +1017,7 @@ void Player::buildedUnit(Unit* pUnit)
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "buildedUnit";
     QJSValueList args({JsThis::getJsThis(pUnit),
-                       m_jsThis,
+                       getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(pUnit->getUnitID(), function1, args);
     for(auto & pCO : m_playerCOs)
@@ -1403,11 +1416,15 @@ bool Player::getFieldDirectVisible(qint32 x, qint32 y)
 qint32 Player::getCosts(const QString & id, QPoint position)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValue ret = pInterpreter->doFunction(id, "getBaseCost");
     qint32 costs = 0;
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(id, JsCallbackId::GetBaseCost);
+        func.isCallable())
     {
-        costs = ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func);
+        if (ret.isNumber())
+        {
+            costs = ret.toInt();
+        }
     }
 
     qint32 costModifier = 0;
@@ -1571,7 +1588,7 @@ void Player::startOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "startOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction("PLAYER", function1, args);
     for(auto & pCO : m_playerCOs)
@@ -1589,7 +1606,7 @@ void Player::endOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "endOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction("PLAYER", function1, args);
     for(auto & pCO : m_playerCOs)
@@ -2013,12 +2030,14 @@ qint32 Player::getAverageCost()
         for (qint32 i = 0; i < pUnitSpriteManager->getCount(); i++)
         {
             QString unitId = pUnitSpriteManager->getID(i);
-            QString function1 = "getBaseCost";
-            QJSValueList args({GameMap::getMapJsThis(m_pMap)});
-            QJSValue erg = pInterpreter->doFunction(unitId, function1, args);
-            if (erg.isNumber())
+            if (QJSValue func = pInterpreter->tryResolveSlot(unitId, JsCallbackId::GetBaseCost);
+                func.isCallable())
             {
-                m_averageCosts += erg.toInt();
+                QJSValue erg = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    m_averageCosts += erg.toInt();
+                }
             }
         }
         m_averageCosts = m_averageCosts / pUnitSpriteManager->getCount();
@@ -2277,7 +2296,7 @@ QStringList Player::getSelectableArmies()
 {
     Interpreter *pInterpreter = Interpreter::getInstance();
     QJSValue erg = pInterpreter->doFunction("PLAYER", "getArmies");
-    QStringList ret = erg.toVariant().toStringList();
+    QStringList ret = Interpreter::toStringList(erg);
     ret.push_front(CO_ARMY);
     return ret;
 }

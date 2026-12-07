@@ -2585,9 +2585,12 @@ void GameMenue::startGame()
     if (!m_SaveGame)
     {
         m_pMap->getGameRules()->onGameStart();
+        Interpreter::invalidateScriptEpoch();
         m_pMap->startGame();
+        Interpreter::invalidateScriptEpoch();
         CONSOLE_PRINT("Launching game from start", GameConsole::eDEBUG);
         m_pMap->getGameScript()->gameStart();
+        Interpreter::invalidateScriptEpoch();
         m_pMap->setCurrentPlayer(m_pMap->getPlayerCount() - 1);
         if (m_pNetworkInterface.get() == nullptr)
         {

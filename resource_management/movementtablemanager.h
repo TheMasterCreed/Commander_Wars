@@ -1,6 +1,7 @@
 #ifndef MOVEMENTTABLEMANAGER_H
 #define MOVEMENTTABLEMANAGER_H
 
+#include "coreengine/jscallbackregistry.h"
 #include "resource_management/ressourcemanagement.h"
 
 class Unit;
@@ -21,6 +22,7 @@ public:
     Q_INVOKABLE QString getMovementName(const QString & id);
 
     Q_INVOKABLE QStringList getMovementTypes();
+    qint32 getBaseMovementPoints(JsObjectRef& movementRef, const QString & movementID, Terrain* pTerrain, Terrain* pCurrentTerrain, Unit* pUnit, bool trapChecking = false);
 public slots:
     qint32 getBaseMovementPoints(const QString & movementID, Terrain* pTerrain, Terrain* pCurrentTerrain, Unit* pUnit, bool trapChecking = false);
     bool getSupportsFastPfs(const QString & movementID);

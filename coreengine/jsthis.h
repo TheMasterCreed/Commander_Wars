@@ -19,35 +19,22 @@ public:
     JsThis(JsThis&&) = delete;
     JsThis& operator=(JsThis&&) = delete;
 
-    static constexpr QJSValue & getJsThis(JsThis * me)
-    {
-        if (me == nullptr)
-        {
-            return m_null;
-        }
-        else
-        {
-            return me->getJsThis();
-        }
-    }
-    static void setupJsThis(QObject* object, JsThis* me)
-    {
-        me->setupJsThis(object);
-    }
+    static QJSValue & getJsThis(JsThis * me);
+    static void setupJsThis(QObject* object, JsThis* me);
+    QJSValue & getJsThis();
+    bool hasJsThis() const;
 protected:
     void setupJsThis(QObject * me);
 private:
     friend class Interpreter;
-    inline QJSValue & getJsThis()
-    {
-        return m_jsThis;
-    }
     std::size_t ownedObjectIndex() const;
     void setOwnedObjectIndex(std::size_t index);
+    void clearJsThisOnEngineRelease();
 protected:
-    QJSValue m_jsThis;
     static QJSValue m_null;
 private:
+    QJSValue m_jsThis;
+    QObject* m_pQObject{nullptr};
     std::size_t m_ownedObjectIndex{INVALID_OWNED_OBJECT_INDEX};
 };
 

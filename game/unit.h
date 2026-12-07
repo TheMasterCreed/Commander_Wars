@@ -5,6 +5,7 @@
 #include <QVector>
 
 #include "coreengine/fileserializable.h"
+#include "coreengine/jscallbackregistry.h"
 #include "game/mapentityindex.h"
 #include "coreengine/scriptvariables.h"
 #include "coreengine/jsthis.h"
@@ -1279,6 +1280,8 @@ private:
     std::vector<qint32> m_aiCache;
     std::size_t m_indexedOwnerBucket{MapEntityIndex::INVALID_ENTITY_BUCKET};
     std::size_t m_indexedUnitSlot{MapEntityIndex::INVALID_ENTITY_SLOT};
+    JsObjectRef m_jsObjectRef;
+    JsObjectRef m_movementJsObjectRef;
 private:
     friend class MapEntityIndex;
     friend class Terrain;
@@ -1287,6 +1290,7 @@ private:
     std::size_t indexedUnitSlot() const;
     void setIndexedLocation(std::size_t bucket, std::size_t slot);
     void resetIndexedLocation();
+    qint32 getEnemyCoBonus(QPoint position, JsCallbackId id);
 };
 
 Q_DECLARE_INTERFACE(Unit, "Unit");

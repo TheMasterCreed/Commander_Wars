@@ -129,7 +129,7 @@ void CoGeneratorMenu::writeCoPrologue(QTextStream & stream)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "writeCoPrologue";
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue erg = pInterpreter->doFunction(CO_GENERATOR_MENU_JSNAME, function1, args);
     stream << erg.toString();
 }
@@ -167,7 +167,7 @@ void CoGeneratorMenu::writeCoEpilogue(QTextStream & stream)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "writeCoEpilogue";
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue erg = pInterpreter->doFunction(CO_GENERATOR_MENU_JSNAME, function1, args);
     stream << erg.toString();
 }

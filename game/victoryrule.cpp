@@ -53,7 +53,7 @@ QStringList VictoryRule::getRuleType()
     }
     else
     {
-        return ret.toVariant().toStringList();
+        return Interpreter::toStringList(ret);
     }
 }
 

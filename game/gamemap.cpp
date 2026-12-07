@@ -398,6 +398,7 @@ bool GameMap::isPlayersUnitInArea(const QRect area, const QVector<qint32> player
 GameMap::~GameMap()
 {
     CONSOLE_PRINT("deleting map.", GameConsole::eDEBUG);
+    Interpreter::unbindMap(this);
     m_entityIndex.clear();
     // clean up session
     for (auto & pRow : m_rowSprites)
@@ -1994,7 +1995,7 @@ void GameMap::startGame()
         {
             pInterpreter->openScript(Settings::getInstance()->getUserPath() + mod + "/scripts/mapstart.js", true);
 
-            pInterpreter->doFunction("MapStart", "gameStart", QJSValueList({m_jsThis}));
+            pInterpreter->doFunction("MapStart", "gameStart", QJSValueList({getJsThis()}));
         }
     }
     if (Settings::getInstance()->getSyncAnimations())
@@ -2597,6 +2598,7 @@ void GameMap::nextTurn(quint32 dayToDayUptimeMs)
             m_Recorder->newDay();
         }
         m_gameRules->startOfTurn(nextDay);
+        Interpreter::invalidateScriptEpoch();
         m_CurrentPlayer->earnMoney();
         startOfTurn(m_CurrentPlayer.get());
         Interpreter::invalidateScriptEpoch();
@@ -2931,7 +2933,6 @@ QJSValue & GameMap::getMapJsThis(GameMap * me)
     }
     else
     {
-        Interpreter::getInstance()->globalObject().setProperty("map", me->m_jsThis);
-        return me->m_jsThis;
+        return Interpreter::getInstance()->bindMapJsThis(me);
     }
 }

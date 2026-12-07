@@ -5,6 +5,7 @@
 
 #include "coreengine/scriptvariables.h"
 #include "coreengine/fileserializable.h"
+#include "coreengine/jscallbackregistry.h"
 #include "coreengine/jsthis.h"
 
 #include "game/unit.h"
@@ -65,6 +66,7 @@ public:
     }
 private:
     QString m_WeatherId;
+    JsObjectRef m_jsObjectRef;
     ScriptVariables m_Variables;
     GameMap* m_pMap{nullptr};
 };

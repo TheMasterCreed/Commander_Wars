@@ -62,37 +62,57 @@ QStringList MovementTableManager::getMovementTypes()
     return getLoadedRessources();
 }
 
+qint32 MovementTableManager::getBaseMovementPoints(JsObjectRef& movementRef, const QString & movementID, Terrain* pTerrain, Terrain* pCurrentTerrain, Unit* pUnit, bool trapChecking)
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    if (QJSValue func = pInterpreter->tryResolveSlot(movementRef, movementID, JsCallbackId::GetMovementpoints);
+        func.isCallable())
+    {
+        QJSValue ret = pInterpreter->invokeResolved(func,
+                                                    JsThis::getJsThis(pTerrain),
+                                                    JsThis::getJsThis(pUnit),
+                                                    JsThis::getJsThis(pCurrentTerrain),
+                                                    trapChecking,
+                                                    GameMap::getMapJsThis(pCurrentTerrain->getMap()));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
+    }
+    return -1;
+}
+
 qint32 MovementTableManager::getBaseMovementPoints(const QString & movementID, Terrain* pTerrain, Terrain* pCurrentTerrain, Unit* pUnit, bool trapChecking)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMovementpoints";
-    QJSValueList args({JsThis::getJsThis(pTerrain),
-                       JsThis::getJsThis(pUnit),
-                       JsThis::getJsThis(pCurrentTerrain),
-                       trapChecking,
-                       GameMap::getMapJsThis(pCurrentTerrain->getMap())});
-    QJSValue ret = pInterpreter->doFunction(movementID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(movementID, JsCallbackId::GetMovementpoints);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func,
+                                                    JsThis::getJsThis(pTerrain),
+                                                    JsThis::getJsThis(pUnit),
+                                                    JsThis::getJsThis(pCurrentTerrain),
+                                                    trapChecking,
+                                                    GameMap::getMapJsThis(pCurrentTerrain->getMap()));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return -1;
-    }
+    return -1;
 }
 
 bool MovementTableManager::getSupportsFastPfs(const QString & movementID)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getSupportsFastPfs";
-    QJSValue ret = pInterpreter->doFunction(movementID, function1);
-    if (ret.isBool())
+    if (QJSValue func = pInterpreter->tryResolveSlot(movementID, JsCallbackId::GetSupportsFastPfs);
+        func.isCallable())
     {
-        return ret.toBool();
+        QJSValue ret = pInterpreter->invokeResolved(func);
+        if (ret.isBool())
+        {
+            return ret.toBool();
+        }
     }
-    else
-    {
-        return true;
-    }
+    return true;
 }

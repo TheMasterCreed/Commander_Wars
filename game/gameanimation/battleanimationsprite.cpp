@@ -132,7 +132,7 @@ void BattleAnimationSprite::loadAnimation(QString animationType, Unit* pUnit, Un
     }
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = animationType;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        JsThis::getJsThis(pDefender),
                        attackerWeapon,
@@ -201,13 +201,13 @@ QPoint BattleAnimationSprite::getUnitPositionOffset(qint32 unitIdx)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getPositionOffset";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_pUnit),
                        JsThis::getJsThis(m_pTerrain),
                        unitIdx,
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction("BATTLEANIMATION_" + m_pUnit->getUnitID(), function1, args);
-    return erg.toVariant().toPoint();
+    return qjsvalue_cast<QPoint>(erg);
 }
 
 qint32 BattleAnimationSprite::getMaxUnitCount()
@@ -238,7 +238,7 @@ qint32 BattleAnimationSprite::getImpactDurationMS(Unit* pUnit, Unit* pDefender, 
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getImpactDurationMS";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        JsThis::getJsThis(pDefender),
                        attackerWeapon,
@@ -258,7 +258,7 @@ bool BattleAnimationSprite::hasMoveInAnimation(Unit* pUnit, Unit* pDefender, qin
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "hasMoveInAnimation";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        JsThis::getJsThis(pDefender),
                        attackerWeapon,
@@ -278,7 +278,7 @@ qint32 BattleAnimationSprite::getDyingDurationMS(Unit* pUnit, Unit* pDefender, q
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getDyingDurationMS";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        JsThis::getJsThis(pDefender),
                        attackerWeapon,
@@ -318,7 +318,7 @@ qint32 BattleAnimationSprite::getFireDurationMS(Unit* pUnit, Unit* pDefender, qi
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getFireDurationMS";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                           JsThis::getJsThis(pUnit),
                           JsThis::getJsThis(pDefender),
                           attackerWeapon,
@@ -338,7 +338,7 @@ qint32 BattleAnimationSprite::getFiredDurationMS(Unit* pUnit, Unit* pDefender, q
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getFiredDurationMS";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        JsThis::getJsThis(pDefender),
                        attackerWeapon,
@@ -358,7 +358,7 @@ qint32 BattleAnimationSprite::getMoveInDurationMS(Unit* pUnit, Unit* pDefender, 
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getMoveInDurationMS";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        JsThis::getJsThis(pDefender),
                        attackerWeapon,
@@ -378,7 +378,7 @@ qint32 BattleAnimationSprite::getStopDurationMS(Unit* pUnit, Unit* pDefender, qi
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getStopDurationMS";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        JsThis::getJsThis(pDefender),
                        attackerWeapon,

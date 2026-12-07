@@ -809,14 +809,18 @@ CoreAI::FundsDamageData CoreAI::calcFundsDamage(const QRectF & damage, Unit* pAt
 QRectF CoreAI::calcUnitDamage(spGameAction & pAction, const QPoint & target) const
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "calcBattleDamage";
-    QJSValueList args({GameMap::getMapJsThis(m_pMap),
-                       JsThis::getJsThis(pAction.get()),
-                       QJSValue(target.x()),
-                       QJSValue(target.y()),
-                       QJSValue(static_cast<qint32>(GameEnums::LuckDamageMode_Average))});
-    QJSValue erg = pInterpreter->doFunction(ACTION_FIRE, function1, args);
-    return erg.toVariant().toRectF();
+    if (QJSValue func = pInterpreter->tryResolveSlot(ACTION_FIRE, JsCallbackId::CalcBattleDamage);
+        func.isCallable())
+    {
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    GameMap::getMapJsThis(m_pMap),
+                                                    JsThis::getJsThis(pAction.get()),
+                                                    target.x(),
+                                                    target.y(),
+                                                    static_cast<qint32>(GameEnums::LuckDamageMode_Average));
+        return qjsvalue_cast<QRectF>(erg);
+    }
+    return QRectF();
 }
 
 QRectF CoreAI::calcVirtuelUnitDamage(GameMap* pMap,
@@ -825,23 +829,27 @@ QRectF CoreAI::calcVirtuelUnitDamage(GameMap* pMap,
                                      bool ignoreOutOfVisionRange, bool fastInAccurate)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "calcBattleDamage3";
-    QJSValueList args({GameMap::getMapJsThis(pMap),
-                       JsThis::getJsThis(nullptr),
-                       JsThis::getJsThis(pAttacker),
-                       QJSValue(attackerTakenDamage),
-                       QJSValue(atkPos.x()),
-                       QJSValue(atkPos.y()),
-                       QJSValue(JsThis::getJsThis(pDefender)),
-                       QJSValue(defPos.x()),
-                       QJSValue(defPos.y()),
-                       QJSValue(defenderTakenDamage),
-                       QJSValue(static_cast<qint32>(luckModeAtk)),
-                       QJSValue(static_cast<qint32>(luckModeDef)),
-                       QJSValue(ignoreOutOfVisionRange),
-                       QJSValue(fastInAccurate)});
-    QJSValue erg = pInterpreter->doFunction(ACTION_FIRE, function1, args);
-    return erg.toVariant().toRectF();
+    if (QJSValue func = pInterpreter->tryResolveSlot(ACTION_FIRE, JsCallbackId::CalcBattleDamage3);
+        func.isCallable())
+    {
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    GameMap::getMapJsThis(pMap),
+                                                    JsThis::getJsThis(nullptr),
+                                                    JsThis::getJsThis(pAttacker),
+                                                    attackerTakenDamage,
+                                                    atkPos.x(),
+                                                    atkPos.y(),
+                                                    JsThis::getJsThis(pDefender),
+                                                    defPos.x(),
+                                                    defPos.y(),
+                                                    defenderTakenDamage,
+                                                    static_cast<qint32>(luckModeAtk),
+                                                    static_cast<qint32>(luckModeDef),
+                                                    ignoreOutOfVisionRange,
+                                                    fastInAccurate);
+        return qjsvalue_cast<QRectF>(erg);
+    }
+    return QRectF();
 }
 
 bool CoreAI::moveAwayFromProduction(spQmlVectorUnit & pUnits)
@@ -2623,7 +2631,7 @@ bool CoreAI::getBuildingTargetPointFromScript(spGameAction & pAction, const spMa
     QJSValue erg(false);
     QString function1 = "getBuildingTarget";
     QVector<QPoint> & points = *pData->getPoints();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pAction.get()),
                        pInterpreter->toScriptValue(points),
                        QJSValue(pData->getAllFields()),
@@ -2632,9 +2640,9 @@ bool CoreAI::getBuildingTargetPointFromScript(spGameAction & pAction, const spMa
     if (pInterpreter->exists(GameScript::m_scriptName, function1))
     {
         erg = pInterpreter->doFunction(GameScript::m_scriptName, function1, args);
-        if (erg.toVariant().isValid())
+        if (!erg.isUndefined() && !erg.isNull())
         {
-            target = erg.toVariant().toPoint();
+            target = qjsvalue_cast<QPoint>(erg);
         }
     }
     if (erg.isBool() && !erg.toBool())
@@ -2642,9 +2650,9 @@ bool CoreAI::getBuildingTargetPointFromScript(spGameAction & pAction, const spMa
         if (pInterpreter->exists(m_aiName, function1))
         {
             erg = pInterpreter->doFunction(m_aiName, function1, args);
-            if (erg.toVariant().isValid())
+            if (!erg.isUndefined() && !erg.isNull())
             {
-                target = erg.toVariant().toPoint();
+                target = qjsvalue_cast<QPoint>(erg);
             }
         }
     }
@@ -2675,7 +2683,7 @@ bool CoreAI::getBuildingMenuItemFromScript(spGameAction & pAction, spQmlVectorUn
     auto costs = pData->getCostList();
     QJSValue erg(false);
     QString function1 = "getBuildingMenuItem";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pAction.get()),
                        QJSValue(pInterpreter->toScriptValue(items)),
                        QJSValue(pInterpreter->toScriptValue(costs)),
@@ -2737,7 +2745,7 @@ CoreAI::BuildingMenuResult CoreAI::sendBuildingMenuItemResultToScript(spGameActi
         {
             *handled = true;
         }
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            JsThis::getJsThis(pAction.get()),
                            QJSValue(succeeded),
                            QJSValue(pAction->getTarget().x()),

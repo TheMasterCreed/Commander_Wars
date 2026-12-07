@@ -14,9 +14,20 @@
 #include "resource_management/gamerulemanager.h"
 
 #include <QDir>
+#include <QHashFunctions>
+#include <QJSManagedValue>
 #include <QTextStream>
 #include <QThread>
 
+#include "game/gamemap.h"
+
+namespace
+{
+    constexpr std::size_t INITIAL_INTERNED_STRING_CAPACITY = 512;
+    constexpr std::size_t MAX_INTERNED_STRINGS = 4096;
+    constexpr std::size_t INTERNED_LOAD_NUMERATOR = 65;
+    constexpr std::size_t INTERNED_LOAD_DENOMINATOR = 100;
+}
 std::atomic<std::uint64_t> Interpreter::s_scriptEpoch{1};
 spInterpreter Interpreter::m_pInstance{nullptr};
 QString Interpreter::m_runtimeData;
@@ -50,18 +61,12 @@ bool Interpreter::reloadInterpreter(const QString runtime)
 {
     Q_ASSERT(m_pInstance->thread() == QThread::currentThread());
     CONSOLE_PRINT_MODULE("Reloading interpreter", GameConsole::eDEBUG, GameConsole::eJavaScript);
-    // Destroy tracked temporaries before snapshotting so dead JsThis objects unregister first.
+    // Destroy tracked temporaries before resetting; lazy JsThis objects re-register on next getJsThis().
     m_pInstance->m_jsObjects.clear();
-    auto reloadObjects = m_pInstance->m_ownedObjects;
     auto* pParent = m_pInstance->parent();
     m_pInstance.reset();
     m_pInstance = MemoryManagement::create<Interpreter>(pParent);
     m_pInstance->init();
-    m_pInstance->m_ownedObjects.reserve(reloadObjects.size());
-    for (auto & obj : reloadObjects)
-    {
-        JsThis::setupJsThis(obj.pObject, obj.pThis);
-    }
     bool success = m_pInstance->loadScript(runtime, "Interpreter Runtime");
     if (!success)
     {
@@ -81,6 +86,15 @@ bool Interpreter::reloadInterpreter(const QString runtime)
 
 Interpreter::~Interpreter()
 {
+    // Release all engine-held QJSValue handles before collectGarbage() runs.
+    m_argScratchPool.clear();
+    m_argScratchDepth = 0;
+    m_internedStrings.clear();
+    m_internedStringCount = 0;
+    m_callbackRegistry.clearForShutdown();
+    m_globalObject = QJSValue();
+    m_boundMap = nullptr;
+    m_mapGlobalClean = false;
     // Reset owned indices before clearing tracked objects so surviving JsThis instances cannot keep stale indices.
     resetOwnedObjects();
     m_jsObjects.clear();
@@ -141,14 +155,19 @@ void Interpreter::resetOwnedObjects()
 {
     for (auto & entry : m_ownedObjects)
     {
-        entry.pThis->setOwnedObjectIndex(JsThis::INVALID_OWNED_OBJECT_INDEX);
+        entry.pThis->clearJsThisOnEngineRelease();
     }
     m_ownedObjects.clear();
 }
 
 void Interpreter::init()
 {
-    invalidateScriptEpoch();
+    m_globalObject = globalObject();
+    m_mapGlobalName = QStringLiteral("map");
+    m_boundMap = nullptr;
+    m_mapGlobalClean = false;
+    const std::uint64_t epoch = s_scriptEpoch.fetch_add(1, std::memory_order_release) + 1;
+    m_callbackRegistry.attachEngine(this, m_globalObject, epoch);
     Mainapp* pApp = Mainapp::getInstance();
 
     QJSValue globals = newQObject(GlobalUtils::getInstance());
@@ -225,7 +244,9 @@ bool Interpreter::openScript(const QString & script, bool setup)
         // QJSEngine drops the name of a qrc script when the path starts with a doubled slash
         const QString scriptName = GlobalUtils::collapseDoubleSlashes(script);
         m_scriptFunctionSource->storeScriptText(scriptName, contents);
+        m_mapGlobalClean = false;
         QJSValue value = evaluate(contents, scriptName);
+        m_mapGlobalClean = false;
         invalidateScriptEpoch();
         if (value.isError())
         {
@@ -245,7 +266,9 @@ bool Interpreter::loadScript(const QString & content, const QString & script)
     CONSOLE_PRINT_MODULE("Interpreter::loadScript: " + script, GameConsole::eDEBUG, GameConsole::eJavaScript);
     const QString scriptName = GlobalUtils::collapseDoubleSlashes(script);
     m_scriptFunctionSource->storeScriptText(scriptName, content);
+    m_mapGlobalClean = false;
     QJSValue value = evaluate(content, scriptName);
+    m_mapGlobalClean = false;
     invalidateScriptEpoch();
     if (value.isError())
     {
@@ -258,11 +281,66 @@ bool Interpreter::loadScript(const QString & content, const QString & script)
     return success;
 }
 
+QJSValue Interpreter::doFunction(const QString & func, const QJSValueList& args)
+{
+    clearJsStack();
+    QJSValue funcPointer = m_globalObject.property(func);
+    ++m_inJsCall;
+    m_mapGlobalClean = false;
+    QJSValue ret = funcPointer.call(args);
+    m_mapGlobalClean = false;
+    exitJsCall();
+    if (ret.isError())
+    {
+        QString error = ret.toString() + " in File: " +
+                        ret.property("fileName").toString() + " at Line: " +
+                        ret.property("lineNumber").toString();
+        printError(error);
+    }
+    return ret;
+}
+
+QJSValue Interpreter::doFunction(const QString & obj, const QString & func, const QJSValueList& args)
+{
+    QJSValue ret;
+    clearJsStack();
+    FallbackLookupResult resolved = m_callbackRegistry.lookupFallback(obj, func);
+    if (resolved.state == CallbackLookupState::Callable)
+    {
+        QJSValue funcPointer = resolved.handle;
+        ++m_inJsCall;
+        m_mapGlobalClean = false;
+        ret = funcPointer.call(args);
+        m_mapGlobalClean = false;
+        exitJsCall();
+        if (ret.isError())
+        {
+            QString error = ret.toString() + " in File: " +
+                            ret.property("fileName").toString() + " at Line: " +
+                            ret.property("lineNumber").toString();
+            printError(error);
+        }
+    }
+    return ret;
+}
+
+bool Interpreter::exists(const QString & object)
+{
+    return m_globalObject.property(object).isObject();
+}
+
+bool Interpreter::exists(const QString & object, const QString & function)
+{
+    return m_callbackRegistry.lookupFallback(object, function).state == CallbackLookupState::Callable;
+}
+
 QJSValue Interpreter::doString(const QString & task)
 {
     clearJsStack();
     ++m_inJsCall;
+    m_mapGlobalClean = false;
     QJSValue value = evaluate(task, "GameCode");
+    m_mapGlobalClean = false;
     invalidateScriptEpoch();
     exitJsCall();
     if (value.isError())
@@ -384,7 +462,8 @@ QJSValue Interpreter::getGlobal(const QString & var)
 
 void Interpreter::setGlobal(const QString & var, const QJSValue & obj)
 {
-    globalObject().setProperty(var, obj);
+    m_globalObject.setProperty(var, obj);
+    m_mapGlobalClean = false;
     invalidateScriptEpoch();
 }
 
@@ -427,7 +506,187 @@ std::uint64_t Interpreter::currentScriptEpoch()
 
 void Interpreter::invalidateScriptEpoch()
 {
-    s_scriptEpoch.fetch_add(1, std::memory_order_release);
+    const std::uint64_t nextEpoch = s_scriptEpoch.fetch_add(1, std::memory_order_release) + 1;
+    if (m_pInstance.get() != nullptr && QThread::currentThread() == m_pOwner)
+    {
+        m_pInstance->m_callbackRegistry.invalidate(nextEpoch);
+        m_pInstance->m_mapGlobalClean = false;
+    }
+}
+
+JsCallbackRegistry& Interpreter::callbackRegistry()
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    return m_callbackRegistry;
+}
+
+QJSValue Interpreter::tryResolveSlot(JsObjectRef& ref, const QString& objectId, JsCallbackId id)
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    return m_callbackRegistry.tryResolveSlot(ref, objectId, id);
+}
+
+QJSValue Interpreter::tryResolveSlot(const QString& objectId, JsCallbackId id)
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    return m_callbackRegistry.tryResolveSlot(objectId, id);
+}
+
+Interpreter::ScopedArgScratchGuard::ScopedArgScratchGuard(Interpreter* interpreter, std::size_t scratchDepth)
+    : pInterpreter(interpreter),
+      depth(scratchDepth)
+{
+}
+
+Interpreter::ScopedArgScratchGuard::~ScopedArgScratchGuard()
+{
+    pInterpreter->releaseArgScratch(depth);
+}
+
+QJSValue Interpreter::invokeResolved(const QJSValue& func)
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    const std::size_t depth = acquireArgScratch();
+    ScopedArgScratchGuard guard(this, depth);
+    return invokeResolvedAtDepth(func, depth);
+}
+
+std::size_t Interpreter::acquireArgScratch()
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    const std::size_t depth = m_argScratchDepth++;
+    if (depth >= m_argScratchPool.size())
+    {
+        m_argScratchPool.emplace_back();
+    }
+    m_argScratchPool[depth].resize(0);
+    return depth;
+}
+
+void Interpreter::releaseArgScratch(std::size_t depth)
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    m_argScratchPool[depth].resize(0);
+    --m_argScratchDepth;
+}
+
+QJSValue Interpreter::invokeResolvedAtDepth(const QJSValue& func, std::size_t depth)
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    clearJsStack();
+    ++m_inJsCall;
+    m_mapGlobalClean = false;
+    QJSValue ret = func.call(m_argScratchPool[depth]);
+    m_mapGlobalClean = false;
+    exitJsCall();
+    if (ret.isError())
+    {
+        QString error = ret.toString() + " in File: " +
+                        ret.property("fileName").toString() + " at Line: " +
+                        ret.property("lineNumber").toString();
+        printError(error);
+    }
+    return ret;
+}
+
+QJSValue Interpreter::internString(const QString& text)
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    if (text.isEmpty())
+    {
+        return QJSValue(text);
+    }
+    if (m_internedStrings.empty())
+    {
+        m_internedStrings.resize(INITIAL_INTERNED_STRING_CAPACITY);
+    }
+    const std::uint64_t hash = static_cast<std::uint64_t>(qHash(text));
+    std::size_t mask = m_internedStrings.size() - 1;
+    std::size_t slot = static_cast<std::size_t>(hash) & mask;
+    while (m_internedStrings[slot].occupied)
+    {
+        if (m_internedStrings[slot].hash == hash && m_internedStrings[slot].key == text)
+        {
+            return m_internedStrings[slot].value;
+        }
+        slot = (slot + 1) & mask;
+    }
+    if (m_internedStringCount >= MAX_INTERNED_STRINGS)
+    {
+        return QJSValue(text);
+    }
+    if ((m_internedStringCount + 1) * INTERNED_LOAD_DENOMINATOR >= m_internedStrings.size() * INTERNED_LOAD_NUMERATOR)
+    {
+        rehashInternedStrings(m_internedStrings.size() * 2);
+        mask = m_internedStrings.size() - 1;
+        slot = static_cast<std::size_t>(hash) & mask;
+        while (m_internedStrings[slot].occupied)
+        {
+            slot = (slot + 1) & mask;
+        }
+    }
+    QJSValue interned = QJSManagedValue(text, this).toJSValue();
+    m_internedStrings[slot] = InternedStringEntry{text, hash, interned, true};
+    ++m_internedStringCount;
+    return interned;
+}
+
+void Interpreter::rehashInternedStrings(std::size_t newCapacity)
+{
+    std::vector<InternedStringEntry> next(newCapacity);
+    const std::size_t mask = newCapacity - 1;
+    for (InternedStringEntry& entry : m_internedStrings)
+    {
+        if (entry.occupied)
+        {
+            std::size_t slot = static_cast<std::size_t>(entry.hash) & mask;
+            while (next[slot].occupied)
+            {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = std::move(entry);
+        }
+    }
+    m_internedStrings = std::move(next);
+}
+
+QStringList Interpreter::toStringList(const QJSValue& value)
+{
+    if (value.isArray())
+    {
+        return qjsvalue_cast<QStringList>(value);
+    }
+    if (value.isString())
+    {
+        return QStringList{value.toString()};
+    }
+    if (value.isObject())
+    {
+        return value.toVariant().toStringList();
+    }
+    return QStringList();
+}
+
+QJSValue & Interpreter::bindMapJsThis(GameMap* pMap)
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    QJSValue & jsThis = pMap->getJsThis();
+    if (!m_mapGlobalClean || m_boundMap != pMap)
+    {
+        m_globalObject.setProperty(m_mapGlobalName, jsThis);
+        m_boundMap = pMap;
+        m_mapGlobalClean = true;
+    }
+    return jsThis;
+}
+
+void Interpreter::unbindMap(const GameMap* pMap)
+{
+    if (m_pInstance.get() != nullptr && QThread::currentThread() == m_pOwner && m_pInstance->m_boundMap == pMap)
+    {
+        m_pInstance->m_boundMap = nullptr;
+        m_pInstance->m_mapGlobalClean = false;
+    }
 }
 
 void Interpreter::trackJsObject(spQObject pObj)

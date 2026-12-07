@@ -6,6 +6,7 @@
 
 #include "coreengine/fileserializable.h"
 #include "coreengine/JsCallback.h"
+#include "coreengine/jscallbackregistry.h"
 #include "coreengine/scriptvariables.h"
 #include "coreengine/jsthis.h"
 #include "objects/base/tooltip.h"
@@ -771,6 +772,7 @@ private:
 
     QPoint m_test;
     GameMap* m_pMap{nullptr};
+    JsObjectRef m_jsObjectRef;
 private:
     void indexAnchorBuilding();
     void unindexAnchorBuilding();

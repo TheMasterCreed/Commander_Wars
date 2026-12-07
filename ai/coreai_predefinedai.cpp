@@ -372,7 +372,7 @@ bool CoreAI::processPredefinedGenericScripted(Unit* pUnit, spQmlVectorUnit & pEn
     {
         spGameAction pAction = MemoryManagement::create<GameAction>(ACTION_WAIT, m_pMap);
         pAction->setTarget(QPoint(pUnit->Unit::getX(), pUnit->Unit::getY()));
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            JsThis::getJsThis(pAction.get()),
                            JsThis::getJsThis(pUnit),
                            JsThis::getJsThis(pEnemyUnits.get()),
@@ -392,7 +392,7 @@ bool CoreAI::processPredefinedGenericScripted(Unit* pUnit, spQmlVectorUnit & pEn
     {
         spGameAction pAction = MemoryManagement::create<GameAction>(ACTION_WAIT, m_pMap);
         pAction->setTarget(QPoint(pUnit->Unit::getX(), pUnit->Unit::getY()));
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            JsThis::getJsThis(pAction.get()),
                            JsThis::getJsThis(pUnit),
                            JsThis::getJsThis(pEnemyUnits.get()),
@@ -421,7 +421,7 @@ bool CoreAI::processPredefinedMapScripted(Unit* pUnit, spQmlVectorUnit & pEnemyU
     {
         spGameAction pAction = MemoryManagement::create<GameAction>(ACTION_WAIT, m_pMap);
         pAction->setTarget(QPoint(pUnit->Unit::getX(), pUnit->Unit::getY()));
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            JsThis::getJsThis(pAction.get()),
                            JsThis::getJsThis(pUnit),
                            JsThis::getJsThis(pEnemyUnits.get()),

@@ -115,7 +115,7 @@ void GameAction::perform()
     }
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "perform";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_actionID, function1, args);
     Interpreter::invalidateScriptEpoch();
@@ -287,7 +287,7 @@ bool GameAction::canBePerformed(const QString & actionID, bool emptyField, Playe
             }
             Interpreter* pInterpreter = Interpreter::getInstance();
             QString function1 = "canBePerformed";
-            QJSValueList args({m_jsThis,
+            QJSValueList args({getJsThis(),
                                GameMap::getMapJsThis(m_pMap)});
             QJSValue ret = pInterpreter->doFunction(actionID, function1, args);
             if (ret.isBool())
@@ -308,7 +308,7 @@ bool GameAction::isFinalStep(const QString & actionID)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "isFinalStep";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(actionID, function1, args);
     if (ret.isBool())
@@ -348,7 +348,7 @@ QString GameAction::getStepInputType()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getStepInputType";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_actionID, function1, args);
     if (ret.isString())
@@ -362,7 +362,7 @@ bool GameAction::getRequiresEmptyField()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRequiresEmptyField";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_actionID, function1, args);
     if (ret.isBool())
@@ -377,7 +377,7 @@ spCursorData GameAction::getStepCursor()
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getStepCursor";
     spCursorData data = MemoryManagement::create<CursorData>();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        pInterpreter->newQObject(data.get()),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_actionID, function1, args);
@@ -398,7 +398,7 @@ spMenuData GameAction::getMenuStepData()
     Interpreter* pInterpreter = Interpreter::getInstance();
     spMenuData data = MemoryManagement::create<MenuData>(m_pMap);
     QString function1 = "getStepData";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        pInterpreter->newQObject(data.get()),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_actionID, function1, args);
@@ -410,7 +410,7 @@ spMarkedFieldData GameAction::getMarkedFieldStepData()
     spMarkedFieldData data = MemoryManagement::create<MarkedFieldData>();
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getStepData";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        pInterpreter->newQObject(data.get()),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_actionID, function1, args);
@@ -422,7 +422,7 @@ MenuData* GameAction::getJsMenuStepData()
     Interpreter* pInterpreter = Interpreter::getInstance();
     MenuData* data = MemoryManagement::createAndTrackJsObject<MenuData>(m_pMap);
     QString function1 = "getStepData";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        pInterpreter->newQObject(data),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_actionID, function1, args);
@@ -434,7 +434,7 @@ MarkedFieldData* GameAction::getJMarkedFieldStepData()
     MarkedFieldData* data = MemoryManagement::createAndTrackJsObject<MarkedFieldData>();
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getStepData";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        pInterpreter->newQObject(data),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_actionID, function1, args);

@@ -39,11 +39,12 @@ CO::CO(const QString & coID, Player* owner, GameMap* pMap)
 
 void CO::init()
 {
+    invalidatePerkMasks();
     if (!m_coID.isEmpty())
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
         QString function1 = "init";
-        QJSValueList args1({m_jsThis,
+        QJSValueList args1({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         pInterpreter->doFunction(m_coID, function1, args1);
     }
@@ -58,7 +59,7 @@ qreal CO::getUnitBuildValue(const QString & unitID)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getUnitBuildValue";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        unitID,
                        GameMap::getMapJsThis(m_pMap)});
     qreal ergValue = 0.0;
@@ -77,6 +78,220 @@ bool CO::isJsFunctionEnabled(const QString & perk) const
            m_PowerMode != GameEnums::PowerMode_Off || // d2d is active during if no power is active
            m_pMap == nullptr || // no map means no rules
            m_pMap->getGameRules()->getEnableDayToDayCoAbilities(); // or if d2d is active
+}
+
+void CO::invalidatePerkMasks()
+{
+    m_jsObjectRef.reset();
+    m_coCallableMask.clear();
+    m_otherPerksCallableMask.clear();
+    m_perkMaskEpoch = 0;
+}
+
+void CO::ensurePerkMasks(Interpreter* pInterpreter)
+{
+    JsCallbackRegistry& registry = pInterpreter->callbackRegistry();
+    const std::uint64_t currentEpoch = registry.epoch();
+    if (m_perkMaskEpoch == currentEpoch)
+    {
+        return;
+    }
+    m_coCallableMask.clear();
+    m_otherPerksCallableMask.clear();
+    const auto coSlots = JsCallbackRegistry::coCallbackSlots();
+    for (const auto & perk : std::as_const(m_perkList))
+    {
+        const CallbackBitMask mask = registry.resolveCallbackMask(perk, coSlots);
+        if (perk == m_coID)
+        {
+            m_coCallableMask.mergeFrom(mask);
+        }
+        else
+        {
+            m_otherPerksCallableMask.mergeFrom(mask);
+        }
+    }
+    m_perkMaskEpoch = currentEpoch;
+}
+
+bool CO::hasActivePerkCallback(JsCallbackId id)
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    return hasActivePerkCallback(pInterpreter, id);
+}
+
+bool CO::hasActivePerkCallback(Interpreter* pInterpreter, JsCallbackId id)
+{
+    ensurePerkMasks(pInterpreter);
+    return (isJsFunctionEnabled(m_coID) && m_coCallableMask.test(id)) ||
+           m_otherPerksCallableMask.test(id);
+}
+
+qint32 CO::sumPerkInt(JsCallbackId id, Unit* pUnit, QPoint position)
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    if (!hasActivePerkCallback(pInterpreter, id))
+    {
+        return 0;
+    }
+    qint32 ergValue = 0;
+    for (const auto & perk : std::as_const(m_perkList))
+    {
+        if (isJsFunctionEnabled(perk))
+        {
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, id)
+                : pInterpreter->tryResolveSlot(perk, id);
+            if (func.isCallable())
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            JsThis::getJsThis(pUnit),
+                                                            position.x(),
+                                                            position.y(),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    ergValue += erg.toInt();
+                }
+            }
+        }
+    }
+    return ergValue;
+}
+
+bool CO::anyPerkBool(JsCallbackId id, Unit* pUnit, QPoint position)
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    if (!hasActivePerkCallback(pInterpreter, id))
+    {
+        return false;
+    }
+    for (const auto & perk : std::as_const(m_perkList))
+    {
+        if (isJsFunctionEnabled(perk))
+        {
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, id)
+                : pInterpreter->tryResolveSlot(perk, id);
+            if (func.isCallable())
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            JsThis::getJsThis(pUnit),
+                                                            position.x(),
+                                                            position.y(),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isBool() && erg.toBool())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+qint32 CO::sumPerkCombatInt(JsCallbackId id, GameAction* pAction, Unit* pAttacker, QPoint atkPosition, Unit* pDefender, QPoint defPosition, bool flag, GameEnums::LuckDamageMode luckMode)
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    if (!hasActivePerkCallback(pInterpreter, id))
+    {
+        return 0;
+    }
+    qint32 ergValue = 0;
+    for (const auto & perk : std::as_const(m_perkList))
+    {
+        if (isJsFunctionEnabled(perk))
+        {
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, id)
+                : pInterpreter->tryResolveSlot(perk, id);
+            if (func.isCallable())
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            JsThis::getJsThis(pAttacker),
+                                                            atkPosition.x(),
+                                                            atkPosition.y(),
+                                                            JsThis::getJsThis(pDefender),
+                                                            defPosition.x(),
+                                                            defPosition.y(),
+                                                            flag,
+                                                            JsThis::getJsThis(pAction),
+                                                            static_cast<qint32>(luckMode),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    ergValue += erg.toInt();
+                }
+            }
+        }
+    }
+    return ergValue;
+}
+
+qint32 CO::sumPerkCostInt(JsCallbackId id, const QString & unitId, qint32 baseCost, QPoint position)
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    if (!hasActivePerkCallback(pInterpreter, id))
+    {
+        return 0;
+    }
+    qint32 ergValue = 0;
+    for (const auto & perk : std::as_const(m_perkList))
+    {
+        if (isJsFunctionEnabled(perk))
+        {
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, id)
+                : pInterpreter->tryResolveSlot(perk, id);
+            if (func.isCallable())
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            pInterpreter->internString(unitId),
+                                                            baseCost,
+                                                            position.x(),
+                                                            position.y(),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    ergValue += erg.toInt();
+                }
+            }
+        }
+    }
+    return ergValue;
+}
+
+bool CO::anyPerkNoArgBool(JsCallbackId id)
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    if (!hasActivePerkCallback(pInterpreter, id))
+    {
+        return false;
+    }
+    for (const auto & perk : std::as_const(m_perkList))
+    {
+        if (isJsFunctionEnabled(perk))
+        {
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, id)
+                : pInterpreter->tryResolveSlot(perk, id);
+            if (func.isCallable())
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isBool() && erg.toBool())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 void CO::setMenu(GameMenue *newMenu)
@@ -108,7 +323,7 @@ void CO::setCOUnit(Unit* pUnit, bool swap)
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
         QString function1 = "onCOUnitLost";
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         for (const auto & perk : std::as_const(m_perkList))
         {
@@ -132,7 +347,7 @@ qreal CO::getCoGroupModifier(QStringList unitIds, SimpleProductionSystem* system
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getCoGroupModifier";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(system),
                        pInterpreter->arraytoJSValue(unitIds),
                        GameMap::getMapJsThis(m_pMap)});
@@ -159,7 +374,7 @@ void CO::endOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "endOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     for (const auto & perk : std::as_const(m_perkList))
     {
@@ -174,7 +389,7 @@ void CO::startOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "startOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     for (const auto & perk : std::as_const(m_perkList))
     {
@@ -189,7 +404,7 @@ void CO::onUnitDeath(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "onUnitDeath";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     for (const auto & perk : std::as_const(m_perkList))
@@ -293,49 +508,39 @@ void CO::setPowerStars(const qint32 value)
 
 qint32 CO::getTerrainDefenseModifier(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getTerrainDefenseModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetTerrainDefenseModifier, pUnit, position);
 }
 
 bool CO::getFirstStrike(Unit* pUnit, QPoint position, Unit* pAttacker, bool isDefender, QPoint attackerPosition)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getFirstStrike";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       JsThis::getJsThis(pAttacker),
-                       isDefender,
-                       GameMap::getMapJsThis(m_pMap),
-                       attackerPosition.x(),
-                       attackerPosition.y()});
+    if (!hasActivePerkCallback(pInterpreter, JsCallbackId::GetFirstStrike))
+    {
+        return false;
+    }
     for (const auto & perk : std::as_const(m_perkList))
     {
         if (isJsFunctionEnabled(perk))
         {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isBool() && erg.toBool() == true)
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::GetFirstStrike)
+                : pInterpreter->tryResolveSlot(perk, JsCallbackId::GetFirstStrike);
+            if (func.isCallable())
             {
-                return true;
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            JsThis::getJsThis(pUnit),
+                                                            position.x(),
+                                                            position.y(),
+                                                            JsThis::getJsThis(pAttacker),
+                                                            isDefender,
+                                                            GameMap::getMapJsThis(m_pMap),
+                                                            attackerPosition.x(),
+                                                            attackerPosition.y());
+                if (erg.isBool() && erg.toBool() == true)
+                {
+                    return true;
+                }
             }
         }
     }
@@ -344,79 +549,41 @@ bool CO::getFirstStrike(Unit* pUnit, QPoint position, Unit* pAttacker, bool isDe
 
 qint32 CO::getEnemyTerrainDefenseModifier(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getEnemyTerrainDefenseModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetEnemyTerrainDefenseModifier, pUnit, position);
 }
 
 qint32 CO::getVisionrangeModifier(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getVisionrangeModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetVisionrangeModifier, pUnit, position);
 }
 
 QString CO::getCOName()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getName";
-    QJSValue erg = pInterpreter->doFunction(m_coID, function1);
-    if (erg.isString())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::GetName);
+        func.isCallable())
     {
-        return erg.toString();
+        QJSValue erg = pInterpreter->invokeResolved(func);
+        if (erg.isString())
+        {
+            return erg.toString();
+        }
     }
-    else
-    {
-        return tr("Unknown");
-    }
+    return tr("Unknown");
 }
 
 QStringList CO::getCOUnits(Building* pBuilding)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getCOUnits";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pBuilding),
                        GameMap::getMapJsThis(m_pMap)});
     QStringList ret;
     for (const auto & perk : std::as_const(m_perkList))
     {
         QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-        ret.append(erg.toVariant().toStringList());
+        ret.append(Interpreter::toStringList(erg));
     }
     return ret;
 }
@@ -425,14 +592,14 @@ QStringList CO::getEnemyCOUnits(Building* pBuilding)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getEnemyCOUnits";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pBuilding),
                        GameMap::getMapJsThis(m_pMap)});
     QStringList ret;
     for (const auto & perk : std::as_const(m_perkList))
     {
         QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-        ret.append(erg.toVariant().toStringList());
+        ret.append(Interpreter::toStringList(erg));
     }
     return ret;
 }
@@ -440,119 +607,55 @@ QStringList CO::getEnemyCOUnits(Building* pBuilding)
 QStringList CO::getTransportUnits(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getTransportUnits";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       GameMap::getMapJsThis(m_pMap)});
+    ensurePerkMasks(pInterpreter);
+    if (!m_coCallableMask.test(JsCallbackId::GetTransportUnits) &&
+        !m_otherPerksCallableMask.test(JsCallbackId::GetTransportUnits))
+    {
+        return QStringList();
+    }
     QStringList ret;
     for (const auto & perk : std::as_const(m_perkList))
     {
-        QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-        ret.append(erg.toVariant().toStringList());
+        QJSValue func = (perk == m_coID)
+            ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::GetTransportUnits)
+            : pInterpreter->tryResolveSlot(perk, JsCallbackId::GetTransportUnits);
+        if (func.isCallable())
+        {
+            QJSValue erg = pInterpreter->invokeResolved(func,
+                                                        getJsThis(),
+                                                        JsThis::getJsThis(pUnit),
+                                                        GameMap::getMapJsThis(m_pMap));
+            ret.append(Interpreter::toStringList(erg));
+        }
     }
     return ret;
 }
 
 qint32 CO::getMovementpointModifier(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMovementpointModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetMovementpointModifier, pUnit, position);
 }
 
 qint32 CO::getFirerangeModifier(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getFirerangeModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetFirerangeModifier, pUnit, position);
 }
 
 qint32 CO::getMinFirerangeModifier(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMinFirerangeModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetMinFirerangeModifier, pUnit, position);
 }
 
 bool CO::getHpHidden(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getHpHidden";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isBool() && erg.toBool())
-            {
-                return true;
-            }
-        }
-    }
-    return false;
+    return anyPerkBool(JsCallbackId::GetHpHidden, pUnit, position);
 }
 
 bool CO::getRankInfoHidden(Unit* pUnit, QPoint position)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRankInfoHidden";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        position.x(),
                        position.y(),
@@ -573,152 +676,39 @@ bool CO::getRankInfoHidden(Unit* pUnit, QPoint position)
 
 bool CO::getPerfectHpView(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getPerfectHpView";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isBool() && erg.toBool())
-            {
-                return true;
-            }
-        }
-    }
-    return false;
+    return anyPerkBool(JsCallbackId::GetPerfectHpView, pUnit, position);
 }
 
 qint32 CO::getAttackHpBonus(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getAttackHpBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetAttackHpBonus, pUnit, position);
 }
 
 qint32 CO::getBonusLuck(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBonusLuck";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetBonusLuck, pUnit, position);
 }
 
 qint32 CO::getEnemyBonusLuck(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getEnemyBonusLuck";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetEnemyBonusLuck, pUnit, position);
 }
 
 qint32 CO::getBonusMisfortune(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBonusMisfortune";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetBonusMisfortune, pUnit, position);
 }
 
 qint32 CO::getEnemyBonusMisfortune(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getEnemyBonusMisfortune";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetEnemyBonusMisfortune, pUnit, position);
 }
 
 qreal CO::getEnemyRepairCostModifier(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getEnemyRepairCostModifier";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     qreal ergValue = 0;
@@ -740,7 +730,7 @@ qreal CO::getRepairCostModifier(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRepairCostModifier";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     qreal ergValue = 0;
@@ -762,7 +752,7 @@ QStringList CO::getAdditionalBuildingActions(Building* pBuilding)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getAdditionalBuildingActions";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pBuilding),
                        GameMap::getMapJsThis(m_pMap)});
     QStringList ret;
@@ -781,7 +771,7 @@ QStringList CO::getAdditionalBuildingActions(Building* pBuilding)
             }
             else
             {
-                ret.append(erg.toVariant().toStringList());
+                ret.append(Interpreter::toStringList(erg));
             }
         }
     }
@@ -792,7 +782,7 @@ qint32 CO::getFuelCostModifier(Unit* pUnit, QPoint position, qint32 costs)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getFuelCostModifier";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        position.x(),
                        position.y(),
@@ -815,45 +805,35 @@ qint32 CO::getFuelCostModifier(Unit* pUnit, QPoint position, qint32 costs)
 
 qint32 CO::getMovementcostModifier(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMovementcostModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetMovementcostModifier, pUnit, position);
 }
 
 qint32 CO::getMovementFuelCostModifier(Unit* pUnit, qint32 fuelCost)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMovementFuelCostModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       fuelCost,
-                       GameMap::getMapJsThis(m_pMap)});
+    if (!hasActivePerkCallback(pInterpreter, JsCallbackId::GetMovementFuelCostModifier))
+    {
+        return 0;
+    }
     qint32 ergValue = 0;
     for (const auto & perk : std::as_const(m_perkList))
     {
         if (isJsFunctionEnabled(perk))
         {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::GetMovementFuelCostModifier)
+                : pInterpreter->tryResolveSlot(perk, JsCallbackId::GetMovementFuelCostModifier);
+            if (func.isCallable())
             {
-                ergValue += erg.toInt();
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            JsThis::getJsThis(pUnit),
+                                                            fuelCost,
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    ergValue += erg.toInt();
+                }
             }
         }
     }
@@ -864,7 +844,7 @@ void CO::buildedUnit(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "buildedUnit";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     for (const auto & perk : std::as_const(m_perkList))
@@ -878,52 +858,12 @@ void CO::buildedUnit(Unit* pUnit)
 
 qint32 CO::getCostModifier(const QString & id, qint32 baseCost, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getCostModifier";
-    QJSValueList args({m_jsThis,
-                       id,
-                       baseCost,
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkCostInt(JsCallbackId::GetCostModifier, id, baseCost, position);
 }
 
 qint32 CO::getEnemyCostModifier(const QString & id, qint32 baseCost, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getEnemyCostModifier";
-    QJSValueList args({m_jsThis,
-                       id,
-                       baseCost,
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkCostInt(JsCallbackId::GetEnemyCostModifier, id, baseCost, position);
 }
 
 QString CO::getCOArmy()
@@ -944,32 +884,14 @@ QString CO::getCOArmy()
 
 bool CO::getCanMoveAndFire(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getCanMoveAndFire";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isBool() && erg.toBool())
-            {
-                return true;
-            }
-        }
-    }
-    return false;
+    return anyPerkBool(JsCallbackId::GetCanMoveAndFire, pUnit, position);
 }
 
 qint32 CO::getRepairBonus(Unit* pUnit, QPoint position)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRepairBonus";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        position.x(),
                        position.y(),
@@ -993,7 +915,7 @@ bool CO::canBeRepaired(Unit* pUnit, QPoint position)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "canBeRepaired";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        position.x(),
                        position.y(),
@@ -1014,26 +936,7 @@ bool CO::canBeRepaired(Unit* pUnit, QPoint position)
 
 qint32 CO::getCaptureBonus(Unit* pUnit, QPoint position)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getCaptureBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkInt(JsCallbackId::GetCaptureBonus, pUnit, position);
 }
 
 void CO::activatePower()
@@ -1044,7 +947,7 @@ void CO::activatePower()
     m_powerFilled -= m_powerStars;
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "activatePower";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     for (const auto & perk : std::as_const(m_perkList))
     {
@@ -1065,7 +968,7 @@ void CO::activateSuperpower(GameEnums::PowerMode powerMode)
     m_powerFilled = 0;
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "activateSuperpower";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        powerMode,
                        GameMap::getMapJsThis(m_pMap)});
     for (const auto & perk : std::as_const(m_perkList))
@@ -1103,81 +1006,40 @@ void CO::addUnitShines()
 
 qint32 CO::getOffensiveBonus(GameAction* pAction, Unit* pAttacker, QPoint atkPosition,Unit* pDefender,  QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getOffensiveBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkCombatInt(JsCallbackId::GetOffensiveBonus, pAction, pAttacker, atkPosition, pDefender, defPosition, isDefender, luckMode);
 }
 
 qint32 CO::getOffensiveReduction(GameAction* pAction, Unit* pAttacker, QPoint atkPosition,Unit* pDefender,  QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getOffensiveReduction";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkCombatInt(JsCallbackId::GetOffensiveReduction, pAction, pAttacker, atkPosition, pDefender, defPosition, isDefender, luckMode);
+}
+
+qint32 CO::getCoBonus(QPoint position, Unit* pUnit, JsCallbackId id)
+{
+    return sumPerkInt(id, pUnit, position);
 }
 
 qint32 CO::getCoBonus(QPoint position, Unit* pUnit, const QString & function)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
     qint32 ergValue = 0;
     for (const auto & perk : std::as_const(m_perkList))
     {
         if (isJsFunctionEnabled(perk))
         {
-            QJSValue erg = pInterpreter->doFunction(perk, function, args);
-            if (erg.isNumber())
+            FallbackLookupResult resolved = pInterpreter->callbackRegistry().lookupFallback(perk, function);
+            if (resolved.state == CallbackLookupState::Callable)
             {
-                ergValue += erg.toInt();
+                QJSValue erg = pInterpreter->invokeResolved(resolved.handle,
+                                                            getJsThis(),
+                                                            JsThis::getJsThis(pUnit),
+                                                            position.x(),
+                                                            position.y(),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    ergValue += erg.toInt();
+                }
             }
         }
     }
@@ -1186,91 +1048,50 @@ qint32 CO::getCoBonus(QPoint position, Unit* pUnit, const QString & function)
 
 qint32 CO::getDeffensiveBonus(GameAction* pAction, Unit* pAttacker, QPoint atkPosition, Unit* pDefender, QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getDeffensiveBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkCombatInt(JsCallbackId::GetDeffensiveBonus, pAction, pAttacker, atkPosition, pDefender, defPosition, isDefender, luckMode);
 }
 
 qint32 CO::getDeffensiveReduction(GameAction* pAction, Unit* pAttacker, QPoint atkPosition, Unit* pDefender, QPoint defPosition, bool isAttacker, GameEnums::LuckDamageMode luckMode)
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getDeffensiveReduction";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isAttacker,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
-            {
-                ergValue += erg.toInt();
-            }
-        }
-    }
-    return ergValue;
+    return sumPerkCombatInt(JsCallbackId::GetDeffensiveReduction, pAction, pAttacker, atkPosition, pDefender, defPosition, isAttacker, luckMode);
 }
 
 qreal CO::getDamageReduction(GameAction* pAction, qreal damage, Unit* pAttacker, QPoint atkPosition, qint32 attackerBaseHp,
                              Unit* pDefender, QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getDamageReduction";
-    QJSValueList args({m_jsThis,
-                       damage,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       attackerBaseHp,
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       luckMode,
-                       JsThis::getJsThis(pAction),
-                       GameMap::getMapJsThis(m_pMap)});
+    if (!hasActivePerkCallback(pInterpreter, JsCallbackId::GetDamageReduction))
+    {
+        return 0.0;
+    }
     qreal ergValue = 0.0;
     for (const auto & perk : std::as_const(m_perkList))
     {
         if (isJsFunctionEnabled(perk))
         {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::GetDamageReduction)
+                : pInterpreter->tryResolveSlot(perk, JsCallbackId::GetDamageReduction);
+            if (func.isCallable())
             {
-                ergValue += erg.toNumber();
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            damage,
+                                                            JsThis::getJsThis(pAttacker),
+                                                            atkPosition.x(),
+                                                            atkPosition.y(),
+                                                            attackerBaseHp,
+                                                            JsThis::getJsThis(pDefender),
+                                                            defPosition.x(),
+                                                            defPosition.y(),
+                                                            isDefender,
+                                                            static_cast<qint32>(luckMode),
+                                                            JsThis::getJsThis(pAction),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    ergValue += erg.toNumber();
+                }
             }
         }
     }
@@ -1282,30 +1103,39 @@ qreal CO::getTrueDamage(GameAction* pAction, qreal damage, Unit* pAttacker, QPoi
                         const QJSValue & damageContext)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getTrueDamage";
-    QJSValueList args({m_jsThis,
-                          damage,
-                          JsThis::getJsThis(pAttacker),
-                          atkPosition.x(),
-                          atkPosition.y(),
-                          attackerBaseHp,
-                          JsThis::getJsThis(pDefender),
-                          defPosition.x(),
-                          defPosition.y(),
-                          isDefender,
-                          JsThis::getJsThis(pAction),
-                          luckMode,
-                          GameMap::getMapJsThis(m_pMap),
-                          damageContext});
+    if (!hasActivePerkCallback(pInterpreter, JsCallbackId::GetTrueDamage))
+    {
+        return 0.0;
+    }
     qreal ergValue = 0.0;
     for (const auto & perk : std::as_const(m_perkList))
     {
         if (isJsFunctionEnabled(perk))
         {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::GetTrueDamage)
+                : pInterpreter->tryResolveSlot(perk, JsCallbackId::GetTrueDamage);
+            if (func.isCallable())
             {
-                ergValue += erg.toNumber();
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            damage,
+                                                            JsThis::getJsThis(pAttacker),
+                                                            atkPosition.x(),
+                                                            atkPosition.y(),
+                                                            attackerBaseHp,
+                                                            JsThis::getJsThis(pDefender),
+                                                            defPosition.x(),
+                                                            defPosition.y(),
+                                                            isDefender,
+                                                            JsThis::getJsThis(pAction),
+                                                            static_cast<qint32>(luckMode),
+                                                            GameMap::getMapJsThis(m_pMap),
+                                                            damageContext);
+                if (erg.isNumber())
+                {
+                    ergValue += erg.toNumber();
+                }
             }
         }
     }
@@ -1315,32 +1145,41 @@ qreal CO::getTrueDamage(GameAction* pAction, qreal damage, Unit* pAttacker, QPoi
 GameEnums::CounterAttackMode CO::canCounterAttack(GameAction* pAction, Unit* pAttacker, QPoint atkPosition, Unit* pDefender, QPoint defPosition, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "canCounterAttack";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
+    if (!hasActivePerkCallback(pInterpreter, JsCallbackId::CanCounterAttack))
+    {
+        return GameEnums::CounterAttackMode_Undefined;
+    }
     auto ergValue = GameEnums::CounterAttackMode_Undefined;
     for (const auto & perk : std::as_const(m_perkList))
     {
         if (isJsFunctionEnabled(perk))
         {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
+            QJSValue func = (perk == m_coID)
+                ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::CanCounterAttack)
+                : pInterpreter->tryResolveSlot(perk, JsCallbackId::CanCounterAttack);
+            if (func.isCallable())
             {
-                auto mode2 = static_cast<GameEnums::CounterAttackMode>(erg.toNumber());
-                if (mode2 != GameEnums::CounterAttackMode_Undefined)
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            JsThis::getJsThis(pAttacker),
+                                                            atkPosition.x(),
+                                                            atkPosition.y(),
+                                                            JsThis::getJsThis(pDefender),
+                                                            defPosition.x(),
+                                                            defPosition.y(),
+                                                            JsThis::getJsThis(pAction),
+                                                            static_cast<qint32>(luckMode),
+                                                            GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
                 {
-                    ergValue = mode2;
-                    if (ergValue == GameEnums::CounterAttackMode_Impossible)
+                    auto mode2 = static_cast<GameEnums::CounterAttackMode>(erg.toNumber());
+                    if (mode2 != GameEnums::CounterAttackMode_Undefined)
                     {
-                        break;
+                        ergValue = mode2;
+                        if (ergValue == GameEnums::CounterAttackMode_Impossible)
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -1366,7 +1205,7 @@ void CO::gainPowerstar(qint32 fundsDamage, QPoint position, qint32 hpDamage, boo
         qreal currentValue = m_powerFilled;
         m_powerCharging = true;
         Interpreter* pInterpreter = Interpreter::getInstance();
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            fundsDamage,
                            position.x(),
                            position.y(),
@@ -1389,7 +1228,7 @@ qreal CO::getStarCost()
 {
     qreal starCost = 1.0;
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QString function1 = "getStarCost";
     QJSValue ret = pInterpreter->doFunction(m_coID, function1, args);
@@ -1409,7 +1248,7 @@ QStringList CO::getActionModifierList(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getActionModifierList";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     QStringList ret;
@@ -1420,7 +1259,7 @@ QStringList CO::getActionModifierList(Unit* pUnit)
             QJSValue erg = pInterpreter->doFunction(perk, function1, args);
             if (!erg.isNull())
             {
-                ret.append(erg.toVariant().toStringList());
+                ret.append(Interpreter::toStringList(erg));
             }
         }
     }
@@ -1431,7 +1270,7 @@ QStringList CO::getEnemyActionModifierList(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getEnemyActionModifierList";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     QStringList ret;
@@ -1442,7 +1281,7 @@ QStringList CO::getEnemyActionModifierList(Unit* pUnit)
             QJSValue erg = pInterpreter->doFunction(perk, function1, args);
             if (!erg.isNull())
             {
-                ret.append(erg.toVariant().toStringList());
+                ret.append(Interpreter::toStringList(erg));
             }
         }
     }
@@ -1456,7 +1295,7 @@ qint32 CO::getCORange()
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
         QString function1 = "getCOUnitRange";
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         for (const auto & perk : std::as_const(m_perkList))
         {
@@ -1512,7 +1351,7 @@ qint32 CO::getIncomeReduction(Building* pBuilding, qint32 income)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getIncomeReduction";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pBuilding),
                        income,
                        GameMap::getMapJsThis(m_pMap)});
@@ -1534,18 +1373,26 @@ qint32 CO::getIncomeReduction(Building* pBuilding, qint32 income)
 qint32 CO::getPowerChargeBonus()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getPowerChargeBonus";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
     qint32 ergValue = 0;
-    for (const auto & perk : std::as_const(m_perkList))
+    if (hasActivePerkCallback(pInterpreter, JsCallbackId::GetPowerChargeBonus))
     {
-        if (isJsFunctionEnabled(perk))
+        for (const auto & perk : std::as_const(m_perkList))
         {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isNumber())
+            if (isJsFunctionEnabled(perk))
             {
-                ergValue += erg.toInt();
+                QJSValue func = (perk == m_coID)
+                    ? pInterpreter->tryResolveSlot(m_jsObjectRef, m_coID, JsCallbackId::GetPowerChargeBonus)
+                    : pInterpreter->tryResolveSlot(perk, JsCallbackId::GetPowerChargeBonus);
+                if (func.isCallable())
+                {
+                    QJSValue erg = pInterpreter->invokeResolved(func,
+                                                                getJsThis(),
+                                                                GameMap::getMapJsThis(m_pMap));
+                    if (erg.isNumber())
+                    {
+                        ergValue += erg.toInt();
+                    }
+                }
             }
         }
     }
@@ -1556,7 +1403,7 @@ qint32 CO::getBonusIncome(Building* pBuilding, qint32 income)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getBonusIncome";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       JsThis::getJsThis(pBuilding),
                       income,
                       GameMap::getMapJsThis(m_pMap)});
@@ -1577,49 +1424,19 @@ qint32 CO::getBonusIncome(Building* pBuilding, qint32 income)
 
 bool CO::getPerfectVision()
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getPerfectVision";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isBool() && erg.toBool())
-            {
-                return true;
-            }
-        }
-    }
-    return false;
+    return anyPerkNoArgBool(JsCallbackId::GetPerfectVision);
 }
 
 bool CO::getWeatherImmune()
 {
-    Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getWeatherImmune";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    for (const auto & perk : std::as_const(m_perkList))
-    {
-        if (isJsFunctionEnabled(perk))
-        {
-            QJSValue erg = pInterpreter->doFunction(perk, function1, args);
-            if (erg.isBool() && erg.toBool())
-            {
-                return true;
-            }
-        }
-    }
-    return false;
+    return anyPerkNoArgBool(JsCallbackId::GetWeatherImmune);
 }
 
 void CO::postAction(GameAction* pAction)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "postAction";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pAction),
                        GameMap::getMapJsThis(m_pMap)});
     for (const auto & perk : std::as_const(m_perkList))
@@ -1637,7 +1454,7 @@ GameEnums::PowerMode CO::getAiUsePower(double powerSurplus, qint32 unitCount, qi
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getAiUsePower";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        powerSurplus,
                        unitCount,
                        repairUnits,
@@ -1666,7 +1483,7 @@ qreal CO::getAiCoUnitBonus(Unit* pUnit, bool & valid)
     if (pInterpreter->exists(m_coID, function1))
     {
         valid = true;
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            JsThis::getJsThis(pUnit),
                            GameMap::getMapJsThis(m_pMap),});
         QJSValue erg = pInterpreter->doFunction(m_coID, function1, args);
@@ -1693,7 +1510,7 @@ qreal CO::getAiCoBuildRatioModifier()
     QString function1 = "getAiCoBuildRatioModifier";
     if (pInterpreter->exists(m_coID, function1))
     {
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                           GameMap::getMapJsThis(m_pMap)});
         QJSValue erg = pInterpreter->doFunction(m_coID, function1, args);
         if (erg.isNumber())
@@ -1726,6 +1543,7 @@ void CO::setPerkList(const QStringList & perks)
     m_perkList.append(m_coID);
     m_perkList.append("TAGPOWER");
     m_perkList.append(perks);
+    invalidatePerkMasks();
 }
 
 void CO::addPerk(const QString & perk)
@@ -1733,12 +1551,14 @@ void CO::addPerk(const QString & perk)
     if (!m_perkList.contains(perk))
     {
         m_perkList.append(perk);
+        invalidatePerkMasks();
     }
 }
 
 void CO::removePerk(const QString & perk)
 {
     m_perkList.removeAll(perk);
+    invalidatePerkMasks();
 }
 
 qint32 CO::getPowerUsed() const
@@ -1755,7 +1575,7 @@ void CO::loadCOMusic()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "loadCOMusic";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_coID, function1, args);
 }
@@ -1764,10 +1584,10 @@ GameAnimationDialog* CO::createPowerSentence()
 {
     Mainapp::getInstance()->pauseRendering();
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     const QString func = "getPowerSentences";
-    QStringList sentences = pInterpreter->doFunction(m_coID, func, args).toVariant().toStringList();
+    QStringList sentences = Interpreter::toStringList(pInterpreter->doFunction(m_coID, func, args));
     QString sentence = "No sentence found.";
     if (sentences.length() > 0)
     {
@@ -1787,10 +1607,10 @@ GameAnimationDialog* CO::createPowerSentence()
 QString CO::getDefeatSentence()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     const QString func = "getDefeatSentences";
-    QStringList sentences = pInterpreter->doFunction(m_coID, func, args).toVariant().toStringList();
+    QStringList sentences = Interpreter::toStringList(pInterpreter->doFunction(m_coID, func, args));
     QString sentence = "";
     if (sentences.size() > 0)
     {
@@ -1802,10 +1622,10 @@ QString CO::getDefeatSentence()
 QString CO::getVictorySentence()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     const QString func = "getVictorySentences";
-    QStringList sentences = pInterpreter->doFunction(m_coID, func, args).toVariant().toStringList();
+    QStringList sentences = Interpreter::toStringList(pInterpreter->doFunction(m_coID, func, args));
     QString sentence = "";
     if (sentences.size() > 0)
     {
@@ -1833,7 +1653,7 @@ QString CO::getBio()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getBio", args);
     if (value.isString())
@@ -1847,7 +1667,7 @@ QString CO::getLongBio()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getLongBio", args);
     if (value.isString())
@@ -1861,7 +1681,7 @@ QString CO::getHits()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getHits", args);
     if (value.isString())
@@ -1875,7 +1695,7 @@ QString CO::getMiss()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getMiss", args);
     if (value.isString())
@@ -1889,7 +1709,7 @@ QString CO::getCODescription()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getCODescription", args);
     if (value.isString())
@@ -1903,7 +1723,7 @@ QString CO::getLongCODescription()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getLongCODescription", args);
     if (value.isString())
@@ -1917,7 +1737,7 @@ QString CO::getPowerDescription()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getPowerDescription", args);
     if (value.isString())
@@ -1931,7 +1751,7 @@ QString CO::getPowerName()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                       GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getPowerName", args);
     if (value.isString())
@@ -1945,7 +1765,7 @@ QString CO::getSuperPowerDescription()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getSuperPowerDescription", args);
     if (value.isString())
@@ -1959,7 +1779,7 @@ QString CO::getSuperPowerName()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString ret;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getSuperPowerName", args);
     if (value.isString())
@@ -1973,7 +1793,7 @@ void CO::postBattleActions(Unit* pAttacker, qreal atkDamage, Unit* pDefender, bo
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "postBattleActions";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pAttacker),
                        atkDamage,
                        JsThis::getJsThis(pDefender),
@@ -1995,7 +1815,7 @@ bool CO::showDefaultUnitGlobalBoost()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     bool ret = true;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "showDefaultUnitGlobalBoost", args);
     if (value.isBool())
@@ -2009,7 +1829,7 @@ qint32 CO::getCustomUnitGlobalBoostCount()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     qint32 ret = 0;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getCustomUnitGlobalBoostCount", args);
     if (value.isNumber())
@@ -2023,7 +1843,7 @@ void CO::getCustomUnitGlobalBoost(qint32 index, CustomCoBoostInfo& info)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     qint32 ret = 0;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        index,
                        pInterpreter->newQObject(&info),
                        GameMap::getMapJsThis(m_pMap)});
@@ -2034,7 +1854,7 @@ bool CO::showDefaultUnitZoneBoost()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     bool ret = true;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "showDefaultUnitZoneBoost", args);
     if (value.isBool())
@@ -2048,7 +1868,7 @@ qint32 CO::getCustomUnitZoneBoostCount()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     qint32 ret = 0;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue value = pInterpreter->doFunction(m_coID, "getCustomUnitZoneBoostCount", args);
     if (value.isNumber())
@@ -2062,7 +1882,7 @@ void CO::getCustomUnitZoneBoost(qint32 index, CustomCoBoostInfo& info)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     qint32 ret = 0;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        index,
                        pInterpreter->newQObject(&info),
                        GameMap::getMapJsThis(m_pMap)});
@@ -2173,6 +1993,7 @@ void CO::deserializer(QDataStream& pStream, bool fast)
     {
         m_perkList.append("TAGPOWER");
     }
+    invalidatePerkMasks();
     if (version > 4)
     {
         readCoStyleFromStream(pStream);

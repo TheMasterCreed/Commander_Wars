@@ -27,7 +27,7 @@ spGameAction CaptureBuildingSelector::getNextCaptureBuilding(std::vector<CoreAI:
     auto erg = pInterpreter->doFunction(m_owner.getAiName(), func, args);
     if (!erg.isNull())
     {
-        highPrioBuildings = erg.toVariant().toStringList();
+        highPrioBuildings = Interpreter::toStringList(erg);
     }
     TargetBuildings captureBuildings = getTargetBuildings(rOwnUnits, highPrioBuildings, pAction, targetUnitData);
     for (qint32 i = 0; i < rOwnUnits.size(); ++i)

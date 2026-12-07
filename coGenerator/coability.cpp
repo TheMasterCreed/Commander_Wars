@@ -85,7 +85,7 @@ QString CoAbility::getFunctionNameContext() const
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getFunctionNameContext";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({const_cast<CoAbility*>(this)->getJsThis(),
                       JsThis::getJsThis(m_pBaseMenu)});
     QJSValue erg = pInterpreter->doFunction(m_coAbilityId, function1, args);
     return erg.toString();
@@ -104,7 +104,7 @@ void CoAbility::writeCoAbilityContent(QTextStream & stream)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "writeCoAbilityContent";
-    QJSValueList args({m_jsThis, JsThis::getJsThis(m_pBaseMenu)});
+    QJSValueList args({getJsThis(), JsThis::getJsThis(m_pBaseMenu)});
     QJSValue erg = pInterpreter->doFunction(m_coAbilityId, function1, args);
     stream << erg.toString();
     for (auto & ability : m_coAbilities)
