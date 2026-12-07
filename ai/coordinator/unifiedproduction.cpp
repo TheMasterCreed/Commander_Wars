@@ -588,6 +588,8 @@ namespace Coordinator
         ent.key.siteIdx = view.siteIdx;
         ent.key.tmplIdx = view.tmplIdx;
         ent.key.spawnTurn = view.spawnTurn;
+        ent.key.originTile = view.originTile;
+        ent.key.startActiveTurn = view.startActiveTurn;
         ent.key.indirectScreened = view.indirectScreened;
         ent.key.hasDirectParity = view.hasDirectParity;
         ent.key.hasUncoveredLiveAir = view.hasUncoveredLiveAir;
@@ -1279,6 +1281,8 @@ namespace Coordinator
                         eu.bypassesGroundScreen = t.bypassesGroundDefense;
                         eu.ignoresCollision = t.ignoresCollision;
                         eu.unitType = t.unitType;
+                        if (!hasExplicitDirectRoster && src.totalFriendlyCombatCapital <= 0)
+                            eu.isProjected = true;
                         mirror.enemies.push_back(eu);
                         enemyTmplIndices.push_back(bestTi);
                         if (placeDirect)

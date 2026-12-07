@@ -128,6 +128,7 @@ namespace Coordinator
                 a.usedBoughtCapperTransport || b.usedBoughtCapperTransport ||
                 a.usedCapperFerrySeat >= 0 || b.usedCapperFerrySeat >= 0 ||
                 a.usedResidualScreen || b.usedResidualScreen ||
+                a.usedResidualCombat || b.usedResidualCombat ||
                 !bitMaskContainsAll(a.absorbedE0StrikerMask, b.absorbedE0StrikerMask))
             {
                 return false;
@@ -199,7 +200,7 @@ namespace Coordinator
             {
                 if (tA.gridId != tB.gridId || tA.movementPoints < tB.movementPoints ||
                     tA.captureRate < tB.captureRate || a.arrivalTurns > b.arrivalTurns ||
-                    !b.effectiveClaimedCoverage().empty())
+                    tB.hasWeapons || !b.effectiveClaimedCoverage().empty())
                 {
                     return false;
                 }
@@ -1729,10 +1730,217 @@ namespace Coordinator
             return out;
         }
 
+        MilliFunds optimisticResidualCombatCeiling(
+            const UnifiedProductionModel & mdl, int siteIdx, int tmplIdx,
+            std::int32_t wave, std::int32_t minStartTurn, const GreedyTurnOutcome & base,
+            bool allowFerryShortcut = true, std::int32_t effCapTurns = 1)
+        {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            const std::int32_t H = input.horizonTurns;
+            if (fast == nullptr || input.enemies.empty() || minStartTurn >= H ||
+                siteIdx < 0 || tmplIdx < 0 ||
+                static_cast<std::size_t>(siteIdx) >= input.sites.size() ||
+                static_cast<std::size_t>(tmplIdx) >= input.templates.size())
+            {
+                return 0;
+            }
+            const auto & tmpl = input.templates[static_cast<std::size_t>(tmplIdx)];
+            if (!tmpl.canCapture || !tmpl.hasWeapons || tmpl.movementPoints <= 0)
+                return 0;
+            const auto & sc = *fast->sc;
+            const auto & snap = fast->snap();
+            const std::size_t stKey =
+                static_cast<std::size_t>(siteIdx) * input.templates.size() + static_cast<std::size_t>(tmplIdx);
+            if (stKey >= sc.siteTmplCombatMeta.size() || stKey >= snap.dynSiteTmplCombat.size() ||
+                !snap.dynSiteTmplCombat[stKey].ready)
+            {
+                return 0;
+            }
+            const auto & meta = sc.siteTmplCombatMeta[stKey];
+            const auto & dyn = snap.dynSiteTmplCombat[stKey];
+            const std::size_t turnBucket = static_cast<std::size_t>(
+                std::clamp<std::int32_t>(wave, 0, static_cast<std::int32_t>(PROD_WAVE_BUCKETS - 1)));
+            const auto & waveTargetIdxList = dyn.waveTargetIndices[turnBucket];
+            if (waveTargetIdxList.empty())
+                return 0;
+            const bool hasFerryLegs = allowFerryShortcut &&
+                ((stKey < snap.waitingTransportBySiteCapTmpl.size() && !snap.waitingTransportBySiteCapTmpl[stKey].empty()) ||
+                 (stKey < snap.boughtTransportBySiteCapTmpl.size() && !snap.boughtTransportBySiteCapTmpl[stKey].empty()));
+            const auto & threatsByTurn = Access::enemyThreatFromTurn(mdl);
+            const auto & perTurnThreats = Access::enemyPerTurnThreat(mdl);
+            const MilliFunds unitCost = Access::templateCostFor(mdl, siteIdx, tmplIdx, wave);
+            const bool hasSplitAmmo = !tmpl.weaponSlotVsEnemy.empty() && (tmpl.maxAmmo1 >= 0 || tmpl.maxAmmo2 >= 0);
+            const MilliFunds maxFunds = std::numeric_limits<MilliFunds>::max();
+            static constexpr double MIN_RESIDUAL_HP_NORM = 1e-9;
+            // Unit fires at most 1 shot per turn across t in [minStartTurn, H); each enemy's threat is paid at most once.
+            struct ResidualShotToken
+            {
+                std::int32_t minTurn{0};
+                MilliFunds value{0};
+            };
+            std::vector<ResidualShotToken> tokens;
+            tokens.reserve(waveTargetIdxList.size() * 2);
+            for (const std::uint16_t teIdx : waveTargetIdxList)
+            {
+                const auto & te = meta.targetableEnemies[teIdx];
+                const bool skipWalkTriangle = hasFerryLegs || (wave > 0 && tmpl.futureMovementPoints > tmpl.movementPoints);
+                // Without ferries or future-wave MP boosts, turn-stepped triangle inequality bounds post-capture fireTurn.
+                const std::int32_t walkLb = skipWalkTriangle
+                    ? minStartTurn
+                    : (wave + 1 + std::max<std::int32_t>(0, te.firstMoveTurns + effCapTurns - 2));
+                const std::int32_t effT = std::max({minStartTurn, walkLb, te.earliestEngage});
+                if (effT >= H)
+                    continue;
+                const std::size_t ei = static_cast<std::size_t>(te.ei);
+                if (ei >= input.enemies.size())
+                    continue;
+                const auto & enemy = input.enemies[ei];
+                if (enemy.isProjected || enemy.hp <= 0.0 || enemy.replacementCost <= 0 || te.baseDmg <= 0.0)
+                    continue;
+                std::int32_t slotAmmo = tmpl.maxAmmo > 0 ? tmpl.maxAmmo : H;
+                if (hasSplitAmmo && ei < tmpl.weaponSlotVsEnemy.size())
+                {
+                    const std::uint8_t sl = tmpl.weaponSlotVsEnemy[ei];
+                    if (sl == 1)
+                        slotAmmo = tmpl.maxAmmo1 > 0 ? tmpl.maxAmmo1 : H;
+                    else if (sl == 2)
+                        slotAmmo = tmpl.maxAmmo2 > 0 ? tmpl.maxAmmo2 : H;
+                }
+                const double maxDefF = std::max({
+                    1.0,
+                    Access::modelDefenderFactor(mdl, enemy, UNIFIED_PROD_FULL_HP),
+                    Access::modelDefenderFactor(mdl, enemy, UNIFIED_NONLETHAL_MIN_REAL_HP)});
+                const double shotHp = std::min(enemy.hp, (te.baseDmg * maxDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                if (shotHp <= 0.0)
+                    continue;
+                const std::int32_t shotsToKill = static_cast<std::int32_t>(std::ceil(enemy.hp / shotHp));
+                const std::int32_t maxShots = (te.openFieldMobile || te.fasterFleeingEnemy)
+                    ? 1 : std::min({H - effT, slotAmmo, std::max<std::int32_t>(1, shotsToKill)});
+                if (maxShots <= 0)
+                    continue;
+                const double perTurnThreat = ei < perTurnThreats.size() ? static_cast<double>(perTurnThreats[ei]) : 0.0;
+                const double baseCov = ei < base.coverage.size() ? std::clamp(base.coverage[ei], 0.0, 1.0) : 0.0;
+                const bool nonCapEnemy = !enemy.canCapture || enemy.captureRate <= 0;
+                const double thrAtEff =
+                    (ei < threatsByTurn.size() && effT > 0 && static_cast<std::size_t>(effT) < threatsByTurn[ei].size())
+                    ? static_cast<double>(threatsByTurn[ei][static_cast<std::size_t>(effT)]) : 0.0;
+                const bool canAlwaysDirectCtr = tmpl.canMoveAndFire && tmpl.minRange == 1 && tmpl.maxRange == 1 &&
+                    enemy.minRange <= 1 && enemy.maxRange >= 1 && te.retDmg > 0.0 && unitCost > 0;
+                const double minOurDefF = std::min({
+                    1.0,
+                    Access::modelUnitDefenseFactor(mdl, tmpl, 0, UNIFIED_PROD_FULL_HP),
+                    Access::modelUnitDefenseFactor(mdl, tmpl, 0, UNIFIED_NONLETHAL_MIN_REAL_HP)});
+                bool reliefImpossible = false;
+                if (canAlwaysDirectCtr && nonCapEnemy && thrAtEff <= 0.0)
+                {
+                    const double afterE = std::max(0.0, enemy.hp - shotHp);
+                    const double retHp = afterE > 0.0
+                        ? std::min(UNIFIED_PROD_FULL_HP,
+                                   (te.retDmg * (afterE / UNIFIED_PROD_FULL_HP) * minOurDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP)
+                        : 0.0;
+                    const double eLoss = (static_cast<double>(enemy.replacementCost) * shotHp) / UNIFIED_PROD_FULL_HP;
+                    const double uLoss = (static_cast<double>(unitCost) * retHp) / UNIFIED_PROD_FULL_HP;
+                    if (eLoss <= uLoss)
+                        reliefImpossible = true;
+                }
+                double remHpPool = enemy.hp;
+                for (std::int32_t s = 0; s < maxShots && remHpPool > 0.0; ++s)
+                {
+                    const std::int32_t t = effT + s;
+                    const double dHp = std::min(remHpPool, shotHp);
+                    remHpPool -= dHp;
+                    const double bf = H > 0
+                        ? static_cast<double>(H - std::max<std::int32_t>(0, t - 1)) / static_cast<double>(H)
+                        : 1.0;
+                    const double fullMat =
+                        ((static_cast<double>(enemy.replacementCost) * enemy.hp) / UNIFIED_PROD_FULL_HP) * bf;
+                    const double shotMat =
+                        ((static_cast<double>(enemy.replacementCost) * dHp) / UNIFIED_PROD_FULL_HP) * bf;
+                    const double thrT =
+                        (ei < threatsByTurn.size() && t > 0 && static_cast<std::size_t>(t) < threatsByTurn[ei].size())
+                        ? static_cast<double>(threatsByTurn[ei][static_cast<std::size_t>(t)]) : 0.0;
+                    const double fracMat = std::min(1.0, dHp / std::max(MIN_RESIDUAL_HP_NORM, enemy.hp));
+                    const double fracFull = std::min(1.0, dHp / UNIFIED_PROD_FULL_HP);
+                    double thrS = 0.0;
+                    double uncovThrCap = 0.0;
+                    if (nonCapEnemy)
+                    {
+                        thrS = thrT * fracMat;
+                        uncovThrCap = thrT * fracFull;
+                    }
+                    else if (s == 0)
+                    {
+                        thrS = thrT;
+                        uncovThrCap = thrT;
+                    }
+                    const double rSlope = reliefImpossible
+                        ? 0.0
+                        : std::min(shotMat + thrS, thrS + perTurnThreat * bf * fracMat);
+                    const double uncovThrCoeff = (nonCapEnemy || s == 0) ? thrT : 0.0;
+                    const std::array testCovs{
+                        baseCov,
+                        1.0,
+                        std::clamp(1.0 - fracMat, baseCov, 1.0),
+                        std::clamp(1.0 - fracFull, baseCov, 1.0)};
+                    double bestS = 0.0;
+                    for (const double c : testCovs)
+                    {
+                        const double rem = std::max(0.0, 1.0 - c);
+                        const double uMat = std::min(rem * fullMat, shotMat);
+                        const double uThr = std::min(rem * uncovThrCoeff, uncovThrCap);
+                        bestS = std::max(bestS, uMat + uThr + c * rSlope);
+                    }
+                    if (bestS > 0.0)
+                    {
+                        const double r = std::ceil(bestS);
+                        tokens.push_back({t, r >= static_cast<double>(maxFunds) ? maxFunds : static_cast<MilliFunds>(r)});
+                    }
+                }
+            }
+            if (tokens.empty())
+                return 0;
+            std::ranges::sort(tokens, [](const ResidualShotToken & a, const ResidualShotToken & b) {
+                if (a.value != b.value)
+                    return a.value > b.value;
+                return a.minTurn < b.minTurn;
+            });
+            std::int32_t totalAmmoCap = H;
+            if (hasSplitAmmo)
+            {
+                const std::int32_t a1 = tmpl.maxAmmo1 > 0 ? tmpl.maxAmmo1 : H;
+                const std::int32_t a2 = tmpl.maxAmmo2 > 0 ? tmpl.maxAmmo2 : H;
+                totalAmmoCap = std::min(H, a1 + a2);
+            }
+            else if (tmpl.maxAmmo > 0)
+            {
+                totalAmmoCap = tmpl.maxAmmo;
+            }
+            std::vector<std::uint8_t> turnUsed(static_cast<std::size_t>(H), 0);
+            std::int32_t shotsUsed = 0;
+            __int128 sum = 0;
+            for (const auto & tok : tokens)
+            {
+                if (shotsUsed >= totalAmmoCap)
+                    break;
+                for (std::int32_t t = tok.minTurn; t < H; ++t)
+                {
+                    if (turnUsed[static_cast<std::size_t>(t)] == 0)
+                    {
+                        turnUsed[static_cast<std::size_t>(t)] = 1;
+                        sum += tok.value;
+                        ++shotsUsed;
+                        break;
+                    }
+                }
+            }
+            return static_cast<MilliFunds>(std::min<__int128>(maxFunds, sum));
+        }
+
         void accumulateOptimisticQuoteParts(const CandidateScore & sc, OptimisticSiteItemParts & out) noexcept
         {
             out.totalUtil = std::max(out.totalUtil, sc.utility);
-            const MilliFunds capExtra = std::max<MilliFunds>(0, sc.residualScreenGain);
+            const MilliFunds capExtra = std::max<MilliFunds>(0, std::max(sc.residualScreenGain, sc.residualCombatGain));
             const MilliFunds capOnly = std::max<MilliFunds>(0, sc.capperGain - capExtra);
             const MilliFunds nonCap = std::max({sc.combatGain, sc.screenGain, sc.transportGain, sc.resupplyGain});
             const MilliFunds bestRole = std::max(sc.capperGain, nonCap);
@@ -1761,6 +1969,8 @@ namespace Coordinator
             items.reserve(buildables.size());
             const MilliFunds fallbackChain = corners.paidFerryCaptureCeiling > corners.paidFerryBestScreen
                 ? (corners.paidFerryCaptureCeiling - corners.paidFerryBestScreen) : 0;
+            const bool anySingleTurnProp = std::ranges::any_of(
+                input.properties, [](const auto & p) { return !p.blocked && p.singleTurnStepActivate; });
             for (const int ti : buildables)
             {
                 if (ti < 0 || static_cast<std::size_t>(ti) >= input.templates.size())
@@ -1824,6 +2034,23 @@ namespace Coordinator
                                 std::min<__int128>(std::numeric_limits<MilliFunds>::max(), ferryTot));
                             part.totalUtil = std::max(part.totalUtil, siteFerryUb);
                         }
+                    }
+                }
+                if (tmpl.canCapture && tmpl.hasWeapons && tmpl.movementPoints > 0 && part.capOnlyUtil > 0)
+                {
+                    const std::int32_t capTurns = tmpl.captureRate > 0
+                        ? std::max<std::int32_t>(1, (input.capturePointsToCapture + tmpl.captureRate - 1) / tmpl.captureRate)
+                        : 1;
+                    const std::int32_t effCapTurns = anySingleTurnProp ? 1 : capTurns;
+                    const std::int32_t minDoneTurn = wave + 1 + effCapTurns;
+                    const MilliFunds resCbtUb = optimisticResidualCombatCeiling(
+                        mdl, siteIdx, ti, wave, minDoneTurn, base, true, effCapTurns);
+                    if (resCbtUb > part.capExtraUtil)
+                    {
+                        part.capExtraUtil = resCbtUb;
+                        const __int128 capTot = static_cast<__int128>(part.capOnlyUtil) + part.capExtraUtil;
+                        part.totalUtil = std::max(part.totalUtil, static_cast<MilliFunds>(
+                            std::min<__int128>(std::numeric_limits<MilliFunds>::max(), capTot)));
                     }
                 }
                 if (hasPadE0)
@@ -3636,23 +3863,39 @@ namespace Coordinator
             }
         }
 
-        MilliFunds computePaidFerryResidualScreenSlack(
+        struct PaidFerryResidualSlack
+        {
+            MilliFunds maxSlack{0};
+            bool anyResidualCombat{false};
+        };
+
+        PaidFerryResidualSlack computePaidFerryResidualSlack(
             const UnifiedProductionModel & mdl, int site, int ti, const GreedyTurnOutcome & state,
             const PaidFerryHullFilter * hullFilter = nullptr)
         {
+            PaidFerryResidualSlack out;
             const auto & input = Access::input(mdl);
             const std::int32_t H = input.horizonTurns;
             if (input.enemies.empty() || H <= 2 || ti < 0 || static_cast<std::size_t>(ti) >= input.templates.size())
-                return 0;
+                return out;
             const auto & tmpl = input.templates[static_cast<std::size_t>(ti)];
-            if (!tmpl.canMoveAndFire || tmpl.movementPoints <= 0 || tmpl.cost <= 0 || tmpl.ignoresCollision || tmpl.captureRate <= 0)
-                return 0;
+            if (tmpl.movementPoints <= 0 || tmpl.cost <= 0 || tmpl.captureRate <= 0)
+                return out;
             const auto bounds = computePaidFerryPropBounds(mdl, site, ti, hullFilter);
             if (bounds.globalMinOwn >= H)
-                return 0;
+                return out;
+            const auto * fast = Access::fastPtr(mdl);
+            const std::size_t stKey =
+                static_cast<std::size_t>(site) * input.templates.size() + static_cast<std::size_t>(ti);
+            const bool canCheckCombat = tmpl.hasWeapons && fast != nullptr &&
+                stKey < fast->sc->siteTmplCombatMeta.size() &&
+                stKey < fast->snap().dynSiteTmplCombat.size() &&
+                fast->snap().dynSiteTmplCombat[stKey].ready &&
+                !fast->snap().dynSiteTmplCombat[stKey].waveTargetIndices[0].empty();
+            const bool canCheckScreen = tmpl.canMoveAndFire && !tmpl.ignoresCollision;
             const std::size_t propCount = input.properties.size();
             const std::int32_t screenBodies = state.screens.additionalBodies + state.screens.assignedVehicles;
-            MilliFunds maxSlack = 0;
+            std::int32_t minCombatDone = H;
             for (std::size_t p = 0; p < propCount; ++p)
             {
                 if (bounds.minDone[p] >= H)
@@ -3665,13 +3908,49 @@ namespace Coordinator
                 if (pr.blocked || (pr.owner == OwnerSign::Ours && !pr.singleTurnStepActivate))
                     continue;
                 const std::int32_t effDone = std::max<std::int32_t>(1, bounds.minDone[p]);
-                const MilliFunds rs = Access::evaluateScreenGainFrom(
-                    mdl, site, ti, 0, pr.tile, effDone, true, state.directCapital,
-                    state.directVehicles, state.indirectCount, screenBodies, state.coverage);
-                if (rs > maxSlack)
-                    maxSlack = rs;
+                if (canCheckScreen)
+                {
+                    const MilliFunds rs = Access::evaluateScreenGainFrom(
+                        mdl, site, ti, 0, pr.tile, effDone, true, state.directCapital,
+                        state.directVehicles, state.indirectCount, screenBodies, state.coverage);
+                    if (rs > out.maxSlack)
+                        out.maxSlack = rs;
+                }
+                if (canCheckCombat && effDone < minCombatDone)
+                {
+                    const auto & meta = fast->sc->siteTmplCombatMeta[stKey];
+                    for (const std::uint16_t teIdx : fast->snap().dynSiteTmplCombat[stKey].waveTargetIndices[0])
+                    {
+                        const auto & te = meta.targetableEnemies[teIdx];
+                        if (static_cast<std::size_t>(te.ei) >= input.enemies.size() ||
+                            input.enemies[static_cast<std::size_t>(te.ei)].isProjected)
+                            continue;
+                        const std::int32_t mt = Access::moveTurnsTileToEnemy(mdl, pr.tile, tmpl, static_cast<std::size_t>(te.ei));
+                        if (mt >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                            continue;
+                        const std::int32_t setupTurn = (!tmpl.canMoveAndFire && mt > 0) ? 1 : 0;
+                        const std::int32_t fireT = std::max(
+                            effDone + std::max<std::int32_t>(0, mt - 1) + setupTurn,
+                            te.earliestEngage + setupTurn);
+                        if (fireT < H)
+                        {
+                            out.anyResidualCombat = true;
+                            minCombatDone = effDone;
+                            break;
+                        }
+                    }
+                }
             }
-            return maxSlack;
+            if (out.anyResidualCombat && minCombatDone < H)
+                out.maxSlack = std::max(out.maxSlack, optimisticResidualCombatCeiling(mdl, site, ti, 0, minCombatDone, state));
+            return out;
+        }
+
+        MilliFunds computePaidFerryResidualScreenSlack(
+            const UnifiedProductionModel & mdl, int site, int ti, const GreedyTurnOutcome & state,
+            const PaidFerryHullFilter * hullFilter = nullptr)
+        {
+            return computePaidFerryResidualSlack(mdl, site, ti, state, hullFilter).maxSlack;
         }
 
         MilliFunds unscaledPaidFerryCaptureGain(const CandidateScore & sc) noexcept
@@ -3682,7 +3961,7 @@ namespace Coordinator
             const MilliFunds rawTotal = (frac > 0.0 && frac < 1.0)
                 ? static_cast<MilliFunds>(std::ceil(static_cast<double>(sc.capperGain + 1) / frac))
                 : sc.capperGain;
-            return std::max<MilliFunds>(0, rawTotal - sc.residualScreenGain);
+            return std::max<MilliFunds>(0, rawTotal - std::max(sc.residualScreenGain, sc.residualCombatGain));
         }
 
         struct CollidingPaidFerryOffer
@@ -3942,7 +4221,8 @@ namespace Coordinator
                 if (anotherPaidRiderPossible)
                     break;
             }
-            if (input.disableSearchBounds)
+            const PaidFerryResidualSlack slackInfo = computePaidFerryResidualSlack(mdl, site, ti, state);
+            if (input.disableSearchBounds || slackInfo.anyResidualCombat)
             {
                 const ProductionFerryOfferVisitor visit = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
                     if (preferred != boarding)
@@ -3955,7 +4235,7 @@ namespace Coordinator
             }
             const MilliFunds screenSlack = precomputedScreenSlack.has_value()
                 ? *precomputedScreenSlack
-                : computePaidFerryResidualScreenSlack(mdl, site, ti, state);
+                : slackInfo.maxSlack;
             const bool noE0Pad = site >= 0 && static_cast<std::size_t>(site) < fast.siteHasE0PadEvent.size() &&
                 fast.siteHasE0PadEvent[static_cast<std::size_t>(site)] == 0;
             MilliFunds effMinReqGain = minRequiredGain;
@@ -4426,7 +4706,8 @@ namespace Coordinator
                     return;
                 GreedyTurnOutcome next = st;
                 auto sc = Access::quotePurchase(mdl, fillSite, ti, 0, next, true, boarding, &work, allowPaidFerry, enumeratedCaptureGain);
-                const MilliFunds extraScreen = std::max<MilliFunds>(0, relaxScreenSlack - sc.residualScreenGain);
+                const MilliFunds extraScreen = std::max<MilliFunds>(
+                    0, relaxScreenSlack - std::max(sc.residualScreenGain, sc.residualCombatGain));
                 if (keepStateClaims && extraScreen > 0)
                 {
                     const __int128 sum = static_cast<__int128>(sc.utility) + extraScreen;
@@ -4579,7 +4860,8 @@ namespace Coordinator
                 return {};
             GreedyTurnOutcome next = leaf;
             auto sc = Access::quotePurchase(mdl, site, ti, 0, next, true, boarding, &work, allowPaidFerry, enumeratedCaptureGain);
-            const MilliFunds extraScreen = std::max<MilliFunds>(0, relaxScreenSlack - sc.residualScreenGain);
+            const MilliFunds extraScreen = std::max<MilliFunds>(
+                0, relaxScreenSlack - std::max(sc.residualScreenGain, sc.residualCombatGain));
             if (keepStateClaims && extraScreen > 0)
             {
                 const __int128 sum = static_cast<__int128>(sc.utility) + extraScreen;
@@ -5476,9 +5758,10 @@ namespace Coordinator
                             else
                             {
                                 MilliFunds preLagU = preSc.utility;
-                                if (preSc.role == ProductionRole::Capture && preSc.capperGain > preSc.residualScreenGain)
+                                const MilliFunds preCapExtra = std::max(preSc.residualScreenGain, preSc.residualCombatGain);
+                                if (preSc.role == ProductionRole::Capture && preSc.capperGain > preCapExtra)
                                 {
-                                    const MilliFunds preCapRaw = preSc.capperGain - preSc.residualScreenGain;
+                                    const MilliFunds preCapRaw = preSc.capperGain - preCapExtra;
                                     const MilliFunds preDisc = static_cast<MilliFunds>(
                                         (static_cast<__int128>(preCapRaw) * lamQ16) / LAG_Q16_ONE);
                                     preLagU = std::max<MilliFunds>(0, preSc.utility - preDisc);
@@ -5519,7 +5802,8 @@ namespace Coordinator
                         if (!quoteWork.charge(elementaryProdEvalCost(input)))
                             return;
                         committedSc = Access::quotePurchase(mdl, site, ti, 0, next, true, required, &quoteWork, allowPaidFerry, enumeratedCaptureGain);
-                        const MilliFunds extraScreen = std::max<MilliFunds>(0, relaxScreenSlack - committedSc.residualScreenGain);
+                        const MilliFunds extraScreen = std::max<MilliFunds>(
+                            0, relaxScreenSlack - std::max(committedSc.residualScreenGain, committedSc.residualCombatGain));
                         if (keepStateClaims && extraScreen > 0)
                         {
                             const __int128 sum = static_cast<__int128>(committedSc.utility) + extraScreen;
@@ -7102,7 +7386,8 @@ namespace Coordinator
             return;
         const auto & tmpl = m_input.templates[sc.templateIndex];
         MilliFunds claimedCap = 0;
-        if ((sc.role == ProductionRole::Combat || sc.role == ProductionRole::Transport) &&
+        if ((sc.role == ProductionRole::Combat || sc.role == ProductionRole::Transport ||
+             (sc.role == ProductionRole::Capture && sc.usedResidualCombat)) &&
             !sc.effectiveClaimedCoverage().empty())
         {
             applyClaimedCoverage(sc.templateIndex, sc.effectiveClaimedCoverage(), state.coverage,

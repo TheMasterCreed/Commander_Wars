@@ -5136,16 +5136,28 @@ namespace Coordinator
                 state.coverage);
         }
         MilliFunds residualScreenGain = 0;
+        MilliFunds residualCombatGain = 0;
+        CombatEvalResult residualCombatRes;
         if (out.capperGain > 0 && capComp.lastTile != INVALID_TILE && capComp.lastDoneTurn < m_input.horizonTurns)
         {
             residualScreenGain = evaluateScreenGainFrom(
                 siteIdx, tmplIdx, spawnTurn, capComp.lastTile, capComp.lastDoneTurn, true,
                 state.directCapital, state.directVehicles, state.indirectCount,
                 state.screens.additionalBodies + state.screens.assignedVehicles, state.coverage);
-            if (residualScreenGain > 0)
+            if (tmpl.hasWeapons && tmpl.movementPoints > 0 &&
+                evaluateCombatGainFromCached(
+                    siteIdx, tmplIdx, spawnTurn, capComp.lastTile, capComp.lastDoneTurn, state, residualCombatRes))
             {
-                out.capperGain += residualScreenGain;
-                out.residualScreenGain = residualScreenGain;
+                residualCombatGain = std::max<MilliFunds>(0, residualCombatRes.gain);
+            }
+            const MilliFunds bestResidual = std::max(residualScreenGain, residualCombatGain);
+            if (bestResidual > 0)
+            {
+                out.capperGain += bestResidual;
+                if (residualCombatGain > residualScreenGain)
+                    out.residualCombatGain = residualCombatGain;
+                else
+                    out.residualScreenGain = residualScreenGain;
             }
         }
         TransportComponentOut trComp;
@@ -5235,7 +5247,18 @@ namespace Coordinator
             if (out.capperGain == roleValue)
             {
                 out.role = ProductionRole::Capture;
-                out.usedResidualScreen = (residualScreenGain > 0);
+                const bool resCombatWins = out.residualCombatGain > 0;
+                out.usedResidualCombat = resCombatWins;
+                out.usedResidualScreen = !resCombatWins && (out.residualScreenGain > 0);
+                if (resCombatWins)
+                {
+                    out.arrivalTurns = residualCombatRes.firstFireTurn;
+                    out.claimedCoverage = std::move(residualCombatRes.claimedCoverage);
+                }
+                else
+                {
+                    out.claimedCoverage.clear();
+                }
                 if (commitClaimsOut != nullptr)
                 {
                     if (capComp.deltasRef != nullptr)
@@ -5308,6 +5331,8 @@ namespace Coordinator
             out.ferryBoarding.reset();
             out.residualScreenGain = 0;
             out.usedResidualScreen = false;
+            out.residualCombatGain = 0;
+            out.usedResidualCombat = false;
         }
         if (out.role != ProductionRole::Combat)
         {
@@ -5459,7 +5484,8 @@ namespace Coordinator
             {
                 d.claimsChanged = true;
             }
-            if (sc.role == ProductionRole::Combat || sc.role == ProductionRole::Transport)
+            if (sc.role == ProductionRole::Combat || sc.role == ProductionRole::Transport ||
+                (sc.role == ProductionRole::Capture && sc.usedResidualCombat))
             {
                 for (const auto & c : sc.effectiveClaimedCoverage())
                 {
@@ -5848,7 +5874,9 @@ namespace Coordinator
         out.role = ProductionRole::None;
         out.cost = unitCost;
         out.survivingCapital = unitCost;
-        out.capperGain = slot.rawCapper + slot.rawResidualScreen;
+        const MilliFunds rawResScreen = std::max<MilliFunds>(0, slot.rawResidualScreen);
+        const MilliFunds rawResCombat = std::max<MilliFunds>(0, slot.rawResidualCombat);
+        out.capperGain = slot.rawCapper + std::max(rawResScreen, rawResCombat);
         out.combatGain = slot.rawCombat;
         out.screenGain = slot.rawScreen;
         out.transportGain = slot.rawTransport;
@@ -5860,6 +5888,8 @@ namespace Coordinator
         out.usedBoughtCapperTransport = false;
         out.residualScreenGain = 0;
         out.usedResidualScreen = false;
+        out.residualCombatGain = 0;
+        out.usedResidualCombat = false;
         out.supportReservationMask.clear();
         out.absorbedE0StrikerMask.clear();
         out.utility = std::max({out.capperGain, out.combatGain, out.screenGain, out.transportGain, out.resupplyGain});
@@ -5929,12 +5959,19 @@ namespace Coordinator
         out.usedCapperFerrySeat = (out.role == ProductionRole::Capture) ? slot.capperUsedFerrySeat : -1;
         out.usedBoughtCapperTransport = (out.role == ProductionRole::Capture) && slot.capperUsedBoughtTransport;
         out.ferryBoarding = out.role == ProductionRole::Capture ? slot.capperFerryBoarding : std::nullopt;
-        out.residualScreenGain = (out.role == ProductionRole::Capture) ? std::max<MilliFunds>(0, slot.rawResidualScreen) : 0;
-        out.usedResidualScreen = (out.role == ProductionRole::Capture) && (slot.rawResidualScreen > 0);
+        const bool resCombatWins = (out.role == ProductionRole::Capture) && (rawResCombat > rawResScreen) && (rawResCombat > 0);
+        out.residualCombatGain = resCombatWins ? rawResCombat : 0;
+        out.usedResidualCombat = resCombatWins;
+        out.residualScreenGain = (out.role == ProductionRole::Capture && !resCombatWins) ? rawResScreen : 0;
+        out.usedResidualScreen = (out.role == ProductionRole::Capture && !resCombatWins) && (rawResScreen > 0);
+        if (resCombatWins)
+            out.arrivalTurns = slot.residualCombatArrival;
         if (!m_fast || !m_fast->skipClaimedCopy)
         {
             if (out.role == ProductionRole::Transport)
                 out.claimedCoverage = slot.transportClaimed;
+            else if (out.role == ProductionRole::Capture)
+                out.claimedCoverage = resCombatWins ? slot.residualCombatClaimed : SmallClaimedCoverage{};
             else
                 out.claimedCoverage = slot.combatClaimed;
         }
@@ -5969,6 +6006,7 @@ namespace Coordinator
         }
         const ProductionSearchState evalState = searchStateFromOutcome(state, siteIdx, ferryWork);
         const bool capWasDirty = (slot.validMask & CachedTemplateScore::VALID_CAP) == 0;
+        const bool cbtWasDirty = (slot.validMask & CachedTemplateScore::VALID_CBT) == 0;
         const bool scrWasDirty = (slot.validMask & CachedTemplateScore::VALID_SCR) == 0;
         if (capWasDirty)
         {
@@ -6027,6 +6065,27 @@ namespace Coordinator
                       state.directCapital, state.directVehicles, state.indirectCount,
                       state.screens.additionalBodies + state.screens.assignedVehicles, state.coverage)
                 : 0;
+        }
+        if (capWasDirty || cbtWasDirty)
+        {
+            slot.rawResidualCombat = 0;
+            slot.residualCombatArrival = UNIFIED_PROD_UNREACHABLE_TURNS;
+            if (!m_fast->skipClaimedCopy)
+                slot.residualCombatClaimed.clear();
+            if (slot.rawCapper > 0 && slot.capperLastTile != INVALID_TILE &&
+                slot.capperLastDoneTurn < m_input.horizonTurns &&
+                tmpl.hasWeapons && tmpl.movementPoints > 0)
+            {
+                CombatEvalResult resCbt;
+                if (evaluateCombatGainFromCached(
+                        siteIdx, tmplIdx, spawnTurn, slot.capperLastTile, slot.capperLastDoneTurn, evalState, resCbt))
+                {
+                    slot.rawResidualCombat = std::max<MilliFunds>(0, resCbt.gain);
+                    slot.residualCombatArrival = resCbt.firstFireTurn;
+                    if (!m_fast->skipClaimedCopy)
+                        slot.residualCombatClaimed = std::move(resCbt.claimedCoverage);
+                }
+            }
         }
         if ((slot.validMask & CachedTemplateScore::VALID_TR) == 0)
         {

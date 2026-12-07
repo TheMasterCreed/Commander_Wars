@@ -739,6 +739,8 @@ namespace Coordinator
             std::optional<ProductionFerryBoarding> ferryBoarding;
             MilliFunds residualScreenGain{0};
             bool usedResidualScreen{false};
+            MilliFunds residualCombatGain{0};
+            bool usedResidualCombat{false};
             double coveredReliefShare{1.0};
             int transportCapperSeats{};
             DynamicBitMask supportReservationMask;
@@ -973,6 +975,11 @@ namespace Coordinator
             bool allowPaidFerry{true};
         };
 
+        bool evaluateCombatGainFromCached(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
+                                          TilePoint originTile, std::int32_t startActiveTurn,
+                                          const ProductionSearchState & state,
+                                          CombatEvalResult & out) const;
+
         bool evaluateCombatGainCached(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                       const ProductionSearchState & state,
                                       CombatEvalResult & out) const;
@@ -1128,10 +1135,13 @@ namespace Coordinator
             TilePoint capperLastTile{INVALID_TILE};
             std::int32_t capperLastDoneTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
             MilliFunds rawResidualScreen{0};
+            MilliFunds rawResidualCombat{0};
+            std::int32_t residualCombatArrival{UNIFIED_PROD_UNREACHABLE_TURNS};
             DynamicBitMask resupplyMask;
             DynamicBitMask transportPassengerMask;
             int transportCapperSeats{};
             SmallClaimedCoverage combatClaimed;
+            SmallClaimedCoverage residualCombatClaimed;
             SmallClaimedCoverage transportClaimed;
             CachedE0Outcome e0;
             CandidateScore finalized;

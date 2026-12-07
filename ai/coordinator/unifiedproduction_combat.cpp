@@ -2816,6 +2816,14 @@ namespace Coordinator
         int siteIdx, int tmplIdx, std::int32_t spawnTurn, const ProductionSearchState & state,
         CombatEvalResult & outResult) const
     {
+        return evaluateCombatGainFromCached(siteIdx, tmplIdx, spawnTurn, INVALID_TILE, -1, state, outResult);
+    }
+
+    bool UnifiedProductionModel::evaluateCombatGainFromCached(
+        int siteIdx, int tmplIdx, std::int32_t spawnTurn, TilePoint originTile, std::int32_t startActiveTurn,
+        const ProductionSearchState & state, CombatEvalResult & outResult) const
+    {
+        const bool isResidualOrigin = originTile != INVALID_TILE && startActiveTurn >= spawnTurn + 1;
         const std::span<const double> coverage = state.coverage;
         const MilliFunds friendlyDirectCapital = state.directCapital;
         const std::int32_t friendlyDirectVehicles = state.directVehicles;
@@ -2835,13 +2843,14 @@ namespace Coordinator
         FastCache::ScopedTimer cbtTimer(profOn, m_fast ? &m_fast->prof.cbtNs : nullptr);
         const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
         const MilliFunds unitCost = templateCostFor(siteIdx, tmplIdx, spawnTurn);
-        if (!m_fast || !tmpl.hasWeapons || tmpl.movementPoints <= 0 || m_input.enemies.empty())
+        if (!m_fast || !tmpl.hasWeapons || tmpl.movementPoints <= 0 || m_input.enemies.empty() ||
+            (isResidualOrigin && startActiveTurn >= m_input.horizonTurns))
             return false;
         const std::size_t stKey =
             static_cast<std::size_t>(siteIdx) * m_input.templates.size() + static_cast<std::size_t>(tmplIdx);
         const auto & snap = m_fast->snap();
         DynamicBitMask effCombatBoardMask;
-        if (combatBoardMask.any() && snap.transportTablesReady)
+        if (!isResidualOrigin && combatBoardMask.any() && snap.transportTablesReady)
         {
             if (combatBoardMask.test(0) &&
                 stKey < snap.waitingTransportCombatBySiteTmpl.size() &&
@@ -2886,6 +2895,15 @@ namespace Coordinator
         const auto & dyn = snap.dynSiteTmplCombat[stKey];
         const std::size_t turnBucket = static_cast<std::size_t>(
             std::clamp<std::int32_t>(spawnTurn, 0, static_cast<std::int32_t>(PROD_WAVE_BUCKETS - 1)));
+        if (isResidualOrigin)
+        {
+            const bool hasLiveTarget = std::ranges::any_of(dyn.waveTargetIndices[turnBucket], [&](std::uint16_t idx) {
+                const std::size_t ei = static_cast<std::size_t>(meta.targetableEnemies[idx].ei);
+                return ei < m_input.enemies.size() && !m_input.enemies[ei].isProjected;
+            });
+            if (!hasLiveTarget)
+                return false;
+        }
 
         const NavalState effNaval = navalState != nullptr ? *navalState : initialNavalState();
         const bool isNavalTmpl = ProdInternal::isNavalUnitType(tmpl.unitType);
@@ -3044,6 +3062,8 @@ namespace Coordinator
         combatView.siteIdx = siteIdx;
         combatView.tmplIdx = tmplIdx;
         combatView.spawnTurn = spawnTurn;
+        combatView.originTile = isResidualOrigin ? originTile : INVALID_TILE;
+        combatView.startActiveTurn = isResidualOrigin ? startActiveTurn : -1;
         combatView.indirectScreened = indirectProtectedByScreen;
         combatView.hasDirectParity = hasDirectParity;
         combatView.hasUncoveredLiveAir = hasUncoveredLiveAir;
@@ -3118,8 +3138,9 @@ namespace Coordinator
                 for (const std::uint16_t teIdx : waveTargetIdxList)
                 {
                     const auto & te = meta.targetableEnemies[teIdx];
-                    const std::int32_t earliestFire =
-                        std::max(spawnTurn + 1 + te.firstMoveTurns + te.minSetupTurn, te.earliestEngage + te.minSetupTurn);
+                    const std::int32_t earliestFire = isResidualOrigin
+                        ? std::max(startActiveTurn, te.earliestEngage)
+                        : std::max(spawnTurn + 1 + te.firstMoveTurns + te.minSetupTurn, te.earliestEngage + te.minSetupTurn);
                     if (earliestFire >= horizon)
                         continue;
                     const std::size_t ei = static_cast<std::size_t>(te.ei);
@@ -3183,7 +3204,7 @@ namespace Coordinator
             const auto arrival = static_cast<std::int64_t>(spawnTurn) + 1 + moveTurn + 1;
             return arrival < horizon ? static_cast<std::int32_t>(arrival) : horizon;
         };
-        if (isIndirect && stKey < snap.indirectZoneTargets.size())
+        if (!isResidualOrigin && isIndirect && stKey < snap.indirectZoneTargets.size())
         {
             for (const auto & zone : snap.indirectZoneTargets[stKey])
             {
@@ -3196,10 +3217,9 @@ namespace Coordinator
                 stopBuf.push_back(std::clamp(claim, earliest - 1, horizon - 1));
             }
         }
-        // Ordinary covered-relief shots cannot precede activation. Bands
-        // already stopped by then cannot pay or emit an edit; with latest
-        // dates first they also leave the later bands' coordinates unchanged.
-        appendCoveredReliefKey(stopBuf, state.coveredRelief, &dyn.activeCovMaskUnion[turnBucket], spawnTurn + 1);
+        const std::int32_t effStartTurn = isResidualOrigin ? startActiveTurn : (spawnTurn + 1);
+        // Bands already stopped before effStartTurn cannot pay or emit an edit.
+        appendCoveredReliefKey(stopBuf, state.coveredRelief, &dyn.activeCovMaskUnion[turnBucket], effStartTurn);
         combatView.coverageBits = covBits;
         combatView.threatStopTurns = stopBuf;
         const bool needClaimedForUnlock = !snap.guardedFerryEnemyList.empty() &&
@@ -3222,8 +3242,8 @@ namespace Coordinator
         engaged.assign(static_cast<std::size_t>(enemyCount), 0);
         SmallClaimedCoverage claimedCoverage;
 
-        std::int32_t curTurn = spawnTurn + 1;
-        TilePoint curTile = m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
+        std::int32_t curTurn = effStartTurn;
+        TilePoint curTile = isResidualOrigin ? originTile : m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
         double curHp = UNIFIED_PROD_FULL_HP;
         const auto visibleDailyBurn = tmpl.dailyFuelBurn.value_or(0);
         const auto activeDailyBurn = tmpl.isStealthCapable
@@ -3232,6 +3252,11 @@ namespace Coordinator
             (!tmpl.isStealthCapable || tmpl.hiddenDailyFuelBurn) && activeDailyBurn > 0 &&
             tmpl.gridId >= 0 && static_cast<std::size_t>(tmpl.gridId) < m_input.grids.size();
         std::int64_t curFuel = tmpl.maxFuel;
+        if (trackFuel && isResidualOrigin)
+        {
+            const std::int32_t elapsedTurns = std::max<std::int32_t>(0, startActiveTurn - (spawnTurn + 1));
+            curFuel = std::max<std::int64_t>(0, curFuel - static_cast<std::int64_t>(elapsedTurns) * activeDailyBurn);
+        }
         const bool hasSplitAmmo = !tmpl.weaponSlotVsEnemy.empty() && (tmpl.maxAmmo1 >= 0 || tmpl.maxAmmo2 >= 0);
         std::int32_t remAmmo = tmpl.maxAmmo > 0 ? tmpl.maxAmmo : horizon;
         std::int32_t remAmmo1 = tmpl.maxAmmo1 > 0 ? tmpl.maxAmmo1 : horizon;
@@ -3257,7 +3282,7 @@ namespace Coordinator
         double pendingT1FocusPenalty = 0.0;
 
         const auto & hardCounters = sc.tmplHardCounters[static_cast<std::size_t>(tmplIdx)];
-        const TilePoint siteTile = m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
+        const TilePoint siteTile = curTile;
 
         CombatSimContext simCtx{
             *this, m_input, *m_fast, snap, sc, siteIdx, tmplIdx, stKey, spawnTurn, horizon,
@@ -3275,8 +3300,9 @@ namespace Coordinator
             pick.bestAfterScreenBodies = remScreenBodies;
             pick.bestEndTurn = horizon;
 
+            const bool useSitePrecomp = firstTarget && !isResidualOrigin;
             bool hcCovDirty = false;
-            if (firstTarget && !canUseCombatBoard && tmpl.canMoveAndFire)
+            if (useSitePrecomp && !canUseCombatBoard && tmpl.canMoveAndFire)
             {
                 for (const auto & hc : hardCounters)
                 {
@@ -3291,7 +3317,7 @@ namespace Coordinator
                     }
                 }
             }
-            if (!hcCovDirty && firstTarget && !canUseCombatBoard && tmpl.canMoveAndFire)
+            if (!hcCovDirty && useSitePrecomp && !canUseCombatBoard && tmpl.canMoveAndFire)
             {
                 const BaseT1Key t1Key{stKey, spawnTurn, combatView.effDirectVehicles, false, hasUncoveredLiveAir};
                 auto t1It = m_fast->baseT1Cache.find(t1Key);
@@ -3390,7 +3416,7 @@ namespace Coordinator
             else
             {
                 const std::vector<std::pair<std::int32_t, TilePoint>> * curTarget2Moves =
-                    firstTarget ? nullptr : computeTarget2MovesForTile(simCtx, curTile);
+                    useSitePrecomp ? nullptr : computeTarget2MovesForTile(simCtx, curTile);
                 for (const std::uint16_t teIdx : waveTargetIdxList)
                 {
                     const auto & te = meta.targetableEnemies[teIdx];
@@ -3399,18 +3425,22 @@ namespace Coordinator
                     const int ei = te.ei;
                     if (engaged[static_cast<std::size_t>(ei)] != 0)
                         continue;
-                    const std::int32_t minFireCheck =
-                        std::max(spawnTurn + 1 + te.firstMoveTurns + te.minSetupTurn, te.earliestEngage + te.minSetupTurn);
+                    const std::int32_t minFireCheck = isResidualOrigin
+                        ? std::max(startActiveTurn, te.earliestEngage)
+                        : std::max(spawnTurn + 1 + te.firstMoveTurns + te.minSetupTurn, te.earliestEngage + te.minSetupTurn);
                     if (minFireCheck >= horizon)
                         continue;
                     const auto & enemy = m_input.enemies[static_cast<std::size_t>(ei)];
+                    // Post-capture combat contests live enemies only, never speculative unbuilt rollout spawns.
+                    if (isResidualOrigin && enemy.isProjected)
+                        continue;
                     const double cov = static_cast<std::size_t>(ei) < coverage.size()
                         ? coverage[static_cast<std::size_t>(ei)] : 0.0;
                     const double remaining = enemyRemainingShare(enemy, cov);
                     const double uncovered = std::max(0.0, 1.0 - std::max(0.0, cov));
                     std::int32_t moveTurns = UNIFIED_PROD_UNREACHABLE_TURNS;
                     TilePoint precomputedBestSq = INVALID_TILE;
-                    if (firstTarget)
+                    if (useSitePrecomp)
                     {
                         moveTurns = te.firstMoveTurns;
                     }
@@ -3440,7 +3470,7 @@ namespace Coordinator
                     if (fireTurn >= horizon)
                         continue;
 
-                    const TilePoint bestSq = firstTarget ? te.firstBestSq : precomputedBestSq;
+                    const TilePoint bestSq = useSitePrecomp ? te.firstBestSq : precomputedBestSq;
                     const TilePoint approachFrom = firstTarget ? siteTile : curTile;
                     const double baseDmg = te.baseDmg;
                     const double retDmg = te.retDmg;
@@ -3448,7 +3478,7 @@ namespace Coordinator
                     const std::int32_t prevStopTurn =
                         static_cast<std::size_t>(ei) < threatStopTurns.size()
                         ? threatStopTurns[static_cast<std::size_t>(ei)] : horizon;
-                    const bool indirectCanBeRetaliated = firstTarget
+                    const bool indirectCanBeRetaliated = useSitePrecomp
                         ? te.firstTargetIndirectRetaliates
                         : (!tmpl.canMoveAndFire && enemy.canMoveAndFire && bestSq != INVALID_TILE &&
                            (enemyAttackTurnsToTile(static_cast<std::size_t>(ei), bestSq) - enemy.spawnDelayTurns) <= 1);
@@ -3484,7 +3514,8 @@ namespace Coordinator
                     // Unscreened indirects spending a setup turn absorb first strike before firing; sacrificial screens absorb E0 attackers at body cost.
                     if (remaining > 0.0 && setupTurn > 0 && bestSq != INVALID_TILE)
                     {
-                        applySetupAmbushDamage(simCtx, indirectProtectedByScreen, firstTarget, &te, bestSq,
+                        applySetupAmbushDamage(simCtx, indirectProtectedByScreen, useSitePrecomp,
+                                               useSitePrecomp ? &te : nullptr, bestSq,
                                                fireTurn, simTurn, simHp, simScreenBodies, targetGain);
                     }
                     else if (remaining > 0.0 && tmpl.canMoveAndFire && moveTurns > 1 && !enemy.canMoveAndFire && enemy.maxRange >= 2)
@@ -3792,7 +3823,7 @@ namespace Coordinator
         // Screened or terrain-protected indirects deny contested unowned/enemy properties and protect threatened own sites (turn-conserved).
         double combatOffense = totalOffense;
         double zoneDenialOffense = 0.0;
-        if (isIndirect && (!m_input.properties.empty() || !m_input.ownStrategicLoss.empty()))
+        if (!isResidualOrigin && isIndirect && (!m_input.properties.empty() || !m_input.ownStrategicLoss.empty()))
         {
             if (stKey < snap.indirectZoneTargets.size())
             {
@@ -3867,8 +3898,11 @@ namespace Coordinator
             }
         }
 
-        if (firstFireTurn >= UNIFIED_PROD_UNREACHABLE_TURNS && fallbackMoveTurns < UNIFIED_PROD_UNREACHABLE_TURNS)
+        if (!isResidualOrigin && firstFireTurn >= UNIFIED_PROD_UNREACHABLE_TURNS &&
+            fallbackMoveTurns < UNIFIED_PROD_UNREACHABLE_TURNS)
+        {
             firstFireTurn = spawnTurn + 1 + fallbackMoveTurns + (tmpl.canMoveAndFire ? 0 : 1);
+        }
         if (totalOffense <= 0.0)
         {
             outResult.gain = 0;

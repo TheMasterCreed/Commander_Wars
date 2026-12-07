@@ -422,6 +422,8 @@ namespace Coordinator
             int siteIdx{0};
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
+            TilePoint originTile{INVALID_TILE};
+            std::int32_t startActiveTurn{-1};
             bool indirectScreened{false};
             bool hasDirectParity{false};
             bool hasUncoveredLiveAir{false};
@@ -446,6 +448,8 @@ namespace Coordinator
             int siteIdx{0};
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
+            TilePoint originTile{INVALID_TILE};
+            std::int32_t startActiveTurn{-1};
             bool indirectScreened{false};
             bool hasDirectParity{false};
             bool hasUncoveredLiveAir{false};
@@ -493,6 +497,9 @@ namespace Coordinator
                 std::size_t h = static_cast<std::size_t>(k.siteIdx) * PROD_HASH_MIX;
                 prodHashCombine(h, static_cast<std::size_t>(k.tmplIdx));
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
+                prodHashCombine(h, static_cast<std::size_t>(k.originTile.x));
+                prodHashCombine(h, static_cast<std::size_t>(k.originTile.y));
+                prodHashCombine(h, static_cast<std::size_t>(k.startActiveTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectScreened));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasDirectParity));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasUncoveredLiveAir));
@@ -546,6 +553,7 @@ namespace Coordinator
             bool operator()(const A & a, const B & b) const noexcept
             {
                 return a.siteIdx == b.siteIdx && a.tmplIdx == b.tmplIdx && a.spawnTurn == b.spawnTurn &&
+                    a.originTile == b.originTile && a.startActiveTurn == b.startActiveTurn &&
                     a.indirectScreened == b.indirectScreened &&
                     a.hasDirectParity == b.hasDirectParity &&
                     a.hasUncoveredLiveAir == b.hasUncoveredLiveAir &&
@@ -2405,6 +2413,10 @@ namespace Coordinator
         static std::int32_t moveTurnsSiteToEnemy(const UnifiedProductionModel & m, int siteIdx, const ProductionUnitTemplate & tmpl, std::size_t enemyIdx)
         {
             return m.moveTurnsSiteToEnemy(siteIdx, tmpl, enemyIdx);
+        }
+        static std::int32_t moveTurnsTileToEnemy(const UnifiedProductionModel & m, TilePoint origin, const ProductionUnitTemplate & tmpl, std::size_t enemyIdx)
+        {
+            return m.moveTurnsTileToEnemy(origin, tmpl, enemyIdx);
         }
         static bool isPropGuardedUncovered(const UnifiedProductionModel & m, std::size_t pi, std::span<const double> coverage)
         {
