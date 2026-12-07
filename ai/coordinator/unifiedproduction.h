@@ -536,6 +536,9 @@ namespace Coordinator
 
         void installPrecomputedEnemyModel(std::shared_ptr<UnifiedProductionModel> enemyModel,
                                           std::int64_t * liveWorkLeft = nullptr) const;
+        void installPrecomputedEnemyModels(
+            std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> enemyModels,
+            std::int64_t * liveWorkLeft = nullptr) const;
 
         bool valid() const;
 

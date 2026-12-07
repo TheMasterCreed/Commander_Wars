@@ -906,8 +906,8 @@ namespace Coordinator
         }
         std::size_t totalEnemyProdSiteCnt = 0;
         std::map<std::pair<int, int>, MilliFunds> enemyBlockDenialByTile;
-        std::shared_ptr<UnifiedProductionModel> reusedEnemyModel;
-        const bool canReuseSingleEnemyModel = enemyOwnerIds.size() == 1 && input.computeEnemySiteSurpluses;
+        std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> reusedEnemyModels;
+        const bool canReuseEnemyModels = !enemyOwnerIds.empty() && input.computeEnemySiteSurpluses;
         // Partition half of *workLeft deterministically across enemies so own prewarm/plan0 are never starved.
         const std::int64_t enemyPool = std::max<std::int64_t>(0, *workLeft) / 2;
         const std::size_t enemyCount = enemyOwnerIds.size();
@@ -923,12 +923,15 @@ namespace Coordinator
             {
                 std::int64_t enemyWork = enemyShare;
                 ownRoster.input.workLeft = &enemyWork;
+                std::shared_ptr<UnifiedProductionModel> reusedForOwner;
                 rolloutSingleEnemyAndProject(
                     ctx, ownRoster, *pEnemy, computeEnemyBlockDenial, ownFutureCombatCap,
                     ownProdSiteCnt, liveSiloSwingOwn, liveSiloSwingEnemy,
                     totalEnemyFutureCombatCap, totalEnemyProdSiteCnt, enemyBlockDenialByTile,
                     plS3Prep, plS3Em0, plS3Em1, plS3Blk, timer,
-                    canReuseSingleEnemyModel ? &reusedEnemyModel : nullptr);
+                    canReuseEnemyModels ? &reusedForOwner : nullptr);
+                if (reusedForOwner != nullptr)
+                    reusedEnemyModels.emplace_back(static_cast<std::int32_t>(oid), std::move(reusedForOwner));
                 ownRoster.input.workLeft = workLeft;
                 const std::int64_t enemyUsed = std::max<std::int64_t>(0, enemyShare - std::max<std::int64_t>(0, enemyWork));
                 *workLeft = std::max<std::int64_t>(0, *workLeft - enemyUsed);
@@ -973,8 +976,10 @@ namespace Coordinator
         plS8 += timer.lapMs();
 
         UnifiedProductionModel builtModel(input, ctx.collectPrecomputedForward(ownRoster.canonToLocal, true));
-        if (reusedEnemyModel != nullptr)
-            builtModel.installPrecomputedEnemyModel(std::move(reusedEnemyModel), workLeft);
+        if (reusedEnemyModels.size() == 1)
+            builtModel.installPrecomputedEnemyModel(std::move(reusedEnemyModels.front().second), workLeft);
+        else if (reusedEnemyModels.size() >= 2)
+            builtModel.installPrecomputedEnemyModels(std::move(reusedEnemyModels), workLeft);
         if (input.computeEnemySiteSurpluses)
             builtModel.prewarmForParallelEval(true, workLeft);
         builtModel.clearStoredWorkPointer();

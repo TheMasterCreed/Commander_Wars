@@ -1784,6 +1784,7 @@ namespace Coordinator
         struct EnemySurplusTable
         {
             std::shared_ptr<const UnifiedProductionModel> mirroredModel;
+            std::vector<std::pair<std::int32_t, std::shared_ptr<const UnifiedProductionModel>>> enemyModelsByOwner;
             std::vector<MilliFunds> surplusByIdx;
             std::vector<MilliFunds> oneTimeByIdx;
             std::vector<MilliFunds> ownLossByIdx;

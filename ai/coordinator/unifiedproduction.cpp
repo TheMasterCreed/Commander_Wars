@@ -865,48 +865,100 @@ namespace Coordinator
         return out;
     }
 
-    void UnifiedProductionModel::installPrecomputedEnemyModel(
-        std::shared_ptr<UnifiedProductionModel> enemyModel, std::int64_t * liveWorkLeft) const
+    namespace
     {
-        if (!valid() || !m_fast || !enemyModel || !enemyModel->valid())
+        void populateEnemySurplusTableFromModels(
+            const ProductionModelInput & ownInput,
+            std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> & enemyModels,
+            std::int64_t * liveWorkLeft,
+            UnifiedProductionInternalAccess::FastCache::EnemySurplusTable & built)
+        {
+            std::ranges::sort(enemyModels, [](const auto & a, const auto & b) { return a.first < b.first; });
+            const std::size_t nSites = ownInput.sites.size();
+            built.surplusByIdx.assign(nSites, 0);
+            built.oneTimeByIdx.assign(nSites, 0);
+            built.ownLossByIdx.assign(nSites, 0);
+            built.ownLossOneTimeByIdx.assign(nSites, 0);
+            const bool multiOwner = enemyModels.size() > 1;
+            for (auto & [oid, mdl] : enemyModels)
+            {
+                if (!mdl || !mdl->valid())
+                    continue;
+                mdl->prewarmForParallelEval(false, liveWorkLeft);
+                mdl->clearStoredWorkPointer();
+                if (const auto * eFast = UnifiedProductionInternalAccess::fastPtr(*mdl); eFast != nullptr)
+                {
+                    const auto & eSnap = eFast->snap();
+                    const auto & eSites = mdl->input().sites;
+                    for (std::size_t si = 0; si < nSites; ++si)
+                    {
+                        const auto & ownSite = ownInput.sites[si];
+                        const bool matchesOwnLossOwner = !multiOwner ||
+                            (ownSite.owner == OwnerSign::Enemy && ownSite.ownerDawnFinance &&
+                             ownSite.ownerDawnFinance->ownerId == oid);
+                        for (std::size_t esi = 0; esi < eSites.size(); ++esi)
+                        {
+                            if (eSites[esi].tile != ownSite.tile)
+                                continue;
+                            if (esi < eSnap.siteCaptureSurplusByIdx.size())
+                                built.surplusByIdx[si] = std::max(built.surplusByIdx[si], eSnap.siteCaptureSurplusByIdx[esi]);
+                            if (esi < eSnap.siteCaptureOneTimeSurplusByIdx.size())
+                                built.oneTimeByIdx[si] = std::max(built.oneTimeByIdx[si], eSnap.siteCaptureOneTimeSurplusByIdx[esi]);
+                            if (matchesOwnLossOwner)
+                            {
+                                if (esi < eSnap.ownSiteLossSurplusByIdx.size())
+                                    built.ownLossByIdx[si] = eSnap.ownSiteLossSurplusByIdx[esi];
+                                if (esi < eSnap.ownSiteLossOneTimeSurplusByIdx.size())
+                                    built.ownLossOneTimeByIdx[si] = eSnap.ownSiteLossOneTimeSurplusByIdx[esi];
+                            }
+                            break;
+                        }
+                    }
+                }
+                built.enemyModelsByOwner.emplace_back(oid, std::move(mdl));
+            }
+            if (built.enemyModelsByOwner.size() == 1)
+                built.mirroredModel = built.enemyModelsByOwner.front().second;
+        }
+
+        std::optional<std::int32_t> enemySiteOwnerIdAt(const ProductionModelInput & input, TilePoint tile) noexcept
+        {
+            for (const auto & s : input.sites)
+            {
+                if (s.owner == OwnerSign::Enemy && s.tile == tile &&
+                    s.ownerDawnFinance && s.ownerDawnFinance->ownerId >= 0)
+                {
+                    return s.ownerDawnFinance->ownerId;
+                }
+            }
+            return std::nullopt;
+        }
+    } // namespace
+
+    void UnifiedProductionModel::installPrecomputedEnemyModels(
+        std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> enemyModels,
+        std::int64_t * liveWorkLeft) const
+    {
+        if (!valid() || !m_fast || enemyModels.empty())
             return;
         const auto & snap = m_fast->snap();
         std::lock_guard<std::mutex> lock(*snap.enemySurplusMutex);
         if (snap.enemySurplusSnap)
             return;
-        enemyModel->prewarmForParallelEval(false, liveWorkLeft);
-        enemyModel->clearStoredWorkPointer();
         auto built = std::make_shared<FastCache::EnemySurplusTable>();
-        const std::size_t nSites = m_input.sites.size();
-        built->surplusByIdx.assign(nSites, 0);
-        built->oneTimeByIdx.assign(nSites, 0);
-        built->ownLossByIdx.assign(nSites, 0);
-        built->ownLossOneTimeByIdx.assign(nSites, 0);
-        if (const auto * eFast = enemyModel->m_fast.get(); eFast != nullptr)
-        {
-            const auto & eSnap = eFast->snap();
-            const auto & eSites = enemyModel->input().sites;
-            for (std::size_t si = 0; si < nSites; ++si)
-            {
-                const TilePoint t = m_input.sites[si].tile;
-                for (std::size_t esi = 0; esi < eSites.size(); ++esi)
-                {
-                    if (eSites[esi].tile != t)
-                        continue;
-                    if (esi < eSnap.siteCaptureSurplusByIdx.size())
-                        built->surplusByIdx[si] = eSnap.siteCaptureSurplusByIdx[esi];
-                    if (esi < eSnap.siteCaptureOneTimeSurplusByIdx.size())
-                        built->oneTimeByIdx[si] = eSnap.siteCaptureOneTimeSurplusByIdx[esi];
-                    if (esi < eSnap.ownSiteLossSurplusByIdx.size())
-                        built->ownLossByIdx[si] = eSnap.ownSiteLossSurplusByIdx[esi];
-                    if (esi < eSnap.ownSiteLossOneTimeSurplusByIdx.size())
-                        built->ownLossOneTimeByIdx[si] = eSnap.ownSiteLossOneTimeSurplusByIdx[esi];
-                    break;
-                }
-            }
-        }
-        built->mirroredModel = std::move(enemyModel);
-        snap.enemySurplusSnap = std::move(built);
+        populateEnemySurplusTableFromModels(m_input, enemyModels, liveWorkLeft, *built);
+        if (!built->enemyModelsByOwner.empty())
+            snap.enemySurplusSnap = std::move(built);
+    }
+
+    void UnifiedProductionModel::installPrecomputedEnemyModel(
+        std::shared_ptr<UnifiedProductionModel> enemyModel, std::int64_t * liveWorkLeft) const
+    {
+        if (!enemyModel || !enemyModel->valid())
+            return;
+        std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> one;
+        one.emplace_back(0, std::move(enemyModel));
+        installPrecomputedEnemyModels(std::move(one), liveWorkLeft);
     }
 
     bool UnifiedProductionModel::valid() const
@@ -1008,7 +1060,8 @@ namespace Coordinator
         }
 
         ProductionModelInput buildMirroredEnemyProductionInput(
-            const ProductionModelInput & src, std::int64_t * workLeft = nullptr)
+            const ProductionModelInput & src, std::int64_t * workLeft = nullptr,
+            std::optional<std::int32_t> onlyEnemyOwnerId = std::nullopt)
         {
             ProductionModelInput mirror;
             mirror.width = src.width;
@@ -1058,6 +1111,7 @@ namespace Coordinator
 
             MilliFunds enemyFunds = 0;
             MilliFunds enemyIncome = 0;
+            std::optional<ProductionDawnFinance> ownerFinance;
             mirror.sites.reserve(src.sites.size());
             for (const auto & s : src.sites)
             {
@@ -1070,13 +1124,33 @@ namespace Coordinator
                 }
                 else if (s.owner == OwnerSign::Enemy)
                 {
-                    ms.owner = OwnerSign::Ours;
-                    enemyFunds = std::max({enemyFunds, s.ownerLiquidFunds, s.ownerAvailableFunds, s.ownerIncome});
-                    enemyIncome = std::max({enemyIncome, s.ownerIncome, s.ownerNetPerTurnIncome});
+                    const bool belongsToOwner = !onlyEnemyOwnerId.has_value() ||
+                        (s.ownerDawnFinance && s.ownerDawnFinance->ownerId == *onlyEnemyOwnerId);
+                    if (belongsToOwner)
+                    {
+                        ms.owner = OwnerSign::Ours;
+                        enemyFunds = std::max({enemyFunds, s.ownerLiquidFunds, s.ownerAvailableFunds, s.ownerIncome});
+                        enemyIncome = std::max({enemyIncome, s.ownerIncome, s.ownerNetPerTurnIncome});
+                        if (onlyEnemyOwnerId.has_value() && s.ownerDawnFinance)
+                            ownerFinance = *s.ownerDawnFinance;
+                    }
+                    else
+                    {
+                        ms.owner = OwnerSign::Enemy;
+                    }
                 }
                 mirror.sites.push_back(std::move(ms));
             }
-            if (const auto finance = observedEnemyDawnFinance(src))
+            if (onlyEnemyOwnerId.has_value() && ownerFinance.has_value())
+            {
+                mirror.currentFunds = ownerFinance->openingFunds;
+                mirror.nextTurnIncome = ownerFinance->income;
+                mirror.nextTurnRepairBill = ownerFinance->nextRepair;
+                mirror.wave2RepairBill = ownerFinance->secondRepair;
+            }
+            else if (const auto finance = onlyEnemyOwnerId.has_value()
+                         ? std::optional<ProductionDawnFinance>{}
+                         : observedEnemyDawnFinance(src))
             {
                 mirror.currentFunds = finance->openingFunds;
                 mirror.nextTurnIncome = finance->income;
@@ -1437,20 +1511,45 @@ namespace Coordinator
                 std::int64_t * initWork = liveWorkLeft != nullptr
                     ? liveWorkLeft
                     : (!detail::threadLocalInUnifiedPool() ? input.workLeft : nullptr);
-                auto enemyMdl = std::make_shared<UnifiedProductionModel>(
-                    buildMirroredEnemyProductionInput(input, initWork));
-                enemyMdl->prewarmForParallelEval(false, initWork);
-                enemyMdl->clearStoredWorkPointer();
-                auto built = std::make_shared<UnifiedProductionInternalAccess::FastCache::EnemySurplusTable>();
-                if (const auto * eFast = UnifiedProductionInternalAccess::fastPtr(*enemyMdl); eFast != nullptr)
+                std::vector<std::int32_t> distinctOwners;
+                for (const auto & s : input.sites)
                 {
-                    const auto & eSnap = eFast->snap();
-                    built->surplusByIdx = eSnap.siteCaptureSurplusByIdx;
-                    built->oneTimeByIdx = eSnap.siteCaptureOneTimeSurplusByIdx;
-                    built->ownLossByIdx = eSnap.ownSiteLossSurplusByIdx;
-                    built->ownLossOneTimeByIdx = eSnap.ownSiteLossOneTimeSurplusByIdx;
+                    if (s.owner == OwnerSign::Enemy && s.ownerDawnFinance && s.ownerDawnFinance->ownerId >= 0 &&
+                        std::ranges::find(distinctOwners, s.ownerDawnFinance->ownerId) == distinctOwners.end())
+                    {
+                        distinctOwners.push_back(s.ownerDawnFinance->ownerId);
+                    }
                 }
-                built->mirroredModel = std::move(enemyMdl);
+                auto built = std::make_shared<UnifiedProductionInternalAccess::FastCache::EnemySurplusTable>();
+                if (distinctOwners.size() >= 2)
+                {
+                    std::ranges::sort(distinctOwners);
+                    std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> perOwner;
+                    perOwner.reserve(distinctOwners.size());
+                    for (const std::int32_t oid : distinctOwners)
+                    {
+                        perOwner.emplace_back(
+                            oid, std::make_shared<UnifiedProductionModel>(
+                                     buildMirroredEnemyProductionInput(input, initWork, oid)));
+                    }
+                    populateEnemySurplusTableFromModels(input, perOwner, initWork, *built);
+                }
+                else
+                {
+                    auto enemyMdl = std::make_shared<UnifiedProductionModel>(
+                        buildMirroredEnemyProductionInput(input, initWork));
+                    enemyMdl->prewarmForParallelEval(false, initWork);
+                    enemyMdl->clearStoredWorkPointer();
+                    if (const auto * eFast = UnifiedProductionInternalAccess::fastPtr(*enemyMdl); eFast != nullptr)
+                    {
+                        const auto & eSnap = eFast->snap();
+                        built->surplusByIdx = eSnap.siteCaptureSurplusByIdx;
+                        built->oneTimeByIdx = eSnap.siteCaptureOneTimeSurplusByIdx;
+                        built->ownLossByIdx = eSnap.ownSiteLossSurplusByIdx;
+                        built->ownLossOneTimeByIdx = eSnap.ownSiteLossOneTimeSurplusByIdx;
+                    }
+                    built->mirroredModel = std::move(enemyMdl);
+                }
                 snap.enemySurplusSnap = std::move(built);
             }
             return snap.enemySurplusSnap;
@@ -1517,11 +1616,43 @@ namespace Coordinator
             });
         if (hasEnemyBuildable && m_fast)
         {
+            const auto evalEnemyPlan = [&](const UnifiedProductionModel & mdl, std::span<const TilePoint> sites,
+                                           MilliFunds funds) {
+                if (m_fast->isParallelWorker)
+                    return mdl.cloneForParallelWorker(true).planBuilds(sites, funds, {}, liveWorkLeft);
+                return mdl.planBuilds(sites, funds, {}, liveWorkLeft);
+            };
             const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft);
+            if (tbl && tbl->enemyModelsByOwner.size() >= 2)
+            {
+                std::optional<std::int32_t> commonOwner;
+                bool mixed = false;
+                for (const TilePoint os : openEnemySites)
+                {
+                    const auto oid = enemySiteOwnerIdAt(m_input, os);
+                    if (!oid || (commonOwner && *commonOwner != *oid))
+                    {
+                        mixed = true;
+                        break;
+                    }
+                    commonOwner = oid;
+                }
+                if (!mixed && commonOwner)
+                {
+                    for (const auto & [oid, mdl] : tbl->enemyModelsByOwner)
+                    {
+                        if (oid == *commonOwner && mdl && mdl->valid())
+                        {
+                            const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : mdl->currentFunds();
+                            return evalEnemyPlan(*mdl, openEnemySites, effFunds);
+                        }
+                    }
+                }
+            }
             if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
             {
                 const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
-                return tbl->mirroredModel->planBuilds(openEnemySites, effFunds, {}, liveWorkLeft);
+                return evalEnemyPlan(*tbl->mirroredModel, openEnemySites, effFunds);
             }
         }
         return empty;
@@ -1541,12 +1672,54 @@ namespace Coordinator
             });
         if (hasEnemyBuildable && m_fast)
         {
+            const auto evalEnemyMarginal = [&](const UnifiedProductionModel & mdl, std::span<const TilePoint> sites,
+                                               MilliFunds funds, bool * exh) {
+                if (m_fast->isParallelWorker)
+                    return mdl.cloneForParallelWorker(true).marginalOpenSitesValue(sites, funds, {}, liveWorkLeft, exh);
+                return mdl.marginalOpenSitesValue(sites, funds, {}, liveWorkLeft, exh);
+            };
             const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft);
+            if (tbl && tbl->enemyModelsByOwner.size() >= 2)
+            {
+                if (spendableFunds == 0)
+                    return 0;
+                // Partition 3+ player enemy sites by owner so distinct FFA enemies never pool funds or share transports.
+                MilliFunds sum = 0;
+                std::vector<TilePoint> ownerSites;
+                ownerSites.reserve(openEnemySites.size());
+                for (const auto & [oid, mdl] : tbl->enemyModelsByOwner)
+                {
+                    if (!mdl || !mdl->valid())
+                        continue;
+                    ownerSites.clear();
+                    for (const TilePoint os : openEnemySites)
+                    {
+                        const auto siteOid = enemySiteOwnerIdAt(m_input, os);
+                        if (siteOid && *siteOid == oid)
+                            ownerSites.push_back(os);
+                    }
+                    if (ownerSites.empty())
+                        continue;
+                    bool ownerExh = false;
+                    checkedAdd(sum, evalEnemyMarginal(*mdl, ownerSites, mdl->currentFunds(), &ownerExh));
+                    if (ownerExh && budgetExhausted != nullptr)
+                        *budgetExhausted = true;
+                }
+                for (const TilePoint os : openEnemySites)
+                {
+                    const auto siteOid = enemySiteOwnerIdAt(m_input, os);
+                    const bool covered = siteOid && std::ranges::any_of(
+                        tbl->enemyModelsByOwner,
+                        [&](const auto & entry) { return entry.first == *siteOid && entry.second && entry.second->valid(); });
+                    if (!covered)
+                        checkedAdd(sum, enemySiteBlockDenial(os));
+                }
+                return sum;
+            }
             if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
             {
                 const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
-                return tbl->mirroredModel->marginalOpenSitesValue(openEnemySites, effFunds, {}, liveWorkLeft,
-                                                                 budgetExhausted);
+                return evalEnemyMarginal(*tbl->mirroredModel, openEnemySites, effFunds, budgetExhausted);
             }
         }
         MilliFunds sum = 0;
