@@ -140,6 +140,9 @@ namespace Coordinator
         }
 
         void setCost(std::int32_t x, std::int32_t y, EntryDirection direction, std::int32_t value);
+        bool hasSelfPassable() const;
+        bool selfPassable(std::int32_t x, std::int32_t y) const;
+        void setSelfPassable(std::int32_t x, std::int32_t y, bool passable);
 
         std::int32_t uniformStepCost() const;
         std::span<const std::uint64_t> openTileWords() const;
@@ -172,7 +175,8 @@ namespace Coordinator
 
         friend bool operator==(const MobilityCostGrid & lhs, const MobilityCostGrid & rhs)
         {
-            return lhs.m_width == rhs.m_width && lhs.m_height == rhs.m_height && lhs.m_costs == rhs.m_costs;
+            return lhs.m_width == rhs.m_width && lhs.m_height == rhs.m_height && lhs.m_costs == rhs.m_costs &&
+                   lhs.m_hasSelfPassable == rhs.m_hasSelfPassable && lhs.m_selfPassableWords == rhs.m_selfPassableWords;
         }
 
     private:
@@ -190,6 +194,8 @@ namespace Coordinator
         std::size_t m_rowWordCount{0};
         std::vector<std::uint8_t> m_enterableDirections;
         std::vector<std::uint64_t> m_openTileWords;
+        bool m_hasSelfPassable{false};
+        std::vector<std::uint64_t> m_selfPassableWords;
         std::int32_t m_bitboardMaxCost{0};
         std::vector<std::uint64_t> m_dirCostWords;
         std::size_t m_directionalTiles{0};
@@ -501,5 +507,37 @@ namespace Coordinator
         BitFrontierBuf m_bbFrontier;
         BitFrontierBuf m_bbNextFrontier;
         std::vector<BitFrontierBuf> m_bbDialBuckets;
+    };
+
+    // Exact single-turn pathfinder matching UnitPathFindingSystem tie-breaking and column-major node order.
+    class SingleTurnPathField
+    {
+    public:
+        SingleTurnPathField() = default;
+
+        void explore(const MobilityCostGrid & grid,
+                     TilePoint origin,
+                     std::int32_t movementPoints,
+                     std::span<const std::uint64_t> blockedTileWords = {});
+
+        std::int32_t targetCost(std::int32_t x, std::int32_t y) const;
+        bool isReachable(std::int32_t x, std::int32_t y) const;
+        std::vector<TilePoint> reachableNodes(std::int32_t exclusiveCostBound) const;
+        std::vector<TilePoint> pathReversed(std::int32_t x, std::int32_t y) const;
+
+    private:
+        struct ReachedNode
+        {
+            std::int32_t x{0};
+            std::int32_t y{0};
+            std::int32_t cost{0};
+        };
+
+        std::int32_t m_width{0};
+        std::int32_t m_height{0};
+        TilePoint m_origin{INVALID_TILE};
+        std::vector<std::int32_t> m_costs;
+        std::vector<std::int8_t> m_enterDir;
+        std::vector<ReachedNode> m_reached;
     };
 }

@@ -1964,8 +1964,7 @@ bool CoordinatedAi::executeNextPlannedAction()
                     Unit * pPendingUnit = m_pMap->getUnit(pending.unitId);
                     if (pPendingUnit == nullptr || pPendingUnit->getHasMoved())
                         continue;
-                    UnitPathFindingSystem pendingPfs(m_pMap, pPendingUnit, m_pPlayer);
-                    pendingPfs.explore();
+                    Coordinator::SingleTurnMoveMap pendingPfs(m_mobilityFields, *m_pMap, *pPendingUnit, *m_pPlayer);
                     if (pendingPfs.isReachable(clearedTile.x, clearedTile.y))
                     {
                         killOpenedPathForRemaining = true;
@@ -3146,8 +3145,7 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
         const Coordinator::MilliFunds unitCost =
             Coordinator::toMilliFunds(std::max<qint32>(0, pUnit->getUnitCosts()));
         const std::int32_t actorKi = m_dayStartKnowledge.unitIndexAt(origin.x, origin.y);
-        UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
-        pfs.explore();
+        Coordinator::SingleTurnMoveMap pfs(m_mobilityFields, *m_pMap, *pUnit, *m_pPlayer);
 
         Coordinator::MilliFunds origForfeit = 0;
         Coordinator::MilliFunds bestAltCapture = 0;
@@ -3753,8 +3751,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
                 1, static_cast<std::int32_t>(std::llround(dmgVal.isNumber() ? dmgVal.toNumber() : 0.0)));
             const std::int32_t explodeRange = std::max<std::int32_t>(
                 1, static_cast<std::int32_t>(std::llround(rngVal.isNumber() ? rngVal.toNumber() : 1.0)));
-            UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
-            pfs.explore();
+            Coordinator::SingleTurnMoveMap pfs(m_mobilityFields, *m_pMap, *pUnit, *m_pPlayer);
             for (const QPoint & pt : pfs.getAllNodePointsFast())
             {
                 if (!m_pMap->onMap(pt.x(), pt.y()))
@@ -3860,8 +3857,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
 
         if (actions.contains(QLatin1String(ACTION_SUPPORTSINGLE_FREEREPAIR)))
         {
-            UnitPathFindingSystem pfs(m_pMap, pUnit, m_pPlayer);
-            pfs.explore();
+            Coordinator::SingleTurnMoveMap pfs(m_mobilityFields, *m_pMap, *pUnit, *m_pPlayer);
             for (const QPoint & pt : pfs.getAllNodePointsFast())
             {
                 if (!m_pMap->onMap(pt.x(), pt.y()))

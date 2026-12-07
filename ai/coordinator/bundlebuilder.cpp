@@ -31,7 +31,6 @@
 #include "game/player.h"
 #include "game/terrain.h"
 #include "game/unit.h"
-#include "game/unitpathfindingsystem.h"
 #include "game/victoryrule.h"
 #include "ai/coordinator/unifiedspecialactions.h"
 
@@ -244,17 +243,14 @@ namespace
         {
             return true;
         }
-        static const QString FIRERANGE_FUNCTION = QStringLiteral("getFirerangeModifier");
-        static const QString ENEMY_FIRERANGE_FUNCTION = QStringLiteral("getEnemyFirerangeModifier");
-        static const QString MIN_FIRERANGE_FUNCTION = QStringLiteral("getMinFirerangeModifier");
         static const QString ENEMY_MIN_FIRERANGE_FUNCTION = QStringLiteral("getEnemyMinFirerangeModifier");
-        const auto scriptHasAnyRangeHook = [&](const QString & objId) {
-            return pInterpreter->exists(objId, FIRERANGE_FUNCTION) ||
-                   pInterpreter->exists(objId, ENEMY_FIRERANGE_FUNCTION) ||
-                   pInterpreter->exists(objId, MIN_FIRERANGE_FUNCTION) ||
-                   pInterpreter->exists(objId, ENEMY_MIN_FIRERANGE_FUNCTION);
-        };
-        QSet<QString> checkedCoObjects;
+        JsCallbackRegistry & registry = pInterpreter->callbackRegistry();
+        if (registry.anyTerrainHasCallback(JsCallbackId::GetFirerangeModifier) ||
+            registry.anyTerrainHasCallback(JsCallbackId::GetMinFirerangeModifier))
+        {
+            return true;
+        }
+        QSet<QString> checkedEnemyMin;
         const qint32 playerCount = map.getPlayerCount();
         for (qint32 player = 0; player < playerCount; ++player)
         {
@@ -263,58 +259,40 @@ namespace
             {
                 continue;
             }
-            for (qint32 slot = 0; slot < Coordinator::MobilityEpoch::CO_SLOT_COUNT; ++slot)
+            const qint32 coCount = pPlayer->getMaxCoCount();
+            for (qint32 slot = 0; slot < coCount; ++slot)
             {
                 CO* pCO = pPlayer->getCO(static_cast<quint8>(slot));
                 if (pCO == nullptr)
                 {
                     continue;
                 }
-                const QString coId = pCO->getCoID();
-                if (!coId.isEmpty() && !checkedCoObjects.contains(coId))
+                if (pCO->hasActivePerkCallback(pInterpreter, JsCallbackId::GetFirerangeModifier) ||
+                    pCO->hasActivePerkCallback(pInterpreter, JsCallbackId::GetEnemyFirerangeModifier) ||
+                    pCO->hasActivePerkCallback(pInterpreter, JsCallbackId::GetMinFirerangeModifier))
                 {
-                    checkedCoObjects.insert(coId);
-                    if (scriptHasAnyRangeHook(coId))
+                    return true;
+                }
+                const QString coId = pCO->getCoID();
+                if (!coId.isEmpty() && !checkedEnemyMin.contains(coId))
+                {
+                    checkedEnemyMin.insert(coId);
+                    if (pInterpreter->exists(coId, ENEMY_MIN_FIRERANGE_FUNCTION))
                     {
                         return true;
                     }
                 }
                 for (const QString & perk : pCO->getPerkList())
                 {
-                    if (perk.isEmpty() || checkedCoObjects.contains(perk))
+                    if (perk.isEmpty() || checkedEnemyMin.contains(perk))
                     {
                         continue;
                     }
-                    checkedCoObjects.insert(perk);
-                    if (scriptHasAnyRangeHook(perk))
+                    checkedEnemyMin.insert(perk);
+                    if (pInterpreter->exists(perk, ENEMY_MIN_FIRERANGE_FUNCTION))
                     {
                         return true;
                     }
-                }
-            }
-        }
-        QSet<QString> checked;
-        const qint32 width = map.getMapWidth();
-        const qint32 height = map.getMapHeight();
-        for (qint32 y = 0; y < height; ++y)
-        {
-            for (qint32 x = 0; x < width; ++x)
-            {
-                Terrain* pTerrain = map.getTerrain(x, y);
-                if (pTerrain == nullptr)
-                {
-                    continue;
-                }
-                const QString terrainId = pTerrain->getTerrainID();
-                if (checked.contains(terrainId))
-                {
-                    continue;
-                }
-                checked.insert(terrainId);
-                if (pInterpreter->exists(terrainId, FIRERANGE_FUNCTION) ||
-                    pInterpreter->exists(terrainId, MIN_FIRERANGE_FUNCTION))
-                {
-                    return true;
                 }
             }
         }
@@ -363,7 +341,7 @@ namespace
                                              std::int32_t excludedVictimIndex);
         std::vector<MilliFunds> enemyShotSpan(const ShotSource & actor, const VictimOverride & damaged);
         MilliFunds targetBestShot(std::int32_t targetUnitIndex, std::int32_t hpSteps, std::int32_t excludedVictimIndex);
-        std::vector<MoveOption> collectMoveOptions(const ShotSource & actor, UnitPathFindingSystem & pfs,
+        std::vector<MoveOption> collectMoveOptions(const ShotSource & actor, const Coordinator::SingleTurnMoveMap & pfs,
                                                    std::vector<MoveOption> & followOptions);
         void addCandidate(Coordinator::CandidateBundle && candidate,
                           std::vector<Coordinator::CandidateBundle> & result,
@@ -393,7 +371,7 @@ namespace
                                   bool isFollow,
                                   std::vector<Coordinator::CandidateBundle> & result);
         void addTransportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
-                                    UnitPathFindingSystem & pfs,
+                                    const Coordinator::SingleTurnMoveMap & pfs,
                                     std::vector<Coordinator::CandidateBundle> & result);
         const std::vector<TilePoint> & transportRendezvousTiles(std::int32_t transportKi, Unit & transport);
         const Coordinator::PropertyFacts* propertyAt(const TilePoint & tile) const;
@@ -780,7 +758,8 @@ namespace
         return best;
     }
 
-    std::vector<MoveOption> CandidateBuilder::collectMoveOptions(const ShotSource & actor, UnitPathFindingSystem & pfs,
+    std::vector<MoveOption> CandidateBuilder::collectMoveOptions(const ShotSource & actor,
+                                                                 const Coordinator::SingleTurnMoveMap & pfs,
                                                                  std::vector<MoveOption> & followOptions)
     {
         std::vector<MoveOption> options;
@@ -1503,6 +1482,14 @@ namespace
         // 2. ACTION_UNLOAD for loaded transports reaching legal drop tiles (single and simultaneous multi-drop).
         if (loadedCount > 0)
         {
+            std::vector<Coordinator::MobilityFieldCache::UnitGridQuery> loadedQueries(static_cast<std::size_t>(loadedCount));
+            for (qint32 slot = 0; slot < loadedCount; ++slot)
+            {
+                if (Unit* pCargo = actor.pUnit->getLoadedUnit(slot); pCargo != nullptr)
+                {
+                    loadedQueries[static_cast<std::size_t>(slot)] = m_context.mobility.queryForUnit(m_context.map, *pCargo);
+                }
+            }
             for (const MoveOption & option : options)
             {
                 std::vector<std::vector<LegalUnloadDrop>> legalDropsBySlot(static_cast<std::size_t>(loadedCount));
@@ -1515,9 +1502,8 @@ namespace
                     {
                         continue;
                     }
-                    if (pCargo->getBaseMovementCosts(
-                            option.destination.x, option.destination.y,
-                            option.destination.x, option.destination.y) <= 0)
+                    const auto & cargoQuery = loadedQueries[static_cast<std::size_t>(slot)];
+                    if (!Coordinator::canUnitStandOnBaseTile(cargoQuery, *pCargo, option.destination.x, option.destination.y))
                     {
                         continue;
                     }
@@ -1546,8 +1532,8 @@ namespace
                         {
                             continue;
                         }
-                        if (pCargo->getBaseMovementCosts(
-                                adj.x, adj.y, option.destination.x, option.destination.y) <= 0)
+                        if (!Coordinator::canUnitStepBaseTile(
+                                cargoQuery, *pCargo, adj.x, adj.y, option.destination.x, option.destination.y))
                         {
                             continue;
                         }
@@ -1682,8 +1668,7 @@ namespace
                     continue;
                 }
             }
-            UnitPathFindingSystem passPfs(&m_context.map, pPass, &m_context.player);
-            passPfs.explore();
+            Coordinator::SingleTurnMoveMap passPfs(m_context.mobility, m_context.map, *pPass, m_context.player);
             const auto passPath = passPfs.getPathFast(actor.tile.x, actor.tile.y);
             if (passPath.empty())
             {
@@ -1711,7 +1696,14 @@ namespace
         {
             return;
         }
-        const std::vector<TilePoint> unblockedDropTiles;
+        std::vector<Coordinator::MobilityFieldCache::UnitGridQuery> condQueries(cargoSpecs.size());
+        for (std::size_t idx = 0; idx < cargoSpecs.size(); ++idx)
+        {
+            if (cargoSpecs[idx].pUnit != nullptr)
+            {
+                condQueries[idx] = m_context.mobility.queryForUnit(m_context.map, *cargoSpecs[idx].pUnit);
+            }
+        }
         for (const MoveOption & option : options)
         {
             Terrain* pDestTerrain = m_context.map.getTerrain(option.destination.x, option.destination.y);
@@ -1725,9 +1717,7 @@ namespace
             for (std::size_t idx = 0; idx < cargoSpecs.size(); ++idx)
             {
                 Unit* pCargo = cargoSpecs[idx].pUnit;
-                if (pCargo->getBaseMovementCosts(
-                        option.destination.x, option.destination.y,
-                        option.destination.x, option.destination.y) <= 0)
+                if (!Coordinator::canUnitStandOnBaseTile(condQueries[idx], *pCargo, option.destination.x, option.destination.y))
                 {
                     continue;
                 }
@@ -1746,8 +1736,8 @@ namespace
                     {
                         continue;
                     }
-                    if (pCargo->getBaseMovementCosts(
-                            adj.x, adj.y, option.destination.x, option.destination.y) > 0)
+                    if (Coordinator::canUnitStepBaseTile(
+                            condQueries[idx], *pCargo, adj.x, adj.y, option.destination.x, option.destination.y))
                     {
                         dropsByCargo[idx].push_back(adj);
                         if (cargoSpecs[idx].newlyLoaded)
@@ -1930,8 +1920,7 @@ namespace
         {
             return out;
         }
-        UnitPathFindingSystem trPfs(&m_context.map, &transport, &m_context.player);
-        trPfs.explore();
+        Coordinator::SingleTurnMoveMap trPfs(m_context.mobility, m_context.map, transport, m_context.player);
         const QString transportUnitId = transport.getUnitID();
         for (const QPoint & node : trPfs.getAllNodePointsFast(trMove + NODE_COST_BOUND_MARGIN))
         {
@@ -1976,7 +1965,7 @@ namespace
     }
 
     void CandidateBuilder::addTransportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
-                                                  UnitPathFindingSystem & pfs,
+                                                  const Coordinator::SingleTurnMoveMap & pfs,
                                                   std::vector<Coordinator::CandidateBundle> & result)
     {
         if (actor.pUnit == nullptr)
@@ -2067,6 +2056,9 @@ namespace
                 addCandidate(std::move(candidate), result);
             }
             // 1b. Same-turn forward rendezvous: transport moves via ACTION_WAIT to q first, passenger ACTION_LOADs at q second.
+            const auto actorGridQuery = !unmovedCompatibleTransports.empty()
+                ? m_context.mobility.queryForUnit(m_context.map, *actor.pUnit)
+                : Coordinator::MobilityFieldCache::UnitGridQuery{};
             for (const auto & [transportKi, pTransport] : unmovedCompatibleTransports)
             {
                 const TilePoint trOrigin{pTransport->Unit::getX(), pTransport->Unit::getY()};
@@ -2093,7 +2085,7 @@ namespace
                     {
                         continue;
                     }
-                    if (actor.pUnit->getBaseMovementCosts(q.x, q.y, q.x, q.y) <= 0)
+                    if (!Coordinator::canUnitStandOnBaseTile(actorGridQuery, *actor.pUnit, q.x, q.y))
                     {
                         continue;
                     }
@@ -2311,8 +2303,7 @@ namespace
                 Coordinator::Relation::Own;
         m_actorShotsAtOrigin = nextShotSpan(actor, VictimOverride{}, Coordinator::NO_UNIT);
         m_enemyShotsAtOrigin = enemyShotSpan(actor, VictimOverride{});
-        UnitPathFindingSystem pfs(&m_context.map, actor.pUnit, &m_context.player);
-        pfs.explore();
+        Coordinator::SingleTurnMoveMap pfs(m_context.mobility, m_context.map, *actor.pUnit, m_context.player);
         std::vector<MoveOption> followOptions;
         const std::vector<MoveOption> options = collectMoveOptions(actor, pfs, followOptions);
         todayCount = Coordinator::appendFollowersBehind(
@@ -2391,9 +2382,8 @@ namespace
         m_actorShotsAtOrigin = nextShotSpan(actor, VictimOverride{}, Coordinator::NO_UNIT);
         m_enemyShotsAtOrigin = enemyShotSpan(actor, VictimOverride{});
 
-        UnitPathFindingSystem pfs(&m_context.map, actor.pUnit, &m_context.player);
-        pfs.setIgnoredEnemyUnits(ignoredIds);
-        pfs.explore();
+        Coordinator::SingleTurnMoveMap pfs(
+            m_context.mobility, m_context.map, *actor.pUnit, m_context.player, &ignoredIds);
         std::vector<MoveOption> breakthroughOptions;
         for (const QPoint & node : pfs.getAllNodePointsFast(actor.movementPoints + NODE_COST_BOUND_MARGIN))
         {

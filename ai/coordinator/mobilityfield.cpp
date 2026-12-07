@@ -508,7 +508,8 @@ namespace Coordinator
                   IMPASSABLE_COST),
           m_rowWordCount((static_cast<std::size_t>(m_width) + GRID_WORD_BITS - 1) / GRID_WORD_BITS),
           m_enterableDirections(static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height)),
-          m_openTileWords(m_rowWordCount * static_cast<std::size_t>(m_height))
+          m_openTileWords(m_rowWordCount * static_cast<std::size_t>(m_height)),
+          m_selfPassableWords(m_rowWordCount * static_cast<std::size_t>(m_height))
     {
     }
 
@@ -595,6 +596,45 @@ namespace Coordinator
         m_maxCost = std::max(m_maxCost, value);
     }
 
+    bool MobilityCostGrid::hasSelfPassable() const
+    {
+        return m_hasSelfPassable;
+    }
+
+    bool MobilityCostGrid::selfPassable(std::int32_t x, std::int32_t y) const
+    {
+        if (!onGrid(x, y) || !m_hasSelfPassable)
+        {
+            return false;
+        }
+        const auto col = static_cast<std::size_t>(x);
+        const auto row = static_cast<std::size_t>(y);
+        const std::size_t wordIdx = row * m_rowWordCount + col / GRID_WORD_BITS;
+        const std::uint64_t bit = std::uint64_t{1} << (col % GRID_WORD_BITS);
+        return (m_selfPassableWords[wordIdx] & bit) != 0;
+    }
+
+    void MobilityCostGrid::setSelfPassable(std::int32_t x, std::int32_t y, bool passable)
+    {
+        if (!onGrid(x, y))
+        {
+            return;
+        }
+        m_hasSelfPassable = true;
+        const auto col = static_cast<std::size_t>(x);
+        const auto row = static_cast<std::size_t>(y);
+        const std::size_t wordIdx = row * m_rowWordCount + col / GRID_WORD_BITS;
+        const std::uint64_t bit = std::uint64_t{1} << (col % GRID_WORD_BITS);
+        if (passable)
+        {
+            m_selfPassableWords[wordIdx] |= bit;
+        }
+        else
+        {
+            m_selfPassableWords[wordIdx] &= ~bit;
+        }
+    }
+
     std::span<const std::uint64_t> MobilityCostGrid::dirCostWords(EntryDirection direction, std::int32_t cost) const
     {
         const std::size_t wordCount = m_openTileWords.size();
@@ -631,6 +671,10 @@ namespace Coordinator
         for (const TilePoint & tile : tiles)
         {
             grid.setTileCost(tile.x, tile.y, IMPASSABLE_COST);
+            if (grid.m_hasSelfPassable)
+            {
+                grid.setSelfPassable(tile.x, tile.y, false);
+            }
         }
         return grid;
     }
@@ -1628,5 +1672,264 @@ namespace Coordinator
         const HeapEntry entry = m_heap.back();
         m_heap.pop_back();
         return entry;
+    }
+
+    namespace
+    {
+        constexpr std::size_t SINGLE_TURN_HEAP_ARITY = 4;
+        constexpr std::int8_t NO_ENTER_DIR = -1;
+        constexpr std::array<EntryDirection, ENTRY_DIRECTION_COUNT> SINGLE_TURN_EXPANSION_ORDER{
+            EntryDirection::East,
+            EntryDirection::West,
+            EntryDirection::South,
+            EntryDirection::North,
+        };
+
+        struct SingleTurnHeapNode
+        {
+            std::int32_t x{0};
+            std::int32_t y{0};
+            std::int32_t index{0};
+            std::int32_t totalCost{0};
+            std::int32_t currentCost{0};
+            std::int32_t distance{0};
+            std::uint64_t seqNo{0};
+            std::int8_t enterDir{NO_ENTER_DIR};
+        };
+
+        bool singleTurnNodeBetter(const SingleTurnHeapNode & lhs, const SingleTurnHeapNode & rhs)
+        {
+            if (lhs.totalCost != rhs.totalCost)
+            {
+                return lhs.totalCost < rhs.totalCost;
+            }
+            if (lhs.currentCost != rhs.currentCost)
+            {
+                return lhs.currentCost < rhs.currentCost;
+            }
+            if (lhs.distance != rhs.distance)
+            {
+                return lhs.distance < rhs.distance;
+            }
+            return lhs.seqNo < rhs.seqNo;
+        }
+
+        void singleTurnHeapPush(std::vector<SingleTurnHeapNode> & heap, const SingleTurnHeapNode & node)
+        {
+            std::size_t idx = heap.size();
+            heap.push_back(node);
+            while (idx > 0)
+            {
+                const std::size_t parent = (idx - 1) / SINGLE_TURN_HEAP_ARITY;
+                if (!singleTurnNodeBetter(node, heap[parent]))
+                {
+                    break;
+                }
+                heap[idx] = heap[parent];
+                idx = parent;
+            }
+            heap[idx] = node;
+        }
+
+        SingleTurnHeapNode singleTurnHeapPop(std::vector<SingleTurnHeapNode> & heap)
+        {
+            const SingleTurnHeapNode top = heap.front();
+            const SingleTurnHeapNode last = heap.back();
+            heap.pop_back();
+            const std::size_t size = heap.size();
+            if (size > 0)
+            {
+                std::size_t idx = 0;
+                while (true)
+                {
+                    const std::size_t firstChild = idx * SINGLE_TURN_HEAP_ARITY + 1;
+                    if (firstChild >= size)
+                    {
+                        break;
+                    }
+                    std::size_t bestChild = firstChild;
+                    const std::size_t lastChild = std::min(size, firstChild + SINGLE_TURN_HEAP_ARITY);
+                    for (std::size_t c = firstChild + 1; c < lastChild; ++c)
+                    {
+                        if (singleTurnNodeBetter(heap[c], heap[bestChild]))
+                        {
+                            bestChild = c;
+                        }
+                    }
+                    if (!singleTurnNodeBetter(heap[bestChild], last))
+                    {
+                        break;
+                    }
+                    heap[idx] = heap[bestChild];
+                    idx = bestChild;
+                }
+                heap[idx] = last;
+            }
+            return top;
+        }
+    }
+
+    void SingleTurnPathField::explore(const MobilityCostGrid & grid,
+                                      TilePoint origin,
+                                      std::int32_t movementPoints,
+                                      std::span<const std::uint64_t> blockedTileWords)
+    {
+        m_width = grid.width();
+        m_height = grid.height();
+        m_origin = origin;
+        m_reached.clear();
+        if (!grid.onGrid(origin.x, origin.y))
+        {
+            m_costs.clear();
+            m_enterDir.clear();
+            return;
+        }
+        const std::size_t tileCount = static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height);
+        constexpr std::int32_t INF_COST = std::numeric_limits<std::int32_t>::max();
+        m_costs.assign(tileCount, INF_COST);
+        m_enterDir.assign(tileCount, NO_ENTER_DIR);
+
+        std::vector<std::uint8_t> bestSeen(tileCount, 0);
+        std::vector<std::int32_t> bestTotalCost(tileCount, INF_COST);
+        std::vector<std::int32_t> bestCurrentCost(tileCount, INF_COST);
+        std::vector<SingleTurnHeapNode> openHeap;
+        openHeap.reserve(std::min<std::size_t>(tileCount, GRID_WORD_BITS));
+
+        const std::size_t rowWords = grid.rowWordCount();
+        const bool hasBlocked = blockedTileWords.size() >= rowWords * static_cast<std::size_t>(m_height);
+        std::uint64_t nextSeqNo = 0;
+
+        const std::int32_t startIndex = origin.y * m_width + origin.x;
+        singleTurnHeapPush(openHeap, SingleTurnHeapNode{origin.x, origin.y, startIndex, 0, 0, 0, nextSeqNo++, NO_ENTER_DIR});
+        bestSeen[static_cast<std::size_t>(startIndex)] = 1;
+        bestTotalCost[static_cast<std::size_t>(startIndex)] = 0;
+        bestCurrentCost[static_cast<std::size_t>(startIndex)] = 0;
+
+        while (!openHeap.empty())
+        {
+            const SingleTurnHeapNode current = singleTurnHeapPop(openHeap);
+            const auto curIdx = static_cast<std::size_t>(current.index);
+            if (m_costs[curIdx] != INF_COST)
+            {
+                continue;
+            }
+            m_costs[curIdx] = current.currentCost;
+            m_enterDir[curIdx] = current.enterDir;
+            m_reached.push_back(ReachedNode{current.x, current.y, current.currentCost});
+
+            for (const EntryDirection dir : SINGLE_TURN_EXPANSION_ORDER)
+            {
+                const StepVector step = entryStep(dir);
+                const std::int32_t nx = current.x + step.dx;
+                const std::int32_t ny = current.y + step.dy;
+                if (nx < 0 || ny < 0 || nx >= m_width || ny >= m_height)
+                {
+                    continue;
+                }
+                const std::int32_t nextIndex = ny * m_width + nx;
+                const auto uNext = static_cast<std::size_t>(nextIndex);
+                if (m_costs[uNext] != INF_COST)
+                {
+                    continue;
+                }
+                if (hasBlocked)
+                {
+                    const auto col = static_cast<std::size_t>(nx);
+                    const std::size_t wordIdx = static_cast<std::size_t>(ny) * rowWords + col / GRID_WORD_BITS;
+                    const std::uint64_t bit = std::uint64_t{1} << (col % GRID_WORD_BITS);
+                    if ((blockedTileWords[wordIdx] & bit) != 0)
+                    {
+                        continue;
+                    }
+                }
+                const std::int32_t edgeCost = grid.uncheckedCost(uNext, dir);
+                if (edgeCost < 0)
+                {
+                    continue;
+                }
+                const std::int32_t newCost = current.currentCost + edgeCost;
+                const std::int32_t remaining = movementPoints > 0 ? (movementPoints - newCost) : -1;
+                if (remaining < 0)
+                {
+                    continue;
+                }
+                const std::int32_t totalCost = newCost + remaining;
+                if (bestSeen[uNext] != 0)
+                {
+                    const std::int32_t prevTotal = bestTotalCost[uNext];
+                    if (prevTotal < totalCost || (prevTotal == totalCost && bestCurrentCost[uNext] <= newCost))
+                    {
+                        continue;
+                    }
+                }
+                bestSeen[uNext] = 1;
+                bestTotalCost[uNext] = totalCost;
+                bestCurrentCost[uNext] = newCost;
+                const std::int32_t dist = std::abs(nx - origin.x) + std::abs(ny - origin.y);
+                singleTurnHeapPush(openHeap, SingleTurnHeapNode{
+                    nx, ny, nextIndex, totalCost, newCost, dist, nextSeqNo++, static_cast<std::int8_t>(dir)});
+            }
+        }
+
+        std::sort(m_reached.begin(), m_reached.end(), [](const ReachedNode & lhs, const ReachedNode & rhs) {
+            return lhs.x != rhs.x ? lhs.x < rhs.x : lhs.y < rhs.y;
+        });
+    }
+
+    std::int32_t SingleTurnPathField::targetCost(std::int32_t x, std::int32_t y) const
+    {
+        if (x < 0 || y < 0 || x >= m_width || y >= m_height)
+        {
+            return UNREACHABLE;
+        }
+        const std::int32_t cost = m_costs[static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) +
+                                          static_cast<std::size_t>(x)];
+        return cost < std::numeric_limits<std::int32_t>::max() ? cost : UNREACHABLE;
+    }
+
+    bool SingleTurnPathField::isReachable(std::int32_t x, std::int32_t y) const
+    {
+        return targetCost(x, y) >= 0;
+    }
+
+    std::vector<TilePoint> SingleTurnPathField::reachableNodes(std::int32_t exclusiveCostBound) const
+    {
+        std::vector<TilePoint> nodes;
+        nodes.reserve(m_reached.size());
+        for (const ReachedNode & node : m_reached)
+        {
+            if (node.cost >= 0 && node.cost < exclusiveCostBound)
+            {
+                nodes.push_back(TilePoint{node.x, node.y});
+            }
+        }
+        return nodes;
+    }
+
+    std::vector<TilePoint> SingleTurnPathField::pathReversed(std::int32_t x, std::int32_t y) const
+    {
+        std::vector<TilePoint> path;
+        if (targetCost(x, y) < 0)
+        {
+            return path;
+        }
+        std::int32_t curX = x;
+        std::int32_t curY = y;
+        path.push_back(TilePoint{curX, curY});
+        while (curX != m_origin.x || curY != m_origin.y)
+        {
+            const std::size_t idx = static_cast<std::size_t>(curY) * static_cast<std::size_t>(m_width) +
+                                    static_cast<std::size_t>(curX);
+            const std::int8_t dir = m_enterDir[idx];
+            if (dir < 0 || dir >= ENTRY_DIRECTION_COUNT)
+            {
+                return path;
+            }
+            const StepVector step = entryStep(static_cast<EntryDirection>(dir));
+            curX -= step.dx;
+            curY -= step.dy;
+            path.push_back(TilePoint{curX, curY});
+        }
+        return path;
     }
 }
