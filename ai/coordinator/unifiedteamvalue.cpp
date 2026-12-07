@@ -2140,16 +2140,27 @@ namespace Coordinator
                     tables->weaponSlotsIndirectValid.assign(totalIndirectDists * m_unitCount, 0);
                 }
             }
+            const auto unitOwnerId = [&](std::size_t ki) -> std::int32_t {
+                return ki < m_knowledge.units().size() ? m_knowledge.units()[ki].ownerId : NO_OWNER;
+            };
             for (std::size_t a = 0; a < m_unitCount; ++a)
             {
                 if (!unitHasLiveHandle(a))
                     continue;
                 const auto & pa = m_local.units[a];
+                const std::int32_t oa = unitOwnerId(a);
                 const auto & sp = tables->indirectSpans[a];
                 for (std::size_t b = 0; b < m_unitCount; ++b)
                 {
-                    if (!unitHasLiveHandle(b) || pa.enemy == m_local.units[b].enemy)
+                    if (a == b || !unitHasLiveHandle(b))
                         continue;
+                    if (pa.enemy == m_local.units[b].enemy)
+                    {
+                        // Prewarm 3+ player FFA rival enemy pairs so workers never fall back to main thread in transport.
+                        const std::int32_t ob = unitOwnerId(b);
+                        if (!pa.enemy || oa == NO_OWNER || ob == NO_OWNER || oa == ob)
+                            continue;
+                    }
                     const std::size_t flat = a * m_unitCount + b;
                     if (m_local.weapon)
                     {
@@ -2458,6 +2469,7 @@ namespace Coordinator
         if (w.m_fast)
         {
             w.m_fast->openSiteValueCache.clear();
+            w.m_fast->openSiteWorkUsed.clear();
             resetWorkerPathDelta(w.m_fast->workerPathDelta);
         }
         w.m_committedTrWinTargets = m_committedTrWinTargets;
@@ -2658,6 +2670,13 @@ namespace Coordinator
                hasOpenSiteMemoCollision(m_fast.get(), res.openSiteMemoDelta.get());
     }
 
+    std::int64_t UnifiedTeamEvaluator::openSiteMemoCollisionWork(const WorkerEvalResult & res) const
+    {
+        if (res.needsMainThreadEval || !res.openSiteMemoDelta)
+            return 0;
+        return openSiteMemoCollisionWork(m_fast.get(), res.openSiteMemoDelta.get());
+    }
+
     void UnifiedTeamEvaluator::mergeWorkerOpenSiteMemoDelta(const WorkerEvalResult & res)
     {
         if (res.needsMainThreadEval || !m_fast || !res.openSiteMemoDelta)
@@ -2670,6 +2689,7 @@ namespace Coordinator
         if (m_prewarmed)
             m_prewarmed->ownFireFrozenForBatch = frozen;
         setSharedPathFrozen(frozen);
+        setBatchOpenSiteDedup(m_fast.get(), frozen);
     }
 
     void UnifiedTeamEvaluator::refreshStockBaseline(const ReplyPassEvaluation & eval)

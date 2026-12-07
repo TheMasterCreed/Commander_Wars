@@ -8,7 +8,8 @@ namespace Coordinator
     namespace ProdInternal
     {
         MilliFunds exactSlotAssignmentUpperBound(std::size_t rowCount, std::size_t colCount,
-                                                 std::span<const MilliFunds> rowMajorWeights)
+                                                 std::span<const MilliFunds> rowMajorWeights,
+                                                 SlotAssignmentScratch & scratch)
         {
             if (rowCount == 0 || colCount == 0 || rowMajorWeights.size() < rowCount * colCount)
                 return 0;
@@ -29,12 +30,18 @@ namespace Coordinator
             constexpr int SLOT_HUNGARIAN_INF_SHIFT = 2;
             constexpr MilliFunds SLOT_HUNGARIAN_INF =
                 std::numeric_limits<MilliFunds>::max() >> SLOT_HUNGARIAN_INF_SHIFT;
-            std::vector<MilliFunds> u(n + 1, 0);
-            std::vector<MilliFunds> v(m + 1, 0);
-            std::vector<std::size_t> p(m + 1, 0);
-            std::vector<std::size_t> way(m + 1, 0);
-            std::vector<MilliFunds> minv(m + 1, 0);
-            std::vector<std::uint8_t> used(m + 1, 0);
+            auto & u = scratch.u;
+            auto & v = scratch.v;
+            auto & p = scratch.p;
+            auto & way = scratch.way;
+            auto & minv = scratch.minv;
+            auto & used = scratch.used;
+            u.assign(n + 1, 0);
+            v.assign(m + 1, 0);
+            p.assign(m + 1, 0);
+            way.assign(m + 1, 0);
+            minv.resize(m + 1);
+            used.resize(m + 1);
             for (std::size_t i = 1; i <= n; ++i)
             {
                 p[0] = i;
@@ -99,6 +106,13 @@ namespace Coordinator
             }
             return static_cast<MilliFunds>(std::min<__int128>(total, std::numeric_limits<MilliFunds>::max()));
         }
+
+        MilliFunds exactSlotAssignmentUpperBound(std::size_t rowCount, std::size_t colCount,
+                                                 std::span<const MilliFunds> rowMajorWeights)
+        {
+            SlotAssignmentScratch scratch;
+            return exactSlotAssignmentUpperBound(rowCount, colCount, rowMajorWeights, scratch);
+        }
     } // namespace ProdInternal
 
     namespace
@@ -139,7 +153,9 @@ namespace Coordinator
         template <typename GainFn>
         MilliFunds solveTopSlotAssignmentBound(
             std::size_t remSteps, std::int32_t firstNext, std::int32_t stepTurns,
-            std::span<const std::size_t> candIndices, const GainFn & gainAt)
+            std::span<const std::size_t> candIndices, const GainFn & gainAt,
+            ProdInternal::SlotAssignmentScratch & scratch,
+            MilliFunds pruneAtOrBelow = -1)
         {
             if (remSteps == 0 || candIndices.empty())
                 return 0;
@@ -150,52 +166,103 @@ namespace Coordinator
                     best = std::max(best, gainAt(idx, firstNext));
                 return best;
             }
-            std::vector<std::size_t> cols;
-            if (candIndices.size() <= remSteps * remSteps)
+            if (pruneAtOrBelow >= 0)
+            {
+                auto & fastTop = scratch.fastTop;
+                fastTop.clear();
+                for (const std::size_t idx : candIndices)
+                    fastTop.push_back(gainAt(idx, firstNext));
+                const std::size_t takeFast = std::min(remSteps, fastTop.size());
+                if (fastTop.size() > takeFast)
+                {
+                    std::nth_element(fastTop.begin(), fastTop.begin() + static_cast<std::ptrdiff_t>(takeFast),
+                                     fastTop.end(), std::greater<MilliFunds>{});
+                }
+                __int128 fastSum = 0;
+                for (std::size_t i = 0; i < takeFast; ++i)
+                    fastSum += fastTop[i];
+                const auto fastUb = static_cast<MilliFunds>(
+                    std::min<__int128>(fastSum, std::numeric_limits<MilliFunds>::max()));
+                if (fastUb <= pruneAtOrBelow)
+                    return fastUb;
+            }
+            auto & cols = scratch.cols;
+            cols.clear();
+            if (candIndices.size() <= remSteps)
             {
                 cols.assign(candIndices.begin(), candIndices.end());
             }
             else
             {
-                std::vector<std::pair<MilliFunds, std::size_t>> ranked;
-                ranked.reserve(candIndices.size());
-                cols.reserve(remSteps * remSteps);
+                // Deterministic tie-breaking keeps tied equal-income properties on the same remSteps columns across rows.
+                auto & ranked = scratch.ranked;
+                __int128 rowMaxSum = 0;
+                std::size_t maxIdx = 0;
+                for (const std::size_t idx : candIndices)
+                    maxIdx = std::max(maxIdx, idx);
+                if (scratch.colStamp.size() <= maxIdx)
+                    scratch.colStamp.resize(maxIdx + 1, 0);
+                ++scratch.colGen;
+                if (scratch.colGen == 0)
+                {
+                    std::fill(scratch.colStamp.begin(), scratch.colStamp.end(), 0);
+                    scratch.colGen = 1;
+                }
+                const std::uint32_t gen = scratch.colGen;
                 for (std::size_t k = 0; k < remSteps; ++k)
                 {
                     const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * stepTurns;
                     ranked.clear();
+                    MilliFunds rowBest = 0;
                     for (const std::size_t idx : candIndices)
                     {
                         const MilliFunds g = gainAt(idx, tk);
                         if (g > 0)
+                        {
+                            rowBest = std::max(rowBest, g);
                             ranked.emplace_back(g, idx);
+                        }
                     }
                     if (ranked.empty())
                         break;
+                    rowMaxSum += rowBest;
                     const std::size_t take = std::min(remSteps, ranked.size());
                     if (ranked.size() > take)
                     {
                         std::nth_element(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(take),
                                          ranked.end(), [](const auto & a, const auto & b) {
-                                             return a.first > b.first;
+                                             return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
                                          });
                     }
                     for (std::size_t i = 0; i < take; ++i)
-                        cols.push_back(ranked[i].second);
+                    {
+                        const std::size_t idx = ranked[i].second;
+                        if (scratch.colStamp[idx] != gen)
+                        {
+                            scratch.colStamp[idx] = gen;
+                            cols.push_back(idx);
+                        }
+                    }
                 }
-                std::ranges::sort(cols);
-                cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+                if (pruneAtOrBelow >= 0)
+                {
+                    const auto rowMaxUb = static_cast<MilliFunds>(
+                        std::min<__int128>(rowMaxSum, std::numeric_limits<MilliFunds>::max()));
+                    if (rowMaxUb <= pruneAtOrBelow)
+                        return rowMaxUb;
+                }
             }
             if (cols.empty())
                 return 0;
-            std::vector<MilliFunds> weights(remSteps * cols.size(), 0);
+            auto & weights = scratch.weights;
+            weights.assign(remSteps * cols.size(), 0);
             for (std::size_t k = 0; k < remSteps; ++k)
             {
                 const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * stepTurns;
                 for (std::size_t c = 0; c < cols.size(); ++c)
                     weights[k * cols.size() + c] = gainAt(cols[c], tk);
             }
-            return ProdInternal::exactSlotAssignmentUpperBound(remSteps, cols.size(), weights);
+            return ProdInternal::exactSlotAssignmentUpperBound(remSteps, cols.size(), weights, scratch);
         }
         using Access = UnifiedProductionInternalAccess;
         using FastCache = Access::FastCache;
@@ -448,11 +515,11 @@ namespace Coordinator
             std::vector<std::pair<int, std::int32_t>> & curChain;
             std::vector<std::pair<int, std::int32_t>> & bestChain;
             std::vector<std::vector<StepCand>> & stepsByDepth;
-            std::vector<MilliFunds> & topAtFirst;
             MilliFunds & totalGain;
             std::int32_t & bestTurnSum;
             std::uint64_t visMask{0};
             std::unordered_map<DumasKey, std::vector<WalkDomState>, DumasKeyHash> domTable;
+            ProdInternal::SlotAssignmentScratch slotScratch;
         };
 
         std::int32_t capPropTurns(const ProductionCapturableProperty & pr, std::int32_t capTurns) noexcept
@@ -469,7 +536,7 @@ namespace Coordinator
             return av > ctx.metas[mi].baseVal ? (av - ctx.metas[mi].baseVal) : 0;
         }
 
-        MilliFunds walkChainTailUpperBound(WalkChainCtx & ctx, std::int32_t nextTurn)
+        MilliFunds walkChainTailUpperBound(WalkChainCtx & ctx, std::int32_t nextTurn, MilliFunds pruneAtOrBelow)
         {
             const std::int32_t firstNext = nextTurn + (ctx.anySingleTurnProp ? 0 : ctx.minStepTurns);
             if (firstNext >= ctx.horizon)
@@ -479,8 +546,8 @@ namespace Coordinator
             if (remSteps <= 0)
                 return 0;
             const std::size_t mCnt = ctx.metas.size();
-            std::vector<std::size_t> active;
-            active.reserve(mCnt);
+            auto & active = ctx.slotScratch.active;
+            active.clear();
             for (std::size_t mi = 0; mi < mCnt; ++mi)
             {
                 if (ctx.visited[mi] == 0 && walkChainGainAt(ctx, mi, firstNext) > 0)
@@ -488,7 +555,8 @@ namespace Coordinator
             }
             return solveTopSlotAssignmentBound(
                 static_cast<std::size_t>(remSteps), firstNext, ctx.minStepTurns, active,
-                [&](std::size_t mi, std::int32_t t) { return walkChainGainAt(ctx, mi, t); });
+                [&](std::size_t mi, std::int32_t t) { return walkChainGainAt(ctx, mi, t); },
+                ctx.slotScratch, pruneAtOrBelow);
         }
 
         bool updateWalkDumasDominance(WalkChainCtx & ctx, int curProp, std::int32_t curTurn,
@@ -638,7 +706,9 @@ namespace Coordinator
                 ctx.visited[st.mi] = 1;
                 if (st.mi < DUMAS_MASK_BITS)
                     ctx.visMask |= (std::uint64_t{1} << st.mi);
-                const MilliFunds ub = walkChainTailUpperBound(ctx, st.nextTurn);
+                const MilliFunds needStrict = ctx.totalGain - nextAcc;
+                const MilliFunds pruneAtOrBelow = (nextTurnSum < ctx.bestTurnSum) ? (needStrict - 1) : needStrict;
+                const MilliFunds ub = walkChainTailUpperBound(ctx, st.nextTurn, pruneAtOrBelow);
                 if (nextAcc + ub > ctx.totalGain || (nextAcc + ub == ctx.totalGain && nextTurnSum < ctx.bestTurnSum))
                 {
                     ctx.curChain.emplace_back(ctx.metas[st.mi].p, st.ownTurn);
@@ -686,6 +756,7 @@ namespace Coordinator
             StaticApproachCache * staticApproaches{nullptr};
             std::uint64_t visMask{0};
             std::unordered_map<DumasKey, std::vector<FerryDomState>, DumasKeyHash> domTable;
+            ProdInternal::SlotAssignmentScratch slotScratch;
         };
 
         bool lookupStaticFerryApproach(
@@ -739,7 +810,7 @@ namespace Coordinator
             return av > ctx.ferryBaseVal[pi] ? (av - ctx.ferryBaseVal[pi]) : 0;
         }
 
-        MilliFunds ferryTailUpperBound(const FerryChainCtx & ctx, std::int32_t nextT)
+        MilliFunds ferryTailUpperBound(FerryChainCtx & ctx, std::int32_t nextT, MilliFunds pruneAtOrBelow)
         {
             const std::int32_t firstNext = nextT + (ctx.anyFerrySingleTurn ? 0 : ctx.minFStep);
             if (firstNext >= ctx.horizon)
@@ -754,8 +825,8 @@ namespace Coordinator
             {
                 return 0;
             }
-            std::vector<std::size_t> active;
-            active.reserve(ctx.reachProps.size());
+            auto & active = ctx.slotScratch.active;
+            active.clear();
             for (std::size_t ri = 0; ri < ctx.reachProps.size(); ++ri)
             {
                 if (ctx.fVis[ri] == 0 && ferryGainAt(ctx, ctx.reachProps[ri], firstNext) > 0)
@@ -763,7 +834,8 @@ namespace Coordinator
             }
             return solveTopSlotAssignmentBound(
                 rCount, firstNext, ctx.minFStep, active,
-                [&](std::size_t pi, std::int32_t t) { return ferryGainAt(ctx, pi, t); });
+                [&](std::size_t pi, std::int32_t t) { return ferryGainAt(ctx, pi, t); },
+                ctx.slotScratch, pruneAtOrBelow);
         }
 
         bool updateFerryDumasDominance(FerryChainCtx & ctx, std::size_t curPi, std::int32_t curT,
@@ -957,10 +1029,21 @@ namespace Coordinator
                 ctx.fVis[st.ri] = 1;
                 if (st.ri < DUMAS_MASK_BITS)
                     ctx.visMask |= (std::uint64_t{1} << st.ri);
-                const bool chainCanContinue = !ctx.required.empty() ||
-                    (ctx.visitAlternatives
-                        ? (ctx.minRequiredGain <= 0 || nextG + ferryTailUpperBound(ctx, st.freeT) >= ctx.minRequiredGain)
-                        : (nextG + ferryTailUpperBound(ctx, st.freeT) > ctx.bestFerryGain));
+                bool chainCanContinue = !ctx.required.empty();
+                if (!chainCanContinue)
+                {
+                    if (ctx.visitAlternatives)
+                    {
+                        if (ctx.minRequiredGain <= 0)
+                            chainCanContinue = true;
+                        else
+                            chainCanContinue = nextG + ferryTailUpperBound(ctx, st.freeT, ctx.minRequiredGain - nextG - 1) >= ctx.minRequiredGain;
+                    }
+                    else
+                    {
+                        chainCanContinue = nextG + ferryTailUpperBound(ctx, st.freeT, ctx.bestFerryGain - nextG) > ctx.bestFerryGain;
+                    }
+                }
                 if (chainCanContinue)
                 {
                     const auto & property = ctx.input.properties[st.pi];
@@ -1423,7 +1506,17 @@ namespace Coordinator
                 }
                 fCtx.minFStep = fCtx.anyFerrySingleTurn ? 1 : capTurns;
                 fCtx.fVis.assign(fCtx.reachProps.size(), 0);
-                const MilliFunds tailUb = ferryTailUpperBound(fCtx, startFreeT);
+                MilliFunds startPruneAtOrBelow = -1;
+                if (required.empty())
+                {
+                    if (emitAlternatives)
+                        startPruneAtOrBelow = minReqGain > 0 ? (minReqGain - startGain - 1) : -1;
+                    else
+                        startPruneAtOrBelow = std::max(
+                            chainBestGain - startGain,
+                            minReqGain > 0 ? (minReqGain - startGain - 1) : static_cast<MilliFunds>(-1));
+                }
+                const MilliFunds tailUb = ferryTailUpperBound(fCtx, startFreeT, startPruneAtOrBelow);
                 const bool startCanChain = !required.empty() ||
                     (emitAlternatives
                         ? (minReqGain <= 0 || startGain + tailUb >= minReqGain)
@@ -3200,15 +3293,13 @@ namespace Coordinator
                 std::vector<std::pair<int, std::int32_t>> curChain;
                 std::vector<std::pair<int, std::int32_t>> bestChain;
                 std::int32_t bestTurnSum = std::numeric_limits<std::int32_t>::max();
-                std::vector<MilliFunds> topAtFirst;
-                topAtFirst.reserve(mCnt);
                 const std::int32_t minStepTurns = anySingleTurnProp ? 1 : capTurns;
                 std::vector<std::vector<StepCand>> stepsByDepth(
                     static_cast<std::size_t>(std::max<std::int32_t>(1, horizon)) + 2);
                 WalkChainCtx walkCtx{
                     *this, m_input, siteIdx, moveTmpl, horizon, capTurns, minStepTurns,
                     anySingleTurnProp, metas, visited, curChain, bestChain, stepsByDepth,
-                    topAtFirst, totalGain, bestTurnSum};
+                    totalGain, bestTurnSum};
                 searchWalkChain(walkCtx, -1, startTurn, 0, 0, 0);
                 for (const auto & [p, ownT] : bestChain)
                     claims[static_cast<std::size_t>(p)] = ownT;

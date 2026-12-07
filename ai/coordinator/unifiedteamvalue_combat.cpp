@@ -1300,15 +1300,34 @@ namespace Coordinator
             return;
         cache.baseDmgRange1.assign(m_unitCount * m_unitCount, UNCACHED_BASE_DAMAGE);
         cache.baseDmgMinRange.assign(m_unitCount * m_unitCount, UNCACHED_BASE_DAMAGE);
+        const auto unitHasLiveHandle = [&](std::size_t ki) -> bool {
+            const auto & p = m_local.units[ki];
+            return p.present ||
+                (p.carrierKnowledgeIndex != KnownUnit::NO_CARRIER &&
+                 (p.engineUnitId != NO_UNIT || p.realHp > 0.0));
+        };
+        const auto unitOwnerId = [&](std::size_t ki) -> std::int32_t {
+            return ki < m_knowledge.units().size() ? m_knowledge.units()[ki].ownerId : NO_OWNER;
+        };
         for (std::size_t a = 0; a < m_unitCount; ++a)
         {
-            if (!m_local.units[a].present)
+            if (!unitHasLiveHandle(a))
                 continue;
+            const auto & pa = m_local.units[a];
+            const std::int32_t oa = unitOwnerId(a);
             const int minR = cache.unitRanges[a].first;
             for (std::size_t b = 0; b < m_unitCount; ++b)
             {
-                if (!m_local.units[b].present || m_local.units[a].enemy == m_local.units[b].enemy)
+                if (a == b || !unitHasLiveHandle(b))
                     continue;
+                const auto & pb = m_local.units[b];
+                if (pa.enemy == pb.enemy)
+                {
+                    // Include 3+ player FFA rival enemy pairs queried by transport guard checks.
+                    const std::int32_t ob = unitOwnerId(b);
+                    if (!pa.enemy || oa == NO_OWNER || ob == NO_OWNER || oa == ob)
+                        continue;
+                }
                 const std::size_t flat = a * m_unitCount + b;
                 const double d1 = maxWeaponBaseDamageUncached(static_cast<int>(a), static_cast<int>(b), 1);
                 cache.baseDmgRange1[flat] = d1;

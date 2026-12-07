@@ -2051,8 +2051,12 @@ namespace Coordinator
         ReplyPassEvaluation & econOut,
         bool * usedWorkerOut) const
     {
-        const bool openSiteClean = !evaluator.hasOpenSiteMemoCollision(res);
-        const bool workSafe = openSiteClean && work >= res.workUsed + replayTariff &&
+        const std::int64_t collidingOpenSiteWork = evaluator.openSiteMemoCollisionWork(res);
+        const bool hasCollision = collidingOpenSiteWork > 0 || evaluator.hasOpenSiteMemoCollision(res);
+        const std::int64_t adjustedWorkerWork =
+            res.workUsed >= collidingOpenSiteWork ? (res.workUsed - collidingOpenSiteWork) : -1;
+        const bool workSafe = adjustedWorkerWork >= 0 &&
+                              work >= adjustedWorkerWork + replayTariff &&
                               batchStartWork - res.workUsed >= replayTariff;
         if (workSafe)
         {
@@ -2062,9 +2066,11 @@ namespace Coordinator
             int exactPruned = 0;
             if (evaluator.replayWorkerResultAgainstFloor(
                     res, currentFloor, batchFloor, exactScore, exactWork, exactEvals, exactPruned) &&
-                (!res.openSiteMemoDelta || exactEvals == res.evalsUsed))
+                (!res.openSiteMemoDelta || exactEvals == res.evalsUsed) &&
+                (!hasCollision || exactWork >= collidingOpenSiteWork))
             {
-                evaluator.commitWorkerMetrics(exactWork, exactEvals, exactPruned);
+                const std::int64_t committedWork = hasCollision ? (exactWork - collidingOpenSiteWork) : exactWork;
+                evaluator.commitWorkerMetrics(committedWork, exactEvals, exactPruned);
                 evaluator.mergeWorkerOpenSiteMemoDelta(res);
                 if (exactScore.valid)
                 {

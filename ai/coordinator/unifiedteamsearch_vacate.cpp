@@ -503,7 +503,6 @@ namespace Coordinator
             int choice;
             std::size_t destinationId;
             int protectedOccSlot{NO_REPLY_PASS_ACTOR};
-            bool isEnemyHqCap{false};
         };
 
         struct CoupledComponentLocks
@@ -553,7 +552,7 @@ namespace Coordinator
                                 protectedOcc = occ;
                             }
                         }
-                        options.push_back({choice, it->second, protectedOcc, hqCap});
+                        options.push_back({choice, it->second, protectedOcc});
                     }
                 }
                 claimedDestinations.resize(destinationIds.size());
@@ -1238,7 +1237,7 @@ namespace Coordinator
             for (const TilePoint tile : scratch.claimedTiles)
             {
                 if (!onSearchGrid(tile))
-                    return false;
+                    continue;
                 const std::size_t cell = gridCell(tile);
                 if (dispCellStamp[cell] == dispOccupancyGen)
                 {

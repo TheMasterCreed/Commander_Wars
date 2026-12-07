@@ -5,7 +5,9 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <tuple>
@@ -3505,10 +3507,60 @@ namespace Coordinator
         return computeSideForwardCombat(eval, state, f1Res, vacateKills, applyStockCommitments, false);
     }
 
+    namespace
+    {
+        struct BatchOpenSiteSlot
+        {
+            bool ready{false};
+            bool exhausted{false};
+            MilliFunds value{0};
+            std::int64_t workUsed{0};
+        };
+    } // namespace
+
+    struct UnifiedTeamEvaluator::FastCache::BatchOpenSiteDedup
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool active{false};
+        std::unordered_map<FastCache::OpenSiteCacheKey, std::shared_ptr<BatchOpenSiteSlot>,
+                           FastCache::OpenSiteCacheKeyHash> entries;
+    };
+
     struct UnifiedTeamEvaluator::OpenSiteMemoDelta
     {
-        std::vector<std::pair<FastCache::OpenSiteCacheKey, MilliFunds>> entries;
+        struct Entry
+        {
+            FastCache::OpenSiteCacheKey key;
+            MilliFunds value{0};
+            std::int64_t workUsed{0};
+        };
+        std::vector<Entry> entries;
     };
+
+    void UnifiedTeamEvaluator::setBatchOpenSiteDedup(FastCache * fast, bool active)
+    {
+        if (fast == nullptr)
+            return;
+        if (active)
+        {
+            if (!fast->batchOpenSiteDedup)
+                fast->batchOpenSiteDedup = std::make_shared<FastCache::BatchOpenSiteDedup>();
+            const std::lock_guard<std::mutex> lock(fast->batchOpenSiteDedup->mutex);
+            fast->batchOpenSiteDedup->entries.clear();
+            fast->batchOpenSiteDedup->active = true;
+            return;
+        }
+        if (fast->batchOpenSiteDedup)
+        {
+            {
+                const std::lock_guard<std::mutex> lock(fast->batchOpenSiteDedup->mutex);
+                fast->batchOpenSiteDedup->active = false;
+                fast->batchOpenSiteDedup->entries.clear();
+            }
+            fast->batchOpenSiteDedup->cv.notify_all();
+        }
+    }
 
     std::shared_ptr<UnifiedTeamEvaluator::OpenSiteMemoDelta> UnifiedTeamEvaluator::extractWorkerOpenSiteDelta(
         FastCache * fast)
@@ -3518,7 +3570,12 @@ namespace Coordinator
         auto delta = std::make_shared<OpenSiteMemoDelta>();
         delta->entries.reserve(fast->openSiteValueCache.size());
         for (const auto & [k, v] : fast->openSiteValueCache)
-            delta->entries.emplace_back(k, v);
+        {
+            std::int64_t workUsed = 0;
+            if (const auto wit = fast->openSiteWorkUsed.find(k); wit != fast->openSiteWorkUsed.end())
+                workUsed = wit->second;
+            delta->entries.push_back({k, v, workUsed});
+        }
         return delta;
     }
 
@@ -3526,21 +3583,33 @@ namespace Coordinator
     {
         if (dst == nullptr || delta == nullptr)
             return false;
-        for (const auto & [k, _v] : delta->entries)
+        for (const auto & entry : delta->entries)
         {
-            (void)_v;
-            if (dst->openSiteValueCache.contains(k))
+            if (dst->openSiteValueCache.contains(entry.key))
                 return true;
         }
         return false;
+    }
+
+    std::int64_t UnifiedTeamEvaluator::openSiteMemoCollisionWork(const FastCache * dst, const OpenSiteMemoDelta * delta)
+    {
+        if (dst == nullptr || delta == nullptr)
+            return 0;
+        std::int64_t total = 0;
+        for (const auto & entry : delta->entries)
+        {
+            if (dst->openSiteValueCache.contains(entry.key))
+                total += entry.workUsed;
+        }
+        return total;
     }
 
     void UnifiedTeamEvaluator::mergeOpenSiteMemoDelta(FastCache * dst, const OpenSiteMemoDelta * delta)
     {
         if (dst == nullptr || delta == nullptr)
             return;
-        for (const auto & [k, v] : delta->entries)
-            dst->openSiteValueCache.try_emplace(k, v);
+        for (const auto & entry : delta->entries)
+            dst->openSiteValueCache.try_emplace(entry.key, entry.value);
     }
 
     std::optional<MilliFunds> UnifiedTeamEvaluator::computeSideOpenSiteValue(
@@ -3648,7 +3717,106 @@ namespace Coordinator
             if (const auto it = m_fast->openSiteValueCache.find(key); it != m_fast->openSiteValueCache.end())
                 return it->second;
         }
+        // Single-flight dedup identical chunk misses across workers while preserving exact per-worker work attribution.
+        if (m_isWorkerClone && m_masterOwner != nullptr && m_masterOwner->m_fast &&
+            m_masterOwner->m_fast->batchOpenSiteDedup)
+        {
+            auto dedup = m_masterOwner->m_fast->batchOpenSiteDedup;
+            std::shared_ptr<BatchOpenSiteSlot> slot;
+            bool isOwner = false;
+            {
+                std::unique_lock<std::mutex> lock(dedup->mutex);
+                if (dedup->active)
+                {
+                    auto & entry = dedup->entries[key];
+                    if (!entry)
+                    {
+                        entry = std::make_shared<BatchOpenSiteSlot>();
+                        slot = entry;
+                        isOwner = true;
+                    }
+                    else
+                    {
+                        slot = entry;
+                        dedup->cv.wait(lock, [&] { return slot->ready || !dedup->active; });
+                    }
+                }
+            }
+            if (slot && isOwner)
+            {
+                const std::int64_t workBefore = m_work;
+                std::int64_t localWork = workBefore;
+                bool exhausted = true;
+                MilliFunds value = 0;
+                struct SlotPublishGuard
+                {
+                    FastCache::BatchOpenSiteDedup & d;
+                    BatchOpenSiteSlot & s;
+                    bool published{false};
+                    ~SlotPublishGuard()
+                    {
+                        if (!published)
+                        {
+                            {
+                                const std::lock_guard<std::mutex> lock(d.mutex);
+                                s.exhausted = true;
+                                s.ready = true;
+                            }
+                            d.cv.notify_all();
+                        }
+                    }
+                } guard{*dedup, *slot};
+                UnifiedProductionModel isolatedProd = m_productionModel->cloneForParallelWorker(true);
+                value = forEnemy
+                    ? isolatedProd.enemyMarginalOpenSitesValue(openOwnSites, spendable, &localWork, &exhausted)
+                    : isolatedProd.marginalOpenSitesValue(openOwnSites, spendable, {}, &localWork, &exhausted);
+                const std::int64_t spent = std::max<std::int64_t>(0, workBefore - localWork);
+                {
+                    const std::lock_guard<std::mutex> lock(dedup->mutex);
+                    slot->value = value;
+                    slot->workUsed = spent;
+                    slot->exhausted = exhausted;
+                    slot->ready = true;
+                    guard.published = true;
+                }
+                dedup->cv.notify_all();
+                m_work = localWork;
+                if (exhausted)
+                    return std::nullopt;
+                if (m_fast != nullptr)
+                {
+                    m_fast->openSiteWorkUsed.emplace(key, spent);
+                    m_fast->openSiteValueCache.emplace(std::move(key), value);
+                }
+                return value;
+            }
+            if (slot)
+            {
+                bool ready = false;
+                bool exhausted = true;
+                MilliFunds value = 0;
+                std::int64_t spent = 0;
+                {
+                    const std::lock_guard<std::mutex> lock(dedup->mutex);
+                    ready = slot->ready;
+                    exhausted = slot->exhausted;
+                    value = slot->value;
+                    spent = slot->workUsed;
+                }
+                if (ready && !exhausted && spent < m_work)
+                {
+                    m_work -= spent;
+                    if (m_fast != nullptr)
+                    {
+                        m_fast->openSiteWorkUsed.emplace(key, spent);
+                        m_fast->openSiteValueCache.emplace(std::move(key), value);
+                    }
+                    return value;
+                }
+            }
+        }
         // Solve misses on an isolated parallel clone so 1T, 4T, and 8T spend identical work on every uncached key.
+        const std::int64_t workBefore = m_work;
         UnifiedProductionModel isolatedProd = m_productionModel->cloneForParallelWorker(true);
         bool exhausted = false;
         const MilliFunds value = forEnemy
@@ -3656,8 +3824,13 @@ namespace Coordinator
             : isolatedProd.marginalOpenSitesValue(openOwnSites, spendable, {}, &m_work, &exhausted);
         if (exhausted)
             return std::nullopt;
+        const std::int64_t spent = std::max<std::int64_t>(0, workBefore - m_work);
         if (m_fast != nullptr)
+        {
+            if (m_isWorkerClone)
+                m_fast->openSiteWorkUsed.emplace(key, spent);
             m_fast->openSiteValueCache.emplace(std::move(key), value);
+        }
         return value;
     }
 

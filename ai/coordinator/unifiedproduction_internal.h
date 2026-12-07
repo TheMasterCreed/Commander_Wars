@@ -713,7 +713,27 @@ namespace Coordinator
         bool canDefenderCounter(std::int32_t fireDist, std::int32_t defMinR, std::int32_t defMaxR,
                                 bool defCanCounterRanged) noexcept;
 
+        struct SlotAssignmentScratch
+        {
+            std::vector<std::size_t> active;
+            std::vector<std::size_t> cols;
+            std::vector<std::pair<MilliFunds, std::size_t>> ranked;
+            std::vector<MilliFunds> weights;
+            std::vector<MilliFunds> fastTop;
+            std::vector<std::uint32_t> colStamp;
+            std::uint32_t colGen{0};
+            std::vector<MilliFunds> u;
+            std::vector<MilliFunds> v;
+            std::vector<std::size_t> p;
+            std::vector<std::size_t> way;
+            std::vector<MilliFunds> minv;
+            std::vector<std::uint8_t> used;
+        };
+
         // Exact max-weight assignment of rowCount time slots to colCount distinct properties.
+        MilliFunds exactSlotAssignmentUpperBound(std::size_t rowCount, std::size_t colCount,
+                                                 std::span<const MilliFunds> rowMajorWeights,
+                                                 SlotAssignmentScratch & scratch);
         MilliFunds exactSlotAssignmentUpperBound(std::size_t rowCount, std::size_t colCount,
                                                  std::span<const MilliFunds> rowMajorWeights);
 

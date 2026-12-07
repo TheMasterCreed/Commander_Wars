@@ -409,6 +409,7 @@ namespace Coordinator
         void commitLastEvalTransportTargets();
         void mergeWorkerMemoDeltas(const WorkerEvalResult & res);
         bool hasOpenSiteMemoCollision(const WorkerEvalResult & res) const;
+        std::int64_t openSiteMemoCollisionWork(const WorkerEvalResult & res) const;
         void mergeWorkerOpenSiteMemoDelta(const WorkerEvalResult & res);
         void setBatchFrozen(bool frozen) const;
         void prewarmSeedOpenSiteValues(std::span<const std::vector<int>> seedTeams, int maxThreads);
@@ -1349,7 +1350,10 @@ namespace Coordinator
                     return hashCombine(h, static_cast<std::size_t>(k.forEnemy ? 1U : 0U));
                 }
             };
+            struct BatchOpenSiteDedup;
             std::unordered_map<OpenSiteCacheKey, MilliFunds, OpenSiteCacheKeyHash> openSiteValueCache;
+            std::unordered_map<OpenSiteCacheKey, std::int64_t, OpenSiteCacheKeyHash> openSiteWorkUsed;
+            std::shared_ptr<BatchOpenSiteDedup> batchOpenSiteDedup;
             std::shared_ptr<PathCacheDelta> workerPathDelta;
             PostReplyBoardState postReplyState;
             PostReplyBoardState evalStateScratch;
@@ -1434,7 +1438,9 @@ namespace Coordinator
         static void mergeForwardMemoDelta(ForwardCombatMemoState * dst, const ForwardCombatMemoState * delta);
         static std::shared_ptr<OpenSiteMemoDelta> extractWorkerOpenSiteDelta(FastCache * fast);
         static bool hasOpenSiteMemoCollision(const FastCache * dst, const OpenSiteMemoDelta * delta);
+        static std::int64_t openSiteMemoCollisionWork(const FastCache * dst, const OpenSiteMemoDelta * delta);
         static void mergeOpenSiteMemoDelta(FastCache * dst, const OpenSiteMemoDelta * delta);
+        static void setBatchOpenSiteDedup(FastCache * fast, bool active);
         static void resetWorkerPathDelta(std::shared_ptr<PathCacheDelta> & slot);
         static std::shared_ptr<PathCacheDelta> extractWorkerPathDelta(std::shared_ptr<PathCacheDelta> & slot);
         void mergePathCacheDelta(const PathCacheDelta * delta);

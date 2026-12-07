@@ -1197,6 +1197,9 @@ namespace Coordinator
                 return (pi < base.claims.size() && base.claims[pi] > 0) ? base.claims[pi] : horizon;
             };
             MilliFunds bestChain = 0;
+            ProdInternal::SlotAssignmentScratch slotScratch;
+            std::vector<std::size_t> reach;
+            reach.reserve(propCount);
             for (const auto & leg : legs[key])
             {
                 const std::size_t prop = static_cast<std::size_t>(leg.propIdx);
@@ -1220,7 +1223,7 @@ namespace Coordinator
                     const auto & p2p = fast.sc->propToPropByGrid[static_cast<std::size_t>(tmpl.gridId)];
                     const std::int32_t free0 = pr0.singleTurnStepActivate ? (optArr + 1) : own0;
                     bool anySingle = false;
-                    std::vector<std::size_t> reach;
+                    reach.clear();
                     for (std::size_t pi = 0; pi < propCount; ++pi)
                     {
                         if (pi == prop || input.properties[pi].blocked)
@@ -1242,89 +1245,135 @@ namespace Coordinator
                         {
                             const std::size_t rCount = static_cast<std::size_t>(
                                 (horizon - 1 - free0) / minStep + (anySingle ? 1 : 0));
-                            std::vector<std::size_t> active;
-                            active.reserve(reach.size());
+                            auto & active = slotScratch.active;
+                            auto & fastTop = slotScratch.fastTop;
+                            active.clear();
+                            fastTop.clear();
                             for (const std::size_t pi : reach)
                             {
                                 if (firstNext >= origClaimAt(pi))
                                     continue;
-                                if (Access::propertyStreamValue(mdl, input.properties[pi], firstNext) > baseValAt(pi))
+                                const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], firstNext);
+                                const MilliFunds bv = baseValAt(pi);
+                                if (av > bv)
+                                {
                                     active.push_back(pi);
+                                    fastTop.push_back(av - bv);
+                                }
                             }
                             if (rCount == 1 || active.size() == 1)
                             {
-                                for (const std::size_t pi : active)
-                                {
-                                    const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], firstNext);
-                                    const MilliFunds bv = baseValAt(pi);
-                                    if (av > bv)
-                                        tail = std::max(tail, av - bv);
-                                }
+                                for (const MilliFunds g : fastTop)
+                                    tail = std::max(tail, g);
                             }
                             else if (!active.empty())
                             {
-                                std::vector<std::size_t> cols;
-                                if (active.size() <= rCount * rCount)
+                                const MilliFunds needTail = bestChain - g0;
+                                bool canBeatBest = true;
+                                if (needTail >= 0)
                                 {
-                                    cols = active;
-                                }
-                                else
-                                {
-                                    std::vector<std::pair<MilliFunds, std::size_t>> ranked;
-                                    ranked.reserve(active.size());
-                                    cols.reserve(rCount * rCount);
-                                    for (std::size_t k = 0; k < rCount; ++k)
+                                    const std::size_t takeFast = std::min(rCount, fastTop.size());
+                                    if (fastTop.size() > takeFast)
                                     {
-                                        const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * minStep;
-                                        if (tk >= horizon)
-                                            break;
-                                        ranked.clear();
-                                        for (const std::size_t pi : active)
-                                        {
-                                            if (tk >= origClaimAt(pi))
-                                                continue;
-                                            const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], tk);
-                                            const MilliFunds bv = baseValAt(pi);
-                                            if (av > bv)
-                                                ranked.emplace_back(av - bv, pi);
-                                        }
-                                        if (ranked.empty())
-                                            break;
-                                        const std::size_t take = std::min(rCount, ranked.size());
-                                        if (ranked.size() > take)
-                                        {
-                                            std::nth_element(ranked.begin(),
-                                                             ranked.begin() + static_cast<std::ptrdiff_t>(take),
-                                                             ranked.end(), [](const auto & a, const auto & b) {
-                                                                 return a.first > b.first;
-                                                             });
-                                        }
-                                        for (std::size_t i = 0; i < take; ++i)
-                                            cols.push_back(ranked[i].second);
+                                        std::nth_element(fastTop.begin(),
+                                                         fastTop.begin() + static_cast<std::ptrdiff_t>(takeFast),
+                                                         fastTop.end(), std::greater<MilliFunds>{});
                                     }
-                                    std::ranges::sort(cols);
-                                    cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+                                    __int128 fastSum = 0;
+                                    for (std::size_t i = 0; i < takeFast; ++i)
+                                        fastSum += fastTop[i];
+                                    if (fastSum <= needTail)
+                                        canBeatBest = false;
                                 }
-                                if (!cols.empty())
+                                if (canBeatBest)
                                 {
-                                    std::vector<MilliFunds> weights(rCount * cols.size(), 0);
-                                    for (std::size_t k = 0; k < rCount; ++k)
+                                    auto & cols = slotScratch.cols;
+                                    cols.clear();
+                                    if (active.size() <= rCount)
                                     {
-                                        const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * minStep;
-                                        if (tk >= horizon)
-                                            break;
-                                        for (std::size_t c = 0; c < cols.size(); ++c)
-                                        {
-                                            const std::size_t pi = cols[c];
-                                            if (tk >= origClaimAt(pi))
-                                                continue;
-                                            const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], tk);
-                                            const MilliFunds bv = baseValAt(pi);
-                                            if (av > bv)
-                                                weights[k * cols.size() + c] = av - bv;
-                                        }
+                                        cols.assign(active.begin(), active.end());
                                     }
-                                    tail = ProdInternal::exactSlotAssignmentUpperBound(rCount, cols.size(), weights);
+                                    else
+                                    {
+                                        auto & ranked = slotScratch.ranked;
+                                        if (slotScratch.colStamp.size() < propCount)
+                                            slotScratch.colStamp.resize(propCount, 0);
+                                        ++slotScratch.colGen;
+                                        if (slotScratch.colGen == 0)
+                                        {
+                                            std::fill(slotScratch.colStamp.begin(), slotScratch.colStamp.end(), 0);
+                                            slotScratch.colGen = 1;
+                                        }
+                                        const std::uint32_t gen = slotScratch.colGen;
+                                        __int128 rowMaxSum = 0;
+                                        for (std::size_t k = 0; k < rCount; ++k)
+                                        {
+                                            const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * minStep;
+                                            if (tk >= horizon)
+                                                break;
+                                            ranked.clear();
+                                            MilliFunds rowBest = 0;
+                                            for (const std::size_t pi : active)
+                                            {
+                                                if (tk >= origClaimAt(pi))
+                                                    continue;
+                                                const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], tk);
+                                                const MilliFunds bv = baseValAt(pi);
+                                                if (av > bv)
+                                                {
+                                                    const MilliFunds g = av - bv;
+                                                    rowBest = std::max(rowBest, g);
+                                                    ranked.emplace_back(g, pi);
+                                                }
+                                            }
+                                            if (ranked.empty())
+                                                break;
+                                            rowMaxSum += rowBest;
+                                            const std::size_t take = std::min(rCount, ranked.size());
+                                            if (ranked.size() > take)
+                                            {
+                                                std::nth_element(ranked.begin(),
+                                                                 ranked.begin() + static_cast<std::ptrdiff_t>(take),
+                                                                 ranked.end(), [](const auto & a, const auto & b) {
+                                                                     return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
+                                                                 });
+                                            }
+                                            for (std::size_t i = 0; i < take; ++i)
+                                            {
+                                                const std::size_t pi = ranked[i].second;
+                                                if (slotScratch.colStamp[pi] != gen)
+                                                {
+                                                    slotScratch.colStamp[pi] = gen;
+                                                    cols.push_back(pi);
+                                                }
+                                            }
+                                        }
+                                        if (needTail >= 0 && rowMaxSum <= needTail)
+                                            cols.clear();
+                                    }
+                                    if (!cols.empty())
+                                    {
+                                        auto & weights = slotScratch.weights;
+                                        weights.assign(rCount * cols.size(), 0);
+                                        for (std::size_t k = 0; k < rCount; ++k)
+                                        {
+                                            const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * minStep;
+                                            if (tk >= horizon)
+                                                break;
+                                            for (std::size_t c = 0; c < cols.size(); ++c)
+                                            {
+                                                const std::size_t pi = cols[c];
+                                                if (tk >= origClaimAt(pi))
+                                                    continue;
+                                                const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], tk);
+                                                const MilliFunds bv = baseValAt(pi);
+                                                if (av > bv)
+                                                    weights[k * cols.size() + c] = av - bv;
+                                            }
+                                        }
+                                        tail = ProdInternal::exactSlotAssignmentUpperBound(
+                                            rCount, cols.size(), weights, slotScratch);
+                                    }
                                 }
                             }
                         }
