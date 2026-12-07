@@ -8,7 +8,7 @@ void JsThis::setupJsThis(QObject * me)
 {
     if (me != nullptr)
     {
-        m_jsThis = Interpreter::getInstance()->newQJsObject(me, this);
+        m_jsThis = Interpreter::getInstance()->registerOwnedJsObject(me, this);
     }
     else
     {
@@ -18,8 +18,18 @@ void JsThis::setupJsThis(QObject * me)
 
 JsThis::~JsThis()
 {
-    if (Interpreter::exists())
+    if (m_ownedObjectIndex != INVALID_OWNED_OBJECT_INDEX && Interpreter::exists())
     {
-        Interpreter::getInstance()->deleteQJsObject(this);
+        Interpreter::getInstance()->unregisterOwnedJsObject(this);
     }
+}
+
+std::size_t JsThis::ownedObjectIndex() const
+{
+    return m_ownedObjectIndex;
+}
+
+void JsThis::setOwnedObjectIndex(std::size_t index)
+{
+    m_ownedObjectIndex = index;
 }

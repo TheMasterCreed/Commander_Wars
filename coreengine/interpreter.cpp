@@ -49,11 +49,14 @@ bool Interpreter::reloadInterpreter(const QString runtime)
 {
     Q_ASSERT(m_pInstance->thread() == QThread::currentThread());
     CONSOLE_PRINT_MODULE("Reloading interpreter", GameConsole::eDEBUG, GameConsole::eJavaScript);
+    // Destroy tracked temporaries before snapshotting so dead JsThis objects unregister first.
+    m_pInstance->m_jsObjects.clear();
     auto reloadObjects = m_pInstance->m_ownedObjects;
     auto* pParent = m_pInstance->parent();
     m_pInstance.reset();
     m_pInstance = MemoryManagement::create<Interpreter>(pParent);
     m_pInstance->init();
+    m_pInstance->m_ownedObjects.reserve(reloadObjects.size());
     for (auto & obj : reloadObjects)
     {
         JsThis::setupJsThis(obj.pObject, obj.pThis);
@@ -77,6 +80,8 @@ bool Interpreter::reloadInterpreter(const QString runtime)
 
 Interpreter::~Interpreter()
 {
+    // Reset owned indices before clearing tracked objects so surviving JsThis instances cannot keep stale indices.
+    resetOwnedObjects();
     m_jsObjects.clear();
     // free memory
     collectGarbage();
@@ -84,8 +89,60 @@ Interpreter::~Interpreter()
 
 void Interpreter::release()
 {
-    m_pInstance->m_jsObjects.clear();
-    m_pInstance.reset();
+    if (m_pInstance != nullptr)
+    {
+        m_pInstance->m_jsObjects.clear();
+        m_pInstance.reset();
+    }
+}
+
+QJSValue Interpreter::registerOwnedJsObject(QObject* pObject, JsThis* pThis)
+{
+    const std::size_t existingIdx = pThis->ownedObjectIndex();
+    if (existingIdx != JsThis::INVALID_OWNED_OBJECT_INDEX)
+    {
+        if (existingIdx < m_ownedObjects.size() && m_ownedObjects[existingIdx].pThis == pThis)
+        {
+            m_ownedObjects[existingIdx].pObject = pObject;
+            return newQObject(pObject);
+        }
+        CONSOLE_PRINT("JsThis double-registration index mismatch", GameConsole::eERROR);
+    }
+    pThis->setOwnedObjectIndex(m_ownedObjects.size());
+    m_ownedObjects.push_back({pObject, pThis});
+    return newQObject(pObject);
+}
+
+void Interpreter::unregisterOwnedJsObject(JsThis* pThis)
+{
+    const std::size_t idx = pThis->ownedObjectIndex();
+    if (idx == JsThis::INVALID_OWNED_OBJECT_INDEX)
+    {
+        return;
+    }
+    if (idx >= m_ownedObjects.size() || m_ownedObjects[idx].pThis != pThis)
+    {
+        CONSOLE_PRINT("JsThis unregister index mismatch", GameConsole::eERROR);
+        pThis->setOwnedObjectIndex(JsThis::INVALID_OWNED_OBJECT_INDEX);
+        return;
+    }
+    const std::size_t lastIdx = m_ownedObjects.size() - 1;
+    if (idx != lastIdx)
+    {
+        m_ownedObjects[idx] = m_ownedObjects[lastIdx];
+        m_ownedObjects[idx].pThis->setOwnedObjectIndex(idx);
+    }
+    m_ownedObjects.pop_back();
+    pThis->setOwnedObjectIndex(JsThis::INVALID_OWNED_OBJECT_INDEX);
+}
+
+void Interpreter::resetOwnedObjects()
+{
+    for (auto & entry : m_ownedObjects)
+    {
+        entry.pThis->setOwnedObjectIndex(JsThis::INVALID_OWNED_OBJECT_INDEX);
+    }
+    m_ownedObjects.clear();
 }
 
 void Interpreter::init()
@@ -321,11 +378,14 @@ void Interpreter::setGlobal(const QString & var, const QJSValue & obj)
     globalObject().setProperty(var, obj);
 }
 
-void Interpreter::deleteObject(const QString & name)
+void Interpreter::deleteObject(const QString & name, bool collect)
 {
     QString order = "Global[\"" + name + "\"] = null;\nGlobal[\"" + name + "\"] = undefined;";
     doString(order);
-    collectGarbage();
+    if (collect)
+    {
+        collectGarbage();
+    }
 }
 
 void Interpreter::networkGameFinished(qint32 value, QString id)

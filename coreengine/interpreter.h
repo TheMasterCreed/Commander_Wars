@@ -5,7 +5,7 @@
 #include <QQmlEngine>
 #include <QVector>
 #include <QThread>
-#include <list>
+#include <vector>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include "coreengine/jsthis.h"
@@ -137,7 +137,7 @@ public slots:
     {
         return QJSEngine::newQObject(object);
     }
-    void deleteObject(const QString & name);
+    void deleteObject(const QString & name, bool collect = true);
 
     qint32 getGlobalInt(const QString & var);
     bool getGlobalBool(const QString & var);
@@ -177,28 +177,16 @@ public slots:
         }
         return false;
     }
-    QJSValue newQJsObject(QObject* object, JsThis* me)
-    {
-        m_ownedObjects.push_back({object, me});
-        return newQObject(object);
-    }
-    void deleteQJsObject(JsThis* me)
-    {
-        for (auto iter = m_ownedObjects.begin(); iter != m_ownedObjects.end(); ++iter)
-        {
-            if (iter->pThis == me)
-            {
-                m_ownedObjects.erase(iter);
-                break;
-            }
-        }
-    }
 
 private slots:
     void networkGameFinished(qint32 value, QString id);
 private:
     friend class MemoryManagement;
-    explicit Interpreter(QObject* pParent);    
+    friend class JsThis;
+    explicit Interpreter(QObject* pParent);
+    QJSValue registerOwnedJsObject(QObject* pObject, JsThis* pThis);
+    void unregisterOwnedJsObject(JsThis* pThis);
+    void resetOwnedObjects();
     /**
      * @brief init
      */
@@ -223,7 +211,7 @@ private:
     spScriptFunctionSource m_scriptFunctionSource;
     qint32 m_inJsCall{0};
     std::vector<spQObject> m_jsObjects;
-    std::list<JsThisData> m_ownedObjects;
+    std::vector<JsThisData> m_ownedObjects;
     qint32 m_jsCallCount{0};
 };
 
