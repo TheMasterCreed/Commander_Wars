@@ -424,6 +424,8 @@ namespace Coordinator
         std::vector<MilliFunds> enemyFutureCombatCapByTurn;
         bool computeEnemySiteSurpluses{true};
         bool computeOwnSiteSurpluses{true};
+        // Optional per-site mask restricting computeSiteCaptureSurpluses to queried sites (empty = all).
+        std::vector<std::uint8_t> siteSurplusMask;
         bool enemyRolloutPreprojected{false};
         bool disableSearchBounds{false};
         std::int64_t * workLeft{nullptr};
@@ -1057,6 +1059,9 @@ namespace Coordinator
 
         void visitPaidFerryCaptures(int site, int ti, const GreedyTurnOutcome & state,
                                    const ProductionFerryEnumeration & enumerate) const;
+        MilliFunds probePaidFerryFastSoloAndUpperBound(
+            int site, int ti, const GreedyTurnOutcome & state, const ProductionFerryWork * work,
+            std::optional<ProductionFerryBoarding> & soloBoardingOut) const;
         CandidateScore quotePurchase(int site, int ti, int wave, GreedyTurnOutcome & state, bool commit,
                                      const ProductionFerryBoarding * requiredBoarding = nullptr,
                                      const ProductionFerryWork * ferryWork = nullptr, bool allowPaidFerry = true,

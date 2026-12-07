@@ -1170,6 +1170,98 @@ namespace Coordinator
                             b.firstProperty, b.arrivalTurn, b.vacateStop, b.unloadOpening);
         }
 
+        void fillOptimisticPropChainUpperBounds(
+            const UnifiedProductionModel & model,
+            std::size_t startPi,
+            std::int32_t horizon,
+            std::int32_t capTurns,
+            std::span<const double> coverage,
+            std::span<const std::int32_t> origClaims,
+            std::span<const MilliFunds> ferryBaseVal,
+            bool hasP2p,
+            int gridId,
+            std::vector<MilliFunds> & outByArrive)
+        {
+            outByArrive.assign(static_cast<std::size_t>(std::max<std::int32_t>(0, horizon)), 0);
+            if (horizon <= 0)
+                return;
+            const auto & input = Access::input(model);
+            const auto & pr0 = input.properties[startPi];
+            const bool includeHq0 = !Access::isPropHqBlocked(model, startPi, coverage);
+            std::vector<MilliFunds> maxReachGain;
+            bool anySingle = false;
+            std::int32_t minStep = capTurns;
+            if (hasP2p)
+            {
+                const auto & p2p = Access::fast(model).sc->propToPropByGrid[static_cast<std::size_t>(gridId)];
+                std::vector<std::size_t> reach;
+                for (std::size_t pi = 0; pi < ferryBaseVal.size(); ++pi)
+                {
+                    if (pi == startPi)
+                        continue;
+                    const auto & facts = input.properties[pi];
+                    if (facts.blocked || (facts.owner == OwnerSign::Ours && !facts.singleTurnStepActivate))
+                        continue;
+                    if (Access::isPropGuardedUncovered(model, pi, coverage))
+                        continue;
+                    if (p2p[startPi][pi] < std::numeric_limits<std::int32_t>::max())
+                    {
+                        reach.push_back(pi);
+                        if (facts.singleTurnStepActivate)
+                            anySingle = true;
+                    }
+                }
+                if (!reach.empty())
+                {
+                    minStep = anySingle ? 1 : capTurns;
+                    maxReachGain.assign(static_cast<std::size_t>(horizon), 0);
+                    for (const std::size_t pi : reach)
+                    {
+                        const bool includeHq = !Access::isPropHqBlocked(model, pi, coverage);
+                        const std::int32_t limitT = std::min(horizon, origClaims[pi]);
+                        for (std::int32_t tk = 0; tk < limitT; ++tk)
+                        {
+                            const MilliFunds av = rolePropertyStreamValue(model, pi, tk, includeHq);
+                            if (av > ferryBaseVal[pi])
+                                maxReachGain[static_cast<std::size_t>(tk)] =
+                                    std::max(maxReachGain[static_cast<std::size_t>(tk)], av - ferryBaseVal[pi]);
+                        }
+                    }
+                }
+            }
+            for (std::int32_t arriveT = 0; arriveT < horizon; ++arriveT)
+            {
+                const std::int32_t startOwn = pr0.singleTurnStepActivate ? arriveT : (arriveT + capTurns);
+                if (startOwn >= horizon || startOwn >= origClaims[startPi])
+                    continue;
+                const MilliFunds val0 = rolePropertyStreamValue(model, startPi, startOwn, includeHq0);
+                const MilliFunds startGain = val0 > ferryBaseVal[startPi] ? (val0 - ferryBaseVal[startPi]) : 0;
+                if (startGain <= 0 || maxReachGain.empty())
+                {
+                    outByArrive[static_cast<std::size_t>(arriveT)] = startGain;
+                    continue;
+                }
+                const std::int32_t startFree = pr0.singleTurnStepActivate ? (arriveT + 1) : startOwn;
+                const std::int32_t firstNext = startFree + (anySingle ? 0 : minStep);
+                MilliFunds tail = 0;
+                if (firstNext < horizon)
+                {
+                    const std::int32_t remSteps = (horizon - 1 - startFree) / minStep + (anySingle ? 1 : 0);
+                    for (std::int32_t k = 1; k <= remSteps; ++k)
+                    {
+                        const std::int32_t tk = firstNext + (k - 1) * minStep;
+                        if (tk >= horizon)
+                            break;
+                        const MilliFunds maxK = maxReachGain[static_cast<std::size_t>(tk)];
+                        if (maxK <= 0)
+                            break;
+                        tail += maxK;
+                    }
+                }
+                outByArrive[static_cast<std::size_t>(arriveT)] = startGain + tail;
+            }
+        }
+
         MilliFunds optimisticSinglePropChainUpperBound(
             const UnifiedProductionModel & model,
             std::size_t startPi,
@@ -1242,6 +1334,144 @@ namespace Coordinator
             return startGain + tail;
         }
 
+        using ClaimSchedule = std::vector<std::pair<std::size_t, std::int32_t>>;
+
+        struct CompactChainMemoEntry
+        {
+            bool computed{false};
+            MilliFunds bestGain{0};
+            std::int32_t firstReleaseTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
+            std::vector<ProductionFerryCaptureStop> tailCaptures;
+            ClaimSchedule schedule;
+        };
+
+        struct CompactChainResolveCtx
+        {
+            const UnifiedProductionModel & model;
+            const ProductionModelInput & input;
+            const ProductionUnitTemplate & tmpl;
+            std::int32_t spawnTurn{0};
+            std::int32_t horizon{0};
+            std::int32_t capTurns{1};
+            std::span<const double> coverage;
+            const std::vector<std::int32_t> & origClaims;
+            const std::vector<MilliFunds> & ferryBaseVal;
+            bool hasP2p{false};
+            bool lastRiderFast{false};
+            MilliFunds minReqGain{0};
+            const ProductionFerryWork * work{nullptr};
+            std::span<const ProductionFerryBoarding> committed;
+            FerryChainCtx::StaticApproachCache & staticApproaches;
+            std::vector<CompactChainMemoEntry> & memoTable;
+        };
+
+        bool recordCompactMemoChain(
+            CompactChainMemoEntry & memo, MilliFunds minReqGain, std::int32_t horizon,
+            std::span<const ProductionFerryCaptureStop> captures, MilliFunds gain)
+        {
+            if (gain < minReqGain || gain < memo.bestGain)
+                return true;
+            ClaimSchedule schedule;
+            schedule.reserve(captures.size());
+            for (const auto & stop : captures)
+                schedule.emplace_back(stop.property, stop.completionTurn);
+            if (gain == memo.bestGain && !memo.schedule.empty() && !(schedule < memo.schedule))
+                return true;
+            memo.bestGain = gain;
+            memo.firstReleaseTurn = captures.empty() ? horizon : captures.front().releaseTurn;
+            memo.tailCaptures.clear();
+            if (captures.size() > 1)
+                memo.tailCaptures.assign(captures.begin() + 1, captures.end());
+            memo.schedule = std::move(schedule);
+            return true;
+        }
+
+        const CompactChainMemoEntry * resolveCompactFerryChain(
+            CompactChainResolveCtx & ctx, std::size_t startPi, std::int32_t arriveT)
+        {
+            if (ctx.memoTable.empty() || arriveT < 0 || arriveT >= ctx.horizon || startPi >= ctx.ferryBaseVal.size())
+                return nullptr;
+            auto & memo = ctx.memoTable[startPi * static_cast<std::size_t>(ctx.horizon) + static_cast<std::size_t>(arriveT)];
+            if (memo.computed)
+                return &memo;
+            const auto & pr0 = ctx.input.properties[startPi];
+            if (pr0.blocked || (pr0.owner == OwnerSign::Ours && !pr0.singleTurnStepActivate))
+            {
+                memo.computed = true;
+                return &memo;
+            }
+            if (pr0.owner == OwnerSign::Neutral && pr0.enemyCapperTurn < UNIFIED_PROD_UNREACHABLE_TURNS &&
+                (pr0.singleTurnStepActivate ? (pr0.enemyCapperTurn <= arriveT)
+                                            : (pr0.enemyCapperTurn + 1 < arriveT)))
+            {
+                memo.computed = true;
+                return &memo;
+            }
+            const std::int32_t startOwn = pr0.singleTurnStepActivate ? arriveT : (arriveT + ctx.capTurns);
+            const std::int32_t startFreeT = pr0.singleTurnStepActivate ? (arriveT + 1) : startOwn;
+            if (startOwn >= ctx.horizon || startOwn >= ctx.origClaims[startPi])
+            {
+                memo.computed = true;
+                return &memo;
+            }
+            const MilliFunds startVal = rolePropertyStreamValue(
+                ctx.model, startPi, startOwn, !Access::isPropHqBlocked(ctx.model, startPi, ctx.coverage));
+            const MilliFunds startGain = std::max<MilliFunds>(0, startVal - ctx.ferryBaseVal[startPi]);
+            if (startGain <= 0)
+            {
+                memo.computed = true;
+                return &memo;
+            }
+            const ProductionFerryCaptureStop start{startPi, arriveT, startOwn, ctx.horizon, {}};
+            recordCompactMemoChain(memo, ctx.minReqGain, ctx.horizon, std::span(&start, 1), startGain);
+            if (ctx.hasP2p)
+            {
+                const auto & p2p = Access::fast(ctx.model).sc->propToPropByGrid[static_cast<std::size_t>(ctx.tmpl.gridId)];
+                const FerryCaptureVisitor recordCb = [&](std::span<const ProductionFerryCaptureStop> caps, MilliFunds g) {
+                    return recordCompactMemoChain(memo, ctx.minReqGain, ctx.horizon, caps, g);
+                };
+                FerryChainCtx fCtx{
+                    ctx.model, ctx.input, ctx.tmpl, ctx.spawnTurn, ctx.horizon, ctx.capTurns, ctx.coverage,
+                    ctx.origClaims, ctx.ferryBaseVal, p2p, {}, {}, {start}, ctx.capTurns, false, memo.bestGain,
+                    recordCb, false, false, true, ctx.lastRiderFast, ctx.minReqGain, {}, ctx.work, ctx.committed,
+                    {}, &ctx.staticApproaches};
+                for (std::size_t pi = 0; pi < ctx.ferryBaseVal.size(); ++pi)
+                {
+                    if (ctx.work != nullptr && !ctx.work->charge())
+                        return nullptr;
+                    const auto & pf = ctx.input.properties[pi];
+                    if (pi == startPi || pf.blocked || (pf.owner == OwnerSign::Ours && !pf.singleTurnStepActivate) ||
+                        Access::isPropGuardedUncovered(ctx.model, pi, ctx.coverage))
+                    {
+                        continue;
+                    }
+                    if (p2p[startPi][pi] < std::numeric_limits<std::int32_t>::max())
+                    {
+                        fCtx.reachProps.push_back(pi);
+                        if (pf.singleTurnStepActivate)
+                            fCtx.anyFerrySingleTurn = true;
+                    }
+                }
+                fCtx.minFStep = fCtx.anyFerrySingleTurn ? 1 : ctx.capTurns;
+                fCtx.fVis.assign(fCtx.reachProps.size(), 0);
+                const MilliFunds startPruneAtOrBelow = std::max(
+                    memo.bestGain - startGain,
+                    ctx.minReqGain > 0 ? (ctx.minReqGain - startGain - 1) : static_cast<MilliFunds>(-1));
+                const MilliFunds tailUb = ferryTailUpperBound(fCtx, startFreeT, startPruneAtOrBelow);
+                if (ctx.work != nullptr && ctx.work->exhausted)
+                    return nullptr;
+                if (startGain + tailUb > memo.bestGain && (ctx.minReqGain <= 0 || startGain + tailUb >= ctx.minReqGain))
+                {
+                    if (!searchFerryChain(fCtx, startPi, startFreeT, startGain, true, std::nullopt, std::nullopt))
+                        return nullptr;
+                }
+            }
+            if (ctx.work != nullptr && ctx.work->exhausted)
+                return nullptr;
+            memo.computed = true;
+            return &memo;
+        }
+
         void evaluateCapperBoardingLegs(const UnifiedProductionModel & model,
                                         const ProductionUnitTemplate & tmpl, TilePoint capperOrigin,
                                         std::int32_t spawnTurn, std::int32_t horizon, std::int32_t capTurns,
@@ -1275,7 +1505,6 @@ namespace Coordinator
             PaidFerryVacateCache vacateCache;
             FerryChainCtx::StaticApproachCache staticApproaches;
             std::unordered_set<ProductionFerryBoarding, FerryBookingHash> visitedBookings;
-            using ClaimSchedule = std::vector<std::pair<std::size_t, std::int32_t>>;
             std::set<std::pair<MilliFunds, ClaimSchedule>> visitedClaimSchedules;
             std::unordered_set<std::uint64_t> visitedLastRiderStarts;
             std::vector<std::int32_t> bestUnblockedArrive(
@@ -1289,6 +1518,13 @@ namespace Coordinator
                 ClaimSchedule schedule;
             };
             std::map<HullItineraryKey, BestItineraryOffer> bestByItinerary;
+            const bool useCompactChainMemo = compactOffers && !finiteRider && committed.empty() &&
+                requiredBoarding == nullptr && horizon > 0;
+            std::vector<CompactChainMemoEntry> compactChainMemo(
+                useCompactChainMemo ? (ferryBaseVal.size() * static_cast<std::size_t>(horizon)) : 0);
+            CompactChainResolveCtx compactChainCtx{
+                model, input, tmpl, spawnTurn, horizon, capTurns, coverage, origClaims, ferryBaseVal,
+                hasP2p, lastRiderFast, minReqGain, work, committed, staticApproaches, compactChainMemo};
             std::map<std::size_t, std::int32_t> firstCaptureDeadlines;
             const auto firstUsefulCaptureDeadline = [&](std::size_t prop) {
                 const auto lookup = 1 + static_cast<std::int64_t>(std::bit_width(firstCaptureDeadlines.size()));
@@ -1566,15 +1802,23 @@ namespace Coordinator
                 const auto captureBefore = firstUsefulCaptureDeadline(prop);
                 if (completionLowerBound >= captureBefore)
                     continue;
-                if (minReqGain > 0 &&
-                    optimisticSinglePropChainUpperBound(
-                        model, prop, optimisticArrival, horizon, capTurns, coverage, origClaims, ferryBaseVal,
-                        hasP2p, tmpl.gridId) < minReqGain)
+                std::vector<MilliFunds> propChainUbByArrive;
+                const bool needPropChainUb = minReqGain > 0 || soloQuoteFast;
+                if (needPropChainUb)
+                {
+                    fillOptimisticPropChainUpperBounds(
+                        model, prop, horizon, capTurns, coverage, origClaims, ferryBaseVal, hasP2p, tmpl.gridId,
+                        propChainUbByArrive);
+                }
+                const auto lookupPropChainUb = [&](std::int32_t arriveT) noexcept -> MilliFunds {
+                    if (arriveT < 0)
+                        arriveT = 0;
+                    return static_cast<std::size_t>(arriveT) < propChainUbByArrive.size()
+                        ? propChainUbByArrive[static_cast<std::size_t>(arriveT)] : 0;
+                };
+                if (minReqGain > 0 && lookupPropChainUb(optimisticArrival) < minReqGain)
                     continue;
-                if (soloQuoteFast && bestFerryGain > 0 &&
-                    optimisticSinglePropChainUpperBound(
-                        model, prop, optimisticArrival, horizon, capTurns, coverage, origClaims, ferryBaseVal,
-                        hasP2p, tmpl.gridId) <= bestFerryGain)
+                if (soloQuoteFast && bestFerryGain > 0 && lookupPropChainUb(optimisticArrival) <= bestFerryGain)
                     continue;
                 const auto & capperGrid = input.grids[static_cast<std::size_t>(tmpl.gridId)];
                 const auto & vesselGrid = input.grids[static_cast<std::size_t>(vessel.gridId)];
@@ -1700,10 +1944,7 @@ namespace Coordinator
                                     std::min(quoteEnd, requiredBoarding->arrivalTurn + 1);
                                 if (arrivalMin >= arrivalEnd)
                                     return true;
-                                if (soloQuoteFast && bestFerryGain > 0 &&
-                                    optimisticSinglePropChainUpperBound(
-                                        model, prop, firstArrival, horizon, capTurns, coverage, origClaims,
-                                        ferryBaseVal, hasP2p, tmpl.gridId) <= bestFerryGain)
+                                if (soloQuoteFast && bestFerryGain > 0 && lookupPropChainUb(firstArrival) <= bestFerryGain)
                                     return false;
                                 if (lastRiderFast && requiredBoarding == nullptr &&
                                     !paidFerryRouteCanMeetBookings(model, tmpl, landing,
@@ -1738,20 +1979,64 @@ namespace Coordinator
                                     // Earliest feasible unload dominates all later unloads when no committed rider reaches this island.
                                     return false;
                                 }
-                                if (compactFastPath && !capturesOnLanding && requiredBoarding == nullptr)
+                                if (compactFastPath && requiredBoarding == nullptr)
                                 {
+                                    const auto * memo = resolveCompactFerryChain(compactChainCtx, prop, firstArrival);
+                                    if (memo == nullptr)
+                                        return false;
+                                    // Best chain gain is monotonically non-increasing in arrival turn, so later unloads cannot qualify.
+                                    if (memo->bestGain <= 0 || memo->bestGain < minReqGain)
+                                        return false;
+                                    const HullItineraryKey hKey{
+                                        ride.hull, ride.embark.x, ride.embark.y,
+                                        ride.dock.x, ride.dock.y, ride.landing.x, ride.landing.y,
+                                        ride.boardTurn, ride.unloadTurn,
+                                        ride.unloadOpening.x, ride.unloadOpening.y};
+                                    auto & bestIt = bestByItinerary[hKey];
+                                    if (memo->bestGain < bestIt.gain ||
+                                        (memo->bestGain == bestIt.gain && !bestIt.schedule.empty() &&
+                                         !(memo->schedule < bestIt.schedule)))
+                                    {
+                                        return true;
+                                    }
                                     std::vector<ProductionFerryMovementStop> compactApproach;
-                                    if (walk > 1)
+                                    if (!capturesOnLanding && walk > 1)
                                     {
                                         if (!lookupStaticFerryApproach(input, tmpl, landing, target,
                                                 ride.unloadTurn + !refreshedPassenger, firstArrival, true, work,
                                                 staticApproaches, compactApproach))
                                             return work == nullptr || !work->exhausted;
                                     }
-                                    ride.arrivalTurn = firstArrival;
-                                    ride.landingReleaseTurn = ferryReleaseFromApproach(
-                                        landing, ride.unloadTurn + !refreshedPassenger, compactApproach);
-                                    return priceLanding(prop, firstArrival, -1, ride, std::nullopt, compactApproach);
+                                    const auto & pr0 = input.properties[prop];
+                                    const std::int32_t startOwn = pr0.singleTurnStepActivate ? firstArrival : (firstArrival + capTurns);
+                                    auto candidate = ride;
+                                    candidate.firstProperty = prop;
+                                    candidate.arrivalTurn = firstArrival;
+                                    candidate.vacateStop = INVALID_TILE;
+                                    candidate.captures.clear();
+                                    candidate.captures.reserve(1 + memo->tailCaptures.size());
+                                    candidate.captures.push_back(ProductionFerryCaptureStop{
+                                        prop, firstArrival, startOwn,
+                                        memo->tailCaptures.empty() ? horizon : memo->firstReleaseTurn,
+                                        std::move(compactApproach)});
+                                    candidate.captures.insert(
+                                        candidate.captures.end(), memo->tailCaptures.begin(), memo->tailCaptures.end());
+                                    if (capturesOnLanding)
+                                    {
+                                        candidate.landingReleaseTurn = memo->tailCaptures.empty()
+                                            ? horizon : memo->firstReleaseTurn;
+                                    }
+                                    else
+                                    {
+                                        candidate.landingReleaseTurn = ferryReleaseFromApproach(
+                                            landing, ride.unloadTurn + !refreshedPassenger, candidate.captures.front().approach);
+                                    }
+                                    if (work != nullptr && !work->charge(2 * ferryCaptureJournalSize(candidate.captures)))
+                                        return false;
+                                    bestIt.gain = memo->bestGain;
+                                    bestIt.boarding = std::move(candidate);
+                                    bestIt.schedule = memo->schedule;
+                                    return true;
                                 }
                                 const bool replayMovement = finiteRider || arrivalEnd > ride.unloadTurn + !refreshedPassenger + 1 ||
                                     paidFerryRouteCanMeetBookings(model, tmpl, landing, ride.unloadTurn + !refreshedPassenger,
@@ -1937,12 +2222,30 @@ namespace Coordinator
                     const auto & docks = stops->second[prop];
                     const auto & embarks = snapshot.paidFerryEmbarks[leg.paidEmbarksRow];
                     const auto capture = input.properties[prop].singleTurnStepActivate ? 0 : capTurns;
-                    const auto finishBefore = captureBefore - capture;
+                    auto finishBefore = captureBefore - capture;
+                    if (minReqGain > 0)
+                    {
+                        std::int32_t maxValidArrive = -1;
+                        const std::int32_t scanEnd = std::min(finishBefore, horizon);
+                        for (std::int32_t at = scanEnd - 1; at >= 0; --at)
+                        {
+                            if (lookupPropChainUb(at) >= minReqGain)
+                            {
+                                maxValidArrive = at;
+                                break;
+                            }
+                        }
+                        if (maxValidArrive < 0)
+                            continue;
+                        finishBefore = std::min(finishBefore, maxValidArrive + 1 + canRefresh);
+                    }
                     for (const auto & [embark, firstSail] : embarks)
                     {
                         if (!enumerate->work.charge())
                             return;
                         if (firstSail >= finishBefore)
+                            break;
+                        if (lastRiderFast && firstSail - canRefresh >= bestUnblockedArrive[prop])
                             break;
                         for (const auto & [dock, walk] : docks)
                         {
@@ -1950,16 +2253,15 @@ namespace Coordinator
                                 return;
                             if (firstSail + walk >= finishBefore)
                                 break;
+                            if (lastRiderFast && firstSail + walk - canRefresh >= bestUnblockedArrive[prop])
+                                break;
                             const auto sail = Access::exactPaidFerryMoveTurns(model, vessel, embark, cellOf(dock), work);
                             const auto routeArrive = firstSail + std::max(1, sail) - 1 + walk;
                             if (sail >= UNIFIED_PROD_UNREACHABLE_TURNS || routeArrive >= finishBefore)
                                 continue;
                             if (lastRiderFast && routeArrive - canRefresh >= bestUnblockedArrive[prop])
                                 continue;
-                            if (minReqGain > 0 &&
-                                optimisticSinglePropChainUpperBound(
-                                    model, prop, routeArrive - canRefresh, horizon, capTurns, coverage, origClaims,
-                                    ferryBaseVal, hasP2p, tmpl.gridId) < minReqGain)
+                            if (minReqGain > 0 && lookupPropChainUb(routeArrive - canRefresh) < minReqGain)
                                 continue;
                             quoteRoute(embark, dock, sail);
                         }
@@ -3170,6 +3472,81 @@ namespace Coordinator
         evaluateCapperGain(site, ti, 0, false, state.capperCount, claims, false, state.coverage,
             state.boughtCapperTransportSlots, state.capperFerrySeatState, nullptr, nullptr, nullptr, nullptr,
             state.ferryBoardings, nullptr, nullptr, &enumerate);
+    }
+
+    MilliFunds UnifiedProductionModel::probePaidFerryFastSoloAndUpperBound(
+        int site, int ti, const GreedyTurnOutcome & state, const ProductionFerryWork * work,
+        std::optional<ProductionFerryBoarding> & soloBoardingOut) const
+    {
+        soloBoardingOut.reset();
+        if (!m_fast || ti < 0 || static_cast<std::size_t>(ti) >= m_input.templates.size() ||
+            site < 0 || static_cast<std::size_t>(site) >= m_input.sites.size() ||
+            state.boughtCapperTransportSlots <= 0 || m_input.properties.empty())
+        {
+            return 0;
+        }
+        const auto & tmpl = m_input.templates[static_cast<std::size_t>(ti)];
+        if (!tmpl.canCapture || tmpl.captureRate <= 0 || tmpl.movementPoints <= 0)
+            return 0;
+        const auto & snap = m_fast->snap();
+        const std::size_t bKey = static_cast<std::size_t>(site) * m_input.templates.size() + static_cast<std::size_t>(ti);
+        if (!snap.transportTablesReady || bKey >= snap.boughtTransportBySiteCapTmpl.size() ||
+            snap.boughtTransportBySiteCapTmpl[bKey].empty())
+        {
+            return 0;
+        }
+        const auto & legs = snap.boughtTransportBySiteCapTmpl[bKey];
+        const std::int32_t horizon = std::max<std::int32_t>(1, m_input.horizonTurns);
+        const std::int32_t capTurns = std::max<std::int32_t>(
+            1, (std::max<std::int32_t>(1, m_input.capturePointsToCapture) + tmpl.captureRate - 1) / tmpl.captureRate);
+        const std::size_t propCnt = std::min(m_input.properties.size(), state.claims.size());
+        if (work != nullptr && !work->charge(static_cast<std::int64_t>(propCnt)))
+            return 0;
+        std::vector<MilliFunds> ferryBaseVal(propCnt, 0);
+        for (std::size_t pi = 0; pi < propCnt; ++pi)
+        {
+            ferryBaseVal[pi] = rolePropertyStreamValue(
+                *this, pi, state.claims[pi], !isPropHqBlocked(pi, state.coverage));
+        }
+        const bool hasP2p = tmpl.gridId >= 0 &&
+            static_cast<std::size_t>(tmpl.gridId) < m_fast->sc->propToPropByGrid.size() &&
+            !m_fast->sc->propToPropByGrid[static_cast<std::size_t>(tmpl.gridId)].empty();
+        MilliFunds maxGainUb = 0;
+        for (const auto & leg : legs)
+        {
+            if (firstFreeFerrySeat(state.capperFerrySeatState, leg.slotStart, leg.slotCount, true) < 0)
+                continue;
+            const std::size_t prop = static_cast<std::size_t>(leg.propIdx);
+            if (prop >= propCnt)
+                continue;
+            const auto & facts = m_input.properties[prop];
+            if (facts.blocked || (facts.owner == OwnerSign::Ours && !facts.singleTurnStepActivate) ||
+                isPropGuardedUncovered(prop, state.coverage))
+            {
+                continue;
+            }
+            const auto & vessel = m_input.templates[static_cast<std::size_t>(leg.hullTemplate)];
+            const bool canRefresh = vessel.refreshesTransportPassengersAtDawn && tmpl.preservesPassengerActivationAtDawn;
+            const std::int32_t optArrive = std::max<std::int32_t>(0, leg.arriveTurns - static_cast<std::int32_t>(canRefresh));
+            maxGainUb = std::max(
+                maxGainUb,
+                optimisticSinglePropChainUpperBound(
+                    *this, prop, optArrive, horizon, capTurns, state.coverage, state.claims,
+                    ferryBaseVal, hasP2p, tmpl.gridId));
+        }
+        if (maxGainUb <= 0)
+            return 0;
+        MilliFunds bestFerryGain = 0;
+        std::vector<std::pair<std::size_t, std::int32_t>> bestFerryChain;
+        std::ptrdiff_t bestFerrySeat = -1;
+        bool bestFerryIsBought = false;
+        const auto origin = m_input.sites[static_cast<std::size_t>(site)].tile;
+        evaluateCapperBoardingLegs(
+            *this, tmpl, origin, 0, horizon, capTurns, state.coverage, state.claims, ferryBaseVal,
+            state.capperFerrySeatState, legs, state.ferryBoardings, true, hasP2p,
+            bestFerryGain, bestFerryChain, bestFerrySeat, bestFerryIsBought, soloBoardingOut,
+            nullptr, nullptr, work);
+        return maxGainUb;
     }
 
     MilliFunds UnifiedProductionModel::evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,

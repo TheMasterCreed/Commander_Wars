@@ -2543,6 +2543,13 @@ namespace Coordinator
         {
             m.visitPaidFerryCaptures(site, ti, state, enumerate);
         }
+        static MilliFunds probePaidFerryFastSoloAndUpperBound(
+            const UnifiedProductionModel & m, int site, int ti,
+            const UnifiedProductionModel::GreedyTurnOutcome & state, const ProductionFerryWork * work,
+            std::optional<ProductionFerryBoarding> & soloBoardingOut)
+        {
+            return m.probePaidFerryFastSoloAndUpperBound(site, ti, state, work, soloBoardingOut);
+        }
         static ProductionBuildOrder purchaseOrder(const UnifiedProductionModel & m, int site,
                                                   const UnifiedProductionModel::CandidateScore & sc)
         {

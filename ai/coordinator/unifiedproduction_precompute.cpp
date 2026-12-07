@@ -6844,20 +6844,41 @@ namespace Coordinator
         if (parentSurplusWork != nullptr)
             *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - growthSurplusUsed);
 
+        std::vector<int> activeSites;
+        activeSites.reserve(siteCount);
+        bool anyOwnActive = false;
+        const bool hasMask = !m_input.siteSurplusMask.empty();
+        for (int si = 0; si < static_cast<int>(siteCount); ++si)
+        {
+            if (hasMask && (static_cast<std::size_t>(si) >= m_input.siteSurplusMask.size() ||
+                            m_input.siteSurplusMask[static_cast<std::size_t>(si)] == 0))
+            {
+                continue;
+            }
+            activeSites.push_back(si);
+            if (m_input.sites[static_cast<std::size_t>(si)].owner == OwnerSign::Ours)
+                anyOwnActive = true;
+        }
+        if (activeSites.empty())
+            return;
+
         std::vector<MilliFunds> computedSurplus(siteCount, 0);
         std::vector<MilliFunds> computedOneTime(siteCount, 0);
         std::vector<MilliFunds> computedOwnLoss(siteCount, 0);
         std::vector<MilliFunds> computedOwnOneTime(siteCount, 0);
         std::vector<std::int64_t> siteWorkShares;
         std::vector<std::int64_t> siteWorkUsed(siteCount, 0);
-        if (hasExplicitPool && siteCount > 0)
+        if (hasExplicitPool)
         {
             const std::int64_t availPool = currentAvailPool();
             siteWorkShares.resize(siteCount, 0);
             if (availPool > 0)
             {
-                for (std::size_t si = 0; si < siteCount; ++si)
-                    siteWorkShares[si] = deterministicTaskWorkShare(availPool, si, siteCount);
+                for (std::size_t k = 0; k < activeSites.size(); ++k)
+                {
+                    siteWorkShares[static_cast<std::size_t>(activeSites[k])] =
+                        deterministicTaskWorkShare(availPool, k, activeSites.size());
+                }
             }
         }
 
@@ -6869,9 +6890,10 @@ namespace Coordinator
         };
 
         const int poolThreads = resolvedUnifiedThreadCount();
-        if (!fast.isParallelWorker && siteCount > 1 && poolThreads > 1 && !detail::threadLocalInUnifiedPool())
+        const std::size_t activeCount = activeSites.size();
+        if (!fast.isParallelWorker && activeCount > 1 && poolThreads > 1 && !detail::threadLocalInUnifiedPool())
         {
-            const std::size_t workerCount = std::min<std::size_t>(static_cast<std::size_t>(poolThreads), siteCount);
+            const std::size_t workerCount = std::min<std::size_t>(static_cast<std::size_t>(poolThreads), activeCount);
             std::vector<UnifiedProductionModel> workers;
             workers.reserve(workerCount);
             for (std::size_t wi = 0; wi < workerCount; ++wi)
@@ -6880,17 +6902,18 @@ namespace Coordinator
                 UnifiedProductionInternalAccess::bindWorkerMasterReadCaches(workers.back(), *this);
             }
             UnifiedThreadPool::instance().parallelFor(
-                static_cast<int>(siteCount), poolThreads, [&](int wi, int idx) {
+                static_cast<int>(activeCount), poolThreads, [&](int wi, int idx) {
                     auto & w = workers[static_cast<std::size_t>(wi)];
                     UnifiedProductionInternalAccess::resetWorkerSearchCaches(w);
-                    UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(w, idx, surplusCtx);
+                    UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(
+                        w, activeSites[static_cast<std::size_t>(idx)], surplusCtx);
                 });
         }
-        else if (!fast.isParallelWorker && siteCount > 1)
+        else if (!fast.isParallelWorker && activeCount > 1)
         {
             UnifiedProductionModel seqWorker = cloneForParallelWorker();
             UnifiedProductionInternalAccess::bindWorkerMasterReadCaches(seqWorker, *this);
-            for (int si = 0; si < static_cast<int>(siteCount); ++si)
+            for (const int si : activeSites)
             {
                 if (!detail::threadLocalInUnifiedPool())
                     pumpUiEventsIfDue();
@@ -6900,7 +6923,7 @@ namespace Coordinator
         }
         else
         {
-            for (int si = 0; si < static_cast<int>(siteCount); ++si)
+            for (const int si : activeSites)
             {
                 if (!detail::threadLocalInUnifiedPool())
                     pumpUiEventsIfDue();
@@ -6917,32 +6940,35 @@ namespace Coordinator
         dyn.siteCaptureOneTimeSurplusByIdx = std::move(computedOneTime);
         dyn.ownSiteLossSurplusByIdx = std::move(computedOwnLoss);
         dyn.ownSiteLossOneTimeSurplusByIdx = std::move(computedOwnOneTime);
-        for (const int osi : ownSites)
+        if (!hasMask || anyOwnActive)
         {
-            const auto & s = m_input.sites[static_cast<std::size_t>(osi)];
-            if (s.overrunHoldValue > 0 || dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] <= 0)
-                continue;
-            const MilliFunds oneTurnStrat = std::max<MilliFunds>(
-                0, ownStrategicCaptureLoss(s.tile, 0, H) - ownStrategicCaptureLoss(s.tile, 1, H));
-            dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] =
-                std::max(dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)], oneTurnStrat);
-        }
-        for (const auto & [bIdx, oi, bestInterruptTurn] : threatenedOwnPropEnemies)
-        {
-            const auto & op = m_input.ownProperties[oi];
-            const std::int32_t finishTurn = std::min<std::int32_t>(H, bestInterruptTurn + 1);
-            const MilliFunds stratLoss = ownStrategicCaptureLoss(op.tile, finishTurn, H);
-            const MilliFunds incLoss = op.income > 0
-                ? scalePaybackToRelevanceHorizon(
-                      2 * op.income * static_cast<MilliFunds>(std::max<std::int32_t>(0, H - finishTurn)), H)
-                : 0;
-            const MilliFunds stake = stratLoss + incLoss;
-            if (stake <= 0)
-                continue;
-            for (std::int32_t ft = 1; ft <= bestInterruptTurn && ft < H; ++ft)
+            for (const int osi : ownSites)
             {
-                m_enemyThreatFromTurn[bIdx][static_cast<std::size_t>(ft)] = std::max(
-                    m_enemyThreatFromTurn[bIdx][static_cast<std::size_t>(ft)], stake);
+                const auto & s = m_input.sites[static_cast<std::size_t>(osi)];
+                if (s.overrunHoldValue > 0 || dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] <= 0)
+                    continue;
+                const MilliFunds oneTurnStrat = std::max<MilliFunds>(
+                    0, ownStrategicCaptureLoss(s.tile, 0, H) - ownStrategicCaptureLoss(s.tile, 1, H));
+                dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] =
+                    std::max(dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)], oneTurnStrat);
+            }
+            for (const auto & [bIdx, oi, bestInterruptTurn] : threatenedOwnPropEnemies)
+            {
+                const auto & op = m_input.ownProperties[oi];
+                const std::int32_t finishTurn = std::min<std::int32_t>(H, bestInterruptTurn + 1);
+                const MilliFunds stratLoss = ownStrategicCaptureLoss(op.tile, finishTurn, H);
+                const MilliFunds incLoss = op.income > 0
+                    ? scalePaybackToRelevanceHorizon(
+                          2 * op.income * static_cast<MilliFunds>(std::max<std::int32_t>(0, H - finishTurn)), H)
+                    : 0;
+                const MilliFunds stake = stratLoss + incLoss;
+                if (stake <= 0)
+                    continue;
+                for (std::int32_t ft = 1; ft <= bestInterruptTurn && ft < H; ++ft)
+                {
+                    m_enemyThreatFromTurn[bIdx][static_cast<std::size_t>(ft)] = std::max(
+                        m_enemyThreatFromTurn[bIdx][static_cast<std::size_t>(ft)], stake);
+                }
             }
         }
         fast.capperCache.clear();

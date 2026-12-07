@@ -1894,6 +1894,44 @@ namespace Coordinator
             stops.push_back({ride.unloadTurn, true, ride.dock});
             std::ranges::sort(stops, ferryStopOrder);
             const auto cell = static_cast<std::size_t>(origin.y) * grid.width() + origin.x;
+            // Shortest-turn path across static stops plus idle stationary waiting certifies hull fuel in O(|stops|).
+            if (!needsDatedPath && trackFuel && burn >= 0 && actionFuel(hull, 0) == 0)
+            {
+                const auto stopVacant = [&](TilePoint tile) {
+                    if (!grid.onGrid(tile.x, tile.y))
+                        return false;
+                    const auto c = static_cast<std::size_t>(tile.y) * grid.width() + tile.x;
+                    return c >= input.immobileFerryOccupancy.size() ||
+                        input.immobileFerryOccupancy[c] == FerryOccupant::Empty;
+                };
+                bool allVacant = stopVacant(origin);
+                std::int64_t minMoveTurns = 0;
+                FerryHullStop envPrev{firstTurn, false, origin};
+                for (const auto & next : stops)
+                {
+                    if (!stopVacant(next.tile))
+                        allVacant = false;
+                    if (next.turn == envPrev.turn && next.afterMovement == envPrev.afterMovement && next.tile == envPrev.tile)
+                        continue;
+                    if (next.tile != envPrev.tile)
+                    {
+                        const auto nextCell = static_cast<std::size_t>(next.tile.y) * grid.width() + next.tile.x;
+                        const auto mv = Access::exactPaidFerryMoveTurns(model, hull, envPrev.tile, nextCell, work);
+                        if (work != nullptr && work->exhausted)
+                            return false;
+                        const auto avail = (next.turn + next.afterMovement) - (envPrev.turn + envPrev.afterMovement);
+                        if (mv >= UNIFIED_PROD_UNREACHABLE_TURNS || mv > avail)
+                            return false;
+                        minMoveTurns += mv;
+                    }
+                    envPrev = next;
+                }
+                if (allVacant && static_cast<std::int64_t>(burn) * lastTurn +
+                    minMoveTurns * static_cast<std::int64_t>(maxActionFuel) <= hull.maxFuel)
+                {
+                    return true;
+                }
+            }
             auto fuel = trackFuel ? hull.maxFuel : 0;
             if (trackFuel)
             {
@@ -2446,6 +2484,40 @@ namespace Coordinator
             route.landingReleaseTurn = captureOnLanding ? input.horizonTurns : unload + landingHold;
             return route;
         };
+        if (committed.empty() && requiredBoarding == nullptr)
+        {
+            const auto approach = travel(origin, route.embark);
+            if ((work != nullptr && work->exhausted) || approach >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                return std::nullopt;
+            const auto minBoard = std::max(firstBoard, firstActiveTurn + approach);
+            const auto minUnload = std::max(firstUnload, minBoard + boardToUnload);
+            if (minBoard > lastBoardDay || minUnload >= unloadDeadline)
+                return std::nullopt;
+            if (visit == nullptr && hull.maxFuel <= 0)
+                return std::optional(assignDates(minBoard, minUnload));
+            const std::array<FerryHullStop, 1> originStop{{{firstActiveTurn, false, origin}}};
+            for (auto unload = minUnload; unload < unloadDeadline; ++unload)
+            {
+                const auto maxBoard = std::min(lastBoardDay, unload - boardToUnload);
+                for (auto board = maxBoard; board >= minBoard; --board)
+                {
+                    if (work != nullptr && !work->charge())
+                        return std::nullopt;
+                    auto ride = assignDates(board, unload);
+                    if (!hasPaidFerryHullFuel(model, hull, hullTemplate, origin, firstActiveTurn, originStop, ride, committed, work))
+                    {
+                        if (work != nullptr && work->exhausted)
+                            return std::nullopt;
+                        continue;
+                    }
+                    if (visit == nullptr)
+                        return ride;
+                    if (!(*visit)(ride))
+                        return std::nullopt;
+                }
+            }
+            return std::nullopt;
+        }
         if (committed.empty() && visit == nullptr && hull.maxFuel <= 0 &&
             (requiredBoarding == nullptr || requiredBoarding->unloadOpening == INVALID_TILE))
         {
