@@ -143,6 +143,12 @@ qint32 Weather::getMovementCostModifier(Unit* pUnit, Terrain* pTerrain)
     return 0;
 }
 
+bool Weather::hasMovementCostModifier()
+{
+    Interpreter* pInterpreter = Interpreter::getInstance();
+    return pInterpreter->callbackRegistry().hasCallableSlot(m_jsObjectRef, m_WeatherId, JsCallbackId::GetMovementCostModifier);
+}
+
 qint32 Weather::getMovementpointModifier(Unit* pUnit, Terrain* pTerrain)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();

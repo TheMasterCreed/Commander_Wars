@@ -802,6 +802,8 @@ public:
      */
     Q_INVOKABLE void setAlwaysShowCoRange(bool newAlwaysShowCoRange);
     bool hasActivePerkCallback(JsCallbackId id);
+    bool hasActivePerkCallback(Interpreter* pInterpreter, JsCallbackId id);
+    std::uint64_t getPerkRevision() const;
     qint32 getCoBonus(QPoint position, Unit* pUnit, JsCallbackId id);
 
 protected:
@@ -817,7 +819,6 @@ private:
     bool isJsFunctionEnabled(const QString & perk) const;
     void invalidatePerkMasks();
     void ensurePerkMasks(Interpreter* pInterpreter);
-    bool hasActivePerkCallback(Interpreter* pInterpreter, JsCallbackId id);
     qint32 sumPerkInt(JsCallbackId id, Unit* pUnit, QPoint position);
     bool anyPerkBool(JsCallbackId id, Unit* pUnit, QPoint position);
     qint32 sumPerkCombatInt(JsCallbackId id, GameAction* pAction, Unit* pAttacker, QPoint atkPosition, Unit* pDefender, QPoint defPosition, bool flag, GameEnums::LuckDamageMode luckMode);
@@ -830,6 +831,7 @@ private:
     CallbackBitMask m_coCallableMask;
     CallbackBitMask m_otherPerksCallableMask;
     std::uint64_t m_perkMaskEpoch{0};
+    std::uint64_t m_perkRevision{0};
     qint32 m_powerStars{0};
     qint32 m_superpowerStars{0};
     qreal m_powerFilled{0.0};

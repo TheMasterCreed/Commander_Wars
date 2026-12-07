@@ -53,6 +53,7 @@ public:
     Q_INVOKABLE qint32 getOffensiveModifier();
     Q_INVOKABLE qint32 getDefensiveModifier();
     Q_INVOKABLE qint32 getMovementCostModifier(Unit* pUnit, Terrain* pTerrain);
+    bool hasMovementCostModifier();
     Q_INVOKABLE qint32 getMovementpointModifier(Unit* pUnit, Terrain* pTerrain);
     Q_INVOKABLE qint32 getFirerangeModifier(Unit* pUnit, Terrain* pTerrain);
     Q_INVOKABLE qint32 getMinFirerangeModifier(Unit* pUnit, Terrain* pTerrain);

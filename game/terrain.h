@@ -609,6 +609,7 @@ public:
      * @return
      */
     Q_INVOKABLE qint32 getMovementcostModifier(Unit* pUnit, qint32 x, qint32 y, qint32 curX, qint32 curY);
+    std::uint32_t resolveJsHandle(JsCallbackRegistry& registry);
     /**
      * @brief getPaletteNames
      * @return

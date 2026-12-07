@@ -1105,6 +1105,11 @@ qint32 Terrain::getMovementcostModifier(Unit* pUnit, qint32 x, qint32 y, qint32 
     return 0;
 }
 
+std::uint32_t Terrain::resolveJsHandle(JsCallbackRegistry& registry)
+{
+    return m_jsObjectRef.resolve(registry, m_terrainID);
+}
+
 qint32 Terrain::getFirerangeModifier(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();

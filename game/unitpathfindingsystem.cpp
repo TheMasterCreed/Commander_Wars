@@ -4,19 +4,113 @@
 
 #include "coreengine/interpreter.h"
 
+#include "game/co.h"
+#include "game/gamerules.h"
 #include "game/player.h"
 #include "game/gamemap.h"
 #include "game/unitpathfindingsystem.h"
+#include "game/weather.h"
+
+namespace
+{
+    constexpr std::size_t INITIAL_FAST_COST_CAPACITY = 64;
+    constexpr std::uint32_t HANDLE_KEY_SHIFT = 32;
+    constexpr std::uint64_t HASH_MIX_SHIFT_1 = 30;
+    constexpr std::uint64_t HASH_MIX_SHIFT_2 = 27;
+    constexpr std::uint64_t HASH_MIX_SHIFT_3 = 31;
+    constexpr std::uint64_t HASH_MIX_MUL_1 = 0xbf58476d1ce4e5b9ULL;
+    constexpr std::uint64_t HASH_MIX_MUL_2 = 0x94d049bb133111ebULL;
+    constexpr std::uint64_t HASH_COMBINE_SEED = 0x9e3779b97f4a7c15ULL;
+
+    std::uint64_t mixFastCostKey(std::uint64_t key)
+    {
+        key ^= key >> HASH_MIX_SHIFT_1;
+        key *= HASH_MIX_MUL_1;
+        key ^= key >> HASH_MIX_SHIFT_2;
+        key *= HASH_MIX_MUL_2;
+        key ^= key >> HASH_MIX_SHIFT_3;
+        return key;
+    }
+
+    void mixHashValue(std::uint64_t& hash, std::uint64_t value)
+    {
+        hash ^= mixFastCostKey(value + HASH_COMBINE_SEED);
+        hash *= HASH_MIX_MUL_1;
+    }
+
+    std::uint64_t computeCoStateHash(GameMap& map, Unit& unit)
+    {
+        std::uint64_t hash = HASH_COMBINE_SEED;
+        Player* pOwner = unit.getOwner();
+        const qint32 playerCount = map.getPlayerCount();
+        for (qint32 i = 0; i < playerCount; ++i)
+        {
+            Player* pPlayer = map.getPlayer(i);
+            if (pPlayer != nullptr &&
+                (pOwner == nullptr || pPlayer == pOwner || pPlayer->isEnemy(pOwner)))
+            {
+                const qint32 coCount = pPlayer->getMaxCoCount();
+                mixHashValue(hash, static_cast<std::uint64_t>(i));
+                mixHashValue(hash, static_cast<std::uint64_t>(coCount));
+                for (qint32 coIdx = 0; coIdx < coCount; ++coIdx)
+                {
+                    CO* pCO = pPlayer->getCO(coIdx);
+                    mixHashValue(hash, static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pCO)));
+                    if (pCO != nullptr)
+                    {
+                        mixHashValue(hash, static_cast<std::uint64_t>(pCO->getPowerMode()));
+                        mixHashValue(hash, pCO->getPerkRevision());
+                    }
+                }
+            }
+        }
+        return hash;
+    }
+
+    bool hasActiveMovementModifier(Interpreter* pInterpreter, GameMap& map, Unit& unit)
+    {
+        JsCallbackRegistry& registry = pInterpreter->callbackRegistry();
+        if (registry.anyTerrainHasCallback(JsCallbackId::GetMovementcostModifier))
+        {
+            return true;
+        }
+        Weather* pWeather = map.getGameRules()->getCurrentWeather();
+        if (pWeather != nullptr && pWeather->hasMovementCostModifier())
+        {
+            return true;
+        }
+        Player* pOwner = unit.getOwner();
+        const qint32 playerCount = map.getPlayerCount();
+        for (qint32 i = 0; i < playerCount; ++i)
+        {
+            Player* pPlayer = map.getPlayer(i);
+            if (pPlayer != nullptr &&
+                (pOwner == nullptr || pPlayer == pOwner || pPlayer->isEnemy(pOwner)))
+            {
+                const qint32 coCount = pPlayer->getMaxCoCount();
+                for (qint32 coIdx = 0; coIdx < coCount; ++coIdx)
+                {
+                    CO* pCO = pPlayer->getCO(coIdx);
+                    if (pCO != nullptr &&
+                        pCO->hasActivePerkCallback(pInterpreter, JsCallbackId::GetMovementcostModifier))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+}
 
 UnitPathFindingSystem::UnitPathFindingSystem(GameMap* pMap, Unit* pUnit, Player* pPlayer)
     : PathFindingSystem(pUnit->Unit::getX(), pUnit->Unit::getY(),
                         pMap->getMapWidth(),
                         pMap->getMapHeight()),
       m_pUnit(pUnit),
-      m_unitMovepoints{m_pUnit->getMovementpoints(QPoint(pUnit->Unit::getX(), pUnit->Unit::getY()))},
       m_pPlayer(pPlayer),
+      m_unitMovepoints{m_pUnit->getMovementpoints(QPoint(pUnit->Unit::getX(), pUnit->Unit::getY()))},
       m_pMap(pMap)
-
 {
 #ifdef GRAPHICSUPPORT
     setObjectName("UnitPathFindingSystem");
@@ -27,7 +121,131 @@ UnitPathFindingSystem::UnitPathFindingSystem(GameMap* pMap, Unit* pUnit, Player*
         m_pPlayer = m_pUnit->getOwner();
     }
     setMovepoints(m_unitMovepoints);
-    m_supportsShortCuts = MovementTableManager::getInstance()->getSupportsFastPfs(pUnit->getMovementType());
+}
+
+void UnitPathFindingSystem::onBeforeExplore()
+{
+    m_inExplore = true;
+    if (m_fast)
+    {
+        refreshFastGuardIfNeeded(Interpreter::getInstance(), true);
+    }
+}
+
+void UnitPathFindingSystem::onAfterExplore()
+{
+    m_inExplore = false;
+}
+
+void UnitPathFindingSystem::refreshFastGuardIfNeeded(Interpreter* pInterpreter, bool fullCheck)
+{
+    if (m_pMap == nullptr || m_pUnit == nullptr || pInterpreter == nullptr)
+    {
+        m_supportsShortCuts = false;
+        m_fastGuardAllowsCache = false;
+        return;
+    }
+    JsCallbackRegistry& registry = pInterpreter->callbackRegistry();
+    const std::uint64_t currentEpoch = registry.epoch();
+    GameRules* pRules = m_pMap->getGameRules();
+    Weather* pCurrentWeather = pRules->getCurrentWeather();
+    if (!fullCheck)
+    {
+        if (m_fastGuardEpoch == currentEpoch && m_cachedWeather == pCurrentWeather)
+        {
+            return;
+        }
+    }
+    else
+    {
+        const QString movementType = m_pUnit->getMovementType();
+        const bool d2dEnabled = pRules->getEnableDayToDayCoAbilities();
+        const std::uint64_t coStateHash = computeCoStateHash(*m_pMap, *m_pUnit);
+        if (m_fastGuardEpoch == currentEpoch &&
+            m_cachedWeather == pCurrentWeather &&
+            m_cachedMovementType == movementType &&
+            m_cachedD2dEnabled == d2dEnabled &&
+            m_cachedCoStateHash == coStateHash)
+        {
+            return;
+        }
+    }
+
+    m_fastCostTable.clear();
+    m_fastCostCount = 0;
+    const QString movementType = m_pUnit->getMovementType();
+    m_supportsShortCuts = MovementTableManager::getInstance()->getSupportsFastPfs(movementType);
+    m_fastGuardAllowsCache = m_supportsShortCuts && !hasActiveMovementModifier(pInterpreter, *m_pMap, *m_pUnit);
+    // Capture epoch and state after JS evaluation so a mutating getSupportsFastPfs never pins stale state.
+    m_fastGuardEpoch = registry.epoch();
+    m_cachedWeather = pRules->getCurrentWeather();
+    m_cachedMovementType = m_pUnit->getMovementType();
+    m_cachedD2dEnabled = pRules->getEnableDayToDayCoAbilities();
+    m_cachedCoStateHash = computeCoStateHash(*m_pMap, *m_pUnit);
+}
+
+bool UnitPathFindingSystem::tryLookupFastCost(std::uint64_t key, qint32& outCost) const
+{
+    if (m_fastCostTable.empty())
+    {
+        return false;
+    }
+    const std::size_t mask = m_fastCostTable.size() - 1;
+    std::size_t slot = static_cast<std::size_t>(mixFastCostKey(key)) & mask;
+    while (m_fastCostTable[slot].occupied)
+    {
+        if (m_fastCostTable[slot].key == key)
+        {
+            outCost = m_fastCostTable[slot].cost;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return false;
+}
+
+void UnitPathFindingSystem::rehashFastCostTable(std::size_t newCapacity)
+{
+    std::vector<FastCostEntry> nextTable(newCapacity);
+    const std::size_t mask = newCapacity - 1;
+    for (const FastCostEntry& entry : m_fastCostTable)
+    {
+        if (entry.occupied)
+        {
+            std::size_t slot = static_cast<std::size_t>(mixFastCostKey(entry.key)) & mask;
+            while (nextTable[slot].occupied)
+            {
+                slot = (slot + 1) & mask;
+            }
+            nextTable[slot] = entry;
+        }
+    }
+    m_fastCostTable = std::move(nextTable);
+}
+
+void UnitPathFindingSystem::insertFastCost(std::uint64_t key, qint32 cost)
+{
+    if (m_fastCostTable.empty())
+    {
+        m_fastCostTable.resize(INITIAL_FAST_COST_CAPACITY);
+    }
+    else if ((m_fastCostCount + 1) * 2 > m_fastCostTable.size())
+    {
+        rehashFastCostTable(m_fastCostTable.size() * 2);
+    }
+    const std::size_t mask = m_fastCostTable.size() - 1;
+    std::size_t slot = static_cast<std::size_t>(mixFastCostKey(key)) & mask;
+    while (m_fastCostTable[slot].occupied)
+    {
+        if (m_fastCostTable[slot].key == key)
+        {
+            m_fastCostTable[slot].cost = cost;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+    m_fastCostTable[slot] = FastCostEntry{key, cost, true};
+    ++m_fastCostCount;
 }
 
 qint32 UnitPathFindingSystem::getRemainingCost(qint32 x, qint32 y, qint32 currentCost)
@@ -85,33 +303,54 @@ qint32 UnitPathFindingSystem::getCosts(qint32 index, qint32 x, qint32 y, qint32 
                     }
                 }
             }
-            if (m_fast &&
-                m_supportsShortCuts &&
-                pTerrain->getBuilding() != nullptr)
+            if (m_fast)
             {
-                QString id = m_pMap->getTerrain(curX, curY)->getID() + m_pMap->getTerrain(x, y)->getID();
-                auto iter = m_costInfo.constFind(id);
-                if (iter != m_costInfo.constEnd())
+                Interpreter* pInterpreter = Interpreter::getInstance();
+                refreshFastGuardIfNeeded(pInterpreter, !m_inExplore);
+                if (m_fastGuardAllowsCache && m_pMap->onMap(curX, curY))
                 {
-                    m_movecosts[index][direction] = iter.value();
-                }
-                else
-                {
-                    qint32 cost = m_pUnit->getMovementCosts(x, y, curX, curY);
-                    m_costInfo.insert(id, cost);
-                    m_movecosts[index][direction] = cost;
+                    Terrain* pCurTerrain = m_pMap->getTerrain(curX, curY);
+                    // Require unoccupied bare single-layer terrains on both tiles so buildings, base overlays, and unit-aware movement mods stay exact.
+                    if (pUnit == nullptr &&
+                        pCurTerrain->getUnit() == nullptr &&
+                        pCurTerrain->getBuilding() == nullptr &&
+                        pTerrain->getBuilding() == nullptr &&
+                        pCurTerrain->getNextBaseTerrain() == nullptr &&
+                        pTerrain->getNextBaseTerrain() == nullptr)
+                    {
+                        JsCallbackRegistry& registry = pInterpreter->callbackRegistry();
+                        const std::uint32_t fromHandle = pCurTerrain->resolveJsHandle(registry);
+                        const std::uint32_t toHandle = pTerrain->resolveJsHandle(registry);
+                        if (fromHandle != JsObjectRef::INVALID_HANDLE &&
+                            toHandle != JsObjectRef::INVALID_HANDLE)
+                        {
+                            const std::uint64_t key = (static_cast<std::uint64_t>(fromHandle) << HANDLE_KEY_SHIFT) |
+                                                      static_cast<std::uint64_t>(toHandle);
+                            qint32 cachedCost = 0;
+                            if (tryLookupFastCost(key, cachedCost))
+                            {
+                                m_movecosts[index][direction] = cachedCost;
+                                return cachedCost;
+                            }
+                            const qint32 cost = m_pUnit->getMovementCosts(x, y, curX, curY);
+                            if (registry.epoch() == m_fastGuardEpoch &&
+                                m_pMap->getGameRules()->getCurrentWeather() == m_cachedWeather)
+                            {
+                                insertFastCost(key, cost);
+                            }
+                            m_movecosts[index][direction] = cost;
+                            return cost;
+                        }
+                    }
                 }
             }
-            else
-            {
-                m_movecosts[index][direction] = m_pUnit->getMovementCosts(x, y, curX, curY);
-            }
+            m_movecosts[index][direction] = m_pUnit->getMovementCosts(x, y, curX, curY);
             return m_movecosts[index][direction];
         }
         else
         {
             m_movecosts[index][direction] = -1;
-            return m_costs[index];
+            return -1;
         }
     }
     return m_movecosts[index][direction];
@@ -330,6 +569,10 @@ bool UnitPathFindingSystem::getFast() const
 void UnitPathFindingSystem::setFast(bool fast)
 {
     m_fast = fast;
+    if (m_fast)
+    {
+        refreshFastGuardIfNeeded(Interpreter::getInstance(), true);
+    }
 }
 
 UnitPathFindingSystem::CollisionIgnore UnitPathFindingSystem::getIgnoreEnemies() const

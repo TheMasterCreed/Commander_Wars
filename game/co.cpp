@@ -86,6 +86,12 @@ void CO::invalidatePerkMasks()
     m_coCallableMask.clear();
     m_otherPerksCallableMask.clear();
     m_perkMaskEpoch = 0;
+    ++m_perkRevision;
+}
+
+std::uint64_t CO::getPerkRevision() const
+{
+    return m_perkRevision;
 }
 
 void CO::ensurePerkMasks(Interpreter* pInterpreter)
