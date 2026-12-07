@@ -416,6 +416,9 @@ namespace Coordinator
         std::vector<int> stockActorSlots;
         std::vector<int> transportActorSlots;
         std::vector<int> repairActorSlots;
+        std::vector<int> ownFactoryServiceActorSlots;
+        std::vector<int> enemyFactoryActorSlots;
+        std::vector<int> ownCaptureRiskActorSlots;
         std::vector<std::uint8_t> dirtyDescentSlots;
         std::vector<int> lastDescentTeam;
         std::vector<CombatFireOrder> lastDescentFireOrders;
@@ -590,6 +593,8 @@ namespace Coordinator
         void buildFactorNeighbors();
         void markTileAdjDirty(TilePoint t, std::vector<std::uint8_t> * targetDirty = nullptr);
         bool touchesEnemyBasin(int slot, const EnemyBasinEntry & eb, const MasterCandidate & c) const;
+        void markScoreDeltaDirty(const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
+                                 std::vector<std::uint8_t> * targetDirty = nullptr);
         void markTransitionDirty(int slot, int prevOpt, int nextOpt,
                                  const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
                                  std::vector<std::uint8_t> * targetDirty = nullptr);

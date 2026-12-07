@@ -398,6 +398,7 @@ namespace Coordinator
                                  TilePoint from, TilePoint target) const;
 
         std::pair<int, int> unitRangePublic(int ki) const;
+        bool canUnitStrikePublic(int attackerKi, int defenderKi) const;
         int attackRingPathCostPublic(int ki, TilePoint from, TilePoint target, int minR, int maxR) const;
         int tilePathDistancePublic(int ki, TilePoint from, TilePoint to, bool allowAdjacent) const;
         int indirectScreenContactCount(int ownKi, TilePoint ownPos, std::span<const int> choices = {}) const;
@@ -1061,7 +1062,8 @@ namespace Coordinator
             const ReplyPassEvaluation & eval,
             const PostReplyBoardState & state,
             std::span<const int> vacateKills,
-            MilliFunds * enemyDenialTelemetryOut = nullptr) const;
+            MilliFunds * enemyDenialTelemetryOut = nullptr,
+            std::optional<bool> precomputedHqSafe = std::nullopt) const;
         bool proveHqCaptureTerminal(
             const ReplyPassEvaluation & eval,
             const PostReplyBoardState & state,
@@ -1360,6 +1362,7 @@ namespace Coordinator
             std::vector<std::uint32_t> geoUnloadedCargoGen;
             std::vector<TilePoint> geoUnloadedCargoTile;
             std::vector<std::pair<TacticalReply, int>> policiesScratch;
+            std::vector<ReplyPassEvaluation> seenOutcomesScratch;
             std::vector<std::pair<MilliFunds, int>> exposedRankedScratch;
             std::vector<int> ferryPropGuardClearTurn;
             std::vector<std::vector<int>> ferryPropBombardGuardKis;

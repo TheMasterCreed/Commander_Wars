@@ -2391,8 +2391,29 @@ namespace Coordinator
         stockActorSlots.clear();
         transportActorSlots.clear();
         repairActorSlots.clear();
+        ownFactoryServiceActorSlots.clear();
+        enemyFactoryActorSlots.clear();
+        ownCaptureRiskActorSlots.clear();
         if (n <= 1)
             return;
+        auto touchesTileOrAdj = [&](TilePoint t, const auto & pred) {
+            if (t == INVALID_TILE)
+                return false;
+            if (pred(t))
+                return true;
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                if (pred(TilePoint{t.x + step.dx, t.y + step.dy}))
+                    return true;
+            }
+            return false;
+        };
+        auto isOwnPropertyTile = [&](TilePoint t) {
+            const PropertyFacts * pf = propertyAt(t);
+            return pf != nullptr && pf->ownerId != NO_OWNER && knowledge.relation(pf->ownerId) == Relation::Own;
+        };
+        auto isEnemyFacTile = [&](TilePoint t) { return isEnemyFactoryTile(t); };
         std::vector<std::pair<std::int32_t, int>> enemyIdSlots;
         std::vector<std::pair<std::int32_t, int>> enemyKiSlots;
         std::vector<std::vector<TilePoint>> uniqueDests(n);
@@ -2415,6 +2436,9 @@ namespace Coordinator
                 stockActorSlots.push_back(slot);
             const int ki = actor.knowledgeUnitIndex;
             bool isRepairRelated = false;
+            bool isOwnFacOrService = false;
+            bool isEnemyFacRelated = false;
+            bool isOwnPropRelated = false;
             if (ki >= 0 && static_cast<std::size_t>(ki) < local.units.size())
             {
                 const auto & kp = local.units[static_cast<std::size_t>(ki)];
@@ -2448,6 +2472,39 @@ namespace Coordinator
                 {
                     isRepairRelated = true;
                 }
+                if (!isOwnFacOrService &&
+                    (isFriendlyFactoryTile(cand.origin) || isFriendlyFactoryTile(cand.destination)))
+                {
+                    isOwnFacOrService = true;
+                }
+                for (const auto & comp : cand.source.bundle.components)
+                {
+                    if (comp.kind != ComponentKind::Service)
+                        continue;
+                    if (comp.service.repairFundsCost != 0)
+                        isOwnFacOrService = true;
+                    if (comp.service.serviceKind == ServiceActionKind::Unload && comp.service.unloadTile != INVALID_TILE)
+                    {
+                        if (isFriendlyFactoryTile(comp.service.unloadTile))
+                            isOwnFacOrService = true;
+                        if (!isEnemyFacRelated && touchesTileOrAdj(comp.service.unloadTile, isEnemyFacTile))
+                            isEnemyFacRelated = true;
+                        if (!isOwnPropRelated && touchesTileOrAdj(comp.service.unloadTile, isOwnPropertyTile))
+                            isOwnPropRelated = true;
+                    }
+                }
+                if (!isEnemyFacRelated &&
+                    (touchesTileOrAdj(cand.origin, isEnemyFacTile) ||
+                     touchesTileOrAdj(cand.destination, isEnemyFacTile)))
+                {
+                    isEnemyFacRelated = true;
+                }
+                if (!isOwnPropRelated &&
+                    (touchesTileOrAdj(cand.origin, isOwnPropertyTile) ||
+                     touchesTileOrAdj(cand.destination, isOwnPropertyTile)))
+                {
+                    isOwnPropRelated = true;
+                }
                 if (cand.target != INVALID_TILE)
                     factorTileSlots.emplace_back(packFactorTile(cand.target), slot);
                 if (cand.stockEndpoint != INVALID_TILE)
@@ -2476,7 +2533,16 @@ namespace Coordinator
                     enemyKiSlots.emplace_back(ekKi, slot);
             }
             if (isRepairRelated)
+            {
                 repairActorSlots.push_back(slot);
+                isOwnFacOrService = true;
+            }
+            if (isOwnFacOrService)
+                ownFactoryServiceActorSlots.push_back(slot);
+            if (isEnemyFacRelated)
+                enemyFactoryActorSlots.push_back(slot);
+            if (isOwnPropRelated)
+                ownCaptureRiskActorSlots.push_back(slot);
             std::ranges::sort(slotDests, {}, packFactorTile);
             slotDests.erase(std::unique(slotDests.begin(), slotDests.end()), slotDests.end());
         }
@@ -2517,7 +2583,8 @@ namespace Coordinator
                 const TilePoint uOrigin = actorOriginOf(problem.actors()[s]);
                 if (uKi >= 0 && static_cast<std::size_t>(uKi) < local.units.size() &&
                     local.units[static_cast<std::size_t>(uKi)].hasNativeWeapon &&
-                    ep.tile != INVALID_TILE)
+                    ep.tile != INVALID_TILE &&
+                    evaluator.canUnitStrikePublic(uKi, static_cast<int>(eKi)))
                 {
                     const auto [uMinR, uMaxR] = evaluator.unitRangePublic(uKi);
                     const int uHorizonMp = std::max(1, local.units[static_cast<std::size_t>(uKi)].movement) * horizon;
@@ -2540,12 +2607,21 @@ namespace Coordinator
                         continue;
                     }
                 }
-                if (ep.hasNativeWeapon && ep.tile != INVALID_TILE)
+                const bool enemyThreatens =
+                    ep.capper || (ep.hasNativeWeapon && evaluator.canUnitStrikePublic(static_cast<int>(eKi), uKi));
+                const bool crossDomainBlocks = !ep.ignoresCollision && uKi >= 0 &&
+                    static_cast<std::size_t>(uKi) < local.units.size() &&
+                    !local.units[static_cast<std::size_t>(uKi)].ignoresCollision;
+                if ((enemyThreatens || crossDomainBlocks) && ep.tile != INVALID_TILE)
                 {
                     const int enemyHorizonMp = std::max(1, ep.movement) * horizon;
                     for (const TilePoint dst : uniqueDests[s])
                     {
-                        if (turnSteppedRingState(static_cast<int>(eKi), ep.tile, dst, eMinR, eMaxR) <= enemyHorizonMp)
+                        const bool hitByThreat = enemyThreatens &&
+                            turnSteppedRingState(static_cast<int>(eKi), ep.tile, dst, eMinR, eMaxR) <= enemyHorizonMp;
+                        const bool hitByBlock = !hitByThreat && crossDomainBlocks &&
+                            turnSteppedState(static_cast<int>(eKi), ep.tile, dst, false) <= enemyHorizonMp;
+                        if (hitByThreat || hitByBlock)
                         {
                             basin.actorSlots.push_back(static_cast<int>(s));
                             break;
@@ -2556,8 +2632,21 @@ namespace Coordinator
             std::ranges::sort(basin.actorSlots);
             basin.actorSlots.erase(std::unique(basin.actorSlots.begin(), basin.actorSlots.end()), basin.actorSlots.end());
             if (!basin.actorSlots.empty())
+            {
+                if (isEnemyFactoryTile(ep.tile))
+                    enemyFactoryActorSlots.insert(enemyFactoryActorSlots.end(), basin.actorSlots.begin(), basin.actorSlots.end());
+                if (ep.capper)
+                    ownCaptureRiskActorSlots.insert(ownCaptureRiskActorSlots.end(), basin.actorSlots.begin(), basin.actorSlots.end());
                 enemyBasins.push_back(std::move(basin));
+            }
         }
+        auto dedupSlots = [](std::vector<int> & vec) {
+            std::ranges::sort(vec);
+            vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+        };
+        dedupSlots(ownFactoryServiceActorSlots);
+        dedupSlots(enemyFactoryActorSlots);
+        dedupSlots(ownCaptureRiskActorSlots);
         for (auto & peers : directPeerSlots)
         {
             std::ranges::sort(peers);
@@ -2586,6 +2675,32 @@ namespace Coordinator
         }
     }
 
+    void UnifiedSearchContext::markScoreDeltaDirty(
+        const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
+        std::vector<std::uint8_t> * targetDirty)
+    {
+        auto & dirty = targetDirty != nullptr ? *targetDirty : dirtyDescentSlots;
+        if (prevScore.ownServiceSpend != nextScore.ownServiceSpend ||
+            prevScore.affordableBuildSlots != nextScore.affordableBuildSlots ||
+            prevScore.ownFactoryValue != nextScore.ownFactoryValue)
+        {
+            for (const int fSlot : ownFactoryServiceActorSlots)
+                dirty[static_cast<std::size_t>(fSlot)] = 1;
+        }
+        const MilliFunds prevEnemyFac = prevScore.ownFactoryValue - prevScore.factoryValue;
+        const MilliFunds nextEnemyFac = nextScore.ownFactoryValue - nextScore.factoryValue;
+        if (prevEnemyFac != nextEnemyFac)
+        {
+            for (const int efSlot : enemyFactoryActorSlots)
+                dirty[static_cast<std::size_t>(efSlot)] = 1;
+        }
+        if (prevScore.ownCaptureRisk != nextScore.ownCaptureRisk)
+        {
+            for (const int crSlot : ownCaptureRiskActorSlots)
+                dirty[static_cast<std::size_t>(crSlot)] = 1;
+        }
+    }
+
     void UnifiedSearchContext::markTransitionDirty(
         int slot, int prevOpt, int nextOpt,
         const UnifiedTeamScore & prevScore, const UnifiedTeamScore & nextScore,
@@ -2597,6 +2712,7 @@ namespace Coordinator
             markAllSlotsDirty(&dirty);
             return;
         }
+        markScoreDeltaDirty(prevScore, nextScore, &dirty);
         if (slot < 0 || static_cast<std::size_t>(slot) >= directPeerSlots.size())
             return;
         for (const int peer : directPeerSlots[static_cast<std::size_t>(slot)])
@@ -2608,6 +2724,33 @@ namespace Coordinator
         markTileAdjDirty(nextC.destination, &dirty);
         markTileAdjDirty(prevC.target, &dirty);
         markTileAdjDirty(nextC.target, &dirty);
+        if (prevC.capture != nextC.capture)
+        {
+            for (const int sSlot : stockActorSlots)
+                dirty[static_cast<std::size_t>(sSlot)] = 1;
+            for (const int tSlot : transportActorSlots)
+                dirty[static_cast<std::size_t>(tSlot)] = 1;
+        }
+        bool touchesOwnFac = isFriendlyFactoryTile(prevC.destination) || isFriendlyFactoryTile(nextC.destination);
+        bool touchesEnemyFac = isEnemyFactoryTile(prevC.destination) || isEnemyFactoryTile(nextC.destination);
+        forEachUnloadTile(prevC, [&](TilePoint uTile) {
+            touchesOwnFac |= isFriendlyFactoryTile(uTile);
+            touchesEnemyFac |= isEnemyFactoryTile(uTile);
+        });
+        forEachUnloadTile(nextC, [&](TilePoint uTile) {
+            touchesOwnFac |= isFriendlyFactoryTile(uTile);
+            touchesEnemyFac |= isEnemyFactoryTile(uTile);
+        });
+        if (touchesOwnFac)
+        {
+            for (const int fSlot : ownFactoryServiceActorSlots)
+                dirty[static_cast<std::size_t>(fSlot)] = 1;
+        }
+        if (touchesEnemyFac)
+        {
+            for (const int efSlot : enemyFactoryActorSlots)
+                dirty[static_cast<std::size_t>(efSlot)] = 1;
+        }
         if (prevC.stockRow != nextC.stockRow || prevC.stockEndpoint != nextC.stockEndpoint ||
             prevScore.postReplyStock != nextScore.postReplyStock)
         {
@@ -2655,25 +2798,39 @@ namespace Coordinator
             }
         }
         const int horizon = std::max(1, field.horizonTurns());
-        if (slot >= 0 && static_cast<std::size_t>(slot) < problem.actors().size() &&
-            eb.tile != INVALID_TILE && c.destination != INVALID_TILE)
+        int uKi = NO_UNIT;
+        if (slot >= 0 && static_cast<std::size_t>(slot) < problem.actors().size())
+            uKi = problem.actors()[static_cast<std::size_t>(slot)].knowledgeUnitIndex;
+        if (uKi >= 0 && static_cast<std::size_t>(uKi) < local.units.size() &&
+            eb.tile != INVALID_TILE && c.destination != INVALID_TILE &&
+            local.units[static_cast<std::size_t>(uKi)].hasNativeWeapon &&
+            evaluator.canUnitStrikePublic(uKi, eb.enemyKi))
         {
-            const int uKi = problem.actors()[static_cast<std::size_t>(slot)].knowledgeUnitIndex;
-            if (uKi >= 0 && static_cast<std::size_t>(uKi) < local.units.size() &&
-                local.units[static_cast<std::size_t>(uKi)].hasNativeWeapon)
-            {
-                const auto [uMinR, uMaxR] = evaluator.unitRangePublic(uKi);
-                const int uHorizonMp = std::max(1, local.units[static_cast<std::size_t>(uKi)].movement) * horizon;
-                if (turnSteppedRingState(uKi, c.destination, eb.tile, uMinR, uMaxR) <= uHorizonMp)
-                    return true;
-            }
+            const auto [uMinR, uMaxR] = evaluator.unitRangePublic(uKi);
+            const int uHorizonMp = std::max(1, local.units[static_cast<std::size_t>(uKi)].movement) * horizon;
+            if (turnSteppedRingState(uKi, c.destination, eb.tile, uMinR, uMaxR) <= uHorizonMp)
+                return true;
         }
         if (eb.enemyKi >= 0 && static_cast<std::size_t>(eb.enemyKi) < local.units.size() &&
-            local.units[static_cast<std::size_t>(eb.enemyKi)].hasNativeWeapon &&
             eb.tile != INVALID_TILE && c.destination != INVALID_TILE)
         {
-            return turnSteppedRingState(eb.enemyKi, eb.tile, c.destination, eb.minR, eb.maxR) <=
-                std::max(1, eb.movement) * horizon;
+            const auto & ep = local.units[static_cast<std::size_t>(eb.enemyKi)];
+            const int enemyHorizonMp = std::max(1, eb.movement) * horizon;
+            const bool enemyThreatens =
+                ep.capper || (ep.hasNativeWeapon && evaluator.canUnitStrikePublic(eb.enemyKi, uKi));
+            if (enemyThreatens &&
+                turnSteppedRingState(eb.enemyKi, eb.tile, c.destination, eb.minR, eb.maxR) <= enemyHorizonMp)
+            {
+                return true;
+            }
+            const bool crossDomainBlocks = !ep.ignoresCollision && uKi >= 0 &&
+                static_cast<std::size_t>(uKi) < local.units.size() &&
+                !local.units[static_cast<std::size_t>(uKi)].ignoresCollision;
+            if (crossDomainBlocks &&
+                turnSteppedState(eb.enemyKi, eb.tile, c.destination, false) <= enemyHorizonMp)
+            {
+                return true;
+            }
         }
         return false;
     }
@@ -2695,11 +2852,6 @@ namespace Coordinator
         return prevScore.worstHqRank != nextScore.worstHqRank ||
                prevScore.bindingPolicy != nextScore.bindingPolicy ||
                prevScore.bindingTargetUnit != nextScore.bindingTargetUnit ||
-               prevScore.ownServiceSpend != nextScore.ownServiceSpend ||
-               prevScore.affordableBuildSlots != nextScore.affordableBuildSlots ||
-               prevScore.factoryValue != nextScore.factoryValue ||
-               prevScore.ownFactoryValue != nextScore.ownFactoryValue ||
-               prevScore.ownCaptureRisk != nextScore.ownCaptureRisk ||
                prevScore.ledger.breakableTerrainPhi != nextScore.ledger.breakableTerrainPhi;
     }
 
@@ -2719,11 +2871,8 @@ namespace Coordinator
             return true;
         const auto & prevC = actor.candidates[static_cast<std::size_t>(prevOpt)];
         const auto & nextC = actor.candidates[static_cast<std::size_t>(nextOpt)];
-        return prevC.capture != nextC.capture ||
-               isTerrainTargetId(prevC.targetUnitId) ||
-               isTerrainTargetId(nextC.targetUnitId) ||
-               isFriendlyFactoryTile(prevC.destination) ||
-               isFriendlyFactoryTile(nextC.destination);
+        return isTerrainTargetId(prevC.targetUnitId) ||
+               isTerrainTargetId(nextC.targetUnitId);
     }
 
     void UnifiedSearchContext::syncDirtyDescentFromExternal()
@@ -2736,6 +2885,7 @@ namespace Coordinator
             markAllSlotsDirty();
             return;
         }
+        markScoreDeltaDirty(lastDescentScore, out.bestScore);
         for (std::size_t s = 0; s < out.bestTeam.size(); ++s)
         {
             if (out.bestTeam[s] == lastDescentTeam[s])
@@ -2757,6 +2907,7 @@ namespace Coordinator
             markAllSlotsDirty(&dirtyCoupledSlots);
             return;
         }
+        markScoreDeltaDirty(lastCoupledScore, out.bestScore, &dirtyCoupledSlots);
         for (std::size_t s = 0; s < out.bestTeam.size(); ++s)
         {
             if (out.bestTeam[s] == lastCoupledTeam[s])
@@ -2821,6 +2972,7 @@ namespace Coordinator
             markAllSlotsDirty(&dirtyVacateSlots);
             return;
         }
+        markScoreDeltaDirty(prevScore, out.bestScore, &dirtyVacateSlots);
         for (std::size_t s = 0; s < out.bestTeam.size() && s < prevTeam.size(); ++s)
         {
             if (out.bestTeam[s] != prevTeam[s])
@@ -2844,6 +2996,7 @@ namespace Coordinator
             markAllSlotsDirty(&dirtyVacateSlots);
             return;
         }
+        markScoreDeltaDirty(lastVacateScore, out.bestScore, &dirtyVacateSlots);
         for (std::size_t s = 0; s < out.bestTeam.size(); ++s)
         {
             if (out.bestTeam[s] == lastVacateTeam[s])

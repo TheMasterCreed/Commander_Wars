@@ -931,6 +931,32 @@ namespace Coordinator
                 units, self.m_local.specialDestruction, self.m_local.siloRules.damageSteps, self.m_local.siloRules.blastRadius).netValue;
         }
 
+        static bool targetUnitHasLiveReplyEdge(const ResolvedPlanReply & resolved, int targetUnitId)
+        {
+            for (std::size_t v = 0; v < resolved.targets.size() && v < resolved.entries.size(); ++v)
+            {
+                if (resolved.targets[v].target.unitId != targetUnitId)
+                    continue;
+                if (v < resolved.own.chain.outcomes.size() && resolved.own.chain.outcomes[v].hpSteps <= 0)
+                    return false;
+                const auto * facts = resolved.entries[v].pFacts;
+                if (facts == nullptr || facts->tile == nullptr)
+                    return false;
+                for (const auto & sh : facts->tile->shooters)
+                {
+                    if (const auto sit = resolved.startHp.find(sh.shooterIndex);
+                        sit != resolved.startHp.end() && sit->second <= 0)
+                        continue;
+                    if (const auto cit = resolved.own.chain.chain.find(sh.shooterIndex);
+                        cit != resolved.own.chain.chain.end() && cit->second.after <= 0)
+                        continue;
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+
         template <typename PhaseTimer>
         static UnifiedTeamScore evaluateOutcomeWithTiming(
             PhaseTimer & profile,
@@ -941,7 +967,8 @@ namespace Coordinator
             const F1RetaliationResult & f1Res,
             std::span<const int> deterredShooters,
             std::int32_t abandonedCapPts,
-            std::int64_t geoProgress)
+            std::int64_t geoProgress,
+            const UnifiedTeamScore * pruneFloor)
         {
             UnifiedTeamScore score;
             score.valid = true;
@@ -953,8 +980,36 @@ namespace Coordinator
                 score.valid = false;
                 return score;
             }
-            profile.next(Profile::Phase::Forward);
+            profile.next(Profile::Phase::Headquarters);
             const auto state = self.buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+            self.m_strategicTravelBudgetExhausted = false;
+            const std::vector<int> deterredPlaceholder;
+            const bool hqSafe = self.proveHqCaptureTerminal(eval, state, vacateKills, deterredPlaceholder, false);
+            if (self.m_strategicTravelBudgetExhausted)
+                return {};
+            score.worstHqRank = {TerminalClass::Unresolved, 0, 0, 0};
+            if (deterredShooters.empty() && self.m_hqRankFn)
+            {
+                const auto hqRank = self.m_hqRankFn(eval);
+                if (hqRank.has_value())
+                    score.worstHqRank = *hqRank;
+            }
+            if (self.m_workerNeedsMainThread)
+                return UnifiedTeamScore{};
+            auto & terminal = std::get<0>(score.worstHqRank);
+            if (!hqSafe && terminal != TerminalClass::ForcedWin)
+                terminal = TerminalClass::ForcedLoss;
+            else if (terminal != TerminalClass::ForcedLoss && terminal != TerminalClass::ForcedWin)
+                terminal = TerminalClass::Unresolved;
+            // Terminal-first cutoff: ForcedLoss/Unresolved below floor terminal loses regardless of economic value.
+            if (pruneFloor != nullptr && pruneFloor->valid &&
+                terminal < std::get<0>(pruneFloor->worstHqRank))
+            {
+                profile.finish();
+                return score;
+            }
+
+            profile.next(Profile::Phase::Forward);
             const F1RetaliationResult * fwdF1 = deterredShooters.empty() ? &f1Res : nullptr;
             // Compute forward combat first so m_fast->overmatch and post-F1 state stay consistent downstream.
             F1ForwardOutcome f1FwdOut;
@@ -969,23 +1024,11 @@ namespace Coordinator
             profile.next(Profile::Phase::StrategicRisk);
             MilliFunds enemyDenialTelemetry = 0;
             // Use pre-F1 post-E0 state because enemy E0 HQ and strategic captures precede our Turn-1 F1 attacks.
-            const auto [hqSafe, enemyStratRisk] = self.computeEnemyStrategicPropertyRisk(
-                eval, state, vacateKills, &enemyDenialTelemetry);
+            const auto [hqSafeReuse, enemyStratRisk] = self.computeEnemyStrategicPropertyRisk(
+                eval, state, vacateKills, &enemyDenialTelemetry, std::optional<bool>(hqSafe));
+            (void)hqSafeReuse;
             if (self.m_strategicTravelBudgetExhausted)
                 return {};
-            profile.next(Profile::Phase::Headquarters);
-            score.worstHqRank = {TerminalClass::Unresolved, 0, 0, 0};
-            if (deterredShooters.empty() && self.m_hqRankFn)
-            {
-                const auto hqRank = self.m_hqRankFn(eval);
-                if (hqRank.has_value())
-                    score.worstHqRank = *hqRank;
-            }
-            auto & terminal = std::get<0>(score.worstHqRank);
-            if (!hqSafe && terminal != TerminalClass::ForcedWin)
-                terminal = TerminalClass::ForcedLoss;
-            else if (terminal != TerminalClass::ForcedLoss && terminal != TerminalClass::ForcedWin)
-                terminal = TerminalClass::Unresolved;
 
             profile.next(Profile::Phase::Factory);
             MilliFunds ownServices = 0;
@@ -1045,18 +1088,19 @@ namespace Coordinator
             const F1RetaliationResult & f1Res,
             std::span<const int> deterredShooters,
             std::int32_t abandonedCapPts,
-            std::int64_t geoProgress)
+            std::int64_t geoProgress,
+            const UnifiedTeamScore * pruneFloor = nullptr)
         {
             using Profile = UnifiedTeamEvaluator::EvaluationProfile;
             if (self.m_evaluationProfile != nullptr)
             {
                 Profile::Timer profile(self.m_evaluationProfile.get(), Profile::Phase::Realized);
                 return evaluateOutcomeWithTiming(profile, self, eval, vacateKills, vacate, f1Res,
-                                                 deterredShooters, abandonedCapPts, geoProgress);
+                                                 deterredShooters, abandonedCapPts, geoProgress, pruneFloor);
             }
             Profile::UnprofiledTimer profile;
             return evaluateOutcomeWithTiming(profile, self, eval, vacateKills, vacate, f1Res,
-                                             deterredShooters, abandonedCapPts, geoProgress);
+                                             deterredShooters, abandonedCapPts, geoProgress, pruneFloor);
         }
 
         static VacateRetaliationResult evaluateVacate(
@@ -1695,6 +1739,47 @@ namespace Coordinator
         return false;
     }
 
+    bool UnifiedTeamEvaluator::canUnitStrikePublic(int attackerKi, int defenderKi) const
+    {
+        if (attackerKi < 0 || defenderKi < 0 ||
+            static_cast<std::size_t>(attackerKi) >= m_local.units.size() ||
+            static_cast<std::size_t>(defenderKi) >= m_local.units.size())
+            return false;
+        const auto & att = m_local.units[static_cast<std::size_t>(attackerKi)];
+        if (!att.present || !att.hasNativeWeapon)
+            return false;
+        const auto [minR, maxR] = unitRangePublic(attackerKi);
+        if (minR <= 0 || maxR < minR)
+            return false;
+        if (!m_prewarmed && !m_local.weapon && !m_local.weaponSlots)
+            return true;
+        for (int d = minR; d <= maxR; ++d)
+        {
+            double dmg = 0.0;
+            if (m_prewarmed && m_prewarmed->tryWeapon(attackerKi, defenderKi, d, dmg))
+            {
+                if (dmg > 0.0)
+                    return true;
+                continue;
+            }
+            if (m_local.weapon)
+            {
+                if (m_local.weapon(attackerKi, defenderKi, d) > 0.0)
+                    return true;
+                continue;
+            }
+            if (m_local.weaponSlots)
+            {
+                const auto wSlots = m_local.weaponSlots(attackerKi, defenderKi, d);
+                if (wSlots[0] > 0.0 || wSlots[1] > 0.0)
+                    return true;
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
     bool UnifiedTeamEvaluator::PrewarmedCombatTables::tryWeaponSlots(
         int a, int b, int dist, std::array<double, 2> & out) const
     {
@@ -2319,30 +2404,13 @@ namespace Coordinator
         const bool bindingChanged = res.policyTrace.size() > 1 &&
             (currentFloor->bindingPolicy != batchFloor->bindingPolicy ||
              currentFloor->bindingTargetUnit != batchFloor->bindingTargetUnit);
-        if (bindingChanged && !res.score.valid)
+        if (bindingChanged)
             return false;
+        const bool terminalFloorChanged = std::get<0>(currentFloor->worstHqRank) != std::get<0>(batchFloor->worstHqRank);
         std::vector<std::size_t> replayOrder;
         replayOrder.reserve(res.policyTrace.size());
         for (std::size_t i = 0; i < res.policyTrace.size(); ++i)
             replayOrder.push_back(i);
-        if (bindingChanged && currentFloor->bindingPolicy != TacticalReply::Economic)
-        {
-            for (std::size_t pi = 1; pi < replayOrder.size(); ++pi)
-            {
-                const auto & st = res.policyTrace[replayOrder[pi]];
-                if (st.policy == currentFloor->bindingPolicy && st.targetId == currentFloor->bindingTargetUnit)
-                {
-                    if (pi > 1)
-                    {
-                        std::rotate(
-                            replayOrder.begin() + 1,
-                            replayOrder.begin() + static_cast<std::ptrdiff_t>(pi),
-                            replayOrder.begin() + static_cast<std::ptrdiff_t>(pi + 1));
-                    }
-                    break;
-                }
-            }
-        }
         UnifiedTeamScore summary;
         bool hasAny = false;
         std::int64_t accWork = 0;
@@ -2363,6 +2431,8 @@ namespace Coordinator
                 outPrunedUsed = 0;
                 return true;
             }
+            if (terminalFloorChanged && std::get<0>(pt.worstHqRank) < std::get<0>(currentFloor->worstHqRank))
+                return false;
             const auto pointPrefix = pt.primaryRankingKey();
             if (pointPrefix < floorPrefix || (pointPrefix == floorPrefix &&
                 currentFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress))
@@ -2758,18 +2828,37 @@ namespace Coordinator
         }
 
         const std::vector<int> exposed = allExposedUnits(m_problem, m_local, choices);
-        const std::vector<int> cappers = allExposedActiveCappers(m_problem, m_knowledge, m_local, choices);
 
         std::vector<std::pair<TacticalReply, int>> localPolicies;
         auto & policies = m_fast ? m_fast->policiesScratch : localPolicies;
         policies.clear();
         policies.emplace_back(TacticalReply::Economic, NO_UNIT);
-        for (const int cKi : cappers)
-            policies.emplace_back(TacticalReply::InterruptCapture, cKi);
         for (const int uKi : exposed)
             policies.emplace_back(TacticalReply::TargetUnit, uKi);
+        // Killer-policy ordering: test the incumbent's binding TargetUnit refutation first after Economic.
+        if (pruneFloor != nullptr && pruneFloor->valid &&
+            pruneFloor->bindingPolicy == TacticalReply::TargetUnit &&
+            pruneFloor->bindingTargetUnit != NO_UNIT)
+        {
+            for (std::size_t ki = 1; ki < policies.size(); ++ki)
+            {
+                if (policies[ki].second == pruneFloor->bindingTargetUnit)
+                {
+                    if (ki > 1)
+                    {
+                        std::rotate(
+                            policies.begin() + 1,
+                            policies.begin() + static_cast<std::ptrdiff_t>(ki),
+                            policies.begin() + static_cast<std::ptrdiff_t>(ki + 1));
+                    }
+                    break;
+                }
+            }
+        }
 
-        std::vector<ReplyPassEvaluation> seenOutcomes;
+        std::vector<ReplyPassEvaluation> localSeenOutcomes;
+        auto & seenOutcomes = m_fast ? m_fast->seenOutcomesScratch : localSeenOutcomes;
+        seenOutcomes.clear();
         PreparedReplyPassPlan sharedPrep;
         bool hasPrepared = false;
         bool hasEconomic = false;
@@ -2779,6 +2868,11 @@ namespace Coordinator
         for (std::size_t pi = 0; pi < policies.size(); ++pi)
         {
             const auto [pol, tgt] = policies[pi];
+            if (pi > 0 && hasPrepared && pol == TacticalReply::TargetUnit &&
+                !EvalCoreHelper::targetUnitHasLiveReplyEdge(sharedPrep.resolved, tgt))
+            {
+                continue;
+            }
             const std::int64_t workBefore = m_work;
             if (m_work < m_replayTariff)
                 return worstScore;
@@ -2801,7 +2895,7 @@ namespace Coordinator
                         return worstScore;
                     continue;
                 }
-                eval = finishReplyPassPlan(sharedPrep, m_problem, m_actingBoard, true);
+                eval = finishReplyPassPlan(sharedPrep, m_problem, m_actingBoard, pi == 0 && economicOut != nullptr);
             }
             if (!eval.valued())
                 return worstScore;
@@ -2833,7 +2927,7 @@ namespace Coordinator
 
             // Evaluate Execute outcome under unified single-owner ledger.
             UnifiedTeamScore polScore = EvalCoreHelper::evaluateOutcome(
-                *this, eval, vacRes.kills, vacRes, f1Res, {}, abandonedCapPts, 0);
+                *this, eval, vacRes.kills, vacRes, f1Res, {}, abandonedCapPts, 0, pruneFloor);
             if (!polScore.valid || m_workerNeedsMainThread)
                 return worstScore;
             // Deterred counterfactuals only take min(polScore, detScore), so an Execute loss to pruneFloor is already proved.
@@ -2853,7 +2947,7 @@ namespace Coordinator
             {
                 const VacateRetaliationResult detVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredShooters);
                 const UnifiedTeamScore detScore = EvalCoreHelper::evaluateOutcome(
-                    *this, eval, detVac.kills, detVac, f1Res, f1Res.deterredShooters, abandonedCapPts, 0);
+                    *this, eval, detVac.kills, detVac, f1Res, f1Res.deterredShooters, abandonedCapPts, 0, pruneFloor);
                 if (m_workerNeedsMainThread)
                     return worstScore;
                 if (!detScore.valid || polScore.strictlyBetterThan(detScore))
@@ -2865,7 +2959,7 @@ namespace Coordinator
             {
                 const VacateRetaliationResult detCapVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredCapShooters);
                 const UnifiedTeamScore detCapScore = EvalCoreHelper::evaluateOutcome(
-                    *this, eval, detCapVac.kills, detCapVac, f1Res, f1Res.deterredCapShooters, abandonedCapPts, 0);
+                    *this, eval, detCapVac.kills, detCapVac, f1Res, f1Res.deterredCapShooters, abandonedCapPts, 0, pruneFloor);
                 if (m_workerNeedsMainThread)
                     return worstScore;
                 if (!detCapScore.valid || polScore.strictlyBetterThan(detCapScore))

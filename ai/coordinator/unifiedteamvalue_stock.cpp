@@ -4619,12 +4619,15 @@ namespace Coordinator
         const ReplyPassEvaluation & eval,
         const PostReplyBoardState & state,
         std::span<const int> vacateKills,
-        MilliFunds * enemyDenialTelemetryOut) const
+        MilliFunds * enemyDenialTelemetryOut,
+        std::optional<bool> precomputedHqSafe) const
     {
         if (enemyDenialTelemetryOut != nullptr)
             *enemyDenialTelemetryOut = 0;
         const std::vector<int> deterredPlaceholder;
-        const bool hqSafe = proveHqCaptureTerminal(eval, state, vacateKills, deterredPlaceholder, false);
+        const bool hqSafe = precomputedHqSafe.has_value()
+            ? *precomputedHqSafe
+            : proveHqCaptureTerminal(eval, state, vacateKills, deterredPlaceholder, false);
         if (!m_static || m_local.width <= 0 || m_local.height <= 0)
             return {hqSafe, 0};
         const int capPts = m_stockField.capturePointsToCapture() > 0
