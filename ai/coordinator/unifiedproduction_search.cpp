@@ -1166,17 +1166,17 @@ namespace Coordinator
             return static_cast<MilliFunds>(std::min<__int128>(maxFunds, stocks + bestScreen));
         }
 
-        MilliFunds paidFerryCaptureCeilingForSiteTmpl(
+        MilliFunds paidFerryCaptureChainCeilingForSiteTmpl(
             const UnifiedProductionModel & mdl, const FastCache & fast,
             int siteIdx, int tmplIdx, std::int32_t wave,
-            const GreedyTurnOutcome & base, MilliFunds bestScreen, MilliFunds fallbackCeiling)
+            const GreedyTurnOutcome & base, MilliFunds fallbackChainCeiling)
         {
             const auto & input = Access::input(mdl);
             const auto & tmpl = input.templates[static_cast<std::size_t>(tmplIdx)];
             if (tmpl.captureRate <= 0 || tmpl.gridId < 0)
                 return 0;
             if (wave > 0 && tmpl.futureMovementPoints != tmpl.movementPoints)
-                return fallbackCeiling;
+                return fallbackChainCeiling;
             const auto & legs = fast.snap().boughtTransportBySiteCapTmpl;
             const std::size_t key = static_cast<std::size_t>(siteIdx) * input.templates.size() +
                 static_cast<std::size_t>(tmplIdx);
@@ -1240,52 +1240,262 @@ namespace Coordinator
                         const std::int32_t firstNext = free0 + (anySingle ? 0 : minStep);
                         if (firstNext < horizon)
                         {
-                            const std::int32_t remSteps = (horizon - 1 - free0) / minStep + (anySingle ? 1 : 0);
-                            std::vector<MilliFunds> distinctFirst;
-                            distinctFirst.reserve(reach.size());
+                            const std::size_t rCount = static_cast<std::size_t>(
+                                (horizon - 1 - free0) / minStep + (anySingle ? 1 : 0));
+                            std::vector<std::size_t> active;
+                            active.reserve(reach.size());
                             for (const std::size_t pi : reach)
                             {
                                 if (firstNext >= origClaimAt(pi))
                                     continue;
-                                const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], firstNext);
-                                const MilliFunds bv = baseValAt(pi);
-                                if (av > bv)
-                                    distinctFirst.push_back(av - bv);
+                                if (Access::propertyStreamValue(mdl, input.properties[pi], firstNext) > baseValAt(pi))
+                                    active.push_back(pi);
                             }
-                            std::sort(distinctFirst.begin(), distinctFirst.end(), std::greater<MilliFunds>{});
-                            MilliFunds distinctSum = 0;
-                            for (std::size_t k = 0; k < static_cast<std::size_t>(remSteps) && k < distinctFirst.size(); ++k)
-                                distinctSum += distinctFirst[k];
-                            MilliFunds stepDecaySum = 0;
-                            for (std::int32_t k = 1; k <= remSteps; ++k)
+                            if (rCount == 1 || active.size() == 1)
                             {
-                                const std::int32_t tk = firstNext + (k - 1) * minStep;
-                                if (tk >= horizon)
-                                    break;
-                                MilliFunds maxK = 0;
-                                for (const std::size_t pi : reach)
+                                for (const std::size_t pi : active)
                                 {
-                                    if (tk >= origClaimAt(pi))
-                                        continue;
-                                    const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], tk);
+                                    const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], firstNext);
                                     const MilliFunds bv = baseValAt(pi);
                                     if (av > bv)
-                                        maxK = std::max(maxK, av - bv);
+                                        tail = std::max(tail, av - bv);
                                 }
-                                if (maxK <= 0)
-                                    break;
-                                stepDecaySum += maxK;
                             }
-                            tail = std::min(distinctSum, stepDecaySum);
+                            else if (!active.empty())
+                            {
+                                std::vector<std::size_t> cols;
+                                if (active.size() <= rCount * rCount)
+                                {
+                                    cols = active;
+                                }
+                                else
+                                {
+                                    std::vector<std::pair<MilliFunds, std::size_t>> ranked;
+                                    ranked.reserve(active.size());
+                                    cols.reserve(rCount * rCount);
+                                    for (std::size_t k = 0; k < rCount; ++k)
+                                    {
+                                        const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * minStep;
+                                        if (tk >= horizon)
+                                            break;
+                                        ranked.clear();
+                                        for (const std::size_t pi : active)
+                                        {
+                                            if (tk >= origClaimAt(pi))
+                                                continue;
+                                            const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], tk);
+                                            const MilliFunds bv = baseValAt(pi);
+                                            if (av > bv)
+                                                ranked.emplace_back(av - bv, pi);
+                                        }
+                                        if (ranked.empty())
+                                            break;
+                                        const std::size_t take = std::min(rCount, ranked.size());
+                                        if (ranked.size() > take)
+                                        {
+                                            std::nth_element(ranked.begin(),
+                                                             ranked.begin() + static_cast<std::ptrdiff_t>(take),
+                                                             ranked.end(), [](const auto & a, const auto & b) {
+                                                                 return a.first > b.first;
+                                                             });
+                                        }
+                                        for (std::size_t i = 0; i < take; ++i)
+                                            cols.push_back(ranked[i].second);
+                                    }
+                                    std::ranges::sort(cols);
+                                    cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+                                }
+                                if (!cols.empty())
+                                {
+                                    std::vector<MilliFunds> weights(rCount * cols.size(), 0);
+                                    for (std::size_t k = 0; k < rCount; ++k)
+                                    {
+                                        const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * minStep;
+                                        if (tk >= horizon)
+                                            break;
+                                        for (std::size_t c = 0; c < cols.size(); ++c)
+                                        {
+                                            const std::size_t pi = cols[c];
+                                            if (tk >= origClaimAt(pi))
+                                                continue;
+                                            const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], tk);
+                                            const MilliFunds bv = baseValAt(pi);
+                                            if (av > bv)
+                                                weights[k * cols.size() + c] = av - bv;
+                                        }
+                                    }
+                                    tail = ProdInternal::exactSlotAssignmentUpperBound(rCount, cols.size(), weights);
+                                }
+                            }
                         }
                     }
                 }
                 bestChain = std::max(bestChain, g0 + tail);
             }
-            if (bestChain <= 0)
+            return bestChain;
+        }
+
+        constexpr std::int32_t LAG_Q16_ONE = 65536;
+        constexpr std::int32_t LAG_Q16_QUARTER = 16384;
+        constexpr std::int32_t LAG_Q16_HALF = 32768;
+        constexpr std::int32_t LAG_Q16_THREE_QUARTERS = 49152;
+        constexpr std::int32_t LAG_BISECT_INIT_STEP_Q16 = 8192;
+        constexpr int LAG_BISECT_ROUNDS = 2;
+
+        struct OptimisticSiteItemParts
+        {
+            int tmplIdx{-1};
+            MilliFunds cost{0};
+            MilliFunds totalUtil{0};
+            MilliFunds capOnlyUtil{0};
+            MilliFunds capExtraUtil{0};
+            MilliFunds nonCapUtil{0};
+            MilliFunds e0Bonus{0};
+        };
+
+        struct CostCapHullBucket
+        {
+            MilliFunds capCost{0};
+            std::vector<LpSlopeSeg> hull;
+        };
+
+        MilliFunds evalLagItemUtilQ16(const OptimisticSiteItemParts & p, std::int32_t lamQ16) noexcept
+        {
+            if (lamQ16 <= 0)
+                return p.totalUtil;
+            const std::int32_t keepQ16 = LAG_Q16_ONE - lamQ16;
+            const MilliFunds scaledCap = (p.capOnlyUtil > 0 && keepQ16 > 0)
+                ? static_cast<MilliFunds>(
+                      (static_cast<__int128>(p.capOnlyUtil) * keepQ16 + (LAG_Q16_ONE - 1)) / LAG_Q16_ONE)
+                : 0;
+            const __int128 capSide = static_cast<__int128>(scaledCap) + p.capExtraUtil;
+            const __int128 roleSide = std::max<__int128>(capSide, p.nonCapUtil);
+            const __int128 total = roleSide + p.e0Bonus;
+            return static_cast<MilliFunds>(std::min<__int128>(total, std::numeric_limits<MilliFunds>::max()));
+        }
+
+        MilliFunds evalLagPoolPenaltyQ16(MilliFunds capPool, std::int32_t lamQ16) noexcept
+        {
+            if (capPool <= 0 || lamQ16 <= 0)
                 return 0;
-            const auto maxFunds = std::numeric_limits<MilliFunds>::max();
-            return static_cast<MilliFunds>(std::min<__int128>(maxFunds, static_cast<__int128>(bestChain) + bestScreen));
+            const __int128 prod = static_cast<__int128>(capPool) * lamQ16 + (LAG_Q16_ONE - 1);
+            return static_cast<MilliFunds>(std::min<__int128>(prod / LAG_Q16_ONE, std::numeric_limits<MilliFunds>::max()));
+        }
+
+        MilliFunds computeTotalCapperPool(const UnifiedProductionModel & mdl, const GreedyTurnOutcome & base)
+        {
+            const auto & input = Access::input(mdl);
+            __int128 total = 0;
+            for (std::size_t pi = 0; pi < input.properties.size(); ++pi)
+            {
+                const auto & pr = input.properties[pi];
+                if (pr.blocked || (pr.owner == OwnerSign::Ours && !pr.singleTurnStepActivate))
+                    continue;
+                const std::int32_t earliestOwn = pr.singleTurnStepActivate ? 0 : 1;
+                const std::int32_t baseClaim = (pi < base.claims.size() && base.claims[pi] > 0)
+                    ? base.claims[pi] : input.horizonTurns;
+                if (earliestOwn >= input.horizonTurns || earliestOwn >= baseClaim)
+                    continue;
+                const MilliFunds maxV = Access::propertyStreamValue(mdl, pr, earliestOwn);
+                MilliFunds baseV = 0;
+                if (baseClaim < input.horizonTurns)
+                {
+                    baseV = Access::propertyStreamValue(mdl, pr, baseClaim);
+                    if (Access::isPropHqBlocked(mdl, pi, base.coverage) &&
+                        pr.hqEliminationValue > 0 && input.horizonTurns > 0)
+                    {
+                        const MilliFunds hqPart =
+                            (pr.hqEliminationValue * static_cast<MilliFunds>(input.horizonTurns - baseClaim)) /
+                            input.horizonTurns;
+                        baseV = std::max<MilliFunds>(0, baseV - hqPart);
+                    }
+                }
+                if (maxV > baseV)
+                    total += (maxV - baseV);
+            }
+            return static_cast<MilliFunds>(std::min<__int128>(total, std::numeric_limits<MilliFunds>::max()));
+        }
+
+        std::vector<CostCapHullBucket> buildSiteCostCapHulls(
+            std::span<const FastCache::CarryoverLpSiteHullItem> items, MilliFunds maxItemCost)
+        {
+            std::vector<MilliFunds> distinctCosts;
+            distinctCosts.reserve(items.size());
+            for (const auto & it : items)
+            {
+                if (it.cost > 0 && it.cost < maxItemCost)
+                    distinctCosts.push_back(it.cost);
+            }
+            std::ranges::sort(distinctCosts);
+            distinctCosts.erase(std::unique(distinctCosts.begin(), distinctCosts.end()), distinctCosts.end());
+            std::vector<CostCapHullBucket> buckets;
+            buckets.reserve(distinctCosts.size());
+            std::vector<FastCache::CarryoverLpSiteHullItem> filtered;
+            std::vector<FastCache::CarryoverLpSiteHullItem> hull;
+            for (const MilliFunds capC : distinctCosts)
+            {
+                filtered.clear();
+                for (const auto & it : items)
+                {
+                    if (it.cost <= capC)
+                        filtered.push_back(it);
+                }
+                if (filtered.empty())
+                    continue;
+                buildCarrySiteConcaveHull(0, 0, filtered, hull);
+                buckets.push_back({capC, hullToSlopeSegments(hull)});
+            }
+            return buckets;
+        }
+
+        std::span<const LpSlopeSeg> lookupSiteCostCapHull(
+            std::span<const CostCapHullBucket> buckets, std::span<const LpSlopeSeg> fullHull,
+            MilliFunds maxItemCost, MilliFunds maxAffordable) noexcept
+        {
+            if (maxAffordable <= 0 || fullHull.empty())
+                return {};
+            if (maxAffordable >= maxItemCost)
+                return fullHull;
+            for (std::size_t i = buckets.size(); i-- > 0;)
+            {
+                if (buckets[i].capCost <= maxAffordable)
+                    return buckets[i].hull;
+            }
+            return {};
+        }
+
+        void mergeKWaySlopeSpansInto(
+            const FastCache & fast, std::vector<LpSlopeSeg> & out)
+        {
+            const auto & spans = fast.scratchKWaySpans;
+            out.clear();
+            if (spans.empty())
+                return;
+            if (spans.size() == 1)
+            {
+                out.assign(spans[0].begin(), spans[0].end());
+                return;
+            }
+            std::size_t totalSegs = 0;
+            for (const auto sp : spans)
+                totalSegs += sp.size();
+            out.reserve(totalSegs);
+            auto & idx = fast.scratchKWayIdx;
+            idx.assign(spans.size(), 0);
+            for (std::size_t emitted = 0; emitted < totalSegs; ++emitted)
+            {
+                std::size_t bestK = spans.size();
+                for (std::size_t k = 0; k < spans.size(); ++k)
+                {
+                    if (idx[k] >= spans[k].size())
+                        continue;
+                    if (bestK == spans.size() || steeperLpSlope(spans[k][idx[k]], spans[bestK][idx[bestK]]))
+                        bestK = k;
+                }
+                if (bestK == spans.size())
+                    break;
+                out.push_back(spans[bestK][idx[bestK]++]);
+            }
         }
 
         void applyOptimisticCombatBoost(
@@ -1419,7 +1629,21 @@ namespace Coordinator
             return out;
         }
 
-        std::vector<FastCache::CarryoverLpSiteHullItem> buildOptimisticSiteHullItems(
+        void accumulateOptimisticQuoteParts(const CandidateScore & sc, OptimisticSiteItemParts & out) noexcept
+        {
+            out.totalUtil = std::max(out.totalUtil, sc.utility);
+            const MilliFunds capExtra = std::max<MilliFunds>(0, sc.residualScreenGain);
+            const MilliFunds capOnly = std::max<MilliFunds>(0, sc.capperGain - capExtra);
+            const MilliFunds nonCap = std::max({sc.combatGain, sc.screenGain, sc.transportGain, sc.resupplyGain});
+            const MilliFunds bestRole = std::max(sc.capperGain, nonCap);
+            const MilliFunds extraE0 = sc.utility > bestRole ? (sc.utility - bestRole) : 0;
+            out.capOnlyUtil = std::max(out.capOnlyUtil, capOnly);
+            out.capExtraUtil = std::max(out.capExtraUtil, capExtra);
+            out.nonCapUtil = std::max(out.nonCapUtil, nonCap);
+            out.e0Bonus = std::max(out.e0Bonus, extraE0);
+        }
+
+        std::vector<OptimisticSiteItemParts> buildOptimisticSiteItemParts(
             const UnifiedProductionModel & mdl, int siteIdx, std::int32_t wave,
             MilliFunds maxSpend, const GreedyTurnOutcome & base,
             const OptimisticCornerStates & corners)
@@ -1432,9 +1656,11 @@ namespace Coordinator
             MilliFunds padHoldPad = 0;
             if (hasPadE0 && static_cast<std::size_t>(siteIdx) < fast->snap().siteOneTurnHoldValue.size())
                 padHoldPad = fast->snap().siteOneTurnHoldValue[static_cast<std::size_t>(siteIdx)];
-            std::vector<FastCache::CarryoverLpSiteHullItem> items;
+            std::vector<OptimisticSiteItemParts> items;
             const auto & buildables = input.sites[static_cast<std::size_t>(siteIdx)].buildableTemplateIndices;
             items.reserve(buildables.size());
+            const MilliFunds fallbackChain = corners.paidFerryCaptureCeiling > corners.paidFerryBestScreen
+                ? (corners.paidFerryCaptureCeiling - corners.paidFerryBestScreen) : 0;
             for (const int ti : buildables)
             {
                 if (ti < 0 || static_cast<std::size_t>(ti) >= input.templates.size())
@@ -1443,34 +1669,61 @@ namespace Coordinator
                 if (c <= 0 || c > maxSpend)
                     continue;
                 const auto & tmpl = input.templates[static_cast<std::size_t>(ti)];
-                MilliFunds bestU = Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, base).utility;
-                bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.directCombat).utility);
-                bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.indirectCombat).utility);
-                bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr).utility);
+                OptimisticSiteItemParts part;
+                part.tmplIdx = ti;
+                part.cost = c;
+                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, base), part);
+                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.directCombat), part);
+                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.indirectCombat), part);
+                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr), part);
                 if (tmpl.canCapture || tmpl.isTransporter)
-                    bestU = std::max(bestU, Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.capperUnlocked).utility);
+                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.capperUnlocked), part);
                 if (tmpl.canCapture && corners.paidFerryCaptureCeiling > 0 && fast != nullptr)
                 {
                     const bool hullAvail = (base.boughtCapperTransportSlots > 0) ||
                         (corners.minOtherCapperTrCost(siteIdx) <= maxSpend - c);
                     if (hullAvail)
                     {
-                        const MilliFunds siteFerryUb = paidFerryCaptureCeilingForSiteTmpl(
-                            mdl, *fast, siteIdx, ti, wave, base,
-                            corners.paidFerryBestScreen, corners.paidFerryCaptureCeiling);
-                        bestU = std::max(bestU, siteFerryUb);
+                        const MilliFunds chainUb = paidFerryCaptureChainCeilingForSiteTmpl(
+                            mdl, *fast, siteIdx, ti, wave, base, fallbackChain);
+                        if (chainUb > 0)
+                        {
+                            part.capOnlyUtil = std::max(part.capOnlyUtil, chainUb);
+                            part.capExtraUtil = std::max(part.capExtraUtil, corners.paidFerryBestScreen);
+                            const __int128 ferryTot = static_cast<__int128>(chainUb) + corners.paidFerryBestScreen;
+                            const MilliFunds siteFerryUb = static_cast<MilliFunds>(
+                                std::min<__int128>(std::numeric_limits<MilliFunds>::max(), ferryTot));
+                            part.totalUtil = std::max(part.totalUtil, siteFerryUb);
+                        }
                     }
                 }
                 if (hasPadE0)
                 {
                     const auto e0Root = Access::computeE0PadOutcome(
                         mdl, siteIdx, ti, wave, base.coverage, base.absorbedE0StrikerMask);
-                    const __int128 sum = static_cast<__int128>(bestU) + padHoldPad + e0Root.enemyCounterLoss + e0Root.absorbedAltThreat;
-                    bestU = static_cast<MilliFunds>(std::min<__int128>(std::numeric_limits<MilliFunds>::max(), sum));
+                    const __int128 padExtra = static_cast<__int128>(padHoldPad) +
+                        e0Root.enemyCounterLoss + e0Root.absorbedAltThreat;
+                    part.e0Bonus = static_cast<MilliFunds>(std::min<__int128>(
+                        std::numeric_limits<MilliFunds>::max(), static_cast<__int128>(part.e0Bonus) + padExtra));
+                    const __int128 sum = static_cast<__int128>(part.totalUtil) + padExtra;
+                    part.totalUtil = static_cast<MilliFunds>(std::min<__int128>(std::numeric_limits<MilliFunds>::max(), sum));
                 }
-                if (bestU > 0)
-                    items.push_back({ti, c, bestU});
+                if (part.totalUtil > 0)
+                    items.push_back(part);
             }
+            return items;
+        }
+
+        std::vector<FastCache::CarryoverLpSiteHullItem> buildOptimisticSiteHullItems(
+            const UnifiedProductionModel & mdl, int siteIdx, std::int32_t wave,
+            MilliFunds maxSpend, const GreedyTurnOutcome & base,
+            const OptimisticCornerStates & corners)
+        {
+            const auto parts = buildOptimisticSiteItemParts(mdl, siteIdx, wave, maxSpend, base, corners);
+            std::vector<FastCache::CarryoverLpSiteHullItem> items;
+            items.reserve(parts.size());
+            for (const auto & p : parts)
+                items.push_back({p.tmplIdx, p.cost, p.totalUtil});
             return items;
         }
 
@@ -2588,6 +2841,7 @@ namespace Coordinator
             std::vector<std::vector<FastCache::CarryoverLpSiteHullItem>> siteOptItems;
             std::vector<MilliFunds> siteMaxCost;
             std::vector<std::vector<LpSlopeSeg>> siteSlopeHulls;
+            std::vector<std::vector<CostCapHullBucket>> siteCostCapHulls;
             std::vector<std::vector<LpSlopeSeg>> suffixSlopeHulls;
             std::vector<std::vector<LpSlopeSeg>> refillSiteSlopeHulls;
             std::vector<std::uint8_t> suffixCanUnlockRefill;
@@ -2611,6 +2865,90 @@ namespace Coordinator
             MilliFunds allCarryCumOrd{0};
             bool hasCarryOrdSubBound{false};
             UnifiedProductionModel::ProdCarryBoundHint carryHint;
+            std::int32_t lagCapLamQ16{0};
+            std::vector<std::vector<FastCache::CarryoverLpSiteHullItem>> lagSiteOptItems;
+            std::vector<MilliFunds> lagSiteMaxCost;
+            std::vector<std::vector<LpSlopeSeg>> lagSiteSlopeHulls;
+            std::vector<std::vector<CostCapHullBucket>> lagSiteCostCapHulls;
+            std::vector<std::vector<LpSlopeSeg>> lagSuffixSlopeHulls;
+            std::vector<std::vector<LpSlopeSeg>> lagRefillSiteSlopeHulls;
+            std::vector<LpSlopeSeg> lagWave1SlopeHull;
+            std::vector<LpSlopeSeg> lagJointW1CarryHull;
+            std::vector<LpSlopeSeg> lagAllFutureHull;
+            std::vector<LpSlopeSeg> lagTailWave1Hull;
+            std::vector<LpSlopeSeg> lagTailJointHull;
+            std::vector<LpSlopeSeg> lagTailAllFutureHull;
+            MilliFunds lagWave1BaseU{0};
+            MilliFunds lagJointBaseU{0};
+            MilliFunds lagAllFutureBaseU{0};
+        };
+
+        struct LeaveOneOutTracker
+        {
+            std::vector<MilliFunds> bestWithout;
+            std::vector<MilliFunds> maxPrunedUb;
+            bool valid{false};
+
+            void init(std::size_t nSites, MilliFunds saveOnlyValue)
+            {
+                bestWithout.assign(nSites, saveOnlyValue);
+                maxPrunedUb.assign(nSites, 0);
+                valid = true;
+            }
+
+            void recordLeaf(const ProductionModelInput & input, std::span<const int> sites,
+                            std::span<const ProductionBuildOrder> orders, MilliFunds totalVal)
+            {
+                if (!valid)
+                    return;
+                for (std::size_t p = 0; p < sites.size() && p < bestWithout.size(); ++p)
+                {
+                    const TilePoint tile = input.sites[static_cast<std::size_t>(sites[p])].tile;
+                    const bool used = std::ranges::any_of(orders, [tile](const ProductionBuildOrder & o) {
+                        return o.tile == tile;
+                    });
+                    if (!used && totalVal > bestWithout[p])
+                        bestWithout[p] = totalVal;
+                }
+            }
+
+            void recordPrunedOrders(const ProductionModelInput & input, std::span<const int> sites,
+                                    std::span<const ProductionBuildOrder> orders, MilliFunds ubVal)
+            {
+                if (!valid)
+                    return;
+                for (std::size_t p = 0; p < sites.size() && p < maxPrunedUb.size(); ++p)
+                {
+                    const TilePoint tile = input.sites[static_cast<std::size_t>(sites[p])].tile;
+                    const bool used = std::ranges::any_of(orders, [tile](const ProductionBuildOrder & o) {
+                        return o.tile == tile;
+                    });
+                    if (!used && ubVal > maxPrunedUb[p])
+                        maxPrunedUb[p] = ubVal;
+                }
+            }
+
+            void recordPrunedUsedMask(std::span<const std::uint8_t> usedSites, MilliFunds ubVal)
+            {
+                if (!valid)
+                    return;
+                for (std::size_t p = 0; p < usedSites.size() && p < maxPrunedUb.size(); ++p)
+                {
+                    if (usedSites[p] == 0 && ubVal > maxPrunedUb[p])
+                        maxPrunedUb[p] = ubVal;
+                }
+            }
+
+            void mergeFrom(const LeaveOneOutTracker & other)
+            {
+                if (!valid || !other.valid || bestWithout.size() != other.bestWithout.size())
+                    return;
+                for (std::size_t p = 0; p < bestWithout.size(); ++p)
+                {
+                    bestWithout[p] = std::max(bestWithout[p], other.bestWithout[p]);
+                    maxPrunedUb[p] = std::max(maxPrunedUb[p], other.maxPrunedUb[p]);
+                }
+            }
         };
 
         struct ExactSearchCtx
@@ -2630,6 +2968,7 @@ namespace Coordinator
             MilliFunds seedFloor{0};
             std::int64_t branchWorkBudget{UNBOUNDED_PROD_WORK_BUDGET};
             MilliFunds minWave1CapperTransportCost{std::numeric_limits<MilliFunds>::max()};
+            LeaveOneOutTracker * leaveOneOut{nullptr};
         };
 
         bool canStageExactCapperFerry(const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
@@ -2806,25 +3145,43 @@ namespace Coordinator
             const UnifiedProductionModel::ProdCarryBoundHint * carryHint = nullptr;
             const FastCache::StateBoundEntry * leafSbPtr = nullptr;
             UnifiedProductionModel::ProdCarryBoundHint leafCarryHint;
+            const auto & input = Access::input(mdl);
+            const auto recordPrunedLeaf = [&](MilliFunds ubTotal) {
+                if (ctx.leaveOneOut != nullptr && !fast.relaxPaidFerryPassengerCollisions)
+                    ctx.leaveOneOut->recordPrunedOrders(input, ctx.sites, leafOrders, ubTotal);
+            };
             if (ctx.boundTable != nullptr)
             {
                 if (floorHint > 0)
                 {
                     if (!ctx.boundTable->hasTomorrowBound)
+                    {
+                        recordPrunedLeaf(leafState.utility);
                         return;
+                    }
                     const MilliFunds effRemFunds = saturatingAddFunds(leafState.remainingFunds, relaxedExtraBudget(fast));
-                    if (evalTomorrowUpperBoundAtBudget(
-                            *ctx.boundTable, ctx.boundTable->wave1SlopeHull, ctx.boundTable->jointW1CarryHull,
-                            ctx.boundTable->allFutureHull, effRemFunds) < floorHint)
+                    const MilliFunds rootTmrwUb = evalTomorrowUpperBoundAtBudget(
+                        *ctx.boundTable, ctx.boundTable->wave1SlopeHull, ctx.boundTable->jointW1CarryHull,
+                        ctx.boundTable->allFutureHull, effRemFunds);
+                    if (rootTmrwUb < floorHint)
+                    {
+                        recordPrunedLeaf(saturatingAddFunds(leafState.utility, rootTmrwUb));
                         return;
+                    }
                     if (!leafOrders.empty())
                         leafSbPtr = findOrFillStateBoundEntry(ctx, mdl, ctx.sites.size(), leafState);
-                    if (leafSbPtr != nullptr &&
-                        evalTomorrowUpperBoundAtBudget(
+                    if (leafSbPtr != nullptr)
+                    {
+                        const MilliFunds sbTmrwUb = evalTomorrowUpperBoundAtBudget(
                             *ctx.boundTable, leafSbPtr->wave1Hull, leafSbPtr->jointW1CarryHull,
                             leafSbPtr->allFutureHull, effRemFunds, leafSbPtr->carryWaveSum,
-                            leafSbPtr->carrySynergyAndJumpAllowance, leafSbPtr->allCarryCumOrd) < floorHint)
-                        return;
+                            leafSbPtr->carrySynergyAndJumpAllowance, leafSbPtr->allCarryCumOrd);
+                        if (sbTmrwUb < floorHint)
+                        {
+                            recordPrunedLeaf(saturatingAddFunds(leafState.utility, sbTmrwUb));
+                            return;
+                        }
+                    }
                 }
                 if (!fast.relaxPaidFerryPassengerCollisions &&
                     ctx.boundTable->hasTomorrowBound && !ctx.boundTable->carryWaveBounds.empty())
@@ -2854,8 +3211,13 @@ namespace Coordinator
             if (tmrwExhausted)
                 localBest.budgetExhausted = true;
             if (prunedByFloor && leafState.utility + tomorrow < bestFloor)
+            {
+                recordPrunedLeaf(bestFloor);
                 return;
+            }
             const MilliFunds total = leafState.utility + tomorrow;
+            if (ctx.leaveOneOut != nullptr && !fast.relaxPaidFerryPassengerCollisions && !tmrwExhausted)
+                ctx.leaveOneOut->recordLeaf(input, ctx.sites, leafOrders, total);
             if (std::tie(total, leafState.remainingFunds, leafState.utility) >
                 std::tie(localBest.totalValue, localBest.remainingFunds, localBest.todayUtility))
             {
@@ -3231,10 +3593,18 @@ namespace Coordinator
                                         double prefFrac = 1.0, MilliFunds prefUtility = 0,
                                         std::optional<MilliFunds> precomputedScreenSlack = std::nullopt)
         {
+            const auto markExhaustedOnExit = qScopeGuard([&] {
+                if (workSpent >= ctx.branchWorkBudget)
+                    localBest.budgetExhausted = true;
+            });
             if (workSpent >= ctx.branchWorkBudget || !canVisitPaidFerryChoices(mdl, site, ti, state))
                 return;
             const auto & input = Access::input(mdl);
             const auto & fast = Access::fast(mdl);
+            const auto recordFerryPrune = [&](MilliFunds floorVal) {
+                if (ctx.leaveOneOut != nullptr && !fast.relaxPaidFerryPassengerCollisions)
+                    ctx.leaveOneOut->recordPrunedOrders(input, ctx.sites, purchased, floorVal);
+            };
             const ProductionFerryWork work{workSpent, ctx.branchWorkBudget, false, fast.paidFerryCollisionSink, fast.relaxPaidFerryPassengerCollisions};
             const auto fundsAfterPurchase = state.remainingFunds - Access::templateCostFor(mdl, site, ti, 0);
             const auto & legs = fast.snap().boughtTransportBySiteCapTmpl;
@@ -3338,9 +3708,14 @@ namespace Coordinator
                     if (!relaxedBest.budgetExhausted)
                     {
                         if (relaxedBest.totalValue <= curFloor)
+                        {
+                            recordFerryPrune(curFloor);
                             return;
+                        }
                         effMinReqGain = tightenPaidFerryMinGain(
                             effMinReqGain, preferredGain, prefUtility, prefFrac, relaxedBest.totalValue, curFloor);
+                        if (effMinReqGain > 0)
+                            recordFerryPrune(curFloor);
                     }
                 }
                 else
@@ -3379,10 +3754,17 @@ namespace Coordinator
                     if (!relaxedBest.budgetExhausted)
                     {
                         if (relaxedBest.totalValue <= curFloor)
+                        {
+                            recordFerryPrune(curFloor);
                             return;
+                        }
                         if (noE0Pad)
+                        {
                             effMinReqGain = tightenPaidFerryMinGain(
                                 effMinReqGain, bestCompactGain, bestCompactGain, 1.0, relaxedBest.totalValue, curFloor);
+                            if (effMinReqGain > 0)
+                                recordFerryPrune(curFloor);
+                        }
                     }
                     const ProductionFerryOfferVisitor visitRest = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
                         if (preferred != boarding && std::ranges::find(triedLastCompact, boarding) == triedLastCompact.end())
@@ -3422,9 +3804,14 @@ namespace Coordinator
                     hasGlobalRelax = true;
                     globalRelaxVal = relaxedBest.totalValue;
                     if (globalRelaxVal <= curFloor)
+                    {
+                        recordFerryPrune(curFloor);
                         return;
+                    }
                     effMinReqGain = tightenPaidFerryMinGain(
                         effMinReqGain, preferredGain, prefUtility, prefFrac, globalRelaxVal, curFloor);
+                    if (effMinReqGain > 0)
+                        recordFerryPrune(curFloor);
                 }
             }
             // True Lazy CBS: Stage 1 solves best chain per hull itinerary, Stage 2 verifies each itinerary via relaxed upper bound.
@@ -3458,10 +3845,15 @@ namespace Coordinator
                 return;
             const MilliFunds curFloor2 = std::max(localBest.totalValue, ctx.seedFloor);
             if (hasGlobalRelax && globalRelaxVal <= curFloor2)
+            {
+                recordFerryPrune(curFloor2);
                 return;
+            }
             MilliFunds stage2MinGain = hasGlobalRelax
                 ? tightenPaidFerryMinGain(effMinReqGain, preferredGain, prefUtility, prefFrac, globalRelaxVal, curFloor2)
                 : effMinReqGain;
+            if (stage2MinGain > 0)
+                recordFerryPrune(curFloor2);
             if (!hasGlobalRelax && workSpent < ctx.branchWorkBudget)
             {
                 // When preferred was non-paid (e.g. live boat), use Stage 1's max-gain paid chain for the global hull-relaxed bound.
@@ -3480,10 +3872,17 @@ namespace Coordinator
                     if (!relaxedBest.budgetExhausted)
                     {
                         if (relaxedBest.totalValue <= curFloor2)
+                        {
+                            recordFerryPrune(curFloor2);
                             return;
+                        }
                         if (noE0Pad)
+                        {
                             stage2MinGain = tightenPaidFerryMinGain(
                                 stage2MinGain, bestIt->gain, bestIt->gain, 1.0, relaxedBest.totalValue, curFloor2);
+                            if (stage2MinGain > 0)
+                                recordFerryPrune(curFloor2);
+                        }
                     }
                 }
             }
@@ -3548,6 +3947,8 @@ namespace Coordinator
                 }
                 if (info.exhausted || info.maxTotal > curFloor)
                     verifiedLegs.push_back({lf, rKey});
+                else
+                    recordFerryPrune(curFloor);
             }
             if (verifiedLegs.empty() || workSpent >= ctx.branchWorkBudget)
                 return;
@@ -3564,11 +3965,18 @@ namespace Coordinator
                 const MilliFunds curFloor = std::max(localBest.totalValue, ctx.seedFloor);
                 const auto & info = checkedHullRelax[vLeg.rKey];
                 if (!info.exhausted && info.maxTotal <= curFloor)
+                {
+                    recordFerryPrune(curFloor);
                     continue;
+                }
                 MilliFunds legMinGain = stage2MinGain;
                 if (!info.exhausted && noE0Pad)
+                {
                     legMinGain = tightenPaidFerryMinGain(
                         stage2MinGain, info.refGain, info.refGain, 1.0, info.maxTotal, curFloor);
+                    if (legMinGain > 0)
+                        recordFerryPrune(curFloor);
+                }
                 bool legCollided = std::ranges::find(stage1CollidedLegs, vLeg.lf) != stage1CollidedLegs.end();
                 {
                     ScopedPaidFerryCollisionWatch watch(fast);
@@ -3701,12 +4109,15 @@ namespace Coordinator
                 const MilliFunds prefUtility = candidate == candidates.end() ? 0 : candidate->utility;
                 if (preferred)
                     applyTo(ti, nullptr, localBest, false);
+                if (!canVisitPaidFerryChoices(mdl, fillSite, ti, st))
+                    continue;
+                const MilliFunds tiScreenSlack = computePaidFerryResidualScreenSlack(mdl, fillSite, ti, st);
                 visitExactPaidFerryChoices(ctx, mdl, fillSite, ti, st, preferred, prefGain, ord, workSpent, localBest,
                     [&](const auto & boarding, MilliFunds gain) { applyTo(ti, &boarding, localBest, true, gain); },
                     [&](const auto & boarding, MilliFunds gain, ProductionPlan & rBest, MilliFunds slack, bool clearSched) {
                         applyTo(ti, &boarding, rBest, true, gain, true, slack, clearSched);
                     },
-                    0, prefCollided, prefFrac, prefUtility);
+                    0, prefCollided, prefFrac, prefUtility, tiScreenSlack);
             }
             if (workSpent >= ctx.branchWorkBudget)
                 localBest.budgetExhausted = true;
@@ -3870,6 +4281,9 @@ namespace Coordinator
             if (prefRes.boarding)
                 advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
                     directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, localBest, nullptr, false, std::nullopt);
+            if (!canVisitPaidFerryChoices(mdl, site, ti, leaf))
+                return;
+            const MilliFunds tiScreenSlack = computePaidFerryResidualScreenSlack(mdl, site, ti, leaf);
             visitExactPaidFerryChoices(ctx, mdl, site, ti, leaf, prefRes.boarding, prefRes.capperGain, canonOrders, workSpent, localBest,
                 [&](const auto & boarding, MilliFunds gain) {
                     advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
@@ -3879,7 +4293,7 @@ namespace Coordinator
                     advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
                         directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, rBest, &boarding, true, gain, true, slack, clearSched);
                 },
-                0, prefCollided, prefRes.coveredReliefShare, prefRes.utility);
+                0, prefCollided, prefRes.coveredReliefShare, prefRes.utility, tiScreenSlack);
         }
 
         void evaluateExactLeafClosure(
@@ -3939,92 +4353,6 @@ namespace Coordinator
 
         using ExactScoreFrame = std::vector<std::vector<CachedTemplateScore>>;
 
-        MilliFunds evalFilteredSiteHull(
-            std::span<const FastCache::CarryoverLpSiteHullItem> items,
-            std::span<const LpSlopeSeg> fullHull,
-            MilliFunds maxItemCost,
-            MilliFunds budget)
-        {
-            if (budget <= 0 || fullHull.empty())
-                return 0;
-            if (budget >= maxItemCost)
-                return evalLpSlopeCeiling(fullHull, budget);
-            std::vector<FastCache::CarryoverLpSiteHullItem> filtered;
-            filtered.reserve(items.size());
-            for (const auto & item : items)
-            {
-                if (item.cost <= budget)
-                    filtered.push_back(item);
-            }
-            if (filtered.empty())
-                return 0;
-            std::vector<FastCache::CarryoverLpSiteHullItem> hull;
-            buildCarrySiteConcaveHull(0, 0, filtered, hull);
-            return evalLpSlopeCeiling(hullToSlopeSegments(hull), budget);
-        }
-
-        void mergeTwoSlopeListsInto(
-            std::span<const LpSlopeSeg> a, std::span<const LpSlopeSeg> b,
-            std::vector<LpSlopeSeg> & out)
-        {
-            out.clear();
-            out.reserve(a.size() + b.size());
-            std::size_t i = 0;
-            std::size_t j = 0;
-            while (i < a.size() && j < b.size())
-            {
-                if (steeperLpSlope(a[i], b[j]))
-                    out.push_back(a[i++]);
-                else
-                    out.push_back(b[j++]);
-            }
-            while (i < a.size())
-                out.push_back(a[i++]);
-            while (j < b.size())
-                out.push_back(b[j++]);
-        }
-
-        void mergeSiteBoundSegsInto(
-            const FastCache & fast,
-            std::span<const FastCache::CarryoverLpSiteHullItem> items,
-            std::span<const LpSlopeSeg> fullHull,
-            MilliFunds maxItemCost,
-            MilliFunds maxAffordable,
-            std::vector<LpSlopeSeg> & accum)
-        {
-            if (fullHull.empty() || maxAffordable <= 0)
-                return;
-            if (maxAffordable >= maxItemCost)
-            {
-                mergeTwoSlopeListsInto(accum, fullHull, fast.scratchMergeTmp);
-                accum.swap(fast.scratchMergeTmp);
-                return;
-            }
-            auto & filtered = fast.scratchFilteredItems;
-            filtered.clear();
-            for (const auto & item : items)
-            {
-                if (item.cost <= maxAffordable)
-                    filtered.push_back(item);
-            }
-            if (filtered.empty())
-                return;
-            auto & hull = fast.scratchFilteredHull;
-            hull.clear();
-            buildCarrySiteConcaveHull(0, 0, filtered, hull);
-            std::vector<LpSlopeSeg> localSegs;
-            localSegs.reserve(hull.size());
-            for (std::size_t i = 1; i < hull.size(); ++i)
-            {
-                const MilliFunds dC = hull[i].cost - hull[i - 1].cost;
-                const MilliFunds dU = hull[i].util - hull[i - 1].util;
-                if (dC > 0 && dU > 0)
-                    localSegs.push_back({dU, dC});
-            }
-            mergeTwoSlopeListsInto(accum, localSegs, fast.scratchMergeTmp);
-            accum.swap(fast.scratchMergeTmp);
-        }
-
         MilliFunds evalStateWave1UpperBound(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             std::size_t pos, const GreedyTurnOutcome & state, MilliFunds wave1Budget,
@@ -4077,6 +4405,106 @@ namespace Coordinator
 
         std::vector<LpSlopeSeg> trimHullPrefix(std::span<const LpSlopeSeg> segs, MilliFunds skipCost);
 
+        void populateProjectedSubtreeKeyView(
+            const UnifiedProductionModel & mdl, const GreedyTurnOutcome & state,
+            std::span<const int> keySites, std::int32_t cacheWave,
+            std::span<const int> w0ReadSites, std::span<const int> futureSites,
+            bool includeWave2, bool projectActiveClaims,
+            std::vector<std::uint64_t> & covBitsOut,
+            std::vector<std::int32_t> & stopKeyOut,
+            std::vector<std::int32_t> & claimsOut,
+            FastCache::TomorrowCacheKeyView & viewOut)
+        {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            if (fast == nullptr || input.disableSearchBounds)
+            {
+                populateCarryTomorrowKeyView(mdl, state, keySites, cacheWave, covBitsOut, stopKeyOut, viewOut);
+                viewOut.projectedClaims = projectActiveClaims;
+                return;
+            }
+            const DynamicBitMask * m0 = w0ReadSites.empty() ? nullptr : carryCoverageReadMask(mdl, w0ReadSites, 0);
+            const bool needW1 = input.horizonTurns > 2 && !futureSites.empty();
+            const DynamicBitMask * m1 = needW1 ? carryCoverageReadMask(mdl, futureSites, 1) : nullptr;
+            const bool needW2 = includeWave2 && input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN && !futureSites.empty();
+            const DynamicBitMask * m2 = needW2 ? carryCoverageReadMask(mdl, futureSites, 2) : nullptr;
+            const bool canProjectCov =
+                (w0ReadSites.empty() || m0 != nullptr) &&
+                (!needW1 || m1 != nullptr) &&
+                (!needW2 || m2 != nullptr);
+            DynamicBitMask obsMask;
+            if (canProjectCov)
+            {
+                if (m0 != nullptr)
+                    obsMask.orWith(*m0);
+                if (m1 != nullptr)
+                    obsMask.orWith(*m1);
+                if (m2 != nullptr)
+                    obsMask.orWith(*m2);
+                if (needW2)
+                {
+                    const auto & snap = fast->snap();
+                    for (const int fSite : futureSites)
+                    {
+                        const auto sIdx = static_cast<std::size_t>(fSite);
+                        if (sIdx < snap.siteOverrunTurn.size() &&
+                            snap.siteOverrunTurn[sIdx] < input.horizonTurns - 1 &&
+                            sIdx < snap.siteOverrunEnemies.size())
+                        {
+                            for (const auto ei : snap.siteOverrunEnemies[sIdx])
+                                obsMask.set(ei);
+                        }
+                    }
+                }
+            }
+            const std::int32_t normCombatCnt =
+                (state.directCapital > 0 || state.combatCount > 0 || input.totalFriendlyCombatCapital > 0) ? 1 : 0;
+            const std::int32_t normCapperCnt =
+                (fast->anyTransportTemplate || fast->snap().totalWaitingLiveTransportSlots > 0)
+                    ? state.capperCount : 0;
+            covBitsOut.resize(state.coverage.size());
+            if (canProjectCov)
+            {
+                for (std::size_t i = 0; i < state.coverage.size(); ++i)
+                    covBitsOut[i] = obsMask.test(i) ? std::bit_cast<std::uint64_t>(state.coverage[i]) : 0;
+                stopKeyOut.resize(state.threatStopTurns.size());
+                for (std::size_t i = 0; i < state.threatStopTurns.size(); ++i)
+                    stopKeyOut[i] = obsMask.test(i) ? state.threatStopTurns[i] : input.horizonTurns;
+                appendCoveredReliefKey(stopKeyOut, state.coveredRelief, &obsMask);
+            }
+            else
+            {
+                std::ranges::transform(state.coverage, covBitsOut.begin(), [](double coverage) {
+                    return std::bit_cast<std::uint64_t>(coverage);
+                });
+                stopKeyOut.assign(state.threatStopTurns.begin(), state.threatStopTurns.end());
+                appendCoveredReliefKey(stopKeyOut, state.coveredRelief);
+            }
+            if (projectActiveClaims)
+            {
+                claimsOut.clear();
+                claimsOut.reserve(fast->futureMemoClaimProps.size());
+                for (const int pi : fast->futureMemoClaimProps)
+                {
+                    const auto uPi = static_cast<std::size_t>(pi);
+                    claimsOut.push_back(uPi < state.claims.size() ? state.claims[uPi] : 0);
+                }
+            }
+            else
+            {
+                claimsOut.assign(state.claims.begin(), state.claims.end());
+            }
+            viewOut = FastCache::TomorrowCacheKeyView{
+                cacheWave, state.remainingFunds, state.directCapital, state.directVehicles,
+                normCombatCnt, state.screens.additionalBodies, state.screens.assignedVehicles,
+                state.indirectCount, normCapperCnt, state.antiAirCapital, state.naval, projectActiveClaims,
+                state.combatTransportSlots, state.boughtCombatTransportSlots,
+                state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
+                state.boughtCombatTrSiteMask.view(), state.supportReservationMask.view(),
+                state.capperFerrySeatState.view(), state.absorbedE0StrikerMask.view(),
+                keySites, covBitsOut, claimsOut, stopKeyOut, state.frontBoughtCap};
+        }
+
         const FastCache::StateBoundEntry * findOrFillStateBoundEntry(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             std::size_t pos, const GreedyTurnOutcome & state)
@@ -4087,14 +4515,14 @@ namespace Coordinator
             auto & fast = const_cast<FastCache &>(Access::fast(mdl));
             if (fast.relaxPaidFerryPassengerCollisions)
                 return nullptr;
-            std::vector<std::int32_t> stopKey;
-            std::vector<std::uint64_t> covBits;
             FastCache::TomorrowCacheKeyView view;
             const std::int32_t remTag =
                 PROD_STATE_BOUND_KEY_TAG - static_cast<std::int32_t>(ctx.sites.size() - pos);
-            populateCarryTomorrowKeyView(mdl, state, ctx.futureSites, remTag, covBits, stopKey, view);
+            const auto w0RemSites = pos < ctx.sites.size() ? ctx.sites.subspan(pos) : std::span<const int>{};
+            populateProjectedSubtreeKeyView(
+                mdl, state, ctx.futureSites, remTag, w0RemSites, ctx.futureSites, false, ctx.projectActiveClaims,
+                fast.scratchProjectedCovBits, fast.scratchProjectedStopKey, fast.scratchProjectedClaims, view);
             view.tomorrowFunds = bt.wave1MaxIncome + ctx.funds;
-            view.projectedClaims = ctx.projectActiveClaims;
             if (const auto it = fast.stateBoundCache.find(view); it != fast.stateBoundCache.end())
                 return &it->second;
             if (fast.masterTomorrowReadCache != nullptr)
@@ -4210,6 +4638,124 @@ namespace Coordinator
             return upper;
         }
 
+        struct Wave0HullEvalView
+        {
+            std::span<const MilliFunds> siteMaxCost;
+            std::span<const std::vector<LpSlopeSeg>> siteSlopeHulls;
+            std::span<const std::vector<CostCapHullBucket>> siteCostCapHulls;
+            std::span<const std::vector<LpSlopeSeg>> suffixSlopeHulls;
+            std::span<const std::vector<LpSlopeSeg>> refillSiteSlopeHulls;
+            std::span<const LpSlopeSeg> tailWave1;
+            std::span<const LpSlopeSeg> tailJoint;
+            std::span<const LpSlopeSeg> tailAllFuture;
+            MilliFunds wave1BaseU{0};
+            MilliFunds jointBaseU{0};
+            MilliFunds allFutureBaseU{0};
+            MilliFunds carryWaveSum{0};
+            MilliFunds carryAllowance{0};
+            bool hasTomorrowBound{false};
+            bool hasCarryOrdSubBound{false};
+            bool hasAllFuture{false};
+        };
+
+        MilliFunds evalWave0HullViewBound(
+            const FastCache & fast, std::size_t pos, std::size_t nSites,
+            std::span<const std::uint8_t> usedSites,
+            bool needRefill, MilliFunds remFunds,
+            const Wave0HullEvalView & hv,
+            std::span<const LpSlopeSeg> stateW0Hull)
+        {
+            bool needCustomMerge = needRefill;
+            if (!needCustomMerge)
+            {
+                for (std::size_t p = pos; p < nSites; ++p)
+                {
+                    if (remFunds < hv.siteMaxCost[p])
+                    {
+                        needCustomMerge = true;
+                        break;
+                    }
+                }
+            }
+            std::span<const LpSlopeSeg> activeToday = hv.suffixSlopeHulls[pos];
+            if (needCustomMerge)
+            {
+                fast.scratchKWaySpans.clear();
+                for (std::size_t p = pos; p < nSites; ++p)
+                {
+                    const auto sp = lookupSiteCostCapHull(
+                        hv.siteCostCapHulls[p], hv.siteSlopeHulls[p], hv.siteMaxCost[p], remFunds);
+                    if (!sp.empty())
+                        fast.scratchKWaySpans.push_back(sp);
+                }
+                if (needRefill)
+                {
+                    for (std::size_t p = 0; p < pos; ++p)
+                    {
+                        if (usedSites[p] == 0 && !hv.refillSiteSlopeHulls[p].empty())
+                            fast.scratchKWaySpans.push_back(hv.refillSiteSlopeHulls[p]);
+                    }
+                }
+                mergeKWaySlopeSpansInto(fast, fast.scratchCustomToday);
+                activeToday = fast.scratchCustomToday;
+            }
+            const bool useStateW0 = !stateW0Hull.empty() && !needRefill;
+            if (!hv.hasTomorrowBound)
+            {
+                const MilliFunds uRoot = evalLpSlopeCeiling(activeToday, remFunds);
+                return useStateW0 ? std::min(uRoot, evalLpSlopeCeiling(stateW0Hull, remFunds)) : uRoot;
+            }
+            const auto evalJointPretrimmed = [&](std::span<const LpSlopeSeg> todayHull,
+                                                 std::span<const LpSlopeSeg> tailHull,
+                                                 MilliFunds baseU, MilliFunds extraOffset) {
+                const __int128 sum = static_cast<__int128>(evalMergedLpSlopeCeiling(todayHull, tailHull, remFunds)) +
+                    baseU + extraOffset;
+                return static_cast<MilliFunds>(std::min<__int128>(std::numeric_limits<MilliFunds>::max(), sum));
+            };
+            MilliFunds cap = evalJointPretrimmed(activeToday, hv.tailWave1, hv.wave1BaseU, hv.carryWaveSum);
+            if (hv.hasCarryOrdSubBound)
+                cap = std::min(cap, evalJointPretrimmed(activeToday, hv.tailJoint, hv.jointBaseU, hv.carryAllowance));
+            if (hv.hasAllFuture)
+                cap = std::min(cap, evalJointPretrimmed(activeToday, hv.tailAllFuture, hv.allFutureBaseU, 0));
+            if (useStateW0)
+            {
+                cap = std::min(cap, evalJointPretrimmed(stateW0Hull, hv.tailWave1, hv.wave1BaseU, hv.carryWaveSum));
+                if (hv.hasCarryOrdSubBound)
+                    cap = std::min(cap, evalJointPretrimmed(stateW0Hull, hv.tailJoint, hv.jointBaseU, hv.carryAllowance));
+                if (hv.hasAllFuture)
+                    cap = std::min(cap, evalJointPretrimmed(stateW0Hull, hv.tailAllFuture, hv.allFutureBaseU, 0));
+            }
+            return cap;
+        }
+
+        MilliFunds evalWave0LagBodyUpperBound(
+            const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
+            std::size_t pos, const GreedyTurnOutcome & state,
+            std::span<const std::uint8_t> usedSites,
+            bool skippedEarlierSite, MilliFunds remFunds,
+            bool allowRefillFromCurrentPos = false)
+        {
+            const auto & bt = *ctx.boundTable;
+            const auto & fast = Access::fast(mdl);
+            const std::size_t refillCheckPos =
+                (allowRefillFromCurrentPos && pos > 0) ? (pos - 1) : pos;
+            const bool canUnlockRefill = refillCheckPos < bt.suffixCanUnlockRefill.size() &&
+                (bt.suffixCanUnlockRefill[refillCheckPos] != 0 ||
+                 state.directCapital > ctx.rootState.directCapital ||
+                 state.boughtCapperTransportSlots > ctx.rootState.boughtCapperTransportSlots ||
+                 state.boughtCombatTransportSlots > ctx.rootState.boughtCombatTransportSlots ||
+                 !fast.snap().guardedFerryEnemyList.empty());
+            const Wave0HullEvalView hv{
+                bt.lagSiteMaxCost, bt.lagSiteSlopeHulls, bt.lagSiteCostCapHulls,
+                bt.lagSuffixSlopeHulls, bt.lagRefillSiteSlopeHulls,
+                bt.lagTailWave1Hull, bt.lagTailJointHull, bt.lagTailAllFutureHull,
+                bt.lagWave1BaseU, bt.lagJointBaseU, bt.lagAllFutureBaseU,
+                bt.carryWaveSum, bt.carrySynergyAndJumpAllowance,
+                bt.hasTomorrowBound, bt.hasCarryOrdSubBound, !bt.lagAllFutureHull.empty()};
+            return evalWave0HullViewBound(
+                fast, pos, ctx.sites.size(), usedSites, skippedEarlierSite && canUnlockRefill, remFunds, hv, {});
+        }
+
         MilliFunds evalWave0SubtreeUpperBound(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             std::size_t pos, const GreedyTurnOutcome & state,
@@ -4228,45 +4774,6 @@ namespace Coordinator
                  state.boughtCapperTransportSlots > ctx.rootState.boughtCapperTransportSlots ||
                  state.boughtCombatTransportSlots > ctx.rootState.boughtCombatTransportSlots ||
                  !fast.snap().guardedFerryEnemyList.empty());
-            bool needCustomMerge = skippedEarlierSite && canUnlockRefill;
-            if (!needCustomMerge)
-            {
-                for (std::size_t p = pos; p < ctx.sites.size(); ++p)
-                {
-                    if (remFunds < bt.siteMaxCost[p])
-                    {
-                        needCustomMerge = true;
-                        break;
-                    }
-                }
-            }
-            std::span<const LpSlopeSeg> activeToday = bt.suffixSlopeHulls[pos];
-            if (needCustomMerge)
-            {
-                auto & customToday = fast.scratchCustomToday;
-                customToday.clear();
-                for (std::size_t p = pos; p < ctx.sites.size(); ++p)
-                    mergeSiteBoundSegsInto(fast, bt.siteOptItems[p], bt.siteSlopeHulls[p], bt.siteMaxCost[p], remFunds, customToday);
-                if (skippedEarlierSite && canUnlockRefill)
-                {
-                    for (std::size_t p = 0; p < pos; ++p)
-                    {
-                        if (usedSites[p] == 0 && !bt.refillSiteSlopeHulls[p].empty())
-                        {
-                            mergeTwoSlopeListsInto(customToday, bt.refillSiteSlopeHulls[p], fast.scratchMergeTmp);
-                            customToday.swap(fast.scratchMergeTmp);
-                        }
-                    }
-                }
-                activeToday = customToday;
-            }
-            const bool useStateW0 = stateBoundOverride != nullptr &&
-                !stateBoundOverride->wave0SuffixHull.empty() && !(skippedEarlierSite && canUnlockRefill);
-            if (!bt.hasTomorrowBound)
-            {
-                const MilliFunds uRoot = evalLpSlopeCeiling(activeToday, remFunds);
-                return useStateW0 ? std::min(uRoot, evalLpSlopeCeiling(stateBoundOverride->wave0SuffixHull, remFunds)) : uRoot;
-            }
             const std::span<const LpSlopeSeg> tailW1 = stateBoundOverride != nullptr
                 ? std::span<const LpSlopeSeg>(stateBoundOverride->tailWave1Hull)
                 : std::span<const LpSlopeSeg>(bt.tailWave1Hull);
@@ -4281,29 +4788,29 @@ namespace Coordinator
             const MilliFunds allFutBaseU = stateBoundOverride != nullptr ? stateBoundOverride->allFutureBaseU : bt.allFutureBaseU;
             const bool hasAllFuture = stateBoundOverride != nullptr
                 ? !stateBoundOverride->allFutureHull.empty() : !bt.allFutureHull.empty();
-            const auto evalJointPretrimmed = [&](std::span<const LpSlopeSeg> todayHull,
-                                                 std::span<const LpSlopeSeg> tailHull,
-                                                 MilliFunds baseU, MilliFunds extraOffset) {
-                const __int128 sum = static_cast<__int128>(evalMergedLpSlopeCeiling(todayHull, tailHull, remFunds)) +
-                    baseU + extraOffset;
-                return static_cast<MilliFunds>(std::min<__int128>(std::numeric_limits<MilliFunds>::max(), sum));
-            };
             const MilliFunds effCarrySum =
                 stateBoundOverride != nullptr ? stateBoundOverride->carryWaveSum : bt.carryWaveSum;
             const MilliFunds effCarryAllow =
                 stateBoundOverride != nullptr ? stateBoundOverride->carrySynergyAndJumpAllowance : bt.carrySynergyAndJumpAllowance;
-            MilliFunds cap = evalJointPretrimmed(activeToday, tailW1, w1BaseU, effCarrySum);
-            if (bt.hasCarryOrdSubBound)
-                cap = std::min(cap, evalJointPretrimmed(activeToday, tailJoint, jointBaseU, effCarryAllow));
-            if (hasAllFuture)
-                cap = std::min(cap, evalJointPretrimmed(activeToday, tailAllFuture, allFutBaseU, 0));
-            if (useStateW0)
+            const std::span<const LpSlopeSeg> stateW0 = stateBoundOverride != nullptr
+                ? std::span<const LpSlopeSeg>(stateBoundOverride->wave0SuffixHull)
+                : std::span<const LpSlopeSeg>{};
+            const Wave0HullEvalView hv{
+                bt.siteMaxCost, bt.siteSlopeHulls, bt.siteCostCapHulls,
+                bt.suffixSlopeHulls, bt.refillSiteSlopeHulls,
+                tailW1, tailJoint, tailAllFuture,
+                w1BaseU, jointBaseU, allFutBaseU,
+                effCarrySum, effCarryAllow,
+                bt.hasTomorrowBound, bt.hasCarryOrdSubBound, hasAllFuture};
+            MilliFunds cap = evalWave0HullViewBound(
+                fast, pos, ctx.sites.size(), usedSites, skippedEarlierSite && canUnlockRefill, remFunds, hv, stateW0);
+            // Relaxed paid-ferry probes freeze claims across riders, so cap-pool conservation applies only outside relaxed probes.
+            if (bt.lagCapLamQ16 > 0 && !fast.relaxPaidFerryPassengerCollisions)
             {
-                cap = std::min(cap, evalJointPretrimmed(stateBoundOverride->wave0SuffixHull, tailW1, w1BaseU, effCarrySum));
-                if (bt.hasCarryOrdSubBound)
-                    cap = std::min(cap, evalJointPretrimmed(stateBoundOverride->wave0SuffixHull, tailJoint, jointBaseU, effCarryAllow));
-                if (hasAllFuture)
-                    cap = std::min(cap, evalJointPretrimmed(stateBoundOverride->wave0SuffixHull, tailAllFuture, allFutBaseU, 0));
+                const MilliFunds lagBody = evalWave0LagBodyUpperBound(
+                    ctx, mdl, pos, state, usedSites, skippedEarlierSite, remFunds, allowRefillFromCurrentPos);
+                const MilliFunds lagPen = evalLagPoolPenaltyQ16(computeTotalCapperPool(mdl, state), bt.lagCapLamQ16);
+                cap = std::min(cap, saturatingAddFunds(lagBody, lagPen));
             }
             return cap;
         }
@@ -4402,7 +4909,11 @@ namespace Coordinator
                 const MilliFunds ubFast = evalWave0SubtreeUpperBound(
                     ctx, mdl, pos, state, usedSites, localOrders.size() < pos, effRem);
                 if (state.utility + ubFast < bestFloor)
+                {
+                    if (ctx.leaveOneOut != nullptr && !fast.relaxPaidFerryPassengerCollisions)
+                        ctx.leaveOneOut->recordPrunedUsedMask(usedSites, saturatingAddFunds(state.utility, ubFast));
                     return;
+                }
                 // Root-gap guard: skip StateBoundEntry construction when state matches root or already clears bestFloor.
                 if (pos >= 2 && !localOrders.empty() && bestFloor > state.utility)
                 {
@@ -4413,7 +4924,11 @@ namespace Coordinator
                             ctx, mdl, pos, state, usedSites, localOrders.size() < pos, effRem,
                             stateBoundPtr);
                         if (state.utility + ubTight < bestFloor)
+                        {
+                            if (ctx.leaveOneOut != nullptr && !fast.relaxPaidFerryPassengerCollisions)
+                                ctx.leaveOneOut->recordPrunedUsedMask(usedSites, saturatingAddFunds(state.utility, ubTight));
                             return;
+                        }
                     }
                 }
             }
@@ -4427,6 +4942,7 @@ namespace Coordinator
             std::vector<int> usedPrefixSites;
             std::vector<std::uint64_t> subCovBits;
             std::vector<std::int32_t> subStopKey;
+            std::vector<std::int32_t> subClaims;
             FastCache::TomorrowCacheKeyView subView;
             const std::size_t baseOrderCount = localOrders.size();
             const MilliFunds beforeTotal = localBest.totalValue;
@@ -4451,10 +4967,9 @@ namespace Coordinator
                 usedPrefixSites.reserve(pos);
                 for (std::size_t p = 0; p < pos; ++p)
                     usedPrefixSites.push_back(usedSites[p] != 0 ? 1 : 0);
-                populateCarryTomorrowKeyView(
+                populateProjectedSubtreeKeyView(
                     mdl, state, usedPrefixSites, PROD_EXACT_SUBTREE_KEY_TAG_BASE - static_cast<std::int32_t>(pos),
-                    subCovBits, subStopKey, subView);
-                subView.projectedClaims = ctx.projectActiveClaims;
+                    ctx.sites, ctx.futureSites, true, ctx.projectActiveClaims, subCovBits, subStopKey, subClaims, subView);
                 if (const auto subIt = mutFast.exactSubtreeCache.find(subView); subIt != mutFast.exactSubtreeCache.end())
                 {
                     const auto & entry = subIt->second;
@@ -4465,6 +4980,22 @@ namespace Coordinator
                             ++mutFast.prof.submaskHits;
                         const MilliFunds candTotal = state.utility + entry.bestLeafTotal;
                         const MilliFunds candToday = state.utility + entry.bestTodayUtility;
+                        if (ctx.leaveOneOut != nullptr)
+                        {
+                            for (std::size_t p = 0; p < nSites; ++p)
+                            {
+                                if (usedSites[p] != 0)
+                                    continue;
+                                const TilePoint pTile = input.sites[static_cast<std::size_t>(ctx.sites[p])].tile;
+                                const bool usedInSuf = std::ranges::any_of(entry.suffixOrders, [pTile](const ProductionBuildOrder & o) {
+                                    return o.tile == pTile;
+                                });
+                                if (!usedInSuf && candTotal > ctx.leaveOneOut->bestWithout[p])
+                                    ctx.leaveOneOut->bestWithout[p] = candTotal;
+                                if (candTotal > ctx.leaveOneOut->maxPrunedUb[p])
+                                    ctx.leaveOneOut->maxPrunedUb[p] = candTotal;
+                            }
+                        }
                         if (std::tie(candTotal, entry.bestRemainingFunds, candToday) >
                             std::tie(localBest.totalValue, localBest.remainingFunds, localBest.todayUtility))
                         {
@@ -4483,6 +5014,8 @@ namespace Coordinator
                     {
                         if (mutFast.prof.enabled)
                             ++mutFast.prof.submaskHits;
+                        if (ctx.leaveOneOut != nullptr)
+                            ctx.leaveOneOut->recordPrunedUsedMask(usedSites, bestFloor);
                         return;
                     }
                 }
@@ -4536,11 +5069,69 @@ namespace Coordinator
                                 }
                             }
                         }
+                        const MilliFunds effAfterFunds =
+                            saturatingAddFunds(state.remainingFunds - tCost, relaxBudgetBoost);
                         const MilliFunds ubAfter = evalWave0SubtreeUpperBound(
                             ctx, mdl, pos + 1, state, usedSites, localOrders.size() < pos,
-                            saturatingAddFunds(state.remainingFunds - tCost, relaxBudgetBoost), stateBoundPtr, true);
-                        if (state.utility + optItemU + ubAfter < curFloor)
+                            effAfterFunds, stateBoundPtr, true);
+                        const MilliFunds itemTotalUb = saturatingAddFunds(state.utility, saturatingAddFunds(optItemU, ubAfter));
+                        if (itemTotalUb < curFloor)
+                        {
+                            if (ctx.leaveOneOut != nullptr && !fast.relaxPaidFerryPassengerCollisions)
+                                ctx.leaveOneOut->recordPrunedUsedMask(usedSites, itemTotalUb);
                             return;
+                        }
+                        // Joint Lagrangian RCVF shares one capture pool across (pos, ti), suffix sites, and Wave 1.
+                        if (ctx.boundTable->lagCapLamQ16 > 0 && !fast.relaxPaidFerryPassengerCollisions)
+                        {
+                            const std::int32_t lamQ16 = ctx.boundTable->lagCapLamQ16;
+                            MilliFunds lagItemU = 0;
+                            if (enumeratedCaptureGain.has_value())
+                            {
+                                const MilliFunds effSlack = cachedScreenSlack.has_value()
+                                    ? *cachedScreenSlack
+                                    : computePaidFerryResidualScreenSlack(mdl, site, ti, state);
+                                const MilliFunds extra = paidFerryMaxExtraOverGain(mdl, fast, site, ti, state, effSlack);
+                                const std::int32_t keepQ16 = LAG_Q16_ONE - lamQ16;
+                                const MilliFunds scaledCap = (*enumeratedCaptureGain > 0 && keepQ16 > 0)
+                                    ? static_cast<MilliFunds>(
+                                          (static_cast<__int128>(*enumeratedCaptureGain) * keepQ16 + (LAG_Q16_ONE - 1)) /
+                                          LAG_Q16_ONE)
+                                    : 0;
+                                lagItemU = saturatingAddFunds(scaledCap, extra);
+                            }
+                            else
+                            {
+                                MilliFunds preLagU = preSc.utility;
+                                if (preSc.role == ProductionRole::Capture && preSc.capperGain > preSc.residualScreenGain)
+                                {
+                                    const MilliFunds preCapRaw = preSc.capperGain - preSc.residualScreenGain;
+                                    const MilliFunds preDisc = static_cast<MilliFunds>(
+                                        (static_cast<__int128>(preCapRaw) * lamQ16) / LAG_Q16_ONE);
+                                    preLagU = std::max<MilliFunds>(0, preSc.utility - preDisc);
+                                }
+                                lagItemU = preLagU;
+                                for (const auto & item : ctx.boundTable->lagSiteOptItems[pos])
+                                {
+                                    if (item.tmplIdx == ti)
+                                    {
+                                        lagItemU = std::max(lagItemU, item.util);
+                                        break;
+                                    }
+                                }
+                            }
+                            const MilliFunds lagBodyAfter = evalWave0LagBodyUpperBound(
+                                ctx, mdl, pos + 1, state, usedSites, localOrders.size() < pos, effAfterFunds, true);
+                            const MilliFunds lagPen = evalLagPoolPenaltyQ16(computeTotalCapperPool(mdl, state), lamQ16);
+                            const MilliFunds lagTotalUb = saturatingAddFunds(
+                                state.utility, saturatingAddFunds(lagItemU, saturatingAddFunds(lagBodyAfter, lagPen)));
+                            if (lagTotalUb < curFloor)
+                            {
+                                if (ctx.leaveOneOut != nullptr)
+                                    ctx.leaveOneOut->recordPrunedUsedMask(usedSites, lagTotalUb);
+                                return;
+                            }
+                        }
                     }
                     auto next = state;
                     CandidateScore committedSc = preSc;
@@ -4664,7 +5255,11 @@ namespace Coordinator
                         const MilliFunds extra = paidFerryMaxExtraOverGain(mdl, fast, site, ti, state, tiScreenSlack);
                         const __int128 cover = static_cast<__int128>(state.utility) + ubAfter + extra;
                         if (static_cast<__int128>(curFloor) > cover)
+                        {
                             minReqGain = static_cast<MilliFunds>(static_cast<__int128>(curFloor) - cover);
+                            if (ctx.leaveOneOut != nullptr)
+                                ctx.leaveOneOut->recordPrunedUsedMask(usedSites, curFloor);
+                        }
                     }
                     visitExactPaidFerryChoices(ctx, mdl, site, ti, state, preferred, prefGain, localOrders, workSpent, localBest,
                         [&](const auto & boarding, MilliFunds gain) {
@@ -5131,6 +5726,234 @@ namespace Coordinator
             }
         }
 
+        MilliFunds evalLagRootUpperBoundAtQ16(
+            const MckpWave0BoundTable & table,
+            std::span<const std::vector<OptimisticSiteItemParts>> w0Parts,
+            std::span<const std::vector<OptimisticSiteItemParts>> w1Parts,
+            MilliFunds funds, MilliFunds capPoolRoot, std::int32_t lamQ16)
+        {
+            std::vector<LpSlopeSeg> w0Hull;
+            std::vector<FastCache::CarryoverLpSiteHullItem> tmpItems;
+            std::vector<FastCache::CarryoverLpSiteHullItem> tmpHull;
+            for (const auto & siteParts : w0Parts)
+            {
+                tmpItems.clear();
+                for (const auto & pt : siteParts)
+                {
+                    const MilliFunds u = evalLagItemUtilQ16(pt, lamQ16);
+                    if (u > 0)
+                        tmpItems.push_back({pt.tmplIdx, pt.cost, u});
+                }
+                if (tmpItems.empty())
+                    continue;
+                buildCarrySiteConcaveHull(0, 0, tmpItems, tmpHull);
+                w0Hull = mergeTwoSlopeLists(w0Hull, hullToSlopeSegments(tmpHull));
+            }
+            const MilliFunds pen = evalLagPoolPenaltyQ16(capPoolRoot, lamQ16);
+            if (!table.hasTomorrowBound)
+                return saturatingAddFunds(evalLpSlopeCeiling(w0Hull, funds), pen);
+            std::vector<LpSlopeSeg> w1Hull;
+            for (const auto & fParts : w1Parts)
+            {
+                tmpItems.clear();
+                for (const auto & pt : fParts)
+                {
+                    const MilliFunds u = evalLagItemUtilQ16(pt, lamQ16);
+                    if (u > 0)
+                        tmpItems.push_back({pt.tmplIdx, pt.cost, u});
+                }
+                if (tmpItems.empty())
+                    continue;
+                buildCarrySiteConcaveHull(0, 0, tmpItems, tmpHull);
+                w1Hull = mergeTwoSlopeLists(w1Hull, hullToSlopeSegments(tmpHull));
+            }
+            const MilliFunds w1Base = evalLpSlopeCeiling(w1Hull, table.wave1MaxIncome);
+            const auto tailW1 = trimHullPrefix(w1Hull, table.wave1MaxIncome);
+            MilliFunds cap = saturatingAddFunds(
+                evalMergedLpSlopeCeiling(w0Hull, tailW1, funds), saturatingAddFunds(w1Base, table.carryWaveSum));
+            if (table.hasCarryOrdSubBound)
+            {
+                const auto joint = mergeTwoSlopeLists(w1Hull, table.carryAboveOrdMergedHull);
+                const MilliFunds jBase = evalLpSlopeCeiling(joint, table.wave1MaxIncome);
+                const auto tailJ = trimHullPrefix(joint, table.wave1MaxIncome);
+                cap = std::min(cap, saturatingAddFunds(
+                    evalMergedLpSlopeCeiling(w0Hull, tailJ, funds),
+                    saturatingAddFunds(jBase, table.carrySynergyAndJumpAllowance)));
+            }
+            if (!table.allCarryMergedHull.empty() || !w1Hull.empty())
+            {
+                const auto allF = table.allCarryMergedHull.empty()
+                    ? w1Hull : mergeTwoSlopeLists(w1Hull, table.allCarryMergedHull);
+                const MilliFunds fixedFut = saturatingAddFunds(table.wave1MaxIncome, table.allCarryCumOrd);
+                const MilliFunds aBase = evalLpSlopeCeiling(allF, fixedFut);
+                const auto tailA = trimHullPrefix(allF, fixedFut);
+                cap = std::min(cap, saturatingAddFunds(evalMergedLpSlopeCeiling(w0Hull, tailA, funds), aBase));
+            }
+            return saturatingAddFunds(cap, pen);
+        }
+
+        void populateLagBoundTableAtQ16(
+            const UnifiedProductionModel & mdl, std::span<const int> sites,
+            std::span<const MilliFunds> rootUtilBySiteTmpl,
+            std::span<const std::vector<OptimisticSiteItemParts>> w0Parts,
+            std::span<const std::vector<OptimisticSiteItemParts>> w1Parts,
+            std::int32_t lamQ16, MckpWave0BoundTable & table)
+        {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            const std::size_t nSites = sites.size();
+            const std::size_t nRootTmpls = input.templates.size();
+            const auto emptyLegs = decltype(fast->snap().boughtTransportBySiteCapTmpl){};
+            const auto & legs = fast != nullptr ? fast->snap().boughtTransportBySiteCapTmpl : emptyLegs;
+            table.lagCapLamQ16 = lamQ16;
+            table.lagSiteOptItems.resize(nSites);
+            table.lagSiteMaxCost.assign(nSites, 0);
+            table.lagSiteSlopeHulls.resize(nSites);
+            table.lagSiteCostCapHulls.resize(nSites);
+            table.lagSuffixSlopeHulls.resize(nSites + 1);
+            table.lagRefillSiteSlopeHulls.resize(nSites);
+            for (std::size_t p = nSites; p-- > 0;)
+            {
+                const int sIdx = sites[p];
+                std::vector<FastCache::CarryoverLpSiteHullItem> items;
+                std::vector<FastCache::CarryoverLpSiteHullItem> refillItems;
+                MilliFunds maxC = 0;
+                for (const auto & pt : w0Parts[p])
+                {
+                    const MilliFunds u = evalLagItemUtilQ16(pt, lamQ16);
+                    if (u <= 0)
+                        continue;
+                    const FastCache::CarryoverLpSiteHullItem it{pt.tmplIdx, pt.cost, u};
+                    items.push_back(it);
+                    maxC = std::max(maxC, pt.cost);
+                    const std::size_t stKey =
+                        static_cast<std::size_t>(sIdx) * nRootTmpls + static_cast<std::size_t>(pt.tmplIdx);
+                    const bool isRefill = rootUtilBySiteTmpl[stKey] <= 0 ||
+                        (input.templates[static_cast<std::size_t>(pt.tmplIdx)].canCapture &&
+                         stKey < legs.size() && !legs[stKey].empty());
+                    if (isRefill)
+                        refillItems.push_back(it);
+                }
+                std::vector<FastCache::CarryoverLpSiteHullItem> hull;
+                buildCarrySiteConcaveHull(0, 0, items, hull);
+                table.lagSiteSlopeHulls[p] = hullToSlopeSegments(hull);
+                table.lagSiteCostCapHulls[p] = buildSiteCostCapHulls(items, maxC);
+                table.lagSuffixSlopeHulls[p] = mergeTwoSlopeLists(
+                    table.lagSiteSlopeHulls[p], table.lagSuffixSlopeHulls[p + 1]);
+                table.lagSiteOptItems[p] = std::move(items);
+                table.lagSiteMaxCost[p] = maxC;
+                if (!refillItems.empty())
+                {
+                    std::vector<FastCache::CarryoverLpSiteHullItem> rHull;
+                    buildCarrySiteConcaveHull(0, 0, refillItems, rHull);
+                    table.lagRefillSiteSlopeHulls[p] = hullToSlopeSegments(rHull);
+                }
+            }
+            if (!table.hasTomorrowBound)
+                return;
+            std::vector<FastCache::CarryoverLpSiteHullItem> tmpItems;
+            std::vector<FastCache::CarryoverLpSiteHullItem> tmpHull;
+            for (const auto & fParts : w1Parts)
+            {
+                tmpItems.clear();
+                for (const auto & pt : fParts)
+                {
+                    const MilliFunds u = evalLagItemUtilQ16(pt, lamQ16);
+                    if (u > 0)
+                        tmpItems.push_back({pt.tmplIdx, pt.cost, u});
+                }
+                if (tmpItems.empty())
+                    continue;
+                buildCarrySiteConcaveHull(0, 0, tmpItems, tmpHull);
+                table.lagWave1SlopeHull = mergeTwoSlopeLists(table.lagWave1SlopeHull, hullToSlopeSegments(tmpHull));
+            }
+            if (!table.hasCarryOrdSubBound)
+            {
+                table.lagJointW1CarryHull = table.lagWave1SlopeHull;
+                table.lagAllFutureHull = table.lagWave1SlopeHull;
+                table.lagWave1BaseU = evalLpSlopeCeiling(table.lagWave1SlopeHull, table.wave1MaxIncome);
+                table.lagTailWave1Hull = trimHullPrefix(table.lagWave1SlopeHull, table.wave1MaxIncome);
+                table.lagJointBaseU = table.lagWave1BaseU;
+                table.lagTailJointHull = table.lagTailWave1Hull;
+                table.lagAllFutureBaseU = table.lagWave1BaseU;
+                table.lagTailAllFutureHull = table.lagTailWave1Hull;
+                return;
+            }
+            table.lagJointW1CarryHull = mergeTwoSlopeLists(table.lagWave1SlopeHull, table.carryAboveOrdMergedHull);
+            table.lagAllFutureHull = table.allCarryMergedHull.empty()
+                ? table.lagWave1SlopeHull
+                : mergeTwoSlopeLists(table.lagWave1SlopeHull, table.allCarryMergedHull);
+            const MilliFunds fixedFut = saturatingAddFunds(table.wave1MaxIncome, table.allCarryCumOrd);
+            table.lagWave1BaseU = evalLpSlopeCeiling(table.lagWave1SlopeHull, table.wave1MaxIncome);
+            table.lagTailWave1Hull = trimHullPrefix(table.lagWave1SlopeHull, table.wave1MaxIncome);
+            table.lagJointBaseU = evalLpSlopeCeiling(table.lagJointW1CarryHull, table.wave1MaxIncome);
+            table.lagTailJointHull = trimHullPrefix(table.lagJointW1CarryHull, table.wave1MaxIncome);
+            table.lagAllFutureBaseU = evalLpSlopeCeiling(table.lagAllFutureHull, fixedFut);
+            table.lagTailAllFutureHull = trimHullPrefix(table.lagAllFutureHull, fixedFut);
+        }
+
+        void optimizeLagrangianCapMultiplier(
+            const UnifiedProductionModel & mdl, std::span<const int> sites,
+            MilliFunds funds, const GreedyTurnOutcome & rootState,
+            std::span<const MilliFunds> rootUtilBySiteTmpl,
+            std::span<const std::vector<OptimisticSiteItemParts>> w0Parts,
+            std::span<const std::vector<OptimisticSiteItemParts>> w1Parts,
+            MckpWave0BoundTable & table)
+        {
+            bool anyCapPart = false;
+            for (const auto & sp : w0Parts)
+            {
+                for (const auto & pt : sp)
+                {
+                    if (pt.capOnlyUtil > 0)
+                    {
+                        anyCapPart = true;
+                        break;
+                    }
+                }
+                if (anyCapPart)
+                    break;
+            }
+            if (!anyCapPart)
+                return;
+            const MilliFunds capPoolRoot = computeTotalCapperPool(mdl, rootState);
+            const MilliFunds baseUb = evalLagRootUpperBoundAtQ16(table, w0Parts, w1Parts, funds, capPoolRoot, 0);
+            std::int32_t bestLam = 0;
+            MilliFunds bestUb = baseUb;
+            constexpr std::array<std::int32_t, 4> GRID_Q16{
+                LAG_Q16_QUARTER, LAG_Q16_HALF, LAG_Q16_THREE_QUARTERS, LAG_Q16_ONE};
+            for (const std::int32_t candLam : GRID_Q16)
+            {
+                const MilliFunds u = evalLagRootUpperBoundAtQ16(table, w0Parts, w1Parts, funds, capPoolRoot, candLam);
+                if (u < bestUb)
+                {
+                    bestUb = u;
+                    bestLam = candLam;
+                }
+            }
+            std::int32_t step = LAG_BISECT_INIT_STEP_Q16;
+            for (int r = 0; r < LAG_BISECT_ROUNDS; ++r)
+            {
+                const std::array<std::int32_t, 2> neighbors{
+                    std::max<std::int32_t>(0, bestLam - step),
+                    std::min<std::int32_t>(LAG_Q16_ONE, bestLam + step)};
+                for (const std::int32_t candLam : neighbors)
+                {
+                    if (candLam == bestLam)
+                        continue;
+                    const MilliFunds u = evalLagRootUpperBoundAtQ16(table, w0Parts, w1Parts, funds, capPoolRoot, candLam);
+                    if (u < bestUb)
+                    {
+                        bestUb = u;
+                        bestLam = candLam;
+                    }
+                }
+                step /= 2;
+            }
+            if (bestLam > 0 && bestUb < baseUb)
+                populateLagBoundTableAtQ16(mdl, sites, rootUtilBySiteTmpl, w0Parts, w1Parts, bestLam, table);
+        }
+
         void buildMckpWave0BoundTable(
             const UnifiedProductionModel & mdl, std::span<const int> sites, std::span<const int> futureSites,
             MilliFunds funds, const GreedyTurnOutcome & rootState,
@@ -5143,6 +5966,7 @@ namespace Coordinator
             table.siteOptItems.resize(nSites);
             table.siteMaxCost.assign(nSites, 0);
             table.siteSlopeHulls.resize(nSites);
+            table.siteCostCapHulls.resize(nSites);
             table.suffixSlopeHulls.resize(nSites + 1);
             table.refillSiteSlopeHulls.resize(nSites);
             table.suffixCanUnlockRefill.assign(nSites + 1, 0);
@@ -5152,14 +5976,19 @@ namespace Coordinator
             bool anySuffixUnlock = hasGuarded;
             const auto emptyLegs = decltype(fast->snap().boughtTransportBySiteCapTmpl){};
             const auto & legs = fast != nullptr ? fast->snap().boughtTransportBySiteCapTmpl : emptyLegs;
+            std::vector<std::vector<OptimisticSiteItemParts>> w0Parts(nSites);
             for (std::size_t p = nSites; p-- > 0;)
             {
                 const int sIdx = sites[p];
-                auto items = buildOptimisticSiteHullItems(mdl, sIdx, 0, funds, rootState, corners);
+                w0Parts[p] = buildOptimisticSiteItemParts(mdl, sIdx, 0, funds, rootState, corners);
+                std::vector<FastCache::CarryoverLpSiteHullItem> items;
+                items.reserve(w0Parts[p].size());
                 MilliFunds maxC = 0;
                 std::vector<FastCache::CarryoverLpSiteHullItem> refillItems;
-                for (const auto & it : items)
+                for (const auto & pt : w0Parts[p])
                 {
+                    const FastCache::CarryoverLpSiteHullItem it{pt.tmplIdx, pt.cost, pt.totalUtil};
+                    items.push_back(it);
                     maxC = std::max(maxC, it.cost);
                     const std::size_t stKey =
                         static_cast<std::size_t>(sIdx) * nRootTmpls + static_cast<std::size_t>(it.tmplIdx);
@@ -5184,6 +6013,7 @@ namespace Coordinator
                 std::vector<FastCache::CarryoverLpSiteHullItem> hull;
                 buildCarrySiteConcaveHull(0, 0, items, hull);
                 table.siteSlopeHulls[p] = hullToSlopeSegments(hull);
+                table.siteCostCapHulls[p] = buildSiteCostCapHulls(items, maxC);
                 table.suffixSlopeHulls[p] = mergeTwoSlopeLists(
                     table.siteSlopeHulls[p], table.suffixSlopeHulls[p + 1]);
                 table.siteOptItems[p] = std::move(items);
@@ -5195,8 +6025,12 @@ namespace Coordinator
                     table.refillSiteSlopeHulls[p] = hullToSlopeSegments(rHull);
                 }
             }
+            std::vector<std::vector<OptimisticSiteItemParts>> w1Parts;
             if (input.horizonTurns <= 2 || futureSites.empty())
+            {
+                optimizeLagrangianCapMultiplier(mdl, sites, funds, rootState, rootUtilBySiteTmpl, w0Parts, w1Parts, table);
                 return;
+            }
 
             table.hasTomorrowBound = true;
             MilliFunds maxExtraTurn1Inc = 0;
@@ -5232,10 +6066,18 @@ namespace Coordinator
                 0, Access::scheduledIncomeForWave(mdl, 1, rootState.claims) - input.nextTurnRepairBill + maxExtraTurn1Inc);
             const MilliFunds maxW1Budget = funds + table.wave1MaxIncome;
             const auto fCorners = buildOptimisticCornerStates(mdl, futureSites, maxW1Budget, rootState, sites);
+            w1Parts.reserve(futureSites.size());
             for (const int fs : futureSites)
             {
-                auto segs = buildOptimisticSiteSlopeHull(mdl, fs, 1, maxW1Budget, rootState, fCorners);
-                table.wave1SlopeHull = mergeTwoSlopeLists(table.wave1SlopeHull, segs);
+                auto parts = buildOptimisticSiteItemParts(mdl, fs, 1, maxW1Budget, rootState, fCorners);
+                std::vector<FastCache::CarryoverLpSiteHullItem> items;
+                items.reserve(parts.size());
+                for (const auto & pt : parts)
+                    items.push_back({pt.tmplIdx, pt.cost, pt.totalUtil});
+                std::vector<FastCache::CarryoverLpSiteHullItem> hull;
+                buildCarrySiteConcaveHull(0, 0, items, hull);
+                table.wave1SlopeHull = mergeTwoSlopeLists(table.wave1SlopeHull, hullToSlopeSegments(hull));
+                w1Parts.push_back(std::move(parts));
             }
             if (input.horizonTurns <= MIN_HORIZON_FOR_WAVE2_SPAWN)
             {
@@ -5247,6 +6089,7 @@ namespace Coordinator
                 table.tailJointHull = table.tailWave1Hull;
                 table.allFutureBaseU = table.wave1BaseU;
                 table.tailAllFutureHull = table.tailWave1Hull;
+                optimizeLagrangianCapMultiplier(mdl, sites, funds, rootState, rootUtilBySiteTmpl, w0Parts, w1Parts, table);
                 return;
             }
             buildCarryWaveBoundsForState(
@@ -5275,6 +6118,7 @@ namespace Coordinator
                 table.hasCarryOrdSubBound,
                 table.allCarryMergedHull,
                 table.allCarryCumOrd};
+            optimizeLagrangianCapMultiplier(mdl, sites, funds, rootState, rootUtilBySiteTmpl, w0Parts, w1Parts, table);
         }
 
         bool tryFindCachedExactOrSupersetPlan(
@@ -5310,7 +6154,218 @@ namespace Coordinator
             return false;
         }
 
+        MilliFunds findCachedLeaveOneOutSeedFloor(
+            const FastCache & cache, MilliFunds funds, bool projectActiveClaims,
+            std::span<const int> sites, const std::vector<std::int32_t> & claims)
+        {
+            const ExactSubsetSupersetBucketKey bucketKey{funds, projectActiveClaims, claims};
+            const auto bIt = cache.exactSubsetSupersetBuckets.find(bucketKey);
+            if (bIt == cache.exactSubsetSupersetBuckets.end() || bIt->second.empty())
+                return 0;
+            std::vector<int> sortedQuery(sites.begin(), sites.end());
+            std::ranges::sort(sortedQuery);
+            MilliFunds bestFloor = 0;
+            for (const auto & candKey : bIt->second)
+            {
+                const auto it = cache.exactSubsetPlanCache.find(candKey);
+                if (it == cache.exactSubsetPlanCache.end() || !it->second.ready || it->second.plan.budgetExhausted)
+                    continue;
+                if (it->second.sortedOpenSites.size() != sortedQuery.size() + 1 ||
+                    !std::ranges::includes(it->second.sortedOpenSites, sortedQuery))
+                {
+                    continue;
+                }
+                int excluded = -1;
+                for (const int s : it->second.sortedOpenSites)
+                {
+                    if (!std::ranges::binary_search(sortedQuery, s))
+                    {
+                        excluded = s;
+                        break;
+                    }
+                }
+                if (excluded < 0)
+                    continue;
+                for (const auto & lo : it->second.leaveOneOut)
+                {
+                    if (lo.siteIdx == excluded)
+                    {
+                        bestFloor = std::max(bestFloor, lo.bestWithout);
+                        break;
+                    }
+                }
+            }
+            return bestFloor;
+        }
+
     } // namespace
+
+    std::vector<int> UnifiedProductionInternalAccess::collectSortedActiveOpenSites(
+        const UnifiedProductionModel & mdl, std::span<const TilePoint> openFriendlySites,
+        MilliFunds spendableFunds)
+    {
+        const auto & input = mdl.m_input;
+        const auto * fast = mdl.m_fast.get();
+        std::vector<int> openSiteIndices;
+        openSiteIndices.reserve(openFriendlySites.size());
+        for (const TilePoint t : openFriendlySites)
+        {
+            const int idx = mdl.findSiteIndex(t, OwnerSign::Ours);
+                if (idx < 0 || std::ranges::find(openSiteIndices, idx) != openSiteIndices.end())
+                    continue;
+                if (fast != nullptr && static_cast<std::size_t>(idx) < fast->siteMinBuildableCost.size() &&
+                    spendableFunds < fast->siteMinBuildableCost[static_cast<std::size_t>(idx)])
+                {
+                    continue;
+                }
+                openSiteIndices.push_back(idx);
+            }
+            if (fast != nullptr && !openSiteIndices.empty() && spendableFunds > 0)
+            {
+                const auto & snap = fast->snap();
+                std::vector<int> activeOpen;
+                activeOpen.reserve(openSiteIndices.size());
+                const std::size_t nTmpls = input.templates.size();
+                for (const int idx : openSiteIndices)
+                {
+                    const std::size_t sIdx = static_cast<std::size_t>(idx);
+                    bool mayBuild = (sIdx < fast->siteHasE0PadEvent.size() && fast->siteHasE0PadEvent[sIdx] != 0);
+                    if (!mayBuild)
+                    {
+                        const auto & buildables = input.sites[sIdx].buildableTemplateIndices;
+                        for (const int ti : buildables)
+                        {
+                            if (ti < 0 || static_cast<std::size_t>(ti) >= nTmpls)
+                                continue;
+                            const MilliFunds tc = Access::templateCostFor(mdl, idx, ti, 0);
+                            if (tc <= 0 || tc > spendableFunds)
+                                continue;
+                            const auto & t = input.templates[static_cast<std::size_t>(ti)];
+                            if (t.canCapture || (t.canResupplyUnits && !input.fuelEndangeredUnits.empty()))
+                            {
+                                mayBuild = true;
+                                break;
+                            }
+                            const std::size_t stKey = sIdx * nTmpls + static_cast<std::size_t>(ti);
+                            if (t.isTransporter && t.loadingPlace > 0 && snap.transportTablesReady &&
+                                stKey < snap.transportBySiteTmpl.size())
+                            {
+                                const auto & tsd = snap.transportBySiteTmpl[stKey];
+                                if (tsd.boughtCapperSourceBit >= 0 || !tsd.capperLegs.empty() || !tsd.factoryCombatLegs.empty() ||
+                                    !tsd.liveCombatLegs.empty())
+                                {
+                                    mayBuild = true;
+                                    break;
+                                }
+                            }
+                            if (t.hasWeapons && t.movementPoints > 0)
+                            {
+                                const bool hasBoard =
+                                    (stKey < snap.waitingTransportCombatBySiteTmpl.size() &&
+                                     !snap.waitingTransportCombatBySiteTmpl[stKey].empty()) ||
+                                    (stKey < snap.boughtTransportCombatBySiteTmpl.size() &&
+                                     !snap.boughtTransportCombatBySiteTmpl[stKey].empty());
+                                if (hasBoard)
+                                {
+                                    mayBuild = true;
+                                    break;
+                                }
+                                if (stKey < snap.dynSiteTmplCombat.size() && snap.dynSiteTmplCombat[stKey].ready)
+                                {
+                                    if (!snap.dynSiteTmplCombat[stKey].waveTargetIndices[0].empty())
+                                    {
+                                        mayBuild = true;
+                                        break;
+                                    }
+                                }
+                                else
+                                {
+                                    mayBuild = true;
+                                    break;
+                                }
+                            }
+                            if (!t.ignoresCollision && t.canMoveAndFire && t.movementPoints > 0 &&
+                                static_cast<std::size_t>(ti) < fast->groundEnemyStrikersByTmpl.size() &&
+                                fast->groundEnemyStrikersByTmpl[static_cast<std::size_t>(ti)] > 0)
+                            {
+                                mayBuild = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (mayBuild)
+                        activeOpen.push_back(idx);
+                }
+                openSiteIndices.swap(activeOpen);
+            }
+            if (!openSiteIndices.empty() && spendableFunds > 0)
+            {
+                if (fast != nullptr && fast->anyCombatTransportTemplate)
+                {
+                    const auto siteBuildsCombatTransport = [&](int si) -> bool {
+                        for (const int ti : input.sites[static_cast<std::size_t>(si)].buildableTemplateIndices)
+                        {
+                            if (ti >= 0 && static_cast<std::size_t>(ti) < fast->tmplCarriesCombat.size() &&
+                                fast->tmplCarriesCombat[static_cast<std::size_t>(ti)] != 0)
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    std::ranges::sort(openSiteIndices, [&](int a, int b) {
+                        return std::tuple{!siteBuildsCombatTransport(a), mdl.siteMinArrival(a),
+                                          mdl.siteBuildsOnlyAir(a), a} <
+                            std::tuple{!siteBuildsCombatTransport(b), mdl.siteMinArrival(b),
+                                       mdl.siteBuildsOnlyAir(b), b};
+                    });
+                }
+                else
+                {
+                    std::ranges::sort(openSiteIndices, [&](int a, int b) {
+                        return std::tuple{mdl.siteMinArrival(a), mdl.siteBuildsOnlyAir(a), a} <
+                            std::tuple{mdl.siteMinArrival(b), mdl.siteBuildsOnlyAir(b), b};
+                    });
+                }
+            }
+            return openSiteIndices;
+        }
+
+    bool UnifiedProductionInternalAccess::tryLookupCertifiedLeaveOneOut(
+        const UnifiedProductionModel & m, std::span<const TilePoint> fullOpenSites,
+        TilePoint excludedTile, MilliFunds spendableFunds, MilliFunds & outVal)
+    {
+        if (!m.valid() || m.m_fast == nullptr || m.m_input.disableSearchBounds || spendableFunds <= 0)
+            return false;
+        const int excludedIdx = m.findSiteIndex(excludedTile, OwnerSign::Ours);
+        if (excludedIdx < 0)
+            return false;
+        const std::vector<int> openSiteIndices = collectSortedActiveOpenSites(m, fullOpenSites, spendableFunds);
+        if (openSiteIndices.empty())
+            return false;
+        const std::vector<std::int32_t> baseClaimed = m.buildClaimedTurns({});
+        const ExactSubsetPlanKey key = makeExactPlanKey(spendableFunds, true, openSiteIndices, baseClaimed);
+        const auto probeCache = [&](const FastCache & cache) -> bool {
+            const auto it = cache.exactSubsetPlanCache.find(key);
+            if (it == cache.exactSubsetPlanCache.end() || !it->second.ready || it->second.plan.budgetExhausted)
+                return false;
+            for (const auto & lo : it->second.leaveOneOut)
+            {
+                if (lo.siteIdx == excludedIdx && lo.bestWithout >= lo.maxPrunedUb)
+                {
+                    outVal = lo.bestWithout;
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::shared_lock<std::shared_mutex> readLock;
+        if (m.m_marginalCacheMutex)
+            readLock = std::shared_lock<std::shared_mutex>(*m.m_marginalCacheMutex);
+        if (probeCache(*m.m_fast))
+            return true;
+        return m.m_fast->masterExactPlanReadCache != nullptr && probeCache(*m.m_fast->masterExactPlanReadCache);
+    }
 
     ProductionPlan UnifiedProductionModel::planBuilds(std::span<const TilePoint> openFriendlySites,
                           MilliFunds spendableFunds,
@@ -5339,129 +6394,14 @@ namespace Coordinator
                 *m_input.workLeft = std::max<std::int64_t>(0, *m_input.workLeft - used);
         };
 
-        std::vector<int> openSiteIndices;
-        openSiteIndices.reserve(openFriendlySites.size());
-        for (const TilePoint t : openFriendlySites)
-        {
-            const int idx = findSiteIndex(t, OwnerSign::Ours);
-            if (idx < 0 || std::ranges::find(openSiteIndices, idx) != openSiteIndices.end())
-                continue;
-            if (m_fast && static_cast<std::size_t>(idx) < m_fast->siteMinBuildableCost.size() &&
-                spendableFunds < m_fast->siteMinBuildableCost[static_cast<std::size_t>(idx)])
-            {
-                continue;
-            }
-            openSiteIndices.push_back(idx);
-        }
-        if (m_fast && !openSiteIndices.empty() && spendableFunds > 0)
-        {
-            const auto & snap = m_fast->snap();
-            std::vector<int> activeOpen;
-            activeOpen.reserve(openSiteIndices.size());
-            const std::size_t nTmpls = m_input.templates.size();
-            for (const int idx : openSiteIndices)
-            {
-                const std::size_t sIdx = static_cast<std::size_t>(idx);
-                bool mayBuild = (sIdx < m_fast->siteHasE0PadEvent.size() && m_fast->siteHasE0PadEvent[sIdx] != 0);
-                if (!mayBuild)
-                {
-                    const auto & buildables = m_input.sites[sIdx].buildableTemplateIndices;
-                    for (const int ti : buildables)
-                    {
-                        if (ti < 0 || static_cast<std::size_t>(ti) >= nTmpls)
-                            continue;
-                        const MilliFunds tc = templateCostFor(idx, ti, 0);
-                        if (tc <= 0 || tc > spendableFunds)
-                            continue;
-                        const auto & t = m_input.templates[static_cast<std::size_t>(ti)];
-                        if (t.canCapture || (t.canResupplyUnits && !m_input.fuelEndangeredUnits.empty()))
-                        {
-                            mayBuild = true;
-                            break;
-                        }
-                        const std::size_t stKey = sIdx * nTmpls + static_cast<std::size_t>(ti);
-                        if (t.isTransporter && t.loadingPlace > 0 && snap.transportTablesReady &&
-                            stKey < snap.transportBySiteTmpl.size())
-                        {
-                            const auto & tsd = snap.transportBySiteTmpl[stKey];
-                            if (tsd.boughtCapperSourceBit >= 0 || !tsd.capperLegs.empty() || !tsd.factoryCombatLegs.empty() ||
-                                !tsd.liveCombatLegs.empty())
-                            {
-                                mayBuild = true;
-                                break;
-                            }
-                        }
-                        if (t.hasWeapons && t.movementPoints > 0)
-                        {
-                            const bool hasBoard =
-                                (stKey < snap.waitingTransportCombatBySiteTmpl.size() &&
-                                 !snap.waitingTransportCombatBySiteTmpl[stKey].empty()) ||
-                                (stKey < snap.boughtTransportCombatBySiteTmpl.size() &&
-                                 !snap.boughtTransportCombatBySiteTmpl[stKey].empty());
-                            if (hasBoard)
-                            {
-                                mayBuild = true;
-                                break;
-                            }
-                            if (stKey < snap.dynSiteTmplCombat.size() && snap.dynSiteTmplCombat[stKey].ready)
-                            {
-                                if (!snap.dynSiteTmplCombat[stKey].waveTargetIndices[0].empty())
-                                {
-                                    mayBuild = true;
-                                    break;
-                                }
-                            }
-                            else
-                            {
-                                mayBuild = true;
-                                break;
-                            }
-                        }
-                        if (!t.ignoresCollision && t.canMoveAndFire && t.movementPoints > 0 &&
-                            static_cast<std::size_t>(ti) < m_fast->groundEnemyStrikersByTmpl.size() &&
-                            m_fast->groundEnemyStrikersByTmpl[static_cast<std::size_t>(ti)] > 0)
-                        {
-                            mayBuild = true;
-                            break;
-                        }
-                    }
-                }
-                if (mayBuild)
-                    activeOpen.push_back(idx);
-            }
-            openSiteIndices.swap(activeOpen);
-        }
+        std::vector<int> openSiteIndices =
+            Access::collectSortedActiveOpenSites(*this, openFriendlySites, spendableFunds);
 
         const bool canCacheExact = m_fast != nullptr;
         const std::vector<std::int32_t> baseClaimed = buildClaimedTurns(claimedTurnOverride);
         const bool projectClaimsFlag = claimedTurnOverride.empty();
         if (!openSiteIndices.empty() && spendableFunds > 0)
         {
-            if (m_fast && m_fast->anyCombatTransportTemplate)
-            {
-                const auto siteBuildsCombatTransport = [&](int si) -> bool {
-                    for (const int ti : m_input.sites[static_cast<std::size_t>(si)].buildableTemplateIndices)
-                    {
-                        if (ti >= 0 && static_cast<std::size_t>(ti) < m_fast->tmplCarriesCombat.size() &&
-                            m_fast->tmplCarriesCombat[static_cast<std::size_t>(ti)] != 0)
-                        {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                std::ranges::sort(openSiteIndices, [&](int a, int b) {
-                    return std::tuple{!siteBuildsCombatTransport(a), siteMinArrival(a), siteBuildsOnlyAir(a), a} <
-                        std::tuple{!siteBuildsCombatTransport(b), siteMinArrival(b), siteBuildsOnlyAir(b), b};
-                });
-            }
-            else
-            {
-                std::ranges::sort(openSiteIndices, [&](int a, int b) {
-                    return std::tuple{siteMinArrival(a), siteBuildsOnlyAir(a), a} <
-                        std::tuple{siteMinArrival(b), siteBuildsOnlyAir(b), b};
-                });
-            }
             if (canCacheExact && m_marginalCacheMutex && effWorkBudget > 0)
             {
                 const ExactSubsetPlanKey key =
@@ -7020,6 +7960,23 @@ namespace Coordinator
         const MckpWave0BoundTable * boundTablePtr = nullptr;
         ProductionPlan greedyFallback = best;
         MilliFunds seedFloor = best.totalValue;
+        LeaveOneOutTracker rootLoo;
+        if (cacheSubsets && m_fast != nullptr && nSites >= 2)
+            rootLoo.init(nSites, best.saveOnlyValue);
+        if (!m_input.disableSearchBounds && m_fast != nullptr && !sites.empty())
+        {
+            MilliFunds looFloor = findCachedLeaveOneOutSeedFloor(*m_fast, funds, projectActiveClaims, sites, claims);
+            if (m_fast->masterExactPlanReadCache != nullptr)
+            {
+                looFloor = std::max(
+                    looFloor,
+                    findCachedLeaveOneOutSeedFloor(
+                        *m_fast->masterExactPlanReadCache, funds, projectActiveClaims, sites, claims));
+            }
+            // Lift by looFloor - 1 so an optimal plan at value == looFloor still strictly clears <= curFloor pruning.
+            if (looFloor > 0)
+                seedFloor = std::max(seedFloor, looFloor - 1);
+        }
         if (nSites >= 1)
         {
             if (!m_input.disableSearchBounds)
@@ -7085,6 +8042,8 @@ namespace Coordinator
                 if (seedExhausted)
                     greedyFallback.budgetExhausted = true;
                 const MilliFunds seedTotal = greedySeed.utility + seedTmrw;
+                if (!seedExhausted)
+                    rootLoo.recordLeaf(m_input, sites, seedOrders, seedTotal);
                 if (std::tie(seedTotal, greedySeed.remainingFunds, greedySeed.utility) >
                     std::tie(greedyFallback.totalValue, greedyFallback.remainingFunds, greedyFallback.todayUtility))
                 {
@@ -7094,7 +8053,7 @@ namespace Coordinator
                     greedyFallback.tomorrowUtility = seedTmrw;
                     greedyFallback.remainingFunds = greedySeed.remainingFunds;
                     greedyFallback.spentFunds = funds - greedySeed.remainingFunds;
-                    seedFloor = seedTotal;
+                    seedFloor = std::max(seedFloor, seedTotal);
                 }
             }
             best.workUsed += seedTmrwWork;
@@ -7151,7 +8110,8 @@ namespace Coordinator
         ExactSearchCtx ctx{
             *this, sites, futureSites, funds, rootState, projectActiveClaims, cacheSubsets,
             laterSiteHasCapperTransport, laterMinEmbarkCapperCost, laterEmbarkCapperSites,
-            rootUtilBySiteTmpl, boundTablePtr, seedFloor, remPlanBudget, minWave1CapperTransportCost};
+            rootUtilBySiteTmpl, boundTablePtr, seedFloor, remPlanBudget, minWave1CapperTransportCost,
+            rootLoo.valid ? &rootLoo : nullptr};
 
         const int exactThreads = resolvedUnifiedThreadCount();
         bool ranParallel = false;
@@ -7351,6 +8311,12 @@ namespace Coordinator
                     taskInit.workUsed = 0;
                     taskInit.budgetExhausted = false;
                     std::vector<ProductionPlan> taskOuts(actCount, taskInit);
+                    std::vector<LeaveOneOutTracker> taskLoos(actCount);
+                    if (rootLoo.valid)
+                    {
+                        for (auto & tl : taskLoos)
+                            tl.init(nSites, best.saveOnlyValue);
+                    }
                     std::vector<std::int64_t> taskWorkUsed(actCount, 0);
                     std::vector<UnifiedProductionModel> taskModels;
                     taskModels.reserve(actCount);
@@ -7365,6 +8331,7 @@ namespace Coordinator
                         const auto & br = rootBranches[static_cast<std::size_t>(bIdx)];
                         ExactSearchCtx taskCtx = ctx;
                         taskCtx.branchWorkBudget = taskBudgets[k];
+                        taskCtx.leaveOneOut = rootLoo.valid ? &taskLoos[k] : nullptr;
                         runExactSubtree(
                             taskCtx, taskModels[k], br.startPos, br.state, br.orders, br.orderSiteTmpl,
                             br.stagedCapper, br.stagedCapTrPending,
@@ -7408,6 +8375,10 @@ namespace Coordinator
                         {
                             prevLimits[static_cast<std::size_t>(bIdx)] = taskBudgets[k];
                             stillExhausted.push_back(bIdx);
+                        }
+                        else if (rootLoo.valid)
+                        {
+                            rootLoo.mergeFrom(taskLoos[k]);
                         }
                     }
                     activeBranches = std::move(stillExhausted);
@@ -7470,6 +8441,15 @@ namespace Coordinator
                 entry.plan = std::move(cachedPlan);
                 entry.sortedOpenSites = std::move(sortedOpen);
                 entry.sortedUsedSites = std::move(sortedUsed);
+                if (rootLoo.valid)
+                {
+                    entry.leaveOneOut.reserve(nSites);
+                    for (std::size_t p = 0; p < nSites; ++p)
+                    {
+                        entry.leaveOneOut.push_back({
+                            sites[p], rootLoo.bestWithout[p], rootLoo.maxPrunedUb[p]});
+                    }
+                }
                 entry.ready = true;
                 const ExactSubsetSupersetBucketKey bucketKey{
                     key.funds, key.projectActiveClaims, key.claimedTurns};

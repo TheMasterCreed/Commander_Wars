@@ -5,8 +5,198 @@
 
 namespace Coordinator
 {
+    namespace ProdInternal
+    {
+        MilliFunds exactSlotAssignmentUpperBound(std::size_t rowCount, std::size_t colCount,
+                                                 std::span<const MilliFunds> rowMajorWeights)
+        {
+            if (rowCount == 0 || colCount == 0 || rowMajorWeights.size() < rowCount * colCount)
+                return 0;
+            if (rowCount == 1)
+            {
+                MilliFunds best = 0;
+                for (std::size_t c = 0; c < colCount; ++c)
+                    best = std::max(best, rowMajorWeights[c]);
+                return best;
+            }
+            MilliFunds maxW = 0;
+            for (const MilliFunds w : rowMajorWeights)
+                maxW = std::max(maxW, w);
+            if (maxW <= 0)
+                return 0;
+            const std::size_t n = rowCount;
+            const std::size_t m = std::max(rowCount, colCount);
+            constexpr int SLOT_HUNGARIAN_INF_SHIFT = 2;
+            constexpr MilliFunds SLOT_HUNGARIAN_INF =
+                std::numeric_limits<MilliFunds>::max() >> SLOT_HUNGARIAN_INF_SHIFT;
+            std::vector<MilliFunds> u(n + 1, 0);
+            std::vector<MilliFunds> v(m + 1, 0);
+            std::vector<std::size_t> p(m + 1, 0);
+            std::vector<std::size_t> way(m + 1, 0);
+            std::vector<MilliFunds> minv(m + 1, 0);
+            std::vector<std::uint8_t> used(m + 1, 0);
+            for (std::size_t i = 1; i <= n; ++i)
+            {
+                p[0] = i;
+                std::size_t j0 = 0;
+                std::fill(minv.begin(), minv.end(), SLOT_HUNGARIAN_INF);
+                std::fill(used.begin(), used.end(), 0);
+                do
+                {
+                    used[j0] = 1;
+                    const std::size_t i0 = p[j0];
+                    const std::size_t i0Base = (i0 - 1) * colCount;
+                    MilliFunds delta = SLOT_HUNGARIAN_INF;
+                    std::size_t j1 = 0;
+                    for (std::size_t j = 1; j <= m; ++j)
+                    {
+                        if (used[j] != 0)
+                            continue;
+                        const MilliFunds raw = (j <= colCount) ? rowMajorWeights[i0Base + (j - 1)] : 0;
+                        const MilliFunds w = std::max<MilliFunds>(0, raw);
+                        const MilliFunds cur = (maxW - w) - u[i0] - v[j];
+                        if (cur < minv[j])
+                        {
+                            minv[j] = cur;
+                            way[j] = j0;
+                        }
+                        if (minv[j] < delta)
+                        {
+                            delta = minv[j];
+                            j1 = j;
+                        }
+                    }
+                    for (std::size_t j = 0; j <= m; ++j)
+                    {
+                        if (used[j] != 0)
+                        {
+                            u[p[j]] += delta;
+                            v[j] -= delta;
+                        }
+                        else
+                        {
+                            minv[j] -= delta;
+                        }
+                    }
+                    j0 = j1;
+                } while (p[j0] != 0);
+                do
+                {
+                    const std::size_t j1 = way[j0];
+                    p[j0] = p[j1];
+                    j0 = j1;
+                } while (j0 != 0);
+            }
+            __int128 total = 0;
+            for (std::size_t j = 1; j <= colCount; ++j)
+            {
+                if (p[j] >= 1 && p[j] <= n)
+                {
+                    const MilliFunds w = rowMajorWeights[(p[j] - 1) * colCount + (j - 1)];
+                    if (w > 0)
+                        total += w;
+                }
+            }
+            return static_cast<MilliFunds>(std::min<__int128>(total, std::numeric_limits<MilliFunds>::max()));
+        }
+    } // namespace ProdInternal
+
     namespace
     {
+        constexpr std::size_t DUMAS_MASK_BITS = 64;
+
+        struct DumasKey
+        {
+            std::uint64_t mask{0};
+            int cur{0};
+            friend bool operator==(const DumasKey &, const DumasKey &) = default;
+        };
+
+        struct DumasKeyHash
+        {
+            std::size_t operator()(const DumasKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.mask) * ProdInternal::PROD_HASH_MIX;
+                ProdInternal::prodHashCombine(h, static_cast<std::size_t>(k.cur));
+                return h;
+            }
+        };
+
+        struct WalkDomState
+        {
+            std::int32_t turn{0};
+            MilliFunds gain{0};
+            std::int32_t turnSum{0};
+        };
+
+        struct FerryDomState
+        {
+            std::int32_t turn{0};
+            MilliFunds gain{0};
+            std::int32_t fuel{0};
+        };
+
+        template <typename GainFn>
+        MilliFunds solveTopSlotAssignmentBound(
+            std::size_t remSteps, std::int32_t firstNext, std::int32_t stepTurns,
+            std::span<const std::size_t> candIndices, const GainFn & gainAt)
+        {
+            if (remSteps == 0 || candIndices.empty())
+                return 0;
+            if (remSteps == 1 || candIndices.size() == 1)
+            {
+                MilliFunds best = 0;
+                for (const std::size_t idx : candIndices)
+                    best = std::max(best, gainAt(idx, firstNext));
+                return best;
+            }
+            std::vector<std::size_t> cols;
+            if (candIndices.size() <= remSteps * remSteps)
+            {
+                cols.assign(candIndices.begin(), candIndices.end());
+            }
+            else
+            {
+                std::vector<std::pair<MilliFunds, std::size_t>> ranked;
+                ranked.reserve(candIndices.size());
+                cols.reserve(remSteps * remSteps);
+                for (std::size_t k = 0; k < remSteps; ++k)
+                {
+                    const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * stepTurns;
+                    ranked.clear();
+                    for (const std::size_t idx : candIndices)
+                    {
+                        const MilliFunds g = gainAt(idx, tk);
+                        if (g > 0)
+                            ranked.emplace_back(g, idx);
+                    }
+                    if (ranked.empty())
+                        break;
+                    const std::size_t take = std::min(remSteps, ranked.size());
+                    if (ranked.size() > take)
+                    {
+                        std::nth_element(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(take),
+                                         ranked.end(), [](const auto & a, const auto & b) {
+                                             return a.first > b.first;
+                                         });
+                    }
+                    for (std::size_t i = 0; i < take; ++i)
+                        cols.push_back(ranked[i].second);
+                }
+                std::ranges::sort(cols);
+                cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+            }
+            if (cols.empty())
+                return 0;
+            std::vector<MilliFunds> weights(remSteps * cols.size(), 0);
+            for (std::size_t k = 0; k < remSteps; ++k)
+            {
+                const std::int32_t tk = firstNext + static_cast<std::int32_t>(k) * stepTurns;
+                for (std::size_t c = 0; c < cols.size(); ++c)
+                    weights[k * cols.size() + c] = gainAt(cols[c], tk);
+            }
+            return ProdInternal::exactSlotAssignmentUpperBound(remSteps, cols.size(), weights);
+        }
         using Access = UnifiedProductionInternalAccess;
         using FastCache = Access::FastCache;
         using DynamicSnapshot = Access::DynamicSnapshot;
@@ -261,6 +451,8 @@ namespace Coordinator
             std::vector<MilliFunds> & topAtFirst;
             MilliFunds & totalGain;
             std::int32_t & bestTurnSum;
+            std::uint64_t visMask{0};
+            std::unordered_map<DumasKey, std::vector<WalkDomState>, DumasKeyHash> domTable;
         };
 
         std::int32_t capPropTurns(const ProductionCapturableProperty & pr, std::int32_t capTurns) noexcept
@@ -287,68 +479,43 @@ namespace Coordinator
             if (remSteps <= 0)
                 return 0;
             const std::size_t mCnt = ctx.metas.size();
-            std::size_t bestFirstMi = mCnt;
-            MilliFunds bestFirstVal = 0;
-            ctx.topAtFirst.clear();
+            std::vector<std::size_t> active;
+            active.reserve(mCnt);
             for (std::size_t mi = 0; mi < mCnt; ++mi)
             {
-                if (ctx.visited[mi] != 0)
-                    continue;
-                const MilliFunds g1 = walkChainGainAt(ctx, mi, firstNext);
-                if (g1 <= 0)
-                    continue;
-                ctx.topAtFirst.push_back(g1);
-                if (g1 > bestFirstVal)
-                {
-                    bestFirstVal = g1;
-                    bestFirstMi = mi;
-                }
+                if (ctx.visited[mi] == 0 && walkChainGainAt(ctx, mi, firstNext) > 0)
+                    active.push_back(mi);
             }
-            if (ctx.topAtFirst.empty())
-                return 0;
-            if (remSteps == 1 || ctx.topAtFirst.size() == 1)
-                return bestFirstVal;
-            const std::size_t takeCnt = std::min<std::size_t>(static_cast<std::size_t>(remSteps), ctx.topAtFirst.size());
-            std::nth_element(ctx.topAtFirst.begin(), ctx.topAtFirst.begin() + static_cast<std::ptrdiff_t>(takeCnt),
-                             ctx.topAtFirst.end(), std::greater<>{});
-            MilliFunds boundDistinct = 0;
-            for (std::size_t i = 0; i < takeCnt; ++i)
-                boundDistinct += ctx.topAtFirst[i];
-            MilliFunds boundTime = bestFirstVal;
-            for (std::int32_t k = 2; k <= remSteps; ++k)
+            return solveTopSlotAssignmentBound(
+                static_cast<std::size_t>(remSteps), firstNext, ctx.minStepTurns, active,
+                [&](std::size_t mi, std::int32_t t) { return walkChainGainAt(ctx, mi, t); });
+        }
+
+        bool updateWalkDumasDominance(WalkChainCtx & ctx, int curProp, std::int32_t curTurn,
+                                      MilliFunds accGain, std::int32_t accTurnSum)
+        {
+            auto & front = ctx.domTable[DumasKey{ctx.visMask, curProp}];
+            for (const auto & e : front)
             {
-                const std::int32_t tk = firstNext + (k - 1) * ctx.minStepTurns;
-                MilliFunds maxK = 0;
-                for (std::size_t mi = 0; mi < mCnt; ++mi)
-                {
-                    if (ctx.visited[mi] == 0)
-                        maxK = std::max(maxK, walkChainGainAt(ctx, mi, tk));
-                }
-                if (maxK <= 0)
-                    break;
-                boundTime += maxK;
+                if (e.turn <= curTurn && (e.gain > accGain || (e.gain == accGain && e.turnSum <= accTurnSum)))
+                    return true;
             }
-            MilliFunds boundSplit = bestFirstVal;
-            for (std::int32_t k = 1; k < remSteps; ++k)
-            {
-                const std::int32_t tk = firstNext + (k - 1) * ctx.minStepTurns;
-                MilliFunds maxOther = 0;
-                for (std::size_t mi = 0; mi < mCnt; ++mi)
-                {
-                    if (ctx.visited[mi] == 0 && mi != bestFirstMi)
-                        maxOther = std::max(maxOther, walkChainGainAt(ctx, mi, tk));
-                }
-                if (maxOther <= 0)
-                    break;
-                boundSplit += maxOther;
-            }
-            return std::min({boundDistinct, boundTime, boundSplit});
+            std::erase_if(front, [&](const WalkDomState & e) {
+                return curTurn <= e.turn && (accGain > e.gain || (accGain == e.gain && accTurnSum <= e.turnSum));
+            });
+            front.push_back(WalkDomState{curTurn, accGain, accTurnSum});
+            return false;
         }
 
         void searchWalkChain(WalkChainCtx & ctx, int curProp, std::int32_t curTurn,
                              MilliFunds accGain, std::int32_t accTurnSum, std::size_t depth)
         {
             const std::size_t mCnt = ctx.metas.size();
+            if (depth >= 2 && mCnt <= DUMAS_MASK_BITS && !ctx.input.disableSearchBounds &&
+                updateWalkDumasDominance(ctx, curProp, curTurn, accGain, accTurnSum))
+            {
+                return;
+            }
             // Fast leaf when at most one capture fits before horizon: single O(mCnt) scan, zero allocation.
             if (curTurn + 2 * ctx.minStepTurns >= ctx.horizon)
             {
@@ -469,6 +636,8 @@ namespace Coordinator
                 if (st.nextTurn >= ctx.horizon - (ctx.anySingleTurnProp ? 0 : 1))
                     continue;
                 ctx.visited[st.mi] = 1;
+                if (st.mi < DUMAS_MASK_BITS)
+                    ctx.visMask |= (std::uint64_t{1} << st.mi);
                 const MilliFunds ub = walkChainTailUpperBound(ctx, st.nextTurn);
                 if (nextAcc + ub > ctx.totalGain || (nextAcc + ub == ctx.totalGain && nextTurnSum < ctx.bestTurnSum))
                 {
@@ -476,6 +645,8 @@ namespace Coordinator
                     searchWalkChain(ctx, ctx.metas[st.mi].p, st.nextTurn, nextAcc, nextTurnSum, depth + 1);
                     ctx.curChain.pop_back();
                 }
+                if (st.mi < DUMAS_MASK_BITS)
+                    ctx.visMask &= ~(std::uint64_t{1} << st.mi);
                 ctx.visited[st.mi] = 0;
             }
         }
@@ -513,6 +684,8 @@ namespace Coordinator
             using StaticApproachKey = std::tuple<std::size_t, std::size_t, std::int32_t>;
             using StaticApproachCache = std::map<StaticApproachKey, std::optional<std::vector<TilePoint>>>;
             StaticApproachCache * staticApproaches{nullptr};
+            std::uint64_t visMask{0};
+            std::unordered_map<DumasKey, std::vector<FerryDomState>, DumasKeyHash> domTable;
         };
 
         bool lookupStaticFerryApproach(
@@ -575,23 +748,38 @@ namespace Coordinator
                 (ctx.horizon - 1 - nextT) / ctx.minFStep + (ctx.anyFerrySingleTurn ? 1 : 0);
             if (remSteps <= 0)
                 return 0;
-            MilliFunds sumT = 0;
-            for (std::int32_t k = 1; k <= remSteps; ++k)
+            const auto rCount = static_cast<std::size_t>(remSteps);
+            if (ctx.work != nullptr &&
+                !ctx.work->charge(static_cast<std::int64_t>(rCount * std::max<std::size_t>(1, ctx.reachProps.size()))))
             {
-                if (ctx.work != nullptr && !ctx.work->charge(static_cast<std::int64_t>(ctx.reachProps.size())))
-                    return 0;
-                const std::int32_t tk = firstNext + (k - 1) * ctx.minFStep;
-                MilliFunds maxK = 0;
-                for (std::size_t ri = 0; ri < ctx.reachProps.size(); ++ri)
-                {
-                    if (ctx.fVis[ri] == 0)
-                        maxK = std::max(maxK, ferryGainAt(ctx, ctx.reachProps[ri], tk));
-                }
-                if (maxK <= 0)
-                    break;
-                sumT += maxK;
+                return 0;
             }
-            return sumT;
+            std::vector<std::size_t> active;
+            active.reserve(ctx.reachProps.size());
+            for (std::size_t ri = 0; ri < ctx.reachProps.size(); ++ri)
+            {
+                if (ctx.fVis[ri] == 0 && ferryGainAt(ctx, ctx.reachProps[ri], firstNext) > 0)
+                    active.push_back(ctx.reachProps[ri]);
+            }
+            return solveTopSlotAssignmentBound(
+                rCount, firstNext, ctx.minFStep, active,
+                [&](std::size_t pi, std::int32_t t) { return ferryGainAt(ctx, pi, t); });
+        }
+
+        bool updateFerryDumasDominance(FerryChainCtx & ctx, std::size_t curPi, std::int32_t curT,
+                                       MilliFunds accG, std::int32_t curFuel)
+        {
+            auto & front = ctx.domTable[DumasKey{ctx.visMask, static_cast<int>(curPi)}];
+            for (const auto & e : front)
+            {
+                if (e.turn <= curT && e.gain >= accG && e.fuel >= curFuel)
+                    return true;
+            }
+            std::erase_if(front, [&](const FerryDomState & e) {
+                return curT <= e.turn && accG >= e.gain && curFuel >= e.fuel;
+            });
+            front.push_back(FerryDomState{curT, accG, curFuel});
+            return false;
         }
 
         std::int32_t ferryReleaseFromApproach(TilePoint origin, std::int32_t firstMove,
@@ -736,6 +924,14 @@ namespace Coordinator
                 curT + (ctx.anyFerrySingleTurn ? 0 : ctx.minFStep) >= ctx.horizon ||
                 (!ctx.required.empty() && ctx.captures.size() >= ctx.required.size()))
                 return true;
+            if (!ctx.visitAlternatives && !ctx.compactHullOffers && ctx.required.empty() && !clearSourceAfterTurn &&
+                ctx.committed.empty() && ctx.captures.size() >= 2 && ctx.reachProps.size() <= DUMAS_MASK_BITS &&
+                !ctx.input.disableSearchBounds)
+            {
+                const std::int32_t curFuel = departureFuel.value_or(std::numeric_limits<std::int32_t>::max());
+                if (updateFerryDumasDominance(ctx, curPi, curT, accG, curFuel))
+                    return true;
+            }
             const auto * nextRequired = ctx.required.empty() ? nullptr : &ctx.required[ctx.captures.size()];
             struct FStep
             {
@@ -759,6 +955,8 @@ namespace Coordinator
                 if (!ctx.visit(ctx.captures, nextG))
                     return false;
                 ctx.fVis[st.ri] = 1;
+                if (st.ri < DUMAS_MASK_BITS)
+                    ctx.visMask |= (std::uint64_t{1} << st.ri);
                 const bool chainCanContinue = !ctx.required.empty() ||
                     (ctx.visitAlternatives
                         ? (ctx.minRequiredGain <= 0 || nextG + ferryTailUpperBound(ctx, st.freeT) >= ctx.minRequiredGain)
@@ -776,6 +974,8 @@ namespace Coordinator
                     if (claimService)
                         ctx.acquiredService[cell] = priorOwner;
                 }
+                if (st.ri < DUMAS_MASK_BITS)
+                    ctx.visMask &= ~(std::uint64_t{1} << st.ri);
                 ctx.fVis[st.ri] = 0;
                 ctx.captures.pop_back();
                 ctx.captures.back().releaseTurn = priorRelease;

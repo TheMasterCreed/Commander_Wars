@@ -675,10 +675,17 @@ namespace Coordinator
         };
         struct ExactSubsetPlanVal
         {
+            struct LeaveOneOutBound
+            {
+                int siteIdx{-1};
+                MilliFunds bestWithout{0};
+                MilliFunds maxPrunedUb{0};
+            };
             bool ready{false};
             ProductionPlan plan;
             std::vector<int> sortedOpenSites;
             std::vector<int> sortedUsedSites;
+            std::vector<LeaveOneOutBound> leaveOneOut;
         };
 
         struct BaseT1Key
@@ -705,6 +712,10 @@ namespace Coordinator
 
         bool canDefenderCounter(std::int32_t fireDist, std::int32_t defMinR, std::int32_t defMaxR,
                                 bool defCanCounterRanged) noexcept;
+
+        // Exact max-weight assignment of rowCount time slots to colCount distinct properties.
+        MilliFunds exactSlotAssignmentUpperBound(std::size_t rowCount, std::size_t colCount,
+                                                 std::span<const MilliFunds> rowMajorWeights);
 
         double inlineEnemyFirstStrikeNetThreatAtHp(
             const ProductionUnitTemplate & unit, const ProductionEnemyUnit & enemy,
@@ -2075,6 +2086,11 @@ namespace Coordinator
         mutable std::vector<ProdInternal::LpSlopeSeg> scratchMergeTmp;
         mutable std::vector<CarryoverLpSiteHullItem> scratchFilteredItems;
         mutable std::vector<CarryoverLpSiteHullItem> scratchFilteredHull;
+        mutable std::vector<std::span<const ProdInternal::LpSlopeSeg>> scratchKWaySpans;
+        mutable std::vector<std::size_t> scratchKWayIdx;
+        mutable std::vector<std::int32_t> scratchProjectedClaims;
+        mutable std::vector<std::uint64_t> scratchProjectedCovBits;
+        mutable std::vector<std::int32_t> scratchProjectedStopKey;
         mutable bool * paidFerryCollisionSink{nullptr};
         mutable bool relaxPaidFerryPassengerCollisions{false};
         mutable std::span<const MilliFunds> paidFerryRelaxedExtraIncomeByWave;
@@ -2636,6 +2652,12 @@ namespace Coordinator
                                                                std::int64_t * workUsedOut = nullptr);
         static void evaluateSingleSiteCaptureSurplus(const UnifiedProductionModel & m, int si,
                                                      const SiteCaptureSurplusContext & ctx);
+        static bool tryLookupCertifiedLeaveOneOut(
+            const UnifiedProductionModel & m, std::span<const TilePoint> fullOpenSites,
+            TilePoint excludedTile, MilliFunds spendableFunds, MilliFunds & outVal);
+        static std::vector<int> collectSortedActiveOpenSites(
+            const UnifiedProductionModel & m, std::span<const TilePoint> openFriendlySites,
+            MilliFunds spendableFunds);
 
         static UnifiedProductionModel::GreedyTurnOutcome cloneParallelWorker(const UnifiedProductionModel &) = delete;
         static UnifiedProductionModel::GreedyScalarSnapshot snapshotScalars(const UnifiedProductionModel::GreedyTurnOutcome & s)

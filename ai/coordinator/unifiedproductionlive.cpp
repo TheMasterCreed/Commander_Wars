@@ -210,7 +210,8 @@ namespace Coordinator
         MilliFunds evalEnemyBlockJob(
             const BlkJob & job, const UnifiedProductionModel & mdl0, const UnifiedProductionModel * mdl1,
             const ProductionPlan & ePlan0, const ProductionPlan & ePlan1,
-            std::span<const TilePoint> openWave0Tiles, MilliFunds eWave0Budget, MilliFunds eWave1Budget,
+            std::span<const TilePoint> openWave0Tiles, std::span<const TilePoint> ownSiteTiles,
+            MilliFunds eWave0Budget, MilliFunds eWave1Budget,
             bool hasParentPool, std::int64_t jobBudget, std::int64_t & jobWorkUsedOut)
         {
             const auto tileBuilt = [](const ProductionPlan & plan, TilePoint t) {
@@ -222,6 +223,13 @@ namespace Coordinator
             {
                 if (job.siteList.empty())
                     return std::max<MilliFunds>(0, ePlan0.totalValue - ePlan0.saveOnlyValue);
+                MilliFunds certifiedWithout = 0;
+                if (UnifiedProductionInternalAccess::tryLookupCertifiedLeaveOneOut(
+                        mdl0, openWave0Tiles, job.sTile, eWave0Budget, certifiedWithout))
+                {
+                    jobWorkUsedOut = 1;
+                    return std::max<MilliFunds>(0, ePlan0.totalValue - certifiedWithout);
+                }
                 const ProductionPlan p = mdl0.planBuilds(job.siteList, eWave0Budget, {}, jobWorkPtr);
                 jobWorkUsedOut = p.workUsed;
                 return std::max<MilliFunds>(0, ePlan0.totalValue - p.totalValue);
@@ -239,6 +247,13 @@ namespace Coordinator
                 return 0;
             if (job.siteList.empty())
                 return std::max<MilliFunds>(0, ePlan1.totalValue - ePlan1.saveOnlyValue);
+            MilliFunds certifiedWithout1 = 0;
+            if (UnifiedProductionInternalAccess::tryLookupCertifiedLeaveOneOut(
+                    *mdl1, ownSiteTiles, job.sTile, eWave1Budget, certifiedWithout1))
+            {
+                jobWorkUsedOut = 1;
+                return std::max<MilliFunds>(0, ePlan1.totalValue - certifiedWithout1);
+            }
             const ProductionPlan p1 = mdl1->planBuilds(job.siteList, eWave1Budget, {}, jobWorkPtr);
             jobWorkUsedOut = p1.workUsed;
             return std::max<MilliFunds>(0, ePlan1.totalValue - p1.totalValue);
@@ -349,7 +364,8 @@ namespace Coordinator
                         }
                         blkVals[static_cast<std::size_t>(jIdx)] = evalEnemyBlockJob(
                             blkJobs[static_cast<std::size_t>(jIdx)], w0,
-                            m1Ptr, ePlan0, ePlan1, enemyRoster.openWave0Tiles, eWave0Budget, eWave1Budget,
+                            m1Ptr, ePlan0, ePlan1, enemyRoster.openWave0Tiles, enemyRoster.ownSiteTiles,
+                            eWave0Budget, eWave1Budget,
                             hasParentPool, jobBudgets[static_cast<std::size_t>(jIdx)],
                             blkWorkUsed[static_cast<std::size_t>(jIdx)]);
                     });
@@ -371,7 +387,7 @@ namespace Coordinator
                         UnifiedProductionInternalAccess::resetWorkerSearchCaches(*seq1);
                     blkVals[jIdx] = evalEnemyBlockJob(
                         blkJobs[jIdx], seq0, seq1 ? &*seq1 : nullptr, ePlan0, ePlan1,
-                        enemyRoster.openWave0Tiles, eWave0Budget, eWave1Budget,
+                        enemyRoster.openWave0Tiles, enemyRoster.ownSiteTiles, eWave0Budget, eWave1Budget,
                         hasParentPool, jobBudgets[jIdx], blkWorkUsed[jIdx]);
                 }
             }
