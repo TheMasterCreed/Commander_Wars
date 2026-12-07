@@ -8,6 +8,7 @@
 #include "game/player.h"
 #include "game/terrain.h"
 #include "coreengine/fileserializable.h"
+#include "game/mapentityindex.h"
 #include "coreengine/scriptvariables.h"
 #include "coreengine/jsthis.h"
 
@@ -36,7 +37,7 @@ class Building final : public Tooltip, public FileSerializable, public JsThis
 public:
 
     explicit Building(QString BuildingID, GameMap* pMap);
-    virtual ~Building() = default;
+    virtual ~Building();
     /**
      * @brief init
      */
@@ -529,6 +530,14 @@ public:
      */
     Q_INVOKABLE bool isHq();
 private:
+    friend class MapEntityIndex;
+    friend class Terrain;
+    void reassignOwner(Player* pOwner);
+    std::size_t indexedOwnerBucket() const;
+    std::int64_t indexedTileKey() const;
+    void setIndexedLocation(std::size_t bucket, std::int64_t tileKey);
+    void resetIndexedLocation();
+
     QVector<oxygine::spSprite> m_pBuildingSprites;
     QVector<oxygine::spSprite> m_pWeatherOverlaySprites;
 
@@ -565,6 +574,8 @@ private:
      * @brief m_sortValues values sto
      */
     QVector<qint32> m_sortValues;
+    std::size_t m_indexedOwnerBucket{MapEntityIndex::INVALID_ENTITY_BUCKET};
+    std::int64_t m_indexedTileKey{MapEntityIndex::INVALID_ENTITY_TILE_KEY};
 };
 
 Q_DECLARE_INTERFACE(Building, "Building");

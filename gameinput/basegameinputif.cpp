@@ -212,23 +212,31 @@ float BaseGameInputIF::getUnitBuildValue(QString unitID)
     return 1.0f + modifier;
 }
 
+bool MoveCostMap::inBounds(qint32 x, qint32 y) const
+{
+    return x >= 0 && x < width && y >= 0 && y < height;
+}
+
+std::size_t MoveCostMap::index(qint32 x, qint32 y) const
+{
+    return static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x);
+}
+
 void BaseGameInputIF::setMoveCostMapValue(qint32 x, qint32 y, qint32 value)
 {
-    if ((m_MoveCostMap.size() > x && x >= 0) &&
-        (m_MoveCostMap[x].size() > y && y >= 0))
+    if (m_MoveCostMap.inBounds(x, y))
     {
-        m_MoveCostMap[x][y] = std::tuple<qint32, bool>(value, true);
+        m_MoveCostMap.entries[m_MoveCostMap.index(x, y)] = MoveCostEntry{value, true};
     }
 }
 
 qint32 BaseGameInputIF::getMoveCostMapValue(qint32 x, qint32 y)
 {
-    if ((m_MoveCostMap.size() > x && x >= 0) &&
-        (m_MoveCostMap[x].size() > y && y >= 0))
+    if (m_MoveCostMap.inBounds(x, y))
     {
-        return std::get<0>(m_MoveCostMap[x][y]);
+        return m_MoveCostMap.entries[m_MoveCostMap.index(x, y)].cost;
     }
-    return 0.0f;
+    return 0;
 }
 
 bool BaseGameInputIF::getProcessing() const

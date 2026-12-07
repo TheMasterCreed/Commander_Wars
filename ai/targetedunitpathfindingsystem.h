@@ -3,6 +3,7 @@
 
 #include "game/unitpathfindingsystem.h"
 
+struct MoveCostMap;
 class TargetedUnitPathFindingSystem;
 using spTargetedUnitPathFindingSystem = std::shared_ptr<TargetedUnitPathFindingSystem>;
 
@@ -18,7 +19,7 @@ class TargetedUnitPathFindingSystem final : public UnitPathFindingSystem
     };
 
 public:
-    explicit TargetedUnitPathFindingSystem(GameMap* pMap, Unit* pUnit, std::vector<QVector3D>& targets, std::vector<std::vector<std::tuple<qint32, bool>>>* pMoveCostMap, qint32 maxTargets = 20);
+    explicit TargetedUnitPathFindingSystem(GameMap* pMap, Unit* pUnit, std::vector<QVector3D>& targets, MoveCostMap* pMoveCostMap, qint32 maxTargets = 20);
     virtual ~TargetedUnitPathFindingSystem() = default;
     /**
      * @brief getRemainingCost
@@ -72,7 +73,7 @@ private:
     std::vector<QVector3D> & m_Targets;
     std::vector<qint32> m_remainingCosts;
     std::vector<FinishNodeInfo> m_FinishNodes;
-    std::vector<std::vector<std::tuple<qint32, bool>>>* m_pMoveCostMap;
+    MoveCostMap* m_pMoveCostMap;
     qint32 m_endCosts{-1};
     struct
     {

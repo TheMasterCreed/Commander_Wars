@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QQmlEngine>
 #include <QVector>
+#include <atomic>
+#include <cstdint>
 #include <QThread>
 #include <vector>
 #include <QCoreApplication>
@@ -56,6 +58,9 @@ public:
 
     bool getInJsCall() const;
     void trackJsObject(spQObject pObj);
+    std::uint64_t scriptEpoch() const;
+    static std::uint64_t currentScriptEpoch();
+    static void invalidateScriptEpoch();
 
     template<typename _TType, template<typename T> class _TVectorList>
     QJSValue arraytoJSValue(const _TVectorList<_TType> & array)
@@ -213,6 +218,7 @@ private:
     std::vector<spQObject> m_jsObjects;
     std::vector<JsThisData> m_ownedObjects;
     qint32 m_jsCallCount{0};
+    static std::atomic<std::uint64_t> s_scriptEpoch;
 };
 
 #endif // INTERPRETER_H

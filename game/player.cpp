@@ -93,6 +93,11 @@ qreal Player::getUnitBuildValue(const QString & unitID)
     return modifier;
 }
 
+std::size_t Player::fogVisionIndex(qint32 x, qint32 y) const
+{
+    return static_cast<std::size_t>(y) * static_cast<std::size_t>(m_fogVisionWidth) + static_cast<std::size_t>(x);
+}
+
 void Player::loadVisionFields()
 {
     CONSOLE_PRINT("Player::loadVisionFields()", GameConsole::eDEBUG);
@@ -100,24 +105,13 @@ void Player::loadVisionFields()
     qint32 width = m_pMap->getMapWidth();
     qint32 heigth = m_pMap->getMapHeight();
     GameEnums::Fog mode = m_pMap->getGameRules()->getFogMode();
-    m_FogVisionFields.clear();
-    m_FogVisionFields.reserve(width);
-    for (qint32 x = 0; x < width; x++)
-    {
-        switch (mode)
-        {
-            case GameEnums::Fog::Fog_OfShroud:
-            {
-                m_FogVisionFields.push_back(std::vector<VisionFieldInfo>(heigth, VisionFieldInfo(GameEnums::VisionType_Shrouded, 0, false)));
-                break;
-            }
-            default:
-            {
-                m_FogVisionFields.push_back(std::vector<VisionFieldInfo>(heigth, VisionFieldInfo(getDefaultClearVisionType(mode), 0, false)));
-                break;
-            }
-        }
-    }
+    m_fogVisionWidth = width > 0 ? width : 0;
+    m_fogVisionHeight = heigth > 0 ? heigth : 0;
+    const std::size_t total = static_cast<std::size_t>(m_fogVisionWidth) * static_cast<std::size_t>(m_fogVisionHeight);
+    GameEnums::VisionType initialType = (mode == GameEnums::Fog::Fog_OfShroud)
+        ? GameEnums::VisionType_Shrouded
+        : getDefaultClearVisionType(mode);
+    m_FogVisionFields.assign(total, VisionFieldInfo(initialType, 0, false));
 }
 
 GameEnums::VisionType Player::getDefaultClearVisionType(GameEnums::Fog mode) const
@@ -558,6 +552,26 @@ void Player::updatePlayerID()
     }
 }
 
+qint32 Player::resolvePlayerID() const
+{
+    static constexpr qint32 INVALID_PLAYER_ID = -1;
+    if (m_playerId >= 0)
+    {
+        return m_playerId;
+    }
+    if (m_pMap != nullptr)
+    {
+        for (qint32 i = 0; i < m_pMap->getPlayerCount(); ++i)
+        {
+            if (m_pMap->getPlayer(i) == this)
+            {
+                return i;
+            }
+        }
+    }
+    return INVALID_PLAYER_ID;
+}
+
 bool Player::getFlipUnitSprites() const
 {
     
@@ -705,32 +719,23 @@ qint32 Player::getBuildingCount(const QString & buildingID)
 
 qint32 Player::getBuildingListCount(const QStringList & list, bool whitelist)
 {
-    qint32 ret = 0;
-    
-    if (m_pMap != nullptr)
+    if (m_pMap == nullptr)
     {
-        for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
+        return 0;
+    }
+    const auto buildings = m_pMap->getEntityIndex().buildingsForOwner(this);
+    if (list.isEmpty())
+    {
+        return static_cast<qint32>(buildings.size());
+    }
+    qint32 ret = 0;
+    for (const Building* pBuilding : buildings)
+    {
+        const QString id = pBuilding->getBuildingID();
+        const bool inList = list.contains(id);
+        if ((inList && whitelist) || (!inList && !whitelist))
         {
-            for (qint32 x = 0; x < m_pMap->getMapWidth(); x++)
-            {
-                spBuilding pBuilding = m_pMap->getSpTerrain(x, y)->getSpBuilding();
-                if (pBuilding.get() != nullptr)
-                {
-                    if (pBuilding->getOwner() == this)
-                    {
-                        QString id = pBuilding->getBuildingID();
-                        if (list.isEmpty() ||
-                            (list.contains(id) && whitelist) ||
-                            (!list.contains(id) && !whitelist))
-                        {
-                            if (pBuilding->Building::getX() == x && pBuilding->Building::getY() == y)
-                            {
-                                ret++;
-                            }
-                        }
-                    }
-                }
-            }
+            ++ret;
         }
     }
     return ret;
@@ -739,24 +744,14 @@ qint32 Player::getBuildingListCount(const QStringList & list, bool whitelist)
 qint32 Player::getUnitCount(const QString & unitID) const
 {
     qint32 ret = 0;
-    
-    for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
+    const bool matchAll = unitID.isEmpty();
+    for (Unit* pUnit : m_pMap->getEntityIndex().unitsForOwnerUnordered(this))
     {
-        for (qint32 x = 0; x < m_pMap->getMapWidth(); x++)
+        if (matchAll || pUnit->getUnitID() == unitID)
         {
-            spUnit pUnit = m_pMap->getSpTerrain(x, y)->getSpUnit();
-            if (pUnit.get() != nullptr)
-            {
-                if (pUnit->getOwner() == this)
-                {
-                    if (unitID.isEmpty() || pUnit->getUnitID() == unitID)
-                    {
-                        ret++;
-                    }
-                    ret += getUnitCount(pUnit.get(), unitID);
-                }
-            }
+            ++ret;
         }
+        ret += getUnitCount(pUnit, unitID);
     }
     return ret;
 }
@@ -812,15 +807,16 @@ void Player::defeatPlayer(Player* pPlayer, bool units)
     {
         for (qint32 x = 0; x < m_pMap->getMapWidth(); x++)
         {
-            spBuilding pBuilding = m_pMap->getSpTerrain(x, y)->getSpBuilding();
-            spUnit pUnit = m_pMap->getSpTerrain(x, y)->getSpUnit();
-            if (pBuilding.get() != nullptr)
+            Terrain* pTerrain = m_pMap->getTerrain(x, y);
+            Building* pBuilding = pTerrain->getBuilding();
+            Unit* pUnit = pTerrain->getUnit();
+            if (pBuilding != nullptr)
             {
                 if (pBuilding->getOwner() == this)
                 {
                     pBuilding->setOwner(pPlayer);
                     // reset capturing for buildings we earned at this moment
-                    if (pUnit.get() != nullptr &&
+                    if (pUnit != nullptr &&
                         pUnit->getOwner()->isAlly(pPlayer))
                     {
                         pUnit->setCapturePoints(0);
@@ -926,18 +922,12 @@ qint32 Player::calcIncome(qreal modifier) const
 {
     qint32 ret = 0;
     
-    for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
+    for (Terrain* pTerrain : m_pMap->flatFields())
     {
-        for (qint32 x = 0; x < m_pMap->getMapWidth(); x++)
+        Building* pBuilding = pTerrain->getBuilding();
+        if (pBuilding != nullptr && pBuilding->getOwner() == this)
         {
-            spBuilding pBuilding = m_pMap->getSpTerrain(x, y)->getSpBuilding();
-            if (pBuilding.get() != nullptr)
-            {
-                if (pBuilding->getOwner() == this)
-                {
-                    ret += pBuilding->getIncome() * modifier;
-                }
-            }
+            ret += pBuilding->getIncome() * modifier;
         }
     }
 
@@ -946,11 +936,13 @@ qint32 Player::calcIncome(qreal modifier) const
 
 qint32 Player::calcArmyValue()
 {
-    spQmlVectorUnit pUnits = m_pMap->getSpUnits(this);
     qint32 armyValue = 0;
-    for (qint32 i = 0; i < pUnits->size(); i++)
+    for (Unit* pUnit : m_pMap->getEntityIndex().unitsForOwnerUnordered(this))
     {
-        armyValue += pUnits->at(i)->getCoUnitValue();
+        if (pUnit->getHp() > 0)
+        {
+            armyValue += pUnit->getCoUnitValue();
+        }
     }
     return armyValue;
 }
@@ -1144,17 +1136,18 @@ void Player::addVisionField(qint32 x, qint32 y, qint32 duration, bool directView
 void Player::addVisionFieldInternal(qint32 x, qint32 y, qint32 duration, bool directView, GameEnums::VisionType visionType)
 {
     if (x >= 0 && y >= 0 &&
-        x < m_FogVisionFields.size() &&
-        y < m_FogVisionFields[x].size())
+        x < m_fogVisionWidth &&
+        y < m_fogVisionHeight)
     {
-        m_FogVisionFields[x][y].m_visionType = visionType;
-        if (duration > m_FogVisionFields[x][y].m_duration)
+        VisionFieldInfo & field = m_FogVisionFields[fogVisionIndex(x, y)];
+        field.m_visionType = visionType;
+        if (duration > field.m_duration)
         {
-            m_FogVisionFields[x][y].m_duration = duration;
+            field.m_duration = duration;
         }
-        if (m_FogVisionFields[x][y].m_directView == false)
+        if (field.m_directView == false)
         {
-            m_FogVisionFields[x][y].m_directView = directView;
+            field.m_directView = directView;
         }
     }
 }
@@ -1176,31 +1169,28 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
     // only update visual stuff if needed
     qint32 width = m_pMap->getMapWidth();
     qint32 heigth = m_pMap->getMapHeight();
-    if (m_FogVisionFields.size() != width ||
-        m_FogVisionFields[width - 1].size() != heigth)
+    if (m_fogVisionWidth != width ||
+        m_fogVisionHeight != heigth)
     {
         CONSOLE_PRINT("Loading player for player " + m_playerNameId + " vision cause it's not loaded yet", GameConsole::eDEBUG);
         loadVisionFields();
     }
-    for (qint32 x = 0; x < width; x++)
+    const auto fog = getDefaultClearVisionType(m_pMap->getGameRules()->getFogMode());
+    for (VisionFieldInfo & field : m_FogVisionFields)
     {
-        for (qint32 y = 0; y < heigth; y++)
+        if (reduceTimer && field.m_duration > 0)
         {
-            if (reduceTimer && m_FogVisionFields[x][y].m_duration > 0)
+            field.m_duration -= 1;
+        }
+        qint32 duration = field.m_duration;
+        if (duration <= 0 || forceVisionReset)
+        {
+            if (field.m_visionType != GameEnums::VisionType::VisionType_Shrouded)
             {
-                m_FogVisionFields[x][y].m_duration -= 1;
+                field.m_visionType = fog;
             }
-            qint32 duration = m_FogVisionFields[x][y].m_duration;
-            if (duration <= 0 || forceVisionReset)
-            {
-                if (m_FogVisionFields[x][y].m_visionType != GameEnums::VisionType::VisionType_Shrouded)
-                {
-                    auto fog = getDefaultClearVisionType(m_pMap->getGameRules()->getFogMode());
-                    m_FogVisionFields[x][y].m_visionType = fog;
-                }
-                m_FogVisionFields[x][y].m_duration = 0;
-                m_FogVisionFields[x][y].m_directView = false;
-            }
+            field.m_duration = 0;
+            field.m_directView = false;
         }
     }
     bool visionBlock = m_pMap->getGameRules()->getVisionBlock();
@@ -1225,16 +1215,18 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
                 }
                 for (auto & point : pPoints->getVector())
                 {
-                    if (m_pMap->onMap(point.x() + x, point.y() + y))
+                    const qint32 nx = point.x() + x;
+                    const qint32 ny = point.y() + y;
+                    if (m_pMap->onMap(nx, ny))
                     {
-                        Terrain* visionField = m_pMap->getTerrain(point.x() + x,point.y() + y);
+                        Terrain* visionField = m_pMap->getTerrain(nx, ny);
                         Unit* pUnit = visionField->getUnit();
                         bool visionHide = visionField->getVisionHide(this);
                         if ((!visionHide) ||
                             ((pUnit != nullptr) && visionHide &&
                              !pUnit->useTerrainHide() && !pUnit->isStatusStealthed()))
                         {
-                            m_FogVisionFields[point.x() + x][point.y() + y].m_visionType = GameEnums::VisionType_Clear;
+                            m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
                         }
                     }
                 }
@@ -1248,7 +1240,7 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
                 qint32 visionRange = pBuilding->getVision();
                 if (visionRange >= 0)
                 {
-                    m_FogVisionFields[x][y].m_visionType = GameEnums::VisionType_Clear;
+                    m_FogVisionFields[fogVisionIndex(x, y)].m_visionType = GameEnums::VisionType_Clear;
                     spQmlVectorPoint pPoints;
                     if (visionBlock)
                     {
@@ -1260,16 +1252,18 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
                     }
                     for (auto & point : pPoints->getVector())
                     {
-                        if (m_pMap->onMap(point.x() + x, point.y() + y))
+                        const qint32 nx = point.x() + x;
+                        const qint32 ny = point.y() + y;
+                        if (m_pMap->onMap(nx, ny))
                         {
-                            Terrain* visionField = m_pMap->getTerrain(point.x() + x,point.y() + y);
+                            Terrain* visionField = m_pMap->getTerrain(nx, ny);
                             Unit* pUnit = visionField->getUnit();
                             bool visionHide = visionField->getVisionHide(pBuilding->getOwner());
                             if ((!visionHide) ||
                                 ((pUnit != nullptr) && visionHide &&
                                  !pUnit->useTerrainHide() && !pUnit->isStatusStealthed()))
                             {
-                                m_FogVisionFields[point.x() + x][point.y() + y].m_visionType = GameEnums::VisionType_Clear;
+                                m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
                             }
                         }
                     }
@@ -1299,21 +1293,23 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
                 }
                 for (auto & point : pPoints->getVector())
                 {
-                    if (m_pMap->onMap(point.x() + x, point.y() + y))
+                    const qint32 nx = point.x() + x;
+                    const qint32 ny = point.y() + y;
+                    if (m_pMap->onMap(nx, ny))
                     {
-                        Terrain* visionField = m_pMap->getTerrain(point.x() + x,point.y() + y);
+                        Terrain* visionField = m_pMap->getTerrain(nx, ny);
                         Unit* pOtherUnit = visionField->getUnit();
                         bool visionHide = visionField->getVisionHide(pUnit->getOwner());
                         if ((!visionHide) ||
                             ((pOtherUnit != nullptr) && visionHide &&
                              !pOtherUnit->useTerrainHide() && !pOtherUnit->isStatusStealthed()))
                         {
-                            m_FogVisionFields[point.x() + x][point.y() + y].m_visionType = GameEnums::VisionType_Clear;
+                            m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
                         }
                         // terrain hides are visible if we're near it.
                         else if (((qAbs(point.x()) + qAbs(point.y())) <= 1))
                         {
-                            m_FogVisionFields[point.x() + x][point.y() + y].m_visionType = GameEnums::VisionType_Clear;
+                            m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
                         }
                         else
                         {
@@ -1329,8 +1325,8 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
 bool Player::getFieldVisible(qint32 x, qint32 y)
 {
     if (x >= 0 && y >= 0 &&
-        x < m_FogVisionFields.size() &&
-        y < m_FogVisionFields[x].size())
+        x < m_fogVisionWidth &&
+        y < m_fogVisionHeight)
     {
         switch (m_pMap->getGameRules()->getFogMode())
         {
@@ -1342,9 +1338,9 @@ bool Player::getFieldVisible(qint32 x, qint32 y)
             case GameEnums::Fog_OfShroud:
             case GameEnums::Fog_OfWar:
             {
-                if (m_FogVisionFields.size() > 0)
+                if (!m_FogVisionFields.empty())
                 {
-                    return (m_FogVisionFields[x][y].m_visionType == GameEnums::VisionType_Clear);
+                    return (m_FogVisionFields[fogVisionIndex(x, y)].m_visionType == GameEnums::VisionType_Clear);
                 }
                 else
                 {
@@ -1359,8 +1355,8 @@ bool Player::getFieldVisible(qint32 x, qint32 y)
 GameEnums::VisionType Player::getFieldVisibleType(qint32 x, qint32 y) const
 {
     if (x >= 0 && y >= 0 &&
-        x < m_FogVisionFields.size() &&
-        y < m_FogVisionFields[x].size())
+        x < m_fogVisionWidth &&
+        y < m_fogVisionHeight)
     {
         switch (m_pMap->getGameRules()->getFogMode())
         {
@@ -1372,14 +1368,11 @@ GameEnums::VisionType Player::getFieldVisibleType(qint32 x, qint32 y) const
             case GameEnums::Fog_OfMist:
             case GameEnums::Fog_OfWar:
             {
-                if (m_FogVisionFields.size() > 0)
+                if (!m_FogVisionFields.empty())
                 {
                     if (m_pMap->onMap(x, y))
                     {
-                        if (m_FogVisionFields.size() > 0)
-                        {
-                            return m_FogVisionFields[x][y].m_visionType;
-                        }
+                        return m_FogVisionFields[fogVisionIndex(x, y)].m_visionType;
                     }
                     return GameEnums::VisionType_Shrouded;
                 }
@@ -1396,10 +1389,10 @@ GameEnums::VisionType Player::getFieldVisibleType(qint32 x, qint32 y) const
 bool Player::getFieldDirectVisible(qint32 x, qint32 y)
 {
     if (x >= 0 && y >= 0 &&
-        x < m_FogVisionFields.size() &&
-        y < m_FogVisionFields[x].size())
+        x < m_fogVisionWidth &&
+        y < m_fogVisionHeight)
     {
-        return m_FogVisionFields[x][y].m_directView;
+        return m_FogVisionFields[fogVisionIndex(x, y)].m_directView;
     }
     else
     {
@@ -1420,18 +1413,9 @@ qint32 Player::getCosts(const QString & id, QPoint position)
     qint32 costModifier = 0;
     if (m_pMap != nullptr)
     {
-        qint32 mapHeigth = m_pMap->getMapHeight();
-        qint32 mapWidth = m_pMap->getMapWidth();
-        for (qint32 x = 0; x < mapWidth; x++)
+        for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(this, BuildingBonusCallback::GetCostReduction))
         {
-            for (qint32 y = 0; y < mapHeigth; y++)
-            {
-                Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-                if ((pBuilding != nullptr) && pBuilding->getOwner() == this)
-                {
-                    costModifier += pBuilding->getCostModifier(id, costs, position);
-                }
-            }
+            costModifier += pBuilding->getCostModifier(id, costs, position);
         }
     }
 
@@ -1654,27 +1638,61 @@ qint32 Player::getEnemyCount()
     return ret;
 }
 
+namespace
+{
+    struct InlineBucketList
+    {
+        std::array<std::size_t, MapEntityIndex::INLINE_MERGE_BUCKETS> inlineData{};
+        std::vector<std::size_t> heapData;
+        std::size_t count{0};
+
+        void push(std::size_t bucket)
+        {
+            if (heapData.empty() && count < MapEntityIndex::INLINE_MERGE_BUCKETS)
+            {
+                inlineData[count++] = bucket;
+            }
+            else
+            {
+                if (heapData.empty())
+                {
+                    heapData.assign(inlineData.begin(), inlineData.begin() + count);
+                }
+                heapData.push_back(bucket);
+                ++count;
+            }
+        }
+
+        std::span<const std::size_t> span() const
+        {
+            return heapData.empty()
+                ? std::span<const std::size_t>(inlineData.data(), count)
+                : std::span<const std::size_t>(heapData.data(), heapData.size());
+        }
+    };
+}
+
 spQmlVectorUnit Player::getSpEnemyUnits()
 {
     spQmlVectorUnit ret = MemoryManagement::create<QmlVectorUnit>();
-    if (m_pMap)
+    if (m_pMap != nullptr)
     {
-        qint32 heigth = m_pMap->getMapHeight();
-        qint32 width = m_pMap->getMapWidth();
-        for (qint32 y = 0; y < heigth; y++)
+        auto & index = m_pMap->getEntityIndex();
+        const qint32 playerCount = m_pMap->getPlayerCount();
+        InlineBucketList buckets;
+        if (checkAlliance(nullptr) == GameEnums::Alliance_Enemy)
         {
-            for (qint32 x = 0; x < width; x++)
+            buckets.push(MapEntityIndex::NEUTRAL_BUCKET_INDEX);
+        }
+        for (qint32 i = 0; i < playerCount; ++i)
+        {
+            Player* pOther = m_pMap->getPlayer(i);
+            if (checkAlliance(pOther) == GameEnums::Alliance_Enemy)
             {
-                Unit* pUnit = m_pMap->getTerrain(x, y)->getUnit();
-                if (pUnit != nullptr)
-                {
-                    if ((isEnemyUnit(pUnit)))
-                    {
-                        ret->append(pUnit);
-                    }
-                }
+                buckets.push(index.bucketForOwner(pOther));
             }
         }
+        index.collectUnitsOrdered(buckets.span(), *ret);
     }
     return ret;
 }
@@ -1691,25 +1709,20 @@ QmlVectorUnit* Player::getEnemyUnits()
 spQmlVectorUnit Player::getSpAlliedUnits()
 {
     spQmlVectorUnit ret = MemoryManagement::create<QmlVectorUnit>();
-    if (m_pMap)
+    if (m_pMap != nullptr)
     {
-        qint32 heigth = m_pMap->getMapHeight();
-        qint32 width = m_pMap->getMapWidth();
-        for (qint32 y = 0; y < heigth; y++)
+        auto & index = m_pMap->getEntityIndex();
+        const qint32 playerCount = m_pMap->getPlayerCount();
+        InlineBucketList buckets;
+        for (qint32 i = 0; i < playerCount; ++i)
         {
-            for (qint32 x = 0; x < width; x++)
+            Player* pOther = m_pMap->getPlayer(i);
+            if (pOther != this && isAlly(pOther))
             {
-                Unit* pUnit = m_pMap->getTerrain(x, y)->getUnit();
-                if (pUnit != nullptr)
-                {
-                    if (pUnit->getOwner() != this &&
-                        isAlly(pUnit->getOwner()))
-                    {
-                        ret->append(pUnit);
-                    }
-                }
+                buckets.push(index.bucketForOwner(pOther));
             }
         }
+        index.collectUnitsOrdered(buckets.span(), *ret);
     }
     return ret;
 }
@@ -1726,23 +1739,24 @@ QmlVectorUnit* Player::getAlliedUnits()
 spQmlVectorBuilding Player::getSpEnemyBuildings()
 {
     spQmlVectorBuilding ret = MemoryManagement::create<QmlVectorBuilding>();
-    if (m_pMap)
+    if (m_pMap != nullptr)
     {
-        qint32 heigth = m_pMap->getMapHeight();
-        qint32 width = m_pMap->getMapWidth();
-        for (qint32 y = 0; y < heigth; y++)
+        const auto & index = m_pMap->getEntityIndex();
+        const qint32 playerCount = m_pMap->getPlayerCount();
+        InlineBucketList buckets;
+        if (isEnemy(nullptr))
         {
-            for (qint32 x = 0; x < width; x++)
+            buckets.push(MapEntityIndex::NEUTRAL_BUCKET_INDEX);
+        }
+        for (qint32 i = 0; i < playerCount; ++i)
+        {
+            Player* pOther = m_pMap->getPlayer(i);
+            if (pOther != nullptr && !pOther->getIsDefeated() && isEnemy(pOther))
             {
-                Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-                if (pBuilding != nullptr &&
-                    pBuilding->getTerrain() == m_pMap->getTerrain(x, y) &&
-                    pBuilding->isEnemyBuilding(this))
-                {
-                    ret->append(pBuilding);
-                }
+                buckets.push(index.bucketForOwner(pOther));
             }
         }
+        index.collectBuildingsOrdered(buckets.span(), *ret);
     }
     return ret;
 }
@@ -2091,19 +2105,9 @@ void Player::defineArmy()
 qint32 Player::getPowerChargeBonus() const
 {
     qint32 bonus = 0;
-    qint32 mapHeigth = m_pMap->getMapHeight();
-    qint32 mapWidth = m_pMap->getMapWidth();
-    for (qint32 x = 0; x < mapWidth; x++)
+    for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(this, BuildingBonusCallback::GetPowerChargeBonus))
     {
-        for (qint32 y = 0; y < mapHeigth; y++)
-        {
-            Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-            if (pBuilding != nullptr &&
-                pBuilding->getOwner() == this)
-            {
-                bonus += pBuilding->getPowerChargeBonus();
-            }
-        }
+        bonus += pBuilding->getPowerChargeBonus();
     }
     return bonus;
 }
@@ -2126,20 +2130,10 @@ GameMap *Player::getMap() const
 qint32 Player::calculatePlayerStrength() const
 {
     qint32 ret = 0;
-    
-    for (qint32 x = 0; x < m_pMap->getMapWidth(); x++)
+    for (Unit* pUnit : m_pMap->getEntityIndex().unitsForOwnerUnordered(this))
     {
-        for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
-        {
-            Terrain* pTerrain = m_pMap->getTerrain(x, y);
-            Unit* pUnit = pTerrain->getUnit();
-            if (pUnit != nullptr &&
-                pUnit->getOwner() == this)
-            {
-                ret += pUnit->getCoUnitValue();
-                ret += calculatePlayerStrength(pUnit);
-            }
-        }
+        ret += pUnit->getCoUnitValue();
+        ret += calculatePlayerStrength(pUnit);
     }
     return ret + calcIncome();
 }
@@ -2325,21 +2319,18 @@ void Player::serializeObject(QDataStream& pStream, bool forHash) const
     if (!forHash)
     {
         BaseGameInputIF::serializeInterface(pStream, m_pBaseGameInput.get(), m_controlType);
-        qint32 width = m_FogVisionFields.size();
-        qint32 heigth = 0;
-        if (width > 0)
-        {
-            heigth = m_FogVisionFields[0].size();
-        }
+        qint32 width = m_fogVisionWidth;
+        qint32 heigth = m_fogVisionHeight;
         pStream << width;
         pStream << heigth;
         for (qint32 x = 0; x < width; x++)
         {
             for (qint32 y = 0; y < heigth; y++)
             {
-                pStream << static_cast<qint32>(m_FogVisionFields[x][y].m_visionType);
-                pStream << m_FogVisionFields[x][y].m_duration;
-                pStream << m_FogVisionFields[x][y].m_directView;
+                const VisionFieldInfo & field = m_FogVisionFields[fogVisionIndex(x, y)];
+                pStream << static_cast<qint32>(field.m_visionType);
+                pStream << field.m_duration;
+                pStream << field.m_directView;
             }
         }
     }
@@ -2421,6 +2412,8 @@ void Player::deserializer(QDataStream& pStream, bool fast)
             m_pBaseGameInput->setPlayer(this);
         }
         m_FogVisionFields.clear();
+        m_fogVisionWidth = 0;
+        m_fogVisionHeight = 0;
         if (version > 5)
         {
             qint32 width = 0;
@@ -2428,10 +2421,11 @@ void Player::deserializer(QDataStream& pStream, bool fast)
             pStream >> width;
             pStream >> heigth;
             CONSOLE_PRINT("Loading player vision width " + QString::number(width) + " height " + QString::number(heigth), GameConsole::eDEBUG);
-            m_FogVisionFields.reserve(width);
+            m_fogVisionWidth = width > 0 ? width : 0;
+            m_fogVisionHeight = heigth > 0 ? heigth : 0;
+            m_FogVisionFields.assign(static_cast<std::size_t>(m_fogVisionWidth) * static_cast<std::size_t>(m_fogVisionHeight), VisionFieldInfo());
             for (qint32 x = 0; x < width; x++)
             {
-                m_FogVisionFields.push_back(std::vector<VisionFieldInfo>(heigth, VisionFieldInfo()));
                 for (qint32 y = 0; y < heigth; y++)
                 {
                     GameEnums::VisionType value = GameEnums::VisionType_Shrouded;
@@ -2474,7 +2468,7 @@ void Player::deserializer(QDataStream& pStream, bool fast)
                     {
                         pStream >> directView;
                     }
-                    m_FogVisionFields[x][y] = VisionFieldInfo(value, duration, directView);
+                    m_FogVisionFields[fogVisionIndex(x, y)] = VisionFieldInfo(value, duration, directView);
                 }
             }
         }

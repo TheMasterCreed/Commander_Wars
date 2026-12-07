@@ -67,6 +67,10 @@ Unit::Unit(const QString & unitID, Player* pOwner, bool aquireId, GameMap* pMap)
 
 Unit::~Unit()
 {
+    if (m_indexedOwnerBucket != MapEntityIndex::INVALID_ENTITY_BUCKET && m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onUnitRemoved(this);
+    }
     if (m_CORange.get() != nullptr)
     {
         m_CORange->removeChildren();
@@ -118,6 +122,7 @@ Unit::ModdingFlags Unit::getModdingFlags() const
 bool Unit::setMapForExtending(GameMap * newMap)
 {
     bool success = false;
+    resetIndexedLocation();
     m_pMap = newMap;
     if (m_pOwner != nullptr)
     {
@@ -133,6 +138,37 @@ bool Unit::setMapForExtending(GameMap * newMap)
         }
     }
     return success;
+}
+
+void Unit::reassignOwner(Player* pOwner)
+{
+    m_pOwner = pOwner;
+    if (m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onUnitOwnerChanged(this);
+    }
+}
+
+std::size_t Unit::indexedOwnerBucket() const
+{
+    return m_indexedOwnerBucket;
+}
+
+std::size_t Unit::indexedUnitSlot() const
+{
+    return m_indexedUnitSlot;
+}
+
+void Unit::setIndexedLocation(std::size_t bucket, std::size_t slot)
+{
+    m_indexedOwnerBucket = bucket;
+    m_indexedUnitSlot = slot;
+}
+
+void Unit::resetIndexedLocation()
+{
+    m_indexedOwnerBucket = MapEntityIndex::INVALID_ENTITY_BUCKET;
+    m_indexedUnitSlot = MapEntityIndex::INVALID_ENTITY_SLOT;
 }
 
 void Unit::applyMod()
@@ -187,7 +223,7 @@ void Unit::setOwner(Player* pOwner)
         setUnitRank(getMaxUnitRang());
     }
     showRanges();
-    m_pOwner = pOwner;
+    reassignOwner(pOwner);
     for (auto & loadedUnit : m_TransportUnits)
     {
         loadedUnit->setOwner(pOwner);
@@ -589,19 +625,9 @@ qint32 Unit::getVision(QPoint position)
     {
         rangeModifier += m_pMap->getGameRules()->getCurrentWeather()->getVisionrangeModifier(this, m_pTerrain);
     }
-    qint32 mapHeigth = m_pMap->getMapHeight();
-    qint32 mapWidth = m_pMap->getMapWidth();
-    for (qint32 x = 0; x < mapWidth; x++)
+    for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(m_pOwner, BuildingBonusCallback::GetVisionBonus))
     {
-        for (qint32 y = 0; y < mapHeigth; y++)
-        {
-            Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-            if ((pBuilding != nullptr) &&
-                (pBuilding->getOwner() == m_pOwner))
-            {
-                rangeModifier += pBuilding->getVisionBonus();
-            }
-        }
+        rangeModifier += pBuilding->getVisionBonus();
     }
     Terrain* pTerrain = m_pMap->getTerrain(position.x(), position.y());
     if (pTerrain != nullptr)
@@ -1448,18 +1474,9 @@ qint32 Unit::getBonusOffensive(GameAction* pAction, QPoint position, Unit* pDefe
     }
 
 
-    qint32 mapHeigth = m_pMap->getMapHeight();
-    qint32 mapWidth = m_pMap->getMapWidth();
-    for (qint32 x = 0; x < mapWidth; x++)
+    for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(m_pOwner, BuildingBonusCallback::GetOffensiveBonus))
     {
-        for (qint32 y = 0; y < mapHeigth; y++)
-        {
-            Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-            if ((pBuilding != nullptr) && pBuilding->getOwner() == m_pOwner)
-            {
-                bonus += pBuilding->getOffensiveBonus();
-            }
-        }
+        bonus += pBuilding->getOffensiveBonus();
     }
     if (!getWeatherImmune())
     {
@@ -1704,18 +1721,9 @@ qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAtta
             }
         }
     }
-    qint32 mapHeigth = m_pMap->getMapHeight();
-    qint32 mapWidth = m_pMap->getMapWidth();
-    for (qint32 x = 0; x < mapWidth; x++)
+    for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(m_pOwner, BuildingBonusCallback::GetDefensiveBonus))
     {
-        for (qint32 y = 0; y < mapHeigth; y++)
-        {
-            Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-            if ((pBuilding != nullptr) && pBuilding->getOwner() == m_pOwner)
-            {
-                bonus += pBuilding->getDefensiveBonus();
-            }
-        }
+        bonus += pBuilding->getDefensiveBonus();
     }
     if (useTerrainDefense())
     {
@@ -3870,7 +3878,7 @@ void Unit::deserializer(QDataStream& pStream, bool fast)
     }
     quint32 playerID = 0;
     pStream >> playerID;
-    m_pOwner = m_pMap->getPlayer(playerID);
+    reassignOwner(m_pMap->getPlayer(playerID));
     if (!fast)
     {
         initUnit();

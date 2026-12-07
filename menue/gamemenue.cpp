@@ -17,6 +17,7 @@
 #include "multiplayer/multiplayermenu.h"
 
 #include "coreengine/gameconsole.h"
+#include "coreengine/interpreter.h"
 #include "coreengine/audiomanager.h"
 #include "coreengine/globalutils.h"
 #include "coreengine/settings.h"
@@ -2550,6 +2551,7 @@ void GameMenue::startGame()
         m_pMap->getGameScript() != nullptr)
     {
         m_pMap->getGameScript()->onGameLoaded(this);
+        Interpreter::invalidateScriptEpoch();
     }
     Mainapp* pApp = Mainapp::getInstance();
     pApp->getAudioManager()->clearMusicPositions();
@@ -2604,6 +2606,7 @@ void GameMenue::startGame()
         }
         spGameRules pRules = m_pMap->getSpGameRules();
         pRules->init();
+        Interpreter::invalidateScriptEpoch();
         updatePlayerinfo();
         m_ReplayRecorder.startRecording();
         CONSOLE_PRINT("Triggering action next player in order to start the game.", GameConsole::eDEBUG);

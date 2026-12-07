@@ -79,13 +79,13 @@ void GameMap::importAWByWebMap(const QVector<QVector<quint32>> & mapIDs, QVector
     }
     // load empty map
     qint32 mapHeigth = mapIDs.size();
+    qint32 mapWidth = mapHeigth > 0 ? mapIDs[0].size() : 0;
 
     m_rowSprites.reserve(mapHeigth);
-    m_fields.reserve(mapHeigth);
+    allocateFields(mapWidth, mapHeigth);
     for (qint32 y = 0; y < mapHeigth; y++)
     {
         pLoadingScreen->setProgress(tr("Loading Empty Map Row ") + QString::number(y) + tr(" of ") + QString::number(mapHeigth), 10 + 20 * y / mapHeigth);
-        m_fields.push_back(std::vector<spTerrain>(mapIDs[y].size(), spTerrain()));
         auto pActor = MemoryManagement::create<oxygine::Actor>();
         pActor->setPriority(static_cast<qint32>(Mainapp::ZOrder::Terrain) + y);
         m_rowSprites.push_back(pActor);
@@ -94,7 +94,7 @@ void GameMap::importAWByWebMap(const QVector<QVector<quint32>> & mapIDs, QVector
         {
             spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, x, y, "", this);
             m_rowSprites[y]->addChild(pTerrain);
-            m_fields[y][x] = pTerrain;
+            setField(x, y, pTerrain);
             pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
         }
     }
@@ -162,6 +162,7 @@ void GameMap::importAWByWebMap(const QVector<QVector<quint32>> & mapIDs, QVector
         }
         // update the whole fucking map
         pLoadingScreen->setProgress(tr("Loading Sprites"), 90);
+        m_entityIndex.rebuildFromMap(*this);
         updateSprites();
     }
     pLoadingScreen->hide();

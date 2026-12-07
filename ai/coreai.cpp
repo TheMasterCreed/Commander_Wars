@@ -137,12 +137,14 @@ void CoreAI::init(BaseGamemenu* pMenu)
 
 void CoreAI::resetMoveMap()
 {
-    if (m_pMap != nullptr && (m_MoveCostMap.size() != static_cast<qint32>(m_pMap->getMapWidth()) ||
-        m_MoveCostMap[0].size() != static_cast<qint32>(m_pMap->getMapHeight())))
+    if (m_pMap != nullptr && (m_MoveCostMap.width != m_pMap->getMapWidth() ||
+        m_MoveCostMap.height != m_pMap->getMapHeight()))
     {
         qint32 heigth = m_pMap->getMapHeight();
         qint32 width = m_pMap->getMapWidth();
-        m_MoveCostMap.assign(width, std::vector<std::tuple<qint32, bool>>(heigth, {0, false}));
+        m_MoveCostMap.width = width > 0 ? width : 0;
+        m_MoveCostMap.height = heigth > 0 ? heigth : 0;
+        m_MoveCostMap.entries.assign(static_cast<std::size_t>(m_MoveCostMap.width) * static_cast<std::size_t>(m_MoveCostMap.height), MoveCostEntry{});
     }
 }
 
@@ -538,16 +540,11 @@ void CoreAI::createMovementMap(spQmlVectorBuilding & pBuildings, spQmlVectorBuil
     
     if (m_pMap != nullptr)
     {
-        qint32 heigth = m_pMap->getMapHeight();
-        qint32 width = m_pMap->getMapWidth();
-        for (qint32 x = 0; x < width; x++)
+        for (MoveCostEntry & entry : m_MoveCostMap.entries)
         {
-            for (qint32 y = 0; y < heigth; y++)
+            if (!entry.fixed)
             {
-                if (std::get<1>(m_MoveCostMap[x][y]) == false)
-                {
-                    std::get<0>(m_MoveCostMap[x][y]) = 0.0f;
-                }
+                entry.cost = 0;
             }
         }
         for (auto & pBuilding : pBuildings->getVector())
@@ -584,12 +581,12 @@ void CoreAI::addMovementMap(Building* pBuilding, float damage)
                     for (auto & target : pTargets->getVector())
                     {
                         QPoint point = target + offset;
-                        if ((m_MoveCostMap.size() > point.x() && point.x() >= 0) &&
-                            (m_MoveCostMap[point.x()].size() > point.y() && point.y() >= 0))
+                        if (m_MoveCostMap.inBounds(point.x(), point.y()))
                         {
-                            if (std::get<1>(m_MoveCostMap[point.x()][point.y()]) == false)
+                            const std::size_t idx = m_MoveCostMap.index(point.x(), point.y());
+                            if (!m_MoveCostMap.entries[idx].fixed)
                             {
-                                std::get<0>(m_MoveCostMap[point.x()][point.y()]) += damage;
+                                m_MoveCostMap.entries[idx].cost += damage;
                             }
                         }
                     }
@@ -3211,14 +3208,15 @@ void CoreAI::serializeObject(QDataStream& stream) const
         stream << key;
         stream << m_BuildingChanceModifier[key];
     }
-    stream << static_cast<qint32>(m_MoveCostMap.size());
-    for (auto & moveCostMap : m_MoveCostMap)
+    stream << m_MoveCostMap.width;
+    for (qint32 x = 0; x < m_MoveCostMap.width; ++x)
     {
-        stream << static_cast<qint32>(moveCostMap.size());
-        for (auto & costs : moveCostMap)
+        stream << m_MoveCostMap.height;
+        for (qint32 y = 0; y < m_MoveCostMap.height; ++y)
         {
-            stream << std::get<0>(costs);
-            stream << std::get<1>(costs);
+            const std::size_t idx = m_MoveCostMap.index(x, y);
+            stream << m_MoveCostMap.entries[idx].cost;
+            stream << m_MoveCostMap.entries[idx].fixed;
         }
     }
     stream << static_cast<qint32>(m_iniFiles.size());
@@ -3268,17 +3266,28 @@ void CoreAI::deserializeObjectVersion(QDataStream &stream, qint32 version)
     {
         qint32 size = 0;
         stream >> size;
-        m_MoveCostMap.clear();
+        m_MoveCostMap.entries.clear();
+        m_MoveCostMap.width = size > 0 ? size : 0;
+        m_MoveCostMap.height = 0;
         for (qint32 x = 0; x < size; x++)
         {
             qint32 ysize = 0;
             stream >> ysize;
-            m_MoveCostMap.push_back(std::vector<std::tuple<qint32, bool>>());
+            if (x == 0 && ysize > 0)
+            {
+                m_MoveCostMap.height = ysize;
+                m_MoveCostMap.entries.assign(static_cast<std::size_t>(m_MoveCostMap.width) * static_cast<std::size_t>(m_MoveCostMap.height), MoveCostEntry{});
+            }
             for (qint32 y = 0; y < ysize; y++)
             {
-                m_MoveCostMap[x].push_back(std::tuple<qint32, bool>(0, false));
-                stream >> std::get<0>(m_MoveCostMap[x][y]);
-                stream >> std::get<1>(m_MoveCostMap[x][y]);
+                qint32 cost = 0;
+                bool fixed = false;
+                stream >> cost;
+                stream >> fixed;
+                if (m_MoveCostMap.inBounds(x, y))
+                {
+                    m_MoveCostMap.entries[m_MoveCostMap.index(x, y)] = MoveCostEntry{cost, fixed};
+                }
             }
         }
     }

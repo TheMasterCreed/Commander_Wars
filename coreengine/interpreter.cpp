@@ -17,6 +17,7 @@
 #include <QTextStream>
 #include <QThread>
 
+std::atomic<std::uint64_t> Interpreter::s_scriptEpoch{1};
 spInterpreter Interpreter::m_pInstance{nullptr};
 QString Interpreter::m_runtimeData;
 
@@ -147,6 +148,7 @@ void Interpreter::resetOwnedObjects()
 
 void Interpreter::init()
 {
+    invalidateScriptEpoch();
     Mainapp* pApp = Mainapp::getInstance();
 
     QJSValue globals = newQObject(GlobalUtils::getInstance());
@@ -224,6 +226,7 @@ bool Interpreter::openScript(const QString & script, bool setup)
         const QString scriptName = GlobalUtils::collapseDoubleSlashes(script);
         m_scriptFunctionSource->storeScriptText(scriptName, contents);
         QJSValue value = evaluate(contents, scriptName);
+        invalidateScriptEpoch();
         if (value.isError())
         {
             printError(value);
@@ -243,6 +246,7 @@ bool Interpreter::loadScript(const QString & content, const QString & script)
     const QString scriptName = GlobalUtils::collapseDoubleSlashes(script);
     m_scriptFunctionSource->storeScriptText(scriptName, content);
     QJSValue value = evaluate(content, scriptName);
+    invalidateScriptEpoch();
     if (value.isError())
     {
         printError(value);
@@ -259,6 +263,7 @@ QJSValue Interpreter::doString(const QString & task)
     clearJsStack();
     ++m_inJsCall;
     QJSValue value = evaluate(task, "GameCode");
+    invalidateScriptEpoch();
     exitJsCall();
     if (value.isError())
     {
@@ -280,22 +285,26 @@ void Interpreter::printError(const QJSValue & value)
 void Interpreter::pushInt(const QString & name, qint32 value)
 {
     globalObject().setProperty(name, value);
+    invalidateScriptEpoch();
 }
 
 void Interpreter::pushDouble(const QString & name, double value)
 {
     globalObject().setProperty(name, value);
+    invalidateScriptEpoch();
 }
 
 void Interpreter::pushString(const QString & name, const QString & value)
 {
     globalObject().setProperty(name, value);
+    invalidateScriptEpoch();
 }
 
 void Interpreter::pushObject(const QString & name, QObject* object)
 {
     QJSValue newQObj = newQObject(object);
     globalObject().setProperty(name, newQObj);
+    invalidateScriptEpoch();
 }
 
 void Interpreter::setCppOwnerShip(QObject* object)
@@ -376,6 +385,7 @@ QJSValue Interpreter::getGlobal(const QString & var)
 void Interpreter::setGlobal(const QString & var, const QJSValue & obj)
 {
     globalObject().setProperty(var, obj);
+    invalidateScriptEpoch();
 }
 
 void Interpreter::deleteObject(const QString & name, bool collect)
@@ -403,6 +413,21 @@ void Interpreter::networkGameFinished(qint32 value, QString id)
 bool Interpreter::getInJsCall() const
 {
     return m_inJsCall > 0;
+}
+
+std::uint64_t Interpreter::scriptEpoch() const
+{
+    return currentScriptEpoch();
+}
+
+std::uint64_t Interpreter::currentScriptEpoch()
+{
+    return s_scriptEpoch.load(std::memory_order_acquire);
+}
+
+void Interpreter::invalidateScriptEpoch()
+{
+    s_scriptEpoch.fetch_add(1, std::memory_order_release);
 }
 
 void Interpreter::trackJsObject(spQObject pObj)

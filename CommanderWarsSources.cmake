@@ -717,6 +717,7 @@ set(Commander_Wars_SRCS
 
     # game
     ${COW_ROOT_DIR}/game/gamemap.cpp ${COW_ROOT_DIR}/game/gamemap.h
+    ${COW_ROOT_DIR}/game/mapentityindex.cpp ${COW_ROOT_DIR}/game/mapentityindex.h
     ${COW_ROOT_DIR}/game/terrain.cpp ${COW_ROOT_DIR}/game/terrain.h
     ${COW_ROOT_DIR}/game/building.cpp ${COW_ROOT_DIR}/game/building.h
     ${COW_ROOT_DIR}/game/co.cpp ${COW_ROOT_DIR}/game/co.h

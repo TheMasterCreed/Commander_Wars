@@ -408,16 +408,6 @@ void Terrain::syncAnimation(oxygine::timeMS syncTime)
 #endif
 }
 
-Unit* Terrain::getUnit() const
-{
-    return m_Unit.get();
-}
-
-Building* Terrain::getBuilding() const
-{
-    return m_Building.get();
-}
-
 spBuilding Terrain::getSpBuilding()
 {
     return m_Building;
@@ -495,6 +485,15 @@ void Terrain::onWeatherChanged(Weather* pWeather)
 
 void Terrain::setMapForExtending(GameMap * newMap)
 {
+    // Clear old-map index markers before reassigning m_pMap so cross-map unindexing cannot happen.
+    if (m_Unit.get() != nullptr)
+    {
+        m_Unit->resetIndexedLocation();
+    }
+    if (m_Building.get() != nullptr)
+    {
+        m_Building->resetIndexedLocation();
+    }
     m_pMap = newMap;
     if (m_pBaseTerrain.get() != nullptr)
     {
@@ -1168,6 +1167,29 @@ qint32 Terrain::getDefense(Unit* pUnit)
     return defense;
 }
 
+void Terrain::indexAnchorBuilding()
+{
+    if (m_pMap != nullptr &&
+        m_Building.get() != nullptr &&
+        m_x >= 0 && m_y >= 0 &&
+        m_pMap->onMap(m_x, m_y) &&
+        m_pMap->getTerrain(m_x, m_y) == this &&
+        m_Building->getTerrain() == this)
+    {
+        m_pMap->getEntityIndex().onBuildingPlaced(m_Building.get());
+    }
+}
+
+void Terrain::unindexAnchorBuilding()
+{
+    if (m_pMap != nullptr &&
+        m_Building.get() != nullptr &&
+        m_Building->getTerrain() == this)
+    {
+        m_pMap->getEntityIndex().onBuildingRemoved(m_Building.get());
+    }
+}
+
 void Terrain::setBuilding(spBuilding pBuilding)
 {
     if (m_Building.get() != nullptr)
@@ -1180,6 +1202,7 @@ void Terrain::setBuilding(spBuilding pBuilding)
         if (m_x >= 0 && m_y >= 0)
         {
             pBuilding->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+            indexAnchorBuilding();
         }
         addBuildingSprite(m_Building);
         if (m_x >= 0 && m_y >= 0)
@@ -1214,6 +1237,7 @@ void Terrain::removeBuilding()
     {
         if (m_Building->getTerrain() == this)
         {
+            unindexAnchorBuilding();
             // remove it
             m_Building->detachAndRemove();
             qint32 width = m_Building->getBuildingWidth();
@@ -1258,6 +1282,7 @@ void Terrain::setSpBuilding(spBuilding pBuilding, bool OnlyDownStream)
         if (!OnlyDownStream)
         {
             m_Building->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+            indexAnchorBuilding();
             addBuildingSprite(m_Building);
         }
     }
@@ -1277,6 +1302,7 @@ void Terrain::loadBuilding(const QString & buildingID)
     m_Building = MemoryManagement::create<Building>(buildingID, m_pMap);
     m_Building->updateBuildingSprites(false);
     m_Building->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+    indexAnchorBuilding();
     addBuildingSprite(m_Building);
     createBuildingDownStream();
 }
@@ -1286,6 +1312,10 @@ void Terrain::setUnit(spUnit pUnit)
     // remove current unit on this field
     if (m_Unit.get() != nullptr)
     {
+        if (m_pMap != nullptr)
+        {
+            m_pMap->getEntityIndex().onUnitRemoved(m_Unit.get());
+        }
         m_Unit->setTerrain(nullptr);
         m_Unit->detach();
         m_Unit.reset();
@@ -1303,6 +1333,13 @@ void Terrain::setUnit(spUnit pUnit)
         // add Terrain to unit and unit to drawing actor
         pUnit->setPriority(getMapTerrainDrawPriority());
         pUnit->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+        if (m_pMap != nullptr &&
+            m_x >= 0 && m_y >= 0 &&
+            m_pMap->onMap(m_x, m_y) &&
+            m_pMap->getTerrain(m_x, m_y) == this)
+        {
+            m_pMap->getEntityIndex().onUnitPlaced(pUnit.get());
+        }
         pUnit->setPosition(Terrain::m_x * GameMap::getImageSize(), Terrain::m_y * GameMap::getImageSize());
         if (m_pMap)
         {
@@ -1961,6 +1998,7 @@ void Terrain::deserializer(QDataStream& pStream, bool fast)
         if (m_Building->isValid())
         {
             m_Building->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+            indexAnchorBuilding();
             if (!fast)
             {
                 addBuildingSprite(m_Building);
@@ -1983,6 +2021,10 @@ void Terrain::deserializer(QDataStream& pStream, bool fast)
             if (!fast)
             {
                 setUnit(m_Unit);
+            }
+            else
+            {
+                m_Unit->setTerrain(this);
             }
         }
         else

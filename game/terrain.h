@@ -404,12 +404,18 @@ public:
      * @brief getUnit the unit on this terrain
      * @return
      */
-    Q_INVOKABLE Unit* getUnit() const;
+    Q_INVOKABLE inline Unit* getUnit() const
+    {
+        return m_Unit.get();
+    }
     /**
      * @brief getBuilding the building on this terrain
      * @return
      */
-    Q_INVOKABLE Building* getBuilding() const;
+    Q_INVOKABLE inline Building* getBuilding() const
+    {
+        return m_Building.get();
+    }
     /**
      * @brief createBaseTerrain creates the base terrain for this terrain if it's a nullptr
      */
@@ -765,6 +771,9 @@ private:
 
     QPoint m_test;
     GameMap* m_pMap{nullptr};
+private:
+    void indexAnchorBuilding();
+    void unindexAnchorBuilding();
 };
 
 Q_DECLARE_INTERFACE(Terrain, "Terrain");

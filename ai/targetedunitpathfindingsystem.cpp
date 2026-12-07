@@ -1,8 +1,9 @@
 #include "ai/targetedunitpathfindingsystem.h"
 #include "ai/coreai.h"
 #include "game/gamemap.h"
+#include "gameinput/basegameinputif.h"
 
-TargetedUnitPathFindingSystem::TargetedUnitPathFindingSystem(GameMap* pMap, Unit* pUnit, std::vector<QVector3D>& targets, std::vector<std::vector<std::tuple<qint32, bool>>>* pMoveCostMap, qint32 maxTargets)
+TargetedUnitPathFindingSystem::TargetedUnitPathFindingSystem(GameMap* pMap, Unit* pUnit, std::vector<QVector3D>& targets, MoveCostMap* pMoveCostMap, qint32 maxTargets)
     : UnitPathFindingSystem(pMap, pUnit),
       m_Targets(targets),
       m_remainingCosts(m_width * m_height, infinite),
@@ -96,10 +97,9 @@ qint32 TargetedUnitPathFindingSystem::getCosts(qint32 index, qint32 x, qint32 y,
     qint32 simulationCost = 0;
     if (m_pMoveCostMap != nullptr)
     {
-        if ((m_pMoveCostMap->size() > x && x >= 0) &&
-            (m_pMoveCostMap->at(x).size() > y && y >= 0))
+        if (m_pMoveCostMap->inBounds(x, y))
         {
-            simulationCost += std::get<0>(m_pMoveCostMap->at(x)[y]);
+            simulationCost += m_pMoveCostMap->entries[m_pMoveCostMap->index(x, y)].cost;
         }
     }
     costs += simulationCost;

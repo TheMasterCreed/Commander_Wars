@@ -91,6 +91,7 @@ void GameAnimation::doPreAnimationCall()
         QJSValueList args({pInterpreter->newQObject(this),
                            GameMap::getMapJsThis(m_pMap)});
         pInterpreter->doFunction(m_jsPreActionObject, m_jsPreActionFunction, args);
+        Interpreter::invalidateScriptEpoch();
     }
 }
 
@@ -451,6 +452,7 @@ bool GameAnimation::onFinished(bool skipping)
             QJSValueList args({pInterpreter->newQObject(this),
                                GameMap::getMapJsThis(m_pMap)});
             pInterpreter->doFunction(m_jsPostActionObject, m_jsPostActionFunction, args);
+            Interpreter::invalidateScriptEpoch();
         }
         m_stageTweens.clear();
         GameAnimationFactory::removeAnimation(getSharedPtr<GameAnimation>(), m_skipping, false);

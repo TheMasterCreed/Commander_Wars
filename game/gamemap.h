@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "game/terrain.h"
+#include "game/mapentityindex.h"
 #include "game/GameEnums.h"
 #include "game/gamerules.h"
 #include "game/gamerecording/gamerecorder.h"
@@ -400,6 +401,9 @@ public:
      * @return
      */
     spQmlVectorBuilding getSpBuildingsListCount(Player* pPlayer, const QStringList ids);
+    MapEntityIndex& getEntityIndex();
+    const MapEntityIndex& getEntityIndex() const;
+    std::span<Terrain* const> flatFields() const;
 
 signals:
     void signalExitGame();
@@ -650,12 +654,18 @@ public:
      * @brief getMapWidth
      * @return width of the map
      */
-    Q_INVOKABLE qint32 getMapWidth() const;
+    Q_INVOKABLE inline qint32 getMapWidth() const
+    {
+        return m_width;
+    }
     /**
      * @brief getMapHeight
      * @return height of the map
      */
-    Q_INVOKABLE qint32 getMapHeight() const;
+    Q_INVOKABLE inline qint32 getMapHeight() const
+    {
+        return m_height;
+    }
     /**
      * @brief spawnUnit
      * @param x coordinates starting at 0
@@ -701,13 +711,19 @@ public:
      * @param y
      * @return true if it's still on the map
      */
-    Q_INVOKABLE bool onMap(qint32 x, qint32 y) const;
+    Q_INVOKABLE inline bool onMap(qint32 x, qint32 y) const
+    {
+        return x >= 0 && x < m_width && y >= 0 && y < m_height;
+    }
     /**
      * @brief onMap returns if the given coordinates are on the map
      * @param point
      * @return true if it's still on the map
      */
-    Q_INVOKABLE bool onMap(const QPoint & point) const;
+    Q_INVOKABLE inline bool onMap(const QPoint & point) const
+    {
+        return onMap(point.x(), point.y());
+    }
     /**
      * @brief centerMap centers the view point to the given location
      * @param x
@@ -735,13 +751,23 @@ public:
      * @param y
      * @return the real pointer to the given terrain
      */
-    Q_INVOKABLE Terrain* getTerrain(qint32 x, qint32 y) const;
+    Q_INVOKABLE inline Terrain* getTerrain(qint32 x, qint32 y) const
+    {
+        if (onMap(x, y))
+        {
+            return m_flatFields[static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) + static_cast<std::size_t>(x)];
+        }
+        return nullptr;
+    }
     /**
      * @brief getTerrain only use this for js scripts
      * @param pos
      * @return the real pointer to the given terrain
      */
-    Q_INVOKABLE Terrain* getTerrain(QPoint pos) const;
+    Q_INVOKABLE inline Terrain* getTerrain(QPoint pos) const
+    {
+        return getTerrain(pos.x(), pos.y());
+    }
     /**
      * @brief canBePlaced
      * @param terrainID the terrain id you want to place
@@ -1026,10 +1052,18 @@ private:
     void loadMapData();
     QColor getGridColor();
     void updateMapFlags() const;
+    void allocateFields(qint32 width, qint32 height);
+    void setField(qint32 x, qint32 y, const spTerrain& pTerrain);
+    std::size_t fieldIndex(qint32 x, qint32 y) const;
 private:
     QString m_mapPath;
     MapHeaderInfo m_headerInfo;
-    std::vector<std::vector<spTerrain>> m_fields;
+    // Declared before m_fields and m_players so entity destructors never observe a destroyed index.
+    MapEntityIndex m_entityIndex;
+    std::vector<spTerrain> m_fields;
+    std::vector<Terrain*> m_flatFields;
+    qint32 m_width{0};
+    qint32 m_height{0};
     std::vector<oxygine::spActor> m_rowSprites;
     oxygine::spActor m_markedFieldsLayer;
     oxygine::spActor m_moveArrowLayer;

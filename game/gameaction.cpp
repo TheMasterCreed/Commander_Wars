@@ -118,6 +118,7 @@ void GameAction::perform()
     QJSValueList args({m_jsThis,
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_actionID, function1, args);
+    Interpreter::invalidateScriptEpoch();
 }
 
 void GameAction::printAction()

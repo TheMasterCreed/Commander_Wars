@@ -33,6 +33,14 @@ Building::Building(QString BuildingID, GameMap* pMap)
     }
 }
 
+Building::~Building()
+{
+    if (m_indexedOwnerBucket != MapEntityIndex::INVALID_ENTITY_BUCKET && m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onBuildingRemoved(this);
+    }
+}
+
 void Building::init()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
@@ -93,6 +101,7 @@ QPoint Building::getOffset(Terrain* pTerrain)
 
 void Building::setMapForExtending(GameMap * newMap)
 {
+    resetIndexedLocation();
     m_pMap = newMap;
     if (m_pOwner != nullptr)
     {
@@ -103,9 +112,40 @@ void Building::setMapForExtending(GameMap * newMap)
         }
         else
         {
-            m_pOwner = nullptr;
+            reassignOwner(nullptr);
         }
     }
+}
+
+void Building::reassignOwner(Player* pOwner)
+{
+    m_pOwner = pOwner;
+    if (m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onBuildingOwnerChanged(this);
+    }
+}
+
+std::size_t Building::indexedOwnerBucket() const
+{
+    return m_indexedOwnerBucket;
+}
+
+std::int64_t Building::indexedTileKey() const
+{
+    return m_indexedTileKey;
+}
+
+void Building::setIndexedLocation(std::size_t bucket, std::int64_t tileKey)
+{
+    m_indexedOwnerBucket = bucket;
+    m_indexedTileKey = tileKey;
+}
+
+void Building::resetIndexedLocation()
+{
+    m_indexedOwnerBucket = MapEntityIndex::INVALID_ENTITY_BUCKET;
+    m_indexedTileKey = MapEntityIndex::INVALID_ENTITY_TILE_KEY;
 }
 
 QStringList Building::getBaseTerrain()
@@ -193,7 +233,7 @@ void Building::setOwner(Player* pOwner)
 {
     Player* prevOwner = m_pOwner;
     // change ownership
-    m_pOwner = pOwner;
+    reassignOwner(pOwner);
     // update sprites :)
     bool visible = true;
     
@@ -1341,7 +1381,7 @@ void Building::deserializer(QDataStream& pStream, bool fast)
     }
     qint32 playerID = -1;
     pStream >> playerID;
-    m_pOwner = m_pMap->getPlayer(playerID);
+    reassignOwner(m_pMap->getPlayer(playerID));
     if (version > 1)
     {
         qint32 newHp = 0;

@@ -145,6 +145,7 @@ public:
      * @brief Player::updatePlayerID
      */
     void updatePlayerID();
+    qint32 resolvePlayerID() const;
 
 #ifdef GRAPHICSUPPORT
     /**
@@ -826,7 +827,10 @@ private:
         bool m_directView = false;
     };
 
-    std::vector<std::vector<VisionFieldInfo>> m_FogVisionFields;
+    std::vector<VisionFieldInfo> m_FogVisionFields;
+    qint32 m_fogVisionWidth{0};
+    qint32 m_fogVisionHeight{0};
+    std::size_t fogVisionIndex(qint32 x, qint32 y) const;
     /**
      * @brief m_BuildList contains all units we're allowed to build
      */
