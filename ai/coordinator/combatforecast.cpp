@@ -133,14 +133,14 @@ namespace Coordinator
             std::vector<TilePoint> & reserved;
             std::vector<double> & realHp;
             std::vector<TilePoint> & firedFrom;
-            std::map<int, int> & enemyReplyHp;
+            FlatIntMap<int> & enemyReplyHp;
             CombatEncirclement & trap;
             bool contain;
             OrderedOpeningReplay & prefix;
             OpeningLaneState & orderedState;
             std::optional<OpeningLaneAction> & prepared;
             bool & incompleteOpening;
-            std::map<int, double> *realAfter;
+            FlatIntMap<double> *realAfter;
             std::vector<LethalFiringThreat> *lethalThreats;
             CaptureChips *captureChips;
             std::optional<OpeningRecruitFight> *recruitFight;
@@ -1315,9 +1315,9 @@ namespace Coordinator
     std::optional<PlanReplyRun> combatPlanReply(const ResolvedPlanReply &resolved,
                                                        std::span<const PlanReplyAction> actions,
                                                        const CombatTerrain &terrain, std::vector<TilePoint> &locations,
-                                                       std::map<int, int> &enemyReplyHp,
+                                                       FlatIntMap<int> &enemyReplyHp,
                                                        CombatEncirclement *containment,
-                                                       std::map<int,double> *realAfter,
+                                                       FlatIntMap<double> *realAfter,
                                                        std::vector<LethalFiringThreat> *lethalThreats,
                                                        CaptureChips *captureChips,
                                                        std::optional<OpeningRecruitFight> *recruitFight,
@@ -1556,6 +1556,47 @@ namespace Coordinator
         locations = position.locations();
         for (std::size_t i = 0; i < firedFrom.size(); ++i)
             run.reply.shots[i].firingTile = firedFrom[i];
+        return run;
+    }
+
+    std::optional<PlanReplyRun> combatPlanReply(const ResolvedPlanReply &resolved,
+                                                       std::span<const PlanReplyAction> actions,
+                                                       const CombatTerrain &terrain, std::vector<TilePoint> &locations,
+                                                       std::map<int, int> &enemyReplyHp,
+                                                       CombatEncirclement *containment,
+                                                       std::map<int,double> *realAfter,
+                                                       std::vector<LethalFiringThreat> *lethalThreats,
+                                                       CaptureChips *captureChips,
+                                                       std::optional<OpeningRecruitFight> *recruitFight,
+                                                       std::vector<TilePoint> *alternativeFiringSquares,
+                                                       std::vector<OpeningRecruitWindow> *openingWindows,
+                                                       std::vector<OpeningLaneAction> *servicedShots,
+                                                       std::vector<int> *counterWeapons)
+    {
+        FlatIntMap<int> flatEnemyHp;
+        flatEnemyHp.reserve(enemyReplyHp.size());
+        for (const auto & [k, v] : enemyReplyHp)
+            flatEnemyHp.emplace(k, v);
+        FlatIntMap<double> flatRealAfter;
+        if (realAfter != nullptr)
+        {
+            flatRealAfter.reserve(realAfter->size());
+            for (const auto & [k, v] : *realAfter)
+                flatRealAfter.emplace(k, v);
+        }
+        auto run = combatPlanReply(
+            resolved, actions, terrain, locations, flatEnemyHp, containment,
+            realAfter != nullptr ? &flatRealAfter : nullptr, lethalThreats, captureChips,
+            recruitFight, alternativeFiringSquares, openingWindows, servicedShots, counterWeapons);
+        enemyReplyHp.clear();
+        for (const auto & [k, v] : flatEnemyHp)
+            enemyReplyHp.emplace(k, v);
+        if (realAfter != nullptr)
+        {
+            realAfter->clear();
+            for (const auto & [k, v] : flatRealAfter)
+                realAfter->emplace(k, v);
+        }
         return run;
     }
 }

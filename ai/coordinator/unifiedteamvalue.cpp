@@ -164,6 +164,55 @@ namespace Coordinator
         return actions;
     }
 
+    namespace
+    {
+        void collectExposedUnitsInto(
+            const MasterAssignmentProblem & problem,
+            const CombatTerrain & local,
+            std::span<const int> choices,
+            std::vector<std::pair<MilliFunds, int>> & ranked,
+            std::vector<int> & out)
+        {
+            ranked.clear();
+            const auto & actors = problem.actors();
+            ranked.reserve(actors.size());
+            for (const auto & member : actors)
+            {
+                const int slot = member.canonicalSlot;
+                if (slot < 0 || static_cast<std::size_t>(slot) >= choices.size())
+                    continue;
+                const int opt = choices[static_cast<std::size_t>(slot)];
+                if (opt < 0 || static_cast<std::size_t>(opt) >= member.candidates.size())
+                    continue;
+                const auto & cand = member.candidates[static_cast<std::size_t>(opt)];
+                if (!cand.source.replyFacts || !cand.source.replyFacts->tile ||
+                    cand.source.replyFacts->tile->shooters.empty())
+                    continue;
+                const int ki = member.knowledgeUnitIndex;
+                if (ki < 0 || static_cast<std::size_t>(ki) >= local.units.size())
+                    continue;
+                ranked.emplace_back(local.units[static_cast<std::size_t>(ki)].replacementCost, member.engineUnitId);
+            }
+            for (const auto & obs : local.observedDefenders)
+            {
+                if (obs.facts && obs.facts->tile && !obs.facts->tile->shooters.empty())
+                    ranked.emplace_back(obs.cost, obs.engineUnitId);
+            }
+            std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) {
+                if (a.first != b.first)
+                    return a.first > b.first;
+                return a.second < b.second;
+            });
+            out.clear();
+            out.reserve(ranked.size());
+            for (const auto & [s, unitId] : ranked)
+            {
+                (void)s;
+                out.push_back(unitId);
+            }
+        }
+    } // namespace
+
     int mostValuableExposedUnit(
         const MasterAssignmentProblem & problem,
         const CombatTerrain & local,
@@ -179,42 +228,8 @@ namespace Coordinator
         std::span<const int> choices)
     {
         std::vector<std::pair<MilliFunds, int>> ranked;
-        const auto & actors = problem.actors();
-        ranked.reserve(actors.size());
-        for (const auto & member : actors)
-        {
-            const int slot = member.canonicalSlot;
-            if (slot < 0 || static_cast<std::size_t>(slot) >= choices.size())
-                continue;
-            const int opt = choices[static_cast<std::size_t>(slot)];
-            if (opt < 0 || static_cast<std::size_t>(opt) >= member.candidates.size())
-                continue;
-            const auto & cand = member.candidates[static_cast<std::size_t>(opt)];
-            if (!cand.source.replyFacts || !cand.source.replyFacts->tile ||
-                cand.source.replyFacts->tile->shooters.empty())
-                continue;
-            const int ki = member.knowledgeUnitIndex;
-            if (ki < 0 || static_cast<std::size_t>(ki) >= local.units.size())
-                continue;
-            ranked.emplace_back(local.units[static_cast<std::size_t>(ki)].replacementCost, member.engineUnitId);
-        }
-        for (const auto & obs : local.observedDefenders)
-        {
-            if (obs.facts && obs.facts->tile && !obs.facts->tile->shooters.empty())
-                ranked.emplace_back(obs.cost, obs.engineUnitId);
-        }
-        std::stable_sort(ranked.begin(), ranked.end(), [](const auto & a, const auto & b) {
-            if (a.first != b.first)
-                return a.first > b.first;
-            return a.second < b.second;
-        });
         std::vector<int> out;
-        out.reserve(ranked.size());
-        for (const auto & [s, unitId] : ranked)
-        {
-            (void)s;
-            out.push_back(unitId);
-        }
+        collectExposedUnitsInto(problem, local, choices, ranked, out);
         return out;
     }
 
@@ -981,7 +996,24 @@ namespace Coordinator
                 return score;
             }
             profile.next(Profile::Phase::Headquarters);
-            const auto state = self.buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+            UnifiedTeamEvaluator::PostReplyBoardState localState;
+            const UnifiedTeamEvaluator::PostReplyBoardState * statePtr = nullptr;
+            if (self.m_fast != nullptr && vacateKills.empty() && deterredShooters.empty() &&
+                self.m_fast->postReplyState.sourceEval == &eval)
+            {
+                statePtr = &self.m_fast->postReplyState;
+            }
+            else if (self.m_fast != nullptr)
+            {
+                self.buildPostReplyBoardStateInto(eval, vacateKills, deterredShooters, self.m_fast->evalStateScratch);
+                statePtr = &self.m_fast->evalStateScratch;
+            }
+            else
+            {
+                self.buildPostReplyBoardStateInto(eval, vacateKills, deterredShooters, localState);
+                statePtr = &localState;
+            }
+            const auto & state = *statePtr;
             self.m_strategicTravelBudgetExhausted = false;
             const std::vector<int> deterredPlaceholder;
             const bool hqSafe = self.proveHqCaptureTerminal(eval, state, vacateKills, deterredPlaceholder, false);
@@ -1014,7 +1046,9 @@ namespace Coordinator
             // Compute forward combat first so m_fast->overmatch and post-F1 state stay consistent downstream.
             F1ForwardOutcome f1FwdOut;
             const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false, &f1FwdOut);
-            const auto postF1State = self.reconcilePostF1BoardState(state, fwdF1, f1FwdOut);
+            UnifiedTeamEvaluator::PostReplyBoardState localPostF1;
+            auto & postF1State = self.m_fast != nullptr ? self.m_fast->postF1StateScratch : localPostF1;
+            self.reconcilePostF1BoardStateInto(state, fwdF1, f1FwdOut, postF1State);
 
             profile.next(Profile::Phase::Stock);
             self.m_strategicTravelBudgetExhausted = false;
@@ -1841,6 +1875,15 @@ namespace Coordinator
         double targetHp, std::array<int, 2> targetAmmo, OwnFireReport & out) const
     {
         const OwnFireCacheKey key = makeOwnFireKey(a, from, b, actorHp, targetHp, targetAmmo);
+        if (ownFireFrozenForBatch)
+        {
+            if (const auto it = ownFireCache.find(key); it != ownFireCache.end())
+            {
+                out = it->second;
+                return true;
+            }
+            return false;
+        }
         std::shared_lock<std::shared_mutex> lock(ownFireMutex);
         if (const auto it = ownFireCache.find(key); it != ownFireCache.end())
         {
@@ -2327,6 +2370,11 @@ namespace Coordinator
             beginWorkerTransportEval(w.m_fast->transportMemo.get());
         if (w.m_fast && w.m_fast->stockMemo)
             beginWorkerStockEval(w.m_fast->stockMemo.get());
+        if (w.m_fast)
+        {
+            w.m_fast->openSiteValueCache.clear();
+            resetWorkerPathDelta(w.m_fast->workerPathDelta);
+        }
         w.m_committedTrWinTargets = m_committedTrWinTargets;
         w.m_committedConcededMask = m_committedConcededMask;
         w.m_hasCommittedConcededMask = m_hasCommittedConcededMask;
@@ -2359,6 +2407,11 @@ namespace Coordinator
                 res.transportMemoDelta = extractWorkerTransportDelta(w.m_fast->transportMemo.get());
             if (w.m_fast && w.m_fast->stockMemo)
                 res.stockMemoDelta = extractWorkerStockDelta(w.m_fast->stockMemo.get());
+            if (w.m_fast)
+            {
+                res.openSiteMemoDelta = extractWorkerOpenSiteDelta(w.m_fast.get());
+                res.pathCacheDelta = extractWorkerPathDelta(w.m_fast->workerPathDelta);
+            }
         }
         return res;
     }
@@ -2407,19 +2460,14 @@ namespace Coordinator
         if (bindingChanged)
             return false;
         const bool terminalFloorChanged = std::get<0>(currentFloor->worstHqRank) != std::get<0>(batchFloor->worstHqRank);
-        std::vector<std::size_t> replayOrder;
-        replayOrder.reserve(res.policyTrace.size());
-        for (std::size_t i = 0; i < res.policyTrace.size(); ++i)
-            replayOrder.push_back(i);
         UnifiedTeamScore summary;
         bool hasAny = false;
         std::int64_t accWork = 0;
         bool chargedGeometry = false;
         int accEvals = 0;
         const auto floorPrefix = currentFloor->primaryRankingKey();
-        for (const std::size_t rIdx : replayOrder)
+        for (const auto & step : res.policyTrace)
         {
-            const auto & step = res.policyTrace[rIdx];
             accWork += step.workDelta;
             ++accEvals;
             const auto & pt = step.score;
@@ -2511,6 +2559,28 @@ namespace Coordinator
             mergeTransportMemoDelta(m_fast->transportMemo.get(), res.transportMemoDelta.get());
         if (res.stockMemoDelta && m_fast->stockMemo)
             mergeStockMemoDelta(m_fast->stockMemo.get(), res.stockMemoDelta.get());
+        if (res.pathCacheDelta)
+            mergePathCacheDelta(res.pathCacheDelta.get());
+    }
+
+    bool UnifiedTeamEvaluator::hasOpenSiteMemoCollision(const WorkerEvalResult & res) const
+    {
+        return !res.needsMainThreadEval && res.openSiteMemoDelta &&
+               hasOpenSiteMemoCollision(m_fast.get(), res.openSiteMemoDelta.get());
+    }
+
+    void UnifiedTeamEvaluator::mergeWorkerOpenSiteMemoDelta(const WorkerEvalResult & res)
+    {
+        if (res.needsMainThreadEval || !m_fast || !res.openSiteMemoDelta)
+            return;
+        mergeOpenSiteMemoDelta(m_fast.get(), res.openSiteMemoDelta.get());
+    }
+
+    void UnifiedTeamEvaluator::setBatchFrozen(bool frozen) const
+    {
+        if (m_prewarmed)
+            m_prewarmed->ownFireFrozenForBatch = frozen;
+        setSharedPathFrozen(frozen);
     }
 
     void UnifiedTeamEvaluator::refreshStockBaseline(const ReplyPassEvaluation & eval)
@@ -2827,7 +2897,11 @@ namespace Coordinator
                 abandonedCapPts += known.capturePoints;
         }
 
-        const std::vector<int> exposed = allExposedUnits(m_problem, m_local, choices);
+        std::vector<std::pair<MilliFunds, int>> localExposedRanked;
+        std::vector<int> localExposed;
+        auto & exposedRanked = m_fast ? m_fast->exposedRankedScratch : localExposedRanked;
+        auto & exposed = m_fast ? m_fast->exposedScratch : localExposed;
+        collectExposedUnitsInto(m_problem, m_local, choices, exposedRanked, exposed);
 
         std::vector<std::pair<TacticalReply, int>> localPolicies;
         auto & policies = m_fast ? m_fast->policiesScratch : localPolicies;

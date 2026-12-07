@@ -38,97 +38,6 @@ namespace Coordinator
     inline constexpr std::int64_t UNIFIED_GEO_UNREACHABLE_CAP = 10'000;
     inline constexpr double UNIFIED_HP_STEPS_DOUBLE = 10.0;
 
-    template <typename V>
-    class FlatIntMap
-    {
-    public:
-        using Entry = std::pair<int, V>;
-        using iterator = typename std::vector<Entry>::iterator;
-        using const_iterator = typename std::vector<Entry>::const_iterator;
-
-        iterator begin() noexcept { return m_entries.begin(); }
-        iterator end() noexcept { return m_entries.end(); }
-        const_iterator begin() const noexcept { return m_entries.begin(); }
-        const_iterator end() const noexcept { return m_entries.end(); }
-        bool empty() const noexcept { return m_entries.empty(); }
-        std::size_t size() const noexcept { return m_entries.size(); }
-        void clear() noexcept { m_entries.clear(); }
-        void reserve(std::size_t cap) { m_entries.reserve(cap); }
-
-        iterator find(int key)
-        {
-            auto it = lowerBound(key);
-            if (it != m_entries.end() && it->first == key)
-                return it;
-            return m_entries.end();
-        }
-
-        const_iterator find(int key) const
-        {
-            auto it = lowerBound(key);
-            if (it != m_entries.end() && it->first == key)
-                return it;
-            return m_entries.end();
-        }
-
-        bool contains(int key) const { return find(key) != m_entries.end(); }
-
-        V & at(int key)
-        {
-            auto it = find(key);
-            if (it == m_entries.end())
-                throw std::out_of_range("FlatIntMap key missing");
-            return it->second;
-        }
-
-        const V & at(int key) const
-        {
-            auto it = find(key);
-            if (it == m_entries.end())
-                throw std::out_of_range("FlatIntMap key missing");
-            return it->second;
-        }
-
-        V & operator[](int key)
-        {
-            auto it = lowerBound(key);
-            if (it == m_entries.end() || it->first != key)
-                it = m_entries.emplace(it, key, V{});
-            return it->second;
-        }
-
-        template <typename... Args>
-        std::pair<iterator, bool> emplace(int key, Args &&... args)
-        {
-            auto it = lowerBound(key);
-            if (it != m_entries.end() && it->first == key)
-                return {it, false};
-            it = m_entries.emplace(it, key, V(std::forward<Args>(args)...));
-            return {it, true};
-        }
-
-        template <typename... Args>
-        std::pair<iterator, bool> try_emplace(int key, Args &&... args)
-        {
-            return emplace(key, std::forward<Args>(args)...);
-        }
-
-    private:
-        iterator lowerBound(int key)
-        {
-            return std::lower_bound(m_entries.begin(), m_entries.end(), key,
-                                    [](const Entry & e, int k) { return e.first < k; });
-        }
-
-        const_iterator lowerBound(int key) const
-        {
-            return std::lower_bound(m_entries.begin(), m_entries.end(), key,
-                                    [](const Entry & e, int k) { return e.first < k; });
-        }
-
-        std::vector<Entry> m_entries;
-    };
-
     // Single-owner MilliFunds continuation ledger; total() is the sole source of worstEconomicValue.
     struct TeamEconomicLedger
     {
@@ -420,6 +329,8 @@ namespace Coordinator
 
         struct TransportMemoState;
         struct StockMemoState;
+        struct OpenSiteMemoDelta;
+        struct PathCacheDelta;
 
         struct WorkerEvalResult
         {
@@ -452,6 +363,8 @@ namespace Coordinator
             std::vector<std::uint8_t> econConcededMask;
             std::shared_ptr<TransportMemoState> transportMemoDelta;
             std::shared_ptr<StockMemoState> stockMemoDelta;
+            std::shared_ptr<OpenSiteMemoDelta> openSiteMemoDelta;
+            std::shared_ptr<PathCacheDelta> pathCacheDelta;
         };
 
         struct WorkerEvalScratch
@@ -491,6 +404,9 @@ namespace Coordinator
         void commitWorkerTransportTargets(const WorkerEvalResult & res);
         void commitLastEvalTransportTargets();
         void mergeWorkerMemoDeltas(const WorkerEvalResult & res);
+        bool hasOpenSiteMemoCollision(const WorkerEvalResult & res) const;
+        void mergeWorkerOpenSiteMemoDelta(const WorkerEvalResult & res);
+        void setBatchFrozen(bool frozen) const;
         void prewarmSeedOpenSiteValues(std::span<const std::vector<int>> seedTeams, int maxThreads);
 
         std::int64_t remainingWork() const;
@@ -967,10 +883,20 @@ namespace Coordinator
         void precomputeContestedNeutrals(StaticCache & cache);
         void ensureFastCache() const;
 
+        void buildPostReplyBoardStateInto(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> vacateKills,
+            std::span<const int> deterredShooters,
+            PostReplyBoardState & st) const;
         PostReplyBoardState buildPostReplyBoardState(
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills = {},
             std::span<const int> deterredShooters = {}) const;
+        void reconcilePostF1BoardStateInto(
+            const PostReplyBoardState & baseState,
+            const F1RetaliationResult * f1Res,
+            const F1ForwardOutcome & f1Fwd,
+            PostReplyBoardState & st) const;
         PostReplyBoardState reconcilePostF1BoardState(
             const PostReplyBoardState & baseState,
             const F1RetaliationResult * f1Res,
@@ -1300,6 +1226,7 @@ namespace Coordinator
             std::vector<std::uint8_t> weaponIndirectValid;
             std::vector<std::array<double, 2>> weaponSlotsIndirect;
             std::vector<std::uint8_t> weaponSlotsIndirectValid;
+            mutable bool ownFireFrozenForBatch{false};
             mutable std::shared_mutex ownFireMutex;
             mutable std::unordered_map<OwnFireCacheKey, OwnFireReport, OwnFireCacheKeyHash> ownFireCache;
 
@@ -1364,6 +1291,9 @@ namespace Coordinator
             std::vector<std::pair<TacticalReply, int>> policiesScratch;
             std::vector<ReplyPassEvaluation> seenOutcomesScratch;
             std::vector<std::pair<MilliFunds, int>> exposedRankedScratch;
+            std::vector<int> exposedScratch;
+            std::vector<std::uint8_t> openSitesOccScratch;
+            std::vector<TilePoint> openSitesTileScratch;
             std::vector<int> ferryPropGuardClearTurn;
             std::vector<std::vector<int>> ferryPropBombardGuardKis;
             std::uint32_t curRepairTileBlockedGen{0};
@@ -1404,7 +1334,10 @@ namespace Coordinator
                 }
             };
             std::unordered_map<OpenSiteCacheKey, MilliFunds, OpenSiteCacheKeyHash> openSiteValueCache;
+            std::shared_ptr<PathCacheDelta> workerPathDelta;
             PostReplyBoardState postReplyState;
+            PostReplyBoardState evalStateScratch;
+            PostReplyBoardState postF1StateScratch;
 
             struct OvermatchState
             {
@@ -1478,6 +1411,13 @@ namespace Coordinator
         static void beginWorkerStockEval(StockMemoState * state);
         static std::shared_ptr<StockMemoState> extractWorkerStockDelta(StockMemoState * state);
         static void mergeStockMemoDelta(StockMemoState * dst, const StockMemoState * delta);
+        static std::shared_ptr<OpenSiteMemoDelta> extractWorkerOpenSiteDelta(FastCache * fast);
+        static bool hasOpenSiteMemoCollision(const FastCache * dst, const OpenSiteMemoDelta * delta);
+        static void mergeOpenSiteMemoDelta(FastCache * dst, const OpenSiteMemoDelta * delta);
+        static void resetWorkerPathDelta(std::shared_ptr<PathCacheDelta> & slot);
+        static std::shared_ptr<PathCacheDelta> extractWorkerPathDelta(std::shared_ptr<PathCacheDelta> & slot);
+        void mergePathCacheDelta(const PathCacheDelta * delta);
+        void setSharedPathFrozen(bool frozen) const;
         void initSharedPathCache();
         void prewarmSharedPathTables();
     };

@@ -3154,6 +3154,44 @@ namespace Coordinator
         return computeSideForwardCombat(eval, state, f1Res, vacateKills, applyStockCommitments, false);
     }
 
+    struct UnifiedTeamEvaluator::OpenSiteMemoDelta
+    {
+        std::vector<std::pair<FastCache::OpenSiteCacheKey, MilliFunds>> entries;
+    };
+
+    std::shared_ptr<UnifiedTeamEvaluator::OpenSiteMemoDelta> UnifiedTeamEvaluator::extractWorkerOpenSiteDelta(
+        FastCache * fast)
+    {
+        if (fast == nullptr || fast->openSiteValueCache.empty())
+            return {};
+        auto delta = std::make_shared<OpenSiteMemoDelta>();
+        delta->entries.reserve(fast->openSiteValueCache.size());
+        for (const auto & [k, v] : fast->openSiteValueCache)
+            delta->entries.emplace_back(k, v);
+        return delta;
+    }
+
+    bool UnifiedTeamEvaluator::hasOpenSiteMemoCollision(const FastCache * dst, const OpenSiteMemoDelta * delta)
+    {
+        if (dst == nullptr || delta == nullptr)
+            return false;
+        for (const auto & [k, _v] : delta->entries)
+        {
+            (void)_v;
+            if (dst->openSiteValueCache.contains(k))
+                return true;
+        }
+        return false;
+    }
+
+    void UnifiedTeamEvaluator::mergeOpenSiteMemoDelta(FastCache * dst, const OpenSiteMemoDelta * delta)
+    {
+        if (dst == nullptr || delta == nullptr)
+            return;
+        for (const auto & [k, v] : delta->entries)
+            dst->openSiteValueCache.try_emplace(k, v);
+    }
+
     std::optional<MilliFunds> UnifiedTeamEvaluator::computeSideOpenSiteValue(
         const ReplyPassEvaluation & eval, const PostReplyBoardState & state, bool forEnemy,
         MilliFunds * serviceSpendOut) const
@@ -3187,7 +3225,9 @@ namespace Coordinator
         if (ownSites.empty())
             return 0;
         const auto & siteIdxByCell = forEnemy ? m_static->enemyFactoryIdxByCell : m_static->friendlyFactoryIdxByCell;
-        std::vector<std::uint8_t> occOwn(ownSites.size(), 0);
+        std::vector<std::uint8_t> localOccOwn;
+        auto & occOwn = m_fast ? m_fast->openSitesOccScratch : localOccOwn;
+        occOwn.assign(ownSites.size(), 0);
 
         for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
         {
@@ -3217,7 +3257,9 @@ namespace Coordinator
         }
 
         DynamicBitMask openMask;
-        std::vector<TilePoint> openOwnSites;
+        std::vector<TilePoint> localOpenSites;
+        auto & openOwnSites = m_fast ? m_fast->openSitesTileScratch : localOpenSites;
+        openOwnSites.clear();
         openOwnSites.reserve(ownSites.size());
         for (std::size_t i = 0; i < ownSites.size(); ++i)
         {
@@ -3242,8 +3284,7 @@ namespace Coordinator
             }
         }
         const MilliFunds spendable = std::max<MilliFunds>(0, baseFunds - spentOnServices);
-        // Candidate batches are synchronous. Workers may read completed quotes
-        // while the main evaluator is idle and defer misses for canonical replay.
+        // Candidate batches are synchronous; workers read frozen master quotes and solve misses on isolated clones.
         FastCache::OpenSiteCacheKey key{std::move(openMask), spendable, forEnemy};
         const auto * cached = m_masterOwner == nullptr ? m_fast.get() : m_masterOwner->m_fast.get();
         if (cached != nullptr)
@@ -3251,15 +3292,17 @@ namespace Coordinator
             if (const auto it = cached->openSiteValueCache.find(key); it != cached->openSiteValueCache.end())
                 return it->second;
         }
-        if (m_isWorkerClone)
+        if (m_isWorkerClone && m_fast != nullptr)
         {
-            m_workerNeedsMainThread = true;
-            return std::nullopt;
+            if (const auto it = m_fast->openSiteValueCache.find(key); it != m_fast->openSiteValueCache.end())
+                return it->second;
         }
+        // Solve misses on an isolated parallel clone so 1T, 4T, and 8T spend identical work on every uncached key.
+        UnifiedProductionModel isolatedProd = m_productionModel->cloneForParallelWorker(true);
         bool exhausted = false;
         const MilliFunds value = forEnemy
-            ? m_productionModel->enemyMarginalOpenSitesValue(openOwnSites, spendable, &m_work, &exhausted)
-            : m_productionModel->marginalOpenSitesValue(openOwnSites, spendable, {}, &m_work, &exhausted);
+            ? isolatedProd.enemyMarginalOpenSitesValue(openOwnSites, spendable, &m_work, &exhausted)
+            : isolatedProd.marginalOpenSitesValue(openOwnSites, spendable, {}, &m_work, &exhausted);
         if (exhausted)
             return std::nullopt;
         if (m_fast != nullptr)

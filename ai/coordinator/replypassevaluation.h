@@ -114,9 +114,9 @@ namespace Coordinator
         std::vector<LethalFiringThreat> lethalThreats;
         CaptureChips captureChips;
         int enemyWaiting{NO_UNIT};
-        std::map<int, int> enemyReplyHp;
-        std::map<int, int> enemyAfterOwn;
-        std::map<int, double> realAfterReply;
+        FlatIntMap<int> enemyReplyHp;
+        FlatIntMap<int> enemyAfterOwn;
+        FlatIntMap<double> realAfterReply;
 
         bool valued() const
         {

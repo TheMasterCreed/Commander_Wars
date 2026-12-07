@@ -4,6 +4,7 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QScopeGuard>
 
 namespace Coordinator
 {
@@ -2022,6 +2023,8 @@ namespace Coordinator
     {
         const int activeThreads = ensureWorkerBuffers(itemCount);
         batchResults.resize(itemCount);
+        evaluator.setBatchFrozen(true);
+        const auto unfreezeBatch = qScopeGuard([&] { evaluator.setBatchFrozen(false); });
         UnifiedThreadPool::instance().parallelFor(
             static_cast<int>(itemCount), activeThreads,
             [&](int workerIdx, int itemIdx) {
@@ -2031,6 +2034,7 @@ namespace Coordinator
                     wTrial, workerScratches[static_cast<std::size_t>(workerIdx)],
                     false, batchFloor, true, {}, true, batchStartWork, true);
             });
+        evaluator.setBatchFrozen(false);
         // Merge new worker cache entries into master in canonical item order at the chunk barrier for 1T/4T/8T parity.
         for (std::size_t i = 0; i < itemCount; ++i)
         {
@@ -2047,7 +2051,8 @@ namespace Coordinator
         ReplyPassEvaluation & econOut,
         bool * usedWorkerOut) const
     {
-        const bool workSafe = work >= res.workUsed + replayTariff &&
+        const bool openSiteClean = !evaluator.hasOpenSiteMemoCollision(res);
+        const bool workSafe = openSiteClean && work >= res.workUsed + replayTariff &&
                               batchStartWork - res.workUsed >= replayTariff;
         if (workSafe)
         {
@@ -2056,9 +2061,11 @@ namespace Coordinator
             int exactEvals = 0;
             int exactPruned = 0;
             if (evaluator.replayWorkerResultAgainstFloor(
-                    res, currentFloor, batchFloor, exactScore, exactWork, exactEvals, exactPruned))
+                    res, currentFloor, batchFloor, exactScore, exactWork, exactEvals, exactPruned) &&
+                (!res.openSiteMemoDelta || exactEvals == res.evalsUsed))
             {
                 evaluator.commitWorkerMetrics(exactWork, exactEvals, exactPruned);
+                evaluator.mergeWorkerOpenSiteMemoDelta(res);
                 if (exactScore.valid)
                 {
                     econOut = std::move(res.economicEval);
@@ -2610,8 +2617,7 @@ namespace Coordinator
                 const bool enemyThreatens =
                     ep.capper || (ep.hasNativeWeapon && evaluator.canUnitStrikePublic(static_cast<int>(eKi), uKi));
                 const bool crossDomainBlocks = !ep.ignoresCollision && uKi >= 0 &&
-                    static_cast<std::size_t>(uKi) < local.units.size() &&
-                    !local.units[static_cast<std::size_t>(uKi)].ignoresCollision;
+                    static_cast<std::size_t>(uKi) < local.units.size();
                 if ((enemyThreatens || crossDomainBlocks) && ep.tile != INVALID_TILE)
                 {
                     const int enemyHorizonMp = std::max(1, ep.movement) * horizon;
@@ -2824,8 +2830,7 @@ namespace Coordinator
                 return true;
             }
             const bool crossDomainBlocks = !ep.ignoresCollision && uKi >= 0 &&
-                static_cast<std::size_t>(uKi) < local.units.size() &&
-                !local.units[static_cast<std::size_t>(uKi)].ignoresCollision;
+                static_cast<std::size_t>(uKi) < local.units.size();
             if (crossDomainBlocks &&
                 turnSteppedState(eb.enemyKi, eb.tile, c.destination, false) <= enemyHorizonMp)
             {

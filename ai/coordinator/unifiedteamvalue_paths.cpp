@@ -290,6 +290,7 @@ namespace Coordinator
             friend bool operator==(const StepProfile &, const StepProfile &) = default;
         };
 
+        bool frozenForBatch{false};
         std::shared_mutex tileMutex;
         std::shared_mutex reverseMutex;
         std::shared_mutex turnMutex;
@@ -368,6 +369,82 @@ namespace Coordinator
             }
         }
     };
+
+    struct UnifiedTeamEvaluator::PathCacheDelta
+    {
+        std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> turnSteppedOverflow;
+        std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> tileOverflow;
+        std::unordered_map<PathDistKey, std::vector<std::int32_t>, PathDistKeyHash> indirectOverflow;
+    };
+
+    void UnifiedTeamEvaluator::setSharedPathFrozen(bool frozen) const
+    {
+        if (m_sharedPathCache)
+            m_sharedPathCache->frozenForBatch = frozen;
+    }
+
+    void UnifiedTeamEvaluator::resetWorkerPathDelta(std::shared_ptr<PathCacheDelta> & slot)
+    {
+        if (slot)
+        {
+            slot->turnSteppedOverflow.clear();
+            slot->tileOverflow.clear();
+            slot->indirectOverflow.clear();
+        }
+    }
+
+    std::shared_ptr<UnifiedTeamEvaluator::PathCacheDelta> UnifiedTeamEvaluator::extractWorkerPathDelta(
+        std::shared_ptr<PathCacheDelta> & slot)
+    {
+        if (!slot || (slot->turnSteppedOverflow.empty() && slot->tileOverflow.empty() && slot->indirectOverflow.empty()))
+            return {};
+        auto out = std::move(slot);
+        return out;
+    }
+
+    void UnifiedTeamEvaluator::mergePathCacheDelta(const PathCacheDelta * delta)
+    {
+        if (delta == nullptr || !m_sharedPathCache)
+            return;
+        auto & sc = *m_sharedPathCache;
+        for (const auto & [key, vec] : delta->turnSteppedOverflow)
+        {
+            auto [it, inserted] = sc.turnSteppedCache.try_emplace(key, vec);
+            (void)inserted;
+            const int profIdx = sc.findStepProfile(key.gridId, key.minR);
+            const std::size_t cell = static_cast<std::size_t>(key.y) * static_cast<std::size_t>(m_local.width) +
+                static_cast<std::size_t>(key.x);
+            if (profIdx >= 0 && sc.flatTurnStepped && cell < sc.cellCount)
+            {
+                sc.flatTurnStepped[static_cast<std::size_t>(profIdx) * sc.cellCount + cell].store(
+                    &it->second, std::memory_order_release);
+            }
+        }
+        for (const auto & [key, vec] : delta->tileOverflow)
+        {
+            auto [it, inserted] = sc.tileCache.try_emplace(key, vec);
+            (void)inserted;
+            const std::size_t cell = static_cast<std::size_t>(key.y) * static_cast<std::size_t>(m_local.width) +
+                static_cast<std::size_t>(key.x);
+            const std::size_t flatSlot = static_cast<std::size_t>(key.gridId) * sc.cellCount + cell;
+            auto & flatArr = (key.minR == 1) ? sc.flatTileAdjDist : sc.flatTileDist;
+            if (flatArr && flatSlot < sc.flatSize)
+                flatArr[flatSlot].store(&it->second, std::memory_order_release);
+        }
+        for (const auto & [key, vec] : delta->indirectOverflow)
+        {
+            auto [it, inserted] = sc.indirectCache.try_emplace(key, vec);
+            (void)inserted;
+            const int profIdx = sc.findRingProfile(key.gridId, key.minR, key.maxR);
+            const std::size_t cell = static_cast<std::size_t>(key.y) * static_cast<std::size_t>(m_local.width) +
+                static_cast<std::size_t>(key.x);
+            if (profIdx >= 0 && sc.flatRingDist && cell < sc.cellCount)
+            {
+                sc.flatRingDist[static_cast<std::size_t>(profIdx) * sc.cellCount + cell].store(
+                    &it->second, std::memory_order_release);
+            }
+        }
+    }
 
     void UnifiedTeamEvaluator::initSharedPathCache()
     {
@@ -614,6 +691,22 @@ namespace Coordinator
             }
         }
         const PathDistKey key{effGrid, from.x, from.y, movePoints, 0};
+        if (sc.frozenForBatch)
+        {
+            if (const auto it = sc.turnSteppedCache.find(key); it != sc.turnSteppedCache.end())
+                return &it->second;
+            if (m_fast)
+            {
+                if (!m_fast->workerPathDelta)
+                    m_fast->workerPathDelta = std::make_shared<PathCacheDelta>();
+                auto & ov = m_fast->workerPathDelta->turnSteppedOverflow;
+                if (const auto wit = ov.find(key); wit != ov.end())
+                    return &wit->second;
+                auto [wit, ins] = ov.emplace(key, buildForwardTurnSteppedTurns(effGrid, from, movePoints));
+                (void)ins;
+                return &wit->second;
+            }
+        }
         {
             std::shared_lock<std::shared_mutex> readLock(sc.turnMutex);
             if (const auto it = sc.turnSteppedCache.find(key); it != sc.turnSteppedCache.end())
@@ -649,6 +742,23 @@ namespace Coordinator
         }
         const int range = allowAdjacent ? 1 : 0;
         const PathDistKey key{effGrid, goal.x, goal.y, range, range};
+        if (sc.frozenForBatch)
+        {
+            if (const auto it = sc.tileCache.find(key); it != sc.tileCache.end())
+                return &it->second;
+            if (m_fast)
+            {
+                if (!m_fast->workerPathDelta)
+                    m_fast->workerPathDelta = std::make_shared<PathCacheDelta>();
+                auto & ov = m_fast->workerPathDelta->tileOverflow;
+                if (const auto wit = ov.find(key); wit != ov.end())
+                    return &wit->second;
+                auto [wit, ins] = ov.emplace(
+                    key, buildReversePathDistances(effGrid, std::span<const TilePoint>(&goal, 1), range, range));
+                (void)ins;
+                return &wit->second;
+            }
+        }
         {
             std::shared_lock<std::shared_mutex> readLock(sc.tileMutex);
             if (const auto it = sc.tileCache.find(key); it != sc.tileCache.end())
@@ -688,6 +798,23 @@ namespace Coordinator
                 return cached;
         }
         const PathDistKey key{effGrid, target.x, target.y, effMin, effMax};
+        if (sc.frozenForBatch)
+        {
+            if (const auto it = sc.indirectCache.find(key); it != sc.indirectCache.end())
+                return &it->second;
+            if (m_fast)
+            {
+                if (!m_fast->workerPathDelta)
+                    m_fast->workerPathDelta = std::make_shared<PathCacheDelta>();
+                auto & ov = m_fast->workerPathDelta->indirectOverflow;
+                if (const auto wit = ov.find(key); wit != ov.end())
+                    return &wit->second;
+                auto [wit, ins] = ov.emplace(
+                    key, buildReversePathDistances(effGrid, std::span<const TilePoint>(&target, 1), effMin, effMax));
+                (void)ins;
+                return &wit->second;
+            }
+        }
         {
             std::shared_lock<std::shared_mutex> readLock(sc.reverseMutex);
             if (const auto it = sc.indirectCache.find(key); it != sc.indirectCache.end())
@@ -2009,12 +2136,12 @@ namespace Coordinator
         }
     }
 
-    UnifiedTeamEvaluator::PostReplyBoardState UnifiedTeamEvaluator::buildPostReplyBoardState(
+    void UnifiedTeamEvaluator::buildPostReplyBoardStateInto(
         const ReplyPassEvaluation & eval,
         std::span<const int> vacateKills,
-        std::span<const int> deterredShooters) const
+        std::span<const int> deterredShooters,
+        PostReplyBoardState & st) const
     {
-        PostReplyBoardState st;
         st.sourceEval = &eval;
         st.unitCount = m_unitCount;
         st.aliveAfterOwn.assign(m_unitCount, 0);
@@ -2259,6 +2386,15 @@ namespace Coordinator
         }
         st.preF1AliveAfterReply = st.aliveAfterReply;
         st.preF1HpAfterReply = st.hpAfterReply;
+    }
+
+    UnifiedTeamEvaluator::PostReplyBoardState UnifiedTeamEvaluator::buildPostReplyBoardState(
+        const ReplyPassEvaluation & eval,
+        std::span<const int> vacateKills,
+        std::span<const int> deterredShooters) const
+    {
+        PostReplyBoardState st;
+        buildPostReplyBoardStateInto(eval, vacateKills, deterredShooters, st);
         return st;
     }
 
@@ -2276,12 +2412,13 @@ namespace Coordinator
         return buildPostReplyBoardState(eval, vacateKills, deterredShooters);
     }
 
-    UnifiedTeamEvaluator::PostReplyBoardState UnifiedTeamEvaluator::reconcilePostF1BoardState(
+    void UnifiedTeamEvaluator::reconcilePostF1BoardStateInto(
         const PostReplyBoardState & baseState,
         const F1RetaliationResult * f1Res,
-        const F1ForwardOutcome & f1Fwd) const
+        const F1ForwardOutcome & f1Fwd,
+        PostReplyBoardState & st) const
     {
-        PostReplyBoardState st = baseState;
+        st = baseState;
         st.preF1AliveAfterReply = baseState.aliveAfterReply;
         st.preF1HpAfterReply = baseState.hpAfterReply;
         if (st.usedInF1.size() != m_unitCount)
@@ -2363,6 +2500,15 @@ namespace Coordinator
             if (ki < f1Fwd.unitDiedInF1Counter.size() && f1Fwd.unitDiedInF1Counter[ki] != 0)
                 st.diedInF1Counter[ki] = 1;
         }
+    }
+
+    UnifiedTeamEvaluator::PostReplyBoardState UnifiedTeamEvaluator::reconcilePostF1BoardState(
+        const PostReplyBoardState & baseState,
+        const F1RetaliationResult * f1Res,
+        const F1ForwardOutcome & f1Fwd) const
+    {
+        PostReplyBoardState st;
+        reconcilePostF1BoardStateInto(baseState, f1Res, f1Fwd, st);
         return st;
     }
 
@@ -2370,7 +2516,7 @@ namespace Coordinator
     {
         if (!m_fast)
             return;
-        m_fast->postReplyState = buildPostReplyBoardState(eval);
+        buildPostReplyBoardStateInto(eval, {}, {}, m_fast->postReplyState);
     }
 
     std::int64_t UnifiedTeamEvaluator::computeGeodesicProgress(std::span<const int> choices) const
