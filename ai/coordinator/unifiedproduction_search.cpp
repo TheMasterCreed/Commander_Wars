@@ -1241,6 +1241,22 @@ namespace Coordinator
                         if (firstNext < horizon)
                         {
                             const std::int32_t remSteps = (horizon - 1 - free0) / minStep + (anySingle ? 1 : 0);
+                            std::vector<MilliFunds> distinctFirst;
+                            distinctFirst.reserve(reach.size());
+                            for (const std::size_t pi : reach)
+                            {
+                                if (firstNext >= origClaimAt(pi))
+                                    continue;
+                                const MilliFunds av = Access::propertyStreamValue(mdl, input.properties[pi], firstNext);
+                                const MilliFunds bv = baseValAt(pi);
+                                if (av > bv)
+                                    distinctFirst.push_back(av - bv);
+                            }
+                            std::sort(distinctFirst.begin(), distinctFirst.end(), std::greater<MilliFunds>{});
+                            MilliFunds distinctSum = 0;
+                            for (std::size_t k = 0; k < static_cast<std::size_t>(remSteps) && k < distinctFirst.size(); ++k)
+                                distinctSum += distinctFirst[k];
+                            MilliFunds stepDecaySum = 0;
                             for (std::int32_t k = 1; k <= remSteps; ++k)
                             {
                                 const std::int32_t tk = firstNext + (k - 1) * minStep;
@@ -1258,8 +1274,9 @@ namespace Coordinator
                                 }
                                 if (maxK <= 0)
                                     break;
-                                tail += maxK;
+                                stepDecaySum += maxK;
                             }
+                            tail = std::min(distinctSum, stepDecaySum);
                         }
                     }
                 }
@@ -2160,7 +2177,8 @@ namespace Coordinator
                     postWave.boughtCombatTrSiteMask.view(), postWave.supportReservationMask.view(),
                     waveFerrySeats.view(), postWave.absorbedE0StrikerMask.view(),
                     allOwnSites, covBits, datedClaims, stopKey, {}};
-                const bool useCarryCache = !fast->relaxPaidFerryPassengerCollisions;
+                // Wave > 0 clears bought ferry boardings/slots so the carryover curve is invariant to wave-0 collision relaxation.
+                const bool useCarryCache = (wave > 0) || !fast->relaxPaidFerryPassengerCollisions;
                 auto it = useCarryCache ? fast->carryoverLpCache.find(view) : fast->carryoverLpCache.end();
                 if (useCarryCache && it == fast->carryoverLpCache.end() && fast->masterCarryReadCache != nullptr)
                 {
@@ -2283,7 +2301,7 @@ namespace Coordinator
                 // roots distinct. A settled tail at this date must not evict
                 // the ordinary-prefix base reused by the next portfolio.
                 const auto laneIndex = static_cast<__int128>(rootLane) * input.horizonTurns + wave;
-                const bool canWarmRoot = fast != nullptr && !fast->relaxPaidFerryPassengerCollisions &&
+                const bool canWarmRoot = fast != nullptr && ((wave > 0) || !fast->relaxPaidFerryPassengerCollisions) &&
                     !input.disableSearchBounds &&
                     laneIndex >= 0 && laneIndex <= std::numeric_limits<std::int32_t>::max();
                 const auto laneKey = canWarmRoot ? static_cast<std::int32_t>(laneIndex) : 0;
@@ -2749,6 +2767,22 @@ namespace Coordinator
             return cap;
         }
 
+        MilliFunds saturatingAddFunds(MilliFunds a, MilliFunds b) noexcept
+        {
+            const __int128 sum = static_cast<__int128>(a) + b;
+            return static_cast<MilliFunds>(std::clamp<__int128>(sum, 0, std::numeric_limits<MilliFunds>::max()));
+        }
+
+        MilliFunds relaxedExtraBudget(const FastCache & fast) noexcept
+        {
+            if (!fast.relaxPaidFerryPassengerCollisions || fast.paidFerryRelaxedExtraIncomeByWave.size() <= 1)
+                return 0;
+            __int128 total = 0;
+            for (std::size_t w = 1; w < fast.paidFerryRelaxedExtraIncomeByWave.size(); ++w)
+                total += std::max<MilliFunds>(0, fast.paidFerryRelaxedExtraIncomeByWave[w]);
+            return static_cast<MilliFunds>(std::min<__int128>(total, std::numeric_limits<MilliFunds>::max()));
+        }
+
         void considerExactLeaf(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const GreedyTurnOutcome & leafState, const std::vector<ProductionBuildOrder> & leafOrders,
@@ -2778,16 +2812,17 @@ namespace Coordinator
                 {
                     if (!ctx.boundTable->hasTomorrowBound)
                         return;
+                    const MilliFunds effRemFunds = saturatingAddFunds(leafState.remainingFunds, relaxedExtraBudget(fast));
                     if (evalTomorrowUpperBoundAtBudget(
                             *ctx.boundTable, ctx.boundTable->wave1SlopeHull, ctx.boundTable->jointW1CarryHull,
-                            ctx.boundTable->allFutureHull, leafState.remainingFunds) < floorHint)
+                            ctx.boundTable->allFutureHull, effRemFunds) < floorHint)
                         return;
                     if (!leafOrders.empty())
                         leafSbPtr = findOrFillStateBoundEntry(ctx, mdl, ctx.sites.size(), leafState);
                     if (leafSbPtr != nullptr &&
                         evalTomorrowUpperBoundAtBudget(
                             *ctx.boundTable, leafSbPtr->wave1Hull, leafSbPtr->jointW1CarryHull,
-                            leafSbPtr->allFutureHull, leafState.remainingFunds, leafSbPtr->carryWaveSum,
+                            leafSbPtr->allFutureHull, effRemFunds, leafSbPtr->carryWaveSum,
                             leafSbPtr->carrySynergyAndJumpAllowance, leafSbPtr->allCarryCumOrd) < floorHint)
                         return;
                 }
@@ -2985,15 +3020,30 @@ namespace Coordinator
             if (bKey >= legsByKey.size() || legsByKey[bKey].empty())
                 return 0;
             const std::int32_t capTurns = (input.capturePointsToCapture + tmpl.captureRate - 1) / tmpl.captureRate;
+            const std::size_t propCount = input.properties.size();
+            const bool hasP2p = tmpl.gridId >= 0 &&
+                static_cast<std::size_t>(tmpl.gridId) < fast.sc->propToPropByGrid.size() &&
+                fast.sc->propToPropByGrid[static_cast<std::size_t>(tmpl.gridId)].size() == propCount;
+            std::vector<std::uint8_t> reachableProp(propCount, hasP2p ? 0 : 1);
             std::int32_t minDone = H;
             for (const auto & leg : legsByKey[bKey])
             {
                 const std::size_t p = static_cast<std::size_t>(leg.propIdx);
-                if (p >= input.properties.size())
+                if (p >= propCount)
                     continue;
                 const auto & pr = input.properties[p];
                 if (pr.blocked || (pr.owner == OwnerSign::Ours && !pr.singleTurnStepActivate))
                     continue;
+                reachableProp[p] = 1;
+                if (hasP2p)
+                {
+                    const auto & row = fast.sc->propToPropByGrid[static_cast<std::size_t>(tmpl.gridId)][p];
+                    for (std::size_t q = 0; q < propCount; ++q)
+                    {
+                        if (row[q] < std::numeric_limits<std::int32_t>::max())
+                            reachableProp[q] = 1;
+                    }
+                }
                 const auto & vessel = input.templates[static_cast<std::size_t>(leg.hullTemplate)];
                 const int refresh = (vessel.refreshesTransportPassengersAtDawn && tmpl.preservesPassengerActivationAtDawn) ? 1 : 0;
                 const std::int32_t optOwn = leg.arriveTurns - refresh + (pr.singleTurnStepActivate ? 0 : capTurns);
@@ -3006,8 +3056,11 @@ namespace Coordinator
             minDone = std::max<std::int32_t>(1, minDone);
             const std::int32_t screenBodies = state.screens.additionalBodies + state.screens.assignedVehicles;
             MilliFunds maxSlack = 0;
-            for (const auto & pr : input.properties)
+            for (std::size_t p = 0; p < propCount; ++p)
             {
+                if (reachableProp[p] == 0)
+                    continue;
+                const auto & pr = input.properties[p];
                 if (pr.blocked || (pr.owner == OwnerSign::Ours && !pr.singleTurnStepActivate))
                     continue;
                 const MilliFunds rs = Access::evaluateScreenGainFrom(
@@ -3035,7 +3088,34 @@ namespace Coordinator
             int templateIndex{-1};
             ProductionFerryBoarding boarding;
             MilliFunds gain{0};
+            bool collided{false};
         };
+
+        void recordCollidedLeg(std::vector<PaidFerryLegFilter> & legs, const ProductionFerryBoarding & boarding)
+        {
+            const PaidFerryLegFilter lf{
+                boarding.hull, boarding.embark, boarding.dock,
+                boarding.landing, boarding.boardTurn, boarding.unloadTurn};
+            if (std::ranges::find(legs, lf) == legs.end())
+                legs.push_back(lf);
+        }
+
+        MilliFunds tightenPaidFerryMinGain(
+            MilliFunds curMin, MilliFunds preferredGain, MilliFunds prefUtility, double prefFrac,
+            MilliFunds relaxedTotal, MilliFunds floor) noexcept
+        {
+            if (preferredGain <= 0 || relaxedTotal <= floor)
+                return curMin;
+            constexpr MilliFunds PAID_FERRY_FRAC_ROUNDING_PAD = 3;
+            const MilliFunds gap = relaxedTotal - floor;
+            if (prefFrac < 1.0 && gap >= prefUtility)
+                return curMin;
+            const MilliFunds allowedDrop = (prefFrac > 0.0 && prefFrac < 1.0)
+                ? static_cast<MilliFunds>(std::ceil(static_cast<double>(gap + PAID_FERRY_FRAC_ROUNDING_PAD) / prefFrac))
+                : gap;
+            const MilliFunds tight = preferredGain > allowedDrop ? (preferredGain - allowedDrop) : 0;
+            return std::max(curMin, tight);
+        }
 
         template <typename Visit, typename VisitRelaxed>
         void visitExactPaidFerryChoices(const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
@@ -3045,7 +3125,8 @@ namespace Coordinator
                                         std::span<const ProductionBuildOrder> purchased, std::int64_t & workSpent,
                                         ProductionPlan & localBest,
                                         Visit apply, VisitRelaxed applyRelaxed, MilliFunds minRequiredGain = 0,
-                                        std::span<const CollidingPaidFerryOffer> preCollidingOffers = {})
+                                        std::span<const CollidingPaidFerryOffer> preCollidingOffers = {},
+                                        double prefFrac = 1.0, MilliFunds prefUtility = 0)
         {
             if (workSpent >= ctx.branchWorkBudget || !canVisitPaidFerryChoices(mdl, site, ti, state))
                 return;
@@ -3100,6 +3181,7 @@ namespace Coordinator
                 return;
             }
             const MilliFunds screenSlack = computePaidFerryResidualScreenSlack(mdl, site, ti, state);
+            MilliFunds effMinReqGain = minRequiredGain;
             if (!anotherPaidRiderPossible)
             {
                 // For the last paid rider, a single claim-relaxed probe on preferred certifies whether any alternative chain can beat curFloor.
@@ -3114,7 +3196,7 @@ namespace Coordinator
                         ProductionPlan relaxedBest = localBest;
                         {
                             ScopedPaidFerryRelaxGuard relax(fast, extraIncByWave);
-                            applyRelaxed(*preferred, preferredGain, relaxedBest, screenSlack);
+                            applyRelaxed(*preferred, preferredGain, relaxedBest, screenSlack, false);
                         }
                         if (relaxedBest.totalValue > localBest.totalValue)
                             localBest = relaxedBest;
@@ -3128,45 +3210,74 @@ namespace Coordinator
                     relaxedBest.budgetExhausted = false;
                     {
                         ScopedPaidFerryRelaxGuard relax(fast, extraIncByWave);
-                        applyRelaxed(*preferred, preferredGain, relaxedBest, screenSlack);
+                        applyRelaxed(*preferred, preferredGain, relaxedBest, screenSlack, false);
                     }
-                    if (!relaxedBest.budgetExhausted && relaxedBest.totalValue <= curFloor)
-                        return;
+                    if (!relaxedBest.budgetExhausted)
+                    {
+                        if (relaxedBest.totalValue <= curFloor)
+                            return;
+                        effMinReqGain = tightenPaidFerryMinGain(
+                            effMinReqGain, preferredGain, prefUtility, prefFrac, relaxedBest.totalValue, curFloor);
+                    }
                 }
                 const ProductionFerryOfferVisitor visit = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
                     if (preferred != boarding)
                         apply(boarding, gain);
                     return workSpent < ctx.branchWorkBudget;
                 };
-                const ProductionFerryEnumeration enumerate{work, visit, false, false, minRequiredGain, nullptr};
+                const ProductionFerryEnumeration enumerate{work, visit, false, false, effMinReqGain, nullptr};
                 Access::visitPaidFerryCaptures(mdl, site, ti, state, enumerate);
                 return;
             }
             if (fast.relaxPaidFerryPassengerCollisions)
             {
-                // Middle rider during relaxed probe keeps all distinct hull itineraries for later riders.
+                // Middle rider during relaxed probe clears its own hull booking so preferred dominates all hull itineraries.
+                if (preferred.has_value() && !preferred->captures.empty() && preferredGain > 0)
+                {
+                    std::vector<MilliFunds> extraIncByWave;
+                    computePaidFerryExtraIncomeByWave(mdl, site, ti, state, extraIncByWave);
+                    for (std::size_t w = 0; w < extraIncByWave.size() && w < fast.paidFerryRelaxedExtraIncomeByWave.size(); ++w)
+                        extraIncByWave[w] += fast.paidFerryRelaxedExtraIncomeByWave[w];
+                    ScopedPaidFerryRelaxGuard relax(fast, extraIncByWave);
+                    applyRelaxed(*preferred, preferredGain, localBest, screenSlack, true);
+                }
+                return;
+            }
+            // Global hull-relaxed upper-bound probe on preferred certifies whether any alternative itinerary can beat curFloor.
+            bool hasGlobalRelax = false;
+            MilliFunds globalRelaxVal = 0;
+            if (preferred.has_value() && !preferred->captures.empty() && preferredGain > 0)
+            {
                 std::vector<MilliFunds> extraIncByWave;
                 computePaidFerryExtraIncomeByWave(mdl, site, ti, state, extraIncByWave);
-                for (std::size_t w = 0; w < extraIncByWave.size() && w < fast.paidFerryRelaxedExtraIncomeByWave.size(); ++w)
-                    extraIncByWave[w] += fast.paidFerryRelaxedExtraIncomeByWave[w];
-                ScopedPaidFerryRelaxGuard relax(fast, extraIncByWave);
-                if (preferred.has_value() && !preferred->captures.empty() && preferredGain > 0)
-                    applyRelaxed(*preferred, preferredGain, localBest, screenSlack);
-                const ProductionFerryOfferVisitor visitCompactRelaxed = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
-                    if (preferred != boarding)
-                        applyRelaxed(boarding, gain, localBest, screenSlack);
-                    return workSpent < ctx.branchWorkBudget;
-                };
-                const ProductionFerryEnumeration compactRelaxedEnum{work, visitCompactRelaxed, false, true, 0, nullptr};
-                Access::visitPaidFerryCaptures(mdl, site, ti, state, compactRelaxedEnum);
-                return;
+                const MilliFunds curFloor = std::max(localBest.totalValue, ctx.seedFloor);
+                ProductionPlan relaxedBest = localBest;
+                relaxedBest.totalValue = curFloor;
+                relaxedBest.budgetExhausted = false;
+                {
+                    ScopedPaidFerryRelaxGuard relax(fast, extraIncByWave);
+                    applyRelaxed(*preferred, preferredGain, relaxedBest, screenSlack, true);
+                }
+                if (!relaxedBest.budgetExhausted)
+                {
+                    hasGlobalRelax = true;
+                    globalRelaxVal = relaxedBest.totalValue;
+                    if (globalRelaxVal <= curFloor)
+                        return;
+                    effMinReqGain = tightenPaidFerryMinGain(
+                        effMinReqGain, preferredGain, prefUtility, prefFrac, globalRelaxVal, curFloor);
+                }
             }
             // True Lazy CBS: Stage 1 solves best chain per hull itinerary, Stage 2 verifies each itinerary via relaxed upper bound.
             std::vector<CollidingPaidFerryOffer> stage2Candidates;
+            std::vector<PaidFerryLegFilter> stage1CollidedLegs;
             for (const auto & offer : preCollidingOffers)
             {
-                if (offer.templateIndex == ti)
-                    stage2Candidates.push_back(offer);
+                if (offer.templateIndex != ti)
+                    continue;
+                stage2Candidates.push_back(offer);
+                if (offer.collided)
+                    recordCollidedLeg(stage1CollidedLegs, offer.boarding);
             }
             std::vector<ProductionFerryBoarding> triedCompact;
             const ProductionFerryOfferVisitor visitCompact = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
@@ -3175,15 +3286,23 @@ namespace Coordinator
                     triedCompact.push_back(boarding);
                     ScopedPaidFerryCollisionWatch watch(fast);
                     apply(boarding, gain);
+                    if (watch.collided)
+                        recordCollidedLeg(stage1CollidedLegs, boarding);
                     if (watch.collided || !boarding.captures.empty())
-                        stage2Candidates.push_back({ti, boarding, gain});
+                        stage2Candidates.push_back({ti, boarding, gain, watch.collided});
                 }
                 return workSpent < ctx.branchWorkBudget;
             };
-            const ProductionFerryEnumeration compactEnum{work, visitCompact, false, true, minRequiredGain, nullptr};
+            const ProductionFerryEnumeration compactEnum{work, visitCompact, false, true, effMinReqGain, nullptr};
             Access::visitPaidFerryCaptures(mdl, site, ti, state, compactEnum);
             if (stage2Candidates.empty() || workSpent >= ctx.branchWorkBudget)
                 return;
+            const MilliFunds curFloor2 = std::max(localBest.totalValue, ctx.seedFloor);
+            if (hasGlobalRelax && globalRelaxVal <= curFloor2)
+                return;
+            const MilliFunds stage2MinGain = hasGlobalRelax
+                ? tightenPaidFerryMinGain(effMinReqGain, preferredGain, prefUtility, prefFrac, globalRelaxVal, curFloor2)
+                : effMinReqGain;
             std::stable_sort(stage2Candidates.begin(), stage2Candidates.end(),
                 [](const CollidingPaidFerryOffer & a, const CollidingPaidFerryOffer & b) {
                     return a.gain > b.gain;
@@ -3196,6 +3315,8 @@ namespace Coordinator
             {
                 if (workSpent >= ctx.branchWorkBudget)
                     break;
+                if (offer.gain < stage2MinGain)
+                    continue;
                 const PaidFerryLegFilter lf{
                     offer.boarding.hull, offer.boarding.embark, offer.boarding.dock,
                     offer.boarding.landing, offer.boarding.boardTurn, offer.boarding.unloadTurn};
@@ -3218,7 +3339,7 @@ namespace Coordinator
                     relaxedBest.budgetExhausted = false;
                     {
                         ScopedPaidFerryRelaxGuard relax(fast, extraIncByWave);
-                        applyRelaxed(offer.boarding, offer.gain, relaxedBest, screenSlack);
+                        applyRelaxed(offer.boarding, offer.gain, relaxedBest, screenSlack, false);
                     }
                     needsExpand = relaxedBest.budgetExhausted || relaxedBest.totalValue > curFloor;
                     checkedHullRelax.emplace(rKey, needsExpand);
@@ -3233,12 +3354,24 @@ namespace Coordinator
                     apply(boarding, gain);
                 return workSpent < ctx.branchWorkBudget;
             };
+            // Stage 2a expands claim schedules; Stage 2b expands alternate footprints only if a tile collision occurred.
             for (const auto & lf : verifiedLegs)
             {
                 if (workSpent >= ctx.branchWorkBudget)
                     break;
-                const ProductionFerryEnumeration exactEnum{work, visitFallback, true, false, minRequiredGain, &lf};
-                Access::visitPaidFerryCaptures(mdl, site, ti, state, exactEnum);
+                bool legCollided = std::ranges::find(stage1CollidedLegs, lf) != stage1CollidedLegs.end();
+                {
+                    ScopedPaidFerryCollisionWatch watch(fast);
+                    const ProductionFerryEnumeration schedEnum{work, visitFallback, false, false, stage2MinGain, &lf};
+                    Access::visitPaidFerryCaptures(mdl, site, ti, state, schedEnum);
+                    if (watch.collided)
+                        legCollided = true;
+                }
+                if (legCollided && workSpent < ctx.branchWorkBudget)
+                {
+                    const ProductionFerryEnumeration exactEnum{work, visitFallback, true, false, stage2MinGain, &lf};
+                    Access::visitPaidFerryCaptures(mdl, site, ti, state, exactEnum);
+                }
             }
         }
 
@@ -3301,7 +3434,8 @@ namespace Coordinator
             const auto applyTo = [&](int ti, const ProductionFerryBoarding * boarding, ProductionPlan & targetBest,
                                      bool allowPaidFerry = true,
                                      std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt,
-                                     bool keepStateClaims = false, MilliFunds relaxScreenSlack = 0) {
+                                     bool keepStateClaims = false, MilliFunds relaxScreenSlack = 0,
+                                     bool clearFerrySchedule = false) {
                 const ProductionFerryWork work{workSpent, ctx.branchWorkBudget, false, fast.paidFerryCollisionSink, fast.relaxPaidFerryPassengerCollisions};
                 if (!work.charge(elementaryProdEvalCost(input)))
                     return;
@@ -3320,6 +3454,12 @@ namespace Coordinator
                 {
                     next.claims = st.claims;
                     next.screens = st.screens;
+                    if (clearFerrySchedule)
+                    {
+                        next.ferryBoardings = st.ferryBoardings;
+                        if (next.boughtCapperTransportSlots > 0)
+                            next.capperFerrySeatState = st.capperFerrySeatState;
+                    }
                 }
                 ord.push_back(Access::purchaseOrder(mdl, fillSite, sc));
                 refillEarlierExactSites(ctx, mdl, openEarlier, idx + 1, next, ord, true, workSpent, targetBest);
@@ -3334,7 +3474,7 @@ namespace Coordinator
                     applyTo(score.templateIndex, nullptr, localBest);
                     if (watch.collided || !score.ferryBoarding->captures.empty())
                         prefCollided.push_back({score.templateIndex, *score.ferryBoarding,
-                            unscaledPaidFerryCaptureGain(score)});
+                            unscaledPaidFerryCaptureGain(score), watch.collided});
                 }
                 else
                 {
@@ -3347,14 +3487,16 @@ namespace Coordinator
                 const auto preferred = candidate == candidates.end() ? std::nullopt : candidate->ferryBoarding;
                 const MilliFunds prefGain = candidate == candidates.end() ? 0 :
                     unscaledPaidFerryCaptureGain(*candidate);
+                const double prefFrac = candidate == candidates.end() ? 1.0 : candidate->coveredReliefShare;
+                const MilliFunds prefUtility = candidate == candidates.end() ? 0 : candidate->utility;
                 if (preferred)
                     applyTo(ti, nullptr, localBest, false);
                 visitExactPaidFerryChoices(ctx, mdl, fillSite, ti, st, preferred, prefGain, ord, workSpent, localBest,
                     [&](const auto & boarding, MilliFunds gain) { applyTo(ti, &boarding, localBest, true, gain); },
-                    [&](const auto & boarding, MilliFunds gain, ProductionPlan & rBest, MilliFunds slack) {
-                        applyTo(ti, &boarding, rBest, true, gain, true, slack);
+                    [&](const auto & boarding, MilliFunds gain, ProductionPlan & rBest, MilliFunds slack, bool clearSched) {
+                        applyTo(ti, &boarding, rBest, true, gain, true, slack, clearSched);
                     },
-                    0, prefCollided);
+                    0, prefCollided, prefFrac, prefUtility);
             }
             if (workSpent >= ctx.branchWorkBudget)
                 localBest.budgetExhausted = true;
@@ -3426,6 +3568,8 @@ namespace Coordinator
         {
             std::optional<ProductionFerryBoarding> boarding;
             MilliFunds capperGain{0};
+            double coveredReliefShare{1.0};
+            MilliFunds utility{0};
         };
 
         CanonStepResult advanceCanonOrderStep(
@@ -3437,7 +3581,7 @@ namespace Coordinator
             std::int64_t & workSpent, ProductionPlan & localBest,
             const ProductionFerryBoarding * boarding, bool allowPaidFerry,
             std::optional<MilliFunds> enumeratedCaptureGain, bool keepStateClaims = false,
-            MilliFunds relaxScreenSlack = 0)
+            MilliFunds relaxScreenSlack = 0, bool clearFerrySchedule = false)
         {
             const auto & input = Access::input(mdl);
             const auto & fast = Access::fast(mdl);
@@ -3465,13 +3609,19 @@ namespace Coordinator
             {
                 next.claims = leaf.claims;
                 next.screens = leaf.screens;
+                if (clearFerrySchedule)
+                {
+                    next.ferryBoardings = leaf.ferryBoardings;
+                    if (next.boughtCapperTransportSlots > 0)
+                        next.capperFerrySeatState = leaf.capperFerrySeatState;
+                }
             }
             canonOrders.push_back(Access::purchaseOrder(mdl, site, sc));
             replayExactLeafOrder(ctx, mdl, localOrderSiteTmpl, order, pos + 1, next,
                 (pending || stagedCapTr) && !sc.usedBoughtCapperTransport, directLeaf,
                 directState, usedSites, capperOrders, canonOrders, workSpent, localBest);
             canonOrders.pop_back();
-            return {sc.ferryBoarding, unscaledPaidFerryCaptureGain(sc)};
+            return {sc.ferryBoarding, unscaledPaidFerryCaptureGain(sc), sc.coveredReliefShare, sc.utility};
         }
 
         void replayExactLeafOrder(
@@ -3505,7 +3655,7 @@ namespace Coordinator
                 prefRes = advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
                     directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, localBest, nullptr, true, std::nullopt);
                 if (prefRes.boarding && (watch.collided || !prefRes.boarding->captures.empty()))
-                    prefCollided.push_back({ti, *prefRes.boarding, prefRes.capperGain});
+                    prefCollided.push_back({ti, *prefRes.boarding, prefRes.capperGain, watch.collided});
             }
             if (prefRes.boarding)
                 advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
@@ -3515,11 +3665,11 @@ namespace Coordinator
                     advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
                         directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, localBest, &boarding, true, gain);
                 },
-                [&](const auto & boarding, MilliFunds gain, ProductionPlan & rBest, MilliFunds slack) {
+                [&](const auto & boarding, MilliFunds gain, ProductionPlan & rBest, MilliFunds slack, bool clearSched) {
                     advanceCanonOrderStep(ctx, mdl, localOrderSiteTmpl, order, pos, leaf, pending,
-                        directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, rBest, &boarding, true, gain, true, slack);
+                        directLeaf, directState, usedSites, capperOrders, canonOrders, workSpent, rBest, &boarding, true, gain, true, slack, clearSched);
                 },
-                0, prefCollided);
+                0, prefCollided, prefRes.coveredReliefShare, prefRes.utility);
         }
 
         void evaluateExactLeafClosure(
@@ -3536,11 +3686,6 @@ namespace Coordinator
             const bool directLeaf = (!hasStagedCapper && !stagedCapTrPending) || allowWave1StagedLeaf;
             const auto & input = Access::input(mdl);
             const auto & fast = Access::fast(mdl);
-            if (fast.relaxPaidFerryPassengerCollisions && !directLeaf)
-            {
-                localBest.budgetExhausted = true;
-                return;
-            }
             if (directLeaf)
                 considerExactLeaf(ctx, mdl, state, localOrders, workSpent, localBest);
             if (localOrderSiteTmpl.size() < 2)
@@ -3561,13 +3706,8 @@ namespace Coordinator
             // Canonical replay starts from rootState and explores all ferry choices for the sorted (site, tmpl) multiset once.
             if (!std::ranges::is_sorted(order))
             {
-                if (fast.relaxPaidFerryPassengerCollisions)
-                {
-                    localBest.budgetExhausted = true;
-                    return;
-                }
                 bool shouldReplay = true;
-                if (replayedCanonOrders != nullptr)
+                if (!fast.relaxPaidFerryPassengerCollisions && replayedCanonOrders != nullptr)
                 {
                     std::vector<std::pair<int, int>> canonSiteTmpl;
                     canonSiteTmpl.reserve(order.size());
@@ -3777,15 +3917,18 @@ namespace Coordinator
             entry.allFutureHull = entry.allCarryMergedHull.empty()
                 ? entry.wave1Hull
                 : mergeTwoSlopeLists(entry.wave1Hull, entry.allCarryMergedHull);
-            const MilliFunds fixedFutureBudget = static_cast<MilliFunds>(std::min<__int128>(
-                std::numeric_limits<MilliFunds>::max(),
-                static_cast<__int128>(bt.wave1MaxIncome) + entry.allCarryCumOrd));
-            entry.wave1BaseU = evalLpSlopeCeiling(entry.wave1Hull, bt.wave1MaxIncome);
-            entry.tailWave1Hull = trimHullPrefix(entry.wave1Hull, bt.wave1MaxIncome);
-            entry.jointBaseU = evalLpSlopeCeiling(entry.jointW1CarryHull, bt.wave1MaxIncome);
-            entry.tailJointHull = trimHullPrefix(entry.jointW1CarryHull, bt.wave1MaxIncome);
-            entry.allFutureBaseU = evalLpSlopeCeiling(entry.allFutureHull, fixedFutureBudget);
-            entry.tailAllFutureHull = trimHullPrefix(entry.allFutureHull, fixedFutureBudget);
+            if (pos < ctx.sites.size())
+            {
+                const MilliFunds fixedFutureBudget = static_cast<MilliFunds>(std::min<__int128>(
+                    std::numeric_limits<MilliFunds>::max(),
+                    static_cast<__int128>(bt.wave1MaxIncome) + entry.allCarryCumOrd));
+                entry.wave1BaseU = evalLpSlopeCeiling(entry.wave1Hull, bt.wave1MaxIncome);
+                entry.tailWave1Hull = trimHullPrefix(entry.wave1Hull, bt.wave1MaxIncome);
+                entry.jointBaseU = evalLpSlopeCeiling(entry.jointW1CarryHull, bt.wave1MaxIncome);
+                entry.tailJointHull = trimHullPrefix(entry.jointW1CarryHull, bt.wave1MaxIncome);
+                entry.allFutureBaseU = evalLpSlopeCeiling(entry.allFutureHull, fixedFutureBudget);
+                entry.tailAllFutureHull = trimHullPrefix(entry.allFutureHull, fixedFutureBudget);
+            }
             const auto [insIt, _] = fast.stateBoundCache.emplace(makeTomorrowArenaKey(fast, view, true), std::move(entry));
             return &insIt->second;
         }
@@ -4038,12 +4181,16 @@ namespace Coordinator
                     hasStagedCapper, stagedCapTrPending, workSpent, localBest, replayedCanonOrders);
                 return;
             }
+            const auto & input = Access::input(mdl);
+            const auto & fast = Access::fast(mdl);
+            const MilliFunds relaxBudgetBoost = relaxedExtraBudget(fast);
             const MilliFunds bestFloor = std::max(localBest.totalValue, ctx.seedFloor);
             const FastCache::StateBoundEntry * stateBoundPtr = nullptr;
             if (ctx.boundTable != nullptr && bestFloor > 0 && !hasStagedCapper && !stagedCapTrPending)
             {
+                const MilliFunds effRem = saturatingAddFunds(state.remainingFunds, relaxBudgetBoost);
                 const MilliFunds ubFast = evalWave0SubtreeUpperBound(
-                    ctx, mdl, pos, state, usedSites, localOrders.size() < pos, state.remainingFunds);
+                    ctx, mdl, pos, state, usedSites, localOrders.size() < pos, effRem);
                 if (state.utility + ubFast < bestFloor)
                     return;
                 // Root-gap guard: skip StateBoundEntry construction when state matches root or already clears bestFloor.
@@ -4053,15 +4200,13 @@ namespace Coordinator
                     if (stateBoundPtr != nullptr)
                     {
                         const MilliFunds ubTight = evalWave0SubtreeUpperBound(
-                            ctx, mdl, pos, state, usedSites, localOrders.size() < pos, state.remainingFunds,
+                            ctx, mdl, pos, state, usedSites, localOrders.size() < pos, effRem,
                             stateBoundPtr);
                         if (state.utility + ubTight < bestFloor)
                             return;
                     }
                 }
             }
-            const auto & input = Access::input(mdl);
-            const auto & fast = Access::fast(mdl);
             const auto & snap = fast.snap();
             auto & mutFast = const_cast<FastCache &>(fast);
             const bool canMemoSubtree = pos >= 1 && !hasStagedCapper && !stagedCapTrPending &&
@@ -4143,7 +4288,8 @@ namespace Coordinator
                 const auto visitPurchaseTo = [&](const CandidateScore & preSc, const ProductionFerryBoarding * required,
                                                  ProductionPlan & targetBest, bool allowPaidFerry = true,
                                                  std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt,
-                                                 bool keepStateClaims = false, MilliFunds relaxScreenSlack = 0) {
+                                                 bool keepStateClaims = false, MilliFunds relaxScreenSlack = 0,
+                                                 bool clearFerrySchedule = false) {
                     if (workSpent >= ctx.branchWorkBudget)
                         return;
                     const int ti = preSc.templateIndex;
@@ -4161,7 +4307,7 @@ namespace Coordinator
                         if (enumeratedCaptureGain.has_value())
                         {
                             const MilliFunds extra = paidFerryMaxExtraOverGain(
-                                mdl, fast, site, ti, state, ctx.boundTable->paidFerryBestScreen);
+                                mdl, fast, site, ti, state, computePaidFerryResidualScreenSlack(mdl, site, ti, state));
                             const __int128 sum = static_cast<__int128>(*enumeratedCaptureGain) + extra +
                                 (keepStateClaims ? relaxScreenSlack : 0);
                             optItemU = static_cast<MilliFunds>(std::min<__int128>(std::numeric_limits<MilliFunds>::max(), sum));
@@ -4179,7 +4325,7 @@ namespace Coordinator
                         }
                         const MilliFunds ubAfter = evalWave0SubtreeUpperBound(
                             ctx, mdl, pos + 1, state, usedSites, localOrders.size() < pos,
-                            state.remainingFunds - tCost, stateBoundPtr, true);
+                            saturatingAddFunds(state.remainingFunds - tCost, relaxBudgetBoost), stateBoundPtr, true);
                         if (state.utility + optItemU + ubAfter < curFloor)
                             return;
                     }
@@ -4217,6 +4363,12 @@ namespace Coordinator
                     {
                         next.claims = state.claims;
                         next.screens = state.screens;
+                        if (clearFerrySchedule)
+                        {
+                            next.ferryBoardings = state.ferryBoardings;
+                            if (next.boughtCapperTransportSlots > 0)
+                                next.capperFerrySeatState = state.capperFerrySeatState;
+                        }
                     }
                     localOrders.push_back(Access::purchaseOrder(mdl, site, committedSc));
                     localOrderSiteTmpl.emplace_back(site, ti);
@@ -4264,7 +4416,7 @@ namespace Coordinator
                         visitPurchaseTo(score, nullptr, localBest);
                         if (watch.collided || !score.ferryBoarding->captures.empty())
                             prefCollided.push_back({score.templateIndex, *score.ferryBoarding,
-                                unscaledPaidFerryCaptureGain(score)});
+                                unscaledPaidFerryCaptureGain(score), watch.collided});
                     }
                     else
                     {
@@ -4278,6 +4430,8 @@ namespace Coordinator
                     const auto preferred = entry == combined.end() ? std::nullopt : entry->ferryBoarding;
                     const MilliFunds prefGain = entry == combined.end() ? 0 :
                         unscaledPaidFerryCaptureGain(*entry);
+                    const double prefFrac = entry == combined.end() ? 1.0 : entry->coveredReliefShare;
+                    const MilliFunds prefUtility = entry == combined.end() ? 0 : entry->utility;
                     if (preferred)
                         visitPurchaseTo(*entry, nullptr, localBest, false);
                     MilliFunds minReqGain = 0;
@@ -4290,9 +4444,9 @@ namespace Coordinator
                     {
                         const MilliFunds ubAfter = evalWave0SubtreeUpperBound(
                             ctx, mdl, pos + 1, state, usedSites, localOrders.size() < pos,
-                            state.remainingFunds - tCost, stateBoundPtr, true);
+                            saturatingAddFunds(state.remainingFunds - tCost, relaxBudgetBoost), stateBoundPtr, true);
                         const MilliFunds extra = paidFerryMaxExtraOverGain(
-                            mdl, fast, site, ti, state, ctx.boundTable->paidFerryBestScreen);
+                            mdl, fast, site, ti, state, computePaidFerryResidualScreenSlack(mdl, site, ti, state));
                         const __int128 cover = static_cast<__int128>(state.utility) + ubAfter + extra;
                         if (static_cast<__int128>(curFloor) > cover)
                             minReqGain = static_cast<MilliFunds>(static_cast<__int128>(curFloor) - cover);
@@ -4303,12 +4457,12 @@ namespace Coordinator
                             requested.templateIndex = ti;
                             visitPurchaseTo(requested, &boarding, localBest, true, gain);
                         },
-                        [&](const auto & boarding, MilliFunds gain, ProductionPlan & rBest, MilliFunds slack) {
+                        [&](const auto & boarding, MilliFunds gain, ProductionPlan & rBest, MilliFunds slack, bool clearSched) {
                             CandidateScore requested;
                             requested.templateIndex = ti;
-                            visitPurchaseTo(requested, &boarding, rBest, true, gain, true, slack);
+                            visitPurchaseTo(requested, &boarding, rBest, true, gain, true, slack, clearSched);
                         },
-                        minReqGain, prefCollided);
+                        minReqGain, prefCollided, prefFrac, prefUtility);
                 }
                 usedSites[pos] = 0;
             }
@@ -6016,7 +6170,7 @@ namespace Coordinator
         std::vector<std::uint64_t> coverageBits;
         std::vector<std::int32_t> stopKey;
         FastCache::TomorrowCacheKeyView view;
-        const bool useCarryTmrwCache = m_fast != nullptr && !m_fast->relaxPaidFerryPassengerCollisions;
+        const bool useCarryTmrwCache = m_fast != nullptr && relaxedExtraBudget(*m_fast) == 0;
         if (useCarryTmrwCache)
         {
             populateCarryTomorrowKeyView(*this, postWave, allOwnSites, -nextWave, coverageBits, stopKey, view);
@@ -6275,7 +6429,7 @@ namespace Coordinator
         std::vector<std::int32_t> stopKey;
         FastCache::TomorrowCacheKeyView view;
         const bool reuseCashRange = !m_input.disableSearchBounds && startWave == 1;
-        const bool useTomorrowCache = m_fast != nullptr && !m_fast->relaxPaidFerryPassengerCollisions;
+        const bool useTomorrowCache = m_fast != nullptr && relaxedExtraBudget(*m_fast) == 0;
         if (useTomorrowCache)
         {
             stopKey.assign(initStopTurns.begin(), initStopTurns.end());

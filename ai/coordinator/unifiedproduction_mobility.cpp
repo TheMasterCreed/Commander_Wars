@@ -2593,7 +2593,11 @@ namespace Coordinator
         };
         const auto visitUnloadOpenings = [&](std::int32_t board, std::int32_t unload, const auto & accept) {
             if (hasExchanges && (!preservesKnownDrops(board, route.embark) || !preservesKnownDrops(unload + 1, route.dock)))
+            {
+                if (work != nullptr)
+                    work->noteCollision();
                 return true;
+            }
             const auto & order = ferryExchangesOn(exchanges, unload - firstBoard);
             if (work != nullptr && !work->charge(4 * static_cast<std::int64_t>(std::bit_width(order.tiles.size()))))
                 return false;
@@ -2602,7 +2606,15 @@ namespace Coordinator
             if (forcedOpening == INVALID_TILE)
             {
                 if (knownOpening != INVALID_TILE)
-                    return !ordersUnload(order, knownOpening) || accept(INVALID_TILE);
+                {
+                    if (!ordersUnload(order, knownOpening))
+                    {
+                        if (work != nullptr)
+                            work->noteCollision();
+                        return true;
+                    }
+                    return accept(INVALID_TILE);
+                }
                 if (!requiresOrderedHandoff[unload] && !order.hasDeparture(cellOf(route.dock)) &&
                     !order.hasDeparture(cellOf(route.landing)))
                     return accept(INVALID_TILE);
@@ -2641,15 +2653,20 @@ namespace Coordinator
                     (knownOpening != INVALID_TILE && opening != knownOpening) ||
                     (opening != previous.tile && cell < input.immobileFerryOccupancy.size() &&
                      input.immobileFerryOccupancy[cell] != FerryOccupant::Empty) ||
-                    std::ranges::any_of(priorClosing, [&](const FerryPassengerOccupation & interval) { return interval.tile == opening; }) ||
                     std::ranges::any_of(committed, [&](const ProductionFerryBoarding & ride) {
                         return ride.hull != route.hull &&
                                ((ride.boardTurn == unload && ride.embark == opening) ||
                                 (ride.unloadTurn == unload - 1 && ride.dock == opening) ||
                                 (ride.unloadTurn == unload && ride.unloadOpening == opening));
-                    }) || !ordersUnload(order, opening) || !preservesKnownDrops(unload, opening) ||
-                    travel(previous.tile, opening) > unload - dayIndex(previous))
+                    }) || travel(previous.tile, opening) > unload - dayIndex(previous))
                     continue;
+                if (std::ranges::any_of(priorClosing, [&](const FerryPassengerOccupation & interval) { return interval.tile == opening; }) ||
+                    !ordersUnload(order, opening) || !preservesKnownDrops(unload, opening))
+                {
+                    if (work != nullptr)
+                        work->noteCollision();
+                    continue;
+                }
                 if (!accept(opening))
                     return false;
             }
@@ -2722,7 +2739,12 @@ namespace Coordinator
             if (ride.dock == route.landing)
             {
                 if (!captureOnLanding && ride.boardTurn == ride.unloadTurn && ride.embark != ride.dock)
+                {
+                    if (ride.unloadTurn >= 0 && ride.unloadTurn < unloadDeadline &&
+                        unloadable[ride.unloadTurn] != 0 && work != nullptr)
+                        work->noteCollision();
                     closeDay(unloadable, ride.unloadTurn);
+                }
                 else
                     avoidOccupiedLanding(ride.unloadTurn, ride.unloadTurn + 1);
             }
@@ -2778,9 +2800,17 @@ namespace Coordinator
             blockedPickup += pickupVetoDelta[day];
             blockedDrop += dropVetoDelta[day];
             if (blockedPickup > 0)
+            {
+                if (boardable[day] != 0 && work != nullptr)
+                    work->noteCollision();
                 boardable[day] = 0;
+            }
             if (blockedDrop > 0)
+            {
+                if (unloadable[day] != 0 && work != nullptr)
+                    work->noteCollision();
                 unloadable[day] = 0;
+            }
         }
         std::int32_t aboard = 0;
         std::int32_t blockedLanding = 0;
@@ -2800,7 +2830,14 @@ namespace Coordinator
                 pickupDays.push_back(board);
             }
             if (unload < firstUnload || lastBoard <= lastFull || blockedLanding || !unloadable[unload])
+            {
+                if (unload >= firstUnload && lastBoard > lastFull && blockedLanding > 0 &&
+                    unloadable[unload] != 0 && work != nullptr)
+                {
+                    work->noteCollision();
+                }
                 continue;
+            }
             for (auto day = pickupDays.rbegin(); day != pickupDays.rend() && *day > lastFull; ++day)
             {
                 if (work != nullptr && !work->charge())
@@ -2810,7 +2847,11 @@ namespace Coordinator
                     auto ride = assignDates(*day, unload);
                     ride.unloadOpening = opening;
                     if (mustLeavePickup[*day] && !hullLeavesPickupBeforeParking(ride, *day, committed, work))
+                    {
+                        if (work != nullptr)
+                            work->noteCollision();
                         return true;
+                    }
                     if (!hasPaidFerryHullFuel(model, hull, hullTemplate, origin, firstActiveTurn, stops, ride, committed, work))
                         return work == nullptr || !work->exhausted;
                     if (visit == nullptr)

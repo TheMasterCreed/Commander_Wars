@@ -2207,7 +2207,8 @@ namespace Coordinator
             auto * fast = const_cast<FastCache *>(&Access::fast(model));
             const bool profOn = fast != nullptr && fast->prof.enabled;
             FastCache::ScopedTimer capTimer(profOn, fast != nullptr ? &fast->prof.capNs : nullptr);
-            if (requiredBoarding != nullptr || fast == nullptr || fast->relaxPaidFerryPassengerCollisions)
+            if (requiredBoarding != nullptr || fast == nullptr ||
+                (fast->relaxPaidFerryPassengerCollisions && !state.ferryBoardings.empty()))
             {
                 out.localClaims.assign(state.claimedTurns.begin(), state.claimedTurns.end());
                 out.gain = Access::evaluateCapperGain(
