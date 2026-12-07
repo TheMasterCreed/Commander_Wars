@@ -60,6 +60,7 @@ namespace
         "calcDefenderDamage",
         "calcDamage",
         "getDefaultLuck",
+        "getReducedDamage",
         "predictSupportDamageReduction",
         "calcEnviromentDamage"
     };
@@ -1947,8 +1948,8 @@ double JsVanillaFastPaths::evalCalcDamage(GameMap* pMap, GameAction* pAction, Un
             {
                 CO* pCo0 = pAtkOwner->getCO(0);
                 CO* pCo1 = pAtkOwner->getCO(1);
-                hasTrueDamageHook = (pCo0 != nullptr && pCo0->hasActivePerkCallback(JsCallbackId::GetTrueDamage)) ||
-                                    (pCo1 != nullptr && pCo1->hasActivePerkCallback(JsCallbackId::GetTrueDamage));
+                hasTrueDamageHook = (pCo0 != nullptr && pCo0->hasActivePerkCallback(m_pInterpreter, JsCallbackId::GetTrueDamage)) ||
+                                    (pCo1 != nullptr && pCo1->hasActivePerkCallback(m_pInterpreter, JsCallbackId::GetTrueDamage));
             }
             if (hasTrueDamageHook)
             {

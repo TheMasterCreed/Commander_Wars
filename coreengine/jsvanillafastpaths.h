@@ -33,7 +33,7 @@ public:
         Hovercraft
     };
 
-    static constexpr std::size_t ACTION_FIRE_SLOT_COUNT = 12;
+    static constexpr std::size_t ACTION_FIRE_SLOT_COUNT = 13;
     static constexpr std::size_t BASE_TERRAIN_DEFENSE_COUNT = 5;
 
     JsVanillaFastPaths();
