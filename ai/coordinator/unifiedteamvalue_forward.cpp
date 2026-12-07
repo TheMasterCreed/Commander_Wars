@@ -159,6 +159,8 @@ namespace Coordinator
             bool revealedAtF0End{false};
             int f1ShotsUsed{0};
             int maxAmmo{std::numeric_limits<int>::max()};
+
+            friend bool operator==(const FwdUnitEntry &, const FwdUnitEntry &) = default;
         };
 
         struct ForwardArcCandidate
@@ -347,6 +349,217 @@ namespace Coordinator
         if (foundAny)
             return bestAny;
         return m_local.defense(ki, from);
+    }
+
+    struct UnifiedTeamEvaluator::ForwardCombatMemoState
+    {
+        struct UnitKey
+        {
+            int ki{NO_UNIT};
+            TilePoint pos{INVALID_TILE};
+            TilePoint initTile{INVALID_TILE};
+            std::uint64_t hpBits{0};
+            MilliFunds cost{0};
+            int grid{NO_UNIT};
+            int move{0};
+            int minR{1};
+            int maxR{1};
+            int readyTurn{1};
+            std::uint32_t flags{0};
+            int f1ShotsUsed{0};
+            int maxAmmo{std::numeric_limits<int>::max()};
+
+            friend bool operator==(const UnitKey &, const UnitKey &) = default;
+        };
+
+        struct F1ArcKey
+        {
+            std::size_t ls{0};
+            std::size_t lt{0};
+            int mc{0};
+            bool stationary{false};
+            bool consumesMeleeSlot{false};
+            std::uint8_t adjMask{0};
+            int fireDist{1};
+            std::uint64_t baseDmgBits{0};
+            TerrainDefenseRule dDef{};
+            std::uint64_t dDefHpBits{0};
+            TerrainDefenseRule sDef{};
+            MilliFunds wingmanPenalty{0};
+            MilliFunds singleShotNet{0};
+            MilliFunds singleShotProfit{0};
+            std::uint64_t shotHitBits{0};
+            std::uint64_t sAfterSameBits{0};
+
+            friend bool operator==(const F1ArcKey &, const F1ArcKey &) = default;
+        };
+
+        struct WholeKey
+        {
+            bool forEnemy{false};
+            bool hasActors{false};
+            std::vector<UnitKey> ours;
+            std::vector<UnitKey> opps;
+            std::size_t hash{0};
+
+            friend bool operator==(const WholeKey & a, const WholeKey & b)
+            {
+                return a.hash == b.hash && a.forEnemy == b.forEnemy && a.hasActors == b.hasActors &&
+                       a.ours == b.ours && a.opps == b.opps;
+            }
+        };
+
+        struct WholeKeyHash
+        {
+            std::size_t operator()(const WholeKey & k) const noexcept { return k.hash; }
+        };
+
+        struct WholeVal
+        {
+            MilliFunds net{0};
+            F1ForwardOutcome f1Out;
+            FastCache::OvermatchState overmatch;
+            bool hasOvermatch{false};
+            std::int64_t f1WorkSpent{0};
+        };
+
+        struct F1GroupKey
+        {
+            int horizon{0};
+            std::vector<UnitKey> shooters;
+            std::vector<MilliFunds> laterFloor;
+            std::vector<UnitKey> defenders;
+            std::vector<F1ArcKey> arcs;
+            std::size_t hash{0};
+
+            friend bool operator==(const F1GroupKey & a, const F1GroupKey & b)
+            {
+                return a.hash == b.hash && a.horizon == b.horizon && a.laterFloor == b.laterFloor &&
+                       a.shooters == b.shooters && a.defenders == b.defenders && a.arcs == b.arcs;
+            }
+        };
+
+        struct F1GroupKeyHash
+        {
+            std::size_t operator()(const F1GroupKey & k) const noexcept { return k.hash; }
+        };
+
+        struct F1GroupVal
+        {
+            std::vector<int> bestChoice;
+            std::int64_t workSpent{0};
+        };
+
+        static std::uint64_t doubleBits(double v)
+        {
+            return std::bit_cast<std::uint64_t>(v == 0.0 ? 0.0 : v);
+        }
+
+        static UnitKey makeUnitKey(const FwdUnitEntry & e)
+        {
+            std::uint32_t fl = 0;
+            const std::array bits{
+                e.hasWeapons, e.canMoveAndFire, e.canRangeCounter, e.ignoresCollision, e.mustVacateProp,
+                e.capper, e.firedInE0, e.usedInF1Ret, e.fleeingE0, e.revealedAtF0End};
+            for (const bool b : bits)
+                fl = (fl << 1) | (b ? 1U : 0U);
+            return UnitKey{
+                e.ki, e.pos, e.initTile, doubleBits(e.hp), e.cost, e.grid, e.move,
+                e.minR, e.maxR, e.readyTurn, fl, e.f1ShotsUsed, e.maxAmmo};
+        }
+
+        static std::size_t hashUnitKey(std::size_t h, const UnitKey & e)
+        {
+            h = hashCombine(h, static_cast<std::size_t>(e.ki));
+            h = hashCombine(h, static_cast<std::size_t>(e.pos.x));
+            h = hashCombine(h, static_cast<std::size_t>(e.pos.y));
+            h = hashCombine(h, static_cast<std::size_t>(e.initTile.x));
+            h = hashCombine(h, static_cast<std::size_t>(e.initTile.y));
+            h = hashCombine(h, static_cast<std::size_t>(e.hpBits));
+            h = hashCombine(h, static_cast<std::size_t>(e.cost));
+            h = hashCombine(h, static_cast<std::size_t>(e.grid));
+            h = hashCombine(h, static_cast<std::size_t>(e.move));
+            h = hashCombine(h, static_cast<std::size_t>(e.minR));
+            h = hashCombine(h, static_cast<std::size_t>(e.maxR));
+            h = hashCombine(h, static_cast<std::size_t>(e.readyTurn));
+            h = hashCombine(h, static_cast<std::size_t>(e.flags));
+            h = hashCombine(h, static_cast<std::size_t>(e.f1ShotsUsed));
+            h = hashCombine(h, static_cast<std::size_t>(e.maxAmmo));
+            return h;
+        }
+
+        static WholeKey makeWholeKey(
+            bool forEnemy, bool hasActors,
+            const std::vector<FwdUnitEntry> & ours, const std::vector<FwdUnitEntry> & opps)
+        {
+            WholeKey k;
+            k.forEnemy = forEnemy;
+            k.hasActors = hasActors;
+            k.ours.reserve(ours.size());
+            k.opps.reserve(opps.size());
+            std::size_t h = hashCombine(forEnemy ? 1U : 0U, hasActors ? 1U : 0U);
+            h = hashCombine(h, ours.size());
+            for (const auto & e : ours)
+            {
+                k.ours.push_back(makeUnitKey(e));
+                h = hashUnitKey(h, k.ours.back());
+            }
+            h = hashCombine(h, opps.size());
+            for (const auto & e : opps)
+            {
+                k.opps.push_back(makeUnitKey(e));
+                h = hashUnitKey(h, k.opps.back());
+            }
+            k.hash = h;
+            return k;
+        }
+
+        std::unordered_map<WholeKey, WholeVal, WholeKeyHash> wholeCache;
+        std::unordered_map<F1GroupKey, F1GroupVal, F1GroupKeyHash> f1GroupCache;
+
+        void clear()
+        {
+            wholeCache.clear();
+            f1GroupCache.clear();
+        }
+    };
+
+    std::shared_ptr<UnifiedTeamEvaluator::ForwardCombatMemoState> UnifiedTeamEvaluator::createForwardMemoState()
+    {
+        return std::make_shared<ForwardCombatMemoState>();
+    }
+
+    void UnifiedTeamEvaluator::clearForwardMemoState(ForwardCombatMemoState * state)
+    {
+        if (state != nullptr)
+            state->clear();
+    }
+
+    void UnifiedTeamEvaluator::beginWorkerForwardEval(ForwardCombatMemoState * state)
+    {
+        if (state != nullptr)
+            state->clear();
+    }
+
+    std::shared_ptr<UnifiedTeamEvaluator::ForwardCombatMemoState> UnifiedTeamEvaluator::extractWorkerForwardDelta(
+        ForwardCombatMemoState * state)
+    {
+        if (state == nullptr || (state->wholeCache.empty() && state->f1GroupCache.empty()))
+            return nullptr;
+        auto delta = std::make_shared<ForwardCombatMemoState>();
+        delta->wholeCache = std::move(state->wholeCache);
+        delta->f1GroupCache = std::move(state->f1GroupCache);
+        return delta;
+    }
+
+    void UnifiedTeamEvaluator::mergeForwardMemoDelta(ForwardCombatMemoState * dst, const ForwardCombatMemoState * delta)
+    {
+        if (dst == nullptr || delta == nullptr)
+            return;
+        for (const auto & [k, v] : delta->wholeCache)
+            dst->wholeCache.try_emplace(k, v);
+        for (const auto & [k, v] : delta->f1GroupCache)
+            dst->f1GroupCache.try_emplace(k, v);
     }
 
     struct ForwardCombatHelper
@@ -2723,10 +2936,80 @@ namespace Coordinator
             solver.bestChoice.assign(gk, -1);
             solver.assignedArcs.resize(gm);
             solver.curTargetProfit.assign(gm, 0);
-            solver.initBuffers();
-            solver.buildGreedyIncumbent();
-            bool dummyPruned = false;
-            (void)solver.search(0, 0, dummyPruned, nullptr);
+            using FwdMemo = UnifiedTeamEvaluator::ForwardCombatMemoState;
+            const FwdMemo * masterFwd =
+                (self.m_isWorkerClone && self.m_masterOwner != nullptr && self.m_masterOwner->m_fast)
+                    ? self.m_masterOwner->m_fast->forwardMemo.get()
+                    : nullptr;
+            FwdMemo * localFwd = self.m_fast ? self.m_fast->forwardMemo.get() : nullptr;
+            FwdMemo::F1GroupKey gKey;
+            bool f1GroupHit = false;
+            if (masterFwd != nullptr || localFwd != nullptr)
+            {
+                gKey.horizon = horizon;
+                gKey.shooters.reserve(gk);
+                gKey.defenders.reserve(gm);
+                gKey.laterFloor = solver.laterFloor;
+                std::size_t gh = static_cast<std::size_t>(horizon);
+                for (std::size_t ls = 0; ls < gk; ++ls)
+                {
+                    gKey.shooters.push_back(FwdMemo::makeUnitKey(shooters[orderedShooters[ls]]));
+                    gh = FwdMemo::hashUnitKey(gh, gKey.shooters.back());
+                    gh = hashCombine(gh, static_cast<std::size_t>(solver.laterFloor[ls]));
+                }
+                for (std::size_t lt = 0; lt < gm; ++lt)
+                {
+                    gKey.defenders.push_back(FwdMemo::makeUnitKey(defenders[grp.targetIndices[lt]]));
+                    gh = FwdMemo::hashUnitKey(gh, gKey.defenders.back());
+                }
+                for (std::size_t ls = 0; ls < gk; ++ls)
+                {
+                    for (const auto & item : solver.shooterArcs[ls])
+                    {
+                        const auto & a = *item.arc;
+                        gKey.arcs.push_back({
+                            ls, item.lt, a.mc, a.stationary, a.consumesMeleeSlot, a.adjMask,
+                            a.fireDist, FwdMemo::doubleBits(a.baseDmg), a.dDef, FwdMemo::doubleBits(a.dDefHp),
+                            a.sDef, a.wingmanPenalty, a.singleShotNet, a.singleShotProfit,
+                            FwdMemo::doubleBits(a.shotHit), FwdMemo::doubleBits(a.sAfterSame)});
+                        gh = hashCombine(gh, ls);
+                        gh = hashCombine(gh, item.lt);
+                        gh = hashCombine(gh, static_cast<std::size_t>(a.singleShotProfit));
+                        gh = hashCombine(gh, static_cast<std::size_t>(a.adjMask));
+                    }
+                }
+                gKey.hash = gh;
+                const FwdMemo::F1GroupVal * hitVal = nullptr;
+                if (masterFwd != nullptr)
+                {
+                    if (const auto it = masterFwd->f1GroupCache.find(gKey); it != masterFwd->f1GroupCache.end())
+                        hitVal = &it->second;
+                }
+                if (hitVal == nullptr && localFwd != nullptr)
+                {
+                    if (const auto it = localFwd->f1GroupCache.find(gKey); it != localFwd->f1GroupCache.end())
+                        hitVal = &it->second;
+                }
+                if (hitVal != nullptr && self.m_work > hitVal->workSpent)
+                {
+                    self.m_work -= hitVal->workSpent;
+                    solver.bestChoice = hitVal->bestChoice;
+                    f1GroupHit = true;
+                }
+            }
+            if (!f1GroupHit)
+            {
+                const std::int64_t f1WorkBefore = self.m_work;
+                solver.initBuffers();
+                solver.buildGreedyIncumbent();
+                bool dummyPruned = false;
+                (void)solver.search(0, 0, dummyPruned, nullptr);
+                if (!solver.workExhausted && self.m_work > 0 && !self.m_workerNeedsMainThread && localFwd != nullptr)
+                {
+                    localFwd->f1GroupCache.try_emplace(
+                        std::move(gKey), FwdMemo::F1GroupVal{solver.bestChoice, f1WorkBefore - self.m_work});
+                }
+            }
 
             std::vector<std::vector<const F1ArcCandidate *>> chosenByTarget(gm);
             for (std::size_t ls = 0; ls < gk; ++ls)
@@ -2954,6 +3237,49 @@ namespace Coordinator
                 applyStockCommitments, ki, p.enemy == forEnemy, ours, opps);
         }
 
+        const ForwardCombatMemoState * masterFwd =
+            (m_isWorkerClone && m_masterOwner != nullptr && m_masterOwner->m_fast)
+                ? m_masterOwner->m_fast->forwardMemo.get()
+                : nullptr;
+        ForwardCombatMemoState * localFwd = m_fast ? m_fast->forwardMemo.get() : nullptr;
+        ForwardCombatMemoState::WholeKey wholeKey;
+        const bool canMemoWhole = (masterFwd != nullptr || localFwd != nullptr);
+        if (canMemoWhole)
+        {
+            wholeKey = ForwardCombatMemoState::makeWholeKey(forEnemy, !eval.actors.empty(), ours, opps);
+            const ForwardCombatMemoState::WholeVal * hitVal = nullptr;
+            if (masterFwd != nullptr)
+            {
+                if (const auto it = masterFwd->wholeCache.find(wholeKey); it != masterFwd->wholeCache.end())
+                    hitVal = &it->second;
+            }
+            if (hitVal == nullptr && localFwd != nullptr)
+            {
+                if (const auto it = localFwd->wholeCache.find(wholeKey); it != localFwd->wholeCache.end())
+                    hitVal = &it->second;
+            }
+            if (hitVal != nullptr && m_work > hitVal->f1WorkSpent)
+            {
+                m_work -= hitVal->f1WorkSpent;
+                if (f1Out != nullptr)
+                    *f1Out = hitVal->f1Out;
+                if (!forEnemy && m_fast && hitVal->hasOvermatch)
+                    m_fast->overmatch = hitVal->overmatch;
+                return hitVal->net;
+            }
+        }
+        const std::int64_t wholeWorkBefore = m_work;
+        F1ForwardOutcome cachedF1Out;
+        F1ForwardOutcome * activeF1Out = f1Out;
+        if (activeF1Out == nullptr && canMemoWhole)
+        {
+            cachedF1Out.unitUsedInF1.assign(m_unitCount, 0);
+            cachedF1Out.unitPosAfterF1.assign(m_unitCount, INVALID_TILE);
+            cachedF1Out.unitHpAfterF1.assign(m_unitCount, UNSET_REAL_HP);
+            cachedF1Out.unitDiedInF1Counter.assign(m_unitCount, 0);
+            activeF1Out = &cachedF1Out;
+        }
+
         const std::uint32_t occOurGen = forEnemy ? nextOccEnemyGen() : nextOccFriendlyGen();
         const std::uint32_t occOppGen = forEnemy ? nextOccFriendlyGen() : nextOccEnemyGen();
         auto & occOurGenGrid = forEnemy ? m_occEnemyGen : m_occFriendlyGen;
@@ -3009,7 +3335,7 @@ namespace Coordinator
         ForwardCombatHelper::applyF1SideOutcomeToEntries(
             *this, oppF1, ourF1, oppsPostF1, occOppF1Gen, occOppGenGrid, occOppKiGrid);
 
-        if (f1Out != nullptr)
+        if (activeF1Out != nullptr)
         {
             for (std::size_t fi = 0; fi < oursPostF1.size(); ++fi)
             {
@@ -3017,13 +3343,13 @@ namespace Coordinator
                 if (ki < 0 || static_cast<std::size_t>(ki) >= m_unitCount)
                     continue;
                 const std::size_t u = static_cast<std::size_t>(ki);
-                f1Out->unitHpAfterF1[u] = ourF1.shooterPostHp[fi];
+                activeF1Out->unitHpAfterF1[u] = ourF1.shooterPostHp[fi];
                 if (ourF1.shooterUsed[fi] != 0)
                 {
-                    f1Out->unitUsedInF1[u] = 1;
-                    f1Out->unitPosAfterF1[u] = oursPostF1[fi].pos;
+                    activeF1Out->unitUsedInF1[u] = 1;
+                    activeF1Out->unitPosAfterF1[u] = oursPostF1[fi].pos;
                     if (ourF1.shooterDiedCounter[fi] != 0)
-                        f1Out->unitDiedInF1Counter[u] = 1;
+                        activeF1Out->unitDiedInF1Counter[u] = 1;
                 }
             }
             for (std::size_t oi = 0; oi < oppsPostF1.size(); ++oi)
@@ -3036,11 +3362,11 @@ namespace Coordinator
                 double oppAfterF1Hp = opps[oi].hp;
                 for (const double hit : ourF1.hitsOnDefender[oi])
                     oppAfterF1Hp = std::max(0.0, engineHpAfterReply(oppAfterF1Hp, hit));
-                f1Out->unitHpAfterF1[u] = oppAfterF1Hp;
+                activeF1Out->unitHpAfterF1[u] = oppAfterF1Hp;
                 if (oppF1.shooterUsed[oi] != 0)
                 {
-                    f1Out->unitUsedInF1[u] = 1;
-                    f1Out->unitPosAfterF1[u] = oppsPostF1[oi].pos;
+                    activeF1Out->unitUsedInF1[u] = 1;
+                    activeF1Out->unitPosAfterF1[u] = oppsPostF1[oi].pos;
                 }
             }
         }
@@ -3146,7 +3472,22 @@ namespace Coordinator
                     ov.enemyConcededMask[static_cast<std::size_t>(ki)] = 1;
             }
         }
-        return dOurs - dOpps;
+        const MilliFunds netVal = dOurs - dOpps;
+        if (canMemoWhole && m_work > 0 && !m_workerNeedsMainThread && localFwd != nullptr)
+        {
+            ForwardCombatMemoState::WholeVal val;
+            val.net = netVal;
+            if (activeF1Out != nullptr)
+                val.f1Out = *activeF1Out;
+            if (!forEnemy && m_fast)
+            {
+                val.overmatch = m_fast->overmatch;
+                val.hasOvermatch = true;
+            }
+            val.f1WorkSpent = wholeWorkBefore - m_work;
+            localFwd->wholeCache.try_emplace(std::move(wholeKey), std::move(val));
+        }
+        return netVal;
     }
 
     MilliFunds UnifiedTeamEvaluator::computeForwardBoardCoverageValue(

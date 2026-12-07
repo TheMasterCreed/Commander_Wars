@@ -386,6 +386,7 @@ namespace Coordinator
         std::vector<TilePoint> partialCapOriginBySlot;
 
         std::vector<std::uint8_t> slSeen;
+        std::vector<int> slotKillerOpt;
         std::vector<int> slFires;
         std::vector<int> slPositionals;
         std::vector<TilePoint> slOffGridCapturableDests;

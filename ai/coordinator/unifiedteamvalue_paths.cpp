@@ -1766,6 +1766,59 @@ namespace Coordinator
         };
         const std::size_t startIdx = idxOf(start);
         const std::size_t goalIdx = idxOf(goal);
+        if (!ignoresCollision && genGrid[goalIdx] == occGen && goal != ignoredTile)
+            return false;
+
+        // Tier 1 exact static true-distance lower bound and steepest-descent unblocked-witness fast path.
+        const std::vector<std::int32_t> * revDist = reverseTileDistField(effGrid, goal, false);
+        if (revDist != nullptr && startIdx < revDist->size())
+        {
+            const std::int32_t staticD = (*revDist)[startIdx];
+            if (staticD > moveBudget)
+                return false;
+            if (ignoresCollision)
+                return true;
+            if (!grid.hasZeroCost())
+            {
+                std::size_t curIdx = startIdx;
+                int curX = start.x;
+                int curY = start.y;
+                std::int32_t remD = staticD;
+                bool witnessClear = true;
+                while (curIdx != goalIdx)
+                {
+                    bool stepped = false;
+                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                    {
+                        const StepVector step = entryStep(dir);
+                        const int nx = curX + step.dx;
+                        const int ny = curY + step.dy;
+                        if (!grid.onGrid(nx, ny))
+                            continue;
+                        const std::size_t nextIdx = static_cast<std::size_t>(ny) * static_cast<std::size_t>(width) +
+                            static_cast<std::size_t>(nx);
+                        const std::int32_t c = grid.uncheckedCost(nextIdx, dir);
+                        if (c <= 0 || (*revDist)[nextIdx] > remD - c)
+                            continue;
+                        if (genGrid[nextIdx] == occGen && (nx != ignoredTile.x || ny != ignoredTile.y))
+                            continue;
+                        curIdx = nextIdx;
+                        curX = nx;
+                        curY = ny;
+                        remD = (*revDist)[nextIdx];
+                        stepped = true;
+                        break;
+                    }
+                    if (!stepped)
+                    {
+                        witnessClear = false;
+                        break;
+                    }
+                }
+                if (witnessClear)
+                    return true;
+            }
+        }
 
         OccReachState * reachState = nullptr;
         if (m_fast && occGen != 0)
@@ -1976,7 +2029,9 @@ namespace Coordinator
                     if (c == IMPASSABLE_COST || c < 0)
                         continue;
                     const std::int32_t nd = curD + c;
-                    if (nd <= moveBudget && (m_bfsGen[nextIdx] != gen || nd < m_bfsDist[nextIdx]))
+                    if (nd <= moveBudget &&
+                        (revDist == nullptr || (*revDist)[nextIdx] <= moveBudget - nd) &&
+                        (m_bfsGen[nextIdx] != gen || nd < m_bfsDist[nextIdx]))
                     {
                         m_bfsGen[nextIdx] = gen;
                         m_bfsDist[nextIdx] = nd;

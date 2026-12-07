@@ -320,8 +320,41 @@ namespace Coordinator
         std::array<TravelRecords, static_cast<std::size_t>(StrategicTravelContext::Count)> strategicTravel;
         std::vector<std::pair<std::size_t, std::size_t>> workerTravelDeltaSlots;
 
+        struct EnemyRepairUnitSig
+        {
+            int ki{NO_UNIT};
+            TilePoint pos{INVALID_TILE};
+            std::uint64_t hpBits{0};
+            std::uint64_t preHpBits{0};
+            std::uint8_t alive{0};
+            std::uint8_t preAlive{0};
+            std::uint8_t usedInF1{0};
+            std::uint8_t conceded{0};
+            std::int32_t ovTurn{0};
+
+            friend bool operator==(const EnemyRepairUnitSig &, const EnemyRepairUnitSig &) = default;
+        };
+
+        struct EnemyRepairFuelKey
+        {
+            std::vector<std::uint64_t> blockedSiteWords;
+            std::vector<EnemyRepairUnitSig> units;
+            std::size_t hash{0};
+
+            friend bool operator==(const EnemyRepairFuelKey & a, const EnemyRepairFuelKey & b)
+            {
+                return a.hash == b.hash && a.blockedSiteWords == b.blockedSiteWords && a.units == b.units;
+            }
+        };
+
+        struct EnemyRepairFuelKeyHash
+        {
+            std::size_t operator()(const EnemyRepairFuelKey & k) const noexcept { return k.hash; }
+        };
+
         std::unordered_map<SeqStockCacheKey, SeqStockCacheEntry, SeqStockCacheKeyHash> seqStockCache;
         std::unordered_map<ConservedEnemyEtaKey, std::vector<int>, ConservedEnemyEtaKeyHash> conservedEnemyEtaCache;
+        std::unordered_map<EnemyRepairFuelKey, MilliFunds, EnemyRepairFuelKeyHash> enemyRepairCache;
 
         void init()
         {
@@ -333,6 +366,7 @@ namespace Coordinator
         {
             seqStockCache.clear();
             conservedEnemyEtaCache.clear();
+            enemyRepairCache.clear();
             for (auto & records : strategicTravel)
                 records.clear();
             workerTravelDeltaSlots.clear();
@@ -1012,12 +1046,61 @@ namespace Coordinator
             std::span<const std::uint32_t> occupiedStops;
             std::uint32_t stopGeneration{0};
             std::vector<TilePoint> targets;
-            std::unordered_map<std::size_t, std::size_t> targetIndexByCell;
+            std::vector<std::uint32_t> localTargetIdxGen;
+            std::vector<std::size_t> localTargetIdx;
+            std::vector<std::uint32_t> * targetIdxGenPtr{nullptr};
+            std::vector<std::size_t> * targetIdxPtr{nullptr};
+            std::uint32_t targetIdxGen{0};
 
-            void addTarget(TilePoint tile, int width)
+            void bindTargetIndex(const UnifiedTeamEvaluator & self)
             {
-                if (targetIndexByCell.try_emplace(cellOf(tile, width), targets.size()).second)
+                if (targetIdxGenPtr != nullptr)
+                    return;
+                if (self.m_fast != nullptr && self.m_cellCount > 0)
+                {
+                    if (self.m_fast->stratTargetIdxGen.size() != self.m_cellCount)
+                    {
+                        self.m_fast->stratTargetIdxGen.assign(self.m_cellCount, 0);
+                        self.m_fast->stratTargetIdx.assign(self.m_cellCount, 0);
+                        self.m_fast->curStratTargetGen = 0;
+                    }
+                    if (++self.m_fast->curStratTargetGen == 0)
+                    {
+                        std::ranges::fill(self.m_fast->stratTargetIdxGen, 0);
+                        self.m_fast->curStratTargetGen = 1;
+                    }
+                    targetIdxGen = self.m_fast->curStratTargetGen;
+                    targetIdxGenPtr = &self.m_fast->stratTargetIdxGen;
+                    targetIdxPtr = &self.m_fast->stratTargetIdx;
+                }
+                else
+                {
+                    localTargetIdxGen.assign(self.m_cellCount, 0);
+                    localTargetIdx.assign(self.m_cellCount, 0);
+                    targetIdxGen = 1;
+                    targetIdxGenPtr = &localTargetIdxGen;
+                    targetIdxPtr = &localTargetIdx;
+                }
+            }
+
+            void addTarget(const UnifiedTeamEvaluator & self, TilePoint tile, int width)
+            {
+                bindTargetIndex(self);
+                const std::size_t c = cellOf(tile, width);
+                if (c < targetIdxGenPtr->size() && (*targetIdxGenPtr)[c] != targetIdxGen)
+                {
+                    (*targetIdxGenPtr)[c] = targetIdxGen;
+                    (*targetIdxPtr)[c] = targets.size();
                     targets.push_back(tile);
+                }
+            }
+
+            bool findTargetIndex(std::size_t cell, std::size_t & outIdx) const
+            {
+                if (targetIdxGenPtr == nullptr || cell >= targetIdxGenPtr->size() || (*targetIdxGenPtr)[cell] != targetIdxGen)
+                    return false;
+                outIdx = (*targetIdxPtr)[cell];
+                return true;
             }
 
             static std::size_t cellOf(TilePoint tile, int width)
@@ -1096,7 +1179,17 @@ namespace Coordinator
 
             // Fields are scoped to one side and one post-reply occupancy generation.
             using Profile = std::tuple<int, int, int, int, bool, int, int, int>;
-            std::map<Profile, std::vector<int>> turnsByProfile;
+            std::vector<std::pair<Profile, std::vector<int>>> turnsByProfile;
+
+            std::vector<int> * findProfile(const Profile & p)
+            {
+                for (auto & [k, v] : turnsByProfile)
+                {
+                    if (k == p)
+                        return &v;
+                }
+                return nullptr;
+            }
         };
 
         static int strategicTravelTurns(const UnifiedTeamEvaluator & self, StrategicTravelFields & fields,
@@ -1137,15 +1230,16 @@ namespace Coordinator
             };
             if (minimumStep > 0 && outsideTurnReach(target, turnWindow))
                 return UNIFIED_UNREACHABLE_COST;
-            const auto targetIt = fields.targetIndexByCell.find(cell);
-            Q_ASSERT(targetIt != fields.targetIndexByCell.end());
-            if (targetIt == fields.targetIndexByCell.end())
+            std::size_t targetIdx = 0;
+            const bool foundTarget = fields.findTargetIndex(cell, targetIdx);
+            Q_ASSERT(foundTarget);
+            if (!foundTarget)
                 return UNIFIED_UNREACHABLE_COST;
             const bool ignoresCollision = self.m_local.units[static_cast<std::size_t>(capper.ki)].ignoresCollision;
             const StrategicTravelFields::Profile profile{
                 capper.grid, from.x, from.y, capper.move, ignoresCollision, fieldWindow, capper.pos.x, capper.pos.y};
-            auto pos = fields.turnsByProfile.find(profile);
-            if (pos == fields.turnsByProfile.end())
+            std::vector<int> * turnsVec = fields.findProfile(profile);
+            if (turnsVec == nullptr)
             {
                 const std::size_t ctxIdx = static_cast<std::size_t>(fields.context);
                 const std::size_t uIdx = static_cast<std::size_t>(capper.ki);
@@ -1183,7 +1277,8 @@ namespace Coordinator
                 {
                     if (self.m_fast)
                         ++self.m_fast->strategicTravelHits;
-                    pos = fields.turnsByProfile.emplace(profile, hitRecord->activations).first;
+                    fields.turnsByProfile.emplace_back(profile, hitRecord->activations);
+                    turnsVec = &fields.turnsByProfile.back().second;
                     self.m_work -= STRATEGIC_TRAVEL_HIT_WORK;
                 }
                 else
@@ -1270,10 +1365,11 @@ namespace Coordinator
                         if (self.m_isWorkerClone)
                             self.m_fast->stockMemo->workerTravelDeltaSlots.emplace_back(ctxIdx, uIdx);
                     }
-                    pos = fields.turnsByProfile.emplace(profile, std::move(turns)).first;
+                    fields.turnsByProfile.emplace_back(profile, std::move(turns));
+                    turnsVec = &fields.turnsByProfile.back().second;
                 }
             }
-            const int activations = pos->second[targetIt->second];
+            const int activations = (*turnsVec)[targetIdx];
             const int required = std::max(1, activations);
             return activations == UNREACHABLE || required > turnWindow ? UNIFIED_UNREACHABLE_COST : required;
         }
@@ -2773,12 +2869,13 @@ namespace Coordinator
                 state->strategicTravel[ctxIdx][uIdx] = StockMemoState::StrategicTravelSlot{};
         }
         state->workerTravelDeltaSlots.clear();
+        state->enemyRepairCache.clear();
     }
 
     std::shared_ptr<UnifiedTeamEvaluator::StockMemoState> UnifiedTeamEvaluator::extractWorkerStockDelta(
         StockMemoState * state)
     {
-        if (state == nullptr || state->workerTravelDeltaSlots.empty())
+        if (state == nullptr || (state->workerTravelDeltaSlots.empty() && state->enemyRepairCache.empty()))
             return nullptr;
         auto delta = std::make_shared<StockMemoState>();
         delta->workerTravelDeltaSlots = state->workerTravelDeltaSlots;
@@ -2791,12 +2888,13 @@ namespace Coordinator
                 dstRecs.resize(uIdx + 1);
             dstRecs[uIdx] = state->strategicTravel[ctxIdx][uIdx];
         }
+        delta->enemyRepairCache = std::move(state->enemyRepairCache);
         return delta;
     }
 
     void UnifiedTeamEvaluator::mergeStockMemoDelta(StockMemoState * dst, const StockMemoState * delta)
     {
-        if (dst == nullptr || delta == nullptr || delta->workerTravelDeltaSlots.empty())
+        if (dst == nullptr || delta == nullptr)
             return;
         for (const auto & [ctxIdx, uIdx] : delta->workerTravelDeltaSlots)
         {
@@ -2815,6 +2913,8 @@ namespace Coordinator
             else if (!srcSlot.entries[0].activations.empty())
                 dstSlot.entries[1] = srcSlot.entries[0];
         }
+        for (const auto & [k, v] : delta->enemyRepairCache)
+            dst->enemyRepairCache.try_emplace(k, v);
     }
 
     std::optional<double> UnifiedTeamEvaluator::isOnlyHitByDeterred(
@@ -4015,7 +4115,7 @@ namespace Coordinator
         for (const auto & ep : m_static->evalStrategicProps)
         {
             if (ep.isSilo && ep.owner == OwnerSign::Neutral)
-                siloRaceFields.addTarget(ep.tile, m_local.width);
+                siloRaceFields.addTarget(*this, ep.tile, m_local.width);
         }
         if (!siloRaceFields.targets.empty())
         {
@@ -4147,7 +4247,7 @@ namespace Coordinator
         {
             if (!isReadyTarget(ep))
                 continue;
-            travelFields.addTarget(ep.tile, m_local.width);
+            travelFields.addTarget(*this, ep.tile, m_local.width);
             includesSilo = includesSilo || ep.isSilo;
         }
         const auto quoteCapture = [&](const StratCapper & fc, const EvalStrategicProperty & ep,
@@ -4765,7 +4865,7 @@ namespace Coordinator
             const auto & ep = m_static->evalStrategicProps[epi];
             if (ep.owner == OwnerSign::Enemy)
                 continue;
-            travelFields.addTarget(ep.tile, m_local.width);
+            travelFields.addTarget(*this, ep.tile, m_local.width);
             if (ep.owner == OwnerSign::Ours && ep.isHq)
                 coveredHqTiles.push_back(ep.tile);
             int ourBestTurn = baseHorizon;
@@ -4792,7 +4892,7 @@ namespace Coordinator
             const MilliFunds oneTurn = std::max<MilliFunds>(0, -incomeSwing(ownProp.income, 1, OwnerSign::Ours, OwnerSign::Enemy));
             if (oneTurn <= 0)
                 continue;
-            travelFields.addTarget(ownProp.tile, m_local.width);
+            travelFields.addTarget(*this, ownProp.tile, m_local.width);
             // Merge plain income onto any matching non-HQ strategic target so one capture claims both without cloning.
             auto existing = std::ranges::find_if(riskTargets, [&](const StockHelper::EnemyRiskTarget & t) {
                 return t.tile == ownProp.tile && t.owner == OwnerSign::Ours && !t.isHq;
@@ -4901,6 +5001,79 @@ namespace Coordinator
                 if (p.x >= 0 && p.x < m_local.width && p.y >= 0 && p.y < m_local.height)
                     oppGenWrite[static_cast<std::size_t>(p.y) * static_cast<std::size_t>(m_local.width) +
                                 static_cast<std::size_t>(p.x)] = occOppGen;
+            }
+        }
+
+        const StockMemoState * masterStock =
+            (forEnemy && m_isWorkerClone && m_masterOwner != nullptr && m_masterOwner->m_fast)
+                ? m_masterOwner->m_fast->stockMemo.get()
+                : nullptr;
+        StockMemoState * localStock = (forEnemy && m_fast) ? m_fast->stockMemo.get() : nullptr;
+        StockMemoState::EnemyRepairFuelKey enemyRepKey;
+        const bool canMemoEnemyRepair = forEnemy && (masterStock != nullptr || localStock != nullptr);
+        if (canMemoEnemyRepair)
+        {
+            constexpr std::size_t SITE_WORD_BITS = std::numeric_limits<std::uint64_t>::digits;
+            const std::size_t siteWords = (repairSites.size() + SITE_WORD_BITS - 1) / SITE_WORD_BITS;
+            enemyRepKey.blockedSiteWords.assign(siteWords, 0);
+            std::size_t eh = static_cast<std::size_t>(horizon);
+            for (std::size_t si = 0; si < repairSites.size(); ++si)
+            {
+                const TilePoint site = repairSites[si];
+                if (site.x >= 0 && site.x < m_local.width && site.y >= 0 && site.y < m_local.height)
+                {
+                    const std::size_t sCell = static_cast<std::size_t>(site.y) * static_cast<std::size_t>(m_local.width) +
+                        static_cast<std::size_t>(site.x);
+                    if (oppGenGrid[sCell] == occOppGen)
+                        enemyRepKey.blockedSiteWords[si / SITE_WORD_BITS] |= (std::uint64_t{1} << (si % SITE_WORD_BITS));
+                }
+            }
+            for (const std::uint64_t w : enemyRepKey.blockedSiteWords)
+                eh = hashCombine(eh, static_cast<std::size_t>(w));
+            const auto * ov = m_fast ? &m_fast->overmatch : nullptr;
+            enemyRepKey.units.reserve(m_local.units.size());
+            for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
+            {
+                const auto & pawn = m_local.units[ki];
+                if (!pawn.present || !pawn.enemy || state.isLoadBundled[ki] != 0 ||
+                    (pawn.replacementCost <= 0 && !pawn.autoRation))
+                    continue;
+                const std::uint8_t preAliveRaw = ki < state.preF1AliveAfterReply.size()
+                    ? state.preF1AliveAfterReply[ki] : state.aliveAfterReply[ki];
+                const std::uint8_t preAlive = preAliveRaw != 0 ? 1U : 0U;
+                const double preHp = ki < state.preF1HpAfterReply.size()
+                    ? state.preF1HpAfterReply[ki] : state.hpAfterReply[ki];
+                const std::uint8_t alive = state.aliveAfterReply[ki] != 0 ? 1U : 0U;
+                const double hp = alive != 0 ? state.hpAfterReply[ki] : 0.0;
+                const TilePoint pos = alive != 0 ? state.posAfterReply[ki] : INVALID_TILE;
+                const std::uint8_t usedF1 = (alive != 0 && ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 1U : 0U;
+                const std::uint8_t conc = (ov != nullptr && ki < ov->enemyConcededMask.size() && ov->enemyConcededMask[ki] != 0)
+                    ? 1U : 0U;
+                const std::int32_t ovT = (conc != 0 && ki < ov->enemyOvermatchTurn.size()) ? ov->enemyOvermatchTurn[ki] : 0;
+                const std::uint64_t hpB = std::bit_cast<std::uint64_t>(hp == 0.0 ? 0.0 : hp);
+                const std::uint64_t preHpB = std::bit_cast<std::uint64_t>(preHp == 0.0 ? 0.0 : preHp);
+                enemyRepKey.units.push_back({static_cast<int>(ki), pos, hpB, preHpB, alive, preAlive, usedF1, conc, ovT});
+                eh = hashCombine(eh, ki);
+                eh = hashCombine(eh, static_cast<std::size_t>(pos.x));
+                eh = hashCombine(eh, static_cast<std::size_t>(pos.y));
+                eh = hashCombine(eh, static_cast<std::size_t>(hpB));
+                eh = hashCombine(eh, static_cast<std::size_t>(preHpB));
+                eh = hashCombine(eh, static_cast<std::size_t>(alive) | (static_cast<std::size_t>(preAlive) << 1));
+                eh = hashCombine(eh, static_cast<std::size_t>(usedF1) | (static_cast<std::size_t>(conc) << 1));
+                eh = hashCombine(eh, static_cast<std::size_t>(ovT));
+            }
+            enemyRepKey.hash = eh;
+            if (masterStock != nullptr)
+            {
+                if (const auto it = masterStock->enemyRepairCache.find(enemyRepKey);
+                    it != masterStock->enemyRepairCache.end())
+                    return it->second;
+            }
+            if (localStock != nullptr)
+            {
+                if (const auto it = localStock->enemyRepairCache.find(enemyRepKey);
+                    it != localStock->enemyRepairCache.end())
+                    return it->second;
             }
         }
 
@@ -5175,6 +5348,8 @@ namespace Coordinator
                 checkedAdd(total, healGain - sa.healCost);
             }
         }
+        if (canMemoEnemyRepair && !m_workerNeedsMainThread && localStock != nullptr)
+            localStock->enemyRepairCache.try_emplace(std::move(enemyRepKey), total);
         return total;
     }
 

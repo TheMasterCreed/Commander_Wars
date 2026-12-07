@@ -1322,6 +1322,7 @@ namespace Coordinator
         fc->enemyReach = createOccReachState(m_unitCount);
         fc->transportMemo = createTransportMemoState();
         fc->stockMemo = createStockMemoState();
+        fc->forwardMemo = createForwardMemoState();
         fc->gridMinStepCost.assign(m_local.grids.size(), -1);
         fc->gridMaxFiniteCost.assign(m_local.grids.size(), 1);
         for (std::size_t g = 0; g < m_local.grids.size(); ++g)
@@ -2361,6 +2362,8 @@ namespace Coordinator
             }
             if (w.m_fast && w.m_fast->stockMemo)
                 clearStockMemoState(w.m_fast->stockMemo.get());
+            if (w.m_fast && w.m_fast->forwardMemo)
+                clearForwardMemoState(w.m_fast->forwardMemo.get());
             w.m_syncedBaselineVersion = m_stockBaselineVersion;
         }
         if (m_local.movementCache && w.m_workerOwnedLocal->movementCache &&
@@ -2379,6 +2382,8 @@ namespace Coordinator
             beginWorkerTransportEval(w.m_fast->transportMemo.get());
         if (w.m_fast && w.m_fast->stockMemo)
             beginWorkerStockEval(w.m_fast->stockMemo.get());
+        if (w.m_fast && w.m_fast->forwardMemo)
+            beginWorkerForwardEval(w.m_fast->forwardMemo.get());
         if (w.m_fast)
         {
             w.m_fast->openSiteValueCache.clear();
@@ -2416,6 +2421,8 @@ namespace Coordinator
                 res.transportMemoDelta = extractWorkerTransportDelta(w.m_fast->transportMemo.get());
             if (w.m_fast && w.m_fast->stockMemo)
                 res.stockMemoDelta = extractWorkerStockDelta(w.m_fast->stockMemo.get());
+            if (w.m_fast && w.m_fast->forwardMemo)
+                res.forwardMemoDelta = extractWorkerForwardDelta(w.m_fast->forwardMemo.get());
             if (w.m_fast)
             {
                 res.openSiteMemoDelta = extractWorkerOpenSiteDelta(w.m_fast.get());
@@ -2568,6 +2575,8 @@ namespace Coordinator
             mergeTransportMemoDelta(m_fast->transportMemo.get(), res.transportMemoDelta.get());
         if (res.stockMemoDelta && m_fast->stockMemo)
             mergeStockMemoDelta(m_fast->stockMemo.get(), res.stockMemoDelta.get());
+        if (res.forwardMemoDelta && m_fast->forwardMemo)
+            mergeForwardMemoDelta(m_fast->forwardMemo.get(), res.forwardMemoDelta.get());
         if (res.pathCacheDelta)
             mergePathCacheDelta(res.pathCacheDelta.get());
     }
@@ -2600,6 +2609,8 @@ namespace Coordinator
         ++m_stockBaselineVersion;
         if (m_fast && m_fast->stockMemo)
             clearStockMemoState(m_fast->stockMemo.get());
+        if (m_fast && m_fast->forwardMemo)
+            clearForwardMemoState(m_fast->forwardMemo.get());
         const auto tuned = m_stockContext.tune(eval.afterReply, UNIFIED_STOCK_TUNE_ROUNDS);
         m_stockTuned = true;
         if (tuned.status == ReplyStockStatus::Valid && tuned.floor.status == ReplyStockStatus::Valid)

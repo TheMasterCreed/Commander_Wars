@@ -331,6 +331,7 @@ namespace Coordinator
 
         struct TransportMemoState;
         struct StockMemoState;
+        struct ForwardCombatMemoState;
         struct OpenSiteMemoDelta;
         struct PathCacheDelta;
 
@@ -365,6 +366,7 @@ namespace Coordinator
             std::vector<std::uint8_t> econConcededMask;
             std::shared_ptr<TransportMemoState> transportMemoDelta;
             std::shared_ptr<StockMemoState> stockMemoDelta;
+            std::shared_ptr<ForwardCombatMemoState> forwardMemoDelta;
             std::shared_ptr<OpenSiteMemoDelta> openSiteMemoDelta;
             std::shared_ptr<PathCacheDelta> pathCacheDelta;
         };
@@ -1315,6 +1317,10 @@ namespace Coordinator
             std::shared_ptr<OccReachState> enemyReach;
             std::shared_ptr<TransportMemoState> transportMemo;
             std::shared_ptr<StockMemoState> stockMemo;
+            std::shared_ptr<ForwardCombatMemoState> forwardMemo;
+            std::uint32_t curStratTargetGen{0};
+            std::vector<std::uint32_t> stratTargetIdxGen;
+            std::vector<std::size_t> stratTargetIdx;
             std::uint64_t strategicTravelHits{0};
             std::uint64_t strategicTravelMisses{0};
             std::uint64_t trValHits{0};
@@ -1421,6 +1427,11 @@ namespace Coordinator
         static void beginWorkerStockEval(StockMemoState * state);
         static std::shared_ptr<StockMemoState> extractWorkerStockDelta(StockMemoState * state);
         static void mergeStockMemoDelta(StockMemoState * dst, const StockMemoState * delta);
+        static std::shared_ptr<ForwardCombatMemoState> createForwardMemoState();
+        static void clearForwardMemoState(ForwardCombatMemoState * state);
+        static void beginWorkerForwardEval(ForwardCombatMemoState * state);
+        static std::shared_ptr<ForwardCombatMemoState> extractWorkerForwardDelta(ForwardCombatMemoState * state);
+        static void mergeForwardMemoDelta(ForwardCombatMemoState * dst, const ForwardCombatMemoState * delta);
         static std::shared_ptr<OpenSiteMemoDelta> extractWorkerOpenSiteDelta(FastCache * fast);
         static bool hasOpenSiteMemoCollision(const FastCache * dst, const OpenSiteMemoDelta * delta);
         static void mergeOpenSiteMemoDelta(FastCache * dst, const OpenSiteMemoDelta * delta);

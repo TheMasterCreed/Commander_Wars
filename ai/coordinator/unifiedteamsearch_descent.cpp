@@ -1198,6 +1198,11 @@ namespace Coordinator
             picked.push_back(opt);
         };
 
+        if (slot >= 0 && static_cast<std::size_t>(slot) < slotKillerOpt.size() &&
+            slotKillerOpt[static_cast<std::size_t>(slot)] != NO_UNIT)
+        {
+            addOpt(slotKillerOpt[static_cast<std::size_t>(slot)]);
+        }
         appendShortlistDirectAndStockOptions(member, slot, addOpt);
         if (currentOpt >= 0 && currentOpt < static_cast<int>(member.candidates.size()))
         {
@@ -1825,6 +1830,13 @@ namespace Coordinator
                 if (chosenOpt != currentOpt)
                 {
                     setBestTeamSlot(slot, chosenOpt);
+                    if (slot >= 0)
+                    {
+                        const auto sIdx = static_cast<std::size_t>(slot);
+                        if (slotKillerOpt.size() <= sIdx)
+                            slotKillerOpt.resize(sIdx + 1, NO_UNIT);
+                        slotKillerOpt[sIdx] = chosenOpt;
+                    }
                     sweepChanged = true;
                     consecutiveUnchanged = 0;
                 }
