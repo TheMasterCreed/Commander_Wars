@@ -62,9 +62,9 @@ bool Interpreter::reloadInterpreter(const QString runtime)
 {
     Q_ASSERT(m_pInstance->thread() == QThread::currentThread());
     CONSOLE_PRINT_MODULE("Reloading interpreter", GameConsole::eDEBUG, GameConsole::eJavaScript);
-    // Destroy tracked temporaries before resetting; lazy JsThis objects re-register on next getJsThis().
-    m_pInstance->m_jsObjects.clear();
     auto* pParent = m_pInstance->parent();
+    // Detach surviving JsThis indices synchronously because MemoryManagement::deleter defers ~Interpreter via deleteLater().
+    m_pInstance->shutdownForRelease();
     m_pInstance.reset();
     m_pInstance = MemoryManagement::create<Interpreter>(pParent);
     m_pInstance->init();
@@ -85,9 +85,8 @@ bool Interpreter::reloadInterpreter(const QString runtime)
     return success;
 }
 
-Interpreter::~Interpreter()
+void Interpreter::shutdownForRelease()
 {
-    // Release all engine-held QJSValue handles before collectGarbage() runs.
     m_argScratchPool.clear();
     m_argScratchDepth = 0;
     m_internedStrings.clear();
@@ -97,9 +96,13 @@ Interpreter::~Interpreter()
     m_globalObject = QJSValue();
     m_boundMap = nullptr;
     m_mapGlobalClean = false;
-    // Reset owned indices before clearing tracked objects so surviving JsThis instances cannot keep stale indices.
     resetOwnedObjects();
     m_jsObjects.clear();
+}
+
+Interpreter::~Interpreter()
+{
+    shutdownForRelease();
     // free memory
     collectGarbage();
 }
@@ -108,7 +111,7 @@ void Interpreter::release()
 {
     if (m_pInstance != nullptr)
     {
-        m_pInstance->m_jsObjects.clear();
+        m_pInstance->shutdownForRelease();
         m_pInstance.reset();
     }
 }
@@ -511,7 +514,7 @@ std::uint64_t Interpreter::currentScriptEpoch()
 void Interpreter::invalidateScriptEpoch()
 {
     const std::uint64_t nextEpoch = s_scriptEpoch.fetch_add(1, std::memory_order_release) + 1;
-    if (m_pInstance.get() != nullptr && QThread::currentThread() == m_pOwner)
+    if (m_pInstance.get() != nullptr && QThread::currentThread() == m_pInstance->thread())
     {
         m_pInstance->m_callbackRegistry.invalidate(nextEpoch);
         m_pInstance->m_vanillaFastPaths.invalidate(nextEpoch);
@@ -521,25 +524,25 @@ void Interpreter::invalidateScriptEpoch()
 
 JsCallbackRegistry& Interpreter::callbackRegistry()
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     return m_callbackRegistry;
 }
 
 JsVanillaFastPaths& Interpreter::vanillaFastPaths()
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     return m_vanillaFastPaths;
 }
 
 QJSValue Interpreter::tryResolveSlot(JsObjectRef& ref, const QString& objectId, JsCallbackId id)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     return m_callbackRegistry.tryResolveSlot(ref, objectId, id);
 }
 
 QJSValue Interpreter::tryResolveSlot(const QString& objectId, JsCallbackId id)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     return m_callbackRegistry.tryResolveSlot(objectId, id);
 }
 
@@ -556,7 +559,7 @@ Interpreter::ScopedArgScratchGuard::~ScopedArgScratchGuard()
 
 QJSValue Interpreter::invokeResolved(const QJSValue& func)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     const std::size_t depth = acquireArgScratch();
     ScopedArgScratchGuard guard(this, depth);
     return invokeResolvedAtDepth(func, depth);
@@ -564,7 +567,7 @@ QJSValue Interpreter::invokeResolved(const QJSValue& func)
 
 std::size_t Interpreter::acquireArgScratch()
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     const std::size_t depth = m_argScratchDepth++;
     if (depth >= m_argScratchPool.size())
     {
@@ -576,14 +579,14 @@ std::size_t Interpreter::acquireArgScratch()
 
 void Interpreter::releaseArgScratch(std::size_t depth)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     m_argScratchPool[depth].resize(0);
     --m_argScratchDepth;
 }
 
 QJSValue Interpreter::invokeResolvedAtDepth(const QJSValue& func, std::size_t depth)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     clearJsStack();
     ++m_inJsCall;
     m_mapGlobalClean = false;
@@ -602,7 +605,7 @@ QJSValue Interpreter::invokeResolvedAtDepth(const QJSValue& func, std::size_t de
 
 QJSValue Interpreter::internString(const QString& text)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     if (text.isEmpty())
     {
         return QJSValue(text);
@@ -680,7 +683,7 @@ QStringList Interpreter::toStringList(const QJSValue& value)
 
 QJSValue & Interpreter::bindMapJsThis(GameMap* pMap)
 {
-    Q_ASSERT(m_pOwner == QThread::currentThread());
+    Q_ASSERT(thread() == QThread::currentThread());
     QJSValue & jsThis = pMap->getJsThis();
     if (!m_mapGlobalClean || m_boundMap != pMap)
     {
@@ -693,7 +696,7 @@ QJSValue & Interpreter::bindMapJsThis(GameMap* pMap)
 
 void Interpreter::unbindMap(const GameMap* pMap)
 {
-    if (m_pInstance.get() != nullptr && QThread::currentThread() == m_pOwner && m_pInstance->m_boundMap == pMap)
+    if (m_pInstance.get() != nullptr && QThread::currentThread() == m_pInstance->thread() && m_pInstance->m_boundMap == pMap)
     {
         m_pInstance->m_boundMap = nullptr;
         m_pInstance->m_mapGlobalClean = false;
