@@ -1036,6 +1036,10 @@ qint32 Terrain::getBaseDefense()
         if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetDefense);
             func.isCallable())
         {
+            if (pInterpreter->vanillaFastPaths().tryGetTerrainBaseDefense(func, m_jsObjectRef, m_terrainID, defense))
+            {
+                return defense;
+            }
             QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
             if (ret.isNumber())
             {
@@ -1048,6 +1052,10 @@ qint32 Terrain::getBaseDefense()
         if (QJSValue func = pInterpreter->tryResolveSlot(m_Building->m_jsObjectRef, m_Building->getBuildingID(), JsCallbackId::GetDefense);
             func.isCallable())
         {
+            if (pInterpreter->vanillaFastPaths().tryGetBuildingBaseDefense(func, m_Building->m_jsObjectRef, m_Building->getBuildingID(), defense))
+            {
+                return defense;
+            }
             QJSValue ret = pInterpreter->invokeResolved(func, JsThis::getJsThis(m_Building.get()), GameMap::getMapJsThis(m_pMap));
             if (ret.isNumber())
             {

@@ -4,6 +4,7 @@
 #include "coreengine/audiomanager.h"
 #include "coreengine/userdata.h"
 #include "coreengine/gameconsole.h"
+#include "coreengine/virtualpaths.h"
 
 #include "resource_management/fontmanager.h"
 #include "resource_management/cospritemanager.h"
@@ -91,6 +92,7 @@ Interpreter::~Interpreter()
     m_argScratchDepth = 0;
     m_internedStrings.clear();
     m_internedStringCount = 0;
+    m_vanillaFastPaths.clearForShutdown();
     m_callbackRegistry.clearForShutdown();
     m_globalObject = QJSValue();
     m_boundMap = nullptr;
@@ -168,6 +170,7 @@ void Interpreter::init()
     m_mapGlobalClean = false;
     const std::uint64_t epoch = s_scriptEpoch.fetch_add(1, std::memory_order_release) + 1;
     m_callbackRegistry.attachEngine(this, m_globalObject, epoch);
+    m_vanillaFastPaths.attachEngine(this, &m_callbackRegistry, m_globalObject, epoch);
     Mainapp* pApp = Mainapp::getInstance();
 
     QJSValue globals = newQObject(GlobalUtils::getInstance());
@@ -254,6 +257,7 @@ bool Interpreter::openScript(const QString & script, bool setup)
         }
         else
         {
+            m_vanillaFastPaths.onScriptLoaded(script, VirtualPaths::isModPath(script));
             success = true;
         }
     }
@@ -510,6 +514,7 @@ void Interpreter::invalidateScriptEpoch()
     if (m_pInstance.get() != nullptr && QThread::currentThread() == m_pOwner)
     {
         m_pInstance->m_callbackRegistry.invalidate(nextEpoch);
+        m_pInstance->m_vanillaFastPaths.invalidate(nextEpoch);
         m_pInstance->m_mapGlobalClean = false;
     }
 }
@@ -518,6 +523,12 @@ JsCallbackRegistry& Interpreter::callbackRegistry()
 {
     Q_ASSERT(m_pOwner == QThread::currentThread());
     return m_callbackRegistry;
+}
+
+JsVanillaFastPaths& Interpreter::vanillaFastPaths()
+{
+    Q_ASSERT(m_pOwner == QThread::currentThread());
+    return m_vanillaFastPaths;
 }
 
 QJSValue Interpreter::tryResolveSlot(JsObjectRef& ref, const QString& objectId, JsCallbackId id)

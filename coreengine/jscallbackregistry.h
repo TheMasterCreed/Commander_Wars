@@ -94,6 +94,9 @@ enum class JsCallbackId : std::uint8_t
     GetIcon,
     GetName,
     UnloadIcons,
+    GetBaseIncome,
+    CalculateDamage,
+    PredictSupportDamageReduction,
 
     Count
 };
@@ -158,6 +161,7 @@ public:
 
     std::uint64_t epoch() const;
     std::uint32_t resolveObjectHandle(const QString& objectId);
+    QJSValue resolveObjectHandleValue(std::uint32_t handle);
 
     QJSValue tryResolveSlot(JsObjectRef& ref, const QString& objectId, JsCallbackId id);
     QJSValue tryResolveSlot(const QString& objectId, JsCallbackId id);
@@ -171,6 +175,7 @@ public:
     FallbackLookupResult lookupFallback(const QString& obj, const QString& func);
     static const char* methodName(JsCallbackId id);
     static std::span<const JsCallbackId> coCallbackSlots();
+    static std::uint64_t hashString(const QString& text);
 
 private:
     struct ObjectNameEntry
@@ -201,12 +206,10 @@ private:
         bool occupied{false};
     };
 
-    QJSValue resolveObjectHandleValue(std::uint32_t handle);
     QJSValue ensureSlotResolved(std::uint32_t handle, JsCallbackId id);
     bool hasCallableSlotByHandle(std::uint32_t handle, JsCallbackId id);
     void rehashObjectNames(std::size_t newCapacity);
     void rehashFallback(std::size_t newCapacity);
-    static std::uint64_t hashString(const QString& text);
     static std::uint64_t hashPair(const QString& lhs, const QString& rhs);
 
 private:

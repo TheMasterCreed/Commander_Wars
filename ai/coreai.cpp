@@ -809,6 +809,13 @@ CoreAI::FundsDamageData CoreAI::calcFundsDamage(const QRectF & damage, Unit* pAt
 QRectF CoreAI::calcUnitDamage(spGameAction & pAction, const QPoint & target) const
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
+    if (pAction.get() != nullptr &&
+        pAction->getTargetUnit() != nullptr &&
+        pInterpreter->vanillaFastPaths().isActionFireVanilla())
+    {
+        return pInterpreter->vanillaFastPaths().evalActionFireCalcBattleDamage(
+            m_pMap, pAction.get(), target.x(), target.y(), GameEnums::LuckDamageMode_Average);
+    }
     if (QJSValue func = pInterpreter->tryResolveSlot(ACTION_FIRE, JsCallbackId::CalcBattleDamage);
         func.isCallable())
     {
@@ -829,6 +836,12 @@ QRectF CoreAI::calcVirtuelUnitDamage(GameMap* pMap,
                                      bool ignoreOutOfVisionRange, bool fastInAccurate)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
+    if (pAttacker != nullptr && pInterpreter->vanillaFastPaths().isActionFireVanilla())
+    {
+        return pInterpreter->vanillaFastPaths().evalActionFireCalcBattleDamage3(
+            pMap, nullptr, pAttacker, atkPos.x(), atkPos.y(), pDefender, defPos.x(), defPos.y(),
+            luckModeAtk, luckModeDef, ignoreOutOfVisionRange, fastInAccurate);
+    }
     if (QJSValue func = pInterpreter->tryResolveSlot(ACTION_FIRE, JsCallbackId::CalcBattleDamage3);
         func.isCallable())
     {

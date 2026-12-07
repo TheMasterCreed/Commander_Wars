@@ -577,7 +577,7 @@ private:
     QVector<qint32> m_sortValues;
     std::size_t m_indexedOwnerBucket{MapEntityIndex::INVALID_ENTITY_BUCKET};
     std::int64_t m_indexedTileKey{MapEntityIndex::INVALID_ENTITY_TILE_KEY};
-    JsObjectRef m_jsObjectRef;
+    mutable JsObjectRef m_jsObjectRef;
 };
 
 Q_DECLARE_INTERFACE(Building, "Building");

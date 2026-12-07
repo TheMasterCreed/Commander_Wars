@@ -516,6 +516,11 @@ qint32 Unit::getMaxUnitRang()
     if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetMaxRang);
         func.isCallable())
     {
+        qint32 maxRang = 0;
+        if (pInterpreter->vanillaFastPaths().tryGetUnitRankingMaxRang(func, maxRang))
+        {
+            return maxRang;
+        }
         QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
         if (ret.isNumber())
         {
@@ -1131,16 +1136,19 @@ bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, q
         if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::CanUseWeapon);
             func.isCallable())
         {
-            QJSValue erg = pInterpreter->invokeResolved(func,
-                                                        getJsThis(),
-                                                        weaponIndex,
-                                                        unitX,
-                                                        unitY,
-                                                        targetX,
-                                                        targetY,
-                                                        static_cast<qint32>(rangeCheck),
-                                                        GameMap::getMapJsThis(m_pMap));
-            canUse = !erg.isBool() || erg.toBool();
+            if (!pInterpreter->vanillaFastPaths().isVanillaUnitCanUseWeapon(func))
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            weaponIndex,
+                                                            unitX,
+                                                            unitY,
+                                                            targetX,
+                                                            targetY,
+                                                            static_cast<qint32>(rangeCheck),
+                                                            GameMap::getMapJsThis(m_pMap));
+                canUse = !erg.isBool() || erg.toBool();
+            }
         }
         if (canUse)
         {
@@ -1179,6 +1187,10 @@ GameEnums::WeaponType Unit::getTypeOfWeapon1()
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetTypeOfWeapon1);
         func.isCallable())
     {
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitGetTypeOfWeapon1(func))
+        {
+            return GameEnums::WeaponType::WeaponType_Both;
+        }
         QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
         if (erg.isNumber())
         {
@@ -1194,6 +1206,10 @@ GameEnums::WeaponType Unit::getTypeOfWeapon2()
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetTypeOfWeapon2);
         func.isCallable())
     {
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitGetTypeOfWeapon2(func))
+        {
+            return GameEnums::WeaponType::WeaponType_Both;
+        }
         QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
         if (erg.isNumber())
         {
@@ -1209,6 +1225,25 @@ bool Unit::canAttackStealthedUnit(Unit* pDefender)
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::CanAttackStealthedUnit);
         func.isCallable())
     {
+        if (pDefender != nullptr && pInterpreter->vanillaFastPaths().isVanillaUnitCanAttackStealthedUnit(func))
+        {
+            if (getBaseMaxRange() == 1 || hasDirectWeapon())
+            {
+                auto toGround = [](qint32 unitType) -> qint32
+                {
+                    return (unitType == GameEnums::UnitType_Hovercraft || unitType == GameEnums::UnitType_Ground)
+                               ? static_cast<qint32>(GameEnums::UnitType_Ground)
+                               : unitType;
+                };
+                const qint32 attackerType = toGround(getUnitType());
+                const qint32 defenderType = toGround(pDefender->getUnitType());
+                if (attackerType == defenderType || defenderType != static_cast<qint32>(GameEnums::UnitType_Naval))
+                {
+                    return true;
+                }
+            }
+            return pDefender->getCloaked() && !pDefender->getHidden();
+        }
         QJSValue erg = pInterpreter->invokeResolved(func,
                                                     getJsThis(),
                                                     JsThis::getJsThis(pDefender),
@@ -1384,8 +1419,11 @@ QStringList  Unit::getTransportUnits()
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetTransportUnits);
         func.isCallable())
     {
-        QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
-        transportUnits = Interpreter::toStringList(erg);
+        if (!pInterpreter->vanillaFastPaths().tryGetUnitTransportList(func, m_jsObjectRef, m_UnitID, transportUnits))
+        {
+            QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            transportUnits = Interpreter::toStringList(erg);
+        }
     }
     QStringList extraTransportUnits;
     if (m_pOwner != nullptr)
@@ -1524,10 +1562,18 @@ qint32 Unit::getBonusOffensive(GameAction* pAction, QPoint position, Unit* pDefe
         if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetOffensiveBonus);
             func.isCallable())
         {
-            QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
-            if (erg.isNumber())
+            qint32 rankBonus = 0;
+            if (pInterpreter->vanillaFastPaths().tryGetUnitRankingOffensiveBonus(func, m_UnitRank, rankBonus))
             {
-                bonus += erg.toNumber();
+                bonus += rankBonus;
+            }
+            else
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    bonus += erg.toNumber();
+                }
             }
         }
     }
@@ -1796,10 +1842,18 @@ qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAtta
         if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetDefensiveBonus);
             func.isCallable())
         {
-            QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
-            if (erg.isNumber())
+            qint32 rankBonus = 0;
+            if (pInterpreter->vanillaFastPaths().tryGetUnitRankingDefensiveBonus(func, m_UnitRank, rankBonus))
             {
-                bonus += erg.toNumber();
+                bonus += rankBonus;
+            }
+            else
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    bonus += erg.toNumber();
+                }
             }
         }
     }
@@ -1812,6 +1866,10 @@ bool Unit::useTerrainDefense()
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::UseTerrainDefense);
         func.isCallable())
     {
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitUseTerrainDefense(func))
+        {
+            return true;
+        }
         QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
         if (erg.isBool() && erg.toBool())
         {
@@ -1827,6 +1885,10 @@ bool Unit::useTerrainHide()
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::UseTerrainHide);
         func.isCallable())
     {
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitUseTerrainHide(func))
+        {
+            return true;
+        }
         QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
         if (erg.isBool() && erg.toBool())
         {
@@ -2679,6 +2741,10 @@ qreal Unit::getUnitDamage(const QString & weaponID)
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetUnitDamage);
         func.isCallable())
     {
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitGetUnitDamage(func))
+        {
+            return -1.0;
+        }
         QJSValue ret = pInterpreter->invokeResolved(func,
                                                     pInterpreter->internString(weaponID),
                                                     getJsThis(),
@@ -2818,20 +2884,22 @@ qint32 Unit::getMovementpoints(QPoint position)
 QStringList Unit::getBaseActionList()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValue ret;
+    QStringList actionList;
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetActions);
         func.isCallable())
     {
-        ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
-    }
-    QStringList actionList;
-    if (ret.isString())
-    {
-        actionList = ret.toString().split(",");
-    }
-    else
-    {
-        actionList = Interpreter::toStringList(ret);
+        if (!pInterpreter->vanillaFastPaths().tryGetUnitActionList(func, m_jsObjectRef, m_UnitID, actionList))
+        {
+            QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            if (ret.isString())
+            {
+                actionList = ret.toString().split(",");
+            }
+            else
+            {
+                actionList = Interpreter::toStringList(ret);
+            }
+        }
     }
     return actionList;
 }

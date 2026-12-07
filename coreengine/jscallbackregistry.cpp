@@ -95,7 +95,10 @@ namespace
         "getMaxRang",
         "getIcon",
         "getName",
-        "unloadIcons"
+        "unloadIcons",
+        "getBaseIncome",
+        "calculateDamage",
+        "predictSupportDamageReduction"
     };
 
     constexpr bool stringsEqualConstexpr(const char* a, const char* b)

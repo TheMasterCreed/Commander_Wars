@@ -61,6 +61,7 @@ public:
      * Lists all files in a particular directory.
      */
     static QFileInfoList list(const QString& name, const QStringList& filters = QStringList(), bool checkMods = true);
+    static bool isModPath(const QString& filePath);
 
 private:
 

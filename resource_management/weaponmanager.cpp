@@ -16,6 +16,11 @@ float WeaponManager::getBaseDamage(const QString & weaponID, Unit* pDefender)
         if (QJSValue func = pInterpreter->tryResolveSlot(weaponID, JsCallbackId::GetBaseDamage);
             func.isCallable())
         {
+            double fastDamage = -1.0;
+            if (pInterpreter->vanillaFastPaths().tryGetWeaponBaseDamage(func, weaponID, pDefender, fastDamage))
+            {
+                return static_cast<float>(fastDamage);
+            }
             QJSValue erg = pInterpreter->invokeResolved(func, JsThis::getJsThis(pDefender));
             if (erg.isNumber())
             {

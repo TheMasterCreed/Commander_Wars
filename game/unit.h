@@ -1283,6 +1283,7 @@ private:
     JsObjectRef m_jsObjectRef;
     JsObjectRef m_movementJsObjectRef;
 private:
+    friend class JsVanillaFastPaths;
     friend class MapEntityIndex;
     friend class Terrain;
     void reassignOwner(Player* pOwner);

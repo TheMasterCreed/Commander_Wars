@@ -614,17 +614,21 @@ QString Building::getName()
 quint32 Building::getBaseIncome() const
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBaseIncome";
-    QJSValueList args({GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetBaseIncome);
+        func.isCallable())
     {
-        return ret.toUInt();
+        quint32 fastIncome = 0;
+        if (pInterpreter->vanillaFastPaths().tryGetBuildingBaseIncome(func, m_jsObjectRef, m_BuildingID, fastIncome))
+        {
+            return fastIncome;
+        }
+        QJSValue ret = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toUInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Building::getIncome()
@@ -687,20 +691,22 @@ QString Building::getMinimapIcon()
 QStringList Building::getActionList()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValue ret;
+    QStringList retList;
     if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetActions);
         func.isCallable())
     {
-        ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
-    }
-    QStringList retList;
-    if (ret.isString())
-    {
-        retList = ret.toString().split(",");
-    }
-    else
-    {
-        retList = Interpreter::toStringList(ret);
+        if (!pInterpreter->vanillaFastPaths().tryGetBuildingActionList(func, m_jsObjectRef, m_BuildingID, retList))
+        {
+            QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            if (ret.isString())
+            {
+                retList = ret.toString().split(",");
+            }
+            else
+            {
+                retList = Interpreter::toStringList(ret);
+            }
+        }
     }
     QStringList actionModifierList;
     if (m_pOwner != nullptr)
@@ -1245,6 +1251,11 @@ bool Building::isCaptureBuilding()
     if (QJSValue func = pInterpreter->tryResolveSlot(CoreAI::ACTION_CAPTURE, JsCallbackId::GetCapturableBuildings);
         func.isCallable())
     {
+        bool capturable = false;
+        if (pInterpreter->vanillaFastPaths().tryIsCaptureBuilding(func, m_BuildingID, capturable))
+        {
+            return capturable;
+        }
         QJSValue erg = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
         return Interpreter::toStringList(erg).contains(m_BuildingID);
     }
@@ -1257,6 +1268,11 @@ bool Building::isMissile()
     if (QJSValue func = pInterpreter->tryResolveSlot(CoreAI::ACTION_MISSILE, JsCallbackId::GetMissileBuildings);
         func.isCallable())
     {
+        bool missile = false;
+        if (pInterpreter->vanillaFastPaths().tryIsMissileBuilding(func, m_BuildingID, missile))
+        {
+            return missile;
+        }
         QJSValue erg = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
         return Interpreter::toStringList(erg).contains(m_BuildingID);
     }

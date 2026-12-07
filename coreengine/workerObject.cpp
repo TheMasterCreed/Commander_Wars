@@ -196,6 +196,7 @@ void WorkerObject::start()
     const QString obj = "Global";
     const QString func = "finalizeLoading";
     pInterpreter->doFunction(obj, func);
+    pInterpreter->invalidateScriptEpoch();
     if(!Settings::getInstance()->getAiSlave())
     {
         if (pApp->getSlave())
@@ -206,6 +207,7 @@ void WorkerObject::start()
                 CONSOLE_PRINT("Remote script is present and will be loaded", GameConsole::eDEBUG);
                 CONSOLE_PRINT("Remote Script=" + script, GameConsole::eDEBUG);
                 pInterpreter->evaluate(script, Settings::getInstance()->getUserPath() + "remoteInit.js");
+                pInterpreter->invalidateScriptEpoch();
             }
         }
         else if (QFile::exists(Settings::getInstance()->getUserPath() + "init.js"))

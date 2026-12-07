@@ -13,6 +13,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include "coreengine/jscallbackregistry.h"
+#include "coreengine/jsvanillafastpaths.h"
 #include "coreengine/jsthis.h"
 
 class GameMap;
@@ -75,6 +76,7 @@ public:
     static void invalidateScriptEpoch();
 
     JsCallbackRegistry& callbackRegistry();
+    JsVanillaFastPaths& vanillaFastPaths();
     QJSValue tryResolveSlot(JsObjectRef& ref, const QString& objectId, JsCallbackId id);
     QJSValue tryResolveSlot(const QString& objectId, JsCallbackId id);
     QJSValue invokeResolved(const QJSValue& func);
@@ -214,6 +216,7 @@ private:
     const GameMap* m_boundMap{nullptr};
     bool m_mapGlobalClean{false};
     JsCallbackRegistry m_callbackRegistry;
+    JsVanillaFastPaths m_vanillaFastPaths;
     std::deque<QJSValueList> m_argScratchPool;
     std::size_t m_argScratchDepth{0};
     std::vector<InternedStringEntry> m_internedStrings;
