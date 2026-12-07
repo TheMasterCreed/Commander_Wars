@@ -2164,7 +2164,7 @@ std::optional<qint32> Unit::readDawnFuelUpkeep(QPoint position, bool hidden)
     const auto restoreHidden = qScopeGuard([&] { m_dawnFuelHiddenOverride = previousHiddenOverride; });
     m_dawnFuelHiddenOverride = hidden;
     auto * interpreter = Interpreter::getInstance();
-    const QJSValueList arguments{m_jsThis, interpreter->toScriptValue(position), hidden, GameMap::getMapJsThis(m_pMap)};
+    const QJSValueList arguments{getJsThis(), interpreter->toScriptValue(position), hidden, GameMap::getMapJsThis(m_pMap)};
     const auto value = interpreter->doFunction(m_UnitID, QStringLiteral("getDawnFuelUpkeep"), arguments);
     if (!value.isNumber())
         return std::nullopt;

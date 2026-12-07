@@ -1543,7 +1543,7 @@ void SimpleProductionSystem::openCounterpointTurnStream()
     auto *map = m_owner->getMap();
     const QScopedValueRollback reserving(m_reservingTurnSeed, true);
     const auto seed = Interpreter::getInstance()->doFunction(QStringLiteral("COORDINATED_COUNTERPOINT_OPENING"), QStringLiteral("newTurnSeed"),
-        {m_jsThis, JsThis::getJsThis(m_owner), GameMap::getMapJsThis(map)});
+        {getJsThis(), JsThis::getJsThis(m_owner), GameMap::getMapJsThis(map)});
     if (seed.isNumber())
     {
         // Counterpoint cannot serialize an unprepared queue until its dynamic baseline

@@ -949,7 +949,7 @@ void CO::consumeCaptureBonus(Unit* pUnit, QPoint position)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "consumeCaptureBonus";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        position.x(),
                        position.y(),

@@ -806,7 +806,7 @@ QVector<qint32> Building::getRepairTypes()
 
 std::optional<qint32> Building::quoteDawnBaseRepairSteps()
 {
-    const QJSValueList arguments{m_jsThis, GameMap::getMapJsThis(m_pMap)};
+    const QJSValueList arguments{getJsThis(), GameMap::getMapJsThis(m_pMap)};
     const auto quote = Interpreter::getInstance()->doFunction(m_BuildingID, QStringLiteral("quoteDawnBaseRepairSteps"), arguments);
     if (!quote.isNumber())
         return std::nullopt;
@@ -818,7 +818,7 @@ std::optional<qint32> Building::quoteDawnBaseRepairSteps()
 
 std::optional<double> Building::quoteOwnDawnFuelShare()
 {
-    const QJSValueList arguments{m_jsThis, GameMap::getMapJsThis(m_pMap)};
+    const QJSValueList arguments{getJsThis(), GameMap::getMapJsThis(m_pMap)};
     const auto quote = Interpreter::getInstance()->doFunction(m_BuildingID, QStringLiteral("quoteOwnDawnFuelShare"), arguments);
     if (!quote.isNumber())
         return std::nullopt;
