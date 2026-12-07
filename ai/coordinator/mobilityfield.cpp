@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cassert>
 #include <cstdlib>
 #include <limits>
 #include <queue>
@@ -12,7 +13,35 @@ namespace Coordinator
     namespace
     {
         constexpr std::size_t GRID_WORD_BITS = std::numeric_limits<std::uint64_t>::digits;
+        constexpr std::size_t GRID_WORD_LAST_BIT = GRID_WORD_BITS - 1;
         constexpr std::uint8_t ALL_ENTRY_BITS = (std::uint8_t{1} << ENTRY_DIRECTION_COUNT) - 1;
+
+        std::uint64_t rowTailMask(std::size_t width)
+        {
+            const auto tailBits = width % GRID_WORD_BITS;
+            return tailBits == 0 ? std::numeric_limits<std::uint64_t>::max() : (std::uint64_t{1} << tailBits) - 1;
+        }
+
+        void markLinearBit(std::vector<std::uint64_t> & mask, std::size_t cell)
+        {
+            mask[cell / GRID_WORD_BITS] |= (std::uint64_t{1} << (cell % GRID_WORD_BITS));
+        }
+
+        void markVisitedTileAndNeighbors(std::vector<std::uint64_t> & mask,
+                                         std::int32_t x, std::int32_t y, std::int32_t w, std::int32_t h)
+        {
+            const auto uw = static_cast<std::size_t>(w);
+            const auto cell = static_cast<std::size_t>(y) * uw + static_cast<std::size_t>(x);
+            markLinearBit(mask, cell);
+            if (x > 0)
+                markLinearBit(mask, cell - 1);
+            if (x + 1 < w)
+                markLinearBit(mask, cell + 1);
+            if (y > 0)
+                markLinearBit(mask, cell - uw);
+            if (y + 1 < h)
+                markLinearBit(mask, cell + uw);
+        }
 
         struct GridBitFrontier
         {
@@ -182,6 +211,170 @@ namespace Coordinator
         };
 
         template<bool Reverse>
+        void expandBitboardWord(const MobilityCostGrid & grid,
+                                std::size_t word,
+                                std::uint64_t settled,
+                                std::size_t rowWords,
+                                std::size_t totalWords,
+                                std::uint64_t tailMask,
+                                std::int32_t maxCost,
+                                std::int32_t remainingCap,
+                                std::size_t curBucket,
+                                std::size_t numBuckets,
+                                std::span<const std::uint64_t> seen,
+                                std::span<const std::uint64_t> blocked,
+                                std::vector<GridBitFrontier> & buckets,
+                                std::uint64_t & activeBucketsMask)
+        {
+            const std::size_t col = word % rowWords;
+            const std::uint64_t sameTail = (col + 1 == rowWords) ? tailMask : std::numeric_limits<std::uint64_t>::max();
+            const std::int32_t limitC = std::min(maxCost, remainingCap);
+            const auto pushTo = [&](std::size_t dstWord, std::uint64_t bits, std::int32_t cost) {
+                if (bits == 0)
+                    return;
+                bits &= ~seen[dstWord];
+                if (!blocked.empty())
+                    bits &= ~blocked[dstWord];
+                if (bits == 0)
+                    return;
+                std::size_t nb = curBucket + static_cast<std::size_t>(cost);
+                if (nb >= numBuckets)
+                    nb -= numBuckets;
+                buckets[nb].add(dstWord, bits);
+                activeBucketsMask |= (std::uint64_t{1} << nb);
+            };
+            if constexpr (!Reverse)
+            {
+                const std::uint64_t eastSame = (settled << 1) & sameTail;
+                const std::uint64_t eastNext = (col + 1 < rowWords) ? (settled >> GRID_WORD_LAST_BIT) : 0;
+                const std::uint64_t westSame = settled >> 1;
+                const std::uint64_t westPrev = (col > 0) ? (settled << GRID_WORD_LAST_BIT) : 0;
+                for (std::int32_t c = 1; c <= limitC; ++c)
+                {
+                    const auto eastM = grid.dirCostWords(EntryDirection::East, c);
+                    pushTo(word, eastSame & eastM[word], c);
+                    if (eastNext != 0)
+                        pushTo(word + 1, eastNext & eastM[word + 1], c);
+                    const auto westM = grid.dirCostWords(EntryDirection::West, c);
+                    pushTo(word, westSame & westM[word], c);
+                    if (westPrev != 0)
+                        pushTo(word - 1, westPrev & westM[word - 1], c);
+                    if (word + rowWords < totalWords)
+                    {
+                        const auto southM = grid.dirCostWords(EntryDirection::South, c);
+                        pushTo(word + rowWords, settled & southM[word + rowWords], c);
+                    }
+                    if (word >= rowWords)
+                    {
+                        const auto northM = grid.dirCostWords(EntryDirection::North, c);
+                        pushTo(word - rowWords, settled & northM[word - rowWords], c);
+                    }
+                }
+            }
+            else
+            {
+                for (std::int32_t c = 1; c <= limitC; ++c)
+                {
+                    if (const std::uint64_t mW = settled & grid.dirCostWords(EntryDirection::West, c)[word]; mW != 0)
+                    {
+                        pushTo(word, (mW << 1) & sameTail, c);
+                        if (col + 1 < rowWords)
+                            pushTo(word + 1, mW >> GRID_WORD_LAST_BIT, c);
+                    }
+                    if (const std::uint64_t mE = settled & grid.dirCostWords(EntryDirection::East, c)[word]; mE != 0)
+                    {
+                        pushTo(word, mE >> 1, c);
+                        if (col > 0)
+                            pushTo(word - 1, mE << GRID_WORD_LAST_BIT, c);
+                    }
+                    if (word >= rowWords)
+                    {
+                        const std::uint64_t mS = settled & grid.dirCostWords(EntryDirection::South, c)[word];
+                        pushTo(word - rowWords, mS, c);
+                    }
+                    if (word + rowWords < totalWords)
+                    {
+                        const std::uint64_t mN = settled & grid.dirCostWords(EntryDirection::North, c)[word];
+                        pushTo(word + rowWords, mN, c);
+                    }
+                }
+            }
+        }
+
+        template<bool Reverse>
+        void runBitboardDialGrid(const MobilityCostGrid & grid,
+                                 std::vector<std::int32_t> & dist,
+                                 std::span<const std::int32_t> seedIndices,
+                                 std::int32_t maxDistance)
+        {
+            const auto width = static_cast<std::size_t>(grid.width());
+            const auto rowWords = grid.rowWordCount();
+            const auto totalWords = grid.openTileWords().size();
+            const auto tailMask = rowTailMask(width);
+            const std::int32_t maxCost = grid.maxEdgeCost();
+            const std::size_t numBuckets = static_cast<std::size_t>(maxCost) + 1;
+            const bool bounded = maxDistance != UNBOUNDED_DISTANCE;
+
+            std::vector<std::uint64_t> seen(totalWords, 0);
+            std::vector<GridBitFrontier> buckets;
+            buckets.reserve(numBuckets);
+            for (std::size_t b = 0; b < numBuckets; ++b)
+                buckets.emplace_back(totalWords);
+
+            std::uint64_t activeBucketsMask = 0;
+            for (const std::int32_t cell : seedIndices)
+            {
+                const auto index = static_cast<std::size_t>(cell);
+                const auto x = index % width;
+                const auto word = (index / width) * rowWords + x / GRID_WORD_BITS;
+                const auto bit = std::uint64_t{1} << (x % GRID_WORD_BITS);
+                buckets[0].add(word, bit);
+                activeBucketsMask |= 1;
+            }
+
+            std::int32_t curDist = 0;
+            std::size_t curBucket = 0;
+            const std::span<const std::uint64_t> emptyBlocked;
+            while (activeBucketsMask != 0)
+            {
+                while ((activeBucketsMask & (std::uint64_t{1} << curBucket)) == 0)
+                {
+                    ++curDist;
+                    if (++curBucket == numBuckets)
+                        curBucket = 0;
+                }
+                if (bounded && curDist > maxDistance)
+                    break;
+                auto & bucket = buckets[curBucket];
+                activeBucketsMask &= ~(std::uint64_t{1} << curBucket);
+                const std::int32_t remCap = bounded ? (maxDistance - curDist) : maxCost;
+                for (const std::size_t word : bucket.activeWords)
+                {
+                    const std::uint64_t settled = bucket.words[word] & ~seen[word];
+                    if (settled == 0)
+                        continue;
+                    seen[word] |= settled;
+                    const std::size_t col = word % rowWords;
+                    const std::size_t cellBase = (word / rowWords) * width + col * GRID_WORD_BITS;
+                    std::uint64_t bits = settled;
+                    while (bits != 0)
+                    {
+                        const auto offset = static_cast<std::size_t>(std::countr_zero(bits));
+                        dist[cellBase + offset] = curDist;
+                        bits &= bits - 1;
+                    }
+                    if (remCap >= 1)
+                    {
+                        expandBitboardWord<Reverse>(
+                            grid, word, settled, rowWords, totalWords, tailMask, maxCost, remCap,
+                            curBucket, numBuckets, seen, emptyBlocked, buckets, activeBucketsMask);
+                    }
+                }
+                bucket.clear();
+            }
+        }
+
+        template<bool Reverse>
         void runGridDijkstra(const MobilityCostGrid & grid,
                              std::vector<std::int32_t> & dist,
                              std::span<const std::int32_t> seedIndices)
@@ -193,6 +386,12 @@ namespace Coordinator
                 static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max() - 1) / uniformCost) + 1)
             {
                 runUniformGridDistances<Reverse>(grid, uniformCost, dist, seedIndices);
+                return;
+            }
+            if (!grid.hasZeroCost() && grid.maxEdgeCost() >= 1 && grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST &&
+                grid.bitboardMaxCost() >= grid.maxEdgeCost())
+            {
+                runBitboardDialGrid<Reverse>(grid, dist, seedIndices, UNBOUNDED_DISTANCE);
                 return;
             }
             if (grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST)
@@ -342,10 +541,42 @@ namespace Coordinator
             m_entryCostSum += cost;
             m_entryCostSquareSum += cost * cost;
         }
+        const auto col = static_cast<std::size_t>(x);
+        const auto row = static_cast<std::size_t>(y);
+        const std::size_t wordIdx = row * m_rowWordCount + col / GRID_WORD_BITS;
+        const std::uint64_t bit = std::uint64_t{1} << (col % GRID_WORD_BITS);
+        const std::size_t wordCount = m_openTileWords.size();
+        const auto dirIdx = static_cast<std::size_t>(direction);
+        if (slot >= 1 && slot <= m_bitboardMaxCost)
+        {
+            const std::size_t oldPlane = (dirIdx * static_cast<std::size_t>(m_bitboardMaxCost) +
+                                          static_cast<std::size_t>(slot - 1)) * wordCount;
+            m_dirCostWords[oldPlane + wordIdx] &= ~bit;
+        }
+        if (value >= 1 && value <= DIAL_MAX_EDGE_COST && wordCount > 0)
+        {
+            if (value > m_bitboardMaxCost)
+            {
+                const auto oldMax = static_cast<std::size_t>(m_bitboardMaxCost);
+                const auto newMax = static_cast<std::size_t>(value);
+                std::vector<std::uint64_t> grown(static_cast<std::size_t>(ENTRY_DIRECTION_COUNT) * newMax * wordCount, 0);
+                for (std::size_t d = 0; d < static_cast<std::size_t>(ENTRY_DIRECTION_COUNT); ++d)
+                {
+                    if (oldMax > 0)
+                    {
+                        std::copy_n(m_dirCostWords.data() + d * oldMax * wordCount, oldMax * wordCount,
+                                    grown.data() + d * newMax * wordCount);
+                    }
+                }
+                m_dirCostWords = std::move(grown);
+                m_bitboardMaxCost = value;
+            }
+            const std::size_t newPlane = (dirIdx * static_cast<std::size_t>(m_bitboardMaxCost) +
+                                          static_cast<std::size_t>(value - 1)) * wordCount;
+            m_dirCostWords[newPlane + wordIdx] |= bit;
+        }
         if ((slot >= 0) != (value >= 0))
         {
-            const auto col = static_cast<std::size_t>(x);
-            const auto row = static_cast<std::size_t>(y);
             auto & directions = m_enterableDirections[row * static_cast<std::size_t>(m_width) + col];
             const bool wasDirectional = directions != 0 && directions != ALL_ENTRY_BITS;
             directions ^= static_cast<std::uint8_t>(std::uint8_t{1} << static_cast<int>(direction));
@@ -354,8 +585,7 @@ namespace Coordinator
                 --m_directionalTiles;
             if (isDirectional)
                 ++m_directionalTiles;
-            auto & word = m_openTileWords[row * m_rowWordCount + col / GRID_WORD_BITS];
-            const auto bit = std::uint64_t{1} << (col % GRID_WORD_BITS);
+            auto & word = m_openTileWords[wordIdx];
             if (directions == 0)
                 word &= ~bit;
             else
@@ -363,6 +593,14 @@ namespace Coordinator
         }
         slot = value;
         m_maxCost = std::max(m_maxCost, value);
+    }
+
+    std::span<const std::uint64_t> MobilityCostGrid::dirCostWords(EntryDirection direction, std::int32_t cost) const
+    {
+        const std::size_t wordCount = m_openTileWords.size();
+        const std::size_t plane = (static_cast<std::size_t>(direction) * static_cast<std::size_t>(m_bitboardMaxCost) +
+                                   static_cast<std::size_t>(cost - 1)) * wordCount;
+        return std::span<const std::uint64_t>(m_dirCostWords.data() + plane, wordCount);
     }
 
     std::int32_t MobilityCostGrid::uniformStepCost() const
@@ -505,6 +743,32 @@ namespace Coordinator
                 {
                     field.m_distances[field.index(source.x, source.y)] = 0;
                 }
+            }
+            return field;
+        }
+        if (!grid.hasZeroCost() && grid.maxEdgeCost() >= 1 && grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST &&
+            grid.bitboardMaxCost() >= grid.maxEdgeCost())
+        {
+            const std::int32_t w = grid.width();
+            std::vector<std::int32_t> seeds;
+            seeds.reserve(sources.size());
+            for (const TilePoint & source : sources)
+            {
+                if (!grid.onGrid(source.x, source.y))
+                    continue;
+                const std::int32_t srcIdx = source.y * w + source.x;
+                if (field.m_distances[static_cast<std::size_t>(srcIdx)] != 0)
+                {
+                    field.m_distances[static_cast<std::size_t>(srcIdx)] = 0;
+                    seeds.push_back(srcIdx);
+                }
+            }
+            if (!seeds.empty())
+            {
+                if (expansion == FieldExpansion::FromSources)
+                    runBitboardDialGrid<false>(grid, field.m_distances, seeds, maxDistance);
+                else
+                    runBitboardDialGrid<true>(grid, field.m_distances, seeds, maxDistance);
             }
             return field;
         }
@@ -701,6 +965,7 @@ namespace Coordinator
         if (limits.visitedMask != nullptr)
             limits.visitedMask->assign((m_states.size() + VISITED_WORD_BITS - 1) / VISITED_WORD_BITS, 0);
         ++m_generation;
+        m_routeCostTracked = true;
         m_heap.clear();
         m_origin = origin;
         if (!grid.onGrid(origin.x, origin.y))
@@ -725,7 +990,7 @@ namespace Coordinator
         }
         freshState(index(origin.x, origin.y)).label = ActivationLabel{0, 0, 0};
         if (!limits.occupiedStops.empty() || !limits.transitOnlyOpponents.empty())
-            return buildWithOccupiedStops(grid, movementPoints, activationLimit, unsettledReadTiles, limits);
+            return buildWithOccupiedStops(grid, movementPoints, activationLimit, unsettledReadTiles, readTiles, limits);
         if (movementPoints > 0 && movementPoints <= ACTIVATION_DIAL_MAX_MP)
         {
             const std::int32_t stride = movementPoints + 1;
@@ -883,10 +1148,277 @@ namespace Coordinator
         return true;
     }
 
+    void ActivationField::expandOccupiedStopsWave(const MobilityCostGrid & grid, std::size_t word, std::uint64_t wave,
+                                                  std::int32_t spent, std::int32_t movementPoints, std::int32_t maxCost,
+                                                  std::size_t rowWords, std::size_t totalWords, std::uint64_t tailMask)
+    {
+        const std::int32_t remCap = std::min(maxCost, movementPoints - spent);
+        if (remCap < 1)
+            return;
+        const std::size_t col = word % rowWords;
+        const std::uint64_t sameTail = (col + 1 == rowWords) ? tailMask : std::numeric_limits<std::uint64_t>::max();
+        const std::uint64_t eastSame = (wave << 1) & sameTail;
+        const std::uint64_t eastNext = (col + 1 < rowWords) ? (wave >> GRID_WORD_LAST_BIT) : 0;
+        const std::uint64_t westSame = wave >> 1;
+        const std::uint64_t westPrev = (col > 0) ? (wave << GRID_WORD_LAST_BIT) : 0;
+        const auto push = [&](std::size_t dstW, std::uint64_t bits, std::int32_t c) {
+            bits &= ~(m_bbBlocked[dstW] | m_bbTurnSeen[dstW]);
+            if (bits == 0)
+                return;
+            auto & dst = m_bbDialBuckets[static_cast<std::size_t>(spent + c)];
+            if (dst.words[dstW] == 0)
+                dst.activeWords.push_back(dstW);
+            dst.words[dstW] |= bits;
+        };
+        for (std::int32_t c = 1; c <= remCap; ++c)
+        {
+            const auto eastM = grid.dirCostWords(EntryDirection::East, c);
+            push(word, eastSame & eastM[word], c);
+            if (eastNext != 0)
+                push(word + 1, eastNext & eastM[word + 1], c);
+            const auto westM = grid.dirCostWords(EntryDirection::West, c);
+            push(word, westSame & westM[word], c);
+            if (westPrev != 0)
+                push(word - 1, westPrev & westM[word - 1], c);
+            if (word + rowWords < totalWords)
+            {
+                const auto southM = grid.dirCostWords(EntryDirection::South, c);
+                push(word + rowWords, wave & southM[word + rowWords], c);
+            }
+            if (word >= rowWords)
+            {
+                const auto northM = grid.dirCostWords(EntryDirection::North, c);
+                push(word - rowWords, wave & northM[word - rowWords], c);
+            }
+        }
+    }
+
+    bool ActivationField::buildWithOccupiedStopsBitboard(const MobilityCostGrid & grid, std::int32_t movementPoints,
+                                                         std::int32_t activationLimit, std::int32_t unsettledReadTiles,
+                                                         std::span<const TilePoint> readTiles, const Limits & limits)
+    {
+        const auto w = grid.width();
+        const auto h = grid.height();
+        const auto uw = static_cast<std::size_t>(w);
+        const auto rowWords = grid.rowWordCount();
+        const auto totalWords = grid.openTileWords().size();
+        const auto tailMask = rowTailMask(uw);
+        const std::int32_t maxCost = std::min(grid.maxEdgeCost(), movementPoints);
+        const auto bucketCount = static_cast<std::size_t>(movementPoints) + 1;
+
+        m_bbBlocked.assign(totalWords, 0);
+        m_bbOccupied.assign(totalWords, 0);
+        m_bbUnread.assign(totalWords, 0);
+        m_bbEverSettled.assign(totalWords, 0);
+        m_bbTurnSeen.assign(totalWords, 0);
+        auto clearBuf = [&](BitFrontierBuf & buf) {
+            if (buf.words.size() != totalWords)
+                buf.words.assign(totalWords, 0);
+            else
+            {
+                for (const std::size_t idx : buf.activeWords)
+                    buf.words[idx] = 0;
+            }
+            buf.activeWords.clear();
+        };
+        auto addBuf = [](BitFrontierBuf & buf, std::size_t word, std::uint64_t bits) {
+            if (bits == 0)
+                return;
+            if (buf.words[word] == 0)
+                buf.activeWords.push_back(word);
+            buf.words[word] |= bits;
+        };
+        clearBuf(m_bbFrontier);
+        clearBuf(m_bbNextFrontier);
+        if (m_bbDialBuckets.size() < bucketCount)
+            m_bbDialBuckets.resize(bucketCount);
+        for (std::size_t b = 0; b < bucketCount; ++b)
+            clearBuf(m_bbDialBuckets[b]);
+
+        const auto setGridBit = [&](std::vector<std::uint64_t> & mask, std::int32_t x, std::int32_t y) {
+            const std::size_t word = static_cast<std::size_t>(y) * rowWords + static_cast<std::size_t>(x) / GRID_WORD_BITS;
+            mask[word] |= (std::uint64_t{1} << (static_cast<std::size_t>(x) % GRID_WORD_BITS));
+        };
+        std::int32_t packX0 = 0;
+        std::int32_t packX1 = w - 1;
+        std::int32_t packY0 = 0;
+        std::int32_t packY1 = h - 1;
+        if (activationLimit > 0)
+        {
+            const std::int64_t maxReach = static_cast<std::int64_t>(movementPoints) *
+                static_cast<std::int64_t>(activationLimit);
+            packX0 = static_cast<std::int32_t>(std::max<std::int64_t>(0, static_cast<std::int64_t>(m_origin.x) - maxReach));
+            packX1 = static_cast<std::int32_t>(std::min<std::int64_t>(w - 1, static_cast<std::int64_t>(m_origin.x) + maxReach));
+            packY0 = static_cast<std::int32_t>(std::max<std::int64_t>(0, static_cast<std::int64_t>(m_origin.y) - maxReach));
+            packY1 = static_cast<std::int32_t>(std::min<std::int64_t>(h - 1, static_cast<std::int64_t>(m_origin.y) + maxReach));
+        }
+        for (std::int32_t y = packY0; y <= packY1; ++y)
+        {
+            const std::size_t rowOff = static_cast<std::size_t>(y) * uw;
+            const std::size_t wordRow = static_cast<std::size_t>(y) * rowWords;
+            for (std::int32_t x = packX0; x <= packX1; ++x)
+            {
+                const std::size_t cell = rowOff + static_cast<std::size_t>(x);
+                const std::size_t word = wordRow + static_cast<std::size_t>(x) / GRID_WORD_BITS;
+                const std::uint64_t bit = std::uint64_t{1} << (static_cast<std::size_t>(x) % GRID_WORD_BITS);
+                if (cell < limits.occupancy.size() && limits.occupancy[cell] == limits.generation)
+                    m_bbBlocked[word] |= bit;
+                const bool occAlly = cell < limits.occupiedStops.size() &&
+                    limits.occupiedStops[cell] == limits.stopGeneration &&
+                    (x != limits.moverSnapshotTile.x || y != limits.moverSnapshotTile.y);
+                const bool occOpp = cell < limits.transitOnlyOpponents.size() &&
+                    limits.transitOnlyOpponents[cell] == limits.generation;
+                if (occAlly || occOpp)
+                    m_bbOccupied[word] |= bit;
+            }
+        }
+        m_routeCostTracked = (activationLimit == 1);
+        auto & origin = freshState(index(m_origin.x, m_origin.y));
+        if (origin.read)
+            --unsettledReadTiles;
+        origin.settled = true;
+        setGridBit(m_bbEverSettled, m_origin.x, m_origin.y);
+        for (const TilePoint tile : readTiles)
+        {
+            if (grid.onGrid(tile.x, tile.y) && !(tile.x == m_origin.x && tile.y == m_origin.y))
+                setGridBit(m_bbUnread, tile.x, tile.y);
+        }
+        const std::size_t originWord = static_cast<std::size_t>(m_origin.y) * rowWords +
+            static_cast<std::size_t>(m_origin.x) / GRID_WORD_BITS;
+        addBuf(m_bbFrontier, originWord, std::uint64_t{1} << (static_cast<std::size_t>(m_origin.x) % GRID_WORD_BITS));
+
+        for (std::int32_t turn = 1; !beyondActivationLimit(turn, activationLimit) &&
+             unsettledReadTiles > 0 && !m_bbFrontier.activeWords.empty(); ++turn)
+        {
+            std::ranges::fill(m_bbTurnSeen, 0);
+            clearBuf(m_bbNextFrontier);
+            for (std::size_t b = 0; b < bucketCount; ++b)
+                clearBuf(m_bbDialBuckets[b]);
+            for (const std::size_t word : m_bbFrontier.activeWords)
+                addBuf(m_bbDialBuckets[0], word, m_bbFrontier.words[word]);
+
+            for (std::int32_t spent = 0; spent <= movementPoints && unsettledReadTiles > 0; ++spent)
+            {
+                auto & bucket = m_bbDialBuckets[static_cast<std::size_t>(spent)];
+                if (bucket.activeWords.empty())
+                    continue;
+                std::int64_t wavePop = 0;
+                std::int32_t readHits = 0;
+                for (const std::size_t word : bucket.activeWords)
+                {
+                    const std::uint64_t wave = bucket.words[word] & ~m_bbTurnSeen[word];
+                    if (wave == 0)
+                        continue;
+                    wavePop += std::popcount(wave);
+                    readHits += std::popcount(wave & ~m_bbOccupied[word] & ~m_bbEverSettled[word] & m_bbUnread[word]);
+                }
+                const bool fastWordPath = (limits.workLeft == nullptr || *limits.workLeft >= wavePop) &&
+                    readHits < unsettledReadTiles;
+                if (fastWordPath)
+                {
+                    if (limits.workLeft != nullptr)
+                        *limits.workLeft -= wavePop;
+                    for (const std::size_t word : bucket.activeWords)
+                    {
+                        const std::uint64_t wave = bucket.words[word] & ~m_bbTurnSeen[word];
+                        if (wave == 0)
+                            continue;
+                        m_bbTurnSeen[word] |= wave;
+                        const auto y = static_cast<std::int32_t>(word / rowWords);
+                        const auto xBase = static_cast<std::int32_t>((word % rowWords) * GRID_WORD_BITS);
+                        if (limits.visitedMask != nullptr)
+                        {
+                            std::uint64_t vBits = wave;
+                            while (vBits != 0)
+                            {
+                                const auto bitIdx = static_cast<std::int32_t>(std::countr_zero(vBits));
+                                markVisitedTileAndNeighbors(*limits.visitedMask, xBase + bitIdx, y, w, h);
+                                vBits &= vBits - 1;
+                            }
+                        }
+                        const std::uint64_t newEndpoints = wave & ~m_bbOccupied[word] & ~m_bbEverSettled[word];
+                        if (newEndpoints != 0)
+                        {
+                            m_bbEverSettled[word] |= newEndpoints;
+                            addBuf(m_bbNextFrontier, word, newEndpoints);
+                            const std::uint64_t newReads = newEndpoints & m_bbUnread[word];
+                            if (newReads != 0)
+                            {
+                                m_bbUnread[word] &= ~newReads;
+                                unsettledReadTiles -= std::popcount(newReads);
+                            }
+                            const std::int32_t rCost = (turn == 1) ? spent : UNREACHABLE;
+                            std::uint64_t epBits = newEndpoints;
+                            while (epBits != 0)
+                            {
+                                const auto bitIdx = static_cast<std::int32_t>(std::countr_zero(epBits));
+                                TileState & st = freshState(index(xBase + bitIdx, y));
+                                st.label = {turn - 1, spent, rCost};
+                                st.settled = true;
+                                epBits &= epBits - 1;
+                            }
+                        }
+                        expandOccupiedStopsWave(grid, word, wave, spent, movementPoints, maxCost, rowWords, totalWords, tailMask);
+                    }
+                }
+                else
+                {
+                    for (const std::size_t word : bucket.activeWords)
+                    {
+                        std::uint64_t wave = bucket.words[word] & ~m_bbTurnSeen[word];
+                        const auto y = static_cast<std::int32_t>(word / rowWords);
+                        const auto xBase = static_cast<std::int32_t>((word % rowWords) * GRID_WORD_BITS);
+                        while (wave != 0 && unsettledReadTiles > 0)
+                        {
+                            const auto bitIdx = static_cast<std::int32_t>(std::countr_zero(wave));
+                            const std::uint64_t bit = std::uint64_t{1} << bitIdx;
+                            wave &= wave - 1;
+                            if (limits.workLeft != nullptr)
+                            {
+                                if (*limits.workLeft <= 0)
+                                    return false;
+                                --*limits.workLeft;
+                            }
+                            m_bbTurnSeen[word] |= bit;
+                            if (limits.visitedMask != nullptr)
+                                markVisitedTileAndNeighbors(*limits.visitedMask, xBase + bitIdx, y, w, h);
+                            if ((bit & ~m_bbOccupied[word] & ~m_bbEverSettled[word]) != 0)
+                            {
+                                m_bbEverSettled[word] |= bit;
+                                addBuf(m_bbNextFrontier, word, bit);
+                                TileState & st = freshState(index(xBase + bitIdx, y));
+                                st.label = {turn - 1, spent, (turn == 1) ? spent : UNREACHABLE};
+                                st.settled = true;
+                                if ((bit & m_bbUnread[word]) != 0)
+                                {
+                                    m_bbUnread[word] &= ~bit;
+                                    if (--unsettledReadTiles == 0)
+                                        break;
+                                }
+                            }
+                            expandOccupiedStopsWave(grid, word, bit, spent, movementPoints, maxCost, rowWords, totalWords, tailMask);
+                        }
+                        if (unsettledReadTiles == 0)
+                            break;
+                    }
+                }
+            }
+            std::swap(m_bbFrontier, m_bbNextFrontier);
+        }
+        return true;
+    }
+
     bool ActivationField::buildWithOccupiedStops(const MobilityCostGrid & grid, std::int32_t movementPoints,
                                                   std::int32_t activationLimit, std::int32_t unsettledReadTiles,
-                                                  const Limits & limits)
+                                                  std::span<const TilePoint> readTiles, const Limits & limits)
     {
+        if ((!limits.trackRouteCost || activationLimit == 1) && !grid.hasZeroCost() &&
+            movementPoints > 0 && movementPoints <= ACTIVATION_DIAL_MAX_MP &&
+            grid.maxEdgeCost() >= 1 && grid.maxEdgeCost() <= DIAL_MAX_EDGE_COST &&
+            grid.bitboardMaxCost() >= grid.maxEdgeCost())
+        {
+            return buildWithOccupiedStopsBitboard(grid, movementPoints, activationLimit, unsettledReadTiles, readTiles, limits);
+        }
         constexpr std::size_t VISITED_WORD_SHIFT = 6;
         constexpr std::size_t VISITED_WORD_MASK = 63;
         const auto markVisited = [&](std::size_t cell) {
@@ -999,6 +1531,7 @@ namespace Coordinator
 
     std::int32_t ActivationField::routeCost(std::int32_t x, std::int32_t y) const
     {
+        assert(m_routeCostTracked);
         const ActivationLabel* pLabel = reachedLabel(x, y, UNBOUNDED_ACTIVATIONS);
         return pLabel == nullptr ? UNREACHABLE : pLabel->cost;
     }

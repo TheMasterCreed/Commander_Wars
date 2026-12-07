@@ -1218,7 +1218,7 @@ namespace Coordinator
                     std::vector<std::uint64_t> visitedMask;
                     const ActivationField::Limits limits{occupancy, occGen, &self.m_work,
                         alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents,
-                        recordMask ? &visitedMask : nullptr};
+                        recordMask ? &visitedMask : nullptr, false};
                     ActivationField localField;
                     auto & travel = self.m_fast ? self.m_fast->strategicTravel : localField;
                     const auto workBefore = self.m_work;
@@ -4191,7 +4191,7 @@ namespace Coordinator
                     {
                         const double baseDamage = maxWeaponBaseDamage(ed.ki, fc.ki, ed.minR);
                         if (baseDamage <= 0.0 ||
-                            unitAttackRingTurnSteppedTurns(ed.ki, ed.pos, ep.tile, ed.moveBudget, ed.minR, ed.maxR) > 1)
+                            !unitThreatensInOneTurn(ed.ki, ed.pos, ep.tile, ed.moveBudget, ed.minR, ed.maxR))
                             continue;
                         const TerrainDefenseRule defense = m_local.defense
                             ? m_local.defense(fc.ki, ep.tile) : TerrainDefenseRule{};

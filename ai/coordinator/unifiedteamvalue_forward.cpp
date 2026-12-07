@@ -585,16 +585,9 @@ namespace Coordinator
             int horizon,
             const FwdUnitEntry & u,
             TilePoint firePos,
-            std::vector<std::int32_t> & safeEndMemo)
+            std::vector<std::pair<std::int32_t, double>> & threats)
         {
-            const std::size_t fCell = (firePos.x >= 0 && firePos.x < self.m_local.width &&
-                                       firePos.y >= 0 && firePos.y < self.m_local.height)
-                ? static_cast<std::size_t>(firePos.y) * static_cast<std::size_t>(self.m_local.width) +
-                      static_cast<std::size_t>(firePos.x)
-                : self.m_cellCount;
-            if (fCell < safeEndMemo.size() && safeEndMemo[fCell] >= 0)
-                return safeEndMemo[fCell];
-            std::vector<std::pair<std::int32_t, double>> threats;
+            threats.clear();
             const TerrainDefenseRule uDef = self.m_local.defense ? self.m_local.defense(u.ki, firePos) : TerrainDefenseRule{};
             for (const auto & d : defenders)
             {
@@ -606,16 +599,23 @@ namespace Coordinator
                 const double oHit = engineShotDamage(terrainReducedDamage(uDef, oBase, d.hp, ceilHpSteps(u.hp)));
                 if (oHit <= 0.0)
                     continue;
-                const int mt = self.unitAttackRingTurnSteppedTurns(d.ki, d.pos, firePos, d.move, d.minR, d.maxR);
-                if (mt >= UNIFIED_UNREACHABLE_COST)
-                    continue;
                 std::int32_t cT = horizon;
-                if (d.canMoveAndFire)
-                    cT = std::max<std::int32_t>(1, mt);
-                else if (mt == 0)
+                if (d.canMoveAndFire && self.unitThreatensInOneTurn(d.ki, d.pos, firePos, d.move, d.minR, d.maxR))
+                {
                     cT = 1;
-                else if (d.move > 0)
-                    cT = 1 + std::max<std::int32_t>(1, mt);
+                }
+                else
+                {
+                    const int mt = self.unitAttackRingTurnSteppedTurns(d.ki, d.pos, firePos, d.move, d.minR, d.maxR);
+                    if (mt >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    if (d.canMoveAndFire)
+                        cT = std::max<std::int32_t>(1, mt);
+                    else if (mt == 0)
+                        cT = 1;
+                    else if (d.move > 0)
+                        cT = 1 + std::max<std::int32_t>(1, mt);
+                }
                 if (cT < horizon)
                     threats.emplace_back(cT, oHit);
             }
@@ -634,8 +634,6 @@ namespace Coordinator
                     break;
                 }
             }
-            if (fCell < safeEndMemo.size())
-                safeEndMemo[fCell] = safeEnd;
             return safeEnd;
         }
 
@@ -655,7 +653,8 @@ namespace Coordinator
                 return false;
             const auto & grid = self.m_local.grids[static_cast<std::size_t>(tgt.grid)];
             const int maxStep = std::max(1, self.gridMaxFiniteCost(tgt.grid));
-            std::vector<TilePoint> escTiles;
+            std::vector<TilePoint> localEsc;
+            auto & escTiles = self.m_fast ? self.m_fast->pullbackEscScratch : localEsc;
             const std::vector<std::uint32_t> emptyOpp;
             collectDialReachableUnoccupied(
                 self, grid,
@@ -663,6 +662,27 @@ namespace Coordinator
                 0, emptyOpp, defOccGen, defOccGrid, maxStep, escTiles);
             if (escTiles.empty())
                 return false;
+            const double qBase = self.maxWeaponBaseDamage(att.ki, tgt.ki, att.minR);
+            if (qBase <= 0.0)
+                return false;
+            std::vector<TilePoint> localSurvEsc;
+            auto & survEscTiles = self.m_fast ? self.m_fast->pullbackSurvEscScratch : localSurvEsc;
+            survEscTiles.clear();
+            survEscTiles.reserve(escTiles.size());
+            const int tgtSteps = ceilHpSteps(tgt.hp);
+            for (const TilePoint q : escTiles)
+            {
+                const TerrainDefenseRule qDef = self.m_local.defense
+                    ? self.m_local.defense(tgt.ki, q) : TerrainDefenseRule{};
+                const double qHit = engineShotDamage(terrainReducedDamage(qDef, qBase, att.hp, tgtSteps));
+                if (qHit > 0.0 && engineHpAfterReply(tgt.hp, qHit) > 0.0)
+                    survEscTiles.push_back(q);
+            }
+            if (survEscTiles.empty())
+                return false;
+            const TerrainDefenseRule attDef = self.m_local.defense
+                ? self.m_local.defense(att.ki, att.pos) : TerrainDefenseRule{};
+            const int attSteps = ceilHpSteps(att.hp);
             for (std::size_t ci = 0; ci < defenders.size(); ++ci)
             {
                 if (coverClaimed[ci] != 0)
@@ -674,23 +694,13 @@ namespace Coordinator
                 if (cBase <= 0.0)
                     continue;
                 const int cMove = c.canMoveAndFire ? c.move : 0;
-                const TerrainDefenseRule attDef = self.m_local.defense
-                    ? self.m_local.defense(att.ki, att.pos) : TerrainDefenseRule{};
-                const double rawRet = terrainReducedDamage(attDef, cBase, c.hp, ceilHpSteps(att.hp));
+                const double rawRet = terrainReducedDamage(attDef, cBase, c.hp, attSteps);
                 const double retHit = engineShotDamage(rawRet);
                 const MilliFunds attRetLoss = combatCapitalLoss(att.cost, att.hp, engineHpAfterReply(att.hp, retHit));
                 if (attRetLoss < arcNetLoss && engineHpAfterReply(att.hp, retHit) > 0.0)
                     continue;
-                for (const TilePoint q : escTiles)
+                for (const TilePoint q : survEscTiles)
                 {
-                    const TerrainDefenseRule qDef = self.m_local.defense
-                        ? self.m_local.defense(tgt.ki, q) : TerrainDefenseRule{};
-                    const double qBase = self.maxWeaponBaseDamage(att.ki, tgt.ki, att.minR);
-                    const double qHit = qBase > 0.0
-                        ? engineShotDamage(terrainReducedDamage(qDef, qBase, att.hp, ceilHpSteps(tgt.hp))) : 0.0;
-                    const double qAfter = engineHpAfterReply(tgt.hp, qHit);
-                    if (qHit <= 0.0 || qAfter <= 0.0)
-                        continue;
                     bool sqCovered = true;
                     for (const EntryDirection dir : ENTRY_DIRECTIONS)
                     {
@@ -702,7 +712,7 @@ namespace Coordinator
                         const int md = manhattanDistance(c.pos, checkSq);
                         const bool reaches = (cMove == 0)
                             ? (md >= c.minR && md <= c.maxR)
-                            : (self.unitAttackRingTurnSteppedTurns(c.ki, c.pos, checkSq, cMove, c.minR, c.maxR) <= 1);
+                            : self.unitThreatensInOneTurn(c.ki, c.pos, checkSq, cMove, c.minR, c.maxR);
                         if (!reaches)
                         {
                             sqCovered = false;
@@ -788,7 +798,7 @@ namespace Coordinator
                 const int md = manhattanDistance(s.pos, d.initTile);
                 return md >= s.minR && md <= s.maxR;
             }
-            return self.unitAttackRingTurnSteppedTurns(s.ki, s.pos, d.initTile, s.move, s.minR, s.maxR) <= 1;
+            return self.unitThreatensInOneTurn(s.ki, s.pos, d.initTile, s.move, s.minR, s.maxR);
         }
 
         static MilliFunds computeUncoveredWingmanPenalty(
@@ -1367,7 +1377,8 @@ namespace Coordinator
                 std::vector<std::int32_t> indMinTurn(sCount, horizon);
                 for (const auto & ia : indirectArcs)
                     indMinTurn[ia.shooterIdx] = std::min(indMinTurn[ia.shooterIdx], ia.firstTurn);
-                std::vector<std::int32_t> safeEndMemo(self.m_cellCount, -1);
+                std::vector<std::pair<std::int32_t, double>> localThreats;
+                auto & threatsScratch = self.m_fast ? self.m_fast->safeEndThreatsScratch : localThreats;
                 for (std::size_t si = 0; si < sCount; ++si)
                 {
                     const std::int32_t firstT = indMinTurn[si];
@@ -1377,8 +1388,7 @@ namespace Coordinator
                     const int maxShots = std::max(0, s.maxAmmo - s.f1ShotsUsed);
                     if (maxShots <= 1)
                         continue;
-                    std::fill(safeEndMemo.begin(), safeEndMemo.end(), -1);
-                    const std::int32_t safeEnd = computeSafeEndAt(self, defenders, horizon, s, s.pos, safeEndMemo);
+                    const std::int32_t safeEnd = computeSafeEndAt(self, defenders, horizon, s, s.pos, threatsScratch);
                     const int extraCap = std::min<int>(maxShots - 1, safeEnd - firstT - 1);
                     for (int step = 1; step <= extraCap; ++step)
                     {

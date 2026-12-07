@@ -441,7 +441,7 @@ namespace Coordinator
 
             constexpr std::size_t FLOW_FRONTIER_WORD_BITS = std::numeric_limits<std::uint64_t>::digits;
 
-            int takeBipartiteFrontierNode(BipartiteFlowScratch & scratch)
+            int takeBipartiteFrontierNode(BipartiteFlowScratch & scratch, std::int64_t minPossibleDist)
             {
                 std::int64_t nearest = BIPARTITE_FLOW_INF;
                 std::size_t next = scratch.dist.size();
@@ -451,10 +451,16 @@ namespace Coordinator
                     while (active != 0)
                     {
                         const auto node = word * FLOW_FRONTIER_WORD_BITS + static_cast<std::size_t>(std::countr_zero(active));
-                        if (scratch.dist[node] < nearest)
+                        const auto d = scratch.dist[node];
+                        if (d < nearest)
                         {
-                            nearest = scratch.dist[node];
+                            nearest = d;
                             next = node;
+                            if (d == minPossibleDist)
+                            {
+                                scratch.frontierWords[word] &= ~(std::uint64_t{1} << (node % FLOW_FRONTIER_WORD_BITS));
+                                return static_cast<int>(node);
+                            }
                         }
                         active &= active - 1;
                     }
@@ -476,12 +482,14 @@ namespace Coordinator
                 scratch.frontierWords.assign((nodeCount + FLOW_FRONTIER_WORD_BITS - 1) / FLOW_FRONTIER_WORD_BITS, 0);
                 scratch.dist.front() = 0;
                 scratch.frontierWords.front() = 1;
+                std::int64_t lastDist = 0;
                 // Visit only discovered, unsettled nodes in their original tie order.
-                for (int next = takeBipartiteFrontierNode(scratch); next >= 0;
-                     next = takeBipartiteFrontierNode(scratch))
+                for (int next = takeBipartiteFrontierNode(scratch, lastDist); next >= 0;
+                     next = takeBipartiteFrontierNode(scratch, lastDist))
                 {
                     const auto u = static_cast<std::size_t>(next);
                     const auto distance = scratch.dist[u];
+                    lastDist = distance;
                     scratch.visited[u] = 1;
                     for (auto i = scratch.adjacencyOffsets[u]; i < scratch.adjacencyOffsets[u + 1]; ++i)
                     {
@@ -1668,6 +1676,7 @@ namespace Coordinator
         }
 
         precomputeWeaponTables(cache);
+        precomputeUnitThreatMasks(cache);
         computeBreakableProfiles(cache, false);
         computeBreakableProfiles(cache, true);
         buildPathDistances(cache);

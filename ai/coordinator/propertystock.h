@@ -211,10 +211,10 @@ namespace Coordinator
 
         void withdrawColumn(std::int32_t column);
         void augmentFrom(std::int32_t row);
+        void repairFreeColumn(std::int32_t freeCol);
 
         std::int32_t m_rowCount{0};
         std::int32_t m_columnCount{0};
-        std::int32_t m_paddedColumnCount{0};
         std::vector<MilliFunds> m_weights;
         std::vector<MilliFunds> m_rowPotential;
         std::vector<MilliFunds> m_columnPotential;
@@ -224,6 +224,11 @@ namespace Coordinator
         std::vector<MilliFunds> m_reduced;
         std::vector<std::uint8_t> m_visited;
         std::vector<std::uint8_t> m_changedRows;
+        std::vector<std::int32_t> m_rowCol;
+        std::vector<std::int32_t> m_colPredRow;
+        std::vector<std::int32_t> m_rowPredCol;
+        std::vector<MilliFunds> m_rowReduced;
+        std::vector<std::uint8_t> m_rowVisited;
         bool m_assignmentReady{false};
         std::int64_t m_augmentations{0};
     };

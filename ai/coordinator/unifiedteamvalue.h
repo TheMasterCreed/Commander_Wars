@@ -301,6 +301,8 @@ namespace Coordinator
                                            int minRange, int maxRange) const;
         int unitAttackRingTurnSteppedTurns(int ki, TilePoint from, TilePoint target, int movePoints,
                                            int minRange, int maxRange) const;
+        bool unitThreatensInOneTurn(int ki, TilePoint from, TilePoint target, int movePoints,
+                                    int minRange, int maxRange) const;
         int gridMoveCostForUnit(int ki, TilePoint from, TilePoint to) const;
         bool enemyFactoryThreatensTile(TilePoint f, TilePoint tile) const;
         bool canSpawnReachAttack(int gridId, int moveBudget, int minRange, int maxRange,
@@ -804,6 +806,10 @@ namespace Coordinator
             std::vector<double> baseDmgRange1;
             std::vector<double> baseDmgMinRange;
             std::vector<MilliFunds> unitDailyFuelCost;
+            std::size_t threatBitWords{0};
+            std::vector<std::uint64_t> unitThreat1T;
+            std::vector<std::uint8_t> unitThreat1TValid;
+            std::vector<int> unitThreat1TMove;
 
             struct DailyFuelSiteReq
             {
@@ -873,6 +879,7 @@ namespace Coordinator
         void initStaticCache(StaticCache & cache);
         void buildPathDistances(StaticCache & cache);
         void precomputeWeaponTables(StaticCache & cache);
+        void precomputeUnitThreatMasks(StaticCache & cache);
         void precomputeSideDailyFuel(StaticCache & cache, bool forEnemy);
         void precomputeForwardEnemies(StaticCache & cache, bool forEnemy);
         void computeBreakableProfiles(StaticCache & cache, bool forEnemy);
@@ -1294,6 +1301,9 @@ namespace Coordinator
             std::vector<int> exposedScratch;
             std::vector<std::uint8_t> openSitesOccScratch;
             std::vector<TilePoint> openSitesTileScratch;
+            std::vector<std::pair<std::int32_t, double>> safeEndThreatsScratch;
+            std::vector<TilePoint> pullbackEscScratch;
+            std::vector<TilePoint> pullbackSurvEscScratch;
             std::vector<int> ferryPropGuardClearTurn;
             std::vector<std::vector<int>> ferryPropBombardGuardKis;
             std::uint32_t curRepairTileBlockedGen{0};

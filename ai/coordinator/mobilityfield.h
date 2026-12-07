@@ -122,6 +122,11 @@ namespace Coordinator
             {
                 return false;
             }
+            if (m_otherNegativeEntries == 0)
+            {
+                return m_enterableDirections[static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) +
+                                             static_cast<std::size_t>(x)] != 0;
+            }
             const std::size_t base = (static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) +
                                       static_cast<std::size_t>(x)) * ENTRY_DIRECTION_COUNT;
             for (std::size_t d = 0; d < ENTRY_DIRECTION_COUNT; ++d)
@@ -139,6 +144,11 @@ namespace Coordinator
         std::int32_t uniformStepCost() const;
         std::span<const std::uint64_t> openTileWords() const;
         std::size_t rowWordCount() const;
+        std::int32_t bitboardMaxCost() const
+        {
+            return m_bitboardMaxCost;
+        }
+        std::span<const std::uint64_t> dirCostWords(EntryDirection direction, std::int32_t cost) const;
 
         bool hasZeroCost() const
         {
@@ -180,6 +190,8 @@ namespace Coordinator
         std::size_t m_rowWordCount{0};
         std::vector<std::uint8_t> m_enterableDirections;
         std::vector<std::uint64_t> m_openTileWords;
+        std::int32_t m_bitboardMaxCost{0};
+        std::vector<std::uint64_t> m_dirCostWords;
         std::size_t m_directionalTiles{0};
         std::size_t m_otherNegativeEntries{0};
         std::size_t m_passableEntries{0};
@@ -332,6 +344,8 @@ namespace Coordinator
             std::span<const std::uint32_t> transitOnlyOpponents;
             // Optional inspected-cell bitmask populated during build for exact local cache validation.
             std::vector<std::uint64_t> * visitedMask{nullptr};
+            // False lets multi-turn occupied-stop builds use word-parallel bitboards without tracking summed routeCost.
+            bool trackRouteCost{true};
         };
 
         // An empty read set settles at once, since nothing is read from the result.
@@ -357,7 +371,13 @@ namespace Coordinator
     private:
         bool buildWithOccupiedStops(const MobilityCostGrid & grid, std::int32_t movementPoints,
                                     std::int32_t activationLimit, std::int32_t unsettledReadTiles,
-                                    const Limits & limits);
+                                    std::span<const TilePoint> readTiles, const Limits & limits);
+        bool buildWithOccupiedStopsBitboard(const MobilityCostGrid & grid, std::int32_t movementPoints,
+                                            std::int32_t activationLimit, std::int32_t unsettledReadTiles,
+                                            std::span<const TilePoint> readTiles, const Limits & limits);
+        void expandOccupiedStopsWave(const MobilityCostGrid & grid, std::size_t word, std::uint64_t wave,
+                                     std::int32_t spent, std::int32_t movementPoints, std::int32_t maxCost,
+                                     std::size_t rowWords, std::size_t totalWords, std::uint64_t tailMask);
 
         struct ActivationLabel
         {
@@ -464,8 +484,22 @@ namespace Coordinator
         std::vector<TilePoint> m_stopFrontier;
         std::vector<TilePoint> m_nextStopFrontier;
         std::int64_t m_generation{0};
+        bool m_routeCostTracked{true};
         std::vector<TileState> m_states;
         std::vector<HeapEntry> m_heap;
         std::vector<std::vector<DialEntry>> m_dialBuckets;
+        struct BitFrontierBuf
+        {
+            std::vector<std::uint64_t> words;
+            std::vector<std::size_t> activeWords;
+        };
+        std::vector<std::uint64_t> m_bbBlocked;
+        std::vector<std::uint64_t> m_bbOccupied;
+        std::vector<std::uint64_t> m_bbUnread;
+        std::vector<std::uint64_t> m_bbEverSettled;
+        std::vector<std::uint64_t> m_bbTurnSeen;
+        BitFrontierBuf m_bbFrontier;
+        BitFrontierBuf m_bbNextFrontier;
+        std::vector<BitFrontierBuf> m_bbDialBuckets;
     };
 }

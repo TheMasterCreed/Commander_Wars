@@ -464,7 +464,7 @@ namespace Coordinator
                     const int d = manhattanDistance(oePos, adj);
                     const bool inRangeNow = (d >= oe.minR && d <= oe.maxR);
                     const bool canDeployOnE0 = !inRangeNow && maxE1Turns >= 2 && oe.move > 0 &&
-                        self.unitAttackRingTurnSteppedTurns(oe.ki, oePos, adj, oe.move, oe.minR, oe.maxR) <= 1;
+                        self.unitThreatensInOneTurn(oe.ki, oePos, adj, oe.move, oe.minR, oe.maxR);
                     if (!inRangeNow && !canDeployOnE0)
                         continue;
                     fireDist = inRangeNow ? d : oe.maxR;
@@ -1319,6 +1319,116 @@ namespace Coordinator
         }
     }
 
+    namespace
+    {
+        constexpr std::size_t THREAT_WORD_BITS = std::numeric_limits<std::uint64_t>::digits;
+
+        void markThreatTile(std::uint64_t * mask, int w, int x, int y)
+        {
+            const std::size_t cell = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                static_cast<std::size_t>(x);
+            mask[cell / THREAT_WORD_BITS] |= (std::uint64_t{1} << (cell % THREAT_WORD_BITS));
+        }
+
+        void markThreatRing(std::uint64_t * mask, int w, int h, int cx, int cy, int effMin, int effMax)
+        {
+            if (effMin == 1 && effMax == 1)
+            {
+                markThreatTile(mask, w, cx, cy);
+                if (cx > 0)
+                    markThreatTile(mask, w, cx - 1, cy);
+                if (cx + 1 < w)
+                    markThreatTile(mask, w, cx + 1, cy);
+                if (cy > 0)
+                    markThreatTile(mask, w, cx, cy - 1);
+                if (cy + 1 < h)
+                    markThreatTile(mask, w, cx, cy + 1);
+                return;
+            }
+            const int x0 = std::max(0, cx - effMax);
+            const int x1 = std::min(w - 1, cx + effMax);
+            const int y0 = std::max(0, cy - effMax);
+            const int y1 = std::min(h - 1, cy + effMax);
+            for (int y = y0; y <= y1; ++y)
+            {
+                for (int x = x0; x <= x1; ++x)
+                {
+                    const int d = std::abs(x - cx) + std::abs(y - cy);
+                    if (d >= effMin && d <= effMax)
+                        markThreatTile(mask, w, x, y);
+                }
+            }
+        }
+    } // namespace
+
+    void UnifiedTeamEvaluator::precomputeUnitThreatMasks(StaticCache & cache)
+    {
+        cache.threatBitWords = (m_cellCount + THREAT_WORD_BITS - 1) / THREAT_WORD_BITS;
+        cache.unitThreat1TValid.assign(m_unitCount, 0);
+        cache.unitThreat1TMove.assign(m_unitCount, 0);
+        if (m_unitCount == 0 || m_cellCount == 0 || m_local.width <= 0 || m_local.height <= 0)
+            return;
+        cache.unitThreat1T.assign(m_unitCount * cache.threatBitWords, 0);
+        const int w = m_local.width;
+        const int h = m_local.height;
+        for (std::size_t ki = 0; ki < m_unitCount; ++ki)
+        {
+            const auto & up = m_local.units[ki];
+            if (!up.present || !up.hasNativeWeapon || up.tile == INVALID_TILE ||
+                up.tile.x < 0 || up.tile.x >= w || up.tile.y < 0 || up.tile.y >= h)
+                continue;
+            const int move = std::max(0, up.movement);
+            if (move <= 0)
+                continue;
+            const int effGrid = effectiveGridId(pawnTravelGrid(up));
+            if (effGrid < 0 || static_cast<std::size_t>(effGrid) >= m_local.grids.size())
+                continue;
+            const auto & grid = m_local.grids[static_cast<std::size_t>(effGrid)];
+            if (grid.width() != w || grid.height() != h)
+                continue;
+            const int effMin = std::max(1, cache.unitRanges[ki].first);
+            const int effMax = std::max(effMin, cache.unitRanges[ki].second);
+            const DistanceField reach = DistanceField::build(grid, {up.tile}, FieldExpansion::FromSources, move);
+            std::uint64_t * mask = cache.unitThreat1T.data() + ki * cache.threatBitWords;
+            markThreatRing(mask, w, h, up.tile.x, up.tile.y, effMin, effMax);
+            const int rx0 = grid.hasZeroCost() ? 0 : std::max(0, up.tile.x - move);
+            const int rx1 = grid.hasZeroCost() ? (w - 1) : std::min(w - 1, up.tile.x + move);
+            const int ry0 = grid.hasZeroCost() ? 0 : std::max(0, up.tile.y - move);
+            const int ry1 = grid.hasZeroCost() ? (h - 1) : std::min(h - 1, up.tile.y + move);
+            for (int py = ry0; py <= ry1; ++py)
+            {
+                for (int px = rx0; px <= rx1; ++px)
+                {
+                    if ((px != up.tile.x || py != up.tile.y) && reach.reachable(px, py, move))
+                        markThreatRing(mask, w, h, px, py, effMin, effMax);
+                }
+            }
+            cache.unitThreat1TMove[ki] = move;
+            cache.unitThreat1TValid[ki] = 1;
+        }
+    }
+
+    bool UnifiedTeamEvaluator::unitThreatensInOneTurn(
+        int ki, TilePoint from, TilePoint target, int movePoints, int minRange, int maxRange) const
+    {
+        if (m_static != nullptr && ki >= 0 && static_cast<std::size_t>(ki) < m_unitCount &&
+            m_static->unitThreat1TValid[static_cast<std::size_t>(ki)] != 0 &&
+            from == m_local.units[static_cast<std::size_t>(ki)].tile &&
+            movePoints == m_static->unitThreat1TMove[static_cast<std::size_t>(ki)] &&
+            minRange == m_static->unitRanges[static_cast<std::size_t>(ki)].first &&
+            maxRange == m_static->unitRanges[static_cast<std::size_t>(ki)].second)
+        {
+            if (target.x < 0 || target.x >= m_local.width || target.y < 0 || target.y >= m_local.height)
+                return false;
+            const std::size_t cell = static_cast<std::size_t>(target.y) * static_cast<std::size_t>(m_local.width) +
+                static_cast<std::size_t>(target.x);
+            const std::uint64_t word = m_static->unitThreat1T[
+                static_cast<std::size_t>(ki) * m_static->threatBitWords + cell / THREAT_WORD_BITS];
+            return ((word >> (cell % THREAT_WORD_BITS)) & std::uint64_t{1}) != 0;
+        }
+        return unitAttackRingTurnSteppedTurns(ki, from, target, movePoints, minRange, maxRange) <= 1;
+    }
+
     MilliFunds UnifiedTeamEvaluator::computeMissileServiceValue(const ReplyPassEvaluation & eval) const
     {
         bool anyMissile = false;
@@ -1861,8 +1971,10 @@ namespace Coordinator
         if (unscreened.size() != m_cellCount || friendlyGen == 1)
             unscreened.assign(m_cellCount, 0);
         unscreened[cell(ownPos)] = friendlyGen;
-        ActivationField arrival;
+        ActivationField localArrival;
+        auto & arrival = m_fast ? m_fast->strategicTravel : localArrival;
         std::vector<TilePoint> firingTiles;
+        FlatIntMap<bool> canDamage;
         int delayedShooters = 0;
         for (const auto & [ki, position] : m_static->enemyUnits)
         {
@@ -1885,7 +1997,7 @@ namespace Coordinator
             if (grid.width() != m_local.width || grid.height() != m_local.height)
                 continue;
             firingTiles.clear();
-            std::map<int, bool> canDamage;
+            canDamage.clear();
             const int xLo = std::max(0, ownPos.x - maxRange);
             const int yLo = std::max(0, ownPos.y - maxRange);
             const int xHi = ownPos.x + std::min(maxRange, m_local.width - 1 - ownPos.x);
@@ -1920,6 +2032,7 @@ namespace Coordinator
                     .stopGeneration = enemyGen,
                     .moverSnapshotTile = position,
                     .transitOnlyOpponents = enemy.ignoresCollision ? blockers : std::span<const std::uint32_t>{},
+                    .trackRouteCost = false,
                 };
                 if (!arrival.build(grid, position, enemy.movement, limit, firingTiles, limits))
                     return std::nullopt;
