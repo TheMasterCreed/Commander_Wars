@@ -290,20 +290,21 @@ namespace Coordinator
             GameMap * pMap{nullptr};
             const BattlefieldKnowledge * pKnowledge{nullptr};
             std::vector<Unit *> liveUnits;
-            DamageOracle oracle;
+            DamageOracle * pOracle{nullptr};
+            std::shared_ptr<DamageOracle> ownedOracle;
 
             OwnFireReport operator()(int a, TilePoint from, int b, double actorHp, double targetHp,
                                      std::array<int, 2> targetAmmo)
             {
-                if (isTerrainTargetId(b) || pMap == nullptr || pKnowledge == nullptr)
+                if (isTerrainTargetId(b) || pMap == nullptr || pKnowledge == nullptr || pOracle == nullptr)
                     return OwnFireReport{};
                 Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, a);
                 Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, b);
                 if (ua == nullptr || ub == nullptr)
                     return OwnFireReport{};
                 const auto & victim = pKnowledge->units()[static_cast<std::size_t>(b)];
-                return oracle.estimateAtHp(a, *ua, from, b, *ub, {victim.x, victim.y},
-                                           actorHp, targetHp, targetAmmo);
+                return pOracle->estimateAtHp(a, *ua, from, b, *ub, {victim.x, victim.y},
+                                             actorHp, targetHp, targetAmmo);
             }
         };
 
@@ -312,7 +313,8 @@ namespace Coordinator
             GameMap * pMap{nullptr};
             const BattlefieldKnowledge * pKnowledge{nullptr};
             std::vector<Unit *> liveUnits;
-            DamageOracle oracle;
+            DamageOracle * pOracle{nullptr};
+            std::shared_ptr<DamageOracle> ownedOracle;
             CaptureDamageFormula activeFormula{CaptureDamageFormula::AdvanceWars4};
             bool hasCombatMods{false};
             std::size_t unitCount{0};
@@ -323,7 +325,7 @@ namespace Coordinator
 
             double operator()(TownStockWeapon::Map & cache, int a, int b, int distance)
             {
-                if (pMap == nullptr || pKnowledge == nullptr ||
+                if (pMap == nullptr || pKnowledge == nullptr || pOracle == nullptr ||
                     a < 0 || b < 0 || static_cast<std::size_t>(a) >= unitCount ||
                     static_cast<std::size_t>(b) >= unitCount)
                 {
@@ -339,7 +341,7 @@ namespace Coordinator
                         if (ua != nullptr && ub != nullptr)
                         {
                             const auto & ku = pKnowledge->units()[static_cast<std::size_t>(a)];
-                            const double raw = oracle.baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
+                            const double raw = pOracle->baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
                             (*weaponD1)[idx] = scaleWeaponAtDistance(
                                 *pMap, activeFormula, hasCombatMods, *ua, *ub, distance, raw);
                         }
@@ -359,7 +361,7 @@ namespace Coordinator
                     if (ua != nullptr && ub != nullptr)
                     {
                         const auto & ku = pKnowledge->units()[static_cast<std::size_t>(a)];
-                        const double raw = oracle.baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
+                        const double raw = pOracle->baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
                         it->second = scaleWeaponAtDistance(
                             *pMap, activeFormula, hasCombatMods, *ua, *ub, distance, raw);
                     }
@@ -377,7 +379,8 @@ namespace Coordinator
             GameMap * pMap{nullptr};
             const BattlefieldKnowledge * pKnowledge{nullptr};
             std::vector<Unit *> liveUnits;
-            DamageOracle oracle;
+            DamageOracle * pOracle{nullptr};
+            std::shared_ptr<DamageOracle> ownedOracle;
             CaptureDamageFormula activeFormula{CaptureDamageFormula::AdvanceWars4};
             bool hasCombatMods{false};
             std::size_t unitCount{0};
@@ -388,7 +391,7 @@ namespace Coordinator
 
             std::array<double, 2> operator()(TownStockSlots::Map & cache, int actor, int target, int distance)
             {
-                if (pMap == nullptr || pKnowledge == nullptr ||
+                if (pMap == nullptr || pKnowledge == nullptr || pOracle == nullptr ||
                     actor < 0 || target < 0 || static_cast<std::size_t>(actor) >= unitCount ||
                     static_cast<std::size_t>(target) >= unitCount)
                 {
@@ -405,9 +408,9 @@ namespace Coordinator
                         if (ua != nullptr && ub != nullptr)
                         {
                             const auto & unit = pKnowledge->units()[static_cast<std::size_t>(actor)];
-                            const double s0 = oracle.bestSlotDamage(
+                            const double s0 = pOracle->bestSlotDamage(
                                 *ua, *ub, distance, unit.minRange, unit.maxRange, true, false);
-                            const double s1 = oracle.bestSlotDamage(
+                            const double s1 = pOracle->bestSlotDamage(
                                 *ua, *ub, distance, unit.minRange, unit.maxRange, false, true);
                             (*weaponSlotsD1)[idx] = {
                                 scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s0),
@@ -429,9 +432,9 @@ namespace Coordinator
                     if (ua != nullptr && ub != nullptr)
                     {
                         const auto & unit = pKnowledge->units()[static_cast<std::size_t>(actor)];
-                        const double s0 = oracle.bestSlotDamage(
+                        const double s0 = pOracle->bestSlotDamage(
                             *ua, *ub, distance, unit.minRange, unit.maxRange, true, false);
-                        const double s1 = oracle.bestSlotDamage(
+                        const double s1 = pOracle->bestSlotDamage(
                             *ua, *ub, distance, unit.minRange, unit.maxRange, false, true);
                         it->second = {
                             scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s0),
@@ -511,6 +514,7 @@ namespace Coordinator
         void populateRememberedStealth(GameMap & map, const BattlefieldKnowledge & knowledge,
                                        const std::vector<Unit *> & liveUnits,
                                        std::span<const RememberedStealthEnemy> rememberedStealth,
+                                       DamageOracle & stealthOracle,
                                        CombatTerrain & terrain)
         {
             if (rememberedStealth.empty())
@@ -521,7 +525,6 @@ namespace Coordinator
                 if (p.present && p.enemy && p.engineUnitId != NO_UNIT)
                     visibleIds.insert(p.engineUnitId);
             }
-            DamageOracle stealthOracle(map);
             for (const auto & src : rememberedStealth)
             {
                 if (src.unitId.isEmpty() || src.beliefTiles.empty() || src.replacementCost <= 0 ||
@@ -550,8 +553,9 @@ namespace Coordinator
                 entry.ignoresCollision = probe->getIgnoreUnitCollision();
                 entry.friendlyBaseDamage.assign(terrain.units.size(), 0.0);
                 entry.counterBaseDamage.assign(terrain.units.size(), 0.0);
-                const qint32 probeMinR = std::max<qint32>(1, probe->getMinRange(QPoint(-1, -1)));
-                const qint32 probeMaxR = std::max<qint32>(probeMinR, probe->getMaxRange(QPoint(-1, -1)));
+                const auto [rawProbeMinR, rawProbeMaxR] = probe->getAttackRangeBounds(QPoint(-1, -1));
+                const qint32 probeMinR = std::max<qint32>(1, rawProbeMinR);
+                const qint32 probeMaxR = std::max<qint32>(probeMinR, rawProbeMaxR);
                 for (std::size_t ki = 0; ki < terrain.units.size(); ++ki)
                 {
                     const auto & fp = terrain.units[ki];
@@ -562,8 +566,9 @@ namespace Coordinator
                         continue;
                     if (fp.hasNativeWeapon)
                     {
-                        const qint32 fMinR = std::max<qint32>(1, pFriendly->getMinRange(QPoint(fp.tile.x, fp.tile.y)));
-                        const qint32 fMaxR = std::max<qint32>(fMinR, pFriendly->getMaxRange(QPoint(fp.tile.x, fp.tile.y)));
+                        const auto [rawFMinR, rawFMaxR] = pFriendly->getAttackRangeBounds(QPoint(fp.tile.x, fp.tile.y));
+                        const qint32 fMinR = std::max<qint32>(1, rawFMinR);
+                        const qint32 fMaxR = std::max<qint32>(fMinR, rawFMaxR);
                         const double dmg = stealthOracle.baseDamageAgainst(*pFriendly, *probe, fMinR, fMinR, fMaxR);
                         if (dmg > 0.0)
                             entry.friendlyBaseDamage[ki] = dmg;
@@ -656,7 +661,9 @@ namespace Coordinator
         MobilityFieldCache & mobility,
         std::int64_t &,
         std::optional<quint32> turnLuckNonce,
-        std::span<const RememberedStealthEnemy> rememberedStealth)
+        std::span<const RememberedStealthEnemy> rememberedStealth,
+        DamageOracle * pSharedAverageOracle,
+        DamageOracle * pSharedLuckOracle)
     {
         auto terrain = std::make_shared<CombatTerrain>();
         terrain->movementCache = std::make_shared<CombatMovementCache>();
@@ -876,73 +883,73 @@ namespace Coordinator
             }
         }
 
-        populateRememberedStealth(map, knowledge, liveUnits, rememberedStealth, *terrain);
+        std::shared_ptr<DamageOracle> ownedAverageOracle;
+        DamageOracle * pAverageOracle = pSharedAverageOracle;
+        if (pAverageOracle == nullptr)
+        {
+            ownedAverageOracle = std::make_shared<DamageOracle>(map);
+            pAverageOracle = ownedAverageOracle.get();
+        }
+        else
+        {
+            pAverageOracle->ensureActionEpoch(map);
+        }
+
+        populateRememberedStealth(map, knowledge, liveUnits, rememberedStealth, *pAverageOracle, *terrain);
 
         prewarmRepairTables(map, knowledge, liveUnits, *terrain);
 
-        DamageOracle ownFireOracle(map);
+        std::shared_ptr<DamageOracle> ownedLuckOracle;
+        DamageOracle * pLuckOracle = pSharedLuckOracle;
+        if (pLuckOracle == nullptr)
+        {
+            ownedLuckOracle = std::make_shared<DamageOracle>(map);
+            pLuckOracle = ownedLuckOracle.get();
+        }
+        else
+        {
+            pLuckOracle->ensureActionEpoch(map);
+        }
         if (turnLuckNonce.has_value())
-            ownFireOracle.setLuckPeek(*turnLuckNonce, knowledge.observerId());
-        terrain->ownFire = OwnFireFunctor{&map, &knowledge, liveUnits, std::move(ownFireOracle)};
+            pLuckOracle->setLuckPeek(*turnLuckNonce, knowledge.observerId());
+        else
+            pLuckOracle->clearLuckPeek();
+        terrain->ownFire = OwnFireFunctor{&map, &knowledge, liveUnits, pLuckOracle, ownedLuckOracle};
 
         bool anyCO = false;
-        bool hasCombatMods = false;
-        for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
+        for (qint32 pid = 0; pid < map.getPlayerCount() && !anyCO; ++pid)
         {
             Player * pPlayer = map.getPlayer(pid);
-            if (pPlayer != nullptr && !pPlayer->getIsDefeated() &&
-                (pPlayer->getCO(0) != nullptr || pPlayer->getCO(1) != nullptr))
+            if (pPlayer == nullptr || pPlayer->getIsDefeated())
+                continue;
+            const qint32 maxCo = pPlayer->getMaxCoCount();
+            for (qint32 slot = 0; slot < maxCo; ++slot)
             {
-                anyCO = true;
-                hasCombatMods = true;
-                break;
+                if (pPlayer->getCO(static_cast<quint8>(slot)) != nullptr)
+                {
+                    anyCO = true;
+                    break;
+                }
             }
         }
+        const bool hasCombatMods = anyCO || mapHasCombatModifiers(map);
         GameRules * pCombatRules = map.getGameRules();
         const CaptureDamageFormula activeFormula = pCombatRules != nullptr
             ? damageFormula(pCombatRules->getDamageFormula())
             : CaptureDamageFormula::AdvanceWars4;
-        if (!hasCombatMods && pCombatRules != nullptr)
-        {
-            Weather * pWeather = pCombatRules->getCurrentWeather();
-            if (pCombatRules->getRankingSystem() ||
-                (pWeather != nullptr &&
-                 (pWeather->getOffensiveModifier() != 0 || pWeather->getDefensiveModifier() != 0)))
-            {
-                hasCombatMods = true;
-            }
-        }
-        if (!hasCombatMods)
-        {
-            for (int y = 0; y < terrain->height && !hasCombatMods; ++y)
-            {
-                for (int x = 0; x < terrain->width; ++x)
-                {
-                    if (Terrain * pT = map.getTerrain(x, y))
-                    {
-                        if (Building * pB = pT->getBuilding();
-                            pB != nullptr && (pB->getOffensiveBonus() != 0 || pB->getDefensiveBonus() != 0))
-                        {
-                            hasCombatMods = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
         const std::size_t weaponUnitCount = terrain->units.size();
         const std::size_t weaponPairCount = weaponUnitCount * weaponUnitCount;
         auto weaponD1 = std::make_shared<std::vector<double>>(weaponPairCount, 0.0);
         auto weaponD1Filled = std::make_shared<std::vector<std::uint8_t>>(weaponPairCount, 0);
         terrain->weapon = TownStockWeapon{
             {},
-            WeaponQueryFunctor{&map, &knowledge, liveUnits, DamageOracle(map), activeFormula, hasCombatMods,
+            WeaponQueryFunctor{&map, &knowledge, liveUnits, pAverageOracle, ownedAverageOracle, activeFormula, hasCombatMods,
                                weaponUnitCount, weaponD1, weaponD1Filled}};
         auto weaponSlotsD1 = std::make_shared<std::vector<std::array<double, 2>>>(weaponPairCount);
         auto weaponSlotsD1Filled = std::make_shared<std::vector<std::uint8_t>>(weaponPairCount, 0);
         terrain->weaponSlots = TownStockSlots{
             {},
-            WeaponSlotsQueryFunctor{&map, &knowledge, liveUnits, DamageOracle(map), activeFormula, hasCombatMods,
+            WeaponSlotsQueryFunctor{&map, &knowledge, liveUnits, pAverageOracle, ownedAverageOracle, activeFormula, hasCombatMods,
                                     weaponUnitCount, weaponSlotsD1, weaponSlotsD1Filled}};
 
         auto defenseGrid = std::make_shared<TownDefenseGrid>();

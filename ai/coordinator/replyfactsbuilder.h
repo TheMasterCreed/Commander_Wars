@@ -1,9 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include <QString>
 
@@ -20,6 +21,7 @@ class Unit;
 
 namespace Coordinator
 {
+    bool mapHasCombatModifiers(GameMap & map);
     CaptureDamageFormula damageFormula(GameEnums::DamageFormula formula);
     double coScaledBaseDamage(GameMap & map, CaptureDamageFormula formula,
                               Unit & attacker, QPoint atkPos, Unit & defender, QPoint defPos,
@@ -51,27 +53,36 @@ namespace Coordinator
         }
 
     private:
-        struct TileKey
-        {
-            std::int32_t x{0};
-            std::int32_t y{0};
-
-            friend constexpr auto operator<=>(const TileKey &, const TileKey &) = default;
-        };
-
         struct ActorKey
         {
             std::int32_t actorIndex{NO_UNIT};
-            TileKey tile;
+            std::int32_t x{0};
+            std::int32_t y{0};
 
-            friend constexpr auto operator<=>(const ActorKey &, const ActorKey &) = default;
+            friend bool operator==(const ActorKey &, const ActorKey &) = default;
+        };
+
+        struct ActorEntry
+        {
+            bool occupied{false};
+            ActorKey key;
+            std::shared_ptr<const ReplyFacts> value;
+        };
+
+        struct BaseCostEntry
+        {
+            bool occupied{false};
+            QString unitId;
+            MilliFunds cost{0};
         };
 
         const KnownUnit & known(std::int32_t knowledgeIndex) const;
         std::shared_ptr<const ReplyTileFacts> cachedTileFacts(const TilePoint & target);
+        std::shared_ptr<const ReplyFacts> findActorFacts(const ActorKey & key) const;
+        void insertActorFacts(const ActorKey & key, const std::shared_ptr<const ReplyFacts> & value);
+        MilliFunds cachedBaseCost(const QString & unitId);
         ReplyShooterFacts shooterFacts(const EnemyShot & shot, const TilePoint & target);
         void priceShooter(ReplyShooterFacts & shooter);
-
 
         GameMap & m_map;
         const BattlefieldKnowledge & m_knowledge;
@@ -80,9 +91,13 @@ namespace Coordinator
         const PropertyStockField & m_propertyStock;
         DamageOracle & m_oracle;
         PlannedOccupancy m_emptyBoard;
-        std::map<TileKey, std::shared_ptr<const ReplyTileFacts>> m_tiles;
-        std::map<ActorKey, std::shared_ptr<const ReplyFacts>> m_actors;
-        std::map<QString, MilliFunds> m_baseCosts;
+        std::int32_t m_width{0};
+        std::int32_t m_height{0};
+        std::vector<std::shared_ptr<const ReplyTileFacts>> m_tiles;
+        std::vector<ActorEntry> m_actors;
+        std::size_t m_actorCount{0};
+        std::vector<BaseCostEntry> m_baseCosts;
+        std::size_t m_baseCostCount{0};
         bool m_hasCombatModifiers{false};
         bool m_profileTimings{false};
         ReplyFactsStats m_stats;

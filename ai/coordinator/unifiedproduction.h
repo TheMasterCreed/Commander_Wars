@@ -74,6 +74,8 @@ namespace Coordinator
         {
             OwnerSign owner{OwnerSign::Neutral};
             double tankShare{0.0};
+
+            friend bool operator==(const DawnFuelService &, const DawnFuelService &) = default;
         };
         std::vector<DawnFuelService> dawnFuelServiceByCell;
         double defenseBonusPct{0.0};
@@ -118,6 +120,8 @@ namespace Coordinator
         std::vector<std::uint8_t> canAttackStealthedTemplate;
         // Indexed by enemyIndex; populated when isStealthCapable (1 if enemy can attack this unit while stealthed).
         std::vector<std::uint8_t> enemyCanAttackStealthedMe;
+
+        friend bool operator==(const ProductionUnitTemplate &, const ProductionUnitTemplate &) = default;
     };
 
     struct CoveredReliefBand
@@ -160,6 +164,8 @@ namespace Coordinator
         std::int32_t directAttackSlots{UNIFIED_PROD_OPEN_ADJACENT_SLOTS};
         MilliFunds bestE0FriendlyStrikeNet{0};
         std::vector<CoveredReliefBand> initialCoveredRelief;
+
+        friend bool operator==(const ProductionEnemyUnit &, const ProductionEnemyUnit &) = default;
     };
 
     struct ProductionDawnFinance
@@ -197,6 +203,8 @@ namespace Coordinator
         std::int32_t overrunTurn{UNIFIED_PROD_UNREACHABLE_TURNS};
         MilliFunds overrunHoldValue{0};
         std::optional<ProductionDawnFinance> ownerDawnFinance;
+
+        friend bool operator==(const UnifiedProductionSite &, const UnifiedProductionSite &) = default;
     };
 
     struct ProductionCapturableProperty
@@ -220,6 +228,8 @@ namespace Coordinator
         bool enemyBlocked{false};
         bool hasEnemyBlocked{false};
         std::int32_t defenseStars{UNIFIED_PROD_DEFAULT_SITE_DEFENSE_STARS};
+
+        friend bool operator==(const ProductionCapturableProperty &, const ProductionCapturableProperty &) = default;
     };
 
     struct EnemySiteCounterThreat
@@ -232,6 +242,8 @@ namespace Coordinator
         MilliFunds cost{0};
         double baseDamageVsFriendly{0.0};
         double friendlyReturnDamage{0.0};
+
+        friend bool operator==(const EnemySiteCounterThreat &, const EnemySiteCounterThreat &) = default;
     };
 
     struct ProductionFriendlyPassenger
@@ -246,6 +258,8 @@ namespace Coordinator
         int templateIndex{-1};
         bool claimedOnFoot{false};
         bool committedToTransport{false};
+
+        friend bool operator==(const ProductionFriendlyPassenger &, const ProductionFriendlyPassenger &) = default;
     };
 
     struct ProductionFriendlyTransport
@@ -258,6 +272,8 @@ namespace Coordinator
         int loadedCapperGridId{-1};
         std::int32_t loadedCapperMove{0};
         std::int32_t loadedCapperRate{0};
+
+        friend bool operator==(const ProductionFriendlyTransport &, const ProductionFriendlyTransport &) = default;
     };
 
     struct ProductionFuelEndangeredUnit
@@ -265,6 +281,8 @@ namespace Coordinator
         TilePoint tile{INVALID_TILE};
         MilliFunds liveCapital{0};
         std::int32_t crashDay{UNIFIED_PROD_UNREACHABLE_TURNS};
+
+        friend bool operator==(const ProductionFuelEndangeredUnit &, const ProductionFuelEndangeredUnit &) = default;
     };
 
     struct ProductionOwnProperty
@@ -273,6 +291,8 @@ namespace Coordinator
         MilliFunds captureLoss{0};
         bool isHq{false};
         MilliFunds income{0};
+
+        friend bool operator==(const ProductionOwnProperty &, const ProductionOwnProperty &) = default;
     };
 
     struct ProductionFriendlyCombatUnit
@@ -290,6 +310,8 @@ namespace Coordinator
         MilliFunds liveCapital{0};
         MilliFunds replacementCost{0};
         int templateIndex{-1};
+
+        friend bool operator==(const ProductionFriendlyCombatUnit &, const ProductionFriendlyCombatUnit &) = default;
     };
 
     struct ProjectedProductionSpawn
@@ -324,6 +346,8 @@ namespace Coordinator
         std::vector<double> attackDamageFromUnitKi;
         std::vector<std::uint8_t> canAttackStealthedUnitKi;
         std::vector<std::uint8_t> unitCanAttackStealthedMeKi;
+
+        friend bool operator==(const ProjectedProductionSpawn &, const ProjectedProductionSpawn &) = default;
     };
 
     enum class FerryOccupant : std::uint8_t
@@ -404,6 +428,8 @@ namespace Coordinator
         bool disableSearchBounds{false};
         std::int64_t * workLeft{nullptr};
         std::int64_t planWorkBudget{0};
+
+        friend bool operator==(const ProductionModelInput &, const ProductionModelInput &) = default;
     };
 
     struct ProductionFerryMovementStop
@@ -476,6 +502,7 @@ namespace Coordinator
         MilliFunds spentFunds{0};
         MilliFunds remainingFunds{0};
         std::int64_t workUsed{0};
+        std::int64_t exactSinglePassMinBudget{0};
         bool choseSave{false};
         bool budgetExhausted{false};
     };

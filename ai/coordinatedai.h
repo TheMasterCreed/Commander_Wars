@@ -20,6 +20,7 @@
 #include "ai/coordinator/propertyeconomics.h"
 #include "ai/coordinator/propertystockbuilder.h"
 #include "ai/coordinator/unifiedproduction.h"
+#include "ai/coordinator/unifiedproductionlive.h"
 #include "ai/coordinator/unifiedteamvalue.h"
 
 #ifdef COW_CREEDFISH_COACH
@@ -161,6 +162,9 @@ private:
     bool tryExecuteUnifiedCoBoarding();
     bool tryExecuteUnifiedUnitSpecialActions();
     std::int64_t & ensureTurnWorkPool(bool * freshlySeededOut = nullptr);
+    Coordinator::DamageOracle & sharedAverageOracle();
+    Coordinator::DamageOracle & sharedLuckOracle();
+    void invalidateActionCaches();
     void recordEndOfTurnFriendlies();
     struct StealthUpdateWorkspace;
     void collectStealthSnapshotUnits(StealthUpdateWorkspace & ws);
@@ -214,6 +218,9 @@ private:
 
     Coordinator::BattlefieldKnowledge m_dayStartKnowledge;
     mutable Coordinator::MobilityFieldCache m_mobilityFields;
+    std::optional<Coordinator::DamageOracle> m_sharedAverageOracle;
+    std::optional<Coordinator::DamageOracle> m_sharedLuckOracle;
+    Coordinator::EnemyProdRolloutCache m_enemyProdCache;
     Coordinator::AttackOpportunityField m_attackOpportunities;
     std::vector<Coordinator::PropertyFacts> m_properties;
     Coordinator::PropertyStockField m_propertyStock;

@@ -10,6 +10,8 @@ class GameMap;
 namespace Coordinator
 {
     class BattlefieldKnowledge;
+    class DamageOracle;
+    class EnemyProdRolloutCache;
     class MobilityFieldCache;
     class PropertyStockField;
     struct AssignmentResult;
@@ -36,5 +38,8 @@ namespace Coordinator
                                 std::optional<quint32> turnLuckNonce = std::nullopt,
                                 std::span<const RememberedStealthEnemy> rememberedStealth = {},
                                 std::int64_t *turnWorkPool = nullptr,
-                                bool seedTurnPoolFromDynamic = false);
+                                bool seedTurnPoolFromDynamic = false,
+                                DamageOracle *pSharedAverageOracle = nullptr,
+                                DamageOracle *pSharedLuckOracle = nullptr,
+                                EnemyProdRolloutCache *pEnemyProdCache = nullptr);
 } // namespace Coordinator

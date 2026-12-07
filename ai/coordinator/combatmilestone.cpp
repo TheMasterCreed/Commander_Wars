@@ -270,7 +270,10 @@ namespace Coordinator
                                 std::optional<quint32> turnLuckNonce,
                                 std::span<const RememberedStealthEnemy> rememberedStealth,
                                 std::int64_t * turnWorkPool,
-                                bool seedTurnPoolFromDynamic)
+                                bool seedTurnPoolFromDynamic,
+                                DamageOracle * pSharedAverageOracle,
+                                DamageOracle * pSharedLuckOracle,
+                                EnemyProdRolloutCache * pEnemyProdCache)
     {
         QJsonObject result{{"schema", 1},
                            {"day", identity.day},
@@ -297,7 +300,8 @@ namespace Coordinator
                 ownedUnits, problem.actors().size(), approxTariff, *turnWorkPool);
         }
         std::int64_t & unifiedWork = turnWorkPool != nullptr ? *turnWorkPool : localWorkPool;
-        auto terrain = buildCombatTerrain(map, knowledge, mobility, unifiedWork, turnLuckNonce, rememberedStealth);
+        auto terrain = buildCombatTerrain(map, knowledge, mobility, unifiedWork, turnLuckNonce, rememberedStealth,
+                                          pSharedAverageOracle, pSharedLuckOracle);
         if (!terrain)
         {
             profiler.markTerrain();
@@ -380,13 +384,17 @@ namespace Coordinator
                 ? std::max(0, limit - pObserver->getUnitCount())
                 : std::numeric_limits<int>::max();
             purchaseWindow.treasury = toMilliFunds(std::max<qint32>(0, pObserver->getFunds()));
-            DamageOracle prodOracle(map);
+            std::optional<DamageOracle> localProdOracle;
+            DamageOracle & prodOracle = pSharedAverageOracle != nullptr
+                ? *pSharedAverageOracle
+                : localProdOracle.emplace(map);
+            prodOracle.ensureActionEpoch(map);
             // Reserve half of unifiedWork for repair-replacement prewarm and tactical search.
             const std::int64_t prodModelShare = unifiedWork / 2;
             std::int64_t prodModelWork = prodModelShare;
             prodModel = buildLiveUnifiedProductionModel(
                 map, *pObserver, knowledge, mobility, prodOracle, properties, field, true,
-                rememberedStealth, &prodModelWork);
+                rememberedStealth, &prodModelWork, pEnemyProdCache);
             const std::int64_t prodModelUsed =
                 std::max<std::int64_t>(0, prodModelShare - std::max<std::int64_t>(0, prodModelWork));
             unifiedWork = std::max<std::int64_t>(0, unifiedWork - prodModelUsed);

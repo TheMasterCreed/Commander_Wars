@@ -565,6 +565,41 @@ void CoordinatedAi::deserializeObject(QDataStream & pStream)
     m_unifiedOpenSites.clear();
     m_unifiedBuildQueue.clear();
     m_unifiedBuildCursor = 0;
+    invalidateActionCaches();
+    m_enemyProdCache.clear();
+}
+
+Coordinator::DamageOracle & CoordinatedAi::sharedAverageOracle()
+{
+    if (!m_sharedAverageOracle.has_value())
+    {
+        m_sharedAverageOracle.emplace(*m_pMap);
+    }
+    m_sharedAverageOracle->clearLuckPeek();
+    m_sharedAverageOracle->ensureActionEpoch(*m_pMap);
+    return *m_sharedAverageOracle;
+}
+
+Coordinator::DamageOracle & CoordinatedAi::sharedLuckOracle()
+{
+    if (!m_sharedLuckOracle.has_value())
+    {
+        m_sharedLuckOracle.emplace(*m_pMap);
+    }
+    m_sharedLuckOracle->ensureActionEpoch(*m_pMap);
+    return *m_sharedLuckOracle;
+}
+
+void CoordinatedAi::invalidateActionCaches()
+{
+    if (m_sharedAverageOracle.has_value())
+    {
+        m_sharedAverageOracle->invalidateActionEpoch();
+    }
+    if (m_sharedLuckOracle.has_value())
+    {
+        m_sharedLuckOracle->invalidateActionEpoch();
+    }
 }
 
 std::int64_t & CoordinatedAi::ensureTurnWorkPool(bool * freshlySeededOut)
@@ -575,6 +610,8 @@ std::int64_t & CoordinatedAi::ensureTurnWorkPool(bool * freshlySeededOut)
     {
         m_turnWorkDay = curDay;
         m_turnWorkRemaining = Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
+        m_enemyProdCache.clear();
+        invalidateActionCaches();
     }
     if (freshlySeededOut != nullptr)
         *freshlySeededOut = fresh;
@@ -879,13 +916,13 @@ struct CoordinatedAi::TurnPlanWorkspace
     explicit TurnPlanWorkspace(GameMap & mapRef, const Coordinator::BattlefieldKnowledge & know,
                                const Coordinator::AttackOpportunityField & reach,
                                std::span<const Coordinator::PropertyFacts> props,
-                               const Coordinator::PropertyStockField & stock)
-        : oracle(mapRef)
-        , replyOracle(mapRef)
+                               const Coordinator::PropertyStockField & stock,
+                               Coordinator::DamageOracle & luckOracleRef,
+                               Coordinator::DamageOracle & avgOracleRef)
+        : oracle(luckOracleRef)
+        , replyOracle(avgOracleRef)
         , replyFacts(mapRef, know, reach, props, stock, replyOracle)
     {
-        oracle.clear();
-        replyOracle.clear();
     }
 
     Coordinator::DecisionTraceIdentity traceIdentity;
@@ -895,8 +932,8 @@ struct CoordinatedAi::TurnPlanWorkspace
     bool directUnifiedActing{false};
     Coordinator::AssignmentInput input;
     std::optional<Coordinator::JointPlanStockValuer> stockValuer;
-    Coordinator::DamageOracle oracle;
-    Coordinator::DamageOracle replyOracle;
+    Coordinator::DamageOracle & oracle;
+    Coordinator::DamageOracle & replyOracle;
     Coordinator::ReplyFactsBuilder replyFacts;
     std::shared_ptr<const Coordinator::ReplyBoard> replyBoard;
     Coordinator::BundleBuildStats buildStats;
@@ -1279,7 +1316,8 @@ void CoordinatedAi::seedAndSolveUnifiedAssignment(TurnPlanWorkspace & ws)
             auto evidence = Coordinator::planUnifiedTurn(
                 ws.traceIdentity, *m_pMap, m_dayStartKnowledge, m_mobilityFields, *handoff.handoff,
                 *ws.replyBoard, m_propertyStock, m_assignment, m_properties, combatAllowance,
-                &ws.replyFacts, m_turnLuckNonce, rememberedStealth, &turnWork, seedTurnPool);
+                &ws.replyFacts, m_turnLuckNonce, rememberedStealth, &turnWork, seedTurnPool,
+                &ws.replyOracle, &ws.oracle, &m_enemyProdCache);
             turnWork += prodReserve;
             ws.combatCompareNanos = planningNanosSince(combatStart, timeCombat);
             if (timeCombat)
@@ -1423,7 +1461,8 @@ void CoordinatedAi::buildTurnPlan()
         return;
     }
 
-    TurnPlanWorkspace ws(*m_pMap, m_dayStartKnowledge, m_attackOpportunities, m_properties, m_propertyStock);
+    TurnPlanWorkspace ws(*m_pMap, m_dayStartKnowledge, m_attackOpportunities, m_properties, m_propertyStock,
+                         sharedLuckOracle(), sharedAverageOracle());
     ws.traceIdentity = traceIdentity;
     ws.timed = timed;
     ws.profilePath = unifiedProfilePath();
@@ -2213,6 +2252,7 @@ bool CoordinatedAi::performPlannedAction(
     {
         m_pendingUnload = true;
     }
+    invalidateActionCaches();
     emit sigPerformAction(actionToEmit);
     return true;
 }
@@ -2257,7 +2297,7 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
             const auto liveKnowledge = Coordinator::BattlefieldKnowledge::capture(*m_pMap, *m_pPlayer);
             updateStealthMemory(liveKnowledge);
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
-            Coordinator::DamageOracle liveOracle(*m_pMap);
+            Coordinator::DamageOracle & liveOracle = sharedAverageOracle();
             if (profileEnabled)
             {
                 const auto now = ProfileClock::now();
@@ -2272,7 +2312,7 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
             std::int64_t modelWork = modelShare;
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedStealth, &modelWork);
+                rememberedStealth, &modelWork, &m_enemyProdCache);
             const std::int64_t modelUsed = std::max<std::int64_t>(0, modelShare - std::max<std::int64_t>(0, modelWork));
             turnWork = std::max<std::int64_t>(0, turnWork - modelUsed);
             if (profileEnabled)
@@ -2412,6 +2452,7 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
         {
             m_unifiedProductionFunds = std::max<qint32>(0, m_pPlayer->getFunds() - matchedCost);
             std::erase(m_unifiedOpenSites, order.tile);
+            invalidateActionCaches();
             emit sigPerformAction(pAction);
             return true;
         }
@@ -2745,11 +2786,11 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
         {
             const auto liveKnowledge = Coordinator::BattlefieldKnowledge::capture(*m_pMap, *m_pPlayer);
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
-            Coordinator::DamageOracle liveOracle(*m_pMap);
+            Coordinator::DamageOracle & liveOracle = sharedAverageOracle();
             const auto rememberedStealth = rememberedStealthEnemies();
             cachedProdModel.emplace(Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *m_pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, true,
-                rememberedStealth, &buildingProdWork));
+                rememberedStealth, &buildingProdWork, &m_enemyProdCache));
         }
         return *cachedProdModel;
     };
@@ -2848,6 +2889,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                 }
                 if (pAction->isFinalStep() && pAction->canBePerformed())
                 {
+                    invalidateActionCaches();
                     emit sigPerformAction(pAction);
                     return true;
                 }
@@ -2899,6 +2941,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                     addSelectedFieldData(pAction, bestTarget);
                     if (pAction->isFinalStep() && pAction->canBePerformed())
                     {
+                        invalidateActionCaches();
                         emit sigPerformAction(pAction);
                         return true;
                     }
@@ -2995,6 +3038,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                     (!bestMortar.hitsUnmovedFriendly && bestMortar.friendlyLoss == 0);
                 if (bestMortar.netValue > 0 && splashOk)
                 {
+                    invalidateActionCaches();
                     emit sigPerformAction(pAction);
                     return true;
                 }
@@ -3009,6 +3053,7 @@ bool CoordinatedAi::tryExecuteUnifiedBuildingActions(bool allowFriendlySplash)
                 allowFriendlySplash || (quote.friendlyLoss == 0);
             if (quote.netValue > 0 && friendlySafe)
             {
+                invalidateActionCaches();
                 emit sigPerformAction(pAction);
                 return true;
             }
@@ -3133,7 +3178,7 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
     const std::int32_t horizon = std::max<std::int32_t>(0, m_propertyStock.horizonTurns());
     const std::int32_t capPts = m_propertyStock.capturePointsToCapture() > 0
         ? m_propertyStock.capturePointsToCapture() : Unit::MAX_CAPTURE_POINTS;
-    Coordinator::DamageOracle oracle(*m_pMap);
+    Coordinator::DamageOracle & oracle = sharedAverageOracle();
 
     spGameAction bestAction;
     Coordinator::TilePoint bestTargetCenter = Coordinator::INVALID_TILE;
@@ -3319,6 +3364,7 @@ bool CoordinatedAi::tryExecuteUnifiedSiloAction(bool allowUnmovedFriendlySplash)
         addSelectedFieldData(bestAction, QPoint(bestTargetCenter.x, bestTargetCenter.y));
         if (bestAction->isFinalStep() && bestAction->canBePerformed())
         {
+            invalidateActionCaches();
             emit sigPerformAction(bestAction);
             return true;
         }
@@ -3489,11 +3535,11 @@ CoordinatedAi::CounterfactualCoEval CoordinatedAi::evaluateCounterfactualCoBoard
         Coordinator::toMilliFunds(std::max<qint32>(0, m_pPlayer->getFunds()));
     const Coordinator::MilliFunds spendableFunds =
         std::max<Coordinator::MilliFunds>(0, baseFunds - tac.ownServiceSpend);
-    Coordinator::DamageOracle prodOracle(*m_pMap);
+    Coordinator::DamageOracle & prodOracle = sharedAverageOracle();
     const auto rememberedStealth = rememberedStealthEnemies();
     const auto model = Coordinator::buildLiveUnifiedProductionModel(
         *m_pMap, *m_pPlayer, m_dayStartKnowledge, m_mobilityFields, prodOracle, m_properties, m_propertyStock, false,
-        rememberedStealth, &m_turnWorkRemaining);
+        rememberedStealth, &m_turnWorkRemaining, &m_enemyProdCache);
     const auto prodPlan = model.planBuilds(postPlanOpenSites, spendableFunds, {}, &m_turnWorkRemaining);
     if (prodPlan.budgetExhausted)
     {
@@ -3664,6 +3710,7 @@ bool CoordinatedAi::tryExecuteUnifiedCoBoarding()
         pAction->setTarget(bestUnit->getPosition());
         if (pAction->canBePerformed() && pAction->isFinalStep())
         {
+            invalidateActionCaches();
             emit sigPerformAction(pAction);
             return true;
         }
@@ -3913,6 +3960,7 @@ bool CoordinatedAi::tryExecuteUnifiedUnitSpecialActions()
 
     if (bestNet > 0 && bestAction.get() != nullptr && bestAction->isFinalStep() && bestAction->canBePerformed())
     {
+        invalidateActionCaches();
         emit sigPerformAction(bestAction);
         return true;
     }
@@ -4006,18 +4054,18 @@ struct CoordinatedAi::StealthUpdateWorkspace
     explicit StealthUpdateWorkspace(const Coordinator::BattlefieldKnowledge & know,
                                     qint32 day,
                                     qint32 hor,
-                                    GameMap & mapRef)
+                                    Coordinator::DamageOracle & oracleRef)
         : knowledge(know)
         , currentDay(day)
         , horizon(hor)
-        , ambushOracle(mapRef)
+        , ambushOracle(oracleRef)
     {
     }
 
     const Coordinator::BattlefieldKnowledge & knowledge;
     qint32 currentDay{0};
     qint32 horizon{0};
-    Coordinator::DamageOracle ambushOracle;
+    Coordinator::DamageOracle & ambushOracle;
     std::vector<Coordinator::TilePoint> friendlyAndAlliedTiles;
     std::vector<VisibleUnitRef> visibleEnemies;
     std::vector<VisibleUnitRef> allVisibleUnits;
@@ -4702,7 +4750,7 @@ void CoordinatedAi::updateStealthMemory(const Coordinator::BattlefieldKnowledge 
     const qint32 horizon = std::max<qint32>(0, Coordinator::makeValuationContext(*m_pMap).horizonTurns);
     m_visibleEnemyUnitIdsAtPlanStart.clear();
 
-    StealthUpdateWorkspace ws(knowledge, currentDay, horizon, *m_pMap);
+    StealthUpdateWorkspace ws(knowledge, currentDay, horizon, sharedAverageOracle());
     collectStealthSnapshotUnits(ws);
     propagateHiddenStealthMemories(ws);
 
@@ -4824,7 +4872,7 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
         {
             const auto liveKnowledge = Coordinator::BattlefieldKnowledge::capture(*m_pMap, *pPlayer);
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
-            Coordinator::DamageOracle liveOracle(*m_pMap);
+            Coordinator::DamageOracle & liveOracle = sharedAverageOracle();
             const auto rememberedStealth = rememberedStealthEnemies();
             std::int64_t snapProdWork =
                 (m_pMap != nullptr && pPlayer == m_pPlayer && m_turnWorkDay == m_pMap->getCurrentDay() &&
@@ -4833,7 +4881,7 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
                     : Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedStealth, &snapProdWork);
+                rememberedStealth, &snapProdWork, &m_enemyProdCache);
             snap.productionPlan = model.planBuilds(
                 snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapProdWork);
             snap.productionValid = true;

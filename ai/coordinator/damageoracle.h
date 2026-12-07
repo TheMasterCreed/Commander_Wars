@@ -4,10 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
-#include <QHash>
 #include <QString>
 #include <QtGlobal>
 
@@ -26,6 +25,12 @@ namespace Coordinator
         None = 0,
         Primary = 1,
         Secondary = 2,
+    };
+
+    enum class DamageQueryMode : std::uint8_t
+    {
+        Average = 0,
+        LuckPeek = 1,
     };
 
     quint32 computePeekedShotSeed(quint32 turnNonce, qint32 attackerUniqueId,
@@ -96,6 +101,8 @@ namespace Coordinator
                                                                  bool firstHasAmmo, bool secondHasAmmo);
         void setLuckPeek(quint32 turnNonce, qint32 ownPlayerId);
         void clearLuckPeek();
+        void ensureActionEpoch(GameMap & map);
+        void invalidateActionEpoch();
         void clear();
         void clearCachedDamage();
 
@@ -110,27 +117,47 @@ namespace Coordinator
         }
 
     private:
-        struct Key
+        struct ActionEpoch
         {
-            std::int32_t attackerUnitIndex{NO_UNIT};
-            std::int32_t defenderUnitIndex{NO_UNIT};
+            const GameMap* map{nullptr};
+            qint32 day{-1};
+            qint32 currentPlayerId{NO_OWNER};
+            qint32 width{0};
+            qint32 height{0};
+            qint32 terrainGeneration{0};
+            std::uint64_t buildingGeneration{0};
+            std::uint64_t buildingOwnerHash{0};
+            std::uint64_t scriptEpoch{0};
+            qint32 damageFormula{0};
+            qint32 terrainDefense{0};
+            qint32 fogMode{0};
+            bool hpDefenseReduction{false};
+            bool rankingSystem{false};
+            bool coGlobalD2D{true};
+            bool enableDayToDayCoAbilities{true};
+            QString weatherId;
+            std::uint64_t playerStateHash{0};
+            std::uint64_t unitStateHash{0};
+            bool valid{false};
+
+            friend bool operator==(const ActionEpoch &, const ActionEpoch &) = default;
+        };
+
+        struct DamageKey
+        {
+            std::int32_t attackerUniqueId{NO_UNIT};
+            std::int32_t defenderUniqueId{NO_UNIT};
             std::int32_t attackerX{0};
             std::int32_t attackerY{0};
             std::int32_t defenderX{0};
             std::int32_t defenderY{0};
-
-            friend bool operator==(const Key &, const Key &) = default;
-        };
-
-        struct ProjectedKey
-        {
-            Key tiles;
             std::int32_t actorCentiHp{0};
             std::int32_t targetCentiHp{0};
             std::array<int, 2> actorAmmo{0, 0};
             std::array<int, 2> targetAmmo{0, 0};
+            DamageQueryMode queryMode{DamageQueryMode::Average};
 
-            friend bool operator==(const ProjectedKey &, const ProjectedKey &) = default;
+            friend bool operator==(const DamageKey &, const DamageKey &) = default;
         };
 
         struct WeaponKey
@@ -141,19 +168,25 @@ namespace Coordinator
             friend bool operator==(const WeaponKey &, const WeaponKey &) = default;
         };
 
-        struct KeyHash
+        struct EstimateEntry
         {
-            std::size_t operator()(const Key & k) const noexcept;
+            bool occupied{false};
+            DamageKey key;
+            DamageEstimate value;
         };
 
-        struct ProjectedKeyHash
+        struct ProjectedEntry
         {
-            std::size_t operator()(const ProjectedKey & k) const noexcept;
+            bool occupied{false};
+            DamageKey key;
+            OwnFireReport value;
         };
 
-        struct WeaponKeyHash
+        struct WeaponEntry
         {
-            std::size_t operator()(const WeaponKey & k) const noexcept;
+            bool occupied{false};
+            WeaponKey key;
+            double value{0.0};
         };
 
         struct WeaponSlot
@@ -163,6 +196,16 @@ namespace Coordinator
             std::int32_t weaponType{0};
         };
 
+        const DamageEstimate* findEstimate(const DamageKey & key) const;
+        void insertEstimate(const DamageKey & key, const DamageEstimate & value);
+
+        const OwnFireReport* findProjected(const DamageKey & key) const;
+        void insertProjected(const DamageKey & key, const OwnFireReport & value);
+
+        const double* findWeaponDamage(const WeaponKey & key) const;
+        void insertWeaponDamage(const WeaponKey & key, double value);
+
+        DamageQueryMode queryModeFor(Unit & attacker) const;
         void configureShotLuckScope(Unit & attacker, const TilePoint & attackerTile,
                                     const TilePoint & defenderTile, double attackerHp, double defenderHp,
                                     std::optional<GlobalUtils::ScopedDeterministicSeed> & outScope) const;
@@ -171,10 +214,13 @@ namespace Coordinator
                               std::int32_t minRange, std::int32_t maxRange);
 
         GameMap* m_pMap{nullptr};
-        std::unordered_map<ProjectedKey, OwnFireReport, ProjectedKeyHash> m_projected;
-        // Hp is read live and never keyed on, so nothing may take damage between clear() calls.
-        std::unordered_map<Key, DamageEstimate, KeyHash> m_estimates;
-        std::unordered_map<WeaponKey, double, WeaponKeyHash> m_weaponBaseDamage;
+        ActionEpoch m_actionEpoch;
+        std::vector<ProjectedEntry> m_projected;
+        std::size_t m_projectedCount{0};
+        std::vector<EstimateEntry> m_estimates;
+        std::size_t m_estimateCount{0};
+        std::vector<WeaponEntry> m_weaponBaseDamage;
+        std::size_t m_weaponCount{0};
         std::int64_t m_callCount{0};
         std::int64_t m_hitCount{0};
         bool m_luckPeekEnabled{false};

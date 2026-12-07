@@ -353,17 +353,25 @@ namespace Coordinator
         return m_rawArrivals.emplace(key, readArrivals(UNBOUNDED_ACTIVATIONS)).first->second;
     }
 
-    PropertyStockField::ArrivalVectors PropertyStockField::readArrivals(std::int32_t readLimit) const
+    PropertyStockField::ArrivalVectors PropertyStockField::readArrivalsFrom(
+        const ActivationField & reach,
+        std::span<const TilePoint> columnTiles,
+        std::int32_t readLimit)
     {
         ArrivalVectors arrivals;
-        arrivals.activations.reserve(m_columnTiles.size());
-        arrivals.spent.reserve(m_columnTiles.size());
-        for (const TilePoint & column : m_columnTiles)
+        arrivals.activations.reserve(columnTiles.size());
+        arrivals.spent.reserve(columnTiles.size());
+        for (const TilePoint & column : columnTiles)
         {
-            arrivals.activations.push_back(m_reach.activations(column.x, column.y, readLimit));
-            arrivals.spent.push_back(m_reach.spent(column.x, column.y, readLimit));
+            arrivals.activations.push_back(reach.activations(column.x, column.y, readLimit));
+            arrivals.spent.push_back(reach.spent(column.x, column.y, readLimit));
         }
         return arrivals;
+    }
+
+    PropertyStockField::ArrivalVectors PropertyStockField::readArrivals(std::int32_t readLimit) const
+    {
+        return readArrivalsFrom(m_reach, m_columnTiles, readLimit);
     }
 
     void PropertyStockField::prepareLaterList(const PropertyStockRow & row, const PropertyStockActor & mover,

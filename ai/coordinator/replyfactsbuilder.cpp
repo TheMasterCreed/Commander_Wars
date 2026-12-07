@@ -4,12 +4,15 @@
 #include <chrono>
 #include <cstdlib>
 
+#include <QHash>
+
 #include "ai/coordinator/bundlebuilder.h"
 
 #include "game/building.h"
 #include "game/co.h"
 #include "game/gamemap.h"
 #include "game/gamerules.h"
+#include "game/mapentityindex.h"
 #include "game/player.h"
 #include "game/terrain.h"
 #include "game/unit.h"
@@ -20,32 +23,44 @@ namespace
     using Clock = std::chrono::steady_clock;
     // A counter answers an adjacent shot.
     constexpr std::int32_t COUNTER_DISTANCE = 1;
+    constexpr std::size_t INITIAL_ACTOR_TABLE_CAPACITY = 64;
+    constexpr std::size_t INITIAL_COST_TABLE_CAPACITY = 32;
+    constexpr std::uint64_t HASH_INC = 0x9e3779b97f4a7c15ULL;
+    constexpr std::uint64_t HASH_MUL1 = 0xbf58476d1ce4e5b9ULL;
+    constexpr std::uint64_t HASH_MUL2 = 0x94d049bb133111ebULL;
+    constexpr int HASH_SHIFT_A = 30;
+    constexpr int HASH_SHIFT_B = 27;
+    constexpr int HASH_SHIFT_C = 31;
 
-    bool mapHasCombatModifiers(GameMap & map, std::span<const Coordinator::PropertyFacts> properties)
+    std::uint64_t mixHash(std::uint64_t acc, std::uint64_t value) noexcept
     {
-        for (qint32 pid = 0; pid < map.getPlayerCount(); ++pid)
+        std::uint64_t z = acc ^ (value + HASH_INC);
+        z = (z ^ (z >> HASH_SHIFT_A)) * HASH_MUL1;
+        z = (z ^ (z >> HASH_SHIFT_B)) * HASH_MUL2;
+        return z ^ (z >> HASH_SHIFT_C);
+    }
+
+    std::uint64_t hashActorCoords(std::int32_t actorIndex, std::int32_t x, std::int32_t y) noexcept
+    {
+        std::uint64_t h = mixHash(0, static_cast<std::uint64_t>(static_cast<std::uint32_t>(actorIndex)));
+        h = mixHash(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)));
+        return mixHash(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(y)));
+    }
+
+    bool ownerHasCombatBonusBuilding(MapEntityIndex & entityIndex, const Player* pOwner)
+    {
+        for (Building* pB : entityIndex.ownedBuildingsWithCallback(pOwner, BuildingBonusCallback::GetOffensiveBonus))
         {
-            Player * pPlayer = map.getPlayer(pid);
-            if (pPlayer != nullptr && !pPlayer->getIsDefeated() &&
-                (pPlayer->getCO(0) != nullptr || pPlayer->getCO(1) != nullptr))
-                return true;
-        }
-        GameRules * pRules = map.getGameRules();
-        if (pRules != nullptr)
-        {
-            if (pRules->getRankingSystem())
-                return true;
-            if (Weather * pWeather = pRules->getCurrentWeather();
-                pWeather != nullptr && (pWeather->getOffensiveModifier() != 0 || pWeather->getDefensiveModifier() != 0))
-                return true;
-        }
-        for (const auto & prop : properties)
-        {
-            if (Terrain * pT = map.getTerrain(prop.x, prop.y))
+            if (pB != nullptr && pB->getOffensiveBonus() != 0)
             {
-                if (Building * pB = pT->getBuilding();
-                    pB != nullptr && (pB->getOffensiveBonus() != 0 || pB->getDefensiveBonus() != 0))
-                    return true;
+                return true;
+            }
+        }
+        for (Building* pB : entityIndex.ownedBuildingsWithCallback(pOwner, BuildingBonusCallback::GetDefensiveBonus))
+        {
+            if (pB != nullptr && pB->getDefensiveBonus() != 0)
+            {
+                return true;
             }
         }
         return false;
@@ -54,6 +69,53 @@ namespace
 
 namespace Coordinator
 {
+    bool mapHasCombatModifiers(GameMap & map)
+    {
+        const qint32 playerCount = map.getPlayerCount();
+        for (qint32 pid = 0; pid < playerCount; ++pid)
+        {
+            Player * pPlayer = map.getPlayer(pid);
+            if (pPlayer == nullptr || pPlayer->getIsDefeated())
+            {
+                continue;
+            }
+            const qint32 maxCo = pPlayer->getMaxCoCount();
+            for (qint32 slot = 0; slot < maxCo; ++slot)
+            {
+                if (pPlayer->getCO(static_cast<quint8>(slot)) != nullptr)
+                {
+                    return true;
+                }
+            }
+        }
+        GameRules * pRules = map.getGameRules();
+        if (pRules != nullptr)
+        {
+            if (pRules->getRankingSystem())
+            {
+                return true;
+            }
+            if (Weather * pWeather = pRules->getCurrentWeather();
+                pWeather != nullptr && (pWeather->getOffensiveModifier() != 0 || pWeather->getDefensiveModifier() != 0))
+            {
+                return true;
+            }
+        }
+        MapEntityIndex & entityIndex = map.getEntityIndex();
+        if (ownerHasCombatBonusBuilding(entityIndex, nullptr))
+        {
+            return true;
+        }
+        for (qint32 pid = 0; pid < playerCount; ++pid)
+        {
+            Player * pPlayer = map.getPlayer(pid);
+            if (pPlayer != nullptr && ownerHasCombatBonusBuilding(entityIndex, pPlayer))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     CaptureDamageFormula damageFormula(GameEnums::DamageFormula formula)
     {
         switch (formula)
@@ -129,7 +191,11 @@ namespace Coordinator
           m_propertyStock(propertyStock),
           m_oracle(oracle),
           m_emptyBoard(knowledge.width(), knowledge.height(), {}, {}),
-          m_hasCombatModifiers(mapHasCombatModifiers(map, properties)),
+          m_width(knowledge.width()),
+          m_height(knowledge.height()),
+          m_tiles(static_cast<std::size_t>(std::max<std::int32_t>(0, knowledge.width())) *
+                  static_cast<std::size_t>(std::max<std::int32_t>(0, knowledge.height()))),
+          m_hasCombatModifiers(mapHasCombatModifiers(map)),
           m_profileTimings(std::getenv("COW_UNIFIED_PROFILE") != nullptr)
     {
     }
@@ -150,10 +216,13 @@ namespace Coordinator
 
     std::shared_ptr<const ReplyTileFacts> ReplyFactsBuilder::cachedTileFacts(const TilePoint & target)
     {
-        const auto cached = m_tiles.find(TileKey{target.x, target.y});
-        if (cached != m_tiles.end())
+        const bool inBounds = target.x >= 0 && target.y >= 0 && target.x < m_width && target.y < m_height;
+        const std::size_t slot = inBounds
+            ? static_cast<std::size_t>(target.y) * static_cast<std::size_t>(m_width) + static_cast<std::size_t>(target.x)
+            : 0;
+        if (inBounds && m_tiles[slot] != nullptr)
         {
-            return cached->second;
+            return m_tiles[slot];
         }
         auto facts = std::make_shared<ReplyTileFacts>();
         facts->target = target;
@@ -165,7 +234,128 @@ namespace Coordinator
             }
         });
         ++m_stats.tileFacts;
-        return m_tiles.emplace(TileKey{target.x, target.y}, std::move(facts)).first->second;
+        if (inBounds)
+        {
+            m_tiles[slot] = facts;
+        }
+        return facts;
+    }
+
+    std::shared_ptr<const ReplyFacts> ReplyFactsBuilder::findActorFacts(const ActorKey & key) const
+    {
+        if (m_actors.empty())
+        {
+            return nullptr;
+        }
+        const std::size_t mask = m_actors.size() - 1;
+        std::size_t slot = static_cast<std::size_t>(hashActorCoords(key.actorIndex, key.x, key.y)) & mask;
+        while (m_actors[slot].occupied)
+        {
+            if (m_actors[slot].key == key)
+            {
+                return m_actors[slot].value;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return nullptr;
+    }
+
+    void ReplyFactsBuilder::insertActorFacts(const ActorKey & key, const std::shared_ptr<const ReplyFacts> & value)
+    {
+        if (m_actors.empty())
+        {
+            m_actors.resize(INITIAL_ACTOR_TABLE_CAPACITY);
+        }
+        else if ((m_actorCount + 1) * 2 > m_actors.size())
+        {
+            std::vector<ActorEntry> next(m_actors.size() * 2);
+            const std::size_t nextMask = next.size() - 1;
+            for (ActorEntry & entry : m_actors)
+            {
+                if (!entry.occupied)
+                {
+                    continue;
+                }
+                std::size_t slot =
+                    static_cast<std::size_t>(hashActorCoords(entry.key.actorIndex, entry.key.x, entry.key.y)) & nextMask;
+                while (next[slot].occupied)
+                {
+                    slot = (slot + 1) & nextMask;
+                }
+                next[slot] = std::move(entry);
+            }
+            m_actors.swap(next);
+        }
+        const std::size_t mask = m_actors.size() - 1;
+        std::size_t slot = static_cast<std::size_t>(hashActorCoords(key.actorIndex, key.x, key.y)) & mask;
+        while (m_actors[slot].occupied)
+        {
+            if (m_actors[slot].key == key)
+            {
+                m_actors[slot].value = value;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+        m_actors[slot].occupied = true;
+        m_actors[slot].key = key;
+        m_actors[slot].value = value;
+        ++m_actorCount;
+    }
+
+    MilliFunds ReplyFactsBuilder::cachedBaseCost(const QString & unitId)
+    {
+        const std::uint64_t h = mixHash(0, static_cast<std::uint64_t>(qHash(unitId)));
+        if (!m_baseCosts.empty())
+        {
+            const std::size_t mask = m_baseCosts.size() - 1;
+            std::size_t slot = static_cast<std::size_t>(h) & mask;
+            while (m_baseCosts[slot].occupied)
+            {
+                if (m_baseCosts[slot].unitId == unitId)
+                {
+                    return m_baseCosts[slot].cost;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        // getBaseCosts answers -1 for a type without a cost.
+        const MilliFunds cost = toMilliFunds(std::max(Unit::getBaseCosts(unitId, &m_map), 0));
+        if (m_baseCosts.empty())
+        {
+            m_baseCosts.resize(INITIAL_COST_TABLE_CAPACITY);
+        }
+        else if ((m_baseCostCount + 1) * 2 > m_baseCosts.size())
+        {
+            std::vector<BaseCostEntry> next(m_baseCosts.size() * 2);
+            const std::size_t nextMask = next.size() - 1;
+            for (BaseCostEntry & entry : m_baseCosts)
+            {
+                if (!entry.occupied)
+                {
+                    continue;
+                }
+                std::size_t slot =
+                    static_cast<std::size_t>(mixHash(0, static_cast<std::uint64_t>(qHash(entry.unitId)))) & nextMask;
+                while (next[slot].occupied)
+                {
+                    slot = (slot + 1) & nextMask;
+                }
+                next[slot] = std::move(entry);
+            }
+            m_baseCosts.swap(next);
+        }
+        const std::size_t mask = m_baseCosts.size() - 1;
+        std::size_t slot = static_cast<std::size_t>(h) & mask;
+        while (m_baseCosts[slot].occupied)
+        {
+            slot = (slot + 1) & mask;
+        }
+        m_baseCosts[slot].occupied = true;
+        m_baseCosts[slot].unitId = unitId;
+        m_baseCosts[slot].cost = cost;
+        ++m_baseCostCount;
+        return cost;
     }
 
     ReplyShooterFacts ReplyFactsBuilder::shooterFacts(const EnemyShot & shot, const TilePoint & target)
@@ -202,14 +392,7 @@ namespace Coordinator
     {
         const std::int32_t index = shooter.shooterIndex;
         const KnownUnit & unit = known(index);
-        auto base = m_baseCosts.find(unit.unitId);
-        if (base == m_baseCosts.end())
-        {
-            // getBaseCost answers -1 for a type without a cost.
-            const std::int32_t funds = std::max(Unit::getBaseCosts(unit.unitId, &m_map), 0);
-            base = m_baseCosts.emplace(unit.unitId, toMilliFunds(funds)).first;
-        }
-        shooter.cost = base->second;
+        shooter.cost = cachedBaseCost(unit.unitId);
         const TilePoint tile{unit.x, unit.y};
         const std::int32_t propertyIndex = m_propertyStock.propertyIndexAt(tile);
         const std::int32_t slot = m_propertyStock.columnSlotAt(tile);
@@ -262,11 +445,10 @@ namespace Coordinator
     std::shared_ptr<const ReplyFacts> ReplyFactsBuilder::factsFor(std::int32_t actorIndex, Unit & actor,
                                                                   const TilePoint & destination)
     {
-        const ActorKey key{actorIndex, TileKey{destination.x, destination.y}};
-        const auto cached = m_actors.find(key);
-        if (cached != m_actors.end())
+        const ActorKey key{actorIndex, destination.x, destination.y};
+        if (std::shared_ptr<const ReplyFacts> cached = findActorFacts(key); cached != nullptr)
         {
-            return cached->second;
+            return cached;
         }
         const auto started = m_profileTimings ? Clock::now() : Clock::time_point{};
         auto facts = std::make_shared<ReplyFacts>();
@@ -321,7 +503,8 @@ namespace Coordinator
             facts->shots.push_back(shot);
         }
         ++m_stats.actorFacts;
-        std::shared_ptr<const ReplyFacts> result = m_actors.emplace(key, std::move(facts)).first->second;
+        std::shared_ptr<const ReplyFacts> result = std::move(facts);
+        insertActorFacts(key, result);
         if (m_profileTimings)
             m_stats.nanos += nanosSince(started);
         return result;

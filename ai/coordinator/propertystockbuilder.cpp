@@ -18,6 +18,7 @@
 #include "ai/coordinator/masterassignmentprofile.h"
 #include "ai/coordinator/packingdualhint.h"
 #include "ai/coordinator/mobilityfieldcache.h"
+#include "ai/coordinator/unifiedthreadpool.h"
 #include "ai/coreai.h"
 
 #include "coreengine/gameconsole.h"
@@ -3041,6 +3042,48 @@ namespace Coordinator
             else
             {
                 field.m_theirs.rows.push_back(row);
+            }
+        }
+        {
+            std::vector<PropertyStockField::ArrivalKey> uniqueArrivalKeys;
+            uniqueArrivalKeys.reserve(field.m_ours.rows.size() + field.m_theirs.rows.size());
+            const auto addArrivalKey = [&](const PropertyStockRow & source) {
+                const PropertyStockField::ArrivalKey key{
+                    source.gridIdentity, source.movementPoints, source.tile.x, source.tile.y};
+                if (std::ranges::find(uniqueArrivalKeys, key) == uniqueArrivalKeys.end())
+                {
+                    uniqueArrivalKeys.push_back(key);
+                }
+            };
+            for (const PropertyStockRow & source : field.m_ours.rows)
+            {
+                addArrivalKey(source);
+            }
+            for (const PropertyStockRow & source : field.m_theirs.rows)
+            {
+                addArrivalKey(source);
+            }
+            const int threads = resolvedUnifiedThreadCount();
+            if (uniqueArrivalKeys.size() > 1 && threads > 1 && !detail::threadLocalInUnifiedPool())
+            {
+                const int workerCount = std::min<int>(threads, static_cast<int>(uniqueArrivalKeys.size()));
+                std::vector<ActivationField> workerReach(static_cast<std::size_t>(workerCount));
+                std::vector<PropertyStockField::ArrivalVectors> builtArrivals(uniqueArrivalKeys.size());
+                UnifiedThreadPool::instance().parallelFor(
+                    static_cast<int>(uniqueArrivalKeys.size()), workerCount,
+                    [&](int threadIdx, int idx) {
+                        const PropertyStockField::ArrivalKey & k = uniqueArrivalKeys[static_cast<std::size_t>(idx)];
+                        const MobilityCostGrid & grid = field.m_grids[static_cast<std::size_t>(k.gridIdentity)];
+                        ActivationField & reach = workerReach[static_cast<std::size_t>(threadIdx)];
+                        reach.build(grid, TilePoint{k.x, k.y}, k.movementPoints,
+                                    field.m_horizonTurns, field.m_columnTiles);
+                        builtArrivals[static_cast<std::size_t>(idx)] =
+                            PropertyStockField::readArrivalsFrom(reach, field.m_columnTiles, field.m_horizonTurns);
+                    });
+                for (std::size_t i = 0; i < uniqueArrivalKeys.size(); ++i)
+                {
+                    field.m_arrivals.emplace(uniqueArrivalKeys[i], std::move(builtArrivals[i]));
+                }
             }
         }
         for (const PropertyStockRow & source : field.m_ours.rows)

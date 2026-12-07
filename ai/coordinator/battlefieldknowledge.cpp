@@ -52,9 +52,10 @@ namespace
     }
 
     // Mirrors UnitPathFindingSystem::setMovepoints, which trims until the fuel cost fits.
-    qint32 fuelTrimmedMovementPoints(Unit & unit, const QPoint & position)
+    qint32 fuelTrimmedMovementPoints(Unit & unit, const QPoint & position, qint32 & rawMovementOut)
     {
         qint32 points = unit.getMovementpoints(position);
+        rawMovementOut = points;
         const qint32 fuel = unit.getFuel();
         if (fuel < 0)
         {
@@ -78,9 +79,11 @@ namespace
     void addAttackFacts(Coordinator::KnownUnit & known, Unit & unit, qint32 & currentTurnFuelTrimmedCappers)
     {
         const QPoint position(known.x, known.y);
-        known.movementPoints = fuelTrimmedMovementPoints(unit, position);
-        known.minRange = unit.getMinRange(position);
-        known.maxRange = unit.getMaxRange(position);
+        qint32 rawMovementPoints = 0;
+        known.movementPoints = fuelTrimmedMovementPoints(unit, position, rawMovementPoints);
+        const auto [minRange, maxRange] = unit.getAttackRangeBounds(position);
+        known.minRange = minRange;
+        known.maxRange = maxRange;
         known.canMoveAndFire = unit.canMoveAndFire(position);
         if (known.maxRange > 1)
         {
@@ -98,7 +101,7 @@ namespace
         }
         known.captureRate = unit.getCaptureRate(position);
         // Current turn trim only; zero does not imply the multi turn relaxation is inactive.
-        if (known.movementPoints < unit.getMovementpoints(position))
+        if (known.movementPoints < rawMovementPoints)
         {
             ++currentTurnFuelTrimmedCappers;
         }

@@ -291,6 +291,9 @@ namespace Coordinator
                                             const TilePoint & tile);
         const ArrivalVectors & rawArrivalsFrom(std::int32_t gridIdentity, std::int32_t movementPoints,
                                                const TilePoint & tile);
+        static ArrivalVectors readArrivalsFrom(const ActivationField & reach,
+                                               std::span<const TilePoint> columnTiles,
+                                               std::int32_t readLimit);
         ArrivalVectors readArrivals(std::int32_t readLimit) const;
         void prepareLaterList(const PropertyStockRow & row, const PropertyStockActor & mover,
                               std::span<const std::int32_t> nodeSlots, SequentialLaterList & later);

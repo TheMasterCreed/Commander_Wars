@@ -153,6 +153,48 @@ namespace Coordinator
             if (contested)
                 outTargets.push_back({targetTile, neutralIncome, neutralStake, ownLoss, std::move(occ), propIdx});
         }
+        template <typename CacheMap>
+        void prewarmTileForwards(
+            const std::vector<MobilityCostGrid> & grids,
+            CacheMap & tileForwardCache,
+            std::span<const ProdTileKey> missingKeys)
+        {
+            if (missingKeys.empty())
+                return;
+            const int preThreads = resolvedUnifiedThreadCount();
+            if (missingKeys.size() > 1 && preThreads > 1 && !detail::threadLocalInUnifiedPool())
+            {
+                std::vector<std::vector<std::int32_t>> built(missingKeys.size());
+                UnifiedThreadPool::instance().parallelFor(
+                    static_cast<int>(missingKeys.size()), preThreads,
+                    [&](int, int idx) {
+                        const ProdTileKey & k = missingKeys[static_cast<std::size_t>(idx)];
+                        built[static_cast<std::size_t>(idx)] =
+                            computeForwardDistances(grids[static_cast<std::size_t>(k.gridId)], TilePoint{k.x, k.y});
+                    });
+                for (std::size_t i = 0; i < missingKeys.size(); ++i)
+                    tileForwardCache.emplace(missingKeys[i], std::move(built[i]));
+                return;
+            }
+            for (const ProdTileKey & k : missingKeys)
+            {
+                tileForwardCache.emplace(
+                    k, computeForwardDistances(grids[static_cast<std::size_t>(k.gridId)], TilePoint{k.x, k.y}));
+            }
+        }
+
+        template <typename CacheMap>
+        void queueMissingTileForward(
+            const CacheMap & tileForwardCache,
+            std::vector<ProdTileKey> & pending,
+            int gridId, TilePoint tile)
+        {
+            if (gridId < 0 || tile == INVALID_TILE)
+                return;
+            const ProdTileKey key{gridId, tile.x, tile.y};
+            if (!tileForwardCache.contains(key) && std::ranges::find(pending, key) == pending.end())
+                pending.push_back(key);
+        }
     } // namespace
 
     struct UnifiedProductionModel::StaticTransportPrepCtx
@@ -651,6 +693,28 @@ namespace Coordinator
                     siteNeedsGrid[static_cast<std::size_t>(g) * siteCount + si] = 1;
             }
         }
+        std::vector<ProdTileKey> missingForwardKeys;
+        for (std::size_t g = 0; g < gridCount; ++g)
+        {
+            for (std::size_t si = 0; si < siteCount; ++si)
+            {
+                if (siteNeedsGrid[g * siteCount + si] != 0)
+                    queueMissingTileForward(sc.tileForwardCost, missingForwardKeys, static_cast<int>(g), m_input.sites[si].tile);
+            }
+        }
+        for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+        {
+            const auto & enemy = m_input.enemies[ei];
+            if (enemy.hp <= 0.0 || enemy.tile == INVALID_TILE || enemy.movementPoints <= 0)
+                continue;
+            int eGrid = !m_input.grids.empty() ? 0 : -1;
+            if (enemy.gridId >= 0 && enemy.gridId < static_cast<int>(gridCount))
+                eGrid = enemy.gridId;
+            if (eGrid >= 0)
+                queueMissingTileForward(sc.tileForwardCost, missingForwardKeys, eGrid, enemy.tile);
+        }
+        prewarmTileForwards(m_input.grids, sc.tileForwardCost, missingForwardKeys);
+
         for (std::size_t g = 0; g < gridCount; ++g)
         {
             bool anyForG = false;
@@ -694,14 +758,25 @@ namespace Coordinator
             }
         }
 
-        std::map<std::tuple<int, std::int32_t, std::int32_t, std::int32_t, std::vector<int>>, std::vector<std::int32_t>>
-            enemyTurnsCache;
+        struct ReverseTurnJob
+        {
+            int gridId{-1};
+            std::int32_t minRange{1};
+            std::int32_t maxRange{1};
+            std::int32_t movementPoints{0};
+            std::vector<int> targetIds;
+            std::vector<TilePoint> targetTiles;
+        };
+        std::vector<ReverseTurnJob> reverseJobs;
+        std::vector<int> tmplReverseJobIdx(tmplCount, -1);
         for (std::size_t ti = 0; ti < tmplCount; ++ti)
         {
-            pumpUiEventsIfDue();
             const auto & tmpl = m_input.templates[ti];
-            if (!tmpl.hasWeapons || tmpl.movementPoints <= 0)
+            if (!tmpl.hasWeapons || tmpl.movementPoints <= 0 ||
+                tmpl.gridId < 0 || tmpl.gridId >= static_cast<int>(gridCount))
+            {
                 continue;
+            }
             std::vector<TilePoint> targetTiles;
             std::vector<int> targetIds;
             for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
@@ -715,28 +790,67 @@ namespace Coordinator
             }
             if (targetTiles.empty())
                 continue;
-            const std::vector<std::int32_t> * turnsGrid = nullptr;
-            if (tmpl.gridId >= 0 && tmpl.gridId < static_cast<int>(gridCount))
+            const std::int32_t effMaxR = tmpl.tileMaxRange.empty()
+                ? tmpl.maxRange : std::max(tmpl.maxRange, tmpl.maxPossibleRange);
+            int foundIdx = -1;
+            for (std::size_t j = 0; j < reverseJobs.size(); ++j)
             {
-                const std::int32_t effMaxR = tmpl.tileMaxRange.empty()
-                    ? tmpl.maxRange : std::max(tmpl.maxRange, tmpl.maxPossibleRange);
-                const auto key = std::tuple{tmpl.gridId, tmpl.minRange, effMaxR, tmpl.movementPoints, targetIds};
-                auto [it, inserted] = enemyTurnsCache.emplace(key, std::vector<std::int32_t>{});
-                if (inserted)
-                    it->second = buildReverseTurnSteppedTurns(
-                        tmpl.gridId, targetTiles, tmpl.minRange, effMaxR, tmpl.movementPoints);
-                turnsGrid = &it->second;
+                const auto & existing = reverseJobs[j];
+                if (existing.gridId == tmpl.gridId && existing.minRange == tmpl.minRange &&
+                    existing.maxRange == effMaxR && existing.movementPoints == tmpl.movementPoints &&
+                    existing.targetIds == targetIds)
+                {
+                    foundIdx = static_cast<int>(j);
+                    break;
+                }
             }
+            if (foundIdx < 0)
+            {
+                foundIdx = static_cast<int>(reverseJobs.size());
+                reverseJobs.push_back(ReverseTurnJob{
+                    tmpl.gridId, tmpl.minRange, effMaxR, tmpl.movementPoints,
+                    std::move(targetIds), std::move(targetTiles)});
+            }
+            tmplReverseJobIdx[ti] = foundIdx;
+        }
+        std::vector<std::vector<std::int32_t>> builtReverseTurns(reverseJobs.size());
+        const int revThreads = resolvedUnifiedThreadCount();
+        if (reverseJobs.size() > 1 && revThreads > 1 && !detail::threadLocalInUnifiedPool())
+        {
+            UnifiedThreadPool::instance().parallelFor(
+                static_cast<int>(reverseJobs.size()), revThreads,
+                [&](int, int idx) {
+                    const auto & job = reverseJobs[static_cast<std::size_t>(idx)];
+                    builtReverseTurns[static_cast<std::size_t>(idx)] = buildReverseTurnSteppedTurns(
+                        job.gridId, job.targetTiles, job.minRange, job.maxRange, job.movementPoints);
+                });
+        }
+        else
+        {
+            for (std::size_t j = 0; j < reverseJobs.size(); ++j)
+            {
+                pumpUiEventsIfDue();
+                const auto & job = reverseJobs[j];
+                builtReverseTurns[j] = buildReverseTurnSteppedTurns(
+                    job.gridId, job.targetTiles, job.minRange, job.maxRange, job.movementPoints);
+            }
+        }
+        for (std::size_t ti = 0; ti < tmplCount; ++ti)
+        {
+            const int jobIdx = tmplReverseJobIdx[ti];
+            if (jobIdx < 0)
+                continue;
+            const auto & turnsGrid = builtReverseTurns[static_cast<std::size_t>(jobIdx)];
             for (std::size_t si = 0; si < siteCount; ++si)
             {
                 const TilePoint st = m_input.sites[si].tile;
-                if (turnsGrid != nullptr && st.x >= 0 && st.x < m_input.width && st.y >= 0 && st.y < m_input.height)
+                if (st.x >= 0 && st.x < m_input.width && st.y >= 0 && st.y < m_input.height)
                 {
                     const std::size_t cell =
                         static_cast<std::size_t>(st.y) * static_cast<std::size_t>(m_input.width) +
                         static_cast<std::size_t>(st.x);
-                    if (cell < turnsGrid->size() && (*turnsGrid)[cell] < UNIFIED_PROD_UNREACHABLE_TURNS)
-                        m_combatMoveTurns[si][ti] = (*turnsGrid)[cell];
+                    if (cell < turnsGrid.size() && turnsGrid[cell] < UNIFIED_PROD_UNREACHABLE_TURNS)
+                        m_combatMoveTurns[si][ti] = turnsGrid[cell];
                 }
             }
         }
@@ -767,6 +881,15 @@ namespace Coordinator
         }
         sc.siteToPropByGrid.resize(gridCount);
         sc.propToPropByGrid.resize(gridCount);
+        std::vector<ProdTileKey> missingPropForwards;
+        for (const int g : capperGrids)
+        {
+            for (std::size_t si = 0; si < siteCount; ++si)
+                queueMissingTileForward(sc.tileForwardCost, missingPropForwards, g, m_input.sites[si].tile);
+            for (std::size_t pA = 0; pA < propCount; ++pA)
+                queueMissingTileForward(sc.tileForwardCost, missingPropForwards, g, m_input.properties[pA].tile);
+        }
+        prewarmTileForwards(m_input.grids, sc.tileForwardCost, missingPropForwards);
         for (const int g : capperGrids)
         {
             auto & siteToProp = sc.siteToPropByGrid[static_cast<std::size_t>(g)];
@@ -830,6 +953,44 @@ namespace Coordinator
         }
 
         sc.enemyAttackTurnsGrid.resize(m_input.enemies.size());
+        std::vector<TurnSteppedKey> missingEnemyTsKeys;
+        for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+        {
+            const auto & e = m_input.enemies[ei];
+            if (e.tile == INVALID_TILE || cellCount == 0 || !e.canMoveAndFire || e.movementPoints <= 0 ||
+                ei >= m_enemyForwardCost.size() || m_enemyForwardCost[ei].empty())
+            {
+                continue;
+            }
+            int eGridId = !m_input.grids.empty() ? 0 : -1;
+            if (e.gridId >= 0 && e.gridId < static_cast<int>(gridCount))
+                eGridId = e.gridId;
+            if (eGridId < 0)
+                continue;
+            const auto & grid = m_input.grids[static_cast<std::size_t>(eGridId)];
+            if (grid.maxEdgeCost() <= 1 || !grid.onGrid(e.tile.x, e.tile.y))
+                continue;
+            const TurnSteppedKey tsKey{eGridId, e.tile.x, e.tile.y, e.movementPoints};
+            if (!sc.turnSteppedTurns.contains(tsKey) &&
+                std::ranges::find(missingEnemyTsKeys, tsKey) == missingEnemyTsKeys.end())
+            {
+                missingEnemyTsKeys.push_back(tsKey);
+            }
+        }
+        const int enemyTsThreads = resolvedUnifiedThreadCount();
+        if (missingEnemyTsKeys.size() > 1 && enemyTsThreads > 1 && !detail::threadLocalInUnifiedPool())
+        {
+            std::vector<std::vector<std::int32_t>> builtEnemyTs(missingEnemyTsKeys.size());
+            UnifiedThreadPool::instance().parallelFor(
+                static_cast<int>(missingEnemyTsKeys.size()), enemyTsThreads,
+                [&](int, int idx) {
+                    const auto & k = missingEnemyTsKeys[static_cast<std::size_t>(idx)];
+                    builtEnemyTs[static_cast<std::size_t>(idx)] = buildTurnSteppedTurns(
+                        m_input.grids[static_cast<std::size_t>(k.gridId)], TilePoint{k.x, k.y}, k.mp);
+                });
+            for (std::size_t i = 0; i < missingEnemyTsKeys.size(); ++i)
+                sc.turnSteppedTurns.emplace(missingEnemyTsKeys[i], std::move(builtEnemyTs[i]));
+        }
         std::vector<std::int32_t> ringBestCost;
         for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
         {

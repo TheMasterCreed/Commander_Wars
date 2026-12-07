@@ -14,6 +14,7 @@ class GameMap;
 namespace Coordinator
 {
     class BattlefieldKnowledge;
+    class DamageOracle;
     class MobilityFieldCache;
     struct PropertyFacts;
 
@@ -23,5 +24,7 @@ namespace Coordinator
         MobilityFieldCache & mobility,
         std::int64_t & work,
         std::optional<quint32> turnLuckNonce = std::nullopt,
-        std::span<const RememberedStealthEnemy> rememberedStealth = {});
+        std::span<const RememberedStealthEnemy> rememberedStealth = {},
+        DamageOracle * pSharedAverageOracle = nullptr,
+        DamageOracle * pSharedLuckOracle = nullptr);
 }

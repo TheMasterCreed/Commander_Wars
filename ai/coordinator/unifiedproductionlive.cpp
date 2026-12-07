@@ -207,18 +207,52 @@ namespace Coordinator
             return false;
         }
 
+        constexpr std::uint8_t BLOCK_SITE_FLAG_NEAR_FRIENDLY = 1;
+        constexpr std::uint8_t BLOCK_SITE_FLAG_OCC_VACATE_WAVE0 = 2;
+
+        std::vector<std::uint8_t> buildBlockDenialSiteFlags(
+            LiveBoardFactCache & ctx, const SideUnitRoster & ownRoster, const SideUnitRoster & enemyRoster)
+        {
+            std::vector<std::uint8_t> flags;
+            flags.reserve(enemyRoster.ownSiteTiles.size());
+            for (const TilePoint sTile : enemyRoster.ownSiteTiles)
+            {
+                std::uint8_t mask = 0;
+                if (anyFriendlyNearSite(ctx, ownRoster, sTile))
+                {
+                    mask |= BLOCK_SITE_FLAG_NEAR_FRIENDLY;
+                    const bool isOpenWave0 =
+                        std::ranges::find(enemyRoster.openWave0Tiles, sTile) != enemyRoster.openWave0Tiles.end();
+                    if (!isOpenWave0)
+                    {
+                        Unit * pOcc = (ctx.map.onMap(sTile.x, sTile.y) && ctx.map.getTerrain(sTile.x, sTile.y) != nullptr)
+                            ? ctx.map.getTerrain(sTile.x, sTile.y)->getUnit() : nullptr;
+                        const bool occCanVacateWave0 = pOcc != nullptr && pOcc->getOwner() != nullptr &&
+                            (ctx.knowledge.relation(pOcc->getOwner()->getPlayerID()) == Relation::Own ||
+                             (pOcc->getOwner() == &enemyRoster.viewer && pOcc->getMovementpoints(QPoint(sTile.x, sTile.y)) > 0));
+                        if (occCanVacateWave0)
+                            mask |= BLOCK_SITE_FLAG_OCC_VACATE_WAVE0;
+                    }
+                }
+                flags.push_back(mask);
+            }
+            return flags;
+        }
+
         MilliFunds evalEnemyBlockJob(
             const BlkJob & job, const UnifiedProductionModel & mdl0, const UnifiedProductionModel * mdl1,
             const ProductionPlan & ePlan0, const ProductionPlan & ePlan1,
             std::span<const TilePoint> openWave0Tiles, std::span<const TilePoint> ownSiteTiles,
             MilliFunds eWave0Budget, MilliFunds eWave1Budget,
-            bool hasParentPool, std::int64_t jobBudget, std::int64_t & jobWorkUsedOut)
+            bool hasParentPool, std::int64_t jobBudget, std::int64_t & jobWorkUsedOut,
+            std::uint8_t & jobExhaustedOut)
         {
             const auto tileBuilt = [](const ProductionPlan & plan, TilePoint t) {
                 return std::ranges::any_of(plan.orders, [t](const ProductionBuildOrder & o) { return o.tile == t; });
             };
             std::int64_t jobWork = std::max<std::int64_t>(0, jobBudget);
             std::int64_t * jobWorkPtr = hasParentPool ? &jobWork : nullptr;
+            jobExhaustedOut = 0;
             if (job.kind == BlkJobKind::OpenWave0Without)
             {
                 if (job.siteList.empty())
@@ -232,12 +266,16 @@ namespace Coordinator
                 }
                 const ProductionPlan p = mdl0.planBuilds(job.siteList, eWave0Budget, {}, jobWorkPtr);
                 jobWorkUsedOut = p.workUsed;
+                if (p.budgetExhausted || (hasParentPool && jobWork <= 0))
+                    jobExhaustedOut = 1;
                 return std::max<MilliFunds>(0, ePlan0.totalValue - p.totalValue);
             }
             if (job.kind == BlkJobKind::OccupiedWave0With)
             {
                 const ProductionPlan planWith = mdl0.planBuilds(job.siteList, eWave0Budget, {}, jobWorkPtr);
                 jobWorkUsedOut = planWith.workUsed;
+                if (planWith.budgetExhausted || (hasParentPool && jobWork <= 0))
+                    jobExhaustedOut = 1;
                 if (!tileBuilt(planWith, job.sTile))
                     return 0;
                 const MilliFunds baseVal = openWave0Tiles.empty() ? planWith.saveOnlyValue : ePlan0.totalValue;
@@ -256,6 +294,8 @@ namespace Coordinator
             }
             const ProductionPlan p1 = mdl1->planBuilds(job.siteList, eWave1Budget, {}, jobWorkPtr);
             jobWorkUsedOut = p1.workUsed;
+            if (p1.budgetExhausted || (hasParentPool && jobWork <= 0))
+                jobExhaustedOut = 1;
             return std::max<MilliFunds>(0, ePlan1.totalValue - p1.totalValue);
         }
 
@@ -264,7 +304,9 @@ namespace Coordinator
             const UnifiedProductionModel & eModel0, const UnifiedProductionModel * eModel1,
             const ProductionPlan & ePlan0, const ProductionPlan & ePlan1,
             MilliFunds eWave0Budget, MilliFunds eWave1Budget,
-            std::map<std::pair<int, int>, MilliFunds> & enemyBlockDenialByTile)
+            std::map<std::pair<int, int>, MilliFunds> & enemyBlockDenialByTile,
+            std::vector<std::pair<TilePoint, MilliFunds>> * localEntriesOut = nullptr,
+            bool * anyJobExhaustedOut = nullptr)
         {
             const auto tileBuilt = [](const ProductionPlan & plan, TilePoint t) {
                 return std::ranges::any_of(plan.orders, [t](const ProductionBuildOrder & o) { return o.tile == t; });
@@ -321,6 +363,7 @@ namespace Coordinator
 
             std::vector<MilliFunds> blkVals(blkJobs.size(), 0);
             std::vector<std::int64_t> blkWorkUsed(blkJobs.size(), 0);
+            std::vector<std::uint8_t> blkExhausted(blkJobs.size(), 0);
             std::int64_t * parentWork = ownRoster.input.workLeft;
             const bool hasParentPool = parentWork != nullptr;
             std::vector<std::int64_t> jobBudgets(blkJobs.size(), 0);
@@ -367,7 +410,8 @@ namespace Coordinator
                             m1Ptr, ePlan0, ePlan1, enemyRoster.openWave0Tiles, enemyRoster.ownSiteTiles,
                             eWave0Budget, eWave1Budget,
                             hasParentPool, jobBudgets[static_cast<std::size_t>(jIdx)],
-                            blkWorkUsed[static_cast<std::size_t>(jIdx)]);
+                            blkWorkUsed[static_cast<std::size_t>(jIdx)],
+                            blkExhausted[static_cast<std::size_t>(jIdx)]);
                     });
             }
             else
@@ -388,8 +432,12 @@ namespace Coordinator
                     blkVals[jIdx] = evalEnemyBlockJob(
                         blkJobs[jIdx], seq0, seq1 ? &*seq1 : nullptr, ePlan0, ePlan1,
                         enemyRoster.openWave0Tiles, enemyRoster.ownSiteTiles, eWave0Budget, eWave1Budget,
-                        hasParentPool, jobBudgets[jIdx], blkWorkUsed[jIdx]);
+                        hasParentPool, jobBudgets[jIdx], blkWorkUsed[jIdx], blkExhausted[jIdx]);
                 }
+            }
+            if (anyJobExhaustedOut != nullptr)
+            {
+                *anyJobExhaustedOut = std::ranges::any_of(blkExhausted, [](std::uint8_t v) { return v != 0; });
             }
             if (parentWork != nullptr)
             {
@@ -402,7 +450,103 @@ namespace Coordinator
                 {
                     auto & dst = enemyBlockDenialByTile[std::pair{blkJobs[jIdx].sTile.x, blkJobs[jIdx].sTile.y}];
                     dst = std::max(dst, blkVals[jIdx]);
+                    if (localEntriesOut != nullptr)
+                    {
+                        bool updated = false;
+                        for (auto & entry : *localEntriesOut)
+                        {
+                            if (entry.first == blkJobs[jIdx].sTile)
+                            {
+                                entry.second = std::max(entry.second, blkVals[jIdx]);
+                                updated = true;
+                                break;
+                            }
+                        }
+                        if (!updated)
+                            localEntriesOut->emplace_back(blkJobs[jIdx].sTile, blkVals[jIdx]);
+                    }
                 }
+            }
+        }
+
+        constexpr std::uint64_t ROLLOUT_HASH_INC = 0x9e3779b97f4a7c15ULL;
+        constexpr std::uint64_t ROLLOUT_HASH_MUL1 = 0xbf58476d1ce4e5b9ULL;
+        constexpr std::uint64_t ROLLOUT_HASH_MUL2 = 0x94d049bb133111ebULL;
+        constexpr int ROLLOUT_HASH_SHIFT_A = 30;
+        constexpr int ROLLOUT_HASH_SHIFT_B = 27;
+        constexpr int ROLLOUT_HASH_SHIFT_C = 31;
+
+        std::uint64_t mixRolloutHash(std::uint64_t acc, std::uint64_t value) noexcept
+        {
+            std::uint64_t z = acc ^ (value + ROLLOUT_HASH_INC);
+            z = (z ^ (z >> ROLLOUT_HASH_SHIFT_A)) * ROLLOUT_HASH_MUL1;
+            z = (z ^ (z >> ROLLOUT_HASH_SHIFT_B)) * ROLLOUT_HASH_MUL2;
+            return z ^ (z >> ROLLOUT_HASH_SHIFT_C);
+        }
+
+        std::uint64_t fingerprintEnemyRolloutInput(
+            qint32 ownerId, const ProductionModelInput & eInp,
+            const std::vector<TilePoint> & openWave0Tiles,
+            const std::vector<TilePoint> & ownSiteTiles,
+            MilliFunds wave0Budget, MilliFunds income) noexcept
+        {
+            std::uint64_t h = mixRolloutHash(0, static_cast<std::uint64_t>(static_cast<std::uint32_t>(ownerId)));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.width));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.height));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.horizonTurns));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(wave0Budget));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(income));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.nextTurnRepairBill));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.wave2RepairBill));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.totalFriendlyCombatCapital));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.totalEnemyCombatCapital));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.templates.size()));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.enemies.size()));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.sites.size()));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.properties.size()));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.friendlyCombatUnits.size()));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(openWave0Tiles.size()));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(ownSiteTiles.size()));
+            h = mixRolloutHash(h, static_cast<std::uint64_t>(eInp.computeOwnSiteSurpluses ? 1 : 0));
+            for (const auto & e : eInp.enemies)
+            {
+                h = mixRolloutHash(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(e.tile.x)));
+                h = mixRolloutHash(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(e.tile.y)));
+                h = mixRolloutHash(h, static_cast<std::uint64_t>(std::llround(e.hp * UNIFIED_PROD_PERCENT_SCALE)));
+            }
+            for (const auto & fu : eInp.friendlyCombatUnits)
+            {
+                h = mixRolloutHash(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(fu.tile.x)));
+                h = mixRolloutHash(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(fu.tile.y)));
+                h = mixRolloutHash(h, static_cast<std::uint64_t>(fu.liveCapital));
+            }
+            return h;
+        }
+
+        void appendProjectedEnemyWave0Spawns(
+            LiveBoardFactCache & ctx, SideUnitRoster & ownRoster, SideUnitRoster & enemyRoster,
+            Player & enemyPlayer, const ProductionModelInput & eInp, const ProductionPlan & ePlan0)
+        {
+            if (ePlan0.orders.empty())
+                return;
+            std::vector<ProjectedProductionSpawn> enemySpawns = buildProjectedSpawnsForOrders(
+                ctx, enemyPlayer, eInp, ePlan0, enemyRoster.templateProbes,
+                enemyRoster.hostileLiveUnits, enemyRoster.hostileLiveUnitKis, true);
+            for (auto & ps : enemySpawns)
+            {
+                ps.siteIdx = -1;
+                for (std::size_t si = 0; si < ownRoster.input.sites.size(); ++si)
+                {
+                    if (ownRoster.input.sites[si].tile == ps.tile)
+                    {
+                        ps.siteIdx = static_cast<int>(si);
+                        break;
+                    }
+                }
+                ps.gridId = ps.movementPoints > 0
+                    ? ctx.ensureInputGrid(enemyPlayer, ps.unitId, ownRoster.input, ownRoster.canonToLocal, ownRoster.localToCanon)
+                    : -1;
+                ownRoster.input.projectedEnemySpawns.push_back(std::move(ps));
             }
         }
 
@@ -418,7 +562,8 @@ namespace Coordinator
             std::vector<MilliFunds> & totalEnemyFutureCombatCap, std::size_t & totalEnemyProdSiteCnt,
             std::map<std::pair<int, int>, MilliFunds> & enemyBlockDenialByTile,
             double & plS3Prep, double & plS3Em0, double & plS3Em1, double & plS3Blk, ProfTimer & timer,
-            std::shared_ptr<UnifiedProductionModel> * reusedEnemyModelOut = nullptr)
+            std::shared_ptr<UnifiedProductionModel> * reusedEnemyModelOut = nullptr,
+            EnemyProdRolloutCache * pEnemyRolloutCache = nullptr)
         {
             const qint32 unitLimit = ctx.pRules != nullptr ? ctx.pRules->getUnitLimit() : 0;
             if (unitLimit > 0 && ctx.ownerUnitCount(enemyPlayer) >= unitLimit)
@@ -502,49 +647,115 @@ namespace Coordinator
                 liveSiloSwingEnemy, liveSiloSwingOwn, eOrder, eTrades);
             plS3Prep += timer.lapMs();
 
+            std::int64_t * const sideWork = ownRoster.input.workLeft;
+            const bool hasSideWork = sideWork != nullptr;
+            const std::int64_t sideStart = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
+            const bool enemyHasActivePower = ctx.playerHasActivePower(enemyPlayer);
+            const qint32 viewerId = ownRoster.viewer.getPlayerID();
+            const std::vector<std::uint8_t> curBlockSiteFlags =
+                (pEnemyRolloutCache != nullptr && computeEnemyBlockDenial)
+                ? buildBlockDenialSiteFlags(ctx, ownRoster, enemyRoster)
+                : std::vector<std::uint8_t>{};
+            const std::uint64_t inputFingerprint = pEnemyRolloutCache != nullptr
+                ? fingerprintEnemyRolloutInput(ownerId, eInp, enemyRoster.openWave0Tiles,
+                                               enemyRoster.ownSiteTiles, eWave0Budget, eIncome)
+                : 0;
+            if (pEnemyRolloutCache != nullptr)
+            {
+                eInp.workLeft = nullptr;
+                for (const CachedEnemyProdSnapshot & snap : pEnemyRolloutCache->entries())
+                {
+                    if (snap.viewerPlayerId != viewerId || snap.enemyPlayerId != ownerId ||
+                        snap.inputFingerprint != inputFingerprint ||
+                        snap.wave0Budget != eWave0Budget || snap.income != eIncome ||
+                        snap.hasSideWork != hasSideWork ||
+                        snap.openWave0Tiles != enemyRoster.openWave0Tiles ||
+                        snap.ownSiteTiles != enemyRoster.ownSiteTiles)
+                    {
+                        continue;
+                    }
+                    const bool waveBudgetOk = (sideStart == snap.cachedSideBudget) ||
+                        (!snap.anyWaveBudgetExhausted && sideStart >= snap.requiredWaveSideBudget);
+                    const bool blockBudgetOk = !computeEnemyBlockDenial ||
+                        (snap.hasBlockDenial && snap.blockDenialSiteFlags == curBlockSiteFlags &&
+                         ((sideStart == snap.cachedSideBudget) ||
+                          (!snap.blockDenialBudgetExhausted && sideStart >= snap.requiredBlockSideBudget)));
+                    if (!waveBudgetOk || !blockBudgetOk || !(snap.input == eInp))
+                        continue;
+                    if (hasSideWork)
+                    {
+                        const std::int64_t totalUsed = snap.waveWorkUsed +
+                            (computeEnemyBlockDenial ? snap.blockDenialWorkUsed : 0);
+                        *sideWork = std::max<std::int64_t>(0, *sideWork - totalUsed);
+                    }
+                    if (reusedEnemyModelOut != nullptr)
+                        *reusedEnemyModelOut = snap.model0;
+                    projectWaveOrdersIntoInput(ctx, ownRoster, enemyPlayer, eInp, snap.plan0, 0, enemyHasActivePower);
+                    if (computeEnemyBlockDenial)
+                        appendProjectedEnemyWave0Spawns(ctx, ownRoster, enemyRoster, enemyPlayer, eInp, snap.plan0);
+                    plS3Em0 += timer.lapMs();
+                    for (std::size_t k = 0; k < snap.tauPlans.size(); ++k)
+                    {
+                        projectWaveOrdersIntoInput(
+                            ctx, ownRoster, enemyPlayer, eInp, snap.tauPlans[k],
+                            static_cast<std::int32_t>(k + 1), enemyHasActivePower);
+                    }
+                    for (std::size_t tau = 0; tau < totalEnemyFutureCombatCap.size() && tau < snap.rolledCap.size(); ++tau)
+                        totalEnemyFutureCombatCap[tau] += std::max<MilliFunds>(0, snap.rolledCap[tau] - snap.liveBase);
+                    plS3Em1 += timer.lapMs();
+                    if (computeEnemyBlockDenial)
+                    {
+                        for (const auto & [tile, val] : snap.blockDenialEntries)
+                        {
+                            auto & dst = enemyBlockDenialByTile[std::pair{tile.x, tile.y}];
+                            dst = std::max(dst, val);
+                        }
+                        plS3Blk += timer.lapMs();
+                    }
+                    return;
+                }
+                eInp.workLeft = sideWork;
+            }
+
+            const std::int64_t workBeforePre = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
             auto eModel0Ptr = std::make_shared<UnifiedProductionModel>(
                 eInp, ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false));
             UnifiedProductionModel & eModel0 = *eModel0Ptr;
             eModel0.clearStoredWorkPointer();
-            std::int64_t * const sideWork = ownRoster.input.workLeft;
-            const std::int64_t sideBudget = sideWork != nullptr ? std::max<std::int64_t>(0, *sideWork) : 0;
+            const std::int64_t workAfterPre = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
+            const std::int64_t preUsed = std::max<std::int64_t>(0, workBeforePre - workAfterPre);
+            bool anyWaveExhausted = hasSideWork && preUsed > 0 && workAfterPre <= 0;
+
+            const std::int64_t sideBudget = workAfterPre;
             const std::int64_t wave0Share = sideBudget / 2;
             std::int64_t wave0Work = wave0Share;
             const ProductionPlan ePlan0 = enemyRoster.openWave0Tiles.empty()
                 ? ProductionPlan{.remainingFunds = eWave0Budget}
                 : eModel0.planBuilds(enemyRoster.openWave0Tiles, eWave0Budget, {},
-                                     sideWork != nullptr ? &wave0Work : nullptr);
-            if (sideWork != nullptr)
+                                     hasSideWork ? &wave0Work : nullptr);
+            constexpr std::int64_t UNSAFE_SINGLE_PASS_MIN_BUDGET = std::numeric_limits<std::int64_t>::max();
+            std::int64_t used0 = 0;
+            std::int64_t wave0MinBudget = 0;
+            if (hasSideWork)
             {
-                const std::int64_t used0 = std::max<std::int64_t>(0, wave0Share - std::max<std::int64_t>(0, wave0Work));
+                used0 = std::max<std::int64_t>(0, wave0Share - std::max<std::int64_t>(0, wave0Work));
                 *sideWork = std::max<std::int64_t>(0, *sideWork - used0);
+                if (ePlan0.budgetExhausted ||
+                    (!enemyRoster.openWave0Tiles.empty() &&
+                     (wave0Work <= 0 || ePlan0.exactSinglePassMinBudget == UNSAFE_SINGLE_PASS_MIN_BUDGET)))
+                {
+                    anyWaveExhausted = true;
+                }
+                else if (!enemyRoster.openWave0Tiles.empty())
+                {
+                    wave0MinBudget = std::max(used0 + 1, ePlan0.exactSinglePassMinBudget);
+                }
             }
             if (reusedEnemyModelOut != nullptr)
                 *reusedEnemyModelOut = eModel0Ptr;
-            const bool enemyHasActivePower = ctx.playerHasActivePower(enemyPlayer);
             projectWaveOrdersIntoInput(ctx, ownRoster, enemyPlayer, eInp, ePlan0, 0, enemyHasActivePower);
-            if (computeEnemyBlockDenial && !ePlan0.orders.empty())
-            {
-                std::vector<ProjectedProductionSpawn> enemySpawns = buildProjectedSpawnsForOrders(
-                    ctx, enemyPlayer, eInp, ePlan0, enemyRoster.templateProbes,
-                    enemyRoster.hostileLiveUnits, enemyRoster.hostileLiveUnitKis, true);
-                for (auto & ps : enemySpawns)
-                {
-                    ps.siteIdx = -1;
-                    for (std::size_t si = 0; si < ownRoster.input.sites.size(); ++si)
-                    {
-                        if (ownRoster.input.sites[si].tile == ps.tile)
-                        {
-                            ps.siteIdx = static_cast<int>(si);
-                            break;
-                        }
-                    }
-                    ps.gridId = ps.movementPoints > 0
-                        ? ctx.ensureInputGrid(enemyPlayer, ps.unitId, ownRoster.input, ownRoster.canonToLocal, ownRoster.localToCanon)
-                        : -1;
-                    ownRoster.input.projectedEnemySpawns.push_back(std::move(ps));
-                }
-            }
+            if (computeEnemyBlockDenial)
+                appendProjectedEnemyWave0Spawns(ctx, ownRoster, enemyRoster, enemyPlayer, eInp, ePlan0);
             plS3Em0 += timer.lapMs();
 
             const std::int32_t eRollH = std::max<std::int32_t>(1, eInp.horizonTurns);
@@ -561,6 +772,15 @@ namespace Coordinator
             }
             eRolledCap[0] = eAccCap;
 
+            struct TauWorkStep
+            {
+                std::int64_t carryUsed{0};
+                std::int64_t tauUsed{0};
+                std::int64_t minBudget{0};
+                std::int32_t remWaves{1};
+            };
+            std::vector<TauWorkStep> tauWorkSteps;
+            std::vector<ProductionPlan> recordedTauPlans;
             std::optional<UnifiedProductionModel> eModel1;
             ProductionPlan ePlan1;
             const MilliFunds eWave1Budget = std::max<MilliFunds>(0, ePlan0.remainingFunds + eIncome - eInp.nextTurnRepairBill);
@@ -575,8 +795,15 @@ namespace Coordinator
                     const MilliFunds repairTau = curModelPtr->input().nextTurnRepairBill;
                     curEInp.horizonTurns = std::max<std::int32_t>(2, eRollH - tau);
                     curEInp.computeOwnSiteSurpluses = false;
+                    const std::int64_t beforeCarry = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
                     if (!curModelPtr->carryPurchasesForward(curEInp, prevPlan, true, ownRoster.input.workLeft))
+                    {
+                        if (hasSideWork)
+                            anyWaveExhausted = true;
                         break;
+                    }
+                    const std::int64_t afterCarry = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
+                    const std::int64_t carryUsed = std::max<std::int64_t>(0, beforeCarry - afterCarry);
                     const MilliFunds waveBudget = std::max<MilliFunds>(
                         0, prevPlan.remainingFunds + curEInp.nextTurnIncome - repairTau);
                     const bool hasPendingClaimIncome = std::ranges::any_of(
@@ -586,20 +813,34 @@ namespace Coordinator
                     if (waveBudget <= 0 && curEInp.nextTurnIncome <= 0 && !hasPendingClaimIncome)
                         break;
                     const std::int32_t remWaves = std::max<std::int32_t>(1, (eRollH - 1) - tau);
-                    const std::int64_t curRem = sideWork != nullptr ? std::max<std::int64_t>(0, *sideWork) : 0;
+                    const std::int64_t curRem = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
                     const std::int64_t tauShare = curRem / static_cast<std::int64_t>(remWaves);
                     std::int64_t tauWork = tauShare;
                     curEInp.currentFunds = waveBudget;
-                    curEInp.workLeft = sideWork != nullptr ? &tauWork : nullptr;
+                    curEInp.workLeft = hasSideWork ? &tauWork : nullptr;
                     UnifiedProductionModel nextMdl = curModelPtr->cloneForNextWave(curEInp);
                     nextMdl.clearStoredWorkPointer();
                     const ProductionPlan tauPlan = nextMdl.planBuilds(
-                        enemyRoster.ownSiteTiles, waveBudget, {}, sideWork != nullptr ? &tauWork : nullptr);
-                    if (sideWork != nullptr)
+                        enemyRoster.ownSiteTiles, waveBudget, {}, hasSideWork ? &tauWork : nullptr);
+                    std::int64_t tauUsed = 0;
+                    std::int64_t tauMinBudget = 0;
+                    if (hasSideWork)
                     {
-                        const std::int64_t tauUsed = std::max<std::int64_t>(0, tauShare - std::max<std::int64_t>(0, tauWork));
+                        tauUsed = std::max<std::int64_t>(0, tauShare - std::max<std::int64_t>(0, tauWork));
                         *sideWork = std::max<std::int64_t>(0, *sideWork - tauUsed);
+                        if (tauPlan.budgetExhausted || tauWork <= 0 ||
+                            tauPlan.exactSinglePassMinBudget == UNSAFE_SINGLE_PASS_MIN_BUDGET)
+                        {
+                            anyWaveExhausted = true;
+                        }
+                        else
+                        {
+                            tauMinBudget = std::max(tauUsed + 1, tauPlan.exactSinglePassMinBudget);
+                        }
                     }
+                    tauWorkSteps.push_back(TauWorkStep{carryUsed, tauUsed, tauMinBudget, remWaves});
+                    if (pEnemyRolloutCache != nullptr)
+                        recordedTauPlans.push_back(tauPlan);
                     if (tau == 1)
                     {
                         ePlan1 = tauPlan;
@@ -627,12 +868,87 @@ namespace Coordinator
                 totalEnemyFutureCombatCap[tau] += std::max<MilliFunds>(0, eRolledCap[tau] - eLiveBase);
             plS3Em1 += timer.lapMs();
 
+            const std::int64_t workAfterWaves = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
+            const std::int64_t waveWorkUsed = std::max<std::int64_t>(0, sideStart - workAfterWaves);
+            std::vector<std::pair<TilePoint, MilliFunds>> localBlockEntries;
+            std::int64_t blockDenialWorkUsed = 0;
+            bool blockDenialExhausted = false;
             if (computeEnemyBlockDenial)
             {
+                bool anyBlockJobExhausted = false;
                 runEnemyBlockDenialForSide(
                     ctx, ownRoster, enemyRoster, eModel0, eModel1 ? &(*eModel1) : nullptr,
-                    ePlan0, ePlan1, eWave0Budget, eWave1Budget, enemyBlockDenialByTile);
+                    ePlan0, ePlan1, eWave0Budget, eWave1Budget, enemyBlockDenialByTile,
+                    pEnemyRolloutCache != nullptr ? &localBlockEntries : nullptr,
+                    &anyBlockJobExhausted);
+                const std::int64_t workAfterBlk = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
+                blockDenialWorkUsed = std::max<std::int64_t>(0, workAfterWaves - workAfterBlk);
+                blockDenialExhausted = anyBlockJobExhausted || (hasSideWork && workAfterBlk <= 0);
                 plS3Blk += timer.lapMs();
+            }
+
+            if (pEnemyRolloutCache != nullptr)
+            {
+                // Precompute surplus shares divide across all sites without propagating per-site exhaustion.
+                const bool waveRequiresExactBudget = anyWaveExhausted || preUsed > 0;
+                std::int64_t reqWave = 0;
+                if (waveRequiresExactBudget)
+                {
+                    reqWave = sideStart;
+                }
+                else
+                {
+                    for (std::size_t rev = tauWorkSteps.size(); rev > 0; --rev)
+                    {
+                        const auto & step = tauWorkSteps[rev - 1];
+                        const std::int64_t minForShare =
+                            step.minBudget * static_cast<std::int64_t>(step.remWaves);
+                        reqWave = std::max(reqWave + step.tauUsed, minForShare) + step.carryUsed;
+                    }
+                    reqWave = std::max(reqWave + used0, wave0MinBudget * 2);
+                }
+                CachedEnemyProdSnapshot snap;
+                snap.viewerPlayerId = viewerId;
+                snap.enemyPlayerId = ownerId;
+                snap.inputFingerprint = inputFingerprint;
+                snap.input = eInp;
+                snap.input.workLeft = nullptr;
+                snap.openWave0Tiles = enemyRoster.openWave0Tiles;
+                snap.ownSiteTiles = enemyRoster.ownSiteTiles;
+                snap.wave0Budget = eWave0Budget;
+                snap.income = eIncome;
+                snap.hasSideWork = hasSideWork;
+                snap.cachedSideBudget = sideStart;
+                snap.requiredWaveSideBudget = reqWave;
+                snap.anyWaveBudgetExhausted = waveRequiresExactBudget;
+                snap.waveWorkUsed = waveWorkUsed;
+                snap.model0 = eModel0Ptr;
+                snap.plan0 = ePlan0;
+                snap.tauPlans = std::move(recordedTauPlans);
+                snap.rolledCap = std::move(eRolledCap);
+                snap.liveBase = eLiveBase;
+                snap.hasBlockDenial = computeEnemyBlockDenial;
+                snap.blockDenialBudgetExhausted = blockDenialExhausted;
+                snap.requiredBlockSideBudget = sideStart;
+                snap.blockDenialWorkUsed = blockDenialWorkUsed;
+                if (computeEnemyBlockDenial)
+                {
+                    snap.blockDenialSiteFlags = curBlockSiteFlags;
+                    snap.blockDenialEntries = std::move(localBlockEntries);
+                }
+                auto & entries = pEnemyRolloutCache->entries();
+                bool replaced = false;
+                for (auto & existing : entries)
+                {
+                    if (existing.viewerPlayerId == viewerId && existing.enemyPlayerId == ownerId)
+                    {
+                        existing = std::move(snap);
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced)
+                    entries.push_back(std::move(snap));
             }
         }
 
@@ -687,8 +1003,9 @@ namespace Coordinator
                     if (!canMoveFire)
                         continue;
                     const std::int32_t move = std::max<qint32>(0, probe.getMovementpoints(pos));
-                    const std::int32_t minR = std::max<qint32>(1, probe.getMinRange(pos));
-                    const std::int32_t maxR = std::max(minR, static_cast<std::int32_t>(probe.getMaxRange(pos)));
+                    const auto [rawMinR, rawMaxR] = probe.getAttackRangeBounds(pos);
+                    const std::int32_t minR = std::max<qint32>(1, rawMinR);
+                    const std::int32_t maxR = std::max(minR, static_cast<std::int32_t>(rawMaxR));
                     const int spGridId = move > 0
                         ? ctx.ensureInputGrid(*pEnemy, unitId, ownRoster.input, ownRoster.canonToLocal, ownRoster.localToCanon)
                         : -1;
@@ -862,13 +1179,34 @@ namespace Coordinator
         }
     } // namespace
 
+    void EnemyProdRolloutCache::clear()
+    {
+        m_entries.clear();
+    }
+
+    bool EnemyProdRolloutCache::empty() const
+    {
+        return m_entries.empty();
+    }
+
+    std::vector<CachedEnemyProdSnapshot> & EnemyProdRolloutCache::entries()
+    {
+        return m_entries;
+    }
+
+    const std::vector<CachedEnemyProdSnapshot> & EnemyProdRolloutCache::entries() const
+    {
+        return m_entries;
+    }
+
     UnifiedProductionModel buildLiveUnifiedProductionModel(
         GameMap & map, Player & player, const BattlefieldKnowledge & knowledge,
         MobilityFieldCache & mobilityFields, DamageOracle & oracle,
         std::span<const PropertyFacts> properties, const PropertyStockField & stockField,
         bool computeEnemyBlockDenial,
         std::span<const RememberedStealthEnemy> rememberedStealthEnemies,
-        std::int64_t * workLeft)
+        std::int64_t * workLeft,
+        EnemyProdRolloutCache * pEnemyRolloutCache)
     {
         const MobilityFieldCache::ScopedFreeze freezeMobility(mobilityFields, map);
         const QString profilePath = qEnvironmentVariable("COW_UNIFIED_PROFILE");
@@ -945,7 +1283,8 @@ namespace Coordinator
                     ownProdSiteCnt, liveSiloSwingOwn, liveSiloSwingEnemy,
                     totalEnemyFutureCombatCap, totalEnemyProdSiteCnt, enemyBlockDenialByTile,
                     plS3Prep, plS3Em0, plS3Em1, plS3Blk, timer,
-                    canReuseEnemyModels ? &reusedForOwner : nullptr);
+                    canReuseEnemyModels ? &reusedForOwner : nullptr,
+                    pEnemyRolloutCache);
                 if (reusedForOwner != nullptr)
                     reusedEnemyModels.emplace_back(static_cast<std::int32_t>(oid), std::move(reusedForOwner));
                 ownRoster.input.workLeft = workLeft;

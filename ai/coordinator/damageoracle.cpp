@@ -2,17 +2,24 @@
 
 #include <cmath>
 
+#include <QHash>
 #include <QPoint>
 #include <QRectF>
 
 #include "ai/coreai.h"
 #include "coreengine/globalutils.h"
+#include "coreengine/interpreter.h"
 
 #include "game/GameEnums.h"
+#include "game/co.h"
+#include "game/gamemap.h"
+#include "game/gamerules.h"
+#include "game/mapentityindex.h"
 #include "game/player.h"
 #include "game/scopedcombatunitstate.h"
 #include "game/unit.h"
 #include "game/weaponrangecheck.h"
+#include "game/weather.h"
 
 #include "resource_management/weaponmanager.h"
 
@@ -23,6 +30,7 @@ namespace
     constexpr bool FAST_INACCURATE_DAMAGE = false;
     constexpr double NO_WEAPON_DAMAGE = -1;
     constexpr double HP_CENTI_SCALE = 100.0;
+    constexpr double POWER_CENTI_SCALE = 100.0;
     constexpr std::uint64_t SPLITMIX_INC = 0x9e3779b97f4a7c15ULL;
     constexpr std::uint64_t SPLITMIX_MUL1 = 0xbf58476d1ce4e5b9ULL;
     constexpr std::uint64_t SPLITMIX_MUL2 = 0x94d049bb133111ebULL;
@@ -31,18 +39,174 @@ namespace
     constexpr int SHIFT_C = 31;
     constexpr int SEED_FOLD_SHIFT = 32;
     constexpr quint32 FALLBACK_SHOT_SEED = 1u;
-    constexpr std::size_t HASH_COMBINE_MAGIC = 0x9e3779b97f4a7c15ULL;
-    constexpr std::size_t HASH_SHIFT_LEFT = 6;
-    constexpr std::size_t HASH_SHIFT_RIGHT = 2;
+    constexpr std::size_t INITIAL_TABLE_CAPACITY = 64;
 
-    std::size_t hashCombine(std::size_t seed, std::size_t value) noexcept
+    std::uint64_t mix64(std::uint64_t acc, std::uint64_t value) noexcept
     {
-        return seed ^ (value + HASH_COMBINE_MAGIC + (seed << HASH_SHIFT_LEFT) + (seed >> HASH_SHIFT_RIGHT));
+        std::uint64_t z = acc ^ (value + SPLITMIX_INC);
+        z = (z ^ (z >> SHIFT_A)) * SPLITMIX_MUL1;
+        z = (z ^ (z >> SHIFT_B)) * SPLITMIX_MUL2;
+        return z ^ (z >> SHIFT_C);
     }
 
     std::int32_t quantizeCentiHp(double hp)
     {
         return static_cast<std::int32_t>(std::llround(hp * HP_CENTI_SCALE));
+    }
+
+    std::uint64_t hashPlayerState(GameMap & map)
+    {
+        const qint32 playerCount = map.getPlayerCount();
+        std::uint64_t h = mix64(0, static_cast<std::uint64_t>(playerCount));
+        for (qint32 pid = 0; pid < playerCount; ++pid)
+        {
+            Player* pPlayer = map.getPlayer(pid);
+            if (pPlayer == nullptr)
+            {
+                h = mix64(h, 0);
+                continue;
+            }
+            h = mix64(h, static_cast<std::uint64_t>(pPlayer->getIsDefeated() ? 1 : 0));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pPlayer->getTeam())));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pPlayer->getFunds())));
+            const qint32 maxCo = pPlayer->getMaxCoCount();
+            h = mix64(h, static_cast<std::uint64_t>(maxCo));
+            for (qint32 slot = 0; slot < maxCo; ++slot)
+            {
+                CO* pCo = pPlayer->getCO(static_cast<quint8>(slot));
+                if (pCo == nullptr)
+                {
+                    h = mix64(h, 0);
+                    continue;
+                }
+                h = mix64(h, static_cast<std::uint64_t>(qHash(pCo->getCoID())));
+                h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pCo->getPowerMode())));
+                const auto powerCenti = static_cast<std::int64_t>(std::llround(pCo->getPowerFilled() * POWER_CENTI_SCALE));
+                h = mix64(h, static_cast<std::uint64_t>(powerCenti));
+                Unit* pCoUnit = pCo->getCOUnit();
+                if (pCoUnit != nullptr)
+                {
+                    h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pCoUnit->getUniqueID())));
+                    h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pCoUnit->getX())));
+                    h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pCoUnit->getY())));
+                }
+                else
+                {
+                    h = mix64(h, 0);
+                }
+                const QStringList perks = pCo->getPerkList();
+                h = mix64(h, static_cast<std::uint64_t>(perks.size()));
+                for (const QString & perk : perks)
+                {
+                    h = mix64(h, static_cast<std::uint64_t>(qHash(perk)));
+                }
+            }
+        }
+        return h;
+    }
+
+    std::uint64_t hashUnitState(const GameMap & map)
+    {
+        std::uint64_t h = 0;
+        for (const auto & bucket : map.getEntityIndex().allUnitBuckets())
+        {
+            h = mix64(h, static_cast<std::uint64_t>(bucket.units.size()));
+            for (Unit* pUnit : bucket.units)
+            {
+                if (pUnit == nullptr)
+                {
+                    continue;
+                }
+                std::uint64_t uh = mix64(0, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getUniqueID())));
+                Player* pOwner = pUnit->getOwner();
+                const qint32 ownerId = pOwner != nullptr ? pOwner->getPlayerID() : Coordinator::NO_OWNER;
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(ownerId)));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getX())));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getY())));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getUnitRank())));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(quantizeCentiHp(pUnit->getHp()))));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getAmmo1())));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getAmmo2())));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getFuel())));
+                uh = mix64(uh, static_cast<std::uint64_t>(pUnit->getHidden() ? 1 : 0));
+                uh = mix64(uh, static_cast<std::uint64_t>(pUnit->getHasMoved() ? 1 : 0));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getCapturePoints())));
+                uh = mix64(uh, static_cast<std::uint64_t>(static_cast<std::uint32_t>(pUnit->getLoadedUnitCount())));
+                // XOR across units so unsorted buckets hash identically regardless of bucket order.
+                h ^= uh;
+            }
+        }
+        return h;
+    }
+
+    template <typename Entry, typename Key, typename HashFn>
+    const decltype(Entry::value)* findFlatValue(const std::vector<Entry> & table, const Key & key, HashFn hashFn)
+    {
+        if (table.empty())
+        {
+            return nullptr;
+        }
+        const std::size_t mask = table.size() - 1;
+        std::size_t slot = static_cast<std::size_t>(hashFn(key)) & mask;
+        while (table[slot].occupied)
+        {
+            if (table[slot].key == key)
+            {
+                return &table[slot].value;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return nullptr;
+    }
+
+    template <typename Entry, typename HashFn>
+    void rehashFlatTable(std::vector<Entry> & table, std::size_t newCapacity, HashFn hashFn)
+    {
+        std::vector<Entry> next(newCapacity);
+        const std::size_t mask = newCapacity - 1;
+        for (Entry & entry : table)
+        {
+            if (!entry.occupied)
+            {
+                continue;
+            }
+            std::size_t slot = static_cast<std::size_t>(hashFn(entry.key)) & mask;
+            while (next[slot].occupied)
+            {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = std::move(entry);
+        }
+        table.swap(next);
+    }
+
+    template <typename Entry, typename Key, typename Value, typename HashFn>
+    void insertFlatValue(std::vector<Entry> & table, std::size_t & count, const Key & key,
+                         const Value & value, HashFn hashFn)
+    {
+        if (table.empty())
+        {
+            table.resize(INITIAL_TABLE_CAPACITY);
+        }
+        else if ((count + 1) * 2 > table.size())
+        {
+            rehashFlatTable(table, table.size() * 2, hashFn);
+        }
+        const std::size_t mask = table.size() - 1;
+        std::size_t slot = static_cast<std::size_t>(hashFn(key)) & mask;
+        while (table[slot].occupied)
+        {
+            if (table[slot].key == key)
+            {
+                table[slot].value = value;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+        table[slot].occupied = true;
+        table[slot].key = key;
+        table[slot].value = value;
+        ++count;
     }
 }
 
@@ -52,50 +216,105 @@ namespace Coordinator
                                   TilePoint attackerTile, TilePoint targetTile,
                                   double attackerHp, double targetHp)
     {
-        const auto mix = [](std::uint64_t acc, std::uint64_t v) {
-            std::uint64_t z = acc ^ (v + SPLITMIX_INC);
-            z = (z ^ (z >> SHIFT_A)) * SPLITMIX_MUL1;
-            z = (z ^ (z >> SHIFT_B)) * SPLITMIX_MUL2;
-            return z ^ (z >> SHIFT_C);
-        };
         std::uint64_t state = static_cast<std::uint64_t>(turnNonce);
-        state = mix(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(attackerUniqueId)));
-        state = mix(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(attackerTile.x)));
-        state = mix(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(attackerTile.y)));
-        state = mix(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(targetTile.x)));
-        state = mix(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(targetTile.y)));
-        state = mix(state, static_cast<std::uint64_t>(quantizeCentiHp(attackerHp)));
-        state = mix(state, static_cast<std::uint64_t>(quantizeCentiHp(targetHp)));
+        state = mix64(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(attackerUniqueId)));
+        state = mix64(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(attackerTile.x)));
+        state = mix64(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(attackerTile.y)));
+        state = mix64(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(targetTile.x)));
+        state = mix64(state, static_cast<std::uint64_t>(static_cast<std::uint32_t>(targetTile.y)));
+        state = mix64(state, static_cast<std::uint64_t>(quantizeCentiHp(attackerHp)));
+        state = mix64(state, static_cast<std::uint64_t>(quantizeCentiHp(targetHp)));
         const quint32 out = static_cast<quint32>(state ^ (state >> SEED_FOLD_SHIFT));
         return out == 0 ? FALLBACK_SHOT_SEED : out;
     }
 
-    std::size_t DamageOracle::KeyHash::operator()(const Key & k) const noexcept
+    namespace
     {
-        std::size_t h = std::hash<std::int32_t>{}(k.attackerUnitIndex);
-        h = hashCombine(h, std::hash<std::int32_t>{}(k.defenderUnitIndex));
-        h = hashCombine(h, std::hash<std::int32_t>{}(k.attackerX));
-        h = hashCombine(h, std::hash<std::int32_t>{}(k.attackerY));
-        h = hashCombine(h, std::hash<std::int32_t>{}(k.defenderX));
-        h = hashCombine(h, std::hash<std::int32_t>{}(k.defenderY));
-        return h;
+        std::uint64_t hashDamageKey(std::int32_t atkUnique, std::int32_t defUnique,
+                                    std::int32_t atkX, std::int32_t atkY,
+                                    std::int32_t defX, std::int32_t defY,
+                                    std::int32_t actorCentiHp, std::int32_t targetCentiHp,
+                                    const std::array<int, 2> & actorAmmo,
+                                    const std::array<int, 2> & targetAmmo,
+                                    DamageQueryMode mode) noexcept
+        {
+            std::uint64_t h = mix64(0, static_cast<std::uint64_t>(static_cast<std::uint32_t>(atkUnique)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(defUnique)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(atkX)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(atkY)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(defX)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(defY)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(actorCentiHp)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(targetCentiHp)));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(actorAmmo[0])));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(actorAmmo[1])));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(targetAmmo[0])));
+            h = mix64(h, static_cast<std::uint64_t>(static_cast<std::uint32_t>(targetAmmo[1])));
+            return mix64(h, static_cast<std::uint64_t>(mode));
+        }
+
+        std::uint64_t hashWeaponKey(const QString & weaponId, const QString & defenderUnitId) noexcept
+        {
+            return mix64(static_cast<std::uint64_t>(qHash(weaponId)),
+                         static_cast<std::uint64_t>(qHash(defenderUnitId)));
+        }
     }
 
-    std::size_t DamageOracle::ProjectedKeyHash::operator()(const ProjectedKey & k) const noexcept
+    const DamageEstimate* DamageOracle::findEstimate(const DamageKey & key) const
     {
-        std::size_t h = KeyHash{}(k.tiles);
-        h = hashCombine(h, std::hash<std::int32_t>{}(k.actorCentiHp));
-        h = hashCombine(h, std::hash<std::int32_t>{}(k.targetCentiHp));
-        h = hashCombine(h, std::hash<int>{}(k.actorAmmo[0]));
-        h = hashCombine(h, std::hash<int>{}(k.actorAmmo[1]));
-        h = hashCombine(h, std::hash<int>{}(k.targetAmmo[0]));
-        h = hashCombine(h, std::hash<int>{}(k.targetAmmo[1]));
-        return h;
+        return findFlatValue(m_estimates, key, [](const DamageKey & k) noexcept {
+            return hashDamageKey(k.attackerUniqueId, k.defenderUniqueId,
+                                 k.attackerX, k.attackerY, k.defenderX, k.defenderY,
+                                 k.actorCentiHp, k.targetCentiHp, k.actorAmmo, k.targetAmmo, k.queryMode);
+        });
     }
 
-    std::size_t DamageOracle::WeaponKeyHash::operator()(const WeaponKey & k) const noexcept
+    void DamageOracle::insertEstimate(const DamageKey & key, const DamageEstimate & value)
     {
-        return hashCombine(qHash(k.weaponId), qHash(k.defenderUnitId));
+        insertFlatValue(m_estimates, m_estimateCount, key, value, [](const DamageKey & k) noexcept {
+            return hashDamageKey(k.attackerUniqueId, k.defenderUniqueId,
+                                 k.attackerX, k.attackerY, k.defenderX, k.defenderY,
+                                 k.actorCentiHp, k.targetCentiHp, k.actorAmmo, k.targetAmmo, k.queryMode);
+        });
+    }
+
+    const OwnFireReport* DamageOracle::findProjected(const DamageKey & key) const
+    {
+        return findFlatValue(m_projected, key, [](const DamageKey & k) noexcept {
+            return hashDamageKey(k.attackerUniqueId, k.defenderUniqueId,
+                                 k.attackerX, k.attackerY, k.defenderX, k.defenderY,
+                                 k.actorCentiHp, k.targetCentiHp, k.actorAmmo, k.targetAmmo, k.queryMode);
+        });
+    }
+
+    void DamageOracle::insertProjected(const DamageKey & key, const OwnFireReport & value)
+    {
+        insertFlatValue(m_projected, m_projectedCount, key, value, [](const DamageKey & k) noexcept {
+            return hashDamageKey(k.attackerUniqueId, k.defenderUniqueId,
+                                 k.attackerX, k.attackerY, k.defenderX, k.defenderY,
+                                 k.actorCentiHp, k.targetCentiHp, k.actorAmmo, k.targetAmmo, k.queryMode);
+        });
+    }
+
+    const double* DamageOracle::findWeaponDamage(const WeaponKey & key) const
+    {
+        return findFlatValue(m_weaponBaseDamage, key, [](const WeaponKey & k) noexcept {
+            return hashWeaponKey(k.weaponId, k.defenderUnitId);
+        });
+    }
+
+    void DamageOracle::insertWeaponDamage(const WeaponKey & key, double value)
+    {
+        insertFlatValue(m_weaponBaseDamage, m_weaponCount, key, value, [](const WeaponKey & k) noexcept {
+            return hashWeaponKey(k.weaponId, k.defenderUnitId);
+        });
+    }
+
+    DamageQueryMode DamageOracle::queryModeFor(Unit & attacker) const
+    {
+        const bool usePeek = m_luckPeekEnabled && attacker.getOwner() != nullptr &&
+                             attacker.getOwner()->getPlayerID() == m_ownPlayerId;
+        return usePeek ? DamageQueryMode::LuckPeek : DamageQueryMode::Average;
     }
 
     void DamageOracle::configureShotLuckScope(
@@ -106,9 +325,7 @@ namespace Coordinator
         double defenderHp,
         std::optional<GlobalUtils::ScopedDeterministicSeed> & outScope) const
     {
-        const bool usePeek = m_luckPeekEnabled && attacker.getOwner() != nullptr &&
-                             attacker.getOwner()->getPlayerID() == m_ownPlayerId;
-        if (!usePeek)
+        if (queryModeFor(attacker) != DamageQueryMode::LuckPeek)
         {
             return;
         }
@@ -120,23 +337,59 @@ namespace Coordinator
     DamageEstimate DamageOracle::estimate(std::int32_t attackerUnitIndex, Unit & attacker, const TilePoint & attackerTile,
                                           std::int32_t defenderUnitIndex, Unit & defender, const TilePoint & defenderTile)
     {
+        (void)attackerUnitIndex;
+        (void)defenderUnitIndex;
         ++m_callCount;
-        const Key key{
-            .attackerUnitIndex = attackerUnitIndex,
-            .defenderUnitIndex = defenderUnitIndex,
+        const double attackerHp = attacker.getHp();
+        const double defenderHp = defender.getHp();
+        const std::array<int, 2> attackerAmmo{attacker.getAmmo1(), attacker.getAmmo2()};
+        const std::array<int, 2> defenderAmmo{defender.getAmmo1(), defender.getAmmo2()};
+        const std::int32_t atkUniqueId = attacker.getUniqueID();
+        const std::int32_t defUniqueId = defender.getUniqueID();
+        // Skip estimate/projected memoization for detached probe units without live unique IDs.
+        const bool cacheable = atkUniqueId > 0 && defUniqueId > 0;
+        const DamageKey key{
+            .attackerUniqueId = atkUniqueId,
+            .defenderUniqueId = defUniqueId,
             .attackerX = attackerTile.x,
             .attackerY = attackerTile.y,
             .defenderX = defenderTile.x,
             .defenderY = defenderTile.y,
+            .actorCentiHp = quantizeCentiHp(attackerHp),
+            .targetCentiHp = quantizeCentiHp(defenderHp),
+            .actorAmmo = attackerAmmo,
+            .targetAmmo = defenderAmmo,
+            .queryMode = queryModeFor(attacker),
         };
-        const auto known = m_estimates.find(key);
-        if (known != m_estimates.end())
+        if (cacheable)
         {
-            ++m_hitCount;
-            return known->second;
+            if (const DamageEstimate* known = findEstimate(key); known != nullptr)
+            {
+                ++m_hitCount;
+                return *known;
+            }
+        }
+        const bool liveUnscoped =
+            ScopedCombatUnitState::forUnit(&attacker) == nullptr && ScopedCombatUnitState::forUnit(&defender) == nullptr;
+        if (cacheable && liveUnscoped)
+        {
+            if (const OwnFireReport* projected = findProjected(key); projected != nullptr)
+            {
+                DamageEstimate result;
+                result.possible = projected->damage >= 0;
+                if (result.possible)
+                {
+                    result.reportedDamage = projected->damage;
+                    result.report = *projected;
+                    result.damageSteps = damageStepsFrom(defenderHp, projected->damage);
+                    result.counterSteps = damageStepsFrom(attackerHp, projected->counter);
+                }
+                insertEstimate(key, result);
+                return result;
+            }
         }
         std::optional<GlobalUtils::ScopedDeterministicSeed> rngScope;
-        configureShotLuckScope(attacker, attackerTile, defenderTile, attacker.getHp(), defender.getHp(), rngScope);
+        configureShotLuckScope(attacker, attackerTile, defenderTile, attackerHp, defenderHp, rngScope);
         const GameEnums::LuckDamageMode luckMode =
             rngScope.has_value() ? GameEnums::LuckDamageMode_On : GameEnums::LuckDamageMode_Average;
         const QRectF report = CoreAI::calcVirtuelUnitDamage(m_pMap,
@@ -145,16 +398,25 @@ namespace Coordinator
                                                             &defender, NO_TAKEN_DAMAGE, QPoint(defenderTile.x, defenderTile.y),
                                                             luckMode,
                                                             IGNORE_OUT_OF_VISION_RANGE, FAST_INACCURATE_DAMAGE);
+        const OwnFireReport rawReport{report.x(), report.width(), static_cast<int>(report.y()), static_cast<int>(report.height())};
         DamageEstimate result;
         result.possible = report.x() >= 0;
         if (result.possible)
         {
             result.reportedDamage = report.x();
-            result.report = {report.x(), report.width(), static_cast<int>(report.y()), static_cast<int>(report.height())};
-            result.damageSteps = damageStepsFrom(defender.getHp(), report.x());
-            result.counterSteps = damageStepsFrom(attacker.getHp(), report.width());
+            result.report = rawReport;
+            result.damageSteps = damageStepsFrom(defenderHp, report.x());
+            result.counterSteps = damageStepsFrom(attackerHp, report.width());
         }
-        m_estimates.emplace(key, result);
+        if (cacheable)
+        {
+            insertEstimate(key, result);
+            if (liveUnscoped && attackerHp > 0 && attackerHp <= Unit::MAX_UNIT_HP &&
+                defenderHp > 0 && defenderHp <= Unit::MAX_UNIT_HP)
+            {
+                insertProjected(key, rawReport);
+            }
+        }
         return result;
     }
 
@@ -162,23 +424,36 @@ namespace Coordinator
                                               Unit &target, TilePoint to, double actorHp, double targetHp,
                                               std::array<int, 2> targetAmmo)
     {
+        (void)actorIndex;
+        (void)targetIndex;
         if (!std::isfinite(actorHp) || !std::isfinite(targetHp) || actorHp <= 0 || actorHp > Unit::MAX_UNIT_HP ||
             targetHp <= 0 || targetHp > Unit::MAX_UNIT_HP)
         {
             return {};
         }
         const std::array<int, 2> actorAmmo{actor.getAmmo1(), actor.getAmmo2()};
-        const ProjectedKey key{
-            Key{actorIndex, targetIndex, from.x, from.y, to.x, to.y},
-            quantizeCentiHp(actorHp),
-            quantizeCentiHp(targetHp),
-            actorAmmo,
-            targetAmmo,
+        const std::int32_t atkUniqueId = actor.getUniqueID();
+        const std::int32_t defUniqueId = target.getUniqueID();
+        const bool cacheable = atkUniqueId > 0 && defUniqueId > 0;
+        const DamageKey key{
+            .attackerUniqueId = atkUniqueId,
+            .defenderUniqueId = defUniqueId,
+            .attackerX = from.x,
+            .attackerY = from.y,
+            .defenderX = to.x,
+            .defenderY = to.y,
+            .actorCentiHp = quantizeCentiHp(actorHp),
+            .targetCentiHp = quantizeCentiHp(targetHp),
+            .actorAmmo = actorAmmo,
+            .targetAmmo = targetAmmo,
+            .queryMode = queryModeFor(actor),
         };
-        const auto found = m_projected.find(key);
-        if (found != m_projected.end())
+        if (cacheable)
         {
-            return found->second;
+            if (const OwnFireReport* found = findProjected(key); found != nullptr)
+            {
+                return *found;
+            }
         }
         ScopedCombatUnitState attacker(actor, actorHp, actorAmmo);
         ScopedCombatUnitState defender(target, targetHp, targetAmmo);
@@ -191,20 +466,22 @@ namespace Coordinator
             luckMode, &target, NO_TAKEN_DAMAGE, QPoint(to.x, to.y),
             luckMode, IGNORE_OUT_OF_VISION_RANGE, FAST_INACCURATE_DAMAGE);
         OwnFireReport result{native.x(), native.width(), static_cast<int>(native.y()), static_cast<int>(native.height())};
-        m_projected.emplace(key, result);
+        if (cacheable)
+        {
+            insertProjected(key, result);
+        }
         return result;
     }
 
     double DamageOracle::weaponBaseDamage(const QString & weaponId, Unit & defender)
     {
         const WeaponKey key{weaponId, defender.getUnitID()};
-        const auto known = m_weaponBaseDamage.find(key);
-        if (known != m_weaponBaseDamage.end())
+        if (const double* known = findWeaponDamage(key); known != nullptr)
         {
-            return known->second;
+            return *known;
         }
         const double damage = WeaponManager::getInstance()->getBaseDamage(weaponId, &defender);
-        m_weaponBaseDamage.emplace(key, damage);
+        insertWeaponDamage(key, damage);
         return damage;
     }
 
@@ -300,11 +577,63 @@ namespace Coordinator
         clearCachedDamage();
     }
 
+    void DamageOracle::ensureActionEpoch(GameMap & map)
+    {
+        ActionEpoch current;
+        current.map = &map;
+        current.day = map.getCurrentDay();
+        Player* pCurrent = map.getCurrentPlayer();
+        current.currentPlayerId = pCurrent != nullptr ? pCurrent->getPlayerID() : NO_OWNER;
+        current.width = map.getMapWidth();
+        current.height = map.getMapHeight();
+        current.terrainGeneration = map.getTerrainGeneration();
+        current.buildingGeneration = map.getEntityIndex().buildingGeneration();
+        current.buildingOwnerHash = map.getEntityIndex().buildingOwnerHash();
+        current.scriptEpoch = Interpreter::exists() ? Interpreter::currentScriptEpoch() : 0;
+        if (GameRules* pRules = map.getGameRules(); pRules != nullptr)
+        {
+            current.damageFormula = static_cast<qint32>(pRules->getDamageFormula());
+            current.terrainDefense = pRules->getTerrainDefense();
+            current.fogMode = static_cast<qint32>(pRules->getFogMode());
+            current.hpDefenseReduction = pRules->getHpDefenseReduction();
+            current.rankingSystem = pRules->getRankingSystem();
+            current.coGlobalD2D = pRules->getCoGlobalD2D();
+            current.enableDayToDayCoAbilities = pRules->getEnableDayToDayCoAbilities();
+            if (Weather* pWeather = pRules->getCurrentWeather(); pWeather != nullptr)
+            {
+                current.weatherId = pWeather->getWeatherId();
+            }
+        }
+        current.playerStateHash = hashPlayerState(map);
+        current.unitStateHash = hashUnitState(map);
+        current.valid = true;
+
+        if (!m_actionEpoch.valid || !(m_actionEpoch == current))
+        {
+            m_pMap = &map;
+            clearCachedDamage();
+            m_actionEpoch = std::move(current);
+        }
+        else
+        {
+            m_pMap = &map;
+        }
+    }
+
+    void DamageOracle::invalidateActionEpoch()
+    {
+        m_actionEpoch.valid = false;
+        clearCachedDamage();
+    }
+
     void DamageOracle::clearCachedDamage()
     {
         m_estimates.clear();
+        m_estimateCount = 0;
         m_projected.clear();
+        m_projectedCount = 0;
         m_weaponBaseDamage.clear();
+        m_weaponCount = 0;
         m_callCount = 0;
         m_hitCount = 0;
     }
@@ -314,6 +643,7 @@ namespace Coordinator
         m_luckPeekEnabled = false;
         m_turnLuckNonce = 0;
         m_ownPlayerId = NO_OWNER;
+        m_actionEpoch.valid = false;
         clearCachedDamage();
     }
 }

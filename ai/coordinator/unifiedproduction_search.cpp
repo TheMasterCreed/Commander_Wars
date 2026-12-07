@@ -6432,6 +6432,7 @@ namespace Coordinator
         if (missingBudget)
         {
             result.budgetExhausted = true;
+            result.exactSinglePassMinBudget = std::numeric_limits<std::int64_t>::max();
             return result;
         }
         const auto deductEffWork = [&](std::int64_t used) {
@@ -6460,6 +6461,7 @@ namespace Coordinator
                 if (tryFindCachedExactOrSupersetPlan(*m_fast, key, openSiteIndices, hitPlan))
                 {
                     hitPlan.workUsed = 1;
+                    hitPlan.exactSinglePassMinBudget = 1;
                     deductEffWork(1);
                     return hitPlan;
                 }
@@ -6511,6 +6513,7 @@ namespace Coordinator
                 if (profOn)
                     ++m_fast->prof.submaskHits;
                 hitPlan.workUsed = 1;
+                hitPlan.exactSinglePassMinBudget = 1;
                 deductEffWork(1);
                 return hitPlan;
             }
@@ -6534,6 +6537,9 @@ namespace Coordinator
 
         if (openSiteIndices.empty() || spendableFunds <= 0)
         {
+            result.exactSinglePassMinBudget = saveExhausted
+                ? std::numeric_limits<std::int64_t>::max()
+                : (result.workUsed + 1);
             deductEffWork(result.workUsed);
             return result;
         }
@@ -8121,12 +8127,15 @@ namespace Coordinator
         if (missingPlanBudget || totalPlanBudget <= 0)
         {
             best.budgetExhausted = true;
+            best.exactSinglePassMinBudget = std::numeric_limits<std::int64_t>::max();
             return;
         }
-        std::int64_t remPlanBudget = std::max<std::int64_t>(0, totalPlanBudget - best.workUsed);
+        const std::int64_t initialWorkUsed = best.workUsed;
+        std::int64_t remPlanBudget = std::max<std::int64_t>(0, totalPlanBudget - initialWorkUsed);
         if (remPlanBudget <= 0)
         {
             best.budgetExhausted = true;
+            best.exactSinglePassMinBudget = std::numeric_limits<std::int64_t>::max();
             return;
         }
         MilliFunds minWave1CapperTransportCost = std::numeric_limits<MilliFunds>::max();
@@ -8164,6 +8173,13 @@ namespace Coordinator
 
         const int exactThreads = resolvedUnifiedThreadCount();
         bool ranParallel = false;
+        bool usedMultiBranchSplit = false;
+        std::int64_t multiBranchRootCandWork = 0;
+        std::int64_t multiBranchB0Work = 0;
+        std::int64_t multiBranchBatches = 0;
+        std::size_t multiBranchFirstActCount = 0;
+        std::int64_t multiBranchMaxTaskWork = 0;
+        std::int64_t multiBranchSumTaskWork = 0;
         if (m_fast && nSites >= PROD_PARALLEL_EXACT_MIN_SITES)
         {
             struct ExactRootBranch
@@ -8303,6 +8319,8 @@ namespace Coordinator
             if (branchCount >= PROD_PARALLEL_EXACT_MIN_BRANCHES)
             {
                 ranParallel = true;
+                usedMultiBranchSplit = true;
+                multiBranchRootCandWork = rootCandWork;
                 // Run top root branch first to tighten seedFloor and warm tomorrowCache/carryoverLpCache before fork.
                 if (remPlanBudget <= 0)
                 {
@@ -8319,6 +8337,7 @@ namespace Coordinator
                         ctx, *this, rootBranches[0].startPos, rootBranches[0].state, rootBranches[0].orders,
                         rootBranches[0].orderSiteTmpl, rootBranches[0].stagedCapper,
                         rootBranches[0].stagedCapTrPending, b0Out, &b0Work);
+                    multiBranchB0Work = b0Work;
                     mergePlanByValue(best, b0Out);
                     ctx.seedFloor = std::max(ctx.seedFloor, best.totalValue);
                     remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - b0Work);
@@ -8400,6 +8419,16 @@ namespace Coordinator
                             runOneTask(k);
                     }
                     finishPhase(&FastCache::ProdProfileStats::exactTaskDispatchNs);
+                    ++multiBranchBatches;
+                    if (multiBranchBatches == 1)
+                    {
+                        multiBranchFirstActCount = actCount;
+                        for (std::size_t k = 0; k < actCount; ++k)
+                        {
+                            multiBranchMaxTaskWork = std::max(multiBranchMaxTaskWork, taskWorkUsed[k]);
+                            multiBranchSumTaskWork += taskWorkUsed[k];
+                        }
+                    }
                     if (profOn)
                     {
                         ++m_fast->prof.exactBranchBatches;
@@ -8461,6 +8490,23 @@ namespace Coordinator
         }
         finishPhase(&FastCache::ProdProfileStats::exactRootNs);
         mergePlanByValue(best, greedyFallback);
+        if (best.budgetExhausted || multiBranchBatches > 1)
+        {
+            best.exactSinglePassMinBudget = std::numeric_limits<std::int64_t>::max();
+        }
+        else if (usedMultiBranchSplit)
+        {
+            const std::int64_t batchNeeded = multiBranchFirstActCount > 0
+                ? std::max((multiBranchMaxTaskWork + 1) * static_cast<std::int64_t>(multiBranchFirstActCount),
+                           multiBranchSumTaskWork + 1)
+                : 1;
+            best.exactSinglePassMinBudget =
+                initialWorkUsed + multiBranchRootCandWork + multiBranchB0Work + batchNeeded;
+        }
+        else
+        {
+            best.exactSinglePassMinBudget = best.workUsed + 1;
+        }
 
         if (m_fast && m_fast->exactSubsetPlanCache.size() >= PROD_EXACT_CACHE_MAX_ENTRIES)
         {
