@@ -100,11 +100,11 @@ bool CoreAI::moveBlackBombs(spQmlVectorUnit & pUnits, spQmlVectorUnit & pEnemyUn
     if (m_pMap != nullptr)
     {
         std::vector<QVector3D> enemyTargets;
-        spQmlVectorPoint enemyFields = GlobalUtils::getSpCircle(1, 1);
+        const auto& enemyFields = GlobalUtils::getCircleOffsets(1, 1);
         for (auto & spUnit : pEnemyUnits->getVector())
         {
             Unit* pUnit = spUnit.get();
-            for (auto & field : enemyFields->getVector())
+            for (const QPoint & field : enemyFields)
             {
                 if (m_pMap->onMap(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y()))
                 {
@@ -127,7 +127,7 @@ bool CoreAI::moveBlackBombs(spQmlVectorUnit & pUnits, spQmlVectorUnit & pEnemyUn
                 {
                     UnitPathFindingSystem turnPfs(m_pMap, pUnit);
                     turnPfs.explore();
-                    spQmlVectorPoint pPoints = GlobalUtils::getSpCircle(1, m_explodeInfo.range);
+                    const auto& points = GlobalUtils::getCircleOffsets(1, m_explodeInfo.range);
                     auto targets = turnPfs.getAllNodePointsFast();
                     qint32 maxDamage = 0;
                     std::vector<QPoint> bestTargets;
@@ -135,7 +135,7 @@ bool CoreAI::moveBlackBombs(spQmlVectorUnit & pUnits, spQmlVectorUnit & pEnemyUn
                     pAction->setTarget(QPoint(pUnit->Unit::getX(), pUnit->Unit::getY()));
                     for (auto & target : targets)
                     {
-                        qint32 damageDone = m_pPlayer->getRocketTargetDamage(target.x(), target.y(), pPoints.get(), m_explodeInfo.damage, 1.2f, GameEnums::RocketTarget_Money, true);
+                        qint32 damageDone = m_pPlayer->getRocketTargetDamageOffsets(target.x(), target.y(), points, m_explodeInfo.damage, 1.2f, GameEnums::RocketTarget_Money, true);
                         if (damageDone > maxDamage)
                         {
                             bestTargets.clear();
@@ -194,7 +194,7 @@ bool CoreAI::moveSupport(AISteps step, spQmlVectorUnit & pUnits, bool useTranspo
     {
         std::vector<QVector3D> unitTargets;
         std::vector<QPoint> unitPos;
-        spQmlVectorPoint unitFields = GlobalUtils::getSpCircle(1, 1);
+        const auto& unitFields = GlobalUtils::getCircleOffsets(1, 1);
         Interpreter* pInterpreter = Interpreter::getInstance();
         for (auto & spUnit : pUnits->getVector())
         {
@@ -202,7 +202,7 @@ bool CoreAI::moveSupport(AISteps step, spQmlVectorUnit & pUnits, bool useTranspo
             pInterpreter->threadProcessEvents();
             if (pUnit->getHpRounded() < Unit::MAX_UNIT_HP && pUnit->getUnitCosts() / Unit::MAX_UNIT_HP <= m_pPlayer->getFunds())
             {
-                for (auto & field : unitFields->getVector())
+                for (const QPoint & field : unitFields)
                 {
                     if (m_pMap->onMap(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y()) &&
                         m_pMap->getTerrain(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y())->getUnit() == nullptr)
@@ -220,7 +220,7 @@ bool CoreAI::moveSupport(AISteps step, spQmlVectorUnit & pUnits, bool useTranspo
         for (auto & spUnit : pUnits->getVector())
         {
             Unit* pUnit = spUnit.get();
-            for (auto & field : unitFields->getVector())
+            for (const QPoint & field : unitFields)
             {
                 if (m_pMap->onMap(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y()) &&
                     m_pMap->getTerrain(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y())->getUnit() == nullptr)

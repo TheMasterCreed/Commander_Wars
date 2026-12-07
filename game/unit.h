@@ -892,6 +892,8 @@ public:
      * @return
      */
     Q_INVOKABLE qint32 getTerrainDefense(qint32 x = -1, qint32 y = -1);
+    qint32 getTerrainDefenseUnchecked(qint32 x = -1, qint32 y = -1);
+    std::pair<qint32, qint32> getAttackRangeBounds(QPoint position);
     /**
      * @brief getBonusDeffensive
      * @param position

@@ -737,15 +737,33 @@ qint32 Unit::getBonusMaxRange(QPoint position)
     return rangeModifier;
 }
 
+std::pair<qint32, qint32> Unit::getAttackRangeBounds(QPoint position)
+{
+    const qint32 maxBonus = getBonusMaxRange(position);
+    qint32 minRange = m_minRange + getBonusMinRange(position);
+    if (maxBonus > 0 && minRange > maxBonus + m_maxRange)
+    {
+        minRange = maxBonus + m_maxRange;
+    }
+    else if (minRange > m_maxRange)
+    {
+        minRange = m_maxRange;
+    }
+    if (minRange < 1)
+    {
+        minRange = 1;
+    }
+    qint32 maxRange = m_maxRange + maxBonus;
+    if (maxRange < minRange)
+    {
+        maxRange = minRange;
+    }
+    return {minRange, maxRange};
+}
+
 qint32 Unit::getMaxRangeAtPosition(QPoint position)
 {
-    qint32 points = m_maxRange + getBonusMaxRange(position);
-    qint32 min = getMinRange(position);
-    if (points < min)
-    {
-        points = min;
-    }
-    return points;
+    return getAttackRangeBounds(position).second;
 }
 
 void Unit::setMaxRange(const qint32 value)
@@ -1152,22 +1170,27 @@ bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, q
         }
         if (canUse)
         {
-            qint32 distance = GlobalUtils::getDistance(QPoint(unitX, unitY), QPoint(targetX, targetY));
-            QPoint position(unitX, unitY);
-            bool inIndirectRange = (distance >= getMinRange(position) || rangeCheck == GameEnums::AttackRangeCheck_None || rangeCheck == GameEnums::AttackRangeCheck_OnlyMax) &&
-                                   (distance <= getMaxRange(position) || rangeCheck == GameEnums::AttackRangeCheck_None || rangeCheck == GameEnums::AttackRangeCheck_OnlyMin);
-            if (weaponType == GameEnums::WeaponType::WeaponType_Both &&
-                (inIndirectRange || distance == 1))
+            if (rangeCheck == GameEnums::AttackRangeCheck_None)
             {
                 ret = true;
             }
             else
             {
-                if ((weaponType == GameEnums::WeaponType::WeaponType_Direct && distance == 1) ||
-                    rangeCheck == GameEnums::AttackRangeCheck_None ||
-                    (weaponType == GameEnums::WeaponType::WeaponType_Indirect && inIndirectRange))
+                const qint32 distance = GlobalUtils::getDistance(QPoint(unitX, unitY), QPoint(targetX, targetY));
+                if (weaponType == GameEnums::WeaponType::WeaponType_Direct)
+                {
+                    ret = (distance == 1);
+                }
+                else if (weaponType == GameEnums::WeaponType::WeaponType_Both && distance == 1)
                 {
                     ret = true;
+                }
+                else if (weaponType == GameEnums::WeaponType::WeaponType_Indirect ||
+                         weaponType == GameEnums::WeaponType::WeaponType_Both)
+                {
+                    const auto [minRange, maxRange] = getAttackRangeBounds(QPoint(unitX, unitY));
+                    ret = (distance >= minRange || rangeCheck == GameEnums::AttackRangeCheck_OnlyMax) &&
+                          (distance <= maxRange || rangeCheck == GameEnums::AttackRangeCheck_OnlyMin);
                 }
             }
         }
@@ -1607,6 +1630,15 @@ qint32 Unit::getUnitBonusOffensive(GameAction* pAction, QPoint position, Unit* p
 
 qint32 Unit::getTerrainDefense(qint32 x, qint32 y)
 {
+    if (!useTerrainDefense())
+    {
+        return 0;
+    }
+    return getTerrainDefenseUnchecked(x, y);
+}
+
+qint32 Unit::getTerrainDefenseUnchecked(qint32 x, qint32 y)
+{
     if (x < 0)
     {
         x = Unit::getX();
@@ -1616,9 +1648,9 @@ qint32 Unit::getTerrainDefense(qint32 x, qint32 y)
         y = Unit::getY();
     }
 
-    if (useTerrainDefense() && m_pTerrain != nullptr)
+    if (m_pTerrain != nullptr)
     {
-        return m_pMap->getTerrain(x, y)->getDefense(this);
+        return m_pMap->getTerrain(x, y)->getDefenseUnchecked(this);
     }
     return 0;
 }
@@ -1819,7 +1851,7 @@ qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAtta
         {
             hpReductionMalus = static_cast<qreal>(getHpRounded()) / MAX_UNIT_HP;
         }
-        bonus += getTerrainDefense(position.x(), position.y()) * m_pMap->getGameRules()->getTerrainDefense() * hpReductionMalus;
+        bonus += getTerrainDefenseUnchecked(position.x(), position.y()) * m_pMap->getGameRules()->getTerrainDefense() * hpReductionMalus;
     }
     if (m_pTerrain != nullptr)
     {
@@ -3067,17 +3099,19 @@ QVector<QVector3D> Unit::getVisionFields(QPoint position)
     spQmlVectorPoint pCircle;
     qint32 visionRange = getVision(position);
     Terrain* pTerrain = m_pMap->getTerrain(position.x(), position.y());
+    std::span<const QPoint> circleSpan;
     if (visionBlock)
     {
         pCircle = m_pMap->getSpVisionCircle(position.x(), position.y(), 0, visionRange,  getVisionHigh() + pTerrain->getTotalVisionHigh());
+        const auto& vec = pCircle->getVector();
+        circleSpan = std::span<const QPoint>(vec.data(), static_cast<std::size_t>(vec.size()));
     }
     else
     {
-        pCircle = GlobalUtils::getSpCircle(0, visionRange);
+        circleSpan = GlobalUtils::getCircleOffsets(0, visionRange);
     }
-    for (qint32 i2 = 0; i2 < pCircle->size(); i2++)
+    for (const QPoint& circleField : circleSpan)
     {
-        QPoint circleField = pCircle->at(i2);
         QPoint field = circleField + QPoint(position.x(), position.y());
         if (m_pMap->onMap(field.x(), field.y()))
         {
@@ -3742,10 +3776,8 @@ bool Unit::isStealthed(Player* pPlayer, bool ignoreOutOfVisionRange, qint32 test
         if (isStatusStealthed() ||
             hasTerrainHide(pPlayer))
         {
-            spQmlVectorPoint pPoints = GlobalUtils::getSpCircle(1, 1);
-            for (qint32 i = 0; i < pPoints->size(); i++)
+            for (const QPoint& point : GlobalUtils::getCircleOffsets(1, 1))
             {
-                QPoint point = pPoints->at(i);
                 if (m_pMap->onMap(point.x() + x, point.y() + y))
                 {
                     Unit* pVisionUnit = m_pMap->getTerrain(x + point.x(), y + point.y())->getUnit();

@@ -69,14 +69,24 @@ void GameAnimation::start()
         setVisible(true);
         m_previousAnimation.reset();
         doPreAnimationCall();
-        if (m_missingResource && !m_finishQueued)
+        const bool noUi = Mainapp::getInstance()->getNoUi();
+        if (noUi && !m_finishQueued)
+        {
+            // Queue sigFinished directly so headless animations finish even when GRAPHICSUPPORT=OFF disables Oxygine tweens.
+            m_finishQueued = true;
+            emitFinished();
+        }
+        else if (m_missingResource && !m_finishQueued)
         {
             addTweenWait(MISSING_RESOURCE_FINISH_DELAY_MS);
         }
-        AudioManager* pAudioThread = Mainapp::getInstance()->getAudioManager();
-        for (auto & data : m_SoundData)
+        if (!noUi)
         {
-            pAudioThread->playSound(data.soundFile, data.loops, static_cast<float>(data.delayMs) / Settings::getInstance()->getAnimationSpeed(), data.volume, data.stopOldestSound);
+            AudioManager* pAudioThread = Mainapp::getInstance()->getAudioManager();
+            for (auto & data : m_SoundData)
+            {
+                pAudioThread->playSound(data.soundFile, data.loops, static_cast<float>(data.delayMs) / Settings::getInstance()->getAnimationSpeed(), data.volume, data.stopOldestSound);
+            }
         }
         Mainapp::getInstance()->continueRendering();
     }
@@ -130,6 +140,10 @@ void GameAnimation::stop()
 
 qint32 GameAnimation::getFontWidth(const QString & font, const QString & text) const
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return 0;
+    }
     oxygine::TextStyle headline = oxygine::TextStyle(FontManager::getInstance()->getFont(font));
     headline.hAlign = oxygine::TextStyle::HALIGN_LEFT;
     headline.multiline = false;
@@ -229,6 +243,11 @@ void GameAnimation::addSprite2(QString spriteID, float offsetX, float offsetY, q
 
 void GameAnimation::addSpriteAnimTable(QString spriteID, float offsetX, float offsetY, Player* pPlayer, qint32 sleepAfterFinish, float scaleX, float scaleY, qint32 delay, qint32, GameEnums::Recoloring mode)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        m_missingResource = true;
+        return;
+    }
     GameAnimationManager* pGameAnimationManager = GameAnimationManager::getInstance();
     oxygine::ResAnim* pAnim = pGameAnimationManager->getResAnim(spriteID, oxygine::error_policy::ep_ignore_error);
     if (pAnim != nullptr)
@@ -244,6 +263,11 @@ void GameAnimation::addSpriteAnimTable(QString spriteID, float offsetX, float of
 
 void GameAnimation::addSprite3(QString spriteID, float offsetX, float offsetY, QColor color, qint32 sleepAfterFinish, float scaleX, float scaleY, qint32 delay, qint32 frames, qint32 loops, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        m_missingResource = true;
+        return;
+    }
     GameAnimationManager* pGameAnimationManager = GameAnimationManager::getInstance();
     oxygine::ResAnim* pAnim = pGameAnimationManager->getResAnim(spriteID, oxygine::error_policy::ep_ignore_error);
     if (pAnim != nullptr)
@@ -273,6 +297,11 @@ void GameAnimation::addSprite3(QString spriteID, float offsetX, float offsetY, Q
 
 void GameAnimation::addBox(QString spriteID, float offsetX, float offsetY, qint32 width, qint32 heigth,  qint32 sleepAfterFinish, QColor color)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        m_missingResource = true;
+        return;
+    }
     GameAnimationManager* pGameAnimationManager = GameAnimationManager::getInstance();
     oxygine::ResAnim* pAnim = pGameAnimationManager->getResAnim(spriteID, oxygine::error_policy::ep_ignore_error);
     if (pAnim != nullptr)
@@ -403,6 +432,10 @@ void GameAnimation::loadSpriteAnim(oxygine::ResAnim* pAnim, float offsetX, float
 
 qint32 GameAnimation::addText(QString text, float offsetX, float offsetY, float scale, QColor color, qint32 priority)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return 0;
+    }
     oxygine::TextStyle style = oxygine::TextStyle(FontManager::getFont("animationFont24"));
     style.color = color;
     style.hAlign = oxygine::TextStyle::HALIGN_LEFT;
@@ -471,6 +504,10 @@ bool GameAnimation::onFinished(bool skipping)
 
 void GameAnimation::setSound(QString soundFile, qint32 loops, qint32 delayMs, float volume, bool stopOldestSound)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return;
+    }
     if (m_SoundData.size() == 0)
     {
         addSound(soundFile, loops, delayMs, volume);
@@ -489,6 +526,10 @@ void GameAnimation::setSound(QString soundFile, qint32 loops, qint32 delayMs, fl
 
 void GameAnimation::addSound(QString soundFile, qint32 loops, qint32 delayMs, float volume, bool stopOldestSound)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return;
+    }
     SoundData data;
     data.soundFile = soundFile;
     data.loops = loops;
@@ -500,18 +541,30 @@ void GameAnimation::addSound(QString soundFile, qint32 loops, qint32 delayMs, fl
 
 void GameAnimation::addTweenScale(float endScale, qint32 duration, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return;
+    }
     oxygine::spTween tween1 = oxygine::createTween(oxygine::Actor::TweenScale(endScale), oxygine::timeMS(static_cast<qint64>(static_cast<float>(duration) / Settings::getInstance()->getAnimationSpeed())), 1, false, oxygine::timeMS(0), easeType);
     addTween(tween1);
 }
 
 void GameAnimation::addTweenPosition(QPoint point, qint32 duration, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return;
+    }
     oxygine::spTween tween1 = oxygine::createTween(oxygine::Actor::TweenPosition(point), oxygine::timeMS(static_cast<qint64>(static_cast<float>(duration) / Settings::getInstance()->getAnimationSpeed())), 1, false, oxygine::timeMS(0), easeType);
     addTween(tween1);
 }
 
 void GameAnimation::addTweenColor(qint32 spriteIdx, QColor startColor, QColor endColor, qint32 duration, bool twoSided, qint32 delay, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return;
+    }
     Mainapp::getInstance()->pauseRendering();
     if (spriteIdx < m_children.size())
     {
@@ -530,6 +583,15 @@ void GameAnimation::addTweenColor(qint32 spriteIdx, QColor startColor, QColor en
 
 void GameAnimation::addTweenWait(qint32 duration, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        if (m_started && !m_finishQueued)
+        {
+            m_finishQueued = true;
+            emitFinished();
+        }
+        return;
+    }
     oxygine::spTween tween1 = oxygine::createTween(TweenWait(), oxygine::timeMS(static_cast<qint64>(static_cast<float>(duration) / Settings::getInstance()->getAnimationSpeed())), 1, false, oxygine::timeMS(0), easeType);
     addTween(tween1);
     if(!m_finishQueued)
@@ -544,24 +606,40 @@ void GameAnimation::addTweenWait(qint32 duration, QEasingCurve::Type easeType)
 
 void GameAnimation::addTweenWaitToLastQueue(qint32 duration, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi() || m_lastCreatedTweenQueue == nullptr)
+    {
+        return;
+    }
     oxygine::spTween tween1 = oxygine::createTween(TweenWait(), oxygine::timeMS(static_cast<qint64>(static_cast<float>(duration) / Settings::getInstance()->getAnimationSpeed())), 1, false, oxygine::timeMS(0), easeType);
     m_lastCreatedTweenQueue->add(tween1);
 }
 
 void GameAnimation::addTweenScaleToLastQueue(float endScale, qint32 duration, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi() || m_lastCreatedTweenQueue == nullptr)
+    {
+        return;
+    }
     oxygine::spTween tween1 = oxygine::createTween(oxygine::Actor::TweenScale(endScale), oxygine::timeMS(static_cast<qint64>(static_cast<float>(duration) / Settings::getInstance()->getAnimationSpeed())), 1, false, oxygine::timeMS(0), easeType);
     m_lastCreatedTweenQueue->add(tween1);
 }
 
 void GameAnimation::addTweenPositionToLastQueue(QPoint point, qint32 duration, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi() || m_lastCreatedTweenQueue == nullptr)
+    {
+        return;
+    }
     oxygine::spTween tween1 = oxygine::createTween(oxygine::Actor::TweenPosition(point), oxygine::timeMS(static_cast<qint64>(static_cast<float>(duration) / Settings::getInstance()->getAnimationSpeed())), 1, false, oxygine::timeMS(0), easeType);
     m_lastCreatedTweenQueue->add(tween1);
 }
 
 void GameAnimation::addTweenColorToLastQueue(QColor endColor, qint32 duration, bool twoSided, qint32 delay, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi() || m_lastCreatedTweenQueue == nullptr)
+    {
+        return;
+    }
     oxygine::Sprite::TweenColor tweenColor(endColor);
     oxygine::spTween tween = oxygine::createTween(tweenColor, oxygine::timeMS(static_cast<qint64>(static_cast<float>(duration) / Settings::getInstance()->getAnimationSpeed())), 1, twoSided, oxygine::timeMS(static_cast<qint64>(static_cast<float>(delay) / Settings::getInstance()->getAnimationSpeed())), easeType);
     m_lastCreatedTweenQueue->add(tween);
@@ -591,6 +669,10 @@ void GameAnimation::emitFinished()
 
 void GameAnimation::addScreenshake(qint32 startIntensity, float decay, qint32 durationMs, qint32 delayMs, qint32 shakePauseMs, QEasingCurve::Type easeType)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return;
+    }
     oxygine::spTween tween = oxygine::createTween(TweenScreenshake(startIntensity, static_cast<float>(decay) / Settings::getInstance()->getAnimationSpeed(), oxygine::timeMS(shakePauseMs)),
                                                   oxygine::timeMS(static_cast<qint64>(static_cast<float>(durationMs) / Settings::getInstance()->getAnimationSpeed())), 1, false,
                                                   oxygine::timeMS(static_cast<qint64>(static_cast<float>(delayMs) / Settings::getInstance()->getAnimationSpeed())), easeType);

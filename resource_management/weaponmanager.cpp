@@ -79,4 +79,5 @@ void WeaponManager::loadAll()
     {
         CONSOLE_PRINT("Failed to open file " + file.fileName(), GameConsole::eERROR);
     }
+    rebuildIdIndex();
 }

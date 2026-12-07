@@ -1,6 +1,9 @@
 #ifndef UNITSPRITEMANAGER_H
 #define UNITSPRITEMANAGER_H
 
+#include <cstddef>
+#include <vector>
+
 #include "game/unit.h"
 
 #include "resource_management/ressourcemanagement.h"
@@ -9,19 +12,10 @@ class UnitSpriteManager final : public QObject, public RessourceManagement<UnitS
 {
     Q_OBJECT
 public:
-    /**
-     * @brief createBaseDamageTable
-     */
+    void reset() override;
     void createBaseDamageTable();
-
-    qint32 getBaseDamage(Unit* pAttacker, Unit* pDefender)
-    {
-        return getBaseDamage(pAttacker->getUnitIdx(), pDefender->getUnitIdx());
-    }
-    qint32 getBaseDamage(qint32 attackerIdx, qint32 defenderIdx)
-    {
-        return m_baseDamgeTable[attackerIdx * m_loadedRessources.size() + defenderIdx];
-    }
+    qint32 getBaseDamage(Unit* pAttacker, Unit* pDefender) const;
+    qint32 getBaseDamage(qint32 attackerIdx, qint32 defenderIdx) const;
     /**
      * @brief getUnitType
      * @param i
@@ -67,7 +61,8 @@ protected:
 private:
     virtual ~UnitSpriteManager() = default;
 
-    std::map<qint32, float> m_baseDamgeTable;
+    std::vector<float> m_baseDamgeTable;
+    std::size_t m_baseDamageTableStride{0};
 };
 
 Q_DECLARE_INTERFACE(UnitSpriteManager, "UnitSpriteManager");

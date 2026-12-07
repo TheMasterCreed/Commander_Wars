@@ -676,14 +676,14 @@ bool NormalAi::getBestRefillTarget(UnitPathFindingSystem &pfs, qint32 maxRefillC
     bool ret = false;
     const auto points = pfs.getAllNodePointsFast(movepoints + 1);
 
-    spQmlVectorPoint circle = GlobalUtils::getSpCircle(1, 1);
+    const auto& circle = GlobalUtils::getCircleOffsets(1, 1);
     qint32 highestCount = 0;
     for (const auto &point : points)
     {
         if (m_pMap->getTerrain(point.x(), point.y())->getUnit() == nullptr)
         {
             qint32 count = 0;
-            for (const auto circlePos : circle->getVector())
+            for (const QPoint& circlePos : circle)
             {
                 qint32 x = point.x() + circlePos.x();
                 qint32 y = point.y() + circlePos.y();
@@ -723,7 +723,7 @@ void NormalAi::appendRefillTargets(const QStringList &actions, Unit *pUnit, spQm
 {
     if (isRefuelUnit(actions))
     {
-        spQmlVectorPoint circle = GlobalUtils::getSpCircle(1, 1);
+        const auto& circle = GlobalUtils::getCircleOffsets(1, 1);
 
         qint32 islandIdx = getIslandIndex(pUnit);
         qint32 curX = pUnit->Unit::getX();
@@ -734,7 +734,7 @@ void NormalAi::appendRefillTargets(const QStringList &actions, Unit *pUnit, spQm
             {
                 qint32 unitX = pSupplyUnit->Unit::getX();
                 qint32 unitY = pSupplyUnit->Unit::getY();
-                for (auto &point : circle->getVector())
+                for (const QPoint &point : circle)
                 {
                     qint32 x = unitX + point.x();
                     qint32 y = unitY + point.y();
@@ -1520,9 +1520,8 @@ float NormalAi::getOwnSupportDamage(Unit *pUnit, QPoint moveTarget, Unit *pEnemy
             if (GlobalUtils::getDistance(moveTarget, position) <= movepoints)
             {
                 std::vector<CoreAI::DamageData> ret;
-                spQmlVectorPoint firerange;
-                firerange = GlobalUtils::getSpCircle(pUnitData.minFireRange, pUnitData.maxFireRange);
-                CoreAI::getAttackTargetsFast(pUnitData.pUnit.get(), *firerange.get(), pUnitData.pUnitPfs.get(), ret);
+                const auto & firerange = GlobalUtils::getCircleOffsets(pUnitData.minFireRange, pUnitData.maxFireRange);
+                CoreAI::getAttackTargetsFast(pUnitData.pUnit.get(), firerange, pUnitData.pUnitPfs.get(), ret);
 
                 std::vector<Unit *> pUsedUnits;
                 float newFundsDamage = std::numeric_limits<float>::lowest();
@@ -1808,9 +1807,9 @@ float NormalAi::calculateCounteBuildingDamage(Unit *pUnit, QPoint newPosition, s
     {
         counterDamage += calcBuildingDamage(pUnit, newPosition, pBuilding.get());
     }
-    spQmlVectorPoint pCircle = GlobalUtils::getSpCircle(1, 2);
+    const auto& circle = GlobalUtils::getCircleOffsets(1, 2);
 
-    for (auto &circlePos : pCircle->getVector())
+    for (const QPoint &circlePos : circle)
     {
         QPoint pos = newPosition + circlePos;
         if (m_pMap->onMap(pos.x(), pos.y()))
@@ -1952,9 +1951,10 @@ void NormalAi::createUnitData(spUnit pUnit, MoveUnitData &data, bool enemy, doub
     QPoint pos = pUnit->Unit::getPosition();
     data.pUnitPfs = MemoryManagement::create<UnitPathFindingSystem>(m_pMap, pUnit.get());
     data.movementPoints = pUnit->getMovementpoints(pos);
-    data.maxFireRange = pUnit->getMaxRange(pos);
+    const auto [minFireRange, maxFireRange] = pUnit->getAttackRangeBounds(pos);
+    data.maxFireRange = maxFireRange;
     data.pUnit = pUnit;
-    data.minFireRange = pUnit->getMinRange(pos);
+    data.minFireRange = minFireRange;
     data.unitCosts = pUnit->getCoUnitValue();
     data.nextAiStep = m_aiFunctionStep;
     bool valid = false;
@@ -2230,7 +2230,6 @@ bool NormalAi::buildUnits(spQmlVectorBuilding &pBuildings, spQmlVectorUnit &pUni
     {
         variance = m_maxDayScoreVariancer;
     }
-    spQmlVectorPoint pFields = GlobalUtils::getSpCircle(1, 1);
     Interpreter *pInterpreter = Interpreter::getInstance();
     for (qint32 i = 0; i < pBuildings->size(); i++)
     {

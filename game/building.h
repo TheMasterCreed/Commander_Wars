@@ -442,6 +442,9 @@ public:
      * @return
      */
     Q_INVOKABLE qint32 getBuildingHeigth();
+    qint32 getCachedBuildingWidth() const;
+    qint32 getCachedBuildingHeight() const;
+    void setCachedBuildingSize(qint32 width, qint32 height);
     /**
      * @brief getIsAttackable
      * @return
@@ -575,6 +578,8 @@ private:
      * @brief m_sortValues values sto
      */
     QVector<qint32> m_sortValues;
+    qint32 m_buildingWidth{1};
+    qint32 m_buildingHeight{1};
     std::size_t m_indexedOwnerBucket{MapEntityIndex::INVALID_ENTITY_BUCKET};
     std::int64_t m_indexedTileKey{MapEntityIndex::INVALID_ENTITY_TILE_KEY};
     mutable JsObjectRef m_jsObjectRef;

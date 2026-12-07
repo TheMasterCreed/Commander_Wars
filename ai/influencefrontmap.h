@@ -1,4 +1,5 @@
 #pragma once
+#include <span>
 #include <QObject>
 #include <QMap>
 #include <QVector>
@@ -113,14 +114,7 @@ private:
      * @brief createFrontLine
      */
     void createFrontLine();
-    /**
-     * @brief searchFrontLine
-     * @param neighbours
-     * @param info
-     * @param x
-     * @param y
-     */
-    void searchFrontLine(QmlVectorPoint* neighbours, InfluenceInfo & info, qint32 x, qint32 y, std::vector<QPoint> & frontline);
+    void searchFrontLine(std::span<const QPoint> neighbours, InfluenceInfo & info, qint32 x, qint32 y, std::vector<QPoint> & frontline);
     /**
      * @brief updateHighestInfluence
      */

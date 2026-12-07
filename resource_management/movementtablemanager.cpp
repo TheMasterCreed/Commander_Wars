@@ -50,6 +50,7 @@ void MovementTableManager::loadAll()
         CONSOLE_PRINT("Failed to open file " + file.fileName(), GameConsole::eERROR);
     }
     m_loadedRessources.sort();
+    rebuildIdIndex();
 }
 
 QString MovementTableManager::getMovementName(const QString & id)

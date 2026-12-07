@@ -73,11 +73,10 @@ TerrainFlowData* TerrainFindingSystem::getFlowData()
 {
     CONSOLE_PRINT("getFlowData() starting at X=" + QString::number(m_StartPoint.x()) +
                   " Y=" + QString::number(m_StartPoint.y()), GameConsole::eDEBUG);
-    spQmlVectorPoint circle = GlobalUtils::getSpCircle(1, 1);
-    const qint32 size = circle->size();
+    const auto & circle = GlobalUtils::getCircleOffsets(1, 1);
+    const qint32 size = static_cast<qint32>(circle.size());
     QVector<PositionFlowData> flowList;
-    // determine start search pattern
-    addStartFlows(circle, size, flowList);
+    addStartFlows(circle, flowList);
     while (flowList.size() > 0)
     {
         // add current to flow list
@@ -136,7 +135,7 @@ TerrainFlowData* TerrainFindingSystem::getFlowData()
 
         for (qint32 i = 0; i < size; ++i)
         {
-            QPoint pos = current.next + circle->at((i + offset) % size);
+            QPoint pos = current.next + circle[static_cast<std::size_t>((i + offset) % size)];
             qint32 cost = getTargetCosts(pos.x(), pos.y());
             if (cost > current.cost )
             {
@@ -162,12 +161,12 @@ TerrainFlowData* TerrainFindingSystem::getFlowData()
     return &m_data;
 }
 
-void TerrainFindingSystem::addStartFlows(const spQmlVectorPoint & circle, const qint32 size,
+void TerrainFindingSystem::addStartFlows(std::span<const QPoint> circle,
                                          QVector<PositionFlowData> & flowList)
 {
-    for (qint32 i = 0; i < size; ++i)
+    for (const QPoint & offset : circle)
     {
-        QPoint pos = m_StartPoint + circle->at(i);
+        QPoint pos = m_StartPoint + offset;
         qint32 cost = getTargetCosts(pos.x(), pos.y());
         if (cost >= 0)
         {

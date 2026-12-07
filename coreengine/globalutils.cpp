@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <deque>
+#include <mutex>
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QDirIterator>
@@ -215,44 +218,121 @@ qint32 GlobalUtils::roundDown(qreal value)
     return roundDown;
 }
 
+namespace
+{
+    constexpr qint32 MAX_CACHED_CIRCLE_RADIUS = 16;
+    constexpr std::size_t CACHED_CIRCLE_DIM = static_cast<std::size_t>(MAX_CACHED_CIRCLE_RADIUS) + 1;
+    constexpr qint32 CIRCLE_QUADRANTS = 4;
+
+    std::vector<QPoint> buildCircleOffsets(qint32 minRadius, qint32 maxRadius)
+    {
+        std::vector<QPoint> offsets;
+        const qint32 clampedMin = std::max<qint32>(0, minRadius);
+        if (clampedMin > maxRadius || maxRadius < 0)
+        {
+            return offsets;
+        }
+        qint32 totalCount = 0;
+        for (qint32 r = clampedMin; r <= maxRadius; ++r)
+        {
+            totalCount += (r == 0) ? 1 : (CIRCLE_QUADRANTS * r);
+        }
+        offsets.reserve(static_cast<std::size_t>(totalCount));
+        for (qint32 currentRadius = clampedMin; currentRadius <= maxRadius; ++currentRadius)
+        {
+            if (currentRadius == 0)
+            {
+                offsets.emplace_back(0, 0);
+            }
+            else
+            {
+                qint32 x2 = -currentRadius;
+                qint32 y2 = 0;
+                for (qint32 i = 0; i < currentRadius; ++i)
+                {
+                    x2 += 1;
+                    y2 += 1;
+                    offsets.emplace_back(x2, y2);
+                }
+                for (qint32 i = 0; i < currentRadius; ++i)
+                {
+                    x2 += 1;
+                    y2 -= 1;
+                    offsets.emplace_back(x2, y2);
+                }
+                for (qint32 i = 0; i < currentRadius; ++i)
+                {
+                    x2 -= 1;
+                    y2 -= 1;
+                    offsets.emplace_back(x2, y2);
+                }
+                for (qint32 i = 0; i < currentRadius; ++i)
+                {
+                    x2 -= 1;
+                    y2 += 1;
+                    offsets.emplace_back(x2, y2);
+                }
+            }
+        }
+        return offsets;
+    }
+
+    std::vector<std::vector<QPoint>> buildPrecomputedCircles()
+    {
+        std::vector<std::vector<QPoint>> table(CACHED_CIRCLE_DIM * CACHED_CIRCLE_DIM);
+        for (qint32 rMin = 0; rMin <= MAX_CACHED_CIRCLE_RADIUS; ++rMin)
+        {
+            for (qint32 rMax = rMin; rMax <= MAX_CACHED_CIRCLE_RADIUS; ++rMax)
+            {
+                table[static_cast<std::size_t>(rMin) * CACHED_CIRCLE_DIM + static_cast<std::size_t>(rMax)] =
+                    buildCircleOffsets(rMin, rMax);
+            }
+        }
+        return table;
+    }
+}
+
+const std::vector<QPoint>& GlobalUtils::getCircleOffsets(qint32 min, qint32 max)
+{
+    static const std::vector<QPoint> EMPTY_OFFSETS;
+    const qint32 clampedMin = std::max<qint32>(0, min);
+    if (clampedMin > max || max < 0)
+    {
+        return EMPTY_OFFSETS;
+    }
+    if (max <= MAX_CACHED_CIRCLE_RADIUS)
+    {
+        static const std::vector<std::vector<QPoint>> PRECOMPUTED_CIRCLES = buildPrecomputedCircles();
+        return PRECOMPUTED_CIRCLES[static_cast<std::size_t>(clampedMin) * CACHED_CIRCLE_DIM + static_cast<std::size_t>(max)];
+    }
+
+    struct OverflowCircleEntry
+    {
+        qint32 minRadius{0};
+        qint32 maxRadius{0};
+        std::vector<QPoint> offsets;
+    };
+    static std::mutex s_overflowMutex;
+    static std::deque<OverflowCircleEntry> s_overflowCircles;
+    std::lock_guard<std::mutex> lock(s_overflowMutex);
+    for (const auto& entry : s_overflowCircles)
+    {
+        if (entry.minRadius == clampedMin && entry.maxRadius == max)
+        {
+            return entry.offsets;
+        }
+    }
+    s_overflowCircles.push_back({clampedMin, max, buildCircleOffsets(clampedMin, max)});
+    return s_overflowCircles.back().offsets;
+}
+
 spQmlVectorPoint GlobalUtils::getSpCircle(qint32 min, qint32 max)
 {
+    const auto& offsets = getCircleOffsets(min, max);
     spQmlVectorPoint ret = MemoryManagement::create<QmlVectorPoint>();
-    for (qint32 currentRadius = min; currentRadius <= max; currentRadius++)
+    for (const QPoint& pt : offsets)
     {
-        if (currentRadius == 0)
-        {
-            ret->append(QPoint(0, 0));
-        }
-        else
-        {
-            qint32 x2 = -currentRadius;
-            qint32 y2 = 0;
-            for (qint32 i = 0; i < currentRadius; ++i)
-            {
-                x2 += 1;
-                y2 += 1;
-                ret->append(QPoint(x2, y2));
-            }
-            for (qint32 i = 0; i < currentRadius; ++i)
-            {
-                x2 += 1;
-                y2 -= 1;
-                ret->append(QPoint(x2, y2));
-            }
-            for (qint32 i = 0; i < currentRadius; ++i)
-            {
-                x2 -= 1;
-                y2 -= 1;
-                ret->append(QPoint(x2, y2));
-            }
-            for (qint32 i = 0; i < currentRadius; ++i)
-            {
-                x2 -= 1;
-                y2 += 1;
-                ret->append(QPoint(x2, y2));
-            }
-        }
+        ret->append(pt);
     }
     return ret;
 }

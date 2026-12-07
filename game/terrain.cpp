@@ -1143,13 +1143,18 @@ qint32 Terrain::getMinFirerangeModifier(Unit* pUnit)
 
 qint32 Terrain::getDefense(Unit* pUnit)
 {
+    if (pUnit != nullptr && !pUnit->useTerrainDefense())
+    {
+        return 0;
+    }
+    return getDefenseUnchecked(pUnit);
+}
+
+qint32 Terrain::getDefenseUnchecked(Unit* pUnit)
+{
     qint32 defense = getBaseDefense();
     if (pUnit != nullptr)
     {
-        if (!pUnit->useTerrainDefense())
-        {
-            return 0;
-        }
         defense += pUnit->getTerrainDefenseModifier(QPoint(m_x, m_y));
         
         for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
@@ -2158,6 +2163,7 @@ void Terrain::createBuildingDownStream()
 {
     qint32 width = m_Building->getBuildingWidth();
     qint32 heigth = m_Building->getBuildingHeigth();
+    m_Building->setCachedBuildingSize(width, heigth);
     
     // recreate pointers
     for (qint32 x1 = 0; x1 < width; x1++)

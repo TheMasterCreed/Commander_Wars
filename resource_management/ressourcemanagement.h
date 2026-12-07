@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QDirIterator>
 #include <QCoreApplication>
+#include <QHash>
 
 #include "3rd_party/oxygine-framework/oxygine/res/Resources.h"
 
@@ -44,7 +45,11 @@ public:
      * @param id
      * @return
      */
-    qint32 getIndex(const QString & id);
+    qint32 getIndex(const QString & id) const;
+    quint64 getIndexEpoch() const
+    {
+        return m_indexEpoch;
+    }
     /**
      * @brief getCount
      * @return
@@ -62,7 +67,7 @@ public:
      * @param id
      * @return
      */
-    bool exists(QString id);
+    bool exists(const QString & id) const;
     /**
      * @brief getName
      * @param position
@@ -98,10 +103,14 @@ protected:
     virtual ~RessourceManagement() = default;
     void loadAll(QStringList& list);
     void reset(QStringList& list);
+    void rebuildIdIndex();
+    void removeLoadedRessource(const QString & id);
     QStringList getSearchPaths();
     bool isExcludeFromIds(const QString & path);
 protected:
     QStringList m_loadedRessources;
+    QHash<QString, qint32> m_idToIndex;
+    quint64 m_indexEpoch{1};
     QString m_scriptPath;
     QStringList m_excludeIdPaths;
     bool m_loaded{false};
@@ -162,16 +171,40 @@ QString RessourceManagement<TClass>::getID(qint32 position)
 }
 
 template<class TClass>
-qint32 RessourceManagement<TClass>::getIndex(const QString & id)
+qint32 RessourceManagement<TClass>::getIndex(const QString & id) const
 {
-    for (qint32 i = 0; i < m_loadedRessources.size(); i++)
+    auto iter = m_idToIndex.constFind(id);
+    if (iter != m_idToIndex.constEnd())
     {
-        if (m_loadedRessources[i] == id)
-        {
-            return i;
-        }
+        return iter.value();
     }
     return -1;
+}
+
+template<class TClass>
+void RessourceManagement<TClass>::rebuildIdIndex()
+{
+    m_idToIndex.clear();
+    m_idToIndex.reserve(m_loadedRessources.size());
+    for (qint32 i = 0; i < m_loadedRessources.size(); ++i)
+    {
+        if (!m_idToIndex.contains(m_loadedRessources[i]))
+        {
+            m_idToIndex.insert(m_loadedRessources[i], i);
+        }
+    }
+    ++m_indexEpoch;
+}
+
+template<class TClass>
+void RessourceManagement<TClass>::removeLoadedRessource(const QString & id)
+{
+    qint32 index = getIndex(id);
+    if (index >= 0 && index < m_loadedRessources.size())
+    {
+        m_loadedRessources.removeAt(index);
+        rebuildIdIndex();
+    }
 }
 
 template<class TClass>
@@ -193,19 +226,17 @@ void RessourceManagement<TClass>::reset(QStringList& list)
         pInterpreter->collectGarbage();
     }
     list.clear();
+    if (&list == &m_loadedRessources)
+    {
+        m_idToIndex.clear();
+        ++m_indexEpoch;
+    }
 }
 
 template<class TClass>
-bool RessourceManagement<TClass>::exists(QString id)
+bool RessourceManagement<TClass>::exists(const QString & id) const
 {
-    for (qint32 i = 0; i < m_loadedRessources.size(); i++)
-    {
-        if (m_loadedRessources[i] == id)
-        {
-            return true;
-        }
-    }
-    return false;
+    return m_idToIndex.contains(id);
 }
 
 template<class TClass>
@@ -339,6 +370,10 @@ void RessourceManagement<TClass>::loadAll(QStringList& list)
         }
     }
     list.sort();
+    if (&list == &m_loadedRessources)
+    {
+        rebuildIdIndex();
+    }
 }
 
 template<class TClass>

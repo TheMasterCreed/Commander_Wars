@@ -537,6 +537,7 @@ public:
      * @brief getDefense
      */
     Q_INVOKABLE qint32 getDefense(Unit* pUnit);
+    qint32 getDefenseUnchecked(Unit* pUnit);
     /**
      * @brief getDefense
      */

@@ -17,6 +17,7 @@
 #include "coreengine/pathfindingsystem.h"
 
 #include <functional>
+#include <span>
 
 class GameMap;
 class Unit;
@@ -726,39 +727,12 @@ protected:
      * @param targets
      */
     void appendTerrainBuildingAttackTargets(Unit* pUnit, spQmlVectorBuilding & pEnemyBuildings, std::vector<QVector3D>& targets, qint32 distanceModifier = 1);
-    /**
-     * @brief checkIslandForUnloading
-     * @param pUnit
-     * @param pLoadedUnit
-     * @param checkedIslands
-     * @param unitIslandIdx
-     * @param unitIsland
-     * @param loadedUnitIslandIdx
-     * @param targetIsland
-     * @param pUnloadArea
-     * @param targets
-     */
     void checkIslandForUnloading(Unit* pUnit, Unit* pLoadedUnit, std::vector<qint32>& checkedIslands,
                                  qint32 unitIslandIdx, qint32 unitIsland,
                                  qint32 loadedUnitIslandIdx, qint32 targetIsland, qint32 islandX, qint32 islandY,
-                                 QmlVectorPoint* pUnloadArea, std::vector<QVector3D>& targets, qint32 distanceModifier = 1);
-    /**
-     * @brief getBestFlareTarget
-     * @param pUnit
-     * @param pAction
-     * @param pPfs
-     * @param flareTarget
-     * @param moveTargetField
-     */
+                                 std::span<const QPoint> unloadArea, std::vector<QVector3D>& targets, qint32 distanceModifier = 1);
     void getBestFlareTarget(Unit* pUnit, spGameAction & pAction, UnitPathFindingSystem* pPfs, QPoint& flareTarget, QPoint& moveTargetField);
-    /**
-     * @brief getFlareTargetScore
-     * @param moveTarget
-     * @param flareTarget
-     * @param pUnfogCircle
-     * @return
-     */
-    qint32 getFlareTargetScore(const QPoint& moveTarget, const QPoint& flareTarget, const spQmlVectorPoint& pUnfogCircle);
+    qint32 getFlareTargetScore(const QPoint& moveTarget, const QPoint& flareTarget, std::span<const QPoint> unfogCircle);
 
     /**
      * @brief createIslandMap
@@ -837,26 +811,8 @@ protected:
      * @param version
      */
     void deserializeObjectVersion(QDataStream &stream, qint32 version);
-    /**
-     * @brief getAttackTargetsFast
-     * @param pUnit
-     * @param minFirerange
-     * @param maxFirerange
-     * @param pPfs
-     * @param ret
-     * @param moveTargetFields
-     * @param maxDistance
-     */
-    void getAttackTargetsFast(Unit* pUnit, QmlVectorPoint & firePoints, UnitPathFindingSystem* pPfs, std::vector<DamageData>& ret, qint32 maxDistance = PathFindingSystem::infinite) const;
-    /**
-     * @brief getAttacksFromFieldFast
-     * @param pUnit
-     * @param minFirerange
-     * @param maxFirerange
-     * @param ret
-     * @param moveTargetFields
-     */
-    void getAttacksFromFieldFast(Unit* pUnit, QPoint position, QmlVectorPoint & firePoints, std::vector<DamageData>& ret) const;
+    void getAttackTargetsFast(Unit* pUnit, std::span<const QPoint> firePoints, UnitPathFindingSystem* pPfs, std::vector<DamageData>& ret, qint32 maxDistance = PathFindingSystem::infinite) const;
+    void getAttacksFromFieldFast(Unit* pUnit, QPoint position, std::span<const QPoint> firePoints, std::vector<DamageData>& ret) const;
     /**
      * @brief calcUnitDamageFast
      * @param pAttacker

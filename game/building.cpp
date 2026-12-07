@@ -48,6 +48,7 @@ void Building::init()
     QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_BuildingID, function, args);
+    setCachedBuildingSize(getBuildingWidth(), getBuildingHeigth());
 }
 
 qint32 Building::getBuildingGroup()
@@ -1050,6 +1051,22 @@ qint32 Building::getBuildingHeigth()
     {
         return 0;
     }
+}
+
+qint32 Building::getCachedBuildingWidth() const
+{
+    return m_buildingWidth;
+}
+
+qint32 Building::getCachedBuildingHeight() const
+{
+    return m_buildingHeight;
+}
+
+void Building::setCachedBuildingSize(qint32 width, qint32 height)
+{
+    m_buildingWidth = width > 0 ? width : 1;
+    m_buildingHeight = height > 0 ? height : 1;
 }
 
 bool Building::getIsAttackable(qint32 x, qint32 y)

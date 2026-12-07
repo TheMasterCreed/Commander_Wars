@@ -188,10 +188,10 @@ void TerrainFlowData::print()
 QVector<QPoint> TerrainFlowData::getOverlayTiles(const QStringList & terrains)
 {
     QVector<QPoint> ret;
-    spQmlVectorPoint circle = GlobalUtils::getSpCircle(1, 1);
+    const auto& circle = GlobalUtils::getCircleOffsets(1, 1);
     for (qint32 i2 = 0; i2 < m_positions.size(); ++i2)
     {
-        for (auto & circlePos : circle->getVector())
+        for (const QPoint & circlePos : circle)
         {
             QPoint newPos = m_positions[i2] + circlePos;
             if (m_pMap->onMap(newPos.x(), newPos.y()) &&

@@ -1355,7 +1355,7 @@ CoreAI::TargetDistance CoreAI::hasCaptureTarget(Unit* pLoadingUnit, bool canCapt
 
 void CoreAI::appendSupportTargets(const QStringList & actions, Unit* pCurrentUnit, spQmlVectorUnit & pUnits, spQmlVectorUnit & pEnemyUnits, std::vector<QVector3D>& targets, qint32 distanceModifier)
 {
-    spQmlVectorPoint unitFields = GlobalUtils::getSpCircle(1, 1);
+    const auto& unitFields = GlobalUtils::getCircleOffsets(1, 1);
     
     for (const auto& action : actions)
     {
@@ -1366,7 +1366,7 @@ void CoreAI::appendSupportTargets(const QStringList & actions, Unit* pCurrentUni
             {
                 if (pUnit.get() != pCurrentUnit)
                 {
-                    for (auto & field : unitFields->getVector())
+                    for (const QPoint & field : unitFields)
                     {
                         if (m_pMap->onMap(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y()) &&
                             m_pMap->getTerrain(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y())->getUnit() == nullptr)
@@ -1385,7 +1385,7 @@ void CoreAI::appendSupportTargets(const QStringList & actions, Unit* pCurrentUni
         {
             for (auto & pUnit : pEnemyUnits->getVector())
             {
-                for (auto & field : unitFields->getVector())
+                for (const QPoint & field : unitFields)
                 {
                     if (m_pMap->onMap(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y()) &&
                         m_pMap->getTerrain(pUnit->Unit::getX() + field.x(), pUnit->Unit::getY() + field.y())->getUnit() == nullptr)
@@ -1426,12 +1426,12 @@ void CoreAI::appendAttackTargets(Unit* pUnit, spQmlVectorUnit & pEnemyUnits, std
 {
     
     qint32 firerange = pUnit->getMaxRange(pUnit->getPosition());
-    spQmlVectorPoint pTargetFields = GlobalUtils::getSpCircle(firerange, firerange);
+    const auto& targetFields = GlobalUtils::getCircleOffsets(firerange, firerange);
     for (auto & pEnemy : pEnemyUnits->getVector())
     {
         if (pUnit->isAttackable(pEnemy.get(), true))
         {
-            for (auto & target : pTargetFields->getVector())
+            for (const QPoint & target : targetFields)
             {
                 qint32 x = target.x() + pEnemy->Unit::getX();
                 qint32 y = target.y() + pEnemy->Unit::getY();
@@ -1466,12 +1466,12 @@ void CoreAI::appendAttackTargetsIgnoreOwnUnits(Unit* pUnit, spQmlVectorUnit & pE
 {
     
     qint32 firerange = pUnit->getMaxRange(pUnit->getPosition());
-    spQmlVectorPoint pTargetFields = GlobalUtils::getSpCircle(firerange, firerange);
+    const auto& targetFields = GlobalUtils::getCircleOffsets(firerange, firerange);
     for (auto & pEnemy : pEnemyUnits->getVector())
     {
         if (pUnit->isAttackable(pEnemy.get(), true))
         {
-            for (auto & target : pTargetFields->getVector())
+            for (const QPoint & target : targetFields)
             {
                 qint32 x = target.x() + pEnemy->Unit::getX();
                 qint32 y = target.y() + pEnemy->Unit::getY();
@@ -1616,8 +1616,7 @@ void CoreAI::appendNearestUnloadTargets(Unit* pUnit, spQmlVectorUnit & pEnemyUni
         }
         loadedUnitIslandIdx.push_back(getIslandIndex(pLoadedUnit.get()));
     }
-    spQmlVectorPoint pUnloadArea = GlobalUtils::getSpCircle(1, 1);
-    // check for enemis
+    const auto & unloadArea = GlobalUtils::getCircleOffsets(1, 1);
     for (auto & pEnemy : pEnemyUnits->getVector())
     {
         for (qint32 i2 = 0; i2 < pUnit->getLoadedUnitCount(); i2++)
@@ -1627,22 +1626,17 @@ void CoreAI::appendNearestUnloadTargets(Unit* pUnit, spQmlVectorUnit & pEnemyUni
             qint32 x = pEnemy->Unit::getX();
             qint32 y = pEnemy->Unit::getY();
             qint32 targetIsland = m_IslandMaps[loadedUnitIslandIdx[i2]]->getIsland(x, y);
-            // check if we could reach the enemy if we would be on his island
-            // and we didn't checked this island yet -> improves the speed
             if (targetIsland >= 0 && !GlobalUtils::contains(checkedIslands[movementType], targetIsland))
             {
-                // could we beat his ass? -> i mean can we attack him
-                // if so this is a great island
                 if (pLoadedUnit->isAttackable(pEnemy.get(), true) ||
                     pLoadedUnit->getLoadedUnitCount() > 0)
                 {
                     checkIslandForUnloading(pUnit, pLoadedUnit, checkedIslands[movementType], unitIslandIdx, unitIsland,
-                                            loadedUnitIslandIdx[i2], targetIsland, x, y, pUnloadArea.get(), targets, distanceModifier);
+                                            loadedUnitIslandIdx[i2], targetIsland, x, y, unloadArea, targets, distanceModifier);
                 }
             }
         }
     }
-    // check for capturable buildings
     if (captureUnits.size() > 0)
     {
         bool missileTarget = hasMissileTarget();
@@ -1655,14 +1649,12 @@ void CoreAI::appendNearestUnloadTargets(Unit* pUnit, spQmlVectorUnit & pEnemyUni
                 qint32 x = pEnemyBuilding->Building::getX();
                 qint32 y = pEnemyBuilding->Building::getY();
                 qint32 targetIsland = m_IslandMaps[loadedUnitIslandIdx[i2]]->getIsland(x, y);
-                // check if we could reach the enemy if we would be on his island
-                // and we didn't checked this island yet -> improves the speed
                 if (targetIsland >= 0 && !GlobalUtils::contains(checkedIslands[movementType], targetIsland))
                 {
                     if (pEnemyBuilding->isCaptureOrMissileBuilding(missileTarget))
                     {
                         checkIslandForUnloading(pUnit, pLoadedUnit, checkedIslands[movementType], unitIslandIdx, unitIsland,
-                                                loadedUnitIslandIdx[i2], targetIsland, x, y, pUnloadArea.get(), targets, distanceModifier);
+                                                loadedUnitIslandIdx[i2], targetIsland, x, y, unloadArea, targets, distanceModifier);
                     }
                 }
             }
@@ -1702,8 +1694,8 @@ void CoreAI::getBestFlareTarget(Unit* pUnit, spGameAction & pAction, UnitPathFin
 {
     flareTarget  = QPoint(-1, -1);
     moveTargetField  = QPoint(-1, -1);
-    spQmlVectorPoint pUnfogCircle =  GlobalUtils::getSpCircle(0, m_flareInfo.unfogRange);
-    spQmlVectorPoint pTargetCircle = GlobalUtils::getSpCircle(m_flareInfo.minRange, m_flareInfo.maxRange);
+    const auto & unfogCircle = GlobalUtils::getCircleOffsets(0, m_flareInfo.unfogRange);
+    const auto& targetCircle = GlobalUtils::getCircleOffsets(m_flareInfo.minRange, m_flareInfo.maxRange);
     pAction->setMovepath(QVector<QPoint>(1, QPoint(pUnit->Unit::getX(), pUnit->Unit::getY())), 0);
     
     auto targets = pPfs->getAllNodePointsFast();
@@ -1718,12 +1710,12 @@ void CoreAI::getBestFlareTarget(Unit* pUnit, spGameAction & pAction, UnitPathFin
             if (pFieldUnit == nullptr ||
                 pFieldUnit == pUnit)
             {
-                for (auto & circlePos : pTargetCircle->getVector())
+                for (const QPoint & circlePos : targetCircle)
                 {
                     QPoint target = circlePos + targetPos;
                     if (m_pMap->onMap(target.x(), target.y()))
                     {
-                        qint32 currentScore = getFlareTargetScore(target, target, pUnfogCircle);
+                        qint32 currentScore = getFlareTargetScore(target, target, unfogCircle);
                         if (currentScore > 0)
                         {
                             if (score < currentScore)
@@ -1750,11 +1742,11 @@ void CoreAI::getBestFlareTarget(Unit* pUnit, spGameAction & pAction, UnitPathFin
     pAction->setMovepath(QVector<QPoint>(), 0);
 }
 
-qint32 CoreAI::getFlareTargetScore(const QPoint& moveTarget, const QPoint& flareTarget, const spQmlVectorPoint& pUnfogCircle)
+qint32 CoreAI::getFlareTargetScore(const QPoint& moveTarget, const QPoint& flareTarget, std::span<const QPoint> unfogCircle)
 {
     
     qint32 score = 0;
-    for (auto & fogField : pUnfogCircle->getVector())
+    for (const QPoint & fogField : unfogCircle)
     {
         QPoint target = fogField + flareTarget;
         if (m_pMap->onMap(target.x(), target.y()))
@@ -1764,8 +1756,6 @@ qint32 CoreAI::getFlareTargetScore(const QPoint& moveTarget, const QPoint& flare
             {
                 if (pFieldUnit->isStealthed(m_pPlayer))
                 {
-                    // unstealthing stealthed units is more important.
-                    // than unfogging plain fields
                     if (pFieldUnit->isStatusStealthed() ||
                         pFieldUnit->hasTerrainHide(m_pPlayer))
                     {
@@ -1781,8 +1771,8 @@ qint32 CoreAI::getFlareTargetScore(const QPoint& moveTarget, const QPoint& flare
     }
     if (score > 0)
     {
-        // the farther away from the flare the better it is usually
-        score += GlobalUtils::getDistance(moveTarget, flareTarget) * pUnfogCircle->size() * 3;
+        constexpr qint32 FLARE_DISTANCE_WEIGHT = 3;
+        score += GlobalUtils::getDistance(moveTarget, flareTarget) * static_cast<qint32>(unfogCircle.size()) * FLARE_DISTANCE_WEIGHT;
     }
     else
     {
@@ -1794,7 +1784,7 @@ qint32 CoreAI::getFlareTargetScore(const QPoint& moveTarget, const QPoint& flare
 void CoreAI::checkIslandForUnloading(Unit* pUnit, Unit* pLoadedUnit, std::vector<qint32>& checkedIslands,
                                      qint32 unitIslandIdx, qint32 unitIsland,
                                      qint32 loadedUnitIslandIdx, qint32 targetIsland, qint32 islandX, qint32 islandY,
-                                     QmlVectorPoint* pUnloadArea, std::vector<QVector3D>& targets, qint32 distanceModifier)
+                                     std::span<const QPoint> unloadArea, std::vector<QVector3D>& targets, qint32 distanceModifier)
 {
     constexpr qint32 radius = 6;
     qint32 min = 0;
@@ -1805,24 +1795,20 @@ void CoreAI::checkIslandForUnloading(Unit* pUnit, Unit* pLoadedUnit, std::vector
     while (circleResult == CircleReturns::Fail)
     {
         circleResult = doExtendedCircleAction(currentPos.x(), currentPos.y(), islandX, islandY, min, max,
-                                              [this, pUnit, pLoadedUnit, pUnloadArea, loadedUnitIslandIdx, targetIsland, unitIslandIdx, unitIsland, &targets, distanceModifier](qint32 x, qint32 y)
+                                              [this, pUnit, pLoadedUnit, unloadArea, loadedUnitIslandIdx, targetIsland, unitIslandIdx, unitIsland, &targets, distanceModifier](qint32 x, qint32 y)
         {
             if (m_pMap->onMap(x, y))
             {
-                // check if this is the same island as we search for
                 Unit* fieldUnit = m_pMap->getTerrain(x, y)->getUnit();
                 if (m_IslandMaps[loadedUnitIslandIdx]->getIsland(x, y) == targetIsland)
                 {
-                    // check if it's the same island our transporter is on if so we can reach the field
-                    // the unloading area is also free
                     if (m_IslandMaps[unitIslandIdx]->getIsland(x, y) == unitIsland &&
                         (fieldUnit == nullptr || fieldUnit == pUnit) &&
                         pUnit->getBaseMovementCosts(x, y, x, y) > 0 &&
                         !GlobalUtils::contains(targets, QVector3D(x, y, distanceModifier)) &&
                         isUnloadTerrain(pUnit, m_pMap->getTerrain(x, y)))
                     {
-                        // and on top of that we have same free fields to unload the unit
-                        for (auto & unloadPos : pUnloadArea->getVector())
+                        for (const QPoint & unloadPos : unloadArea)
                         {
                             qint32 unloadX = x + unloadPos.x();
                             qint32 unloadY = y + unloadPos.y();
@@ -1868,7 +1854,7 @@ void CoreAI::appendUnloadTargetsForCapturing(Unit* pUnit, spQmlVectorUnit & ownU
     QVector<qint32> usedIsland;
     if (capturUnits.size() > 0)
     {
-        spQmlVectorPoint pUnloadArea = GlobalUtils::getSpCircle(1, 1);
+        const auto& unloadArea = GlobalUtils::getCircleOffsets(1, 1);
         GameAction testAction(m_pMap);
         testAction.setTargetUnit(capturUnits[0]);
         // store has moved
@@ -1906,7 +1892,7 @@ void CoreAI::appendUnloadTargetsForCapturing(Unit* pUnit, spQmlVectorUnit & ownU
                         }
                     }
                     // check unload fields
-                    for (auto & unloadPos : pUnloadArea->getVector())
+                    for (const QPoint & unloadPos : unloadArea)
                     {
                         qint32 x = point.x() + unloadPos.x();
                         qint32 y = point.y() + unloadPos.y();
@@ -1955,8 +1941,8 @@ void CoreAI::appendUnloadTargetsForAttacking(Unit* pUnit, spQmlVectorUnit & pEne
     if (attackUnits.size() > 0)
     {
         averageMovepoints = averageMovepoints / attackUnits.size();
-        spQmlVectorPoint pUnloadArea = GlobalUtils::getSpCircle(1, 1);
-        spQmlVectorPoint range = GlobalUtils::getSpCircle(1, averageMovepoints * rangeMultiplier + 1);
+        const auto& unloadArea = GlobalUtils::getCircleOffsets(1, 1);
+        const auto& range = GlobalUtils::getCircleOffsets(1, averageMovepoints * rangeMultiplier + 1);
         for (auto & pEnemyUnit : pEnemyUnits->getVector())
         {
             qint32 enemyX = pEnemyUnit->Unit::getX();
@@ -1971,9 +1957,9 @@ void CoreAI::appendUnloadTargetsForAttacking(Unit* pUnit, spQmlVectorUnit & pEne
             }
             if (attackingUnits.size() > 0)
             {
-                for (auto & rangePos : range->getVector())
+                for (const QPoint & rangePos : range)
                 {
-                    for (auto & unloadPos : pUnloadArea->getVector())
+                    for (const QPoint & unloadPos : unloadArea)
                     {
                         qint32 x = enemyX + rangePos.x() + unloadPos.x();
                         qint32 y = enemyY + rangePos.y() + unloadPos.y();
@@ -2011,7 +1997,7 @@ void CoreAI::appendTerrainBuildingAttackTargets(Unit* pUnit, spQmlVectorBuilding
 {
     
     qint32 firerange = pUnit->getMaxRange(pUnit->getPosition());
-    spQmlVectorPoint pTargetFields = GlobalUtils::getSpCircle(firerange, firerange);
+    const auto& targetFields = GlobalUtils::getCircleOffsets(firerange, firerange);
     for (auto & pBuilding : pEnemyBuildings->getVector())
     {
         if (isAttackOnTerrainAllowed(pBuilding->getTerrain(), pUnit->getEnvironmentDamage(pBuilding->getBuildingID())))
@@ -2035,7 +2021,7 @@ void CoreAI::appendTerrainBuildingAttackTargets(Unit* pUnit, spQmlVectorBuilding
                     }
                 }
                 // find attackable fields
-                for (auto & target : pTargetFields->getVector())
+                for (const QPoint & target : targetFields)
                 {
                     for (auto & attackPos : attackPosition)
                     {
@@ -2070,7 +2056,7 @@ void CoreAI::appendTerrainBuildingAttackTargets(Unit* pUnit, spQmlVectorBuilding
                 Terrain* pTerrain = m_pMap->getTerrain(x, y);
                 if (isAttackOnTerrainAllowed(pTerrain, pUnit->getEnvironmentDamage(pTerrain->getID())))
                 {
-                    for (auto & target : pTargetFields->getVector())
+                    for (const QPoint & target : targetFields)
                     {
                         qint32 x1 = target.x() + x;
                         qint32 y1 = target.y() + y;
@@ -3024,8 +3010,7 @@ QString CoreAI::getUnloadAction(Unit *pUnit) const
 
 bool CoreAI::canTransportToEnemy(Unit* pUnit, Unit* pLoadedUnit, spQmlVectorUnit & pEnemyUnits, spQmlVectorBuilding & pEnemyBuildings)
 {
-    spQmlVectorPoint pUnloadArea = GlobalUtils::getSpCircle(1, 1);
-    // check for enemis
+    const auto & unloadArea = GlobalUtils::getCircleOffsets(1, 1);
     qint32 loadedUnitIslandIdx = getIslandIndex(pLoadedUnit);
     qint32 unitIslandIdx = getIslandIndex(pUnit);
     qint32 unitIsland = getIsland(pUnit);
@@ -3036,16 +3021,12 @@ bool CoreAI::canTransportToEnemy(Unit* pUnit, Unit* pLoadedUnit, spQmlVectorUnit
         qint32 x = pEnemy->Unit::getX();
         qint32 y = pEnemy->Unit::getY();
         qint32 targetIsland = m_IslandMaps[loadedUnitIslandIdx]->getIsland(x, y);
-        // check if we could reach the enemy if we would be on his island
-        // and we didn't checked this island yet -> improves the speed
         if (targetIsland >= 0  && !GlobalUtils::contains(checkedIslands, targetIsland))
         {
-            // could we beat his ass? -> i mean can we attack him
-            // if so this is a great island
             if (pLoadedUnit->isAttackable(pEnemy.get(), true))
             {
                 checkIslandForUnloading(pUnit, pLoadedUnit, checkedIslands, unitIslandIdx, unitIsland,
-                                        loadedUnitIslandIdx, targetIsland, x, y, pUnloadArea.get(), targets);
+                                        loadedUnitIslandIdx, targetIsland, x, y, unloadArea, targets);
                 if (targets.size() > 0)
                 {
                     break;
@@ -3053,7 +3034,6 @@ bool CoreAI::canTransportToEnemy(Unit* pUnit, Unit* pLoadedUnit, spQmlVectorUnit
             }
         }
     }
-    // check for capturable buildings
     if (pLoadedUnit->getActionList().contains(ACTION_CAPTURE) && targets.size() == 0)
     {
         bool missileTarget = hasMissileTarget();
@@ -3062,14 +3042,12 @@ bool CoreAI::canTransportToEnemy(Unit* pUnit, Unit* pLoadedUnit, spQmlVectorUnit
             qint32 x = pEnemyBuilding->Building::getX();
             qint32 y = pEnemyBuilding->Building::getY();
             qint32 targetIsland = m_IslandMaps[loadedUnitIslandIdx]->getIsland(x, y);
-            // check if we could reach the enemy if we would be on his island
-            // and we didn't checked this island yet -> improves the speed
             if (targetIsland >= 0 && !GlobalUtils::contains(checkedIslands, targetIsland))
             {
                 if (pEnemyBuilding->isCaptureOrMissileBuilding(missileTarget))
                 {
                     checkIslandForUnloading(pUnit, pLoadedUnit, checkedIslands, unitIslandIdx, unitIsland,
-                                            loadedUnitIslandIdx, targetIsland, x, y, pUnloadArea.get(), targets);
+                                            loadedUnitIslandIdx, targetIsland, x, y, unloadArea, targets);
                     if (targets.size() > 0)
                     {
                         break;
@@ -3078,11 +3056,7 @@ bool CoreAI::canTransportToEnemy(Unit* pUnit, Unit* pLoadedUnit, spQmlVectorUnit
             }
         }
     }
-    if (targets.size() > 0)
-    {
-        return true;
-    }
-    return false;
+    return targets.size() > 0;
 }
 
 bool CoreAI::isMoveableTile(Building* pBuilding, UnitPathFindingSystem &turnPfs) const
@@ -3104,7 +3078,7 @@ SimpleProductionSystem* CoreAI::getSimpleProductionSystem()
     return &m_productionSystem;
 }
 
-void CoreAI::getAttackTargetsFast(Unit* pUnit, QmlVectorPoint & firePoints, UnitPathFindingSystem* pPfs, std::vector<DamageData>& ret, qint32 maxDistance) const
+void CoreAI::getAttackTargetsFast(Unit* pUnit, std::span<const QPoint> firePoints, UnitPathFindingSystem* pPfs, std::vector<DamageData>& ret, qint32 maxDistance) const
 {
     getAttacksFromFieldFast(pUnit, pUnit->getPosition(), firePoints, ret);
     if (pUnit->canMoveAndFire(QPoint(pUnit->Unit::getX(), pUnit->Unit::getY())))
@@ -3124,9 +3098,9 @@ void CoreAI::getAttackTargetsFast(Unit* pUnit, QmlVectorPoint & firePoints, Unit
     }
 }
 
-void CoreAI::getAttacksFromFieldFast(Unit* pUnit, QPoint position, QmlVectorPoint & firePoints, std::vector<DamageData>& ret) const
+void CoreAI::getAttacksFromFieldFast(Unit* pUnit, QPoint position, std::span<const QPoint> firePoints, std::vector<DamageData>& ret) const
 {
-    for (auto & target : std::as_const(firePoints.getVector()))
+    for (const QPoint & target : firePoints)
     {
         QPoint finalPos = target + position;
         if (m_pMap->onMap(finalPos.x(), finalPos.y()))

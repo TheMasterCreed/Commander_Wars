@@ -49,13 +49,6 @@ namespace
     constexpr qint32 INC_TWO_THOUSAND = 2000;
     constexpr qint32 INC_THREE_THOUSAND = 3000;
 
-    constexpr std::size_t HOVERCRAFT_CIRCLE_OFFSET_COUNT = 12;
-    constexpr std::array<std::pair<qint32, qint32>, HOVERCRAFT_CIRCLE_OFFSET_COUNT> HOVERCRAFT_CIRCLE_OFFSETS = {{
-        {-2, 0}, {-1, -1}, {-1, 0}, {-1, 1},
-        {0, -2}, {0, -1}, {0, 1}, {0, 2},
-        {1, -1}, {1, 0}, {1, 1}, {2, 0}
-    }};
-
     constexpr std::array<const char*, JsVanillaFastPaths::ACTION_FIRE_SLOT_COUNT> ACTION_FIRE_METHOD_NAMES = {
         "calcBattleDamage",
         "calcBattleDamage2",
@@ -1428,10 +1421,10 @@ bool JsVanillaFastPaths::tryGetMovementPoints(const QJSValue& func, JsObjectRef*
                 bool valid = false;
                 const qint32 tx = pTerrain->getX();
                 const qint32 ty = pTerrain->getY();
-                for (const auto& [dx, dy] : HOVERCRAFT_CIRCLE_OFFSETS)
+                for (const QPoint& offset : GlobalUtils::getCircleOffsets(1, 2))
                 {
-                    const qint32 nx = tx + dx;
-                    const qint32 ny = ty + dy;
+                    const qint32 nx = tx + offset.x();
+                    const qint32 ny = ty + offset.y();
                     if (pMap->onMap(nx, ny))
                     {
                         Terrain* pAreaTerrain = pMap->getTerrain(nx, ny);

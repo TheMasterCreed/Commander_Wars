@@ -1177,9 +1177,42 @@ const QImage &Player::getColorTable() const
 }
 #endif
 
+void Player::applyVisionCircleOffsets(qint32 originX, qint32 originY,
+                                      std::span<const QPoint> offsets,
+                                      Player* pVisionOwner, bool allowAdjacentReveal)
+{
+    for (const QPoint& point : offsets)
+    {
+        const qint32 nx = point.x() + originX;
+        const qint32 ny = point.y() + originY;
+        if (!m_pMap->onMap(nx, ny))
+        {
+            continue;
+        }
+        VisionFieldInfo& fieldInfo = m_FogVisionFields[fogVisionIndex(nx, ny)];
+        if (fieldInfo.m_visionType == GameEnums::VisionType_Clear)
+        {
+            continue;
+        }
+        if (allowAdjacentReveal && (qAbs(point.x()) + qAbs(point.y()) <= 1))
+        {
+            fieldInfo.m_visionType = GameEnums::VisionType_Clear;
+            continue;
+        }
+        Terrain* visionField = m_pMap->getTerrain(nx, ny);
+        Unit* pOtherUnit = visionField->getUnit();
+        const bool visionHide = visionField->getVisionHide(pVisionOwner);
+        if ((!visionHide) ||
+            ((pOtherUnit != nullptr) && visionHide &&
+             !pOtherUnit->useTerrainHide() && !pOtherUnit->isStatusStealthed()))
+        {
+            fieldInfo.m_visionType = GameEnums::VisionType_Clear;
+        }
+    }
+}
+
 void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
 {
-    // only update visual stuff if needed
     qint32 width = m_pMap->getMapWidth();
     qint32 heigth = m_pMap->getMapHeight();
     if (m_fogVisionWidth != width ||
@@ -1189,6 +1222,7 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
         loadVisionFields();
     }
     const auto fog = getDefaultClearVisionType(m_pMap->getGameRules()->getFogMode());
+    bool anyNonClear = false;
     for (VisionFieldInfo & field : m_FogVisionFields)
     {
         if (reduceTimer && field.m_duration > 0)
@@ -1205,131 +1239,136 @@ void Player::updatePlayerVision(bool reduceTimer, bool forceVisionReset)
             field.m_duration = 0;
             field.m_directView = false;
         }
-    }
-    bool visionBlock = m_pMap->getGameRules()->getVisionBlock();
-    // create vision for all units and terrain
-    for (qint32 x = 0; x < width; x++)
-    {
-        for (qint32 y = 0; y < heigth; y++)
+        if (field.m_visionType != GameEnums::VisionType_Clear)
         {
-            // check terrain vision
-            Terrain* pTerrain = m_pMap->getTerrain(x, y);
-            qint32 visionRange = pTerrain->getVision(this);
-            if (visionRange >= 0)
+            anyNonClear = true;
+        }
+    }
+    if (!anyNonClear)
+    {
+        return;
+    }
+
+    const bool visionBlock = m_pMap->getGameRules()->getVisionBlock();
+    Interpreter* pInterpreter = Interpreter::getInstance();
+
+    if (pInterpreter->callbackRegistry().anyTerrainHasCallback(JsCallbackId::GetVision))
+    {
+        for (qint32 x = 0; x < width; ++x)
+        {
+            for (qint32 y = 0; y < heigth; ++y)
             {
-                spQmlVectorPoint pPoints;
-                if (visionBlock)
-                {
-                    pPoints = m_pMap->getSpVisionCircle(x, y, 0, visionRange, pTerrain->getTotalVisionHigh());
-                }
-                else
-                {
-                    pPoints = GlobalUtils::getSpCircle(0, visionRange);
-                }
-                for (auto & point : pPoints->getVector())
-                {
-                    const qint32 nx = point.x() + x;
-                    const qint32 ny = point.y() + y;
-                    if (m_pMap->onMap(nx, ny))
-                    {
-                        Terrain* visionField = m_pMap->getTerrain(nx, ny);
-                        Unit* pUnit = visionField->getUnit();
-                        bool visionHide = visionField->getVisionHide(this);
-                        if ((!visionHide) ||
-                            ((pUnit != nullptr) && visionHide &&
-                             !pUnit->useTerrainHide() && !pUnit->isStatusStealthed()))
-                        {
-                            m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
-                        }
-                    }
-                }
-            }
-            // check building vision
-            Building* pBuilding = pTerrain->getBuilding();
-            if ((pBuilding != nullptr) &&
-                ((isAlly( pBuilding->getOwner())) ||
-                 (checkAlliance(pBuilding->getOwner()) == GameEnums::Alliance_Friend)))
-            {                
-                qint32 visionRange = pBuilding->getVision();
+                Terrain* pTerrain = m_pMap->getTerrain(x, y);
+                const qint32 visionRange = pTerrain->getVision(this);
                 if (visionRange >= 0)
                 {
-                    m_FogVisionFields[fogVisionIndex(x, y)].m_visionType = GameEnums::VisionType_Clear;
-                    spQmlVectorPoint pPoints;
                     if (visionBlock)
                     {
-                        pPoints = m_pMap->getSpVisionCircle(x, y, 0, visionRange, pBuilding->getTotalVisionHigh());
+                        spQmlVectorPoint pPoints = m_pMap->getSpVisionCircle(x, y, 0, visionRange, pTerrain->getTotalVisionHigh());
+                        const auto& vec = pPoints->getVector();
+                        applyVisionCircleOffsets(x, y, std::span<const QPoint>(vec.data(), static_cast<std::size_t>(vec.size())), this, false);
                     }
                     else
                     {
-                        pPoints = GlobalUtils::getSpCircle(0, visionRange);
-                    }
-                    for (auto & point : pPoints->getVector())
-                    {
-                        const qint32 nx = point.x() + x;
-                        const qint32 ny = point.y() + y;
-                        if (m_pMap->onMap(nx, ny))
-                        {
-                            Terrain* visionField = m_pMap->getTerrain(nx, ny);
-                            Unit* pUnit = visionField->getUnit();
-                            bool visionHide = visionField->getVisionHide(pBuilding->getOwner());
-                            if ((!visionHide) ||
-                                ((pUnit != nullptr) && visionHide &&
-                                 !pUnit->useTerrainHide() && !pUnit->isStatusStealthed()))
-                            {
-                                m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
-                            }
-                        }
+                        applyVisionCircleOffsets(x, y, GlobalUtils::getCircleOffsets(0, visionRange), this, false);
                     }
                 }
             }
-            // create unit vision
-            Unit* pUnit = pTerrain->getUnit();
-            if ((pUnit != nullptr) &&
-                (isAlly(pUnit->getOwner())))
+        }
+    }
+
+    const MapEntityIndex& entityIndex = m_pMap->getEntityIndex();
+    const qint32 playerCount = m_pMap->getPlayerCount();
+
+    for (qint32 playerIdx = 0; playerIdx < playerCount; ++playerIdx)
+    {
+        Player* pOwner = m_pMap->getPlayer(playerIdx);
+        if (pOwner == nullptr || !isAlly(pOwner))
+        {
+            continue;
+        }
+        for (Building* pBuilding : entityIndex.buildingsForOwner(pOwner))
+        {
+            if (pBuilding == nullptr)
             {
-                qint32 visionRange = pUnit->getVision(QPoint(x, y));
-                spQmlVectorPoint pPoints;
-                if (visionBlock)
+                continue;
+            }
+            const qint32 visionRange = pBuilding->getVision();
+            if (visionRange < 0)
+            {
+                continue;
+            }
+            const qint32 anchorX = pBuilding->getX();
+            const qint32 anchorY = pBuilding->getY();
+            const qint32 bWidth = pBuilding->getCachedBuildingWidth();
+            const qint32 bHeight = pBuilding->getCachedBuildingHeight();
+            const qint32 totalVisionHigh = (visionBlock && visionRange > 0) ? pBuilding->getTotalVisionHigh() : 0;
+            for (qint32 dx = 0; dx < bWidth; ++dx)
+            {
+                for (qint32 dy = 0; dy < bHeight; ++dy)
                 {
-                    if (pBuilding != nullptr)
+                    const qint32 tx = anchorX - dx;
+                    const qint32 ty = anchorY - dy;
+                    if (!m_pMap->onMap(tx, ty) || m_pMap->getTerrain(tx, ty)->getBuilding() != pBuilding)
                     {
-                        pPoints = m_pMap->getSpVisionCircle(x, y, 0, visionRange,  pUnit->getTotalVisionHigh());
+                        continue;
                     }
-                    else
+                    m_FogVisionFields[fogVisionIndex(tx, ty)].m_visionType = GameEnums::VisionType_Clear;
+                    if (visionRange > 0)
                     {
-                        pPoints = m_pMap->getSpVisionCircle(x, y, 0, visionRange,  pUnit->getVisionHigh() + pTerrain->getVisionHigh());
-                    }
-                }
-                else
-                {
-                    pPoints = GlobalUtils::getSpCircle(0, visionRange);
-                }
-                for (auto & point : pPoints->getVector())
-                {
-                    const qint32 nx = point.x() + x;
-                    const qint32 ny = point.y() + y;
-                    if (m_pMap->onMap(nx, ny))
-                    {
-                        Terrain* visionField = m_pMap->getTerrain(nx, ny);
-                        Unit* pOtherUnit = visionField->getUnit();
-                        bool visionHide = visionField->getVisionHide(pUnit->getOwner());
-                        if ((!visionHide) ||
-                            ((pOtherUnit != nullptr) && visionHide &&
-                             !pOtherUnit->useTerrainHide() && !pOtherUnit->isStatusStealthed()))
+                        if (visionBlock)
                         {
-                            m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
-                        }
-                        // terrain hides are visible if we're near it.
-                        else if (((qAbs(point.x()) + qAbs(point.y())) <= 1))
-                        {
-                            m_FogVisionFields[fogVisionIndex(nx, ny)].m_visionType = GameEnums::VisionType_Clear;
+                            spQmlVectorPoint pPoints = m_pMap->getSpVisionCircle(tx, ty, 0, visionRange, totalVisionHigh);
+                            const auto& vec = pPoints->getVector();
+                            applyVisionCircleOffsets(tx, ty, std::span<const QPoint>(vec.data(), static_cast<std::size_t>(vec.size())), pOwner, false);
                         }
                         else
                         {
-                            // do nothing
+                            applyVisionCircleOffsets(tx, ty, GlobalUtils::getCircleOffsets(0, visionRange), pOwner, false);
                         }
                     }
                 }
+            }
+        }
+    }
+
+    for (qint32 playerIdx = 0; playerIdx < playerCount; ++playerIdx)
+    {
+        Player* pOwner = m_pMap->getPlayer(playerIdx);
+        if (pOwner == nullptr || !isAlly(pOwner))
+        {
+            continue;
+        }
+        for (Unit* pUnit : entityIndex.unitsForOwnerUnordered(pOwner))
+        {
+            if (pUnit == nullptr)
+            {
+                continue;
+            }
+            Terrain* pTerrain = pUnit->getTerrain();
+            if (pTerrain == nullptr)
+            {
+                continue;
+            }
+            const qint32 x = pTerrain->Terrain::getX();
+            const qint32 y = pTerrain->Terrain::getY();
+            const qint32 visionRange = pUnit->getVision(QPoint(x, y));
+            if (visionRange < 0)
+            {
+                continue;
+            }
+            if (visionBlock)
+            {
+                const qint32 visionHigh = (pTerrain->getBuilding() != nullptr)
+                                              ? pUnit->getTotalVisionHigh()
+                                              : (pUnit->getVisionHigh() + pTerrain->getVisionHigh());
+                spQmlVectorPoint pPoints = m_pMap->getSpVisionCircle(x, y, 0, visionRange, visionHigh);
+                const auto& vec = pPoints->getVector();
+                applyVisionCircleOffsets(x, y, std::span<const QPoint>(vec.data(), static_cast<std::size_t>(vec.size())), pOwner, true);
+            }
+            else
+            {
+                applyVisionCircleOffsets(x, y, GlobalUtils::getCircleOffsets(0, visionRange), pOwner, true);
             }
         }
     }
@@ -1907,8 +1946,7 @@ qreal Player::getCoGroupModifier(QStringList unitIds, SimpleProductionSystem* sy
 
 QPoint Player::getRockettarget(qint32 radius, qint32 damage, qreal ownUnitValue, GameEnums::RocketTarget targetType, QmlVectorPoint* pSearchArea)
 {
-    
-    spQmlVectorPoint pPoints = GlobalUtils::getSpCircle(0, radius);
+    const auto& offsets = GlobalUtils::getCircleOffsets(0, radius);
     qint32 highestDamage = -1;
     QVector<QPoint> targets;
     if (pSearchArea == nullptr)
@@ -1917,7 +1955,7 @@ QPoint Player::getRockettarget(qint32 radius, qint32 damage, qreal ownUnitValue,
         {
             for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
             {
-                qint32 damageDone = getRocketTargetDamage(x, y, pPoints.get(), damage, ownUnitValue, targetType, true);
+                qint32 damageDone = getRocketTargetDamageOffsets(x, y, offsets, damage, ownUnitValue, targetType, true);
                 if (damageDone > highestDamage)
                 {
                     highestDamage = damageDone;
@@ -1940,7 +1978,7 @@ QPoint Player::getRockettarget(qint32 radius, qint32 damage, qreal ownUnitValue,
             qint32 y = iter->y();
             if (m_pMap->onMap(x, y))
             {
-                qint32 damageDone = getRocketTargetDamage(x, y, pPoints.get(), damage, ownUnitValue, targetType, true);
+                qint32 damageDone = getRocketTargetDamageOffsets(x, y, offsets, damage, ownUnitValue, targetType, true);
                 if (damageDone > highestDamage)
                 {
                     highestDamage = damageDone;
@@ -1967,7 +2005,7 @@ QPoint Player::getRockettarget(qint32 radius, qint32 damage, qreal ownUnitValue,
 
 QPoint Player::getSiloRockettarget(qint32 radius, qint32 damage, qint32 & highestDamage, qreal ownUnitValue, GameEnums::RocketTarget targetType, QmlVectorPoint* pSearchArea)
 {    
-    spQmlVectorPoint pPoints = GlobalUtils::getSpCircle(0, radius);
+    const auto& offsets = GlobalUtils::getCircleOffsets(0, radius);
     highestDamage = -1;
     QVector<QPoint> targets;
     if (pSearchArea == nullptr)
@@ -1976,7 +2014,7 @@ QPoint Player::getSiloRockettarget(qint32 radius, qint32 damage, qint32 & highes
         {
             for (qint32 y = 0; y < m_pMap->getMapHeight(); y++)
             {
-                qint32 damageDone = getRocketTargetDamage(x, y, pPoints.get(), damage, ownUnitValue, targetType, false);
+                qint32 damageDone = getRocketTargetDamageOffsets(x, y, offsets, damage, ownUnitValue, targetType, false);
                 if (damageDone > highestDamage)
                 {
                     highestDamage = damageDone;
@@ -1997,7 +2035,7 @@ QPoint Player::getSiloRockettarget(qint32 radius, qint32 damage, qint32 & highes
         {
             qint32 x = iter->x();
             qint32 y = iter->y();
-            qint32 damageDone = getRocketTargetDamage(x, y, pPoints.get(), damage, ownUnitValue, targetType, true);
+            qint32 damageDone = getRocketTargetDamageOffsets(x, y, offsets, damage, ownUnitValue, targetType, true);
             if (damageDone > highestDamage)
             {
                 highestDamage = damageDone;
@@ -2047,10 +2085,21 @@ qint32 Player::getAverageCost()
 
 qint32 Player::getRocketTargetDamage(qint32 x, qint32 y, QmlVectorPoint* pPoints, qint32 damage, qreal ownUnitValue, GameEnums::RocketTarget targetType, bool ignoreStealthed)
 {
+    if (pPoints == nullptr)
+    {
+        return 0;
+    }
+    const auto& vec = pPoints->getVector();
+    return getRocketTargetDamageOffsets(x, y, std::span<const QPoint>(vec.data(), static_cast<std::size_t>(vec.size())),
+                                        damage, ownUnitValue, targetType, ignoreStealthed);
+}
+
+qint32 Player::getRocketTargetDamageOffsets(qint32 x, qint32 y, std::span<const QPoint> offsets, qint32 damage, qreal ownUnitValue, GameEnums::RocketTarget targetType, bool ignoreStealthed)
+{
     qint32 averageCosts = getAverageCost();
     
     qint32 damageDone = 0;
-    for (auto & point : pPoints->getVector())
+    for (const QPoint & point : offsets)
     {
         qint32 x2 = x + point.x();
         qint32 y2 = y + point.y();

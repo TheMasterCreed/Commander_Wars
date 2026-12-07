@@ -254,7 +254,7 @@ bool GameAction::canBePerformed(const QString & actionID, bool emptyField, Playe
     if (!actionID.isEmpty())
     {        
         if (m_pMap != nullptr &&
-            m_pMap->getGameRules()->getAllowedActions().contains(actionID))
+            m_pMap->getGameRules()->isActionAllowed(actionID))
         {
             Unit* pUnit = getTargetUnit();
             Building* pBuilding = getTargetBuilding();
