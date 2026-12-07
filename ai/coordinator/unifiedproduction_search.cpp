@@ -2365,6 +2365,7 @@ namespace Coordinator
             const auto & snap = fast->snap();
             DynamicBitMask observed = snap.guardedFerryEnemyMask;
             observed.orWith(snap.hqGuardEnemyMask);
+            observed.orWith(fast->neutralContestEnemyMask);
             observed.orWith(snap.capperDoomEnemyMask);
             bool observesAll = false;
             const auto bucket = static_cast<std::size_t>(std::clamp<std::int32_t>(wave, 0, PROD_WAVE_BUCKETS - 1));

@@ -342,7 +342,8 @@ namespace Coordinator
             return false;
         }
 
-        bool enemyContestsNeutralFallback(const UnifiedProductionModel & model, const ProductionCapturableProperty & prop)
+        bool enemyContestsNeutralFallback(const UnifiedProductionModel & model, const ProductionCapturableProperty & prop,
+                                          std::span<const double> coverage)
         {
             if (prop.owner != OwnerSign::Neutral)
                 return false;
@@ -351,6 +352,8 @@ namespace Coordinator
             {
                 const auto & e = input.enemies[ei];
                 if (e.hp <= 0.0 || e.isProjected || e.tile == INVALID_TILE)
+                    continue;
+                if (ei < coverage.size() && coverage[ei] >= 1.0)
                     continue;
                 if (e.tile == prop.tile || Access::enemyAttackTurnsToTile(model, ei, prop.tile) <= 1)
                     return true;
@@ -474,7 +477,7 @@ namespace Coordinator
             const ProductionUnitTemplate & tmpl,
             std::int32_t startTurn, std::int32_t capTurns, std::int32_t horizon,
             const CapperWalkDomain & walkDomain,
-            bool hasCombatPresence, bool hasDirectArmor, std::span<const std::int32_t> claims, std::span<const double> coverage,
+            bool hasCombatPresence, std::span<const std::int32_t> claims, std::span<const double> coverage,
             std::span<const CapperDoomThreat> deadlyEnemies,
             std::vector<CapPropMeta> & metas, bool & anySingleTurnProp)
         {
@@ -495,10 +498,23 @@ namespace Coordinator
                 (fastPtr != nullptr && static_cast<std::size_t>(p) < fastPtr->enemyDefendsProp.size())
                 ? (fastPtr->enemyDefendsProp[static_cast<std::size_t>(p)] != 0)
                 : enemyDefendsPropertyFallback(model, prop);
-            const bool enemyContestsNeutral = !hasDirectArmor &&
-                ((fastPtr != nullptr && static_cast<std::size_t>(p) < fastPtr->enemyContestsNeutralProp.size())
-                     ? (fastPtr->enemyContestsNeutralProp[static_cast<std::size_t>(p)] != 0)
-                     : enemyContestsNeutralFallback(model, prop));
+            // Neutral contest clears only when the specific enemy threat at this property is covered.
+            bool enemyContestsNeutral = false;
+            if (fastPtr != nullptr && static_cast<std::size_t>(p) < fastPtr->enemyContestingNeutralPropEnemies.size())
+            {
+                for (const std::size_t ei : fastPtr->enemyContestingNeutralPropEnemies[static_cast<std::size_t>(p)])
+                {
+                    if (ei >= coverage.size() || coverage[ei] < 1.0)
+                    {
+                        enemyContestsNeutral = true;
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                enemyContestsNeutral = enemyContestsNeutralFallback(model, prop, coverage);
+            }
             std::int32_t minDoom = UNIFIED_PROD_UNREACHABLE_TURNS;
             for (const CapperDoomThreat & threat : deadlyEnemies)
             {
@@ -3319,7 +3335,7 @@ namespace Coordinator
         CapperComponentOut computeCapperScoreComponent(
             const UnifiedProductionModel & model, int siteIdx, int tmplIdx, std::int32_t spawnTurn,
             const ProductionSearchState & state,
-            bool hasCombatPresence, bool hasDirectArmor, bool needLocalClaims,
+            bool hasCombatPresence, bool needLocalClaims,
             const ProductionFerryBoarding * requiredBoarding = nullptr,
             std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt)
         {
@@ -3359,7 +3375,7 @@ namespace Coordinator
                 out.localClaims.assign(state.claimedTurns.begin(), state.claimedTurns.end());
                 out.gain = Access::evaluateCapperGain(
                     model, siteIdx, tmplIdx, spawnTurn, hasCombatPresence, state.capperCount, out.localClaims,
-                    hasDirectArmor, state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
+                    state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
                     &out.usedFerrySeat, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn,
                     state.ferryBoardings, &out.ferryBoarding, requiredBoarding, state.ferryWork, state.allowPaidFerry);
                 return out;
@@ -3398,9 +3414,10 @@ namespace Coordinator
 
             const std::size_t gFerryBits = checkWaitingTr ? snap.guardedFerryEnemyList.size() : 0;
             const std::size_t hqBits = snap.hqGuardEnemyList.size();
+            const std::size_t neutralBits = fast->neutralContestEnemyList.size();
             const std::size_t doomBits = snap.capperDoomEnemyList.size();
             DynamicBitMask guardUncovMask;
-            if (gFerryBits + hqBits + doomBits > 0)
+            if (gFerryBits + hqBits + neutralBits + doomBits > 0)
             {
                 for (std::size_t gi = 0; gi < gFerryBits; ++gi)
                 {
@@ -3416,6 +3433,29 @@ namespace Coordinator
                     if (c < 1.0)
                         guardUncovMask.set(gFerryBits + hi);
                 }
+                for (std::size_t ni = 0; ni < neutralBits; ++ni)
+                {
+                    const std::size_t nei = fast->neutralContestEnemyList[ni];
+                    const double c = (nei < state.coverage.size() && state.coverage[nei] > 0.0) ? state.coverage[nei] : 0.0;
+                    if (c >= 1.0)
+                        continue;
+                    bool relevant = false;
+                    for (const int p : fast->activeCapperProps)
+                    {
+                        const auto pi = static_cast<std::size_t>(p);
+                        if (pi < state.claimedTurns.size() && state.claimedTurns[pi] <= spawnTurn + 1)
+                            continue;
+                        if (pi < fast->enemyContestingNeutralPropEnemies.size() &&
+                            std::ranges::find(fast->enemyContestingNeutralPropEnemies[pi], nei) !=
+                                fast->enemyContestingNeutralPropEnemies[pi].end())
+                        {
+                            relevant = true;
+                            break;
+                        }
+                    }
+                    if (relevant)
+                        guardUncovMask.set(gFerryBits + hqBits + ni);
+                }
                 for (std::size_t di = 0; di < doomBits; ++di)
                 {
                     const std::size_t dei = snap.capperDoomEnemyList[di];
@@ -3429,7 +3469,7 @@ namespace Coordinator
                         const auto effSteps = static_cast<std::uint32_t>(std::clamp<std::int32_t>(
                             static_cast<std::int32_t>(std::ceil(de.hp * rem - CAPPER_DOOM_HP_EPS)),
                             0, static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP)));
-                        const std::size_t baseBit = gFerryBits + hqBits + di * CAPPER_DOOM_HP_BITS;
+                        const std::size_t baseBit = gFerryBits + hqBits + neutralBits + di * CAPPER_DOOM_HP_BITS;
                         for (std::size_t b = 0; b < CAPPER_DOOM_HP_BITS; ++b)
                         {
                             if ((effSteps & (1u << b)) != 0)
@@ -3478,7 +3518,7 @@ namespace Coordinator
             }
             const DynamicBitMaskView ferrySeatKey = checkWaitingTr ? ferrySeatState.view() : emptySeatState.view();
             const ProdInternal::CapperCacheKeyView cView{
-                siteIdx, tmplIdx, spawnTurn, hasCombatPresence, hasDirectArmor, waitingTrMode,
+                siteIdx, tmplIdx, spawnTurn, hasCombatPresence, waitingTrMode,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 ferrySeatKey, guardUncovMask.view(), activeClaims,
                 checkBoughtTr ? state.ferryBoardings : std::span<const ProductionFerryBoarding>{}};
@@ -3512,7 +3552,7 @@ namespace Coordinator
             std::vector<std::int32_t> computedClaims(state.claimedTurns.begin(), state.claimedTurns.end());
             out.gain = Access::evaluateCapperGain(
                 model, siteIdx, tmplIdx, spawnTurn, hasCombatPresence, state.capperCount, computedClaims,
-                hasDirectArmor, state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
+                state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
                 &out.usedFerrySeat, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn,
                 state.ferryBoardings, &out.ferryBoarding, nullptr, work, state.allowPaidFerry);
             if (work != nullptr && work->exhausted)
@@ -3535,7 +3575,7 @@ namespace Coordinator
                 fast->capperClaimsArena.clear();
             }
             ProdInternal::CapperCacheKey cKey{
-                siteIdx, tmplIdx, spawnTurn, hasCombatPresence, hasDirectArmor, waitingTrMode,
+                siteIdx, tmplIdx, spawnTurn, hasCombatPresence, waitingTrMode,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 DynamicBitMask::fromView(ferrySeatKey),
                 std::move(guardUncovMask),
@@ -4048,7 +4088,7 @@ namespace Coordinator
         if (!m_input.templates[static_cast<std::size_t>(ti)].canCapture || state.boughtCapperTransportSlots <= 0)
             return;
         auto claims = state.claims;
-        evaluateCapperGain(site, ti, 0, false, state.capperCount, claims, false, state.coverage,
+        evaluateCapperGain(site, ti, 0, false, state.capperCount, claims, state.coverage,
             state.boughtCapperTransportSlots, state.capperFerrySeatState, nullptr, nullptr, nullptr, nullptr,
             state.ferryBoardings, nullptr, nullptr, &enumerate);
     }
@@ -4174,7 +4214,6 @@ namespace Coordinator
     MilliFunds UnifiedProductionModel::evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,
                               std::int32_t friendlyCapperCount,
                               std::vector<std::int32_t> & claims,
-                              bool hasDirectArmor,
                               std::span<const double> coverage,
                               std::int32_t boughtCapperTransportSlots,
                               const DynamicBitMask & capperFerrySeatState,
@@ -4271,7 +4310,7 @@ namespace Coordinator
                 for (const int p : m_fast->activeCapperProps)
                 {
                     appendCapPropMeta(
-                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence, hasDirectArmor,
+                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }
@@ -4281,7 +4320,7 @@ namespace Coordinator
                 for (int p = 0; p < static_cast<int>(m_input.properties.size()); ++p)
                 {
                     appendCapPropMeta(
-                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence, hasDirectArmor,
+                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }
@@ -5046,13 +5085,9 @@ namespace Coordinator
             return out;
         const bool hasCombatPresence =
             state.directCapital > 0 || state.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0;
-        const bool hasDirectArmor =
-            state.directCapital > 0 || m_input.friendlyDirectCapital > 0 ||
-            (state.navalState != nullptr && state.navalState->directCapital > 0) ||
-            m_input.friendlyNavalDirectCapital > 0;
         out.survivingCapital = unitCost;
         CapperComponentOut capComp = computeCapperScoreComponent(
-            *this, siteIdx, tmplIdx, spawnTurn, state, hasCombatPresence, hasDirectArmor, commitClaimsOut != nullptr,
+            *this, siteIdx, tmplIdx, spawnTurn, state, hasCombatPresence, commitClaimsOut != nullptr,
             requiredBoarding, enumeratedCaptureGain);
         if ((requiredBoarding != nullptr && !capComp.ferryBoarding) ||
             (state.ferryWork != nullptr && state.ferryWork->exhausted))
@@ -5330,10 +5365,6 @@ namespace Coordinator
         {
             d.directCapChanged = (after.directCapital != before.directCapital);
             d.directVehChanged = (after.directVehicles != before.directVehicles);
-            d.hasDirectArmorChanged =
-                input.friendlyDirectCapital == 0 && input.friendlyNavalDirectCapital == 0 &&
-                ((before.directCapital > 0 || before.naval.directCapital > 0) !=
-                 (after.directCapital > 0 || after.naval.directCapital > 0));
             const bool hadCombat =
                 before.directCapital > 0 || before.combatCount > 0 || input.totalFriendlyCombatCapital > 0;
             const bool hasCombat =
@@ -5441,6 +5472,8 @@ namespace Coordinator
                             const auto & enemy = m_input.enemies[c.enemyIdx];
                             d.liveAirCoverageChanged |= !enemy.isProjected && enemy.hp > 0.0 &&
                                 ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen);
+                            if (m_fast && m_fast->neutralContestEnemyMask.test(c.enemyIdx))
+                                d.neutralContestCoverageChanged = true;
                         }
                     }
                 }
@@ -5475,6 +5508,8 @@ namespace Coordinator
                 const auto & enemy = m_input.enemies[ei];
                 d.liveAirCoverageChanged |= !enemy.isProjected && enemy.hp > 0.0 &&
                     ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen);
+                if (m_fast && m_fast->neutralContestEnemyMask.test(ei))
+                    d.neutralContestCoverageChanged = true;
             }
         }
         auto oldBand = before.coveredRelief.begin();
@@ -5536,12 +5571,13 @@ namespace Coordinator
                 dirty.covOrStopChangedMask.intersects(snap.guardedFerryEnemyMask);
             const bool hqGuardCapDirty = !snap.hqGuardEnemyList.empty() &&
                 dirty.covOrStopChangedMask.intersects(snap.hqGuardEnemyMask);
+            const bool neutralContestCapDirty = dirty.neutralContestCoverageChanged;
             const bool doomCapDirty = !snap.capperDoomEnemyList.empty() &&
                 dirty.covOrStopChangedMask.intersects(snap.capperDoomEnemyMask);
-            if (dirty.claimsChanged || dirty.combatPresenceChanged || dirty.hasDirectArmorChanged ||
+            if (dirty.claimsChanged || dirty.combatPresenceChanged ||
                 dirty.capperTransportSlotsChanged ||
                 (dirty.capperFerrySeatsChanged && hasAnyBoardTr) ||
-                guardCapDirty || hqGuardCapDirty || doomCapDirty)
+                guardCapDirty || hqGuardCapDirty || neutralContestCapDirty || doomCapDirty)
             {
                 dirtyMask |= CachedTemplateScore::VALID_CAP;
             }
@@ -5938,11 +5974,8 @@ namespace Coordinator
         {
             const bool hasCombatPresence =
                 state.directCapital > 0 || state.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0;
-            const bool hasDirectArmor =
-                state.directCapital > 0 || m_input.friendlyDirectCapital > 0 ||
-                state.naval.directCapital > 0 || m_input.friendlyNavalDirectCapital > 0;
             const CapperComponentOut capComp = computeCapperScoreComponent(
-                *this, siteIdx, tmplIdx, spawnTurn, evalState, hasCombatPresence, hasDirectArmor, false);
+                *this, siteIdx, tmplIdx, spawnTurn, evalState, hasCombatPresence, false);
             if (ferryWork != nullptr && ferryWork->exhausted)
                 return {};
             slot.rawCapper = capComp.gain;

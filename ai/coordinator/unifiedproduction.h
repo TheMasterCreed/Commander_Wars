@@ -883,7 +883,6 @@ namespace Coordinator
         MilliFunds evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,
                                       std::int32_t friendlyCapperCount,
                                       std::vector<std::int32_t> & claims,
-                                      bool hasDirectArmor = true,
                                       std::span<const double> coverage = {},
                                       std::int32_t boughtCapperTransportSlots = 0,
                                       const DynamicBitMask & capperFerrySeatState = {},
@@ -1078,12 +1077,12 @@ namespace Coordinator
             bool directCapChanged{false};
             bool directVehChanged{false};
             bool directChokeChanged{false};
-            bool hasDirectArmorChanged{false};
             bool combatPresenceChanged{false};
             bool screensChanged{false};
             bool indirectChanged{false};
             bool aaChanged{false};
             bool liveAirCoverageChanged{false};
+            bool neutralContestCoverageChanged{false};
             bool navalChanged{false};
             bool combatTransportSlotsChanged{false};
             bool supportReservationsChanged{false};

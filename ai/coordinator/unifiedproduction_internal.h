@@ -165,7 +165,6 @@ namespace Coordinator
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
             bool hasCombatPresence{false};
-            bool hasDirectArmor{true};
             std::uint8_t waitingTransportMode{0};
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
@@ -180,7 +179,6 @@ namespace Coordinator
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
             bool hasCombatPresence{false};
-            bool hasDirectArmor{true};
             std::uint8_t waitingTransportMode{0};
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
@@ -209,7 +207,6 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.tmplIdx));
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasCombatPresence));
-                prodHashCombine(h, static_cast<std::size_t>(k.hasDirectArmor));
                 prodHashCombine(h, static_cast<std::size_t>(k.waitingTransportMode));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtCapperTransportSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtTotalCapperTransportSlots));
@@ -238,7 +235,7 @@ namespace Coordinator
             bool operator()(const A & a, const B & b) const noexcept
             {
                 return a.siteIdx == b.siteIdx && a.tmplIdx == b.tmplIdx && a.spawnTurn == b.spawnTurn &&
-                    a.hasCombatPresence == b.hasCombatPresence && a.hasDirectArmor == b.hasDirectArmor &&
+                    a.hasCombatPresence == b.hasCombatPresence &&
                     a.waitingTransportMode == b.waitingTransportMode &&
                     a.boughtCapperTransportSlots == b.boughtCapperTransportSlots &&
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
@@ -1927,7 +1924,9 @@ namespace Coordinator
         std::int32_t navalDirectEnemyCount{0};
         MilliFunds navalSimulEnemyDirectCap{0};
         std::vector<std::uint8_t> enemyDefendsProp;
-        std::vector<std::uint8_t> enemyContestsNeutralProp;
+        std::vector<std::vector<std::size_t>> enemyContestingNeutralPropEnemies;
+        std::vector<std::size_t> neutralContestEnemyList;
+        DynamicBitMask neutralContestEnemyMask;
         std::vector<int> activeCapperProps;
         std::vector<int> futureMemoClaimProps;
         std::vector<std::int32_t> indirectZoneMinMoveByProp;
@@ -2434,7 +2433,7 @@ namespace Coordinator
         static MilliFunds evaluateCapperGain(const UnifiedProductionModel & m, int siteIdx, int tmplIdx,
                                              std::int32_t spawnTurn, bool hasCombatPresence,
                                              std::int32_t friendlyCapperCount, std::vector<std::int32_t> & claims,
-                                             bool hasDirectArmor, std::span<const double> coverage,
+                                             std::span<const double> coverage,
                                              std::int32_t boughtCapperTransportSlots,
                                              const DynamicBitMask & capperFerrySeatState,
                                              std::ptrdiff_t * usedFerrySeatOut, bool * usedBoughtTrOut,
@@ -2446,7 +2445,7 @@ namespace Coordinator
         {
             return m.evaluateCapperGain(
                 siteIdx, tmplIdx, spawnTurn, hasCombatPresence, friendlyCapperCount, claims,
-                hasDirectArmor, coverage, boughtCapperTransportSlots, capperFerrySeatState,
+                coverage, boughtCapperTransportSlots, capperFerrySeatState,
                 usedFerrySeatOut, usedBoughtTrOut, lastCapTileOut, lastCapDoneTurnOut, ferryBoardings, ferryBoardingOut,
                 requiredBoarding, nullptr, ferryWork, allowPaidFerry);
         }

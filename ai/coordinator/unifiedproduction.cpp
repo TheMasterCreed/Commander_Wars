@@ -738,7 +738,9 @@ namespace Coordinator
         fast->navalDirectEnemyCount = m_fast->navalDirectEnemyCount;
         fast->navalSimulEnemyDirectCap = m_fast->navalSimulEnemyDirectCap;
         fast->enemyDefendsProp = m_fast->enemyDefendsProp;
-        fast->enemyContestsNeutralProp = m_fast->enemyContestsNeutralProp;
+        fast->enemyContestingNeutralPropEnemies = m_fast->enemyContestingNeutralPropEnemies;
+        fast->neutralContestEnemyList = m_fast->neutralContestEnemyList;
+        fast->neutralContestEnemyMask = m_fast->neutralContestEnemyMask;
         fast->activeCapperProps = m_fast->activeCapperProps;
         fast->indirectZoneMinMoveByProp = m_fast->indirectZoneMinMoveByProp;
         fast->futureMemoClaimProps = FastCache::buildFutureMemoClaimProps(
@@ -830,7 +832,9 @@ namespace Coordinator
         fast->navalDirectEnemyCount = m_fast->navalDirectEnemyCount;
         fast->navalSimulEnemyDirectCap = m_fast->navalSimulEnemyDirectCap;
         fast->enemyDefendsProp = m_fast->enemyDefendsProp;
-        fast->enemyContestsNeutralProp = m_fast->enemyContestsNeutralProp;
+        fast->enemyContestingNeutralPropEnemies = m_fast->enemyContestingNeutralPropEnemies;
+        fast->neutralContestEnemyList = m_fast->neutralContestEnemyList;
+        fast->neutralContestEnemyMask = m_fast->neutralContestEnemyMask;
         fast->activeCapperProps = m_fast->activeCapperProps;
         fast->futureMemoClaimProps = m_fast->futureMemoClaimProps;
         fast->indirectZoneMinMoveByProp = m_fast->indirectZoneMinMoveByProp;

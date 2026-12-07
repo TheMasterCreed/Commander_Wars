@@ -1258,7 +1258,9 @@ namespace Coordinator
         }
 
         fast->enemyDefendsProp.assign(propCount, 0);
-        fast->enemyContestsNeutralProp.assign(propCount, 0);
+        fast->enemyContestingNeutralPropEnemies.assign(propCount, {});
+        fast->neutralContestEnemyList.clear();
+        fast->neutralContestEnemyMask.clear();
         for (std::size_t p = 0; p < propCount; ++p)
         {
             const auto & prop = m_input.properties[p];
@@ -1286,11 +1288,16 @@ namespace Coordinator
                         continue;
                     if (e.tile == prop.tile || enemyAttackTurnsToTile(ei, prop.tile) <= 1)
                     {
-                        fast->enemyContestsNeutralProp[p] = 1;
-                        break;
+                        fast->enemyContestingNeutralPropEnemies[p].push_back(ei);
+                        fast->neutralContestEnemyMask.set(ei);
                     }
                 }
             }
+        }
+        for (std::size_t ei = 0; ei < m_input.enemies.size(); ++ei)
+        {
+            if (fast->neutralContestEnemyMask.test(ei))
+                fast->neutralContestEnemyList.push_back(ei);
         }
     }
 
@@ -3163,6 +3170,11 @@ namespace Coordinator
                 }
             }
             for (const std::size_t ei : fast.liveGroundMobileEnemies)
+            {
+                for (std::size_t wb = 0; wb < PROD_WAVE_BUCKETS; ++wb)
+                    covMarkByWave[wb][ei] = 1;
+            }
+            for (const std::size_t ei : fast.neutralContestEnemyList)
             {
                 for (std::size_t wb = 0; wb < PROD_WAVE_BUCKETS; ++wb)
                     covMarkByWave[wb][ei] = 1;
@@ -6795,7 +6807,7 @@ namespace Coordinator
                 if (siteExhausted[k] != 0 || ownSiteCapTmpl[k] < 0)
                     continue;
                 const MilliFunds g = evaluateCapperGain(
-                    ownSites[k], ownSiteCapTmpl[k], w, false, 0, simClaims, false,
+                    ownSites[k], ownSiteCapTmpl[k], w, false, 0, simClaims,
                     baseCoverage, 0, {}, nullptr, nullptr);
                 if (g > 0)
                     anyClaimed = true;
