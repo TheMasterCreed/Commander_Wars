@@ -1610,7 +1610,8 @@ namespace Coordinator
             s.combatTransportSlots += maxSlots;
             s.boughtCombatTransportSlots += maxSlots;
             s.boughtCombatTrSiteMask = allTrSiteMask;
-            s.boughtCapperTransportSlots += maxSlots;
+            // Paid-ferry capper bounds are added explicitly via paidFerryCaptureChainCeilingForSiteTmpl.
+            s.boughtCapperTransportSlots = 0;
             s.absorbedE0StrikerMask = allAbsorbedE0;
             if (compCnt > 0)
                 s.frontBoughtCap.assign(compCnt, maxSpend);
@@ -1712,7 +1713,7 @@ namespace Coordinator
             out.screenAndTr.combatCount += kSites;
             out.screenAndTr.indirectCount += kSites;
             out.screenAndTr.capperCount += kSites;
-            out.screenAndTr.boughtCapperTransportSlots += maxSlots;
+            out.screenAndTr.boughtCapperTransportSlots = 0;
             // Do not inflate boughtTotalCapperTransportSlots: evaluateTransportGain subtracts it from compatible cappers.
             out.screenAndTr.absorbedE0StrikerMask = allAbsorbedE0;
             out.capperUnlocked = out.screenAndTr;
@@ -1768,15 +1769,44 @@ namespace Coordinator
                 if (c <= 0 || c > maxSpend)
                     continue;
                 const auto & tmpl = input.templates[static_cast<std::size_t>(ti)];
+                const bool noEnemies = input.enemies.empty();
+                if (noEnemies && !tmpl.canCapture && !tmpl.isTransporter &&
+                    (!tmpl.canResupplyUnits || input.fuelEndangeredUnits.empty()))
+                {
+                    continue;
+                }
                 OptimisticSiteItemParts part;
                 part.tmplIdx = ti;
                 part.cost = c;
-                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, base), part);
-                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.directCombat), part);
-                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.indirectCombat), part);
-                accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr), part);
-                if (tmpl.canCapture || tmpl.isTransporter)
-                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.capperUnlocked), part);
+                const bool skipBasePaidFerry = tmpl.canCapture && base.boughtCapperTransportSlots > 0 &&
+                    corners.paidFerryCaptureCeiling > 0 && fast != nullptr;
+                if (skipBasePaidFerry)
+                {
+                    GreedyTurnOutcome baseNoPf = base;
+                    baseNoPf.boughtCapperTransportSlots = 0;
+                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, baseNoPf), part);
+                }
+                else
+                {
+                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, base), part);
+                }
+                if (noEnemies)
+                {
+                    // With no enemies, combat/screen/E0 are zero and screenAndTr dominates directCombat/indirectCombat/capperUnlocked.
+                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr), part);
+                }
+                else
+                {
+                    const bool pureTransport = tmpl.isTransporter && !tmpl.hasWeapons && !tmpl.canCapture;
+                    if (!pureTransport)
+                    {
+                        accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.directCombat), part);
+                        accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.indirectCombat), part);
+                    }
+                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr), part);
+                    if (tmpl.canCapture || tmpl.isTransporter)
+                        accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.capperUnlocked), part);
+                }
                 if (tmpl.canCapture && corners.paidFerryCaptureCeiling > 0 && fast != nullptr)
                 {
                     const bool hullAvail = (base.boughtCapperTransportSlots > 0) ||
@@ -3927,23 +3957,36 @@ namespace Coordinator
             MilliFunds effMinReqGain = minRequiredGain;
             if (fast.relaxPaidFerryPassengerCollisions)
             {
-                // Inside a parent relaxed probe, a single max-gain relaxed step bounds all paid-ferry choices here.
+                // Inside a parent relaxed probe, a single upper-bound relaxed step bounds all paid-ferry choices here.
                 std::optional<ProductionFerryBoarding> bestBoarding =
                     (preferred.has_value() && !preferred->captures.empty() && preferredGain > 0)
                     ? preferred : std::nullopt;
                 MilliFunds bestGain = bestBoarding.has_value() ? preferredGain : 0;
                 if (!bestBoarding.has_value())
                 {
-                    const ProductionFerryOfferVisitor pickMax = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
-                        if (gain > bestGain && !boarding.captures.empty())
-                        {
-                            bestGain = gain;
-                            bestBoarding = boarding;
-                        }
-                        return workSpent < ctx.branchWorkBudget;
-                    };
-                    const ProductionFerryEnumeration compactPick{work, pickMax, false, true, effMinReqGain, nullptr};
-                    Access::visitPaidFerryCaptures(mdl, site, ti, state, compactPick);
+                    std::optional<ProductionFerryBoarding> fastSolo;
+                    const MilliFunds fastUb = Access::probePaidFerryFastSoloAndUpperBound(
+                        mdl, site, ti, state, &work, fastSolo);
+                    if (workSpent >= ctx.branchWorkBudget || fastUb <= 0 || fastUb < effMinReqGain)
+                        return;
+                    if (fastSolo.has_value() && !fastSolo->captures.empty())
+                    {
+                        bestBoarding = std::move(fastSolo);
+                        bestGain = fastUb;
+                    }
+                    else
+                    {
+                        const ProductionFerryOfferVisitor pickMax = [&](const ProductionFerryBoarding & boarding, MilliFunds gain) {
+                            if (gain > bestGain && !boarding.captures.empty())
+                            {
+                                bestGain = gain;
+                                bestBoarding = boarding;
+                            }
+                            return workSpent < ctx.branchWorkBudget;
+                        };
+                        const ProductionFerryEnumeration compactPick{work, pickMax, false, true, effMinReqGain, nullptr};
+                        Access::visitPaidFerryCaptures(mdl, site, ti, state, compactPick);
+                    }
                 }
                 if (bestBoarding.has_value() && bestGain > 0 && workSpent < ctx.branchWorkBudget)
                 {
@@ -4841,11 +4884,9 @@ namespace Coordinator
             if (fast.relaxPaidFerryPassengerCollisions)
                 return nullptr;
             FastCache::TomorrowCacheKeyView view;
-            const std::int32_t remTag =
-                PROD_STATE_BOUND_KEY_TAG - static_cast<std::int32_t>(ctx.sites.size() - pos);
-            const auto w0RemSites = pos < ctx.sites.size() ? ctx.sites.subspan(pos) : std::span<const int>{};
             populateProjectedSubtreeKeyView(
-                mdl, state, ctx.futureSites, remTag, w0RemSites, ctx.futureSites, false, ctx.projectActiveClaims,
+                mdl, state, ctx.futureSites, static_cast<std::int32_t>(pos), ctx.sites.subspan(pos), ctx.futureSites,
+                false, ctx.projectActiveClaims,
                 fast.scratchProjectedCovBits, fast.scratchProjectedStopKey, fast.scratchProjectedClaims, view);
             view.tomorrowFunds = bt.wave1MaxIncome + ctx.funds;
             if (const auto it = fast.stateBoundCache.find(view); it != fast.stateBoundCache.end())
@@ -5227,6 +5268,9 @@ namespace Coordinator
             const auto & fast = Access::fast(mdl);
             const MilliFunds relaxBudgetBoost = relaxedExtraBudget(fast);
             const MilliFunds bestFloor = std::max(localBest.totalValue, ctx.seedFloor);
+            const int site = ctx.sites[pos];
+            const bool canAffordSite = static_cast<std::size_t>(site) >= fast.siteMinBuildableCost.size() ||
+                state.remainingFunds >= fast.siteMinBuildableCost[static_cast<std::size_t>(site)];
             const FastCache::StateBoundEntry * stateBoundPtr = nullptr;
             if (ctx.boundTable != nullptr && bestFloor > 0 && !hasStagedCapper && !stagedCapTrPending)
             {
@@ -5345,9 +5389,6 @@ namespace Coordinator
                     }
                 }
             }
-            const int site = ctx.sites[pos];
-            const bool canAffordSite = static_cast<std::size_t>(site) >= fast.siteMinBuildableCost.size() ||
-                state.remainingFunds >= fast.siteMinBuildableCost[static_cast<std::size_t>(site)];
             if (canAffordSite)
             {
                 usedSites[pos] = 1;

@@ -2612,6 +2612,64 @@ namespace Coordinator
                 }
             }
             recomputeDynPhaseLiveCapperFerry();
+            // Project each transport's claim-cache key to only properties its capper chains or guard unlocks can read.
+            const std::size_t propCntTr = m_input.properties.size();
+            const auto & p2pByGrid = fast.sc->propToPropByGrid;
+            const bool anyGuardedTr = !dyn.guardedFerryEnemyList.empty();
+            std::vector<std::uint8_t> propMark(propCntTr, 0);
+            std::vector<std::size_t> bfsQueue;
+            bfsQueue.reserve(propCntTr);
+            for (auto & tsd : dyn.transportBySiteTmpl)
+            {
+                tsd.relevantClaimProps.clear();
+                if (tsd.capperLegs.empty() && (!anyGuardedTr || tsd.liveCombatLegs.empty()))
+                    continue;
+                std::fill(propMark.begin(), propMark.end(), 0);
+                for (const auto & leg : tsd.capperLegs)
+                {
+                    if (leg.propIdx < 0 || static_cast<std::size_t>(leg.propIdx) >= propCntTr)
+                        continue;
+                    const auto startPi = static_cast<std::size_t>(leg.propIdx);
+                    if (propMark[startPi] == 0)
+                    {
+                        propMark[startPi] = 1;
+                        bfsQueue.clear();
+                        bfsQueue.push_back(startPi);
+                        if (leg.capperGridId >= 0 && static_cast<std::size_t>(leg.capperGridId) < p2pByGrid.size() &&
+                            !p2pByGrid[static_cast<std::size_t>(leg.capperGridId)].empty())
+                        {
+                            const auto & p2p = p2pByGrid[static_cast<std::size_t>(leg.capperGridId)];
+                            for (std::size_t qi = 0; qi < bfsQueue.size(); ++qi)
+                            {
+                                const std::size_t cur = bfsQueue[qi];
+                                if (cur >= p2p.size())
+                                    continue;
+                                for (std::size_t nxt = 0; nxt < propCntTr && nxt < p2p[cur].size(); ++nxt)
+                                {
+                                    if (propMark[nxt] == 0 && p2p[cur][nxt] < std::numeric_limits<std::int32_t>::max())
+                                    {
+                                        propMark[nxt] = 1;
+                                        bfsQueue.push_back(nxt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (anyGuardedTr && !tsd.liveCombatLegs.empty())
+                {
+                    for (std::size_t pi = 0; pi < propCntTr && pi < dyn.propIsGuardedFerry.size(); ++pi)
+                    {
+                        if (dyn.propIsGuardedFerry[pi] != 0)
+                            propMark[pi] = 1;
+                    }
+                }
+                for (std::size_t pi = 0; pi < propCntTr; ++pi)
+                {
+                    if (propMark[pi] != 0)
+                        tsd.relevantClaimProps.push_back(pi);
+                }
+            }
         }
 
         // Tabulate baseline streams so computeSiteCaptureSurpluses evaluates ferry/transport missions accurately, then refresh with final site surpluses.
@@ -3875,6 +3933,7 @@ namespace Coordinator
             tsd.liveCombatLegs.clear();
             tsd.factoryCombatLegs.clear();
             tsd.combatCovEnemies.clear();
+            tsd.relevantClaimProps.clear();
             tsd.combatCovMask.clear();
         }
         if (fast.anyTransportTemplate && m_input.width > 0 && m_input.height > 0)

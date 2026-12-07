@@ -697,14 +697,18 @@ namespace Coordinator
                 return &it->second;
             if (m_fast)
             {
+                if (!m_fast->workerPathCache)
+                    m_fast->workerPathCache = std::make_shared<PathCacheDelta>();
+                auto & cacheOv = m_fast->workerPathCache->turnSteppedOverflow;
+                if (const auto cit = cacheOv.find(key); cit != cacheOv.end())
+                    return &cit->second;
+                auto computed = buildForwardTurnSteppedTurns(effGrid, from, movePoints);
                 if (!m_fast->workerPathDelta)
                     m_fast->workerPathDelta = std::make_shared<PathCacheDelta>();
-                auto & ov = m_fast->workerPathDelta->turnSteppedOverflow;
-                if (const auto wit = ov.find(key); wit != ov.end())
-                    return &wit->second;
-                auto [wit, ins] = ov.emplace(key, buildForwardTurnSteppedTurns(effGrid, from, movePoints));
+                m_fast->workerPathDelta->turnSteppedOverflow.try_emplace(key, computed);
+                auto [cit, ins] = cacheOv.emplace(key, std::move(computed));
                 (void)ins;
-                return &wit->second;
+                return &cit->second;
             }
         }
         {
@@ -748,15 +752,18 @@ namespace Coordinator
                 return &it->second;
             if (m_fast)
             {
+                if (!m_fast->workerPathCache)
+                    m_fast->workerPathCache = std::make_shared<PathCacheDelta>();
+                auto & cacheOv = m_fast->workerPathCache->tileOverflow;
+                if (const auto cit = cacheOv.find(key); cit != cacheOv.end())
+                    return &cit->second;
+                auto computed = buildReversePathDistances(effGrid, std::span<const TilePoint>(&goal, 1), range, range);
                 if (!m_fast->workerPathDelta)
                     m_fast->workerPathDelta = std::make_shared<PathCacheDelta>();
-                auto & ov = m_fast->workerPathDelta->tileOverflow;
-                if (const auto wit = ov.find(key); wit != ov.end())
-                    return &wit->second;
-                auto [wit, ins] = ov.emplace(
-                    key, buildReversePathDistances(effGrid, std::span<const TilePoint>(&goal, 1), range, range));
+                m_fast->workerPathDelta->tileOverflow.try_emplace(key, computed);
+                auto [cit, ins] = cacheOv.emplace(key, std::move(computed));
                 (void)ins;
-                return &wit->second;
+                return &cit->second;
             }
         }
         {
@@ -804,15 +811,18 @@ namespace Coordinator
                 return &it->second;
             if (m_fast)
             {
+                if (!m_fast->workerPathCache)
+                    m_fast->workerPathCache = std::make_shared<PathCacheDelta>();
+                auto & cacheOv = m_fast->workerPathCache->indirectOverflow;
+                if (const auto cit = cacheOv.find(key); cit != cacheOv.end())
+                    return &cit->second;
+                auto computed = buildReversePathDistances(effGrid, std::span<const TilePoint>(&target, 1), effMin, effMax);
                 if (!m_fast->workerPathDelta)
                     m_fast->workerPathDelta = std::make_shared<PathCacheDelta>();
-                auto & ov = m_fast->workerPathDelta->indirectOverflow;
-                if (const auto wit = ov.find(key); wit != ov.end())
-                    return &wit->second;
-                auto [wit, ins] = ov.emplace(
-                    key, buildReversePathDistances(effGrid, std::span<const TilePoint>(&target, 1), effMin, effMax));
+                m_fast->workerPathDelta->indirectOverflow.try_emplace(key, computed);
+                auto [cit, ins] = cacheOv.emplace(key, std::move(computed));
                 (void)ins;
-                return &wit->second;
+                return &cit->second;
             }
         }
         {

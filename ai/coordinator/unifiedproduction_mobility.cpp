@@ -2003,19 +2003,87 @@ namespace Coordinator
         return (static_cast<std::int64_t>(maximumMove) + burn) * std::max(0, horizon - 1) <= rider.maxFuel;
     }
 
-    std::int32_t paidFerryPassengerFuelAtUnload(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
-        const ProductionUnitTemplate & hull, TilePoint origin, std::int32_t firstTurn, const ProductionFerryBoarding & ride,
-        const ProductionFerryWork * work)
+    std::int32_t paidFerryPassengerFuelAtUnload(const UnifiedProductionModel & model, int riderTemplate,
+        const ProductionUnitTemplate & rider, const ProductionUnitTemplate & hull, TilePoint origin,
+        std::int32_t firstTurn, const ProductionFerryBoarding & ride, const ProductionFerryWork * work)
     {
         if (rider.maxFuel > 0 && (!rider.dailyFuelBurn || (ride.boardTurn < ride.unloadTurn && !rider.loadedDawnFuelBurn)))
             return -1;
-        const auto cellAt = [&](TilePoint tile) { return static_cast<std::size_t>(tile.y) * input.width + tile.x; };
-        const auto launchFuel = paidFerryFuelAtDawn(rider, cellAt(origin), rider.maxFuel);
-        if (launchFuel < 0)
+        using Access = UnifiedProductionInternalAccess;
+        const auto & input = Access::input(model);
+        if (rider.gridId < 0 || static_cast<std::size_t>(rider.gridId) >= input.grids.size())
             return -1;
-        const FerryHullStop launch{firstTurn, false, origin};
-        const FerryHullStop pickup{ride.boardTurn, true, ride.embark};
-        auto fuel = ferryFuelBetweenStops(input, rider, launch, pickup, launchFuel, work, {.finalAction = FerryFuelAction::Load});
+        const auto & grid = input.grids[static_cast<std::size_t>(rider.gridId)];
+        const auto cellAt = [&](TilePoint tile) { return static_cast<std::size_t>(tile.y) * grid.width() + tile.x; };
+        const auto originCell = cellAt(origin);
+        const auto embarkCell = cellAt(ride.embark);
+        const auto launchFuel = paidFerryFuelAtDawn(rider, originCell, rider.maxFuel);
+        if (launchFuel < 0 || ride.boardTurn < firstTurn)
+            return -1;
+        std::int32_t fuel = -1;
+        auto * fast = const_cast<Access::FastCache *>(Access::fastPtr(model));
+        if (fast != nullptr && riderTemplate >= 0)
+        {
+            constexpr int PASSENGER_LOAD_TURN_SHIFT = 32;
+            const auto turnIdx = static_cast<std::size_t>(ride.boardTurn - firstTurn);
+            const std::uint64_t loadKey =
+                (static_cast<std::uint64_t>(turnIdx) << PASSENGER_LOAD_TURN_SHIFT) |
+                static_cast<std::uint64_t>(embarkCell);
+            auto & entry = fast->paidFerryPassengerLoadCache[
+                Access::FastCache::PaidFerryPassengerLoadKey{riderTemplate, rider.movementPoints, originCell, firstTurn}];
+            if (const auto hit = entry.loadFuelByTurnCell.find(loadKey); hit != entry.loadFuelByTurnCell.end())
+            {
+                if (work != nullptr && !work->charge())
+                    return -1;
+                fuel = hit->second;
+            }
+            else
+            {
+                const auto cells = static_cast<std::size_t>(grid.width()) * grid.height();
+                const bool trackFuel = rider.maxFuel > 0;
+                if (entry.openingFuelByTurn.empty())
+                {
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(cells)))
+                        return -1;
+                    std::vector<std::int32_t> init(cells, -1);
+                    init[originCell] = launchFuel;
+                    entry.openingFuelByTurn.push_back(std::move(init));
+                }
+                while (entry.openingFuelByTurn.size() <= turnIdx)
+                {
+                    std::vector<std::int32_t> nextAfter(cells, -1);
+                    if (!advanceFerryFuelActivation(grid, input.immobileFerryOccupancy, rider,
+                            entry.openingFuelByTurn.back(), nextAfter, FerryFuelAction::WaitOrMove,
+                            0, work, nullptr, trackFuel))
+                        return -1;
+                    if (work != nullptr && !work->charge(static_cast<std::int64_t>(cells)))
+                        return -1;
+                    if (trackFuel)
+                    {
+                        for (std::size_t c = 0; c < cells; ++c)
+                        {
+                            if (nextAfter[c] >= 0)
+                                nextAfter[c] = paidFerryFuelAtDawn(rider, c, nextAfter[c], false);
+                        }
+                    }
+                    entry.openingFuelByTurn.push_back(std::move(nextAfter));
+                }
+                std::vector<std::int32_t> loadAfter(cells, -1);
+                if (!advanceFerryFuelActivation(grid, input.immobileFerryOccupancy, rider,
+                        entry.openingFuelByTurn[turnIdx], loadAfter, FerryFuelAction::Load,
+                        embarkCell, work, nullptr, trackFuel))
+                    return -1;
+                fuel = loadAfter[embarkCell];
+                entry.loadFuelByTurnCell.emplace(loadKey, fuel);
+            }
+        }
+        else
+        {
+            const FerryHullStop launch{firstTurn, false, origin};
+            const FerryHullStop pickup{ride.boardTurn, true, ride.embark};
+            fuel = ferryFuelBetweenStops(input, rider, launch, pickup, launchFuel, work,
+                {.finalAction = FerryFuelAction::Load});
+        }
         if (rider.maxFuel <= 0)
             return fuel;
         for (auto turn = ride.boardTurn + 1; turn <= ride.unloadTurn && fuel >= 0; ++turn)

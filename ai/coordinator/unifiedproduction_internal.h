@@ -61,7 +61,6 @@ namespace Coordinator
         constexpr std::size_t PROD_CARRY_CACHE_MAX_ENTRIES = 262144;
         constexpr std::size_t PROD_TMRW_CACHE_MAX_ENTRIES = 262144;
         constexpr std::size_t PROD_MAX_TOMORROW_EXTRA_INTERVALS = 32;
-        constexpr std::int32_t PROD_STATE_BOUND_KEY_TAG = -100;
         constexpr std::int32_t PROD_EXACT_SUBTREE_KEY_TAG_BASE = -2000;
         constexpr std::size_t PROD_STATE_BOUND_CACHE_BUCKETS = 256;
         constexpr std::size_t PROD_EXACT_SUBTREE_CACHE_BUCKETS = 512;
@@ -870,9 +869,9 @@ namespace Coordinator
         std::int32_t movePoints, std::int32_t horizon);
 
     bool paidFerryPassengerFuelIsAmple(const ProductionUnitTemplate & rider, std::int32_t horizon);
-    std::int32_t paidFerryPassengerFuelAtUnload(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
-        const ProductionUnitTemplate & hull, TilePoint origin, std::int32_t firstTurn, const ProductionFerryBoarding & ride,
-        const ProductionFerryWork * work);
+    std::int32_t paidFerryPassengerFuelAtUnload(const UnifiedProductionModel & model, int riderTemplate,
+        const ProductionUnitTemplate & rider, const ProductionUnitTemplate & hull, TilePoint origin,
+        std::int32_t firstTurn, const ProductionFerryBoarding & ride, const ProductionFerryWork * work);
     std::int32_t paidFerryPassengerFuelAfterMove(const ProductionModelInput & input, const ProductionUnitTemplate & rider,
         TilePoint from, std::int32_t fromTurn, bool afterMovement, std::int32_t fuel, TilePoint to, std::int32_t arrival,
         const ProductionFerryWork * work,
@@ -1407,6 +1406,7 @@ namespace Coordinator
             std::vector<TransportCombatFerryLeg> liveCombatLegs;
             std::vector<TransportCombatFerryLeg> factoryCombatLegs;
             std::vector<std::size_t> combatCovEnemies;
+            std::vector<std::size_t> relevantClaimProps;
             DynamicBitMask combatCovMask;
             std::vector<StrandedCombatUnlock> combatUnlockEntries;
             MilliFunds maxInterceptLoss{0};
@@ -1956,6 +1956,7 @@ namespace Coordinator
         std::vector<std::int32_t> liveCapperWalkFloor;
         std::vector<std::int32_t> ownSiteCapperWalkFloorBase;
         std::vector<std::uint64_t> scratchTransportCovBits;
+        std::vector<std::int32_t> scratchTransportClaims;
         std::vector<int> tileToProp;
         std::vector<int> tileToNonOwnSite;
         std::vector<int> tileToOwnSite;
@@ -2119,6 +2120,13 @@ namespace Coordinator
         std::map<std::tuple<int, int, int, int, bool>, std::vector<std::int32_t>> paidFerryTurnFields;
         using PaidFerryFuelPrefix = std::vector<std::tuple<std::int32_t, bool, int, int>>;
         std::map<std::pair<int, PaidFerryFuelPrefix>, std::int32_t> paidFerryFuelByPrefix;
+        struct PaidFerryPassengerLoadPrefix
+        {
+            std::vector<std::vector<std::int32_t>> openingFuelByTurn;
+            std::unordered_map<std::uint64_t, std::int32_t> loadFuelByTurnCell;
+        };
+        using PaidFerryPassengerLoadKey = std::tuple<int, int, std::size_t, std::int32_t>;
+        std::map<PaidFerryPassengerLoadKey, PaidFerryPassengerLoadPrefix> paidFerryPassengerLoadCache;
         std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> workerTarget2MoveCache;
         std::unordered_map<HardCounterSqKey, std::vector<std::pair<int, double>>, HardCounterSqKeyHash> workerHardCounterAtSqCache;
         std::unordered_map<std::size_t, E0Spawn0Result> workerSiteTmplE0Spawn0;

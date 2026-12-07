@@ -578,6 +578,7 @@ namespace Coordinator
             TilePoint dropTile{INVALID_TILE};
             TilePoint unloadTile{INVALID_TILE};
             int passengerGridId{-1};
+            int cachedPassMove{0};
             bool forCapper{true};
             std::vector<std::pair<int, int>> propWalkCosts;
             std::vector<std::pair<int, int>> reachableEnemies;
@@ -865,6 +866,7 @@ namespace Coordinator
             std::vector<TilePoint> valuableBreakablesEnemy;
 
             std::vector<FerryPropertyEntry> ferryProperties;
+            std::vector<MilliFunds> ferryPropValueTable;
             std::vector<ContestedNeutralEntry> contestedNeutrals;
             std::vector<GuardedFerryPropertyEntry> guardedFerryProperties;
             std::size_t friendlyFerryPropEnd{0};
@@ -1308,6 +1310,9 @@ namespace Coordinator
             std::vector<std::pair<std::int32_t, double>> safeEndThreatsScratch;
             std::vector<TilePoint> pullbackEscScratch;
             std::vector<TilePoint> pullbackSurvEscScratch;
+            std::vector<std::pair<MilliFunds, std::size_t>> wingmanThreatsScratch;
+            std::uint32_t curTrSeenCapperGen{0};
+            std::vector<std::uint32_t> trSeenCapperGen;
             std::vector<int> ferryPropGuardClearTurn;
             std::vector<std::vector<int>> ferryPropBombardGuardKis;
             std::uint32_t curRepairTileBlockedGen{0};
@@ -1355,6 +1360,7 @@ namespace Coordinator
             std::unordered_map<OpenSiteCacheKey, MilliFunds, OpenSiteCacheKeyHash> openSiteValueCache;
             std::unordered_map<OpenSiteCacheKey, std::int64_t, OpenSiteCacheKeyHash> openSiteWorkUsed;
             std::shared_ptr<BatchOpenSiteDedup> batchOpenSiteDedup;
+            std::shared_ptr<PathCacheDelta> workerPathCache;
             std::shared_ptr<PathCacheDelta> workerPathDelta;
             PostReplyBoardState postReplyState;
             PostReplyBoardState evalStateScratch;

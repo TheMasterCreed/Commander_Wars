@@ -439,8 +439,8 @@ namespace Coordinator
             "UNIFIED_PROF sites=%1 own=%2 tmpl=%3 enemies=%4 planCalls=%5 planMs=%6 exactCalls=%7 exhCalls=%8 "
             "leaves=%9 subHits=%10 exactMs=%11 bigCalls=%12 bigEvals=%13 bigMs=%14 tmrwHit=%15 tmrwMiss=%16 "
             "tmrwMs=%17 carryHit=%18 carryMiss=%19 carryMs=%20 cbtHit=%21 cbtMiss=%22 cbtMs=%23 capHit=%24 "
-            "capMiss=%25 trHit=%26 trMiss=%27 scrHit=%28 scrMiss=%29 greedyCalls=%30 greedyHit=%31 greedyMs=%32 "
-            "preMs=%33 preStMs=%34 preDynMs=%35\n")
+            "capMiss=%25 capMs=%26 trHit=%27 trMiss=%28 trMs=%29 scrHit=%30 scrMiss=%31 greedyCalls=%32 greedyHit=%33 greedyMs=%34 "
+            "preMs=%35 preStMs=%36 preDynMs=%37\n")
                                  .arg(siteCount)
                                  .arg(ownSiteCount)
                                  .arg(tmplCount)
@@ -466,8 +466,10 @@ namespace Coordinator
                                  .arg(static_cast<double>(prof.cbtNs) / PROD_PROF_NS_TO_MS, 0, 'f', 2)
                                  .arg(prof.capHit)
                                  .arg(prof.capMiss)
+                                 .arg(static_cast<double>(prof.capNs) / PROD_PROF_NS_TO_MS, 0, 'f', 2)
                                  .arg(prof.trHit)
                                  .arg(prof.trMiss)
+                                 .arg(static_cast<double>(prof.trNs) / PROD_PROF_NS_TO_MS, 0, 'f', 2)
                                  .arg(prof.scrHit)
                                  .arg(prof.scrMiss)
                                  .arg(prof.greedyCalls)
