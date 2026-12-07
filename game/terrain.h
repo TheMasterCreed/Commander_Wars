@@ -6,6 +6,7 @@
 
 #include "coreengine/fileserializable.h"
 #include "coreengine/JsCallback.h"
+#include "coreengine/jscallbackregistry.h"
 #include "coreengine/scriptvariables.h"
 #include "coreengine/jsthis.h"
 #include "objects/base/tooltip.h"
@@ -404,12 +405,18 @@ public:
      * @brief getUnit the unit on this terrain
      * @return
      */
-    Q_INVOKABLE Unit* getUnit() const;
+    Q_INVOKABLE inline Unit* getUnit() const
+    {
+        return m_Unit.get();
+    }
     /**
      * @brief getBuilding the building on this terrain
      * @return
      */
-    Q_INVOKABLE Building* getBuilding() const;
+    Q_INVOKABLE inline Building* getBuilding() const
+    {
+        return m_Building.get();
+    }
     /**
      * @brief createBaseTerrain creates the base terrain for this terrain if it's a nullptr
      */
@@ -530,6 +537,7 @@ public:
      * @brief getDefense
      */
     Q_INVOKABLE qint32 getDefense(Unit* pUnit);
+    qint32 getDefenseUnchecked(Unit* pUnit);
     /**
      * @brief getDefense
      */
@@ -601,6 +609,7 @@ public:
      * @return
      */
     Q_INVOKABLE qint32 getMovementcostModifier(Unit* pUnit, qint32 x, qint32 y, qint32 curX, qint32 curY);
+    std::uint32_t resolveJsHandle(JsCallbackRegistry& registry);
     /**
      * @brief getPaletteNames
      * @return
@@ -765,6 +774,10 @@ private:
 
     QPoint m_test;
     GameMap* m_pMap{nullptr};
+    JsObjectRef m_jsObjectRef;
+private:
+    void indexAnchorBuilding();
+    void unindexAnchorBuilding();
 };
 
 Q_DECLARE_INTERFACE(Terrain, "Terrain");

@@ -3,6 +3,7 @@
 
 #include <tuple>
 #include <QColor>
+#include <span>
 #include <QObject>
 #include <QVector>
 #include <QVector3D>
@@ -149,6 +150,7 @@ public:
      * @brief Player::updatePlayerID
      */
     void updatePlayerID();
+    qint32 resolvePlayerID() const;
 
 #ifdef GRAPHICSUPPORT
     /**
@@ -552,6 +554,7 @@ public:
      * @return
      */
     Q_INVOKABLE qint32 getRocketTargetDamage(qint32 x, qint32 y, QmlVectorPoint* pPoints, qint32 damage, qreal ownUnitValue, GameEnums::RocketTarget targetType, bool ignoreStealthed);
+    qint32 getRocketTargetDamageOffsets(qint32 x, qint32 y, std::span<const QPoint> offsets, qint32 damage, qreal ownUnitValue, GameEnums::RocketTarget targetType, bool ignoreStealthed);
     /**
      * @brief defineArmy defines our army sprites based on the current co at position 0
      */
@@ -607,6 +610,7 @@ public:
      * @return
      */
     Q_INVOKABLE qint32 getCoBonus(QPoint position, Unit* pUnit, const QString & function);
+    qint32 getCoBonus(QPoint position, Unit* pUnit, JsCallbackId id);
     /**
      * @brief getTeam
      * @return
@@ -801,6 +805,10 @@ protected:
     GameMap* m_pMap{nullptr};
 
 private:
+    void applyVisionCircleOffsets(qint32 originX, qint32 originY,
+                                  std::span<const QPoint> offsets,
+                                  Player* pVisionOwner, bool allowAdjacentReveal);
+
     qint32 m_funds{0};
     qreal m_fundsModifier{1.0};
 
@@ -835,7 +843,10 @@ private:
         bool m_directView = false;
     };
 
-    std::vector<std::vector<VisionFieldInfo>> m_FogVisionFields;
+    std::vector<VisionFieldInfo> m_FogVisionFields;
+    qint32 m_fogVisionWidth{0};
+    qint32 m_fogVisionHeight{0};
+    std::size_t fogVisionIndex(qint32 x, qint32 y) const;
     /**
      * @brief m_BuildList contains all units we're allowed to build
      */

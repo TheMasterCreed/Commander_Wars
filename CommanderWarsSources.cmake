@@ -663,6 +663,8 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/coreengine/mainapp.cpp ${COW_ROOT_DIR}/coreengine/mainapp.h
     ${COW_ROOT_DIR}/coreengine/settings.cpp ${COW_ROOT_DIR}/coreengine/settings.h
     ${COW_ROOT_DIR}/coreengine/interpreter.cpp ${COW_ROOT_DIR}/coreengine/interpreter.h
+    ${COW_ROOT_DIR}/coreengine/jscallbackregistry.cpp ${COW_ROOT_DIR}/coreengine/jscallbackregistry.h
+    ${COW_ROOT_DIR}/coreengine/jsvanillafastpaths.cpp ${COW_ROOT_DIR}/coreengine/jsvanillafastpaths.h
     ${COW_ROOT_DIR}/coreengine/gameconsole.cpp ${COW_ROOT_DIR}/coreengine/gameconsole.h
     ${COW_ROOT_DIR}/coreengine/audiomanager.cpp ${COW_ROOT_DIR}/coreengine/audiomanager.h
     ${COW_ROOT_DIR}/coreengine/pathfindingsystem.cpp ${COW_ROOT_DIR}/coreengine/pathfindingsystem.h
@@ -717,6 +719,7 @@ set(Commander_Wars_SRCS
 
     # game
     ${COW_ROOT_DIR}/game/gamemap.cpp ${COW_ROOT_DIR}/game/gamemap.h
+    ${COW_ROOT_DIR}/game/mapentityindex.cpp ${COW_ROOT_DIR}/game/mapentityindex.h
     ${COW_ROOT_DIR}/game/terrain.cpp ${COW_ROOT_DIR}/game/terrain.h
     ${COW_ROOT_DIR}/game/building.cpp ${COW_ROOT_DIR}/game/building.h
     ${COW_ROOT_DIR}/game/co.cpp ${COW_ROOT_DIR}/game/co.h

@@ -55,6 +55,8 @@ void GameMap::extendMap(const QString mapFile, GameEnums::Directions direction)
                 endWidth = pMap->getMapWidth();
                 endHeight = getMapHeight();
             }
+            // Clear pMap's index before moving terrains so pMap::~GameMap cannot reset transferred entities.
+            pMap->m_entityIndex.clear();
             for (qint32 y = 0; y < endHeight; ++y)
             {
                 for (qint32 x = 0; x < endWidth; ++x)
@@ -63,12 +65,12 @@ void GameMap::extendMap(const QString mapFile, GameEnums::Directions direction)
                     qint32 targetY = y + offsetY;
                     if (pMap->onMap(x, y))
                     {
-                        spTerrain pTerrain = pMap->m_fields[y][x];
-                        pMap->m_fields[y][x] = spTerrain();
-                        m_fields[targetY][targetX]->detachAndRemove();
+                        spTerrain pTerrain = pMap->m_fields[pMap->fieldIndex(x, y)];
+                        pMap->setField(x, y, spTerrain());
+                        m_fields[fieldIndex(targetX, targetY)]->detachAndRemove();
                         pTerrain->setX(targetX);
                         pTerrain->setY(targetY);
-                        m_fields[targetY][targetX] = pTerrain;
+                        setField(targetX, targetY, pTerrain);
                         m_rowSprites[targetY]->addChild(pTerrain);
                         pTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
                         pTerrain->setMapForExtending(this);
@@ -82,13 +84,14 @@ void GameMap::extendMap(const QString mapFile, GameEnums::Directions direction)
                     {
                         spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, targetX, targetY, "", this);
                         m_rowSprites[y]->addChild(pTerrain);
-                        m_fields[targetY][targetX] = pTerrain;
+                        setField(targetX, targetY, pTerrain);
                         m_rowSprites[targetY]->addChild(pTerrain);
                         pTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
                     }
                 }
             }
         }
+        m_entityIndex.rebuildFromMap(*this);
         updateSprites(-1, -1, true);
         for (qint32 i = 0; i < m_players.size(); ++i)
         {
@@ -112,11 +115,10 @@ void GameMap::newMap(qint32 width, qint32 heigth, qint32 playerCount, const QStr
     Mainapp::getInstance()->pauseRendering();
     clearMap();
 
-    m_fields.reserve(heigth);
+    allocateFields(width, heigth);
     m_rowSprites.reserve(heigth);
     for (qint32 y = 0; y < heigth; y++)
     {
-        m_fields.push_back(std::vector<spTerrain>(width, spTerrain()));
         auto pActor = MemoryManagement::create<oxygine::Actor>();
         pActor->setPriority(static_cast<qint32>(Mainapp::ZOrder::Terrain) + y);
         m_rowSprites.push_back(pActor);
@@ -125,7 +127,7 @@ void GameMap::newMap(qint32 width, qint32 heigth, qint32 playerCount, const QStr
         {
             spTerrain pTerrain = Terrain::createTerrain(baseTerrain, x, y, "", this);
             m_rowSprites[y]->addChild(pTerrain);
-            m_fields[y][x] = pTerrain;
+            setField(x, y, pTerrain);
             pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
         }
     }
@@ -145,6 +147,7 @@ void GameMap::newMap(qint32 width, qint32 heigth, qint32 playerCount, const QStr
             m_players[i]->setControlType(GameEnums::AiTypes::AiTypes_Normal);
         }
     }
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(width / 2, heigth / 2);
     Mainapp::getInstance()->continueRendering();
@@ -157,59 +160,54 @@ void GameMap::changeMap(qint32 width, qint32 heigth, qint32 playerCount)
     qint32 currentWidth = getMapWidth();
     qint32 currentPlayerCount = getPlayerCount();
 
-    if (width > currentWidth)
+    m_entityIndex.clear();
+    std::vector<spTerrain> oldFields = std::move(m_fields);
+    for (qint32 y = heigth; y < currentHeigth; ++y)
     {
-        for (qint32 y = 0; y < currentHeigth; y++)
+        if (y < static_cast<qint32>(m_rowSprites.size()))
         {
-            for (qint32 x = currentWidth; x < width; x++)
-            {
-                spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, x, y, "", this);
-                m_rowSprites[y]->addChild(pTerrain);
-                m_fields[y].push_back(pTerrain);
-                pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
-            }
+            m_rowSprites[y]->detachAndRemove();
         }
     }
-    else if (width < currentWidth)
+    if (heigth < static_cast<qint32>(m_rowSprites.size()))
     {
-        for (qint32 y = 0; y < currentHeigth; y++)
-        {
-            while (width < m_fields[y].size())
-            {
-                m_fields[y][m_fields[y].size() - 1]->detachAndRemove();
-                m_fields[y].pop_back();
-            }
-        }
+        m_rowSprites.resize(heigth);
+    }
+    for (qint32 y = static_cast<qint32>(m_rowSprites.size()); y < heigth; ++y)
+    {
+        auto pActor = MemoryManagement::create<oxygine::Actor>();
+        pActor->setPriority(static_cast<qint32>(Mainapp::ZOrder::Terrain) + y);
+        m_rowSprites.push_back(pActor);
+        addChild(pActor);
     }
 
-    if (heigth > currentHeigth)
+    allocateFields(width, heigth);
+    for (qint32 y = 0; y < currentHeigth; ++y)
     {
-        for (qint32 y = currentHeigth; y < heigth; y++)
+        for (qint32 x = 0; x < currentWidth; ++x)
         {
-            m_fields.push_back(std::vector<spTerrain>());
-            auto pActor = MemoryManagement::create<oxygine::Actor>();
-            pActor->setPriority(static_cast<qint32>(Mainapp::ZOrder::Terrain) + y);
-            m_rowSprites.push_back(pActor);
-            addChild(pActor);
-            for (qint32 x = 0; x < width; x++)
+            spTerrain pOld = oldFields[static_cast<std::size_t>(y) * static_cast<std::size_t>(currentWidth) + static_cast<std::size_t>(x)];
+            if (x < width && y < heigth)
             {
-                spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, x, y, "", this);
-                m_rowSprites[y]->addChild(pTerrain);
-                m_fields[y].push_back(pTerrain);
-                pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
+                setField(x, y, pOld);
+            }
+            else if (pOld.get() != nullptr)
+            {
+                pOld->detachAndRemove();
             }
         }
     }
-    else if (heigth < currentHeigth)
+    for (qint32 y = 0; y < heigth; ++y)
     {
-        while (heigth < m_fields.size())
+        for (qint32 x = 0; x < width; ++x)
         {
-            for (qint32 x = 0; x < m_fields[m_fields.size() - 1].size(); x++)
+            if (m_fields[fieldIndex(x, y)].get() == nullptr)
             {
-                m_fields[m_fields.size() - 1][x]->detachAndRemove();
+                spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, x, y, "", this);
+                m_rowSprites[y]->addChild(pTerrain);
+                setField(x, y, pTerrain);
+                pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
             }
-            m_fields[m_fields.size() - 1].clear();
-            m_fields.pop_back();
         }
     }
 
@@ -248,6 +246,7 @@ void GameMap::changeMap(qint32 width, qint32 heigth, qint32 playerCount)
             m_players.removeLast();
         }
     }
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(width / 2, heigth / 2);
     Mainapp::getInstance()->continueRendering();
@@ -256,134 +255,76 @@ void GameMap::changeMap(qint32 width, qint32 heigth, qint32 playerCount)
 void GameMap::resizeMap(qint32 left, qint32 top, qint32 right, qint32 bottom)
 {
     Mainapp::getInstance()->pauseRendering();
-    qint32 currentHeigth = getMapHeight();
-    if (left + getMapWidth() > 0)
+    const qint32 oldWidth = getMapWidth();
+    const qint32 oldHeight = getMapHeight();
+    const qint32 xOffset = (left + oldWidth > 0) ? left : 0;
+    const qint32 afterLeftWidth = oldWidth + xOffset;
+    const qint32 newWidth = (right + afterLeftWidth > 0) ? (afterLeftWidth + right) : afterLeftWidth;
+    const qint32 yOffset = (top + oldHeight > 0) ? top : 0;
+    const qint32 afterTopHeight = oldHeight + yOffset;
+    const qint32 newHeight = (bottom + afterTopHeight > 0) ? (afterTopHeight + bottom) : afterTopHeight;
+
+    m_entityIndex.clear();
+    std::vector<spTerrain> oldFields = std::move(m_fields);
+    for (auto & pRow : m_rowSprites)
     {
-        if (left > 0)
+        pRow->detachAndRemove();
+    }
+    m_rowSprites.clear();
+    m_rowSprites.reserve(newHeight);
+    for (qint32 y = 0; y < newHeight; ++y)
+    {
+        auto pActor = MemoryManagement::create<oxygine::Actor>();
+        pActor->setPriority(static_cast<qint32>(Mainapp::ZOrder::Terrain) + y);
+        m_rowSprites.push_back(pActor);
+        addChild(pActor);
+    }
+
+    allocateFields(newWidth, newHeight);
+    for (qint32 oy = 0; oy < oldHeight; ++oy)
+    {
+        for (qint32 ox = 0; ox < oldWidth; ++ox)
         {
-            for (qint32 i = 0; i < left; i++)
+            spTerrain pOld = oldFields[static_cast<std::size_t>(oy) * static_cast<std::size_t>(oldWidth) + static_cast<std::size_t>(ox)];
+            const qint32 nx = ox + xOffset;
+            const qint32 ny = oy + yOffset;
+            if (nx >= 0 && nx < newWidth && ny >= 0 && ny < newHeight)
             {
-                for (qint32 y = 0; y < currentHeigth; y++)
+                if (pOld.get() != nullptr)
                 {
-                    spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, -1, -1, "", this);
-                    m_rowSprites[y]->addChild(pTerrain);
-                    m_fields[y].insert(m_fields[y].begin(), pTerrain);
+                    pOld->detach();
+                    m_rowSprites[ny]->addChild(pOld);
                 }
+                setField(nx, ny, pOld);
             }
-        }
-        else if (left < 0)
-        {
-            for (qint32 i = 0; i < -left; i++)
+            else if (pOld.get() != nullptr)
             {
-                for (qint32 y = 0; y < currentHeigth; y++)
-                {
-                    m_fields[y][0]->detachAndRemove();
-                    m_fields[y].erase(m_fields[y].begin());
-                }
+                pOld->detachAndRemove();
             }
         }
     }
-    if (right + getMapWidth() > 0)
+    for (qint32 y = 0; y < newHeight; ++y)
     {
-        if (right > 0)
+        for (qint32 x = 0; x < newWidth; ++x)
         {
-            for (qint32 i = 0; i < right; i++)
+            if (m_fields[fieldIndex(x, y)].get() == nullptr)
             {
-                for (qint32 y = 0; y < currentHeigth; y++)
-                {
-                    spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, -1, -1, "", this);
-                    m_rowSprites[y]->addChild(pTerrain);
-                    m_fields[y].push_back(pTerrain);
-                }
-            }
-        }
-        else if (right < 0)
-        {
-            for (qint32 i = 0; i < -right; i++)
-            {
-                for (qint32 y = 0; y < currentHeigth; y++)
-                {
-                    m_fields[y].back()->detachAndRemove();
-                    m_fields[y].pop_back();
-                }
+                spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, -1, -1, "", this);
+                m_rowSprites[y]->addChild(pTerrain);
+                setField(x, y, pTerrain);
             }
         }
     }
+
     qint32 currentWidth = getMapWidth();
-    if (top + getMapHeight() > 0)
-    {
-        if (top > 0)
-        {
-            for (qint32 i = 0; i < top; i++)
-            {
-                m_fields.insert(m_fields.begin(), std::vector<spTerrain>());
-                auto pActor = MemoryManagement::create<oxygine::Actor>();
-                m_rowSprites.push_back(pActor);
-                addChild(pActor);
-                for (qint32 x = 0; x < currentWidth; x++)
-                {
-                    spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, -1, -1, "", this);
-                    m_rowSprites[i]->addChild(pTerrain);
-                    m_fields[0].push_back(pTerrain);
-                }
-            }
-        }
-        else if (top < 0)
-        {
-            for (qint32 i = 0; i < -top; i++)
-            {
-                for (qint32 x = 0; x < currentWidth; x++)
-                {
-                    m_fields[0][x]->detachAndRemove();
-                }
-                m_fields.erase(m_fields.begin());
-                m_rowSprites[0]->detachAndRemove();
-                m_rowSprites.erase(m_rowSprites.cbegin());
-            }
-        }
-    }
-    if (bottom + getMapHeight() > 0)
-    {
-        if (bottom > 0)
-        {
-            for (qint32 i = 0; i < bottom; i++)
-            {
-                m_fields.push_back(std::vector<spTerrain>());
-                auto pActor = MemoryManagement::create<oxygine::Actor>();
-                m_rowSprites.push_back(pActor);
-                addChild(pActor);
-                for (qint32 x = 0; x < currentWidth; x++)
-                {
-                    spTerrain pTerrain = Terrain::createTerrain(GameMap::PLAINS, -1, -1, "", this);
-                    m_rowSprites[i]->addChild(pTerrain);
-                    m_fields.back().push_back(pTerrain);
-                }
-            }
-        }
-        else if (bottom < 0)
-        {
-            for (qint32 i = 0; i < -bottom; i++)
-            {
-                for (qint32 x = 0; x < currentWidth; x++)
-                {
-                    m_fields.back()[x]->detachAndRemove();
-                }
-                m_fields.pop_back();
-                m_rowSprites[m_rowSprites.size() - 1]->detachAndRemove();
-                m_rowSprites.pop_back();
-            }
-        }
-    }
-    currentWidth = getMapWidth();
-    currentHeigth = getMapHeight();
+    qint32 currentHeigth = getMapHeight();
     for (qint32 y = 0; y < currentHeigth; y++)
     {
         m_rowSprites[y]->setPriority(static_cast<qint32>(Mainapp::ZOrder::Terrain) + y);
         for (qint32 x = 0; x < currentWidth; x++)
         {
-            spTerrain pTerrain = m_fields[y][x];
+            spTerrain pTerrain = m_fields[fieldIndex(x, y)];
             spUnit pUnit = pTerrain->getSpUnit();
-            spBuilding pBuilding = pTerrain->getSpBuilding();
             pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
             pTerrain->setX(x);
             pTerrain->setY(y);
@@ -395,7 +336,7 @@ void GameMap::resizeMap(qint32 left, qint32 top, qint32 right, qint32 bottom)
     {
         for (qint32 x = 0; x < currentWidth; x++)
         {
-            spBuilding pBuilding = m_fields[y][x]->getSpBuilding();
+            spBuilding pBuilding = m_fields[fieldIndex(x, y)]->getSpBuilding();
             if (pBuilding.get() != nullptr)
             {
                 qint32 buildX = pBuilding->Building::getX();
@@ -403,15 +344,16 @@ void GameMap::resizeMap(qint32 left, qint32 top, qint32 right, qint32 bottom)
                 if (buildX - pBuilding->getBuildingWidth() + 1 < 0 ||
                     buildY - pBuilding->getBuildingHeigth() + 1 < 0)
                 {
-                    m_fields[y][x]->setBuilding(spBuilding());
+                    m_fields[fieldIndex(x, y)]->setBuilding(spBuilding());
                 }
                 else
                 {
-                    m_fields[buildY][buildX]->setBuilding(pBuilding);
+                    m_fields[fieldIndex(buildX, buildY)]->setBuilding(pBuilding);
                 }
             }
         }
     }
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(currentWidth / 2, currentHeigth / 2);
     Mainapp::getInstance()->continueRendering();
@@ -420,18 +362,19 @@ void GameMap::resizeMap(qint32 left, qint32 top, qint32 right, qint32 bottom)
 void GameMap::flipX()
 {
     Mainapp::getInstance()->pauseRendering();
+    m_entityIndex.clear();
     qint32 currentHeigth = getMapHeight();
     qint32 currentWidth = getMapWidth();
     for (qint32 y = 0; y < currentHeigth; y++)
     {
         for (qint32 x = currentWidth / 2; x < currentWidth; x++)
         {
-            spTerrain currentTerrain = m_fields[y][x];
+            spTerrain currentTerrain = m_fields[fieldIndex(x, y)];
             currentTerrain->detachAndRemove();
-            spTerrain flipTerrain = m_fields.at(y)[currentWidth - x - 1];
+            spTerrain flipTerrain = m_fields[fieldIndex(currentWidth - x - 1, y)];
             spTerrain pTerrain = Terrain::createTerrain(flipTerrain->getTerrainID(), x, y, flipTerrain->getBaseTerrainID(), this);
             m_rowSprites[y]->addChild(pTerrain);
-            m_fields[y][x] = pTerrain;
+            setField(x, y, pTerrain);
             pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
 
             spBuilding pCurrentBuilding = flipTerrain->getSpBuilding();
@@ -451,6 +394,7 @@ void GameMap::flipX()
             }
         }
     }
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(getMapWidth() / 2, getMapHeight() / 2);
     Mainapp::getInstance()->continueRendering();
@@ -459,18 +403,19 @@ void GameMap::flipX()
 void GameMap::rotateX()
 {
     Mainapp::getInstance()->pauseRendering();
+    m_entityIndex.clear();
     qint32 currentHeigth = getMapHeight();
     qint32 currentWidth = getMapWidth();
     for (qint32 y = 0; y < currentHeigth; y++)
     {
         for (qint32 x = currentWidth / 2; x < currentWidth; x++)
         {
-            spTerrain currentTerrain = m_fields[y][x];
+            spTerrain currentTerrain = m_fields[fieldIndex(x, y)];
             currentTerrain->detachAndRemove();
-            spTerrain flipTerrain = m_fields[currentHeigth - y - 1][currentWidth - x - 1];
+            spTerrain flipTerrain = m_fields[fieldIndex(currentWidth - x - 1, currentHeigth - y - 1)];
             spTerrain pTerrain = Terrain::createTerrain(flipTerrain->getTerrainID(), x, y, flipTerrain->getBaseTerrainID(), this);
             m_rowSprites[y]->addChild(pTerrain);
-            m_fields[y][x] = pTerrain;
+            setField(x, y, pTerrain);
             pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
 
             spBuilding pCurrentBuilding = flipTerrain->getSpBuilding();
@@ -490,6 +435,7 @@ void GameMap::rotateX()
             }
         }
     }
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(getMapWidth() / 2, getMapHeight() / 2);
     Mainapp::getInstance()->continueRendering();
@@ -498,6 +444,7 @@ void GameMap::rotateX()
 void GameMap::rotateX90()
 {
     Mainapp::getInstance()->pauseRendering();
+    m_entityIndex.clear();
     qint32 currentHeigth = getMapHeight();
     qint32 currentWidth = getMapWidth();
     // upper left quarter gets rotated to upper right
@@ -505,14 +452,14 @@ void GameMap::rotateX90()
     {
         for (qint32 x = 0; x < currentWidth / 2; x++)
         {
-            spTerrain sourceTerrain = m_fields[y][x];
+            spTerrain sourceTerrain = m_fields[fieldIndex(x, y)];
             qint32 targetX = currentWidth - x - 1;
             qint32 targetY = currentHeigth / 2 - y - 1;
-            spTerrain targetTerrain = m_fields[targetY][targetX];
+            spTerrain targetTerrain = m_fields[fieldIndex(targetX, targetY)];
             targetTerrain->detachAndRemove();
             targetTerrain = Terrain::createTerrain(sourceTerrain->getTerrainID(), targetX, targetY, sourceTerrain->getBaseTerrainID(), this);
             m_rowSprites[targetY]->addChild(targetTerrain);
-            m_fields[targetY][targetX] = targetTerrain;
+            setField(targetX, targetY, targetTerrain);
             targetTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
 
             spBuilding pCurrentBuilding = sourceTerrain->getSpBuilding();
@@ -539,14 +486,14 @@ void GameMap::rotateX90()
     {
         for (qint32 x = startX; x < currentWidth; x++)
         {
-            spTerrain sourceTerrain = m_fields[y][x];
+            spTerrain sourceTerrain = m_fields[fieldIndex(x, y)];
             qint32 targetX = currentWidth - x - 1;
             qint32 targetY = currentHeigth - 1 - (y - startY);
-            spTerrain targetTerrain = m_fields[targetY][targetX];
+            spTerrain targetTerrain = m_fields[fieldIndex(targetX, targetY)];
             targetTerrain->detachAndRemove();
             targetTerrain = Terrain::createTerrain(sourceTerrain->getTerrainID(), targetX, targetY, sourceTerrain->getBaseTerrainID(), this);
             m_rowSprites[targetY]->addChild(targetTerrain);
-            m_fields[targetY][targetX] = targetTerrain;
+            setField(targetX, targetY, targetTerrain);
             targetTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
 
             spBuilding pCurrentBuilding = sourceTerrain->getSpBuilding();
@@ -567,6 +514,7 @@ void GameMap::rotateX90()
         }
     }
 
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(getMapWidth() / 2, getMapHeight() / 2);
     Mainapp::getInstance()->continueRendering();
@@ -575,6 +523,7 @@ void GameMap::rotateX90()
 void GameMap::rotateY90()
 {
     Mainapp::getInstance()->pauseRendering();
+    m_entityIndex.clear();
     qint32 currentHeigth = getMapHeight();
     qint32 currentWidth = getMapWidth();
     // upper left quarter gets rotated to lower left
@@ -582,14 +531,14 @@ void GameMap::rotateY90()
     {
         for (qint32 x = 0; x < currentWidth / 2; x++)
         {
-            spTerrain sourceTerrain = m_fields[y][x];
+            spTerrain sourceTerrain = m_fields[fieldIndex(x, y)];
             qint32 targetX = currentWidth / 2 - x - 1;
             qint32 targetY = currentHeigth - y - 1;
-            spTerrain targetTerrain = m_fields[targetY][targetX];
+            spTerrain targetTerrain = m_fields[fieldIndex(targetX, targetY)];
             targetTerrain->detachAndRemove();
             targetTerrain = Terrain::createTerrain(sourceTerrain->getTerrainID(), targetX, targetY, sourceTerrain->getBaseTerrainID(), this);
             m_rowSprites[targetY]->addChild(targetTerrain);
-            m_fields[targetY][targetX] = targetTerrain;
+            setField(targetX, targetY, targetTerrain);
             targetTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
 
             spBuilding pCurrentBuilding = sourceTerrain->getSpBuilding();
@@ -616,14 +565,14 @@ void GameMap::rotateY90()
     {
         for (qint32 x = startX; x < currentWidth; x++)
         {
-            spTerrain sourceTerrain = m_fields[y][x];
+            spTerrain sourceTerrain = m_fields[fieldIndex(x, y)];
             qint32 targetX = currentWidth - 1 - (x - startX);
             qint32 targetY = currentHeigth - y - 1;
-            spTerrain targetTerrain = m_fields[targetY][targetX];
+            spTerrain targetTerrain = m_fields[fieldIndex(targetX, targetY)];
             targetTerrain->detachAndRemove();
             targetTerrain = Terrain::createTerrain(sourceTerrain->getTerrainID(), targetX, targetY, sourceTerrain->getBaseTerrainID(), this);
             m_rowSprites[targetY]->addChild(targetTerrain);
-            m_fields[targetY][targetX] = targetTerrain;
+            setField(targetX, targetY, targetTerrain);
             targetTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
 
             spBuilding pCurrentBuilding = sourceTerrain->getSpBuilding();
@@ -644,6 +593,7 @@ void GameMap::rotateY90()
         }
     }
 
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(getMapWidth() / 2, getMapHeight() / 2);
     Mainapp::getInstance()->continueRendering();
@@ -652,18 +602,19 @@ void GameMap::rotateY90()
 void GameMap::flipY()
 {
     Mainapp::getInstance()->pauseRendering();
+    m_entityIndex.clear();
     qint32 currentHeigth = getMapHeight();
     qint32 currentWidth = getMapWidth();
     for (qint32 y = currentHeigth / 2; y < currentHeigth; y++)
     {
         for (qint32 x = 0; x < currentWidth; x++)
         {
-            spTerrain currentTerrain = m_fields[y][x];
+            spTerrain currentTerrain = m_fields[fieldIndex(x, y)];
             currentTerrain->detachAndRemove();
-            spTerrain flipTerrain = m_fields[currentHeigth - y - 1][x];
+            spTerrain flipTerrain = m_fields[fieldIndex(x, currentHeigth - y - 1)];
             spTerrain pTerrain = Terrain::createTerrain(flipTerrain->getTerrainID(), x, y, flipTerrain->getBaseTerrainID(), this);
             m_rowSprites[y]->addChild(pTerrain);
-            m_fields[y][x] = pTerrain;
+            setField(x, y, pTerrain);
             pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
 
             spBuilding pCurrentBuilding = flipTerrain->getSpBuilding();
@@ -683,6 +634,7 @@ void GameMap::flipY()
             }
         }
     }
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(getMapWidth() / 2, getMapHeight() / 2);
     Mainapp::getInstance()->continueRendering();
@@ -691,18 +643,19 @@ void GameMap::flipY()
 void GameMap::rotateY()
 {
     Mainapp::getInstance()->pauseRendering();
+    m_entityIndex.clear();
     qint32 currentHeigth = getMapHeight();
     qint32 currentWidth = getMapWidth();
     for (qint32 y = currentHeigth / 2; y < currentHeigth; y++)
     {
         for (qint32 x = 0; x < currentWidth; x++)
         {
-            spTerrain currentTerrain = m_fields[y][x];
+            spTerrain currentTerrain = m_fields[fieldIndex(x, y)];
             currentTerrain->detachAndRemove();
-            spTerrain flipTerrain = m_fields[currentHeigth - y - 1][currentWidth - x - 1];
+            spTerrain flipTerrain = m_fields[fieldIndex(currentWidth - x - 1, currentHeigth - y - 1)];
             spTerrain pTerrain = Terrain::createTerrain(flipTerrain->getTerrainID(), x, y, flipTerrain->getBaseTerrainID(), this);
             m_rowSprites[y]->addChild(pTerrain);
-            m_fields[y][x] = pTerrain;
+            setField(x, y, pTerrain);
             pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
 
             spBuilding pCurrentBuilding = flipTerrain->getSpBuilding();
@@ -722,6 +675,7 @@ void GameMap::rotateY()
             }
         }
     }
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(getMapWidth() / 2, getMapHeight() / 2);
     Mainapp::getInstance()->continueRendering();
@@ -730,6 +684,7 @@ void GameMap::rotateY()
 void GameMap::rotate90()
 {
     Mainapp::getInstance()->pauseRendering();
+    m_entityIndex.clear();
     qint32 currentHeigth = getMapHeight();
     qint32 currentWidth = getMapWidth();
     // upper left quarter gets rotated to upper right
@@ -737,16 +692,16 @@ void GameMap::rotate90()
     {
         for (qint32 x = 0; x < currentWidth / 2; x++)
         {
-            spTerrain sourceTerrain = m_fields[y][x];
+            spTerrain sourceTerrain = m_fields[fieldIndex(x, y)];
             qint32 targetX = currentWidth - y - 1;
             qint32 targetY = x;
             if (onMap(x, y))
             {
-                spTerrain targetTerrain = m_fields[targetY][targetX];
+                spTerrain targetTerrain = m_fields[fieldIndex(targetX, targetY)];
                 targetTerrain->detachAndRemove();
                 targetTerrain = Terrain::createTerrain(sourceTerrain->getTerrainID(), targetX, targetY, sourceTerrain->getBaseTerrainID(), this);
                 m_rowSprites[targetY]->addChild(targetTerrain);
-                m_fields[targetY][targetX] = targetTerrain;
+                setField(targetX, targetY, targetTerrain);
                 targetTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
 
                 spBuilding pCurrentBuilding = sourceTerrain->getSpBuilding();
@@ -773,16 +728,16 @@ void GameMap::rotate90()
     {
         for (qint32 x = 0; x < currentWidth / 2; x++)
         {
-            spTerrain sourceTerrain = m_fields[y][x];
+            spTerrain sourceTerrain = m_fields[fieldIndex(x, y)];
             qint32 targetX = y;
             qint32 targetY = currentHeigth - x - 1;
             if (onMap(x, y))
             {
-                spTerrain targetTerrain = m_fields[targetY][targetX];
+                spTerrain targetTerrain = m_fields[fieldIndex(targetX, targetY)];
                 targetTerrain->detachAndRemove();
                 targetTerrain = Terrain::createTerrain(sourceTerrain->getTerrainID(), targetX, targetY, sourceTerrain->getBaseTerrainID(), this);
                 m_rowSprites[targetY]->addChild(targetTerrain);
-                m_fields[targetY][targetX] = targetTerrain;
+                setField(targetX, targetY, targetTerrain);
                 targetTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
 
                 spBuilding pCurrentBuilding = sourceTerrain->getSpBuilding();
@@ -809,16 +764,16 @@ void GameMap::rotate90()
     {
         for (qint32 x = 0; x < currentWidth / 2; x++)
         {
-            spTerrain sourceTerrain = m_fields[y][x];
+            spTerrain sourceTerrain = m_fields[fieldIndex(x, y)];
             qint32 targetX = currentWidth - x - 1;
             qint32 targetY = currentHeigth - y - 1;
             if (onMap(x, y))
             {
-                spTerrain targetTerrain = m_fields[targetY][targetX];
+                spTerrain targetTerrain = m_fields[fieldIndex(targetX, targetY)];
                 targetTerrain->detachAndRemove();
                 targetTerrain = Terrain::createTerrain(sourceTerrain->getTerrainID(), targetX, targetY, sourceTerrain->getBaseTerrainID(), this);
                 m_rowSprites[targetY]->addChild(targetTerrain);
-                m_fields[targetY][targetX] = targetTerrain;
+                setField(targetX, targetY, targetTerrain);
                 targetTerrain->setPosition(targetX * m_imagesize, targetY * m_imagesize);
 
                 spBuilding pCurrentBuilding = sourceTerrain->getSpBuilding();
@@ -841,6 +796,7 @@ void GameMap::rotate90()
     }
 
 
+    m_entityIndex.rebuildFromMap(*this);
     updateSprites(-1, -1, true);
     centerMap(getMapWidth() / 2, getMapHeight() / 2);
     Mainapp::getInstance()->continueRendering();

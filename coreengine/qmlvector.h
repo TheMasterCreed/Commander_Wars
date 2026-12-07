@@ -61,6 +61,7 @@ public:
     explicit QmlVectorUnit();
     virtual ~QmlVectorUnit() = default;
     void clone(QmlVectorUnit* source);
+    void reserve(std::size_t count);
     const std::vector<spUnit> & getVector() const
     {
         return m_Vector;
@@ -130,6 +131,7 @@ public:
     explicit QmlVectorBuilding();
     virtual ~QmlVectorBuilding() = default;
     void clone(QmlVectorBuilding * source);
+    void reserve(std::size_t count);
     const std::vector<spBuilding> & getVector() const
     {
         return m_Vector;

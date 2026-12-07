@@ -109,23 +109,44 @@ QString UnitSpriteManager::getUnitTypeText(qint32 type)
     return tr("Ground");
 }
 
+void UnitSpriteManager::reset()
+{
+    RessourceManagement<UnitSpriteManager>::reset();
+    m_baseDamgeTable.clear();
+    m_baseDamageTableStride = 0;
+}
+
 void UnitSpriteManager::removeRessource(QString id)
 {
-    for (qint32 i = 0; i < m_loadedRessources.size(); ++i)
+    removeLoadedRessource(id);
+    m_baseDamgeTable.clear();
+    m_baseDamageTableStride = 0;
+}
+
+qint32 UnitSpriteManager::getBaseDamage(Unit* pAttacker, Unit* pDefender) const
+{
+    return getBaseDamage(pAttacker->getUnitIdx(), pDefender->getUnitIdx());
+}
+
+qint32 UnitSpriteManager::getBaseDamage(qint32 attackerIdx, qint32 defenderIdx) const
+{
+    if (attackerIdx < 0 || defenderIdx < 0 ||
+        static_cast<std::size_t>(attackerIdx) >= m_baseDamageTableStride ||
+        static_cast<std::size_t>(defenderIdx) >= m_baseDamageTableStride)
     {
-        if (m_loadedRessources[i] == id)
-        {
-            m_loadedRessources.removeAt(i);
-            break;
-        }
+        return 0;
     }
+    return static_cast<qint32>(m_baseDamgeTable[static_cast<std::size_t>(attackerIdx) * m_baseDamageTableStride +
+                                                static_cast<std::size_t>(defenderIdx)]);
 }
 
 void UnitSpriteManager::createBaseDamageTable()
 {
     auto pPlayer = MemoryManagement::create<Player>(nullptr);
     pPlayer->init();
-    auto size = m_loadedRessources.size();
+    const qint32 size = m_loadedRessources.size();
+    m_baseDamageTableStride = static_cast<std::size_t>(size);
+    m_baseDamgeTable.assign(m_baseDamageTableStride * m_baseDamageTableStride, 0.0f);
     QVector<spUnit> matchups;
     matchups.reserve(size);
     for (const auto & unitId : m_loadedRessources)
@@ -138,7 +159,8 @@ void UnitSpriteManager::createBaseDamageTable()
         for (qint32 defender = 0; defender < size; ++defender)
         {
             float damage = matchups[attacker]->getBaseDamage(matchups[defender].get());
-            m_baseDamgeTable.insert_or_assign(static_cast<qint32>(size * attacker + defender), damage);
+            m_baseDamgeTable[static_cast<std::size_t>(attacker) * m_baseDamageTableStride +
+                             static_cast<std::size_t>(defender)] = damage;
         }
     }
 }

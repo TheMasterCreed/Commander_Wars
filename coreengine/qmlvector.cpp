@@ -53,6 +53,11 @@ void QmlVectorUnit::clone(QmlVectorUnit* source)
     m_Vector = source->m_Vector;
 }
 
+void QmlVectorUnit::reserve(std::size_t count)
+{
+    m_Vector.reserve(count);
+}
+
 void QmlVectorUnit::randomize()
 {
     randomize(nullptr);
@@ -220,6 +225,11 @@ QmlVectorBuilding::QmlVectorBuilding()
 void QmlVectorBuilding::clone(QmlVectorBuilding * source)
 {
     m_Vector = source->m_Vector;
+}
+
+void QmlVectorBuilding::reserve(std::size_t count)
+{
+    m_Vector.reserve(count);
 }
 
 void QmlVectorBuilding::randomize()

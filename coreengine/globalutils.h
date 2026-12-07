@@ -2,6 +2,7 @@
 #define GLOBALUTILS_H
 
 #include <memory>
+#include <vector>
 
 #include <QObject>
 #include <QJsonArray>
@@ -69,6 +70,7 @@ public:
     {
         return std::find(vec.cbegin(), vec.cend(), data) != vec.cend();
     }
+    static const std::vector<QPoint>& getCircleOffsets(qint32 min, qint32 max);
     static spQmlVectorPoint getSpCircle(qint32 min, qint32 max);
     /**
      * @brief toByteArray

@@ -420,7 +420,7 @@ void InfluenceFrontMap::calculateGlobalData()
 void InfluenceFrontMap::findFrontLineTiles()
 {
     AI_CONSOLE_PRINT("InfluenceFrontMap::findFrontLineTiles()", GameConsole::eDEBUG);
-    spQmlVectorPoint circle = GlobalUtils::getSpCircle(1, 1);
+    const auto& circle = GlobalUtils::getCircleOffsets(1, 1);
     
     qint32 width = m_pMap->getMapWidth();
     qint32 heigth = m_pMap->getMapHeight();
@@ -433,10 +433,10 @@ void InfluenceFrontMap::findFrontLineTiles()
             qint32 ownerSize = owners.size();
             if (ownerSize > 0)
             {
-                for (qint8 neighbours = 0 ; neighbours < circle->size(); ++neighbours)
+                for (const QPoint& offset : circle)
                 {
-                    qint32 neighbourX = x + circle->at(neighbours).x();
-                    qint32 neighbourY = y + circle->at(neighbours).y();
+                    qint32 neighbourX = x + offset.x();
+                    qint32 neighbourY = y + offset.y();
                     if (m_pMap->onMap(neighbourX, neighbourY))
                     {
                         auto & info2 = m_InfluenceMap[neighbourX][neighbourY];
@@ -492,7 +492,7 @@ void InfluenceFrontMap::addFrontLineMoveTypes(InfluenceInfo & info, qint32 x1, q
 void InfluenceFrontMap::createFrontLine()
 {
     AI_CONSOLE_PRINT("InfluenceFrontMap::createFrontLine()", GameConsole::eDEBUG);
-    spQmlVectorPoint circle = GlobalUtils::getSpCircle(1, 1);
+    const auto & circle = GlobalUtils::getCircleOffsets(1, 1);
     
     qint32 width = m_pMap->getMapWidth();
     qint32 heigth = m_pMap->getMapHeight();
@@ -507,18 +507,17 @@ void InfluenceFrontMap::createFrontLine()
                 std::vector<QPoint> frontline;
                 frontline.push_back(QPoint(x, y));
                 info.frontLineCreated = true;
-                searchFrontLine(circle.get(), info, x, y, frontline);
+                searchFrontLine(circle, info, x, y, frontline);
                 m_frontLines.push_back(frontline);
             }
         }
     }
 }
 
-void InfluenceFrontMap::searchFrontLine(QmlVectorPoint* neighbours, InfluenceInfo & info, qint32 x, qint32 y, std::vector<QPoint> & frontline)
+void InfluenceFrontMap::searchFrontLine(std::span<const QPoint> neighbours, InfluenceInfo & info, qint32 x, qint32 y, std::vector<QPoint> & frontline)
 {    
-    for (qint32 i = 0; i < neighbours->size(); ++i)
+    for (const QPoint & neighbour : neighbours)
     {
-        auto neighbour = neighbours->at(i);
         qint32 newX = x + neighbour.x();
         qint32 newY = y + neighbour.y();
         if (m_pMap->onMap(newX, newY))

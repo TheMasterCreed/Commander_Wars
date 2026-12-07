@@ -70,9 +70,9 @@ void Campaign::init()
 Campaign::CampaignMapInfo Campaign::getCampaignMaps()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue value = pInterpreter->doFunction(Campaign::scriptName, "getCurrentCampaignMaps", args);
-    QStringList files = value.toVariant().toStringList();
+    QStringList files = Interpreter::toStringList(value);
     QString folder = "";
     if (files.size() > 0)
     {
@@ -160,12 +160,12 @@ QStringList Campaign::getSelectableCOs(GameMap* pMap, qint32 player, quint8 coId
     if (!GameConsole::getDeveloperMode())
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(pMap),
                            player,
                            coIdx,});
         QJSValue value = pInterpreter->doFunction(Campaign::scriptName, "getSelectableCOs", args);
-        ret = value.toVariant().toStringList();
+        ret = Interpreter::toStringList(value);
     }
     return ret;
 }
@@ -173,7 +173,7 @@ QStringList Campaign::getSelectableCOs(GameMap* pMap, qint32 player, quint8 coId
 bool Campaign::getAllowArmyCustomization(GameMap* pMap)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(pMap)});
     QJSValue value = pInterpreter->doFunction(Campaign::scriptName, "getAllowArmyCustomization", args);
     if (value.isBool())
@@ -186,7 +186,7 @@ bool Campaign::getAllowArmyCustomization(GameMap* pMap)
 bool Campaign::getCampaignFinished()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue value = pInterpreter->doFunction(Campaign::scriptName, "getCampaignFinished", args);
     if (value.isBool())
     {
@@ -202,7 +202,7 @@ void Campaign::mapFinished(GameMap* pMap, bool result)
 {
     Mainapp::getInstance()->pauseRendering();
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(pMap),
                        result});
     pInterpreter->doFunction(Campaign::scriptName, "mapFinished", args);
@@ -242,7 +242,7 @@ QString Campaign::getDescription()
 bool Campaign::getAutoSelectPlayerColors(GameMap* pMap)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(pMap)});
     QJSValue value = pInterpreter->doFunction(Campaign::scriptName, "getAutoSelectPlayerColors", args);
     if (value.isBool())
@@ -255,7 +255,7 @@ bool Campaign::getAutoSelectPlayerColors(GameMap* pMap)
 bool Campaign::getUsesCampaignMap()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue value = pInterpreter->doFunction(Campaign::scriptName, "getUsesCampaignMap", args);
     if (value.isBool())
     {
@@ -267,7 +267,7 @@ bool Campaign::getUsesCampaignMap()
 void Campaign::getCampaignMapData(CampaignMapData & pCampaignMapData)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        pInterpreter->newQObject(&pCampaignMapData)});
     pInterpreter->doFunction(Campaign::scriptName, "getCampaignMapData", args);
 }
@@ -276,7 +276,7 @@ void Campaign::onCampaignMapSelected(GameMap* pMap, const QString & filePath)
 {
     Mainapp::getInstance()->pauseRendering();
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(pMap),
                        filePath});
     pInterpreter->doFunction(Campaign::scriptName, "onCampaignMapSelected", args);

@@ -1,6 +1,8 @@
 #ifndef TERRAINFINDINGSYSTEM_H
 #define TERRAINFINDINGSYSTEM_H
 
+#include <span>
+
 #include "coreengine/pathfindingsystem.h"
 
 #include "game/jsData/terrainflowdata.h"
@@ -71,7 +73,7 @@ public:
      */
     Q_INVOKABLE GameEnums::FlowDirections getDirection(QPoint cur, QPoint next, GameEnums::FlowDirections previous, bool flowDown) const;
 private:
-    void addStartFlows(const spQmlVectorPoint & circle, const qint32 size,
+    void addStartFlows(std::span<const QPoint> circle,
                        QVector<PositionFlowData> & flowList);
 private:
     QStringList m_terrainIDs;

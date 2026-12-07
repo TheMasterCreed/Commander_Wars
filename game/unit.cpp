@@ -80,6 +80,10 @@ Unit::Unit(const QString & unitID, Player* pOwner, bool aquireId, GameMap* pMap)
 
 Unit::~Unit()
 {
+    if (m_indexedOwnerBucket != MapEntityIndex::INVALID_ENTITY_BUCKET && m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onUnitRemoved(this);
+    }
     if (m_CORange.get() != nullptr)
     {
         m_CORange->removeChildren();
@@ -103,7 +107,7 @@ bool Unit::isValid()
 QString Unit::getDescription()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     // load sprite of the base terrain
     QString function = "getDescription";
@@ -131,6 +135,7 @@ Unit::ModdingFlags Unit::getModdingFlags() const
 bool Unit::setMapForExtending(GameMap * newMap)
 {
     bool success = false;
+    resetIndexedLocation();
     m_pMap = newMap;
     if (m_pOwner != nullptr)
     {
@@ -146,6 +151,37 @@ bool Unit::setMapForExtending(GameMap * newMap)
         }
     }
     return success;
+}
+
+void Unit::reassignOwner(Player* pOwner)
+{
+    m_pOwner = pOwner;
+    if (m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onUnitOwnerChanged(this);
+    }
+}
+
+std::size_t Unit::indexedOwnerBucket() const
+{
+    return m_indexedOwnerBucket;
+}
+
+std::size_t Unit::indexedUnitSlot() const
+{
+    return m_indexedUnitSlot;
+}
+
+void Unit::setIndexedLocation(std::size_t bucket, std::size_t slot)
+{
+    m_indexedOwnerBucket = bucket;
+    m_indexedUnitSlot = slot;
+}
+
+void Unit::resetIndexedLocation()
+{
+    m_indexedOwnerBucket = MapEntityIndex::INVALID_ENTITY_BUCKET;
+    m_indexedUnitSlot = MapEntityIndex::INVALID_ENTITY_SLOT;
 }
 
 void Unit::applyMod()
@@ -176,7 +212,7 @@ void Unit::postBattleActions(qreal damage, Unit* pUnit, bool gotAttacked, qint32
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "postBattleActions";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        damage,
                        JsThis::getJsThis(pUnit),
                        gotAttacked,
@@ -200,7 +236,7 @@ void Unit::setOwner(Player* pOwner)
         setUnitRank(getMaxUnitRang());
     }
     showRanges();
-    m_pOwner = pOwner;
+    reassignOwner(pOwner);
     for (auto & loadedUnit : m_TransportUnits)
     {
         loadedUnit->setOwner(pOwner);
@@ -360,7 +396,7 @@ QString Unit::getName()
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
         QString function1 = "getName";
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         QJSValue ret = pInterpreter->doFunction(m_UnitID, function1, args);
         if (ret.isString())
@@ -379,7 +415,7 @@ qint32 Unit::getUnitType()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getUnitType";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_UnitID, function1, args);
     if (ret.isNumber())
@@ -445,7 +481,7 @@ void Unit::updateSprites(bool editor)
     Interpreter* pInterpreter = Interpreter::getInstance();
     resetSprites();
     QString function1 = "loadSprites";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_UnitID, function1, args);
 
@@ -490,13 +526,19 @@ qint32 Unit::getUnitRank() const
 qint32 Unit::getMaxUnitRang()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMaxRang";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction("UNITRANKINGSYSTEM", function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetMaxRang);
+        func.isCallable())
     {
-        return ret.toNumber();
+        qint32 maxRang = 0;
+        if (pInterpreter->vanillaFastPaths().tryGetUnitRankingMaxRang(func, maxRang))
+        {
+            return maxRang;
+        }
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toNumber();
+        }
     }
     return 0;
 }
@@ -504,13 +546,14 @@ qint32 Unit::getMaxUnitRang()
 QString Unit::getUnitRangIcon()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getIcon";
-    QJSValueList args({m_UnitRank,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction("UNITRANKINGSYSTEM", function1, args);
-    if (ret.isString())
+    if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetIcon);
+        func.isCallable())
     {
-        return ret.toString();
+        QJSValue ret = pInterpreter->invokeResolved(func, m_UnitRank, GameMap::getMapJsThis(m_pMap));
+        if (ret.isString())
+        {
+            return ret.toString();
+        }
     }
     return "";
 }
@@ -518,12 +561,14 @@ QString Unit::getUnitRangIcon()
 QString Unit::getUnitRangName(qint32 rang)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getName";
-    QJSValueList args({QJSValue(rang)});
-    QJSValue ret = pInterpreter->doFunction("UNITRANKINGSYSTEM", function1, args);
-    if (ret.isString())
+    if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetName);
+        func.isCallable())
     {
-        return ret.toString();
+        QJSValue ret = pInterpreter->invokeResolved(func, rang);
+        if (ret.isString())
+        {
+            return ret.toString();
+        }
     }
     return tr("Unknown");
 }
@@ -557,10 +602,11 @@ void Unit::setUnitRank(const qint32 UnitRank, bool force)
         unloadIcon("co0");
         unloadIcon("co1");
         Interpreter* pInterpreter = Interpreter::getInstance();
-        QString function1 = "unloadIcons";
-        QJSValueList args({m_jsThis,
-                           GameMap::getMapJsThis(m_pMap)});
-        pInterpreter->doFunction("UNITRANKINGSYSTEM", function1, args);
+        if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::UnloadIcons);
+            func.isCallable())
+        {
+            pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        }
         loadIcon(getUnitRangIcon(), GameMap::getImageSize() / 2, GameMap::getImageSize() / 2);
         updateRankInfoVisibility(m_pMap->getCurrentViewPlayer());
     }
@@ -570,13 +616,14 @@ bool Unit::getWeatherImmune()
 {
     bool immune = false;
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getWeatherImmune";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isBool())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetWeatherImmune);
+        func.isCallable())
     {
-        immune = erg.toBool();
+        QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (erg.isBool())
+        {
+            immune = erg.toBool();
+        }
     }
     if (!immune)
     {
@@ -597,24 +644,14 @@ qint32 Unit::getVision(QPoint position)
             rangeModifier += pCO->getVisionrangeModifier(this, position);
         }
     }
-    rangeModifier += getCoBonus(position, "getEnemyVisionBonus", &Player::getCoBonus);
+    rangeModifier += getEnemyCoBonus(position, JsCallbackId::GetEnemyVisionBonus);
     if (!getWeatherImmune())
     {
         rangeModifier += m_pMap->getGameRules()->getCurrentWeather()->getVisionrangeModifier(this, m_pTerrain);
     }
-    qint32 mapHeigth = m_pMap->getMapHeight();
-    qint32 mapWidth = m_pMap->getMapWidth();
-    for (qint32 x = 0; x < mapWidth; x++)
+    for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(m_pOwner, BuildingBonusCallback::GetVisionBonus))
     {
-        for (qint32 y = 0; y < mapHeigth; y++)
-        {
-            Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-            if ((pBuilding != nullptr) &&
-                (pBuilding->getOwner() == m_pOwner))
-            {
-                rangeModifier += pBuilding->getVisionBonus();
-            }
-        }
+        rangeModifier += pBuilding->getVisionBonus();
     }
     Terrain* pTerrain = m_pMap->getTerrain(position.x(), position.y());
     if (pTerrain != nullptr)
@@ -631,6 +668,22 @@ qint32 Unit::getVision(QPoint position)
         points = 0;
     }
     return points;
+}
+
+qint32 Unit::getEnemyCoBonus(QPoint position, JsCallbackId id)
+{
+    qint32 bonus = 0;
+    for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
+    {
+        Player* pPlayer = m_pMap->getPlayer(i);
+        if (pPlayer != nullptr &&
+            m_pOwner->isEnemy(pPlayer) &&
+            !pPlayer->getIsDefeated())
+        {
+            bonus += pPlayer->getCoBonus(position, this, id);
+        }
+    }
+    return bonus;
 }
 
 qint32 Unit::getCoBonus(QPoint position, const QString & function, qint32(Player::*pBonusFunction)(QPoint, Unit*, const QString &))
@@ -682,7 +735,7 @@ qint32 Unit::getBonusMaxRange(QPoint position)
             rangeModifier += pCO->getFirerangeModifier(this, position);
         }
     }
-    rangeModifier += getCoBonus(position, "getEnemyFirerangeModifier", &Player::getCoBonus);
+    rangeModifier += getEnemyCoBonus(position, JsCallbackId::GetEnemyFirerangeModifier);
 
 
     if (!getWeatherImmune())
@@ -697,15 +750,33 @@ qint32 Unit::getBonusMaxRange(QPoint position)
     return rangeModifier;
 }
 
+std::pair<qint32, qint32> Unit::getAttackRangeBounds(QPoint position)
+{
+    const qint32 maxBonus = getBonusMaxRange(position);
+    qint32 minRange = m_minRange + getBonusMinRange(position);
+    if (maxBonus > 0 && minRange > maxBonus + m_maxRange)
+    {
+        minRange = maxBonus + m_maxRange;
+    }
+    else if (minRange > m_maxRange)
+    {
+        minRange = m_maxRange;
+    }
+    if (minRange < 1)
+    {
+        minRange = 1;
+    }
+    qint32 maxRange = m_maxRange + maxBonus;
+    if (maxRange < minRange)
+    {
+        maxRange = minRange;
+    }
+    return {minRange, maxRange};
+}
+
 qint32 Unit::getMaxRangeAtPosition(QPoint position)
 {
-    qint32 points = m_maxRange + getBonusMaxRange(position);
-    qint32 min = getMinRange(position);
-    if (points < min)
-    {
-        points = min;
-    }
-    return points;
+    return getAttackRangeBounds(position).second;
 }
 
 void Unit::setMaxRange(const qint32 value)
@@ -776,19 +847,18 @@ void Unit::setMinRange(const qint32 value)
 qint32 Unit::getCosts() const
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBaseCost";
-    QJSValueList args({GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_UnitID, JsCallbackId::GetBaseCost);
+        func.isCallable())
     {
-        qint32 baseCost = erg.toInt();
-        qint32 bonusCost = m_pOwner->getCostModifier(m_UnitID, baseCost, getPosition());
-        return bonusCost + baseCost;
+        QJSValue erg = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            qint32 baseCost = erg.toInt();
+            qint32 bonusCost = m_pOwner->getCostModifier(m_UnitID, baseCost, getPosition());
+            return bonusCost + baseCost;
+        }
     }
-    else
-    {
-        return -1;
-    }
+    return -1;
 }
 
 qint32 Unit::getBaseCosts() const
@@ -799,24 +869,23 @@ qint32 Unit::getBaseCosts() const
 qint32 Unit::getBaseCosts(const QString & unitId, GameMap* pMap)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBaseCost";
-    QJSValueList args({GameMap::getMapJsThis(pMap)});
-    QJSValue erg = pInterpreter->doFunction(unitId, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(unitId, JsCallbackId::GetBaseCost);
+        func.isCallable())
     {
-        return erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    else
-    {
-        return -1;
-    }
+    return -1;
 }
 
 QString Unit::getTerrainAnimationBase(Unit* pDefender)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationBase";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_pTerrain),
                        JsThis::getJsThis(pDefender),
                        GameMap::getMapJsThis(m_pMap)});
@@ -835,7 +904,7 @@ QString Unit::getTerrainAnimationForeground(Unit* pDefender)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationForeground";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_pTerrain),
                        JsThis::getJsThis(pDefender),
                        GameMap::getMapJsThis(m_pMap)});
@@ -854,7 +923,7 @@ QString Unit::getTerrainAnimationBackground(Unit* pDefender)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationBackground";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_pTerrain),
                        JsThis::getJsThis(pDefender),
                        GameMap::getMapJsThis(m_pMap)});
@@ -873,7 +942,7 @@ qreal Unit::getTerrainAnimationMoveSpeed()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationMoveSpeed";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
     if (erg.isNumber())
@@ -888,7 +957,8 @@ qreal Unit::getTerrainAnimationMoveSpeed()
 
 bool Unit::canMoveOver(qint32 x, qint32 y)
 {
-    if (MovementTableManager::getInstance()->getBaseMovementPoints(getMovementType(), m_pMap->getTerrain(x, y), m_pMap->getTerrain(x, y), this) > 0)
+    Terrain* pTerrain = m_pMap->getTerrain(x, y);
+    if (MovementTableManager::getInstance()->getBaseMovementPoints(m_movementJsObjectRef, m_MovementType, pTerrain, pTerrain, this) > 0)
     {
         return true;
     }
@@ -1076,18 +1146,19 @@ bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, q
     }
     bool ret = false;
     Interpreter* pInterpreter = Interpreter::getInstance();
-    if (pInterpreter->exists("ACTION_FIRE", "extendedCanAttackCheck"))
+    if (QJSValue func = pInterpreter->tryResolveSlot(CoreAI::ACTION_FIRE, JsCallbackId::ExtendedCanAttackCheck);
+        func.isCallable())
     {
-        QJSValueList args({m_jsThis,
-                           weaponIndex,
-                           weaponType,
-                           unitX,
-                           unitY,
-                           targetX,
-                           targetY,
-                           rangeCheck,
-                           GameMap::getMapJsThis(m_pMap)});
-        QJSValue erg = pInterpreter->doFunction("ACTION_FIRE", "extendedCanAttackCheck", args);
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    weaponIndex,
+                                                    static_cast<qint32>(weaponType),
+                                                    unitX,
+                                                    unitY,
+                                                    targetX,
+                                                    targetY,
+                                                    static_cast<qint32>(rangeCheck),
+                                                    GameMap::getMapJsThis(m_pMap));
         if (erg.isBool())
         {
             ret = erg.toBool();
@@ -1095,25 +1166,53 @@ bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, q
     }
     if (!ret)
     {
-        Interpreter* pInterpreter = Interpreter::getInstance();
-        QJSValueList args({m_jsThis,
-                           weaponIndex,
-                           unitX,
-                           unitY,
-                           targetX,
-                           targetY,
-                           rangeCheck,
-                           GameMap::getMapJsThis(m_pMap)});
-        QJSValue erg = pInterpreter->doFunction(m_UnitID, "canUseWeapon", args);
-        if (!erg.isBool() || erg.toBool())
+        bool canUse = true;
+        if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::CanUseWeapon);
+            func.isCallable())
         {
-            QPoint position(unitX, unitY);
-            ret = WeaponRangeCheck::canAttack(slot,
-                                              static_cast<WeaponRangeCheck::WeaponType>(weaponType),
-                                              GlobalUtils::getDistance(position, QPoint(targetX, targetY)),
-                                              getMinRange(position),
-                                              getMaxRange(position),
-                                              static_cast<WeaponRangeCheck::RangeCheck>(rangeCheck));
+            if (!pInterpreter->vanillaFastPaths().isVanillaUnitCanUseWeapon(func))
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func,
+                                                            getJsThis(),
+                                                            weaponIndex,
+                                                            unitX,
+                                                            unitY,
+                                                            targetX,
+                                                            targetY,
+                                                            static_cast<qint32>(rangeCheck),
+                                                            GameMap::getMapJsThis(m_pMap));
+                canUse = !erg.isBool() || erg.toBool();
+            }
+        }
+        if (canUse && slot.isUsable())
+        {
+            if (rangeCheck == GameEnums::AttackRangeCheck_None)
+            {
+                ret = true;
+            }
+            else
+            {
+                const qint32 distance = GlobalUtils::getDistance(QPoint(unitX, unitY), QPoint(targetX, targetY));
+                if (weaponType == GameEnums::WeaponType::WeaponType_Direct)
+                {
+                    ret = (distance == WeaponRangeCheck::DIRECT_RANGE);
+                }
+                else if (weaponType == GameEnums::WeaponType::WeaponType_Both && distance == WeaponRangeCheck::DIRECT_RANGE)
+                {
+                    ret = true;
+                }
+                else if (weaponType == GameEnums::WeaponType::WeaponType_Indirect ||
+                         weaponType == GameEnums::WeaponType::WeaponType_Both)
+                {
+                    const auto [minRange, maxRange] = getAttackRangeBounds(QPoint(unitX, unitY));
+                    ret = WeaponRangeCheck::canAttack(slot,
+                                                      static_cast<WeaponRangeCheck::WeaponType>(weaponType),
+                                                      distance,
+                                                      minRange,
+                                                      maxRange,
+                                                      static_cast<WeaponRangeCheck::RangeCheck>(rangeCheck));
+                }
+            }
         }
     }
     return ret;
@@ -1128,12 +1227,18 @@ bool Unit::hasDirectWeapon()
 GameEnums::WeaponType Unit::getTypeOfWeapon1()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, "getTypeOfWeapon1", args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetTypeOfWeapon1);
+        func.isCallable())
     {
-        return static_cast<GameEnums::WeaponType>(erg.toInt());
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitGetTypeOfWeapon1(func))
+        {
+            return GameEnums::WeaponType::WeaponType_Both;
+        }
+        QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return static_cast<GameEnums::WeaponType>(erg.toInt());
+        }
     }
     return GameEnums::WeaponType::WeaponType_Both;
 }
@@ -1141,12 +1246,18 @@ GameEnums::WeaponType Unit::getTypeOfWeapon1()
 GameEnums::WeaponType Unit::getTypeOfWeapon2()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, "getTypeOfWeapon2", args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetTypeOfWeapon2);
+        func.isCallable())
     {
-        return static_cast<GameEnums::WeaponType>(erg.toInt());
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitGetTypeOfWeapon2(func))
+        {
+            return GameEnums::WeaponType::WeaponType_Both;
+        }
+        QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return static_cast<GameEnums::WeaponType>(erg.toInt());
+        }
     }
     return GameEnums::WeaponType::WeaponType_Both;
 }
@@ -1154,14 +1265,36 @@ GameEnums::WeaponType Unit::getTypeOfWeapon2()
 bool Unit::canAttackStealthedUnit(Unit* pDefender)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "canAttackStealthedUnit";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pDefender),
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isBool())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::CanAttackStealthedUnit);
+        func.isCallable())
     {
-        return erg.toBool();
+        if (pDefender != nullptr && pInterpreter->vanillaFastPaths().isVanillaUnitCanAttackStealthedUnit(func))
+        {
+            if (getBaseMaxRange() == 1 || hasDirectWeapon())
+            {
+                auto toGround = [](qint32 unitType) -> qint32
+                {
+                    return (unitType == GameEnums::UnitType_Hovercraft || unitType == GameEnums::UnitType_Ground)
+                               ? static_cast<qint32>(GameEnums::UnitType_Ground)
+                               : unitType;
+                };
+                const qint32 attackerType = toGround(getUnitType());
+                const qint32 defenderType = toGround(pDefender->getUnitType());
+                if (attackerType == defenderType || defenderType != static_cast<qint32>(GameEnums::UnitType_Naval))
+                {
+                    return true;
+                }
+            }
+            return pDefender->getCloaked() && !pDefender->getHidden();
+        }
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pDefender),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isBool())
+        {
+            return erg.toBool();
+        }
     }
     return false;
 }
@@ -1174,13 +1307,14 @@ Terrain* Unit::getTerrain()
 bool Unit::canMoveAndFire(QPoint position)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "canMoveAndFire";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isBool() && erg.toBool())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::CanMoveAndFire);
+        func.isCallable())
     {
-        return true;
+        QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (erg.isBool() && erg.toBool())
+        {
+            return true;
+        }
     }
     for (qint32 i = 0; i < m_pOwner->getMaxCoCount(); ++i)
     {
@@ -1324,11 +1458,16 @@ qint32 Unit::getLoadedUnitCount() const
 QStringList  Unit::getTransportUnits()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getTransportUnits";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    QStringList transportUnits = erg.toVariant().toStringList();
+    QStringList transportUnits;
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetTransportUnits);
+        func.isCallable())
+    {
+        if (!pInterpreter->vanillaFastPaths().tryGetUnitTransportList(func, m_jsObjectRef, m_UnitID, transportUnits))
+        {
+            QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            transportUnits = Interpreter::toStringList(erg);
+        }
+    }
     QStringList extraTransportUnits;
     if (m_pOwner != nullptr)
     {
@@ -1380,7 +1519,7 @@ void Unit::postAction(GameAction * pAction)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "postAction";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pAction),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_UnitID, function1, args);
@@ -1453,18 +1592,9 @@ qint32 Unit::getBonusOffensive(GameAction* pAction, QPoint position, Unit* pDefe
     }
 
 
-    qint32 mapHeigth = m_pMap->getMapHeight();
-    qint32 mapWidth = m_pMap->getMapWidth();
-    for (qint32 x = 0; x < mapWidth; x++)
+    for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(m_pOwner, BuildingBonusCallback::GetOffensiveBonus))
     {
-        for (qint32 y = 0; y < mapHeigth; y++)
-        {
-            Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-            if ((pBuilding != nullptr) && pBuilding->getOwner() == m_pOwner)
-            {
-                bonus += pBuilding->getOffensiveBonus();
-            }
-        }
+        bonus += pBuilding->getOffensiveBonus();
     }
     if (!getWeatherImmune())
     {
@@ -1472,13 +1602,22 @@ qint32 Unit::getBonusOffensive(GameAction* pAction, QPoint position, Unit* pDefe
     }
     if (m_pMap->getGameRules()->getRankingSystem())
     {
-        QString function1 = "getOffensiveBonus";
-        QJSValueList args({m_jsThis,
-                            GameMap::getMapJsThis(m_pMap)});
-        QJSValue erg = pInterpreter->doFunction("UNITRANKINGSYSTEM", function1, args);
-        if (erg.isNumber())
+        if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetOffensiveBonus);
+            func.isCallable())
         {
-            bonus += erg.toNumber();
+            qint32 rankBonus = 0;
+            if (pInterpreter->vanillaFastPaths().tryGetUnitRankingOffensiveBonus(func, m_UnitRank, rankBonus))
+            {
+                bonus += rankBonus;
+            }
+            else
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    bonus += erg.toNumber();
+                }
+            }
         }
     }
     return bonus;
@@ -1487,29 +1626,38 @@ qint32 Unit::getBonusOffensive(GameAction* pAction, QPoint position, Unit* pDefe
 qint32 Unit::getUnitBonusOffensive(GameAction* pAction, QPoint position, Unit* pDefender, QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBonusOffensive";
-    QJSValueList args({m_jsThis,
-                       position.x(),
-                       position.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetBonusOffensive);
+        func.isCallable())
     {
-        return erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    position.x(),
+                                                    position.y(),
+                                                    JsThis::getJsThis(pDefender),
+                                                    defPosition.x(),
+                                                    defPosition.y(),
+                                                    isDefender,
+                                                    JsThis::getJsThis(pAction),
+                                                    static_cast<qint32>(luckMode),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Unit::getTerrainDefense(qint32 x, qint32 y)
+{
+    if (!useTerrainDefense())
+    {
+        return 0;
+    }
+    return getTerrainDefenseUnchecked(x, y);
+}
+
+qint32 Unit::getTerrainDefenseUnchecked(qint32 x, qint32 y)
 {
     if (x < 0)
     {
@@ -1520,9 +1668,9 @@ qint32 Unit::getTerrainDefense(qint32 x, qint32 y)
         y = Unit::getY();
     }
 
-    if (useTerrainDefense() && m_pTerrain != nullptr)
+    if (m_pTerrain != nullptr)
     {
-        return m_pMap->getTerrain(x, y)->getDefense(this);
+        return m_pMap->getTerrain(x, y)->getDefenseUnchecked(this);
     }
     return 0;
 }
@@ -1572,20 +1720,23 @@ bool Unit::canCounterAttack(GameAction* pAction, QPoint position, Unit* pDefende
     if (!canCounter)
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
-        QString function1 = "canCounterOnRangeAttacks";
-        QJSValueList args({m_jsThis,
-                           position.x(),
-                           position.y(),
-                           JsThis::getJsThis(pDefender),
-                           defPosition.x(),
-                           defPosition.y(),
-                           JsThis::getJsThis(pAction),
-                           luckMode,
-                           GameMap::getMapJsThis(m_pMap)});
-        QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-        if (erg.isBool())
+        if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::CanCounterOnRangeAttacks);
+            func.isCallable())
         {
-            canCounter = erg.toBool();
+            QJSValue erg = pInterpreter->invokeResolved(func,
+                                                        getJsThis(),
+                                                        position.x(),
+                                                        position.y(),
+                                                        JsThis::getJsThis(pDefender),
+                                                        defPosition.x(),
+                                                        defPosition.y(),
+                                                        JsThis::getJsThis(pAction),
+                                                        static_cast<qint32>(luckMode),
+                                                        GameMap::getMapJsThis(m_pMap));
+            if (erg.isBool())
+            {
+                canCounter = erg.toBool();
+            }
         }
     }
     CO* pCO = m_pOwner->getCO(0);
@@ -1651,26 +1802,26 @@ bool Unit::canCounterAttack(GameAction* pAction, QPoint position, Unit* pDefende
 qint32 Unit::getUnitBonusDefensive(GameAction* pAction, QPoint position, Unit* pAttacker, QPoint atkPosition, bool isAttacker, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBonusDefensive";
-    QJSValueList args({m_jsThis,
-                       position.x(),
-                       position.y(),
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       isAttacker,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetBonusDefensive);
+        func.isCallable())
     {
-        return erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    position.x(),
+                                                    position.y(),
+                                                    JsThis::getJsThis(pAttacker),
+                                                    atkPosition.x(),
+                                                    atkPosition.y(),
+                                                    isAttacker,
+                                                    JsThis::getJsThis(pAction),
+                                                    static_cast<qint32>(luckMode),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAttacker, QPoint atkPosition, bool isAttacker, GameEnums::LuckDamageMode luckMode)
@@ -1709,18 +1860,9 @@ qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAtta
             }
         }
     }
-    qint32 mapHeigth = m_pMap->getMapHeight();
-    qint32 mapWidth = m_pMap->getMapWidth();
-    for (qint32 x = 0; x < mapWidth; x++)
+    for (Building* pBuilding : m_pMap->getEntityIndex().ownedBuildingsWithCallback(m_pOwner, BuildingBonusCallback::GetDefensiveBonus))
     {
-        for (qint32 y = 0; y < mapHeigth; y++)
-        {
-            Building* pBuilding = m_pMap->getTerrain(x, y)->getBuilding();
-            if ((pBuilding != nullptr) && pBuilding->getOwner() == m_pOwner)
-            {
-                bonus += pBuilding->getDefensiveBonus();
-            }
-        }
+        bonus += pBuilding->getDefensiveBonus();
     }
     if (useTerrainDefense())
     {
@@ -1729,7 +1871,7 @@ qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAtta
         {
             hpReductionMalus = static_cast<qreal>(getHpRounded()) / MAX_UNIT_HP;
         }
-        bonus += getTerrainDefense(position.x(), position.y()) * m_pMap->getGameRules()->getTerrainDefense() * hpReductionMalus;
+        bonus += getTerrainDefenseUnchecked(position.x(), position.y()) * m_pMap->getGameRules()->getTerrainDefense() * hpReductionMalus;
     }
     if (m_pTerrain != nullptr)
     {
@@ -1749,13 +1891,22 @@ qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAtta
     }
     if (m_pMap->getGameRules()->getRankingSystem())
     {
-        QString function1 = "getDefensiveBonus";
-        QJSValueList args({m_jsThis,
-                           GameMap::getMapJsThis(m_pMap)});
-        QJSValue erg = pInterpreter->doFunction("UNITRANKINGSYSTEM", function1, args);
-        if (erg.isNumber())
+        if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::GetDefensiveBonus);
+            func.isCallable())
         {
-            bonus += erg.toNumber();
+            qint32 rankBonus = 0;
+            if (pInterpreter->vanillaFastPaths().tryGetUnitRankingDefensiveBonus(func, m_UnitRank, rankBonus))
+            {
+                bonus += rankBonus;
+            }
+            else
+            {
+                QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+                if (erg.isNumber())
+                {
+                    bonus += erg.toNumber();
+                }
+            }
         }
     }
     return bonus;
@@ -1764,13 +1915,18 @@ qint32 Unit::getBonusDefensive(GameAction* pAction, QPoint position, Unit* pAtta
 bool Unit::useTerrainDefense()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "useTerrainDefense";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isBool() && erg.toBool())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::UseTerrainDefense);
+        func.isCallable())
     {
-        return true;
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitUseTerrainDefense(func))
+        {
+            return true;
+        }
+        QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (erg.isBool() && erg.toBool())
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -1778,13 +1934,18 @@ bool Unit::useTerrainDefense()
 bool Unit::useTerrainHide()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "useTerrainHide";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isBool() && erg.toBool())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::UseTerrainHide);
+        func.isCallable())
     {
-        return true;
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitUseTerrainHide(func))
+        {
+            return true;
+        }
+        QJSValue erg = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (erg.isBool() && erg.toBool())
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -1983,7 +2144,7 @@ void Unit::endOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "endOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_UnitID, function1, args);
     for (qint32 i = 0; i < m_TransportUnits.size(); i++)
@@ -2074,7 +2235,7 @@ void Unit::startOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "startOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_UnitID, function1, args);
     for (qint32 i = 0; i < m_TransportUnits.size(); i++)
@@ -2195,7 +2356,7 @@ qint32 Unit::getBaseMovementCosts(qint32 x, qint32 y, qint32 curX, qint32 curY, 
     {
         pCurTerrain = m_pMap->getTerrain(x, y);
     }
-    return MovementTableManager::getInstance()->getBaseMovementPoints(m_MovementType, m_pMap->getTerrain(x, y), pCurTerrain, this, trapChecking);
+    return MovementTableManager::getInstance()->getBaseMovementPoints(m_movementJsObjectRef, m_MovementType, m_pMap->getTerrain(x, y), pCurTerrain, this, trapChecking);
 }
 
 qint32 Unit::getMovementCosts(qint32 x, qint32 y, qint32 curX, qint32 curY, bool trapChecking)
@@ -2241,7 +2402,7 @@ qint32 Unit::getMovementCosts(qint32 x, qint32 y, qint32 curX, qint32 curY, bool
 void Unit::initUnit()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QString function1 = "init";
     pInterpreter->doFunction(m_UnitID, function1, args);
@@ -2252,6 +2413,7 @@ void Unit::initUnit()
     if (erg.isString())
     {
         m_MovementType = erg.toString();
+        m_movementJsObjectRef.reset();
     }
     setFuel(m_fuel);
     setAmmo1(m_ammo1);
@@ -2582,10 +2744,11 @@ void Unit::updateIcons(Player* pPlayer)
     unloadIcon("transport");
     unloadIcon("transport+hidden");
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "unloadIcons";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    pInterpreter->doFunction("UNITRANKINGSYSTEM", function1, args);
+    if (QJSValue func = pInterpreter->tryResolveSlot(QStringLiteral("UNITRANKINGSYSTEM"), JsCallbackId::UnloadIcons);
+        func.isCallable())
+    {
+        pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+    }
     if (!getHpHidden(pPlayer))
     {
         if ((hpValue < Unit::MAX_UNIT_HP) && (hpValue > 0))
@@ -2659,7 +2822,7 @@ qint32 Unit::getLoadingPlace()
     qint32 bonus = m_pOwner->getCoBonus(getPosition(), this, "getBonusLoadingPlace");
 
     QString function1 = "getLoadingPlace";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_UnitID, function1, args);
     if (ret.isNumber())
@@ -2680,18 +2843,19 @@ const QString Unit::getUnitID()
 QString Unit::getUnitDamageID()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getUnitDamageID";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (ret.isString())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetUnitDamageID);
+        func.isCallable())
     {
-        QString retStr = ret.toString();
-        if (retStr.isEmpty())
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isString())
         {
-            return m_UnitID;
+            QString retStr = ret.toString();
+            if (retStr.isEmpty())
+            {
+                return m_UnitID;
+            }
+            return retStr;
         }
-        return retStr;
     }
     return m_UnitID;
 }
@@ -2699,14 +2863,21 @@ QString Unit::getUnitDamageID()
 qreal Unit::getUnitDamage(const QString & weaponID)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getUnitDamage";
-    QJSValueList args({weaponID,
-                      m_jsThis,
-                      GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetUnitDamage);
+        func.isCallable())
     {
-        return ret.toNumber();
+        if (pInterpreter->vanillaFastPaths().isVanillaUnitGetUnitDamage(func))
+        {
+            return -1.0;
+        }
+        QJSValue ret = pInterpreter->invokeResolved(func,
+                                                    pInterpreter->internString(weaponID),
+                                                    getJsThis(),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toNumber();
+        }
     }
     return -1.0;
 }
@@ -2785,19 +2956,22 @@ bool Unit::getFirstStrike(QPoint position, Unit* pAttacker, bool isDefender, QPo
     }
 
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getFirstStrike";
-    QJSValueList args({m_jsThis,
-                       position.x(),
-                       position.y(),
-                       JsThis::getJsThis(pAttacker),
-                       isDefender,
-                       GameMap::getMapJsThis(m_pMap),
-                       attackerPosition.x(),
-                       attackerPosition.y()});
-    QJSValue erg = pInterpreter->doFunction(m_UnitID, function1, args);
-    if (erg.isBool() && erg.toBool() == true)
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetFirstStrike);
+        func.isCallable())
     {
-        return true;
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    position.x(),
+                                                    position.y(),
+                                                    JsThis::getJsThis(pAttacker),
+                                                    isDefender,
+                                                    GameMap::getMapJsThis(m_pMap),
+                                                    attackerPosition.x(),
+                                                    attackerPosition.y());
+        if (erg.isBool() && erg.toBool() == true)
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -2812,7 +2986,7 @@ qint32 Unit::getBonusMovementpoints(QPoint position)
         Player* pPlayer = m_pMap->getPlayer(i);
         if (pPlayer != m_pOwner)
         {
-            movementModifier += pPlayer->getCoBonus(position, this, "getOtherMovementpointModifier");
+            movementModifier += pPlayer->getCoBonus(position, this, JsCallbackId::GetOtherMovementpointModifier);
         }
     }
     return movementModifier;
@@ -2835,18 +3009,22 @@ qint32 Unit::getMovementpoints(QPoint position)
 QStringList Unit::getBaseActionList()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getActions";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_UnitID, function1, args);
     QStringList actionList;
-    if (ret.isString())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_UnitID, JsCallbackId::GetActions);
+        func.isCallable())
     {
-        actionList = ret.toString().split(",");
-    }
-    else
-    {
-        actionList = ret.toVariant().toStringList();
+        if (!pInterpreter->vanillaFastPaths().tryGetUnitActionList(func, m_jsObjectRef, m_UnitID, actionList))
+        {
+            QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            if (ret.isString())
+            {
+                actionList = ret.toString().split(",");
+            }
+            else
+            {
+                actionList = Interpreter::toStringList(ret);
+            }
+        }
     }
     return actionList;
 }
@@ -3014,17 +3192,19 @@ QVector<QVector3D> Unit::getVisionFields(QPoint position)
     spQmlVectorPoint pCircle;
     qint32 visionRange = getVision(position);
     Terrain* pTerrain = m_pMap->getTerrain(position.x(), position.y());
+    std::span<const QPoint> circleSpan;
     if (visionBlock)
     {
         pCircle = m_pMap->getSpVisionCircle(position.x(), position.y(), 0, visionRange,  getVisionHigh() + pTerrain->getTotalVisionHigh());
+        const auto& vec = pCircle->getVector();
+        circleSpan = std::span<const QPoint>(vec.data(), static_cast<std::size_t>(vec.size()));
     }
     else
     {
-        pCircle = GlobalUtils::getSpCircle(0, visionRange);
+        circleSpan = GlobalUtils::getCircleOffsets(0, visionRange);
     }
-    for (qint32 i2 = 0; i2 < pCircle->size(); i2++)
+    for (const QPoint& circleField : circleSpan)
     {
-        QPoint circleField = pCircle->at(i2);
         QPoint field = circleField + QPoint(position.x(), position.y());
         if (m_pMap->onMap(field.x(), field.y()))
         {
@@ -3070,7 +3250,7 @@ void Unit::removeUnit(bool killed)
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
         QString function1 = "onDeath";
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         pInterpreter->doFunction(m_UnitID, function1, args);
         m_pOwner->onUnitDeath(this);
@@ -3114,7 +3294,7 @@ GameAnimation* Unit::killUnit()
     QString function1 = "createExplosionAnimation";
     QJSValueList args({Unit::getX(),
                        Unit::getY(),
-                       m_jsThis,
+                       getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_UnitID, function1, args);
     if (ret.isQObject())
@@ -3158,7 +3338,7 @@ void Unit::increaseCapturePoints(QPoint position)
 qint32 Unit::getCaptureRate(QPoint position)
 {
     qint32 modifier = 0;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        position.x(),
                        position.y(),
                        GameMap::getMapJsThis(m_pMap)});
@@ -3515,6 +3695,7 @@ void Unit::updateIconTweens()
 void Unit::setMovementType(const QString & movementType)
 {
     m_MovementType = movementType;
+    m_movementJsObjectRef.reset();
 }
 
 QVector<QPoint> Unit::getMultiTurnPath() const
@@ -3698,10 +3879,8 @@ bool Unit::isStealthed(Player* pPlayer, bool ignoreOutOfVisionRange, qint32 test
         if (isStatusStealthed() ||
             hasTerrainHide(pPlayer))
         {
-            spQmlVectorPoint pPoints = GlobalUtils::getSpCircle(1, 1);
-            for (qint32 i = 0; i < pPoints->size(); i++)
+            for (const QPoint& point : GlobalUtils::getCircleOffsets(1, 1))
             {
-                QPoint point = pPoints->at(i);
                 if (m_pMap->onMap(point.x() + x, point.y() + y))
                 {
                     Unit* pVisionUnit = m_pMap->getTerrain(x + point.x(), y + point.y())->getUnit();
@@ -3915,6 +4094,8 @@ void Unit::deserializer(QDataStream& pStream, bool fast)
         pStream >> id;
         m_UnitID = id;
     }
+    m_jsObjectRef.reset();
+    m_movementJsObjectRef.reset();
     qint32 bufAmmo1 = 0;
     qint32 bufAmmo2 = 0;
     qint32 bufFuel = 0;
@@ -3958,7 +4139,7 @@ void Unit::deserializer(QDataStream& pStream, bool fast)
     }
     quint32 playerID = 0;
     pStream >> playerID;
-    m_pOwner = m_pMap->getPlayer(playerID);
+    reassignOwner(m_pMap->getPlayer(playerID));
     if (!fast)
     {
         initUnit();
@@ -4171,6 +4352,7 @@ void Unit::deserializer(QDataStream& pStream, bool fast)
             if (version > 21)
             {
                 pStream >> m_MovementType;
+                m_movementJsObjectRef.reset();
             }
         }
         else
@@ -4386,6 +4568,8 @@ void Unit::transformUnit(const QString & unitID)
     qint32 ammo1 = m_ammo1;
     qint32 ammo2 = m_ammo2;
     m_UnitID = unitID;
+    m_jsObjectRef.reset();
+    m_movementJsObjectRef.reset();
     initUnit();
     setFuel(fuel);
     setAmmo1(ammo1);

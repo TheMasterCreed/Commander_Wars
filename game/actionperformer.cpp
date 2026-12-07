@@ -5,6 +5,7 @@
 #include "ai/trainingdatagenerator.h"
 
 #include "coreengine/mainapp.h"
+#include "coreengine/interpreter.h"
 
 #include "menue/gamemenue.h"
 
@@ -381,6 +382,7 @@ void ActionPerformer::finishActionPerformed()
         }
         m_pMap->getCurrentPlayer()->postAction(m_pCurrentAction.get());
         m_pMap->getGameScript()->actionDone(m_pCurrentAction);
+        Interpreter::invalidateScriptEpoch();
     }
     skipAnimations(true);
     if (m_pMenu != nullptr)

@@ -39,13 +39,22 @@ void GameAnimationWalk::start()
         }
         m_previousAnimation.reset();
         doPreAnimationCall();
-        AudioManager* pAudioThread = Mainapp::getInstance()->getAudioManager();
-        auto speed = Settings::getInstance()->getWalkAnimationSpeed();
-        if (speed > 0)
+        const bool noUi = Mainapp::getInstance()->getNoUi();
+        if (noUi && !m_finishQueued)
         {
-            for (auto & data : m_SoundData)
+            m_finishQueued = true;
+            emitFinished();
+        }
+        if (!noUi)
+        {
+            AudioManager* pAudioThread = Mainapp::getInstance()->getAudioManager();
+            auto speed = Settings::getInstance()->getWalkAnimationSpeed();
+            if (speed > 0)
             {
-                pAudioThread->playSound(data.soundFile, data.loops, data.delayMs / speed, data.volume);
+                for (auto & data : m_SoundData)
+                {
+                    pAudioThread->playSound(data.soundFile, data.loops, data.delayMs / speed, data.volume);
+                }
             }
         }
     }
@@ -55,7 +64,10 @@ bool GameAnimationWalk::onFinished(bool skipping)
 {    
     
     Player* pPlayer = m_pMap->getCurrentViewPlayer();
-    Mainapp::getInstance()->getAudioManager()->stopAllSounds();
+    if (!Mainapp::getInstance()->getNoUi())
+    {
+        Mainapp::getInstance()->getAudioManager()->stopAllSounds();
+    }
     if (!m_pUnit->isStealthed(pPlayer))
     {
         m_pUnit->setUnitVisible(true, pPlayer);
@@ -113,6 +125,10 @@ void GameAnimationWalk::loadSprite(const QString spriteID, bool addPlayerColor, 
 
 void GameAnimationWalk::loadSpriteV2(const QString spriteID, GameEnums::Recoloring mode, float scaling)
 {
+    if (Mainapp::getInstance()->getNoUi())
+    {
+        return;
+    }
     UnitSpriteManager* pUnitSpriteManager = UnitSpriteManager::getInstance();
     oxygine::ResAnim* pAnim = pUnitSpriteManager->getResAnim(spriteID);
     if (pAnim != nullptr)

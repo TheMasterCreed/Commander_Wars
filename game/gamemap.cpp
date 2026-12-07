@@ -398,21 +398,62 @@ bool GameMap::isPlayersUnitInArea(const QRect area, const QVector<qint32> player
 GameMap::~GameMap()
 {
     CONSOLE_PRINT("deleting map.", GameConsole::eDEBUG);
+    Interpreter::unbindMap(this);
+    m_entityIndex.clear();
     // clean up session
-    for (qint32 y = 0; y < m_fields.size(); ++y)
+    for (auto & pRow : m_rowSprites)
     {
-        m_rowSprites[y]->detachAndRemove();
-        for (qint32 x = 0; x < m_fields[y].size(); ++x)
+        pRow->detachAndRemove();
+    }
+    for (auto & pTerrain : m_fields)
+    {
+        if (pTerrain.get() != nullptr)
         {
-            if (m_fields[y][x].get() != nullptr)
-            {
-                m_fields[y][x]->detachAndRemove();
-            }
+            pTerrain->detachAndRemove();
         }
-        m_fields[y].clear();
     }
     m_rowSprites.clear();
     m_fields.clear();
+    m_flatFields.clear();
+    m_width = 0;
+    m_height = 0;
+}
+
+MapEntityIndex& GameMap::getEntityIndex()
+{
+    return m_entityIndex;
+}
+
+const MapEntityIndex& GameMap::getEntityIndex() const
+{
+    return m_entityIndex;
+}
+
+std::span<Terrain* const> GameMap::flatFields() const
+{
+    return m_flatFields;
+}
+
+void GameMap::allocateFields(qint32 width, qint32 height)
+{
+    m_width = width > 0 ? width : 0;
+    m_height = height > 0 ? height : 0;
+    const std::size_t total = static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height);
+    m_fields.assign(total, spTerrain());
+    m_flatFields.assign(total, nullptr);
+    m_entityIndex.setMapWidth(m_width);
+}
+
+void GameMap::setField(qint32 x, qint32 y, const spTerrain& pTerrain)
+{
+    const std::size_t idx = fieldIndex(x, y);
+    m_fields[idx] = pTerrain;
+    m_flatFields[idx] = pTerrain.get();
+}
+
+std::size_t GameMap::fieldIndex(qint32 x, qint32 y) const
+{
+    return static_cast<std::size_t>(y) * static_cast<std::size_t>(m_width) + static_cast<std::size_t>(x);
 }
 
 QStringList GameMap::getAllUnitIDs()
@@ -424,35 +465,11 @@ spTerrain GameMap::getSpTerrain(qint32 x, qint32 y)
 {
     if (onMap(x, y))
     {
-        return m_fields[y][x];
+        return m_fields[fieldIndex(x, y)];
     }
     else
     {
         return spTerrain();
-    }
-}
-
-Terrain* GameMap::getTerrain(qint32 x, qint32 y) const
-{
-    if (onMap(x, y))
-    {
-        return m_fields[y][x].get();
-    }
-    else
-    {
-        return nullptr;
-    }
-}
-
-Terrain* GameMap::getTerrain(QPoint pos) const
-{
-    if (onMap(pos.x(), pos.y()))
-    {
-        return m_fields[pos.y()][pos.x()].get();
-    }
-    else
-    {
-        return nullptr;
     }
 }
 
@@ -592,17 +609,13 @@ void GameMap::setCurrentPlayer(qint32 player)
 void GameMap::onWeatherChanged(Weather* pWeather)
 {
     CONSOLE_PRINT("GameMap::onWeatherChanged()", GameConsole::eDEBUG);
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    for (Terrain* pTerrain : m_flatFields)
     {
-        for (qint32 x = 0; x < width; x++)
+        pTerrain->onWeatherChanged(pWeather);
+        Building* pBuilding = pTerrain->getBuilding();
+        if (pBuilding != nullptr)
         {
-            m_fields[y][x]->onWeatherChanged(pWeather);
-            if (m_fields[y][x]->getBuilding() != nullptr)
-            {
-                m_fields[y][x]->getBuilding()->onWeatherChanged(pWeather);
-            }
+            pBuilding->onWeatherChanged(pWeather);
         }
     }
 }
@@ -687,27 +700,28 @@ void GameMap::updateSpritesOfTiles(const QVector<QPoint> & points, bool editor, 
 
 void GameMap::updateTileSprites(qint32 x, qint32 y, QVector<QPoint> & flowPoints, bool editor, bool applyRulesPalette)
 {
-    if (m_fields[y][x]->getTileHasFlowDirection() &&
-        !m_fields[y][x]->getFixedSprite())
+    Terrain* pTerrain = getTerrain(x, y);
+    if (pTerrain->getTileHasFlowDirection() &&
+        !pTerrain->getFixedSprite())
     {
         flowPoints.append(QPoint(x, y));
     }
-    if (!m_fields[y][x]->getHasFlowDirection() ||
-        m_fields[y][x]->getFixedSprite())
+    if (!pTerrain->getHasFlowDirection() ||
+        pTerrain->getFixedSprite())
     {
         if (applyRulesPalette)
         {
-            m_fields[y][x]->setTerrainPaletteGroup(m_gameRules->getMapPalette());
+            pTerrain->setTerrainPaletteGroup(m_gameRules->getMapPalette());
         }
-        m_fields[y][x]->loadSprites();
+        pTerrain->loadSprites();
     }
-    if (m_fields[y][x]->getUnit() != nullptr)
+    if (pTerrain->getUnit() != nullptr)
     {
-        m_fields[y][x]->getUnit()->updateSprites(editor);
+        pTerrain->getUnit()->updateSprites(editor);
     }
-    if (m_fields[y][x]->getBuilding() != nullptr)
+    if (pTerrain->getBuilding() != nullptr)
     {
-        m_fields[y][x]->getBuilding()->updateBuildingSprites(false);
+        pTerrain->getBuilding()->updateBuildingSprites(false);
     }
 }
 
@@ -716,7 +730,7 @@ void GameMap::updateFlowTiles(QVector<QPoint> & flowPoints, bool applyRulesPalet
     while (flowPoints.size() > 0)
     {
         QPoint pos = flowPoints[0];
-        Terrain* pTerrain = m_fields[pos.y()][pos.x()].get();
+        Terrain* pTerrain = getTerrain(pos.x(), pos.y());
         bool done = false;
         while (!done)
         {
@@ -776,7 +790,7 @@ void GameMap::syncTerrainAnimations(bool showLoadingScreen)
         }
         for (qint32 x = 0; x < width; x++)
         {
-            spTerrain pTerrain = m_fields[y][x];
+            spTerrain pTerrain = m_fields[fieldIndex(x, y)];
             pTerrain->syncAnimation(timeMs);
             pTerrain->detach();
             m_rowSprites[y]->addChild(pTerrain);
@@ -787,42 +801,42 @@ void GameMap::syncTerrainAnimations(bool showLoadingScreen)
 void GameMap::syncUnitsAndBuildingAnimations()
 {
     CONSOLE_PRINT("Synchronizing units and building animations", GameConsole::eDEBUG);
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
     auto timeMs = oxygine::Stage::getStage()->getClock()->getTime();
-    for (qint32 y = 0; y < heigth; y++)
+    for (Terrain* pTerrain : m_flatFields)
     {
-        for (qint32 x = 0; x < width; x++)
+        auto * pBuilding = pTerrain->getBuilding();
+        if (pBuilding != nullptr)
         {
-            auto * pBuilding = m_fields[y][x]->getBuilding();
-            if (pBuilding != nullptr)
-            {
-                pBuilding->syncAnimation(timeMs);
-            }
-            auto * pUnit = m_fields[y][x]->getUnit();
-            if (pUnit != nullptr)
-            {
-                pUnit->syncAnimation(timeMs);
-            }
+            pBuilding->syncAnimation(timeMs);
+        }
+        auto * pUnit = pTerrain->getUnit();
+        if (pUnit != nullptr)
+        {
+            pUnit->syncAnimation(timeMs);
         }
     }
 }
 
 void GameMap::killDeadUnits()
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    std::vector<Terrain*> deadTerrains;
+    for (const auto & bucket : m_entityIndex.allUnitBuckets())
     {
-        for (qint32 x = 0; x < width; x++)
+        for (Unit* pUnit : bucket.units)
         {
-            Unit* pUnit = m_fields[y][x]->getUnit();
-            if (pUnit != nullptr &&
-                pUnit->getHp() <= 0)
+            if (pUnit != nullptr && pUnit->getHp() <= 0)
             {
-                m_fields[y][x]->setUnit(spUnit());
+                Terrain* pTerrain = pUnit->getTerrain();
+                if (pTerrain != nullptr)
+                {
+                    deadTerrains.push_back(pTerrain);
+                }
             }
         }
+    }
+    for (Terrain* pTerrain : deadTerrains)
+    {
+        pTerrain->setUnit(spUnit());
     }
 }
 
@@ -874,6 +888,11 @@ void GameMap::setImagesize(const qint32 imagesize)
 void GameMap::removePlayer(qint32 index)
 {
     m_players.removeAt(index);
+    for (qint32 i = 0; i < m_players.size(); ++i)
+    {
+        m_players[i]->updatePlayerID();
+    }
+    m_entityIndex.rebuildFromMap(*this);
 }
 
 Unit* GameMap::spawnUnit(qint32 x, qint32 y, const QString unitID, Player* owner, qint32 range, bool ignoreMovement)
@@ -915,10 +934,10 @@ Unit* GameMap::spawnUnit(qint32 x, qint32 y, const QString unitID, Player* owner
         QString movementType = pUnit->getMovementType();
         if (onMap(x, y))
         {
-            spTerrain pTerrain = getSpTerrain(x, y);
-            if (pTerrain.get() != nullptr &&
+            Terrain* pTerrain = getTerrain(x, y);
+            if (pTerrain != nullptr &&
                 (pTerrain->getUnit() == nullptr) &&
-                (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain.get(), pTerrain.get(), pUnit.get()) > 0))
+                (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain, pTerrain, pUnit.get()) > 0))
             {
                 pTerrain->setUnit(pUnit);
                 return pUnit.get();
@@ -940,10 +959,10 @@ Unit* GameMap::spawnUnit(qint32 x, qint32 y, const QString unitID, Player* owner
                 y2 += 1;
                 if (onMap(x + x2, y + y2))
                 {
-                    spTerrain pTerrain = getSpTerrain(x + x2 - currentRadius, y + y2);
-                    if (pTerrain.get() != nullptr &&
+                    Terrain* pTerrain = getTerrain(x + x2 - currentRadius, y + y2);
+                    if (pTerrain != nullptr &&
                         (pTerrain->getUnit() == nullptr) &&
-                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain.get(), pTerrain.get(), pUnit.get()) > 0))
+                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain, pTerrain, pUnit.get()) > 0))
                     {
                         pTerrain->setUnit(pUnit);
                         return pUnit.get();
@@ -956,10 +975,10 @@ Unit* GameMap::spawnUnit(qint32 x, qint32 y, const QString unitID, Player* owner
                 y2 -= 1;
                 if (onMap(x + x2, y + y2))
                 {
-                    spTerrain pTerrain = getSpTerrain(x + x2, y + y2);
-                    if ((pTerrain.get() != nullptr &&
+                    Terrain* pTerrain = getTerrain(x + x2, y + y2);
+                    if ((pTerrain != nullptr &&
                          pTerrain->getUnit() == nullptr) &&
-                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain.get(), pTerrain.get(), pUnit.get()) > 0))
+                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain, pTerrain, pUnit.get()) > 0))
                     {
                         pTerrain->setUnit(pUnit);
                         return pUnit.get();
@@ -972,10 +991,10 @@ Unit* GameMap::spawnUnit(qint32 x, qint32 y, const QString unitID, Player* owner
                 y2 -= 1;
                 if (onMap(x + x2, y + y2))
                 {
-                    spTerrain pTerrain = getSpTerrain(x + x2, y + y2);
-                    if ((pTerrain.get() != nullptr &&
+                    Terrain* pTerrain = getTerrain(x + x2, y + y2);
+                    if ((pTerrain != nullptr &&
                          pTerrain->getUnit() == nullptr) &&
-                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain.get(), pTerrain.get(), pUnit.get()) > 0))
+                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain, pTerrain, pUnit.get()) > 0))
                     {
                         pTerrain->setUnit(pUnit);
                         return pUnit.get();
@@ -988,10 +1007,10 @@ Unit* GameMap::spawnUnit(qint32 x, qint32 y, const QString unitID, Player* owner
                 y2 += 1;
                 if (onMap(x + x2, y + y2))
                 {
-                    spTerrain pTerrain = getSpTerrain(x + x2, y + y2);
-                    if ((pTerrain.get() != nullptr &&
+                    Terrain* pTerrain = getTerrain(x + x2, y + y2);
+                    if ((pTerrain != nullptr &&
                          pTerrain->getUnit() == nullptr) &&
-                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain.get(), pTerrain.get(), pUnit.get()) > 0))
+                        (ignoreMovement || pMovementTableManager->getBaseMovementPoints(movementType, pTerrain, pTerrain, pUnit.get()) > 0))
                     {
                         pTerrain->setUnit(pUnit);
                         return pUnit.get();
@@ -1008,38 +1027,23 @@ Unit* GameMap::spawnUnit(qint32 x, qint32 y, const QString unitID, Player* owner
     return nullptr;
 }
 
-qint32 GameMap::getMapWidth() const
-{
-    if (m_fields.size() > 0)
-    {
-        return m_fields[0].size();
-    }
-    return 0;
-}
-
-qint32 GameMap::getMapHeight() const
-{
-    return m_fields.size();
-}
-
 qint32 GameMap::getBuildingCount(const QString buildingID) const
 {
     qint32 ret = 0;
-    qint32 width = getMapWidth();
-    qint32 heigth = getMapHeight();
-    for (qint32 x = 0; x < width; x++)
+    const bool matchAll = buildingID.isEmpty();
+    for (const auto & bucket : m_entityIndex.allBuildingBuckets())
     {
-        for (qint32 y = 0; y < heigth; y++)
+        if (matchAll)
         {
-            Building* pBuilding = getTerrain(x, y)->getBuilding();
-            if (pBuilding != nullptr)
+            ret += static_cast<qint32>(bucket.size());
+        }
+        else
+        {
+            for (const Building* pBuilding : bucket)
             {
-                if (pBuilding->getBuildingID() == buildingID || buildingID.isEmpty())
+                if (pBuilding->getBuildingID() == buildingID)
                 {
-                    if (pBuilding->Building::getX() == x && pBuilding->Building::getY() == y)
-                    {
-                        ret++;
-                    }
+                    ++ret;
                 }
             }
         }
@@ -1050,22 +1054,17 @@ qint32 GameMap::getBuildingCount(const QString buildingID) const
 qint32 GameMap::getTerrainCount(const QString terrainId) const
 {
     qint32 ret = 0;
-    qint32 width = getMapWidth();
-    qint32 heigth = getMapHeight();
     if (terrainId.isEmpty())
     {
-        ret = width * heigth;
+        ret = m_width * m_height;
     }
     else
     {
-        for (qint32 x = 0; x < width; x++)
+        for (Terrain* pTerrain : m_flatFields)
         {
-            for (qint32 y = 0; y < heigth; y++)
+            if (pTerrain->getID() == terrainId)
             {
-                if (getTerrain(x, y)->getID() == terrainId)
-                {
-                    ret++;
-                }
+                ret++;
             }
         }
     }
@@ -1074,27 +1073,17 @@ qint32 GameMap::getTerrainCount(const QString terrainId) const
 
 qint32 GameMap::getPlayerBuildingCount(const QString buildingID, Player* pPlayer) const
 {
-    qint32 ret = 0;
-    qint32 width = getMapWidth();
-    qint32 heigth = getMapHeight();
-    for (qint32 y = 0; y < heigth; y++)
+    const auto buildings = m_entityIndex.buildingsForOwner(pPlayer);
+    if (buildingID.isEmpty())
     {
-        for (qint32 x = 0; x < width; x++)
+        return static_cast<qint32>(buildings.size());
+    }
+    qint32 ret = 0;
+    for (const Building* pBuilding : buildings)
+    {
+        if (pBuilding->getBuildingID() == buildingID)
         {
-            Building* pBuilding = getTerrain(x, y)->getBuilding();
-            if (pBuilding != nullptr)
-            {
-                if (pBuilding->getOwner() == pPlayer)
-                {
-                    if (buildingID.isEmpty() || pBuilding->getBuildingID() == buildingID)
-                    {
-                        if (pBuilding->Building::getX() == x && pBuilding->Building::getY() == y)
-                        {
-                            ret++;
-                        }
-                    }
-                }
-            }
+            ++ret;
         }
     }
     return ret;
@@ -1152,41 +1141,6 @@ void GameMap::getField(qint32& x, qint32& y, GameEnums::Directions direction)
         {
             // do nothing
         }
-    }
-}
-
-bool GameMap::onMap(qint32 x, qint32 y) const
-{
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    if ((x >= 0) &&
-        (y >= 0) &&
-        (x < width) &&
-        (y < heigth))
-    {
-        return true;
-    }
-    else
-    {
-        return false;
-    }
-}
-
-bool GameMap::onMap(const QPoint & point) const
-{
-
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    if ((point.x() >= 0) &&
-        (point.y() >= 0) &&
-        (point.x() < width) &&
-        (point.y() < heigth))
-    {
-        return true;
-    }
-    else
-    {
-        return false;
     }
 }
 
@@ -1348,12 +1302,17 @@ void GameMap::replaceTerrainOnly(const QString terrainID, qint32 x, qint32 y, bo
 {
     if (onMap(x, y))
     {
-        spTerrain pTerrainOld = m_fields[y][x];
+        spTerrain pTerrainOld = m_fields[fieldIndex(x, y)];
         if (pTerrainOld->getTerrainID() != terrainID ||
             (changePalette && pTerrainOld->getPalette() != palette))
         {
             pTerrainOld->removeBuilding();
             spUnit pUnit = pTerrainOld->getSpUnit();
+            if (removeUnit && pUnit.get() != nullptr)
+            {
+                // Unindex explicitly so demoted base terrains or destroyed old terrains never leave stale units.
+                pTerrainOld->setUnit(spUnit());
+            }
             QString terrainPalette = pTerrainOld->getPalette();
             if (terrainPalette == pTerrainOld->getDefaultPalette())
             {
@@ -1369,7 +1328,7 @@ void GameMap::replaceTerrainOnly(const QString terrainID, qint32 x, qint32 y, bo
             {
                 pTerrainOld->detachAndRemove();
                 pTerrain->setBaseTerrain(pTerrainOld);
-                m_fields[y][x] = pTerrain;
+                setField(x, y, pTerrain);
                 m_rowSprites[y]->addChild(pTerrain);
                 pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
                 if (changePalette)
@@ -1380,7 +1339,7 @@ void GameMap::replaceTerrainOnly(const QString terrainID, qint32 x, qint32 y, bo
             else
             {
                 pTerrainOld->detachAndRemove();
-                m_fields[y][x] = pTerrain;
+                setField(x, y, pTerrain);
                 m_rowSprites[y]->addChild(pTerrain);
                 pTerrain->setPosition(x * m_imagesize, y * m_imagesize);
                 if (changePalette)
@@ -1396,7 +1355,7 @@ void GameMap::replaceTerrainOnly(const QString terrainID, qint32 x, qint32 y, bo
             qint32 mapWidth = getMapWidth();
             for (qint32 xPos = x + 1; xPos < mapWidth; xPos++)
             {
-                spTerrain pTerrain = m_fields[y][xPos];
+                spTerrain pTerrain = m_fields[fieldIndex(xPos, y)];
                 if (pTerrain.get() != nullptr)
                 {
                     pTerrain->detach();
@@ -1450,9 +1409,10 @@ void GameMap::updateTerrain(qint32 x, qint32 y)
             {
                 if (onMap(xPos, yPos))
                 {
-                    if (!canBePlaced(m_fields[yPos][xPos]->getTerrainID(), xPos, yPos))
+                    Terrain* pNeighbor = getTerrain(xPos, yPos);
+                    if (!canBePlaced(pNeighbor->getTerrainID(), xPos, yPos))
                     {
-                        replaceTerrain(m_fields[yPos][xPos]->getBaseTerrainID(), xPos, yPos, false, true);
+                        replaceTerrain(pNeighbor->getBaseTerrainID(), xPos, yPos, false, true);
                     }
                 }
             }
@@ -1505,13 +1465,10 @@ void GameMap::serializeObject(QDataStream& pStream, bool forHash) const
     uncompressedStream << currentPlayerIdx;
     uncompressedStream << m_currentDay;
     // store map
-    for (qint32 y = 0; y < heigth; y++)
+    for (Terrain* pTerrain : m_flatFields)
     {
-        for (qint32 x = 0; x < width; x++)
-        {
-            // serialize
-            m_fields[y][x]->serializeObject(uncompressedStream, forHash);
-        }
+        // serialize
+        pTerrain->serializeObject(uncompressedStream, forHash);
     }
     m_gameRules->serializeObject(uncompressedStream, forHash);
     if (!forHash)
@@ -1547,33 +1504,28 @@ void GameMap::serializeObject(QDataStream& pStream, bool forHash) const
 
 void GameMap::updateMapFlags() const
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    for (Terrain* pTerrain : m_flatFields)
     {
-        for (qint32 x = 0; x < width; x++)
+        QString id = pTerrain->getID();
+        if (id == "TELEPORTTILE")
         {
-            QString id = m_fields[y][x]->getID();
-            if (id == "TELEPORTTILE")
-            {
-                m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Teleport);
-            }
-            else if (id == "FACTORY")
-            {
-                m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Bases);
-            }
-            else if (id == "AIRPORT")
-            {
-                m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Airport);
-            }
-            else if (id == "HARBOUR")
-            {
-                m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Harbour);
-            }
-            else if (id == "TOWER")
-            {
-                m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Tower);
-            }
+            m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Teleport);
+        }
+        else if (id == "FACTORY")
+        {
+            m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Bases);
+        }
+        else if (id == "AIRPORT")
+        {
+            m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Airport);
+        }
+        else if (id == "HARBOUR")
+        {
+            m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Harbour);
+        }
+        else if (id == "TOWER")
+        {
+            m_headerInfo.m_mapFlags = static_cast<GameEnums::MapFilterFlags>(m_headerInfo.m_mapFlags | GameEnums::MapFilterFlags_Tower);
         }
     }
 }
@@ -1795,7 +1747,7 @@ void GameMap::deserializer(QDataStream& pStream, bool fast)
     }
 
     // restore map
-    m_fields.reserve(m_headerInfo.m_height);
+    allocateFields(m_headerInfo.m_width, m_headerInfo.m_height);
     m_rowSprites.reserve(m_headerInfo.m_height);
     for (qint32 y = 0; y < m_headerInfo.m_height; y++)
     {
@@ -1812,11 +1764,10 @@ void GameMap::deserializer(QDataStream& pStream, bool fast)
             qint32 progress = 5 + 75 * y / m_headerInfo.m_height;
             pLoadingScreen->setProgress(title, progress);
         }
-        m_fields.push_back(std::vector<spTerrain>(m_headerInfo.m_width, spTerrain()));
         for (qint32 x = 0; x < m_headerInfo.m_width; x++)
         {
             spTerrain pTerrain = Terrain::createTerrain("", x, y, "", this);
-            m_fields[y][x] = pTerrain;
+            setField(x, y, pTerrain);
             pTerrain->deserializer(*uncompressedStream, fast);
             if (pTerrain->isValid())
             {
@@ -1833,6 +1784,7 @@ void GameMap::deserializer(QDataStream& pStream, bool fast)
         }
     }
     setCurrentPlayer(currentPlayerIdx);
+    m_entityIndex.rebuildFromMap(*this);
     m_gameRules = MemoryManagement::create<GameRules>(this);
     if (showLoadingScreen)
     {
@@ -1914,6 +1866,7 @@ void GameMap::deserializer(QDataStream& pStream, bool fast)
     {
         Mainapp::getInstance()->continueRendering();
     }
+    Interpreter::invalidateScriptEpoch();
     CONSOLE_PRINT("GameMap loaded", GameConsole::eDEBUG);
 }
 
@@ -2011,15 +1964,12 @@ void GameMap::startGame()
 {
     CONSOLE_PRINT("GameMap::startGame()", GameConsole::eDEBUG);
     m_Recorder = MemoryManagement::create<GameRecorder>(this);
-    for (qint32 y = 0; y < m_fields.size(); y++)
+    for (Terrain* pTerrain : m_flatFields)
     {
-        for (qint32 x = 0; x < m_fields[y].size(); x++)
+        Unit* pUnit = pTerrain->getUnit();
+        if (pUnit != nullptr)
         {
-            Unit* pUnit = m_fields[y][x]->getUnit();
-            if (pUnit != nullptr)
-            {
-                pUnit->applyMod();
-            }
+            pUnit->applyMod();
         }
     }
     Userdata* pUserdata = Userdata::getInstance();
@@ -2056,7 +2006,7 @@ void GameMap::startGame()
         {
             pInterpreter->openScript(Settings::getInstance()->getUserPath() + mod + "/scripts/mapstart.js", true);
 
-            pInterpreter->doFunction("MapStart", "gameStart", QJSValueList({m_jsThis}));
+            pInterpreter->doFunction("MapStart", "gameStart", QJSValueList({getJsThis()}));
         }
     }
     if (Settings::getInstance()->getSyncAnimations())
@@ -2067,17 +2017,23 @@ void GameMap::startGame()
 
 void GameMap::clearMap()
 {
-    for (qint32 y = 0; y < m_fields.size(); y++)
+    m_entityIndex.clear();
+    for (auto & pRow : m_rowSprites)
     {
-        m_rowSprites[y]->detachAndRemove();
-        for (qint32 x = 0; x < m_fields[y].size(); x++)
+        pRow->detachAndRemove();
+    }
+    for (auto & pTerrain : m_fields)
+    {
+        if (pTerrain.get() != nullptr)
         {
-            m_fields[y][x]->detachAndRemove();
+            pTerrain->detachAndRemove();
         }
-        m_fields[y].clear();
     }
     m_rowSprites.clear();
     m_fields.clear();
+    m_flatFields.clear();
+    m_width = 0;
+    m_height = 0;
     m_players.clear();
     m_gameRules->resetWeatherSprites();
     m_gameRules->resetFogSprites();
@@ -2098,21 +2054,9 @@ qint32 GameMap::getImageSize()
 
 void GameMap::enableUnits(Player* pPlayer)
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    for (Unit* pUnit : m_entityIndex.unitsForOwnerUnordered(pPlayer))
     {
-        for (qint32 x = 0; x < width; x++)
-        {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
-            if (pUnit.get() != nullptr)
-            {
-                if (pUnit->getOwner() == pPlayer)
-                {
-                    pUnit->setHasMoved(false);
-                }
-            }
-        }
+        pUnit->setHasMoved(false);
     }
 }
 
@@ -2157,19 +2101,12 @@ bool GameMap::nextPlayer()
 
 void GameMap::updateUnitIcons()
 {
-
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    Player* pViewPlayer = getCurrentViewPlayer();
+    for (const auto & bucket : m_entityIndex.allUnitBuckets())
     {
-        for (qint32 x = 0; x < width; x++)
+        for (Unit* pUnit : bucket.units)
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
-            if (pUnit.get() != nullptr)
-            {
-                pUnit->updateIcons(getCurrentViewPlayer());
-                
-            }
+            pUnit->updateIcons(pViewPlayer);
         }
     }
 }
@@ -2248,18 +2185,12 @@ qint32 GameMap::getCurrentDay() const
 
 void GameMap::refillAll()
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    for (const auto & bucket : m_entityIndex.allUnitBuckets())
     {
-        for (qint32 x = 0; x < width; x++)
+        for (Unit* pUnit : bucket.units)
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
-            if (pUnit.get() != nullptr)
-            {
-                pUnit->refill();
-                refillTransportedUnits(pUnit.get());
-            }
+            pUnit->refill();
+            refillTransportedUnits(pUnit);
         }
     }
 }
@@ -2308,7 +2239,8 @@ void GameMap::endOfTurnPlayer(Player* pPlayer)
     {
         for (const auto x : std::as_const(xValues))
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
+            Terrain* pTerrain = getTerrain(x, y);
+            spUnit pUnit = pTerrain->getSpUnit();
             if (pUnit.get() != nullptr)
             {
                 if (pUnit->getOwner() == pPlayer)
@@ -2316,7 +2248,7 @@ void GameMap::endOfTurnPlayer(Player* pPlayer)
                     pUnit->endOfTurn();
                 }
             }
-            spBuilding pBuilding = m_fields[y][x]->getSpBuilding();
+            spBuilding pBuilding = pTerrain->getSpBuilding();
             if (pBuilding.get() != nullptr)
             {
                 if (pBuilding->getOwner() == pPlayer &&
@@ -2360,7 +2292,7 @@ void GameMap::startOfTurnNeutral()
     {
         for (const auto x : std::as_const(xValues))
         {
-            spTerrain pTerrain = m_fields[y][x];
+            Terrain* pTerrain = getTerrain(x, y);
             pTerrain->startOfTurn();
             spBuilding pBuilding = pTerrain->getSpBuilding();
             if (pBuilding.get() != nullptr &&
@@ -2389,8 +2321,8 @@ void GameMap::startOfTurnPlayer(Player* pPlayer)
     {
         for (const auto x : std::as_const(xValues))
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
-            if (pUnit.get() != nullptr)
+            Unit* pUnit = getTerrain(x, y)->getUnit();
+            if (pUnit != nullptr)
             {
                 if (pUnit->getOwner() == pPlayer)
                 {
@@ -2406,7 +2338,8 @@ void GameMap::startOfTurnPlayer(Player* pPlayer)
     {
         for (const auto x : std::as_const(xValues))
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
+            Terrain* pTerrain = getTerrain(x, y);
+            spUnit pUnit = pTerrain->getSpUnit();
             if (pUnit.get() != nullptr)
             {
                 if (pUnit->getOwner() == pPlayer)
@@ -2415,7 +2348,7 @@ void GameMap::startOfTurnPlayer(Player* pPlayer)
                 }
                 pUnit->updateIcons(getCurrentViewPlayer());
             }
-            spBuilding pBuilding = m_fields[y][x]->getSpBuilding();
+            spBuilding pBuilding = pTerrain->getSpBuilding();
             if (pBuilding.get() != nullptr)
             {
                 if (pBuilding->getOwner() == pPlayer &&
@@ -2431,44 +2364,23 @@ void GameMap::startOfTurnPlayer(Player* pPlayer)
 
 void GameMap::centerOnPlayer(Player* pPlayer)
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
     QPoint unitWarp = QPoint(-1, -1);
     QPoint hqWarp = QPoint(-1, -1);
     QPoint buildingWarp = QPoint(-1, -1);
-    for (qint32 y = 0; y < heigth; y++)
+    const auto units = m_entityIndex.unitsForOwnerOrdered(pPlayer);
+    if (!units.empty())
     {
-        for (qint32 x = 0; x < width; x++)
+        unitWarp = QPoint(units.front()->Unit::getX(), units.front()->Unit::getY());
+    }
+    for (const Building* pBuilding : m_entityIndex.buildingsForOwner(pPlayer))
+    {
+        if (pBuilding->getBuildingID() == CoreAI::BUILDING_HQ && hqWarp.x() < 0)
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
-            if (pUnit.get() != nullptr)
-            {
-                if (pUnit->getOwner() == pPlayer)
-                {
-                    if (unitWarp.x() <  0)
-                    {
-                        unitWarp = QPoint(x, y);
-                    }
-                }
-            }
-            spBuilding pBuilding = m_fields[y][x]->getSpBuilding();
-            if (pBuilding.get() != nullptr)
-            {
-                if (pBuilding->getOwner() == pPlayer &&
-                    (pBuilding->Building::getX() == x && pBuilding->Building::getY() == y))
-                {
-                    if (pBuilding->getBuildingID() == CoreAI::BUILDING_HQ &&
-                        hqWarp.x() < 0)
-                    {
-                        hqWarp = QPoint(x, y);
-                    }
-                    else if (buildingWarp.x() < 0)
-                    {
-                        buildingWarp = QPoint(x, y);
-                    }
-                }
-
-            }
+            hqWarp = QPoint(pBuilding->Building::getX(), pBuilding->Building::getY());
+        }
+        else if (buildingWarp.x() < 0)
+        {
+            buildingWarp = QPoint(pBuilding->Building::getX(), pBuilding->Building::getY());
         }
     }
     if (onMap(hqWarp.x(), hqWarp.y()))
@@ -2487,48 +2399,40 @@ void GameMap::centerOnPlayer(Player* pPlayer)
 
 void GameMap::checkFuel(Player* pPlayer)
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    std::vector<spUnit> starved;
+    for (Unit* pUnit : m_entityIndex.unitsForOwnerOrdered(pPlayer))
     {
-        for (qint32 x = 0; x < width; x++)
+        if ((pUnit->getFuel() < 0) && (pUnit->getMaxFuel() > 0))
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
-            if (pUnit.get() != nullptr)
+            Terrain* pTerrain = pUnit->getTerrain();
+            if (pTerrain != nullptr && pTerrain->getUnit() == pUnit)
             {
-                if ((pUnit->getOwner() == pPlayer) &&
-                    (pUnit->getFuel() < 0) &&
-                    (pUnit->getMaxFuel() > 0))
-                {
-                    pUnit->killUnit();
-                }
+                starved.push_back(pTerrain->getSpUnit());
             }
         }
+    }
+    for (const spUnit & pUnit : starved)
+    {
+        pUnit->killUnit();
     }
 }
 
 Unit* GameMap::getUnit(qint32 uniqueID)
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
-    for (qint32 y = 0; y < heigth; y++)
+    for (const auto & bucket : m_entityIndex.allUnitBuckets())
     {
-        for (qint32 x = 0; x < width; x++)
+        for (Unit* pUnit : bucket.units)
         {
-            Unit* pUnit = m_fields[y][x]->getUnit();
-            if (pUnit != nullptr)
+            if (pUnit->getUniqueID() == uniqueID)
             {
-                if (pUnit->getUniqueID() == uniqueID)
+                return pUnit;
+            }
+            else if (pUnit->getLoadedUnitCount() > 0)
+            {
+                Unit* pLoaded = getUnitFromTansportUnit(pUnit, uniqueID);
+                if (pLoaded != nullptr)
                 {
-                    return pUnit;
-                }
-                else if (pUnit->getLoadedUnitCount() > 0)
-                {
-                    pUnit = getUnitFromTansportUnit(pUnit, uniqueID);
-                    if (pUnit != nullptr)
-                    {
-                        return pUnit;
-                    }
+                    return pLoaded;
                 }
             }
         }
@@ -2562,21 +2466,12 @@ Unit* GameMap::getUnitFromTansportUnit(Unit* pUnit, qint32 uniqueID)
 
 spQmlVectorUnit GameMap::getSpUnits(Player* pPlayer)
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
     spQmlVectorUnit ret = MemoryManagement::create<QmlVectorUnit>();
-    for (qint32 y = 0; y < heigth; y++)
+    for (Unit* pUnit : m_entityIndex.unitsForOwnerOrdered(pPlayer))
     {
-        for (qint32 x = 0; x < width; x++)
+        if (pUnit->getHp() > 0)
         {
-            spUnit pUnit = m_fields[y][x]->getSpUnit();
-            if (pUnit.get() != nullptr)
-            {
-                if (pUnit->getOwner() == pPlayer && pUnit->getHp() > 0)
-                {
-                    ret->append(pUnit.get());
-                }
-            }
+            ret->append(pUnit);
         }
     }
     return ret;
@@ -2613,22 +2508,13 @@ QmlVectorBuilding* GameMap::getBuildings(Player* pPlayer, QString id)
 
 spQmlVectorBuilding GameMap::getSpBuildingsListCount(Player* pPlayer, const QStringList ids)
 {
-    qint32 heigth = getMapHeight();
-    qint32 width = getMapWidth();
     spQmlVectorBuilding ret = MemoryManagement::create<QmlVectorBuilding>();
-    for (qint32 y = 0; y < heigth; y++)
+    const bool matchAll = ids.isEmpty();
+    for (Building* pBuilding : m_entityIndex.buildingsForOwner(pPlayer))
     {
-        for (qint32 x = 0; x < width; x++)
+        if (matchAll || ids.contains(pBuilding->getBuildingID()))
         {
-            spBuilding pBuilding = m_fields[y][x]->getSpBuilding();
-            if (pBuilding.get() != nullptr && pBuilding->getTerrain() == m_fields[y][x].get())
-            {
-                if (pBuilding->getOwner() == pPlayer &&
-                    (ids.isEmpty() || ids.contains(pBuilding->getBuildingID())))
-                {
-                    ret->append(pBuilding.get());
-                }
-            }
+            ret->append(pBuilding);
         }
     }
     return ret;
@@ -2661,6 +2547,7 @@ void GameMap::nextTurn(quint32 dayToDayUptimeMs)
         CONSOLE_PRINT("GameMap::nextTurn", GameConsole::eDEBUG);
         m_gameRules->checkVictory();
         endOfTurn(m_CurrentPlayer.get());
+        Interpreter::invalidateScriptEpoch();
         bool nextDay = nextPlayer();
         bool permanent = false;
         bool found = false;
@@ -2722,8 +2609,10 @@ void GameMap::nextTurn(quint32 dayToDayUptimeMs)
             m_Recorder->newDay();
         }
         m_gameRules->startOfTurn(nextDay);
+        Interpreter::invalidateScriptEpoch();
         m_CurrentPlayer->earnMoney();
         startOfTurn(m_CurrentPlayer.get());
+        Interpreter::invalidateScriptEpoch();
         checkFuel(m_CurrentPlayer.get());
         m_Recorder->updatePlayerData(m_CurrentPlayer->getPlayerID());
         m_gameRules->initRoundTime();
@@ -3055,7 +2944,6 @@ QJSValue & GameMap::getMapJsThis(GameMap * me)
     }
     else
     {
-        Interpreter::getInstance()->setGlobal("map", me->m_jsThis);
-        return me->m_jsThis;
+        return Interpreter::getInstance()->bindMapJsThis(me);
     }
 }

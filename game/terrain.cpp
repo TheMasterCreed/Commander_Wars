@@ -164,7 +164,7 @@ QString Terrain::getDefaultPalette()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getDefaultPalette";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
     return erg.toString();
@@ -368,7 +368,7 @@ void Terrain::init()
         m_pBaseTerrain->init();
     }
     QString function = "init";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_terrainID, function, args);
 }
@@ -419,16 +419,6 @@ void Terrain::syncAnimation(oxygine::timeMS syncTime)
 #endif
 }
 
-Unit* Terrain::getUnit() const
-{
-    return m_Unit.get();
-}
-
-Building* Terrain::getBuilding() const
-{
-    return m_Building.get();
-}
-
 spBuilding Terrain::getSpBuilding()
 {
     return m_Building;
@@ -437,7 +427,7 @@ spBuilding Terrain::getSpBuilding()
 void Terrain::createBaseTerrain(const QString & currentTerrainID, const QString & currentTerrainPalette)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        currentTerrainID,
                        GameMap::getMapJsThis(m_pMap),
                        currentTerrainPalette});
@@ -483,7 +473,7 @@ bool Terrain::getShowInWiki()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getShowInWiki";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     auto result = pInterpreter->doFunction(m_terrainID, function1, args);
     if (result.isBool())
@@ -497,7 +487,7 @@ void Terrain::onWeatherChanged(Weather* pWeather)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "onWeatherChanged";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pWeather),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_terrainID, function1, args);
@@ -506,6 +496,15 @@ void Terrain::onWeatherChanged(Weather* pWeather)
 
 void Terrain::setMapForExtending(GameMap * newMap)
 {
+    // Clear old-map index markers before reassigning m_pMap so cross-map unindexing cannot happen.
+    if (m_Unit.get() != nullptr)
+    {
+        m_Unit->resetIndexedLocation();
+    }
+    if (m_Building.get() != nullptr)
+    {
+        m_Building->resetIndexedLocation();
+    }
     m_pMap = newMap;
     if (m_pBaseTerrain.get() != nullptr)
     {
@@ -531,7 +530,7 @@ QString Terrain::getWeatherOverlayId()
     Interpreter* pInterpreter = Interpreter::getInstance();
     // load sprite of the base terrain
     QString function = "getWeatherOverlayId";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_terrainID, function, args);
     if (ret.isString())
@@ -546,10 +545,10 @@ QPoint Terrain::getWeatherOverlaySpeed()
     Interpreter* pInterpreter = Interpreter::getInstance();
     // load sprite of the base terrain
     QString function = "getWeatherOverlaySpeed";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_terrainID, function, args);
-    return ret.toVariant().toPoint();
+    return qjsvalue_cast<QPoint>(ret);
 }
 
 QString Terrain::getDescription()
@@ -559,7 +558,7 @@ QString Terrain::getDescription()
         Interpreter* pInterpreter = Interpreter::getInstance();
         // load sprite of the base terrain
         QString function = "getDescription";
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         QJSValue ret = pInterpreter->doFunction(m_terrainID, function, args);
         if (ret.isString())
@@ -625,7 +624,7 @@ void Terrain::loadSprites(bool reloadBase)
     else
     {
         QString function1 = "loadBaseSprite";
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         pInterpreter->doFunction(m_terrainID, function1, args);
     }
@@ -643,7 +642,7 @@ void Terrain::loadSprites(bool reloadBase)
         {
             // next call starting by 0 again
             QString function2 = "loadOverlaySprite";
-            QJSValueList args({m_jsThis,
+            QJSValueList args({getJsThis(),
                                GameMap::getMapJsThis(m_pMap)});
             pInterpreter->doFunction(m_terrainID, function2, args);
         }
@@ -743,7 +742,7 @@ void Terrain::updateFlowSprites(TerrainFindingSystem* pPfs, bool applyRulesPalet
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "updateFlowSprites";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        pInterpreter->newQObject(pPfs),
                        GameMap::getMapJsThis(m_pMap),
                        applyRulesPalette});
@@ -756,7 +755,7 @@ QStringList Terrain::getFlowTiles()
     QString function1 = "getFlowTiles";
     QJSValueList args({GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_terrainID, function1, args);
-    return ret.toVariant().toStringList();
+    return Interpreter::toStringList(ret);
 }
 
 bool Terrain::existsResAnim(const QString & spriteId) const
@@ -1042,26 +1041,37 @@ void Terrain::loadOverlaySprite(const QString & spriteID, qint32 startFrame, qin
 qint32 Terrain::getBaseDefense()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getDefense";
     qint32 defense = 0;
     if (m_Building.get() == nullptr)
     {
-        QJSValueList args({m_jsThis,
-                           GameMap::getMapJsThis(m_pMap)});
-        QJSValue ret = pInterpreter->doFunction(m_terrainID, function1, args);
-        if (ret.isNumber())
+        if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetDefense);
+            func.isCallable())
         {
-            defense = ret.toInt();
+            if (pInterpreter->vanillaFastPaths().tryGetTerrainBaseDefense(func, m_jsObjectRef, m_terrainID, defense))
+            {
+                return defense;
+            }
+            QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            if (ret.isNumber())
+            {
+                defense = ret.toInt();
+            }
         }
     }
     else
     {
-        QJSValueList args({JsThis::getJsThis(m_Building.get()),
-                           GameMap::getMapJsThis(m_pMap)});
-        QJSValue ret = pInterpreter->doFunction(m_Building->getBuildingID(), function1, args);
-        if (ret.isNumber())
+        if (QJSValue func = pInterpreter->tryResolveSlot(m_Building->m_jsObjectRef, m_Building->getBuildingID(), JsCallbackId::GetDefense);
+            func.isCallable())
         {
-            defense = ret.toInt();
+            if (pInterpreter->vanillaFastPaths().tryGetBuildingBaseDefense(func, m_Building->m_jsObjectRef, m_Building->getBuildingID(), defense))
+            {
+                return defense;
+            }
+            QJSValue ret = pInterpreter->invokeResolved(func, JsThis::getJsThis(m_Building.get()), GameMap::getMapJsThis(m_pMap));
+            if (ret.isNumber())
+            {
+                defense = ret.toInt();
+            }
         }
     }
     return defense;
@@ -1071,7 +1081,7 @@ QString Terrain::getMinimapIcon()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getMiniMapIcon";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_terrainID, function1, args);
     if (ret.isString())
@@ -1087,70 +1097,80 @@ QString Terrain::getMinimapIcon()
 qint32 Terrain::getMovementcostModifier(Unit* pUnit, qint32 x, qint32 y, qint32 curX, qint32 curY)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMovementcostModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       x,
-                       y,
-                       curX,
-                       curY,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetMovementcostModifier);
+        func.isCallable())
     {
-        return erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pUnit),
+                                                    x,
+                                                    y,
+                                                    curX,
+                                                    curY,
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
+}
+
+std::uint32_t Terrain::resolveJsHandle(JsCallbackRegistry& registry)
+{
+    return m_jsObjectRef.resolve(registry, m_terrainID);
 }
 
 qint32 Terrain::getFirerangeModifier(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getFirerangeModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetFirerangeModifier);
+        func.isCallable())
     {
-        return erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pUnit),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Terrain::getMinFirerangeModifier(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getMinFirerangeModifier";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pUnit),
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetMinFirerangeModifier);
+        func.isCallable())
     {
-        return erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pUnit),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Terrain::getDefense(Unit* pUnit)
 {
+    if (pUnit != nullptr && !pUnit->useTerrainDefense())
+    {
+        return 0;
+    }
+    return getDefenseUnchecked(pUnit);
+}
+
+qint32 Terrain::getDefenseUnchecked(Unit* pUnit)
+{
     qint32 defense = getBaseDefense();
     if (pUnit != nullptr)
     {
-        if (!pUnit->useTerrainDefense())
-        {
-            return 0;
-        }
         defense += pUnit->getTerrainDefenseModifier(QPoint(m_x, m_y));
         
         for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
@@ -1179,6 +1199,29 @@ qint32 Terrain::getDefense(Unit* pUnit)
     return defense;
 }
 
+void Terrain::indexAnchorBuilding()
+{
+    if (m_pMap != nullptr &&
+        m_Building.get() != nullptr &&
+        m_x >= 0 && m_y >= 0 &&
+        m_pMap->onMap(m_x, m_y) &&
+        m_pMap->getTerrain(m_x, m_y) == this &&
+        m_Building->getTerrain() == this)
+    {
+        m_pMap->getEntityIndex().onBuildingPlaced(m_Building.get());
+    }
+}
+
+void Terrain::unindexAnchorBuilding()
+{
+    if (m_pMap != nullptr &&
+        m_Building.get() != nullptr &&
+        m_Building->getTerrain() == this)
+    {
+        m_pMap->getEntityIndex().onBuildingRemoved(m_Building.get());
+    }
+}
+
 void Terrain::setBuilding(spBuilding pBuilding)
 {
     if (m_Building.get() != nullptr)
@@ -1191,6 +1234,7 @@ void Terrain::setBuilding(spBuilding pBuilding)
         if (m_x >= 0 && m_y >= 0)
         {
             pBuilding->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+            indexAnchorBuilding();
         }
         addBuildingSprite(m_Building);
         if (m_x >= 0 && m_y >= 0)
@@ -1226,6 +1270,7 @@ void Terrain::removeBuilding()
     {
         if (m_Building->getTerrain() == this)
         {
+            unindexAnchorBuilding();
             // remove it
             m_Building->detachAndRemove();
             qint32 width = m_Building->getBuildingWidth();
@@ -1271,6 +1316,7 @@ void Terrain::setSpBuilding(spBuilding pBuilding, bool OnlyDownStream)
         if (!OnlyDownStream)
         {
             m_Building->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+            indexAnchorBuilding();
             addBuildingSprite(m_Building);
         }
         bumpMapTerrainGeneration(m_pMap);
@@ -1291,6 +1337,7 @@ void Terrain::loadBuilding(const QString & buildingID)
     m_Building = MemoryManagement::create<Building>(buildingID, m_pMap);
     m_Building->updateBuildingSprites(false);
     m_Building->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+    indexAnchorBuilding();
     addBuildingSprite(m_Building);
     createBuildingDownStream();
     bumpMapTerrainGeneration(m_pMap);
@@ -1301,6 +1348,10 @@ void Terrain::setUnit(spUnit pUnit)
     // remove current unit on this field
     if (m_Unit.get() != nullptr)
     {
+        if (m_pMap != nullptr)
+        {
+            m_pMap->getEntityIndex().onUnitRemoved(m_Unit.get());
+        }
         m_Unit->setTerrain(nullptr);
         m_Unit->detach();
         m_Unit.reset();
@@ -1318,6 +1369,13 @@ void Terrain::setUnit(spUnit pUnit)
         // add Terrain to unit and unit to drawing actor
         pUnit->setPriority(getMapTerrainDrawPriority());
         pUnit->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+        if (m_pMap != nullptr &&
+            m_x >= 0 && m_y >= 0 &&
+            m_pMap->onMap(m_x, m_y) &&
+            m_pMap->getTerrain(m_x, m_y) == this)
+        {
+            m_pMap->getEntityIndex().onUnitPlaced(pUnit.get());
+        }
         pUnit->setPosition(Terrain::m_x * GameMap::getImageSize(), Terrain::m_y * GameMap::getImageSize());
         if (m_pMap)
         {
@@ -1357,7 +1415,7 @@ QString Terrain::getTerrainAnimationBase()
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationBase";
     QJSValueList args({JsThis::getJsThis(nullptr),
-                       m_jsThis,
+                       getJsThis(),
                        JsThis::getJsThis(nullptr),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
@@ -1376,7 +1434,7 @@ QString Terrain::getTerrainAnimationForeground()
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationForeground";
     QJSValueList args({JsThis::getJsThis(nullptr),
-                       m_jsThis,
+                       getJsThis(),
                        JsThis::getJsThis(nullptr),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
@@ -1395,7 +1453,7 @@ QString Terrain::getTerrainAnimationBackground()
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationBackground";
     QJSValueList args({JsThis::getJsThis(nullptr),
-                       m_jsThis,
+                       getJsThis(),
                        JsThis::getJsThis(nullptr),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
@@ -1413,7 +1471,7 @@ float Terrain::getTerrainAnimationMoveSpeed()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getTerrainAnimationMoveSpeed";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
     if (erg.isNumber())
@@ -1432,7 +1490,7 @@ QStringList Terrain::getTerrainSprites()
     QString function1 = "getTerrainSprites";
     QJSValueList args({GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
-    return erg.toVariant().toStringList();
+    return Interpreter::toStringList(erg);
 }
 
 QStringList Terrain::getOverlayTerrainSprites()
@@ -1441,7 +1499,7 @@ QStringList Terrain::getOverlayTerrainSprites()
     QString function1 = "getOverlayTerrainSprites";
     QJSValueList args({GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
-    return erg.toVariant().toStringList();
+    return Interpreter::toStringList(erg);
 }
 
 const QString Terrain::getTerrainID() const
@@ -1470,19 +1528,21 @@ void Terrain::setY(const qint32 value)
 qint32 Terrain::getVision(Player* pPlayer)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getVision";
-    QJSValueList args({JsThis::getJsThis(pPlayer),
-                       m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_terrainID, function1, args);
+    QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetVision);
+    if (!func.isCallable())
+    {
+        // Matches TERRAIN.getVision documented default (-1) when missing or null.
+        return -1;
+    }
+    QJSValue ret = pInterpreter->invokeResolved(func,
+                                                JsThis::getJsThis(pPlayer),
+                                                getJsThis(),
+                                                GameMap::getMapJsThis(m_pMap));
     if (ret.isNumber())
     {
         return ret.toInt();
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 TerrainFindingSystem* Terrain::createTerrainFindingSystem()
@@ -1495,11 +1555,15 @@ TerrainFindingSystem* Terrain::createTerrainFindingSystem()
 bool Terrain::getVisionHide(Player* pPlayer)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getVisionHide";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pPlayer),
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_terrainID, function1, args);
+    QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetVisionHide);
+    if (!func.isCallable())
+    {
+        return false;
+    }
+    QJSValue ret = pInterpreter->invokeResolved(func,
+                                                getJsThis(),
+                                                JsThis::getJsThis(pPlayer),
+                                                GameMap::getMapJsThis(m_pMap));
     
     if (ret.isBool() && m_pMap != nullptr)
     {
@@ -1542,26 +1606,26 @@ bool Terrain::getVisionHide(Player* pPlayer)
 qint32 Terrain::getBonusVision(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBonusVision";
-    QJSValueList args({JsThis::getJsThis(pUnit),
-                       m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_terrainID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetBonusVision);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func,
+                                                    JsThis::getJsThis(pUnit),
+                                                    getJsThis(),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 bool Terrain::isLoadingTile()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "isLoadingTile";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_terrainID, function1, args);
     if (ret.isBool())
@@ -1580,7 +1644,7 @@ void Terrain::startOfTurn()
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
         QString function1 = "startOfTurn";
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            GameMap::getMapJsThis(m_pMap)});
         pInterpreter->doFunction(m_terrainID, function1, args);
     }
@@ -1600,49 +1664,53 @@ void Terrain::startOfTurn()
 qint32 Terrain::getOffensiveFieldBonus(GameAction* pAction, Unit* pAttacker, QPoint atkPosition,Unit* pDefender,  QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getOffensiveFieldBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetOffensiveFieldBonus);
+        func.isCallable())
     {
-        ergValue += erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pAttacker),
+                                                    atkPosition.x(),
+                                                    atkPosition.y(),
+                                                    JsThis::getJsThis(pDefender),
+                                                    defPosition.x(),
+                                                    defPosition.y(),
+                                                    isDefender,
+                                                    JsThis::getJsThis(pAction),
+                                                    static_cast<qint32>(luckMode),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    return ergValue;
+    return 0;
 }
 
 qint32 Terrain::getDeffensiveFieldBonus(GameAction* pAction, Unit* pAttacker, QPoint atkPosition, Unit* pDefender, QPoint defPosition, bool isAttacker, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getDeffensiveFieldBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isAttacker,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    QJSValue erg = pInterpreter->doFunction(m_terrainID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_terrainID, JsCallbackId::GetDeffensiveFieldBonus);
+        func.isCallable())
     {
-        ergValue += erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pAttacker),
+                                                    atkPosition.x(),
+                                                    atkPosition.y(),
+                                                    JsThis::getJsThis(pDefender),
+                                                    defPosition.x(),
+                                                    defPosition.y(),
+                                                    isAttacker,
+                                                    JsThis::getJsThis(pAction),
+                                                    static_cast<qint32>(luckMode),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    return ergValue;
+    return 0;
 }
 
 void Terrain::addTerrainOverlay(const QString & id, qint32 x, qint32 y, QColor color, qint32 duration, float scale)
@@ -1942,6 +2010,7 @@ void Terrain::deserializer(QDataStream& pStream, bool fast)
         pStream >> id;
         m_terrainID = id;
     }
+    m_jsObjectRef.reset();
     if (!fast)
     {
         init();
@@ -1976,6 +2045,7 @@ void Terrain::deserializer(QDataStream& pStream, bool fast)
         if (m_Building->isValid())
         {
             m_Building->setTerrain(m_pMap->getTerrain(Terrain::m_x, Terrain::m_y));
+            indexAnchorBuilding();
             if (!fast)
             {
                 addBuildingSprite(m_Building);
@@ -1998,6 +2068,10 @@ void Terrain::deserializer(QDataStream& pStream, bool fast)
             if (!fast)
             {
                 setUnit(m_Unit);
+            }
+            else
+            {
+                m_Unit->setTerrain(this);
             }
         }
         else
@@ -2109,6 +2183,7 @@ void Terrain::createBuildingDownStream()
 {
     qint32 width = m_Building->getBuildingWidth();
     qint32 heigth = m_Building->getBuildingHeigth();
+    m_Building->setCachedBuildingSize(width, heigth);
     
     // recreate pointers
     for (qint32 x1 = 0; x1 < width; x1++)

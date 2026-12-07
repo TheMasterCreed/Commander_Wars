@@ -241,3 +241,80 @@ QFileInfoList VirtualPaths::list(const QString& name, const QStringList& filters
 
     return infoList;
 }
+
+namespace
+{
+    QString normalizePathForPrefix(const QString& rawPath)
+    {
+        if (rawPath.startsWith(QStringLiteral(":/")))
+        {
+            qsizetype pos = 2;
+            while (pos < rawPath.size() && rawPath.at(pos) == QLatin1Char('/'))
+            {
+                ++pos;
+            }
+            const QString cleaned = (pos < rawPath.size()) ? QDir::cleanPath(rawPath.mid(pos)) : QString();
+            QString result = (cleaned.isEmpty() || cleaned == QStringLiteral("."))
+                                 ? QStringLiteral(":/")
+                                 : (QStringLiteral(":/") + cleaned);
+            if (result.endsWith(QLatin1Char('/')) && result.size() > 2)
+            {
+                result.chop(1);
+            }
+#ifdef _WIN32
+            result = result.toLower();
+#endif
+            return result;
+        }
+        QFileInfo info(rawPath);
+        QString result = info.canonicalFilePath();
+        if (result.isEmpty())
+        {
+            result = info.absoluteFilePath();
+        }
+        result = QDir::cleanPath(result);
+        if (result.endsWith(QLatin1Char('/')) && result.size() > 1)
+        {
+            result.chop(1);
+        }
+#ifdef _WIN32
+        result = result.toLower();
+#endif
+        return result;
+    }
+}
+
+bool VirtualPaths::isModPath(const QString& filePath)
+{
+    const QString target = normalizePathForPrefix(filePath);
+    if (target.isEmpty())
+    {
+        return false;
+    }
+
+    qsizetype bestLen = -1;
+    bool bestIsMod = false;
+    for (const auto & entry : std::as_const(m_searchPath))
+    {
+        const QString root = normalizePathForPrefix(entry.root);
+        if (root.isEmpty())
+        {
+            continue;
+        }
+        const bool exactMatch = (target == root);
+        const bool prefixMatch = !exactMatch &&
+                                 target.startsWith(root) &&
+                                 (root.endsWith(QLatin1Char('/')) ||
+                                  (target.size() > root.size() && target.at(root.size()) == QLatin1Char('/')));
+        if ((exactMatch || prefixMatch) && root.size() > bestLen)
+        {
+            bestLen = root.size();
+            bestIsMod = entry.isModPath;
+        }
+    }
+    if (bestIsMod)
+    {
+        return true;
+    }
+    return target.contains(QStringLiteral("/mods/"));
+}

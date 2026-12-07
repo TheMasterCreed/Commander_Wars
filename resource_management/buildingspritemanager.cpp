@@ -12,14 +12,7 @@ BuildingSpriteManager::BuildingSpriteManager()
 
 void BuildingSpriteManager::removeRessource(QString id)
 {
-    for (qint32 i = 0; i < m_loadedRessources.size(); ++i)
-    {
-        if (m_loadedRessources[i] == id)
-        {
-            m_loadedRessources.removeAt(i);
-            break;
-        }
-    }
+    removeLoadedRessource(id);
 }
 
 qint32 BuildingSpriteManager::getBuildingGroup(qint32 i)

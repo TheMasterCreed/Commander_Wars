@@ -73,7 +73,7 @@ void SimpleProductionSystem::initialize()
 {
     if (!m_init)
     {
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            JsThis::getJsThis(m_owner),
                            GameMap::getMapJsThis(m_owner->getMap())});
         QJSValue erg = dispatchScriptFunction(QStringLiteral("initializeSimpleProductionSystem"), args);
@@ -102,7 +102,7 @@ bool SimpleProductionSystem::buildUnit(QmlVectorBuilding* pBuildings, QmlVectorU
     executed = false;
     if (m_enabled && m_init)
     {
-        QJSValueList args({m_jsThis,
+        QJSValueList args({getJsThis(),
                            JsThis::getJsThis(m_owner),
                            JsThis::getJsThis(pBuildings),
                            JsThis::getJsThis(pUnits),
@@ -175,7 +175,7 @@ void SimpleProductionSystem::prepareProduction(QmlVectorBuilding* pBuildings, Qm
     // planning scores the whole enemy army.
     spQmlVectorUnit pEnemyUnits = m_owner->getPlayer()->getSpEnemyUnits();
     spQmlVectorBuilding pEnemyBuildings = m_owner->getPlayer()->getSpEnemyBuildings();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_owner),
                        JsThis::getJsThis(pBuildings),
                        JsThis::getJsThis(pUnits),
@@ -188,7 +188,7 @@ void SimpleProductionSystem::prepareProduction(QmlVectorBuilding* pBuildings, Qm
 void SimpleProductionSystem::onNewBuildQueue(QmlVectorBuilding* pBuildings, QmlVectorUnit* pUnits, spQmlVectorUnit &pEnemyUnits, QmlVectorBuilding * pEnemyBuildings)
 {
     m_pEnemyUnits = pEnemyUnits;
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_owner),
                        JsThis::getJsThis(pBuildings),
                        JsThis::getJsThis(pUnits),

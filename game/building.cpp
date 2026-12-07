@@ -37,13 +37,22 @@ Building::Building(QString BuildingID, GameMap* pMap)
     }
 }
 
+Building::~Building()
+{
+    if (m_indexedOwnerBucket != MapEntityIndex::INVALID_ENTITY_BUCKET && m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onBuildingRemoved(this);
+    }
+}
+
 void Building::init()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function = "init";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_BuildingID, function, args);
+    setCachedBuildingSize(getBuildingWidth(), getBuildingHeigth());
 }
 
 qint32 Building::getBuildingGroup()
@@ -97,6 +106,7 @@ QPoint Building::getOffset(Terrain* pTerrain)
 
 void Building::setMapForExtending(GameMap * newMap)
 {
+    resetIndexedLocation();
     m_pMap = newMap;
     if (m_pOwner != nullptr)
     {
@@ -107,19 +117,50 @@ void Building::setMapForExtending(GameMap * newMap)
         }
         else
         {
-            m_pOwner = nullptr;
+            reassignOwner(nullptr);
         }
     }
+}
+
+void Building::reassignOwner(Player* pOwner)
+{
+    m_pOwner = pOwner;
+    if (m_pMap != nullptr)
+    {
+        m_pMap->getEntityIndex().onBuildingOwnerChanged(this);
+    }
+}
+
+std::size_t Building::indexedOwnerBucket() const
+{
+    return m_indexedOwnerBucket;
+}
+
+std::int64_t Building::indexedTileKey() const
+{
+    return m_indexedTileKey;
+}
+
+void Building::setIndexedLocation(std::size_t bucket, std::int64_t tileKey)
+{
+    m_indexedOwnerBucket = bucket;
+    m_indexedTileKey = tileKey;
+}
+
+void Building::resetIndexedLocation()
+{
+    m_indexedOwnerBucket = MapEntityIndex::INVALID_ENTITY_BUCKET;
+    m_indexedTileKey = MapEntityIndex::INVALID_ENTITY_TILE_KEY;
 }
 
 QStringList Building::getBaseTerrain()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function = "getBaseTerrain";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function, args);
-    QStringList retList = ret.toVariant().toStringList();
+    QStringList retList = Interpreter::toStringList(ret);
     if (retList.size() == 0)
     {
         retList.append(GameMap::PLAINS);
@@ -158,7 +199,7 @@ QString Building::getDescription()
     Interpreter* pInterpreter = Interpreter::getInstance();
     // load sprite of the base terrain
     QString function = "getDescription";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function, args);
     if (ret.isString())
@@ -174,13 +215,14 @@ QString Building::getDescription()
 bool Building::getVisionHide()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getVisionHide";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isBool())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetVisionHide);
+        func.isCallable())
     {
-        return ret.toBool();
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isBool())
+        {
+            return ret.toBool();
+        }
     }
     return false;
 }
@@ -197,7 +239,7 @@ void Building::setOwner(Player* pOwner)
 {
     Player* prevOwner = m_pOwner;
     // change ownership
-    m_pOwner = pOwner;
+    reassignOwner(pOwner);
     // update sprites :)
     bool visible = true;
     
@@ -351,7 +393,7 @@ void Building::onWeatherChanged(Weather* pWeather)
     m_pWeatherOverlaySprites.clear();
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "onWeatherChanged";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pWeather),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_BuildingID, function1, args);
@@ -422,7 +464,7 @@ bool Building::isHq()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "isHq";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue erg = pInterpreter->doFunction(m_BuildingID, function1, args);
     if (erg.isBool())
@@ -498,18 +540,16 @@ void Building::updatePlayerColor(bool visible)
 qint32 Building::getVision()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getVision";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetVision);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 void Building::updateBuildingSprites(bool neutral)
@@ -523,7 +563,7 @@ void Building::updateBuildingSprites(bool neutral)
     m_pBuildingSprites.clear();
     m_addPlayerColor.clear();
     QString function1 = "loadSprites";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        neutral,
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_BuildingID, function1, args);
@@ -544,7 +584,7 @@ bool Building::canBuildingBePlaced(Terrain* pTerrain)
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "canBuildingBePlaced";
     QJSValueList args({JsThis::getJsThis(pTerrain),
-                       m_jsThis,
+                       getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
     if (ret.isBool())
@@ -562,18 +602,16 @@ QString Building::getName()
     if (m_BuildingName.isEmpty())
     {
         Interpreter* pInterpreter = Interpreter::getInstance();
-        QString function1 = "getName";
-        QJSValueList args({m_jsThis,
-                           GameMap::getMapJsThis(m_pMap)});
-        QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-        if (ret.isString())
+        if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetName);
+            func.isCallable())
         {
-            return ret.toString();
+            QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            if (ret.isString())
+            {
+                return ret.toString();
+            }
         }
-        else
-        {
-            return "";
-        }
+        return "";
     }
     return m_BuildingName;
 }
@@ -581,17 +619,21 @@ QString Building::getName()
 quint32 Building::getBaseIncome() const
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getBaseIncome";
-    QJSValueList args({GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetBaseIncome);
+        func.isCallable())
     {
-        return ret.toUInt();
+        quint32 fastIncome = 0;
+        if (pInterpreter->vanillaFastPaths().tryGetBuildingBaseIncome(func, m_jsObjectRef, m_BuildingID, fastIncome))
+        {
+            return fastIncome;
+        }
+        QJSValue ret = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toUInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Building::getIncome()
@@ -638,7 +680,7 @@ QString Building::getMinimapIcon()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getMiniMapIcon";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
     if (ret.isString())
@@ -654,18 +696,22 @@ QString Building::getMinimapIcon()
 QStringList Building::getActionList()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getActions";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
     QStringList retList;
-    if (ret.isString())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetActions);
+        func.isCallable())
     {
-        retList = ret.toString().split(",");
-    }
-    else
-    {
-        retList = ret.toVariant().toStringList();
+        if (!pInterpreter->vanillaFastPaths().tryGetBuildingActionList(func, m_jsObjectRef, m_BuildingID, retList))
+        {
+            QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+            if (ret.isString())
+            {
+                retList = ret.toString().split(",");
+            }
+            else
+            {
+                retList = Interpreter::toStringList(ret);
+            }
+        }
     }
     QStringList actionModifierList;
     if (m_pOwner != nullptr)
@@ -746,7 +792,7 @@ QVector<qint32> Building::getRepairTypes()
 
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRepairTypes";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
     auto list = ret.toVariant().toList();
@@ -784,11 +830,10 @@ QStringList Building::getConstructionList()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getConstructionList";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    QVariant var = ret.toVariant();
-    QStringList buildList = var.toStringList();
+    QStringList buildList = Interpreter::toStringList(ret);
     QStringList coUnits;
     if (m_pOwner != nullptr)
     {
@@ -856,7 +901,7 @@ void Building::endOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "endOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_BuildingID, function1, args);
 }
@@ -865,7 +910,7 @@ void Building::startOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "startOfTurn";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     pInterpreter->doFunction(m_BuildingID, function1, args);
 }
@@ -873,138 +918,134 @@ void Building::startOfTurn()
 qint32 Building::getOffensiveBonus()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getOffensiveBonus";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetOffensiveBonus);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Building::getPowerChargeBonus()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getPowerChargeBonus";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetPowerChargeBonus);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Building::getCostModifier(const QString & id, qint32 baseCost, QPoint position)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getCostReduction";
-    QJSValueList args({m_jsThis,
-                       id,
-                       baseCost,
-                       position.x(),
-                       position.y(),
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetCostReduction);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    pInterpreter->internString(id),
+                                                    baseCost,
+                                                    position.x(),
+                                                    position.y(),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Building::getDefensiveBonus()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getDefensiveBonus";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetDefensiveBonus);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Building::getVisionBonus()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getVisionBonus";
-    QJSValueList args({m_jsThis,
-                       GameMap::getMapJsThis(m_pMap)});
-    QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (ret.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetVisionBonus);
+        func.isCallable())
     {
-        return ret.toInt();
+        QJSValue ret = pInterpreter->invokeResolved(func, getJsThis(), GameMap::getMapJsThis(m_pMap));
+        if (ret.isNumber())
+        {
+            return ret.toInt();
+        }
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 qint32 Building::getOffensiveFieldBonus(GameAction* pAction, Unit* pAttacker, QPoint atkPosition,Unit* pDefender,  QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getOffensiveFieldBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    QJSValue erg = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetOffensiveFieldBonus);
+        func.isCallable())
     {
-        ergValue += erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pAttacker),
+                                                    atkPosition.x(),
+                                                    atkPosition.y(),
+                                                    JsThis::getJsThis(pDefender),
+                                                    defPosition.x(),
+                                                    defPosition.y(),
+                                                    isDefender,
+                                                    JsThis::getJsThis(pAction),
+                                                    static_cast<qint32>(luckMode),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    return ergValue;
+    return 0;
 }
 
 qint32 Building::getDeffensiveFieldBonus(GameAction* pAction, Unit* pAttacker, QPoint atkPosition, Unit* pDefender, QPoint defPosition, bool isDefender, GameEnums::LuckDamageMode luckMode)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getDeffensiveFieldBonus";
-    QJSValueList args({m_jsThis,
-                       JsThis::getJsThis(pAttacker),
-                       atkPosition.x(),
-                       atkPosition.y(),
-                       JsThis::getJsThis(pDefender),
-                       defPosition.x(),
-                       defPosition.y(),
-                       isDefender,
-                       JsThis::getJsThis(pAction),
-                       luckMode,
-                       GameMap::getMapJsThis(m_pMap)});
-    qint32 ergValue = 0;
-    QJSValue erg = pInterpreter->doFunction(m_BuildingID, function1, args);
-    if (erg.isNumber())
+    if (QJSValue func = pInterpreter->tryResolveSlot(m_jsObjectRef, m_BuildingID, JsCallbackId::GetDeffensiveFieldBonus);
+        func.isCallable())
     {
-        ergValue += erg.toInt();
+        QJSValue erg = pInterpreter->invokeResolved(func,
+                                                    getJsThis(),
+                                                    JsThis::getJsThis(pAttacker),
+                                                    atkPosition.x(),
+                                                    atkPosition.y(),
+                                                    JsThis::getJsThis(pDefender),
+                                                    defPosition.x(),
+                                                    defPosition.y(),
+                                                    isDefender,
+                                                    JsThis::getJsThis(pAction),
+                                                    static_cast<qint32>(luckMode),
+                                                    GameMap::getMapJsThis(m_pMap));
+        if (erg.isNumber())
+        {
+            return erg.toInt();
+        }
     }
-    return ergValue;
+    return 0;
 }
 qint32 Building::getBuildingWidth()
 {
@@ -1038,11 +1079,27 @@ qint32 Building::getBuildingHeigth()
     }
 }
 
+qint32 Building::getCachedBuildingWidth() const
+{
+    return m_buildingWidth;
+}
+
+qint32 Building::getCachedBuildingHeight() const
+{
+    return m_buildingHeight;
+}
+
+void Building::setCachedBuildingSize(qint32 width, qint32 height)
+{
+    m_buildingWidth = width > 0 ? width : 1;
+    m_buildingHeight = height > 0 ? height : 1;
+}
+
 bool Building::getIsAttackable(qint32 x, qint32 y)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getIsAttackable";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        x,
                        y,
                        GameMap::getMapJsThis(m_pMap)});
@@ -1060,7 +1117,7 @@ QmlVectorPoint* Building::getActionTargetFields()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getActionTargetFields";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
     if (ret.isQObject())
@@ -1076,17 +1133,17 @@ QPoint Building::getActionTargetOffset()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getActionTargetOffset";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
-    return ret.toVariant().toPoint();
+    return qjsvalue_cast<QPoint>(ret);
 }
 
 qreal Building::getDamage(Unit* pUnit)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getDamage";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
@@ -1101,7 +1158,7 @@ GameEnums::BuildingTarget Building::getBuildingTargets()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getBuildingTargets";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        GameMap::getMapJsThis(m_pMap)});
     QJSValue ret = pInterpreter->doFunction(m_BuildingID, function1, args);
     if (ret.isNumber())
@@ -1209,7 +1266,7 @@ bool Building::canRepair(Unit* pUnit, bool always)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "canRepair";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(pUnit),
                        GameMap::getMapJsThis(m_pMap),
                        always});
@@ -1234,23 +1291,42 @@ bool Building::isCaptureOrMissileBuilding(bool hasSiloTarget)
 bool Building::isCaptureBuilding()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
-    QString function1 = "getCapturableBuildings";
-    QJSValueList args({GameMap::getMapJsThis(m_pMap)});
-    QJSValue erg = pInterpreter->doFunction(CoreAI::ACTION_CAPTURE, function1, args);
-    bool capturable = erg.toVariant().toStringList().contains(m_BuildingID);
-    return capturable;
+    if (QJSValue func = pInterpreter->tryResolveSlot(CoreAI::ACTION_CAPTURE, JsCallbackId::GetCapturableBuildings);
+        func.isCallable())
+    {
+        bool capturable = false;
+        if (pInterpreter->vanillaFastPaths().tryIsCaptureBuilding(func, m_BuildingID, capturable))
+        {
+            return capturable;
+        }
+        QJSValue erg = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
+        return Interpreter::toStringList(erg).contains(m_BuildingID);
+    }
+    return false;
 }
 
 bool Building::isMissile()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
-    const QJSValueList arguments{GameMap::getMapJsThis(m_pMap)};
-    const QJSValue action = pInterpreter->getGlobal(actionId);
-    const QString hook = action.property(QStringLiteral("getMissileLaunchBuildings")).isCallable()
-        ? QStringLiteral("getMissileLaunchBuildings") : QStringLiteral("getMissileBuildings");
-    const auto buildings = pInterpreter->doFunction(actionId, hook, arguments);
-    return buildings.isArray() && buildings.toVariant().toStringList().contains(m_BuildingID);
+    const auto launchLookup = pInterpreter->callbackRegistry().lookupFallback(actionId, QStringLiteral("getMissileLaunchBuildings"));
+    if (launchLookup.state == CallbackLookupState::Callable)
+    {
+        QJSValue erg = pInterpreter->invokeResolved(launchLookup.handle, GameMap::getMapJsThis(m_pMap));
+        return Interpreter::toStringList(erg).contains(m_BuildingID);
+    }
+    if (QJSValue func = pInterpreter->tryResolveSlot(CoreAI::ACTION_MISSILE, JsCallbackId::GetMissileBuildings);
+        func.isCallable())
+    {
+        bool missile = false;
+        if (pInterpreter->vanillaFastPaths().tryIsMissileBuilding(func, m_BuildingID, missile))
+        {
+            return missile;
+        }
+        QJSValue erg = pInterpreter->invokeResolved(func, GameMap::getMapJsThis(m_pMap));
+        return Interpreter::toStringList(erg).contains(m_BuildingID);
+    }
+    return false;
 }
 
 bool Building::isProductionBuilding()
@@ -1363,13 +1439,14 @@ void Building::deserializer(QDataStream& pStream, bool fast)
         pStream >> id;
         m_BuildingID = id;
     }
+    m_jsObjectRef.reset();
     if (!fast)
     {
         init();
     }
     qint32 playerID = -1;
     pStream >> playerID;
-    m_pOwner = m_pMap->getPlayer(playerID);
+    reassignOwner(m_pMap->getPlayer(playerID));
     if (version > 1)
     {
         qint32 newHp = 0;

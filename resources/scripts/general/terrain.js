@@ -139,6 +139,7 @@ var TERRAIN =
     {
         return -1;
     },
+    getVision : null,
 
     getBonusVision : function(unit, terrain, map)
     {

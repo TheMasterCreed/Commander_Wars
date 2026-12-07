@@ -14,6 +14,11 @@
 #include "resource_management/coperkmanager.h"
 #include "resource_management/gamemanager.h"
 
+namespace
+{
+    constexpr std::size_t ACTION_MASK_WORD_BITS = 64;
+}
+
 GameRules::GameRules(GameMap* pMap)
     : m_RoundTimer(this),
       m_pMap(pMap)
@@ -33,6 +38,9 @@ void GameRules::resetArrays()
     m_COBannlist.clear();
     m_allowedPerks.clear();
     m_allowedActions.clear();
+    m_allowedActionsMask.inlineBits = 0;
+    m_allowedActionsMask.overflowBits.clear();
+    m_allowedActionsEpoch = 0;
     m_observerList.clear();
     m_GameRules.clear();
     m_FogSprites.clear();
@@ -216,6 +224,7 @@ void GameRules::reset()
     m_RoundTimer.setSingleShot(true);
     m_allowedPerks = COPerkManager::getInstance()->getLoadedRessources();
     m_allowedActions = GameManager::getInstance()->getLoadedRessources();
+    rebuildAllowedActionsMask();
 }
 
 void GameRules::onGameStart()
@@ -1391,10 +1400,67 @@ QStringList GameRules::getAllowedActions() const
     return m_allowedActions;
 }
 
+void GameRules::rebuildAllowedActionsMask() const
+{
+    m_allowedActionsMask.inlineBits = 0;
+    m_allowedActionsMask.overflowBits.clear();
+    GameManager* pGameManager = GameManager::getInstance();
+    for (const QString & actionId : m_allowedActions)
+    {
+        const qint32 idx = pGameManager->getIndex(actionId);
+        if (idx >= 0)
+        {
+            const std::size_t bit = static_cast<std::size_t>(idx);
+            if (bit < ACTION_MASK_WORD_BITS)
+            {
+                m_allowedActionsMask.inlineBits |= (std::uint64_t{1} << bit);
+            }
+            else
+            {
+                const std::size_t word = (bit - ACTION_MASK_WORD_BITS) / ACTION_MASK_WORD_BITS;
+                const std::size_t shift = (bit - ACTION_MASK_WORD_BITS) % ACTION_MASK_WORD_BITS;
+                if (word >= m_allowedActionsMask.overflowBits.size())
+                {
+                    m_allowedActionsMask.overflowBits.resize(word + 1, 0);
+                }
+                m_allowedActionsMask.overflowBits[word] |= (std::uint64_t{1} << shift);
+            }
+        }
+    }
+    m_allowedActionsEpoch = pGameManager->getIndexEpoch();
+}
+
+bool GameRules::isActionAllowed(const QString & actionId) const
+{
+    GameManager* pGameManager = GameManager::getInstance();
+    if (m_allowedActionsEpoch != pGameManager->getIndexEpoch())
+    {
+        rebuildAllowedActionsMask();
+    }
+    const qint32 idx = pGameManager->getIndex(actionId);
+    if (idx < 0)
+    {
+        return m_allowedActions.contains(actionId);
+    }
+    const std::size_t bit = static_cast<std::size_t>(idx);
+    if (bit < ACTION_MASK_WORD_BITS)
+    {
+        return (m_allowedActionsMask.inlineBits & (std::uint64_t{1} << bit)) != 0;
+    }
+    const std::size_t word = (bit - ACTION_MASK_WORD_BITS) / ACTION_MASK_WORD_BITS;
+    if (word >= m_allowedActionsMask.overflowBits.size())
+    {
+        return false;
+    }
+    const std::size_t shift = (bit - ACTION_MASK_WORD_BITS) % ACTION_MASK_WORD_BITS;
+    return (m_allowedActionsMask.overflowBits[word] & (std::uint64_t{1} << shift)) != 0;
+}
+
 void GameRules::setAllowedActions(const QStringList & allowedActions)
 {
     m_allowedActions = allowedActions;
     m_actionBannlistEdited = true;
+    rebuildAllowedActionsMask();
 }
 
 QStringList GameRules::getAllowedPerks() const
@@ -1890,6 +1956,7 @@ void GameRules::deserializer(QDataStream& pStream, bool)
         m_allowedPerks = COPerkManager::getInstance()->getLoadedRessources();
         m_allowedActions = GameManager::getInstance()->getDefaultActionbBannlist();
     }
+    rebuildAllowedActionsMask();
     if (version > 14)
     {
         pStream >> size;

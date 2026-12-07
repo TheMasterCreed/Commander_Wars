@@ -174,7 +174,7 @@ void SituationEvaluator::updateHpDamage(qint32 basePosition, const HeavyAiShared
                                pInterpreter->toScriptValue(erg),
                                QJSValue(static_cast<qint32>(GameEnums::AttackRangeCheck_None))});
             QJSValue jsErg = pInterpreter->doFunction(CoreAI::ACTION_FIRE, func, args);
-            erg = jsErg.toVariant().toRectF();
+            erg = qjsvalue_cast<QRectF>(jsErg);
             m_inputVector(0, 0, basePosition + enemyUnit) = erg.x() * Unit::MAX_UNIT_HP / Unit::DAMAGE_100;
         }
         else

@@ -257,6 +257,12 @@ GameAnimation* GameAnimationFactory::createBattleAnimation(GameMap* pMap, Terrai
                                            atkDamage, pAtkTerrain->Terrain::getX(), pAtkTerrain->Terrain::getY(), pAtkUnit->getUnitID(), pAtkUnit->getOwner()->getPlayerID(), (atkEndHp <= 0),
                                            defDamage, pDefTerrain->Terrain::getX(), pDefTerrain->Terrain::getY(), pDefUnit->getUnitID(), pDefUnit->getOwner()->getPlayerID(), (defEndHp <= 0),
                                            pDefUnit->getOwner()->getFieldVisible(pAtkTerrain->Terrain::getX(), pAtkTerrain->Terrain::getY()));
+        if (Mainapp::getInstance()->getNoUi())
+        {
+            // Headless runs still need a real GameAnimation handle for queued animations and post-battle JS callbacks.
+            pRet = createSpAnimation(pMap, pDefTerrain->Terrain::getX(), pDefTerrain->Terrain::getY(), 1);
+            return pRet.get();
+        }
         auto battleViewMode = Settings::getInstance()->getBattleAnimationType();
         if (battleViewMode == GameEnums::BattleAnimationType_Overworld)
         {
@@ -364,8 +370,13 @@ GameAnimation* GameAnimationFactory::createBattleAnimation(GameMap* pMap, Terrai
     }
     else
     {
-        // attacking building or terrain
-        pRet = createSpAnimation(pMap, pDefTerrain->Terrain::getX(), pDefTerrain->Terrain::getY(), 70);
+        if (Mainapp::getInstance()->getNoUi())
+        {
+            pRet = createSpAnimation(pMap, pDefTerrain->Terrain::getX(), pDefTerrain->Terrain::getY(), 1);
+            return pRet.get();
+        }
+        constexpr quint32 BUILDING_SHOT_FRAME_TIME_MS = 70;
+        pRet = createSpAnimation(pMap, pDefTerrain->Terrain::getX(), pDefTerrain->Terrain::getY(), BUILDING_SHOT_FRAME_TIME_MS);
         pRet->addSprite("blackhole_shot", -GameMap::getImageSize() * 0.5f, -GameMap::getImageSize() * 0.5f, 0, 2.0f);
         pRet->setSound("talongunhit.wav", 1);
     }
@@ -582,25 +593,25 @@ void GameAnimationFactory::printActiveAnimations()
 bool GameAnimationFactory::shouldSkipDialog(GameAnimationDialog* pDialogAnimation)
 {
     bool dialogEnabled = Settings::getInstance()->getDialogAnimation();
-    return pDialogAnimation != nullptr && !dialogEnabled;
+    return pDialogAnimation != nullptr && (Mainapp::getInstance()->getNoUi() || !dialogEnabled);
 }
 
 bool GameAnimationFactory::shouldSkipCapture(GameAnimationCapture* pGameAnimationCapture)
 {
     bool captureEnabled = Settings::getInstance()->getCaptureAnimation();
-    return pGameAnimationCapture != nullptr && !captureEnabled;
+    return pGameAnimationCapture != nullptr && (Mainapp::getInstance()->getNoUi() || !captureEnabled);
 }
 
 bool GameAnimationFactory::shouldSkipDay2Day(GameAnimationNextDay* pGameAnimationNextDay)
 {
     bool day2dayEnabled = Settings::getInstance()->getDay2dayScreen();
-    return pGameAnimationNextDay != nullptr && !day2dayEnabled;
+    return pGameAnimationNextDay != nullptr && (Mainapp::getInstance()->getNoUi() || !day2dayEnabled);
 }
 
 bool GameAnimationFactory::shouldSkipMovement(GameAnimationWalk* pGameAnimationWalk)
 {
     bool movementEnabled = Settings::getInstance()->getMovementAnimations();
-    return pGameAnimationWalk != nullptr && !movementEnabled;
+    return pGameAnimationWalk != nullptr && (Mainapp::getInstance()->getNoUi() || !movementEnabled);
 }
 
 bool GameAnimationFactory::shouldSkipBattleAnimation(BattleAnimation* pBattleAnimation)
@@ -608,6 +619,10 @@ bool GameAnimationFactory::shouldSkipBattleAnimation(BattleAnimation* pBattleAni
     bool battleActive = true;
     if (pBattleAnimation != nullptr)
     {
+        if (Mainapp::getInstance()->getNoUi())
+        {
+            return true;
+        }
         GameMap* pMap = pBattleAnimation->getMap();
         GameEnums::BattleAnimationMode animMode = Settings::getInstance()->getBattleAnimationMode();
         Unit* pAtkUnit = pBattleAnimation->getAtkUnit();
@@ -670,5 +685,5 @@ bool GameAnimationFactory::shouldSkipBattleAnimation(BattleAnimation* pBattleAni
 
 bool GameAnimationFactory::shouldSkipOtherAnimation(GameAnimation* pBattleAnimation)
 {
-    return !Settings::getInstance()->getOverworldAnimations();
+    return Mainapp::getInstance()->getNoUi() || !Settings::getInstance()->getOverworldAnimations();
 }

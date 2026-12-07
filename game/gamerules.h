@@ -1,6 +1,8 @@
 #ifndef GAMERULES_H
 #define GAMERULES_H
 
+#include <cstdint>
+#include <vector>
 #include <QObject>
 
 #include "coreengine/fileserializable.h"
@@ -357,15 +359,8 @@ public:
      * @param allowedPerks
      */
     Q_INVOKABLE void setAllowedPerks(const QStringList & allowedPerks);
-    /**
-     * @brief getAllowedActions
-     * @return
-     */
     Q_INVOKABLE QStringList getAllowedActions() const;
-    /**
-     * @brief setAllowedActions
-     * @param allowedActions
-     */
+    Q_INVOKABLE bool isActionAllowed(const QString & actionId) const;
     Q_INVOKABLE void setAllowedActions(const QStringList & allowedActions);
     /**
      * @brief getTeamFacingUnits
@@ -743,8 +738,17 @@ private:
     bool m_perkBannlistEdited{false};
     QStringList m_allowedPerks;
     bool m_actionBannlistEdited{false};
+    struct ActionMask
+    {
+        std::uint64_t inlineBits{0};
+        std::vector<std::uint64_t> overflowBits;
+    };
+    void rebuildAllowedActionsMask() const;
+
     bool m_singleCo{false};
     QStringList m_allowedActions;
+    mutable ActionMask m_allowedActionsMask;
+    mutable quint64 m_allowedActionsEpoch{0};
     qreal m_powerGainSpeed{1.0};
     quint8 m_terrainDefense{10};
     bool m_hpDefenseReduction{true};

@@ -29,7 +29,7 @@ void GameRule::init()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "init";
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     pInterpreter->doFunction(m_RuleID, function1, args);
 }
 
@@ -37,7 +37,7 @@ QStringList GameRule::getRuleType()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleType";
-    QJSValueList args({m_jsThis,});
+    QJSValueList args({getJsThis(),});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
     if (ret.isString())
     {
@@ -45,7 +45,7 @@ QStringList GameRule::getRuleType()
     }
     else
     {
-        return ret.toVariant().toStringList();
+        return Interpreter::toStringList(ret);
     }
 }
 
@@ -55,7 +55,7 @@ QString GameRule::getRuleName(qint32 itemNumber)
     QString function1 = "getRuleName";
     QJSValueList args({JsThis::getJsThis(nullptr),
         QJSValue(itemNumber),
-        m_jsThis,});
+        getJsThis(),});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
     if (ret.isString())
     {
@@ -71,7 +71,7 @@ QString GameRule::getRuleCategory(qint32 itemNumber)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleCategory";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
         QJSValue(itemNumber),
         });
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
@@ -88,7 +88,7 @@ void GameRule::setRuleValue(qint32 value, qint32 itemNumber)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "setRuleValue";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        QJSValue(value),
                        QJSValue(itemNumber)});
     pInterpreter->doFunction(m_RuleID, function1, args);
@@ -130,7 +130,7 @@ qint32 GameRule::getRuleValue(qint32 itemNumber)
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getRuleValue";
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        QJSValue(itemNumber)});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
     if (ret.isNumber())
@@ -149,7 +149,7 @@ QString GameRule::getRuleDescription(qint32 itemNumber)
     QString function1 = "getRuleDescription";
     QJSValueList args({JsThis::getJsThis(nullptr),
                        QJSValue(itemNumber),
-                       m_jsThis});
+                       getJsThis()});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
     if (ret.isString())
     {
@@ -165,7 +165,7 @@ bool GameRule::getIsDisabled()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "getIsDisabled";
-    QJSValueList args({m_jsThis});
+    QJSValueList args({getJsThis()});
     QJSValue ret = pInterpreter->doFunction(m_RuleID, function1, args);
     if (ret.isBool())
     {

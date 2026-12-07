@@ -33,7 +33,7 @@ IngameInfoBar::IngameInfoBar(GameMenue *pMenu, GameMap *pMap)
     Interpreter::setCppOwnerShip(this);
     setupJsThis(this);
     Interpreter * pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                         JsThis::getJsThis(m_pMap.data())});
     QJSValue erg = pInterpreter->doFunction("IngameInfoBar", "preInitValues", args);
 
@@ -87,7 +87,7 @@ void IngameInfoBar::updatePlayerInfo()
     }
     pMainapp->pauseRendering();
     Interpreter * pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_pMap.data())});
     pInterpreter->doFunction("IngameInfoBar", "updatePlayerInfo", args);
     pMainapp->continueRendering();
@@ -159,7 +159,7 @@ void IngameInfoBar::updateTerrainInfoInternal()
     m_LastX = m_newX;
     m_LastY = m_newY;
     Interpreter * pInterpreter = Interpreter::getInstance();
-    QJSValueList args({m_jsThis,
+    QJSValueList args({getJsThis(),
                        JsThis::getJsThis(m_pMap.data()),
                        m_LastX,
                        m_LastY});

@@ -5,6 +5,7 @@
 
 #include "coreengine/scriptvariables.h"
 #include "coreengine/fileserializable.h"
+#include "coreengine/jscallbackregistry.h"
 #include "coreengine/jsthis.h"
 
 #include "game/unit.h"
@@ -52,6 +53,7 @@ public:
     Q_INVOKABLE qint32 getOffensiveModifier();
     Q_INVOKABLE qint32 getDefensiveModifier();
     Q_INVOKABLE qint32 getMovementCostModifier(Unit* pUnit, Terrain* pTerrain);
+    bool hasMovementCostModifier();
     Q_INVOKABLE qint32 getMovementpointModifier(Unit* pUnit, Terrain* pTerrain);
     Q_INVOKABLE qint32 getFirerangeModifier(Unit* pUnit, Terrain* pTerrain);
     Q_INVOKABLE qint32 getMinFirerangeModifier(Unit* pUnit, Terrain* pTerrain);
@@ -65,6 +67,7 @@ public:
     }
 private:
     QString m_WeatherId;
+    JsObjectRef m_jsObjectRef;
     ScriptVariables m_Variables;
     GameMap* m_pMap{nullptr};
 };

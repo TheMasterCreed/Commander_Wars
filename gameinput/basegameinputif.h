@@ -17,6 +17,21 @@ class BaseGamemenu;
 class BaseGameInputIF;
 using spBaseGameInputIF = std::shared_ptr<BaseGameInputIF>;
 
+struct MoveCostEntry
+{
+    qint32 cost{0};
+    bool fixed{false};
+};
+
+struct MoveCostMap
+{
+    std::vector<MoveCostEntry> entries;
+    qint32 width{0};
+    qint32 height{0};
+    bool inBounds(qint32 x, qint32 y) const;
+    std::size_t index(qint32 x, qint32 y) const;
+};
+
 class BaseGameInputIF : public QObject, public FileSerializable, public JsThis
 {
     Q_OBJECT
@@ -96,7 +111,7 @@ protected:
     /**
      * @brief m_MoveCostMap move cost modifier map for the ai
      */
-    std::vector<std::vector<std::tuple<qint32, bool>>> m_MoveCostMap;
+    MoveCostMap m_MoveCostMap;
     GameMap* m_pMap{nullptr};
     BaseGamemenu* m_pMenu{nullptr};
     bool m_initDone{false};
