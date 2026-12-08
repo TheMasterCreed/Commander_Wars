@@ -1424,6 +1424,8 @@ namespace Coordinator
         fc->geoUnloadedCargoGen.assign(m_unitCount, 0);
         fc->geoUnloadedCargoTile.assign(m_unitCount, INVALID_TILE);
         fc->repairTileBlockedGen.assign(m_cellCount, 0);
+        fc->coverSqGen.assign(m_cellCount, 0);
+        fc->coverSqVal.assign(m_cellCount, 0);
         fc->friendlyReach = createOccReachState(m_unitCount);
         fc->enemyReach = createOccReachState(m_unitCount);
         fc->transportMemo = createTransportMemoState();
@@ -1536,6 +1538,69 @@ namespace Coordinator
         }
 
         cache.unitRanges.resize(m_unitCount);
+        cache.unitProdTmplIdx.assign(m_unitCount, NO_UNIT);
+        if (m_productionModel != nullptr && m_productionModel->valid())
+        {
+            const auto & prodTmpls = m_productionModel->input().templates;
+            for (std::size_t u = 0; u < m_unitCount && u < m_knowledge.units().size(); ++u)
+            {
+                const QString & uid = m_knowledge.units()[u].unitId;
+                if (uid.isEmpty())
+                    continue;
+                for (std::size_t ti = 0; ti < prodTmpls.size(); ++ti)
+                {
+                    if (prodTmpls[ti].unitId.compare(uid, Qt::CaseInsensitive) == 0)
+                    {
+                        cache.unitProdTmplIdx[u] = static_cast<int>(ti);
+                        break;
+                    }
+                }
+            }
+        }
+        static constexpr std::size_t MAX_FLAT_DEFENSE_ENTRIES = 65536;
+        if (m_local.defense && m_unitCount > 0 && m_cellCount > 0 &&
+            m_unitCount <= MAX_FLAT_DEFENSE_ENTRIES / m_cellCount)
+        {
+            cache.flatDefenseTable.resize(m_unitCount * m_cellCount);
+            const int w = m_local.width;
+            const int h = m_local.height;
+            int minStars = std::numeric_limits<int>::max();
+            bool uniformRule = true;
+            for (std::size_t u = 0; u < m_unitCount; ++u)
+            {
+                const int ki = static_cast<int>(u);
+                const std::size_t base = u * m_cellCount;
+                for (int y = 0; y < h; ++y)
+                {
+                    const std::size_t rowBase = base + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+                    for (int x = 0; x < w; ++x)
+                    {
+                        const TerrainDefenseRule r = m_local.defense(ki, {x, y});
+                        cache.flatDefenseTable[rowBase + static_cast<std::size_t>(x)] = r;
+                        minStars = std::min(minStars, r.stars);
+                    }
+                }
+                const TerrainDefenseRule & first = cache.flatDefenseTable[base];
+                if (first.defensePerStar < 0)
+                    uniformRule = false;
+                if (uniformRule)
+                {
+                    for (std::size_t c = 1; c < m_cellCount; ++c)
+                    {
+                        const TerrainDefenseRule & r = cache.flatDefenseTable[base + c];
+                        if (r.defensePerStar != first.defensePerStar || r.hpScaled != first.hpScaled ||
+                            r.formula != first.formula || r.luck != first.luck)
+                        {
+                            uniformRule = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            cache.minDefenseStars = minStars < std::numeric_limits<int>::max() ? minStars : 0;
+            cache.flatDefenseValid = true;
+            cache.flatDefenseMinBoundValid = uniformRule;
+        }
         std::vector<std::pair<qint32, int>> enemyIdPairs;
         for (int ki = 0; ki < static_cast<int>(m_local.units.size()); ++ki)
         {

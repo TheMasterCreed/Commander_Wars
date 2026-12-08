@@ -230,6 +230,50 @@ namespace Coordinator
             const std::vector<TilePoint> * path{nullptr};
         };
 
+        struct CapThreatDef
+        {
+            int sortKey{NO_UNIT};
+            int maxR{1};
+            double hp{0.0};
+            double baseDmg{0.0};
+            int attackT{UNIFIED_UNREACHABLE_COST};
+            TerrainDefenseRule counterDef{};
+            double counterBase{0.0};
+        };
+
+        struct FactorySpawnCacheKey
+        {
+            TilePoint tile{INVALID_TILE};
+            int capTmplIdx{NO_UNIT};
+            int firstStrikeTurn{0};
+            int minFinish{0};
+            qint32 excludedOwnerId{NO_OWNER};
+            bool defenderIsEnemy{false};
+            bool capCountersMelee{false};
+            std::uint64_t attSiteMask{0};
+            std::uint64_t defSiteMask{0};
+
+            friend bool operator==(const FactorySpawnCacheKey &, const FactorySpawnCacheKey &) = default;
+        };
+
+        struct FactorySpawnCacheKeyHash
+        {
+            std::size_t operator()(const FactorySpawnCacheKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.tile.x);
+                h = hashCombine(h, static_cast<std::size_t>(k.tile.y));
+                h = hashCombine(h, static_cast<std::size_t>(k.capTmplIdx));
+                h = hashCombine(h, static_cast<std::size_t>(k.firstStrikeTurn));
+                h = hashCombine(h, static_cast<std::size_t>(k.minFinish));
+                h = hashCombine(h, static_cast<std::size_t>(k.excludedOwnerId));
+                h = hashCombine(h, static_cast<std::size_t>(k.defenderIsEnemy) |
+                                       (static_cast<std::size_t>(k.capCountersMelee) << 1));
+                h = hashCombine(h, static_cast<std::size_t>(k.attSiteMask));
+                h = hashCombine(h, static_cast<std::size_t>(k.defSiteMask));
+                return h;
+            }
+        };
+
         bool pathTrapsTile(
             const std::vector<TilePoint> * path,
             TilePoint origin, TilePoint dest,
@@ -295,11 +339,18 @@ namespace Coordinator
         };
 
         enum class StrategicTravelContext { OwnCapture, EnemyCapture, EnemySiloRace, Count };
+        static constexpr std::size_t OVERFLOW_TRAVEL_RING_CAP = 64;
+        static constexpr std::size_t CHAINED_OVERFLOW_TRAVEL_CAP = 64;
+        static constexpr std::size_t MAX_FACTORY_SPAWN_CACHE_ENTRIES = 4096;
+        static constexpr std::size_t FACTORY_SITE_MASK_MAX_SITES = 64;
+        static constexpr std::size_t FACTORY_SPAWN_CACHE_INITIAL_BUCKETS = 256;
+
         struct StrategicTravelRecord
         {
             static constexpr int INVALID_GRID = -1;
             int grid{INVALID_GRID};
             TilePoint origin{INVALID_TILE};
+            TilePoint capperOrigin{INVALID_TILE};
             int movement{0};
             int window{0};
             bool ignoresCollision{false};
@@ -316,8 +367,15 @@ namespace Coordinator
         {
             std::array<StrategicTravelRecord, 2> entries;
         };
+        struct OverflowTravelRing
+        {
+            std::vector<StrategicTravelRecord> entries;
+            std::size_t cursor{0};
+        };
         using TravelRecords = std::vector<StrategicTravelSlot>;
         std::array<TravelRecords, static_cast<std::size_t>(StrategicTravelContext::Count)> strategicTravel;
+        std::array<std::vector<OverflowTravelRing>, static_cast<std::size_t>(StrategicTravelContext::Count)> overflowTravel;
+        std::array<OverflowTravelRing, static_cast<std::size_t>(StrategicTravelContext::Count)> chainedOverflowTravel;
         std::vector<std::pair<std::size_t, std::size_t>> workerTravelDeltaSlots;
 
         struct EnemyRepairUnitSig
@@ -355,11 +413,13 @@ namespace Coordinator
         std::unordered_map<SeqStockCacheKey, SeqStockCacheEntry, SeqStockCacheKeyHash> seqStockCache;
         std::unordered_map<ConservedEnemyEtaKey, std::vector<int>, ConservedEnemyEtaKeyHash> conservedEnemyEtaCache;
         std::unordered_map<EnemyRepairFuelKey, MilliFunds, EnemyRepairFuelKeyHash> enemyRepairCache;
+        std::unordered_map<FactorySpawnCacheKey, std::vector<CapThreatDef>, FactorySpawnCacheKeyHash> factorySpawnCache;
 
         void init()
         {
             seqStockCache.reserve(STOCK_MEMO_INITIAL_BUCKETS);
             conservedEnemyEtaCache.reserve(ETA_CACHE_INITIAL_BUCKETS);
+            factorySpawnCache.reserve(FACTORY_SPAWN_CACHE_INITIAL_BUCKETS);
         }
 
         void clear()
@@ -367,8 +427,16 @@ namespace Coordinator
             seqStockCache.clear();
             conservedEnemyEtaCache.clear();
             enemyRepairCache.clear();
+            factorySpawnCache.clear();
             for (auto & records : strategicTravel)
                 records.clear();
+            for (auto & rings : overflowTravel)
+                rings.clear();
+            for (auto & ring : chainedOverflowTravel)
+            {
+                ring.entries.clear();
+                ring.cursor = 0;
+            }
             workerTravelDeltaSlots.clear();
         }
     };
@@ -1104,6 +1172,7 @@ namespace Coordinator
                     (*targetIdxGenPtr)[c] = targetIdxGen;
                     (*targetIdxPtr)[c] = targets.size();
                     targets.push_back(tile);
+                    targetsPtr.reset();
                 }
             }
 
@@ -1151,12 +1220,16 @@ namespace Coordinator
                 occupancyPrepared = true;
             }
 
-            bool matchesMask(const StrategicTravelRecord & rec) const
+            bool matchesMask(const StrategicTravelRecord & rec)
             {
                 if (rec.activations.empty() || rec.hasOccupiedStops != !occupiedStops.empty() || !rec.targets)
                     return false;
-                if (targetsPtr != rec.targets && *rec.targets != targets)
-                    return false;
+                if (targetsPtr != rec.targets)
+                {
+                    if (*rec.targets != targets)
+                        return false;
+                    targetsPtr = rec.targets;
+                }
                 if (rec.oppCheckMask.size() != opposingBits.size())
                     return false;
                 for (std::size_t w = 0; w < opposingBits.size(); ++w)
@@ -1203,6 +1276,46 @@ namespace Coordinator
                 return nullptr;
             }
         };
+
+        using OverflowTravelRing = UnifiedTeamEvaluator::StockMemoState::OverflowTravelRing;
+
+        static const StrategicTravelRecord * findOverflowTravelMatch(
+            const OverflowTravelRing & ring,
+            int grid, TilePoint from, TilePoint capperPos, int movement,
+            int fieldWindow, bool ignoresCollision,
+            StrategicTravelFields & fields)
+        {
+            const std::size_t count = ring.entries.size();
+            if (count == 0)
+                return nullptr;
+            // Scan newest-first to exploit candidate-plan spatial locality.
+            std::size_t idx = (ring.cursor == 0 ? count : ring.cursor) - 1;
+            for (std::size_t step = 0; step < count; ++step)
+            {
+                const auto & rec = ring.entries[idx];
+                if (rec.grid == grid && rec.origin == from && rec.capperOrigin == capperPos &&
+                    rec.movement == movement && rec.window == fieldWindow &&
+                    rec.ignoresCollision == ignoresCollision && fields.matchesMask(rec))
+                {
+                    return &rec;
+                }
+                idx = (idx == 0 ? count : idx) - 1;
+            }
+            return nullptr;
+        }
+
+        static void storeOverflowTravelRecord(
+            OverflowTravelRing & ring, std::size_t maxCap, const StrategicTravelRecord & rec)
+        {
+            if (ring.entries.size() < maxCap)
+            {
+                ring.entries.push_back(rec);
+                ring.cursor = ring.entries.size() % maxCap;
+                return;
+            }
+            ring.entries[ring.cursor] = rec;
+            ring.cursor = (ring.cursor + 1) % maxCap;
+        }
 
         static int strategicTravelTurns(const UnifiedTeamEvaluator & self, StrategicTravelFields & fields,
                                         std::uint32_t occGen, const std::vector<std::uint32_t> & occGrid,
@@ -1255,9 +1368,14 @@ namespace Coordinator
             {
                 const std::size_t ctxIdx = static_cast<std::size_t>(fields.context);
                 const std::size_t uIdx = static_cast<std::size_t>(capper.ki);
+                const bool hasStockMemo = self.m_fast && self.m_fast->stockMemo;
+                const auto * masterStock = (self.m_isWorkerClone && self.m_masterOwner != nullptr &&
+                                            self.m_masterOwner->m_fast && self.m_masterOwner->m_fast->stockMemo)
+                    ? self.m_masterOwner->m_fast->stockMemo.get()
+                    : nullptr;
                 const StrategicTravelRecord * hitRecord = nullptr;
                 StrategicTravelSlot * priorSlot = nullptr;
-                if (from == capper.pos && self.m_fast && self.m_fast->stockMemo)
+                if (from == capper.pos && hasStockMemo)
                 {
                     fields.prepareOccupancy(self.m_local.width, self.m_local.height);
                     const auto matchSlot = [&](const StrategicTravelSlot & slot) -> const StrategicTravelRecord * {
@@ -1271,10 +1389,9 @@ namespace Coordinator
                         return nullptr;
                     };
                     // Workers read the barrier-frozen master snapshot first so hit work matches 1T/4T/8T identically.
-                    if (self.m_isWorkerClone && self.m_masterOwner != nullptr &&
-                        self.m_masterOwner->m_fast && self.m_masterOwner->m_fast->stockMemo)
+                    if (masterStock != nullptr)
                     {
-                        const auto & masterRecs = self.m_masterOwner->m_fast->stockMemo->strategicTravel[ctxIdx];
+                        const auto & masterRecs = masterStock->strategicTravel[ctxIdx];
                         if (uIdx < masterRecs.size())
                             hitRecord = matchSlot(masterRecs[uIdx]);
                     }
@@ -1297,88 +1414,166 @@ namespace Coordinator
                 {
                     if (self.m_fast && from == capper.pos)
                         ++self.m_fast->strategicTravelMisses;
-                    const bool recordMask = priorSlot != nullptr && !self.m_workerNeedsMainThread;
-                    std::vector<std::uint64_t> targetReachMask;
-                    if (recordMask)
-                        targetReachMask.assign(fields.opposingBits.size(), 0);
-                    std::vector<TilePoint> readTiles;
-                    readTiles.reserve(fields.targets.size());
-                    for (const TilePoint tile : fields.targets)
+                    const StrategicTravelRecord * overflowHit = nullptr;
+                    if (hasStockMemo)
                     {
-                        if (terrain.onGrid(tile.x, tile.y) &&
-                            (!hasStepFloor || fieldWindow == UNBOUNDED_ACTIVATIONS || !outsideTurnReach(tile, fieldWindow)))
+                        fields.prepareOccupancy(self.m_local.width, self.m_local.height);
+                        if (from == capper.pos)
                         {
-                            const std::size_t tCell = StrategicTravelFields::cellOf(tile, self.m_local.width);
-                            if (recordMask)
-                                StrategicTravelFields::setBit(targetReachMask, tCell);
-                            if (!unavailableStop(tCell, tile) &&
-                                (tile == from || UnifiedTeamEvaluator::tileEnterable(terrain, tile)))
-                                readTiles.push_back(tile);
+                            const auto & localRings = self.m_fast->stockMemo->overflowTravel[ctxIdx];
+                            if (uIdx < localRings.size())
+                            {
+                                overflowHit = findOverflowTravelMatch(
+                                    localRings[uIdx], capper.grid, from, capper.pos, capper.move,
+                                    fieldWindow, ignoresCollision, fields);
+                            }
+                            if (overflowHit == nullptr && masterStock != nullptr)
+                            {
+                                const auto & masterRings = masterStock->overflowTravel[ctxIdx];
+                                if (uIdx < masterRings.size())
+                                {
+                                    overflowHit = findOverflowTravelMatch(
+                                        masterRings[uIdx], capper.grid, from, capper.pos, capper.move,
+                                        fieldWindow, ignoresCollision, fields);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            overflowHit = findOverflowTravelMatch(
+                                self.m_fast->stockMemo->chainedOverflowTravel[ctxIdx], capper.grid, from, capper.pos,
+                                capper.move, fieldWindow, ignoresCollision, fields);
+                            if (overflowHit == nullptr && masterStock != nullptr)
+                            {
+                                overflowHit = findOverflowTravelMatch(
+                                    masterStock->chainedOverflowTravel[ctxIdx], capper.grid, from, capper.pos,
+                                    capper.move, fieldWindow, ignoresCollision, fields);
+                            }
                         }
                     }
-                    const std::span<const std::uint32_t> opposing = occGrid;
-                    const std::span<const std::uint32_t> freeStops;
-                    // Single activation needs no intermediate stop, so only opposing transit affects the BFS.
-                    const auto occupancy = ignoresCollision ? freeStops : opposing;
-                    const auto alliedStops = fieldWindow == 1 ? freeStops : fields.occupiedStops;
-                    const auto transitOnlyOpponents = ignoresCollision && fieldWindow > 1 ? opposing : freeStops;
-                    std::vector<std::uint64_t> visitedMask;
-                    const ActivationField::Limits limits{occupancy, occGen, &self.m_work,
-                        alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents,
-                        recordMask ? &visitedMask : nullptr, false};
-                    ActivationField localField;
-                    auto & travel = self.m_fast ? self.m_fast->strategicTravel : localField;
-                    const auto workBefore = self.m_work;
-                    if (!travel.build(terrain, from, capper.move, fieldWindow, readTiles, limits))
+                    const bool recordPrimary = priorSlot != nullptr && !self.m_workerNeedsMainThread;
+                    // Secondary overflow hit replays exact BFS work and primary-slot update for 100% 1T/4T/8T parity.
+                    if (overflowHit != nullptr && self.m_work >= overflowHit->work)
                     {
-                        self.m_strategicTravelBudgetExhausted = true;
-                        return UNIFIED_UNREACHABLE_COST;
-                    }
-                    std::vector<int> turns;
-                    turns.reserve(fields.targets.size());
-                    for (const TilePoint tile : fields.targets)
-                        turns.push_back(travel.activations(tile.x, tile.y));
-                    if (recordMask)
-                    {
-                        const std::size_t words = fields.opposingBits.size();
-                        std::vector<std::uint64_t> oppCheck = targetReachMask;
-                        if (!ignoresCollision || fieldWindow > 1)
+                        self.m_work -= overflowHit->work;
+                        if (recordPrimary)
                         {
-                            for (std::size_t w = 0; w < words && w < visitedMask.size(); ++w)
-                                oppCheck[w] |= visitedMask[w];
+                            if (priorSlot->entries[0].activations.empty())
+                                priorSlot->entries[0] = *overflowHit;
+                            else
+                                priorSlot->entries[1] = *overflowHit;
+                            if (self.m_isWorkerClone)
+                                self.m_fast->stockMemo->workerTravelDeltaSlots.emplace_back(ctxIdx, uIdx);
                         }
-                        std::vector<std::uint64_t> oppMasked(words, 0);
-                        for (std::size_t w = 0; w < words; ++w)
-                            oppMasked[w] = fields.opposingBits[w] & oppCheck[w];
-                        std::vector<std::uint64_t> alliedCheck;
-                        std::vector<std::uint64_t> alliedMasked;
-                        if (!fields.occupiedStops.empty())
+                        fields.turnsByProfile.emplace_back(profile, overflowHit->activations);
+                        turnsVec = &fields.turnsByProfile.back().second;
+                    }
+                    else
+                    {
+                        const bool recordOverflow = hasStockMemo && !self.m_workerNeedsMainThread;
+                        const bool recordMask = recordPrimary || recordOverflow;
+                        std::vector<std::uint64_t> targetReachMask;
+                        if (recordMask)
+                            targetReachMask.assign(fields.opposingBits.size(), 0);
+                        std::vector<TilePoint> readTiles;
+                        readTiles.reserve(fields.targets.size());
+                        for (const TilePoint tile : fields.targets)
                         {
-                            alliedCheck = targetReachMask;
-                            if (fieldWindow > 1)
+                            if (terrain.onGrid(tile.x, tile.y) &&
+                                (!hasStepFloor || fieldWindow == UNBOUNDED_ACTIVATIONS || !outsideTurnReach(tile, fieldWindow)))
+                            {
+                                const std::size_t tCell = StrategicTravelFields::cellOf(tile, self.m_local.width);
+                                if (recordMask)
+                                    StrategicTravelFields::setBit(targetReachMask, tCell);
+                                if (!unavailableStop(tCell, tile) &&
+                                    (tile == from || UnifiedTeamEvaluator::tileEnterable(terrain, tile)))
+                                    readTiles.push_back(tile);
+                            }
+                        }
+                        const std::span<const std::uint32_t> opposing = occGrid;
+                        const std::span<const std::uint32_t> freeStops;
+                        // Single activation needs no intermediate stop, so only opposing transit affects the BFS.
+                        const auto occupancy = ignoresCollision ? freeStops : opposing;
+                        const auto alliedStops = fieldWindow == 1 ? freeStops : fields.occupiedStops;
+                        const auto transitOnlyOpponents = ignoresCollision && fieldWindow > 1 ? opposing : freeStops;
+                        std::vector<std::uint64_t> visitedMask;
+                        const ActivationField::Limits limits{occupancy, occGen, &self.m_work,
+                            alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents,
+                            recordMask ? &visitedMask : nullptr, false};
+                        ActivationField localField;
+                        auto & travel = self.m_fast ? self.m_fast->strategicTravel : localField;
+                        const auto workBefore = self.m_work;
+                        if (!travel.build(terrain, from, capper.move, fieldWindow, readTiles, limits))
+                        {
+                            self.m_strategicTravelBudgetExhausted = true;
+                            return UNIFIED_UNREACHABLE_COST;
+                        }
+                        std::vector<int> turns;
+                        turns.reserve(fields.targets.size());
+                        for (const TilePoint tile : fields.targets)
+                            turns.push_back(travel.activations(tile.x, tile.y));
+                        if (recordMask)
+                        {
+                            const std::size_t words = fields.opposingBits.size();
+                            std::vector<std::uint64_t> oppCheck = targetReachMask;
+                            if (!ignoresCollision || fieldWindow > 1)
                             {
                                 for (std::size_t w = 0; w < words && w < visitedMask.size(); ++w)
-                                    alliedCheck[w] |= visitedMask[w];
+                                    oppCheck[w] |= visitedMask[w];
                             }
-                            StrategicTravelFields::clearBit(alliedCheck, StrategicTravelFields::cellOf(capper.pos, self.m_local.width));
-                            alliedMasked.resize(words, 0);
+                            std::vector<std::uint64_t> oppMasked(words, 0);
                             for (std::size_t w = 0; w < words; ++w)
-                                alliedMasked[w] = fields.alliedBits[w] & alliedCheck[w];
+                                oppMasked[w] = fields.opposingBits[w] & oppCheck[w];
+                            std::vector<std::uint64_t> alliedCheck;
+                            std::vector<std::uint64_t> alliedMasked;
+                            if (!fields.occupiedStops.empty())
+                            {
+                                alliedCheck = targetReachMask;
+                                if (fieldWindow > 1)
+                                {
+                                    for (std::size_t w = 0; w < words && w < visitedMask.size(); ++w)
+                                        alliedCheck[w] |= visitedMask[w];
+                                }
+                                StrategicTravelFields::clearBit(alliedCheck, StrategicTravelFields::cellOf(capper.pos, self.m_local.width));
+                                alliedMasked.resize(words, 0);
+                                for (std::size_t w = 0; w < words; ++w)
+                                    alliedMasked[w] = fields.alliedBits[w] & alliedCheck[w];
+                            }
+                            StrategicTravelRecord rec{capper.grid, from, capper.pos, capper.move, fieldWindow,
+                                ignoresCollision, !fields.occupiedStops.empty(), fields.saveTargets(),
+                                std::move(oppCheck), std::move(oppMasked), std::move(alliedCheck),
+                                std::move(alliedMasked), turns, workBefore - self.m_work};
+                            if (recordOverflow)
+                            {
+                                if (from == capper.pos)
+                                {
+                                    auto & rings = self.m_fast->stockMemo->overflowTravel[ctxIdx];
+                                    if (rings.size() < self.m_unitCount)
+                                        rings.resize(self.m_unitCount);
+                                    storeOverflowTravelRecord(
+                                        rings[uIdx], UnifiedTeamEvaluator::StockMemoState::OVERFLOW_TRAVEL_RING_CAP, rec);
+                                }
+                                else
+                                {
+                                    storeOverflowTravelRecord(
+                                        self.m_fast->stockMemo->chainedOverflowTravel[ctxIdx],
+                                        UnifiedTeamEvaluator::StockMemoState::CHAINED_OVERFLOW_TRAVEL_CAP, rec);
+                                }
+                            }
+                            if (recordPrimary)
+                            {
+                                // Preserve slot 0 baseline against failed-trial thrash; store subsequent misses in slot 1.
+                                if (priorSlot->entries[0].activations.empty())
+                                    priorSlot->entries[0] = std::move(rec);
+                                else
+                                    priorSlot->entries[1] = std::move(rec);
+                                if (self.m_isWorkerClone)
+                                    self.m_fast->stockMemo->workerTravelDeltaSlots.emplace_back(ctxIdx, uIdx);
+                            }
                         }
-                        StrategicTravelRecord rec{capper.grid, from, capper.move, fieldWindow, ignoresCollision,
-                            !fields.occupiedStops.empty(), fields.saveTargets(), std::move(oppCheck),
-                            std::move(oppMasked), std::move(alliedCheck), std::move(alliedMasked),
-                            turns, workBefore - self.m_work};
-                        // Preserve slot 0 baseline against failed-trial thrash; store subsequent misses in slot 1.
-                        if (priorSlot->entries[0].activations.empty())
-                            priorSlot->entries[0] = std::move(rec);
-                        else
-                            priorSlot->entries[1] = std::move(rec);
-                        if (self.m_isWorkerClone)
-                            self.m_fast->stockMemo->workerTravelDeltaSlots.emplace_back(ctxIdx, uIdx);
+                        fields.turnsByProfile.emplace_back(profile, std::move(turns));
+                        turnsVec = &fields.turnsByProfile.back().second;
                     }
-                    fields.turnsByProfile.emplace_back(profile, std::move(turns));
-                    turnsVec = &fields.turnsByProfile.back().second;
                 }
             }
             const int activations = (*turnsVec)[targetIdx];
@@ -2256,17 +2451,6 @@ namespace Coordinator
             return denialVal;
         }
 
-        struct CapThreatDef
-        {
-            int sortKey{NO_UNIT};
-            int maxR{1};
-            double hp{0.0};
-            double baseDmg{0.0};
-            int attackT{UNIFIED_UNREACHABLE_COST};
-            TerrainDefenseRule counterDef{};
-            double counterBase{0.0};
-        };
-
         struct FactoryOccView
         {
             std::uint32_t attGen{0};
@@ -2491,6 +2675,35 @@ namespace Coordinator
             }
         }
 
+        static TerrainDefenseRule fastStockDefenseAt(
+            const UnifiedTeamEvaluator & self, int ki, TilePoint at)
+        {
+            if (self.m_static && self.m_static->flatDefenseValid &&
+                ki >= 0 && static_cast<std::size_t>(ki) < self.m_static->unitCount &&
+                at.x >= 0 && at.x < self.m_local.width && at.y >= 0 && at.y < self.m_local.height)
+            {
+                const std::size_t cell = static_cast<std::size_t>(at.y) * static_cast<std::size_t>(self.m_local.width) +
+                    static_cast<std::size_t>(at.x);
+                return self.m_static->flatDefenseTable[static_cast<std::size_t>(ki) * self.m_static->cellCount + cell];
+            }
+            return self.m_local.defense ? self.m_local.defense(ki, at) : TerrainDefenseRule{};
+        }
+
+        static int cachedProdTemplateIdxForUnit(const UnifiedTeamEvaluator & self, int capKi)
+        {
+            if (capKi < 0)
+                return NO_UNIT;
+            if (self.m_static && static_cast<std::size_t>(capKi) < self.m_static->unitProdTmplIdx.size())
+                return self.m_static->unitProdTmplIdx[static_cast<std::size_t>(capKi)];
+            if (self.m_productionModel != nullptr && self.m_productionModel->valid() &&
+                static_cast<std::size_t>(capKi) < self.m_knowledge.units().size())
+            {
+                return resolveProdTemplateIdxByUnitId(
+                    self.m_productionModel->input(), self.m_knowledge.units()[static_cast<std::size_t>(capKi)].unitId);
+            }
+            return NO_UNIT;
+        }
+
         static void appendFactorySpawnDefenders(
             const UnifiedTeamEvaluator & self,
             bool defenderIsEnemy,
@@ -2510,8 +2723,7 @@ namespace Coordinator
             {
                 return;
             }
-            const int capTmplIdx = resolveProdTemplateIdxByUnitId(
-                self.m_productionModel->input(), self.m_knowledge.units()[static_cast<std::size_t>(capKi)].unitId);
+            const int capTmplIdx = cachedProdTemplateIdxForUnit(self, capKi);
             const FactoryOccView occ{occAttGen, occAttGrid, {}, occDefGen, occDefGrid, {}};
             appendFactorySpawnDefendersCore(
                 self, defenderIsEnemy, capTmplIdx, NO_OWNER, tile, firstStrikeTurn, minFinish,
@@ -2822,9 +3034,245 @@ namespace Coordinator
             return bestArr;
         }
 
+        struct CachedLiveDefReach
+        {
+            std::size_t defIdx{0};
+            int at{UNIFIED_UNREACHABLE_COST};
+            bool hasMeleeDef{false};
+            TerrainDefenseRule meleeDef{};
+        };
+
+        struct CachedSpawnDefList
+        {
+            int capTmplIdx{NO_UNIT};
+            bool capCountersMelee{false};
+            int firstStrikeTurn{0};
+            std::vector<CapThreatDef> defs;
+        };
+
+        struct TargetRiskDefCache
+        {
+            bool liveReady{false};
+            std::vector<CachedLiveDefReach> liveReach;
+            std::vector<CachedSpawnDefList> spawnLists;
+        };
+
+        struct EnemyRiskFactoryMask
+        {
+            bool valid{false};
+            std::uint64_t attSiteMask{0};
+            std::uint64_t defSiteMask{0};
+        };
+
+        static EnemyRiskFactoryMask buildEnemyRiskFactoryMask(
+            const UnifiedTeamEvaluator & self,
+            std::uint32_t occEnemyGen,
+            const std::vector<std::uint32_t> & occEnemyGrid,
+            std::uint32_t occFriendlyGen,
+            const std::vector<std::uint32_t> & occFriendlyGrid)
+        {
+            if (self.m_productionModel == nullptr || !self.m_productionModel->valid())
+                return {};
+            const auto & prodIn = self.m_productionModel->input();
+            if (prodIn.sites.empty() ||
+                prodIn.sites.size() > UnifiedTeamEvaluator::StockMemoState::FACTORY_SITE_MASK_MAX_SITES)
+            {
+                return {};
+            }
+            EnemyRiskFactoryMask out{true, 0, 0};
+            for (std::size_t si = 0; si < prodIn.sites.size(); ++si)
+            {
+                const auto & site = prodIn.sites[si];
+                if (site.owner != OwnerSign::Ours || site.tile == INVALID_TILE)
+                    continue;
+                if (site.tile.x < 0 || site.tile.x >= self.m_local.width ||
+                    site.tile.y < 0 || site.tile.y >= self.m_local.height)
+                {
+                    continue;
+                }
+                const std::size_t sCell =
+                    static_cast<std::size_t>(site.tile.y) * static_cast<std::size_t>(self.m_local.width) +
+                    static_cast<std::size_t>(site.tile.x);
+                const std::uint64_t bit = std::uint64_t{1} << si;
+                if (sCell < occEnemyGrid.size() && occEnemyGrid[sCell] == occEnemyGen)
+                    out.attSiteMask |= bit;
+                if (sCell < occFriendlyGrid.size() && occFriendlyGrid[sCell] == occFriendlyGen)
+                    out.defSiteMask |= bit;
+            }
+            return out;
+        }
+
+        static int simulateEnemyRiskCapperFinishTurn(
+            const UnifiedTeamEvaluator & self,
+            std::span<const StockDefUnitPair> friendlyDefs,
+            TargetRiskDefCache & targetCache,
+            const EnemyRiskFactoryMask & factoryMask,
+            std::vector<CapThreatDef> & simDefs,
+            bool hasConcededMask,
+            const StratCapper & cap,
+            TilePoint tile,
+            bool isActive,
+            int arrT,
+            int capPts,
+            int baseHorizon,
+            const TerrainDefenseRule & capDef,
+            std::uint32_t occEnemyGen,
+            const std::vector<std::uint32_t> & occEnemyGrid,
+            std::uint32_t occFriendlyGen,
+            const std::vector<std::uint32_t> & occFriendlyGrid)
+        {
+            const double simHp = cap.hp;
+            const int simSteps = ceilHpSteps(simHp);
+            int simCarried = isActive ? cap.carried : 0;
+            if (simSteps <= 0)
+                return baseHorizon;
+            if (simCarried >= capPts)
+                return isActive ? 0 : arrT;
+            simCarried += replyCaptureRate(cap.origRate, std::max(0, cap.origHp - simSteps), false, cap.origHp);
+            if (simCarried >= capPts)
+                return isActive ? 1 : arrT;
+
+            if (!targetCache.liveReady)
+            {
+                targetCache.liveReach.reserve(friendlyDefs.size());
+                for (std::size_t di = 0; di < friendlyDefs.size(); ++di)
+                {
+                    const auto & def = friendlyDefs[di];
+                    const int rawAt = self.unitAttackRingTurnSteppedTurns(
+                        def.ki, def.pos, tile, def.moveBudget, def.minR, def.maxR);
+                    if (rawAt >= baseHorizon)
+                        continue;
+                    const int at = std::max(1, rawAt) + 1;
+                    if (at >= baseHorizon)
+                        continue;
+                    targetCache.liveReach.push_back({di, at, false, {}});
+                }
+                targetCache.liveReady = true;
+            }
+
+            const int firstStrikeTurn = isActive ? 2 : (arrT + 1);
+            simDefs.clear();
+            const int capKi = (cap.fromLoadedTransport && cap.cargoKi != NO_UNIT) ? cap.cargoKi : cap.ki;
+            const bool capCountersMelee = self.unitCanCounterAtDistance(capKi, 1);
+            for (auto & entry : targetCache.liveReach)
+            {
+                const auto & def = friendlyDefs[entry.defIdx];
+                if (def.ki == capKi)
+                    continue;
+                const double defHp = hasConcededMask
+                    ? postOvermatchSurvivalHp(self, def.ki, false, def.hp, def.cost, arrT)
+                    : def.hp;
+                if (defHp <= 0.0)
+                    continue;
+                const double bD = self.maxWeaponBaseDamage(def.ki, capKi, def.minR);
+                if (bD <= 0.0)
+                    continue;
+                TerrainDefenseRule cDef{};
+                double cBase = 0.0;
+                if (def.maxR == 1 && capCountersMelee)
+                {
+                    cBase = self.maxWeaponBaseDamage(capKi, def.ki, 1);
+                    if (cBase > 0.0)
+                    {
+                        if (!entry.hasMeleeDef)
+                        {
+                            entry.meleeDef = self.bestMeleeFiringDefense(
+                                def.ki, def.pos, tile, def.moveBudget, std::max(1, def.moveBudget));
+                            entry.hasMeleeDef = true;
+                        }
+                        cDef = entry.meleeDef;
+                    }
+                }
+                simDefs.push_back({def.ki, def.maxR, defHp, bD, entry.at, cDef, cBase});
+            }
+
+            if (self.m_productionModel != nullptr && self.m_productionModel->valid())
+            {
+                const int capTmplIdx = cachedProdTemplateIdxForUnit(self, capKi);
+                if (capTmplIdx != NO_UNIT)
+                {
+                    const std::vector<CapThreatDef> * spawnVec = nullptr;
+                    auto * localMemo = (self.m_fast && self.m_fast->stockMemo) ? self.m_fast->stockMemo.get() : nullptr;
+                    const auto * masterMemo = (self.m_isWorkerClone && self.m_masterOwner != nullptr &&
+                                               self.m_masterOwner->m_fast && self.m_masterOwner->m_fast->stockMemo)
+                        ? self.m_masterOwner->m_fast->stockMemo.get()
+                        : nullptr;
+                    if (factoryMask.valid && localMemo != nullptr)
+                    {
+                        const FactorySpawnCacheKey key{
+                            tile, capTmplIdx, firstStrikeTurn, baseHorizon, NO_OWNER,
+                            false, capCountersMelee, factoryMask.attSiteMask, factoryMask.defSiteMask};
+                        if (const auto it = localMemo->factorySpawnCache.find(key);
+                            it != localMemo->factorySpawnCache.end())
+                        {
+                            spawnVec = &it->second;
+                        }
+                        else if (masterMemo != nullptr)
+                        {
+                            if (const auto mit = masterMemo->factorySpawnCache.find(key);
+                                mit != masterMemo->factorySpawnCache.end())
+                            {
+                                spawnVec = &mit->second;
+                            }
+                        }
+                        if (spawnVec == nullptr)
+                        {
+                            std::vector<CapThreatDef> computed;
+                            const FactoryOccView occ{occEnemyGen, occEnemyGrid, {}, occFriendlyGen, occFriendlyGrid, {}};
+                            appendFactorySpawnDefendersCore(
+                                self, false, capTmplIdx, NO_OWNER, tile, firstStrikeTurn, baseHorizon,
+                                occ, capCountersMelee, computed);
+                            if (localMemo->factorySpawnCache.size() <
+                                UnifiedTeamEvaluator::StockMemoState::MAX_FACTORY_SPAWN_CACHE_ENTRIES)
+                            {
+                                auto [insIt, _] = localMemo->factorySpawnCache.emplace(key, std::move(computed));
+                                spawnVec = &insIt->second;
+                            }
+                            else
+                            {
+                                simDefs.insert(simDefs.end(), computed.begin(), computed.end());
+                                return runCapperDefenseSimLoop(
+                                    simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts,
+                                    firstStrikeTurn, baseHorizon, capDef);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (const auto & sl : targetCache.spawnLists)
+                        {
+                            if (sl.capTmplIdx == capTmplIdx && sl.capCountersMelee == capCountersMelee &&
+                                sl.firstStrikeTurn == firstStrikeTurn)
+                            {
+                                spawnVec = &sl.defs;
+                                break;
+                            }
+                        }
+                        if (spawnVec == nullptr)
+                        {
+                            CachedSpawnDefList fresh{capTmplIdx, capCountersMelee, firstStrikeTurn, {}};
+                            const FactoryOccView occ{occEnemyGen, occEnemyGrid, {}, occFriendlyGen, occFriendlyGrid, {}};
+                            appendFactorySpawnDefendersCore(
+                                self, false, capTmplIdx, NO_OWNER, tile, firstStrikeTurn, baseHorizon,
+                                occ, capCountersMelee, fresh.defs);
+                            targetCache.spawnLists.push_back(std::move(fresh));
+                            spawnVec = &targetCache.spawnLists.back().defs;
+                        }
+                    }
+                    if (spawnVec != nullptr && !spawnVec->empty())
+                        simDefs.insert(simDefs.end(), spawnVec->begin(), spawnVec->end());
+                }
+            }
+            return runCapperDefenseSimLoop(
+                simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts, firstStrikeTurn, baseHorizon, capDef);
+        }
+
         static EnemyRiskQuote quoteEnemyRiskCapture(
             const UnifiedTeamEvaluator & self,
             std::span<const StockDefUnitPair> friendlyDefs,
+            TargetRiskDefCache & targetCache,
+            const EnemyRiskFactoryMask & factoryMask,
+            std::vector<CapThreatDef> & simDefs,
             StrategicTravelFields & travelFields,
             std::uint32_t occFriendlyGen,
             std::uint32_t occEnemyGen,
@@ -2892,13 +3340,19 @@ namespace Coordinator
             }
             if (finT >= baseHorizon)
                 return {};
+            // Defenders can only delay simFin >= finT (except active+firedInE0 or carried>=capPts), so prune beaten neutrals early.
+            if (target.owner == OwnerSign::Neutral && (!isActive || (!ec.firedInE0 && ec.carried < capPts)) &&
+                target.neutralOurBestTurn <= finT)
+            {
+                return {};
+            }
             int simFin = finT;
             if (!target.isSilo)
             {
                 const int capKi = (ec.fromLoadedTransport && ec.cargoKi != NO_UNIT) ? ec.cargoKi : ec.ki;
-                const TerrainDefenseRule ecDef = self.m_local.defense ? self.m_local.defense(capKi, target.tile) : TerrainDefenseRule{};
-                simFin = simulateCapperFinishTurn(
-                    self, friendlyDefs, false, hasConcededMask, ec, target.tile, isActive, arrT,
+                const TerrainDefenseRule ecDef = fastStockDefenseAt(self, capKi, target.tile);
+                simFin = simulateEnemyRiskCapperFinishTurn(
+                    self, friendlyDefs, targetCache, factoryMask, simDefs, hasConcededMask, ec, target.tile, isActive, arrT,
                     capPts, baseHorizon, ecDef, occEnemyGen, self.m_occEnemyGen,
                     occFriendlyGen, self.m_occFriendlyGen);
             }
@@ -2935,6 +3389,11 @@ namespace Coordinator
             std::span<const EnemyRiskTarget> targets)
         {
             const bool includesSilo = std::ranges::any_of(targets, [](const EnemyRiskTarget & t) { return t.isSilo; });
+            const EnemyRiskFactoryMask factoryMask = buildEnemyRiskFactoryMask(
+                self, occEnemyGen, self.m_occEnemyGen, occFriendlyGen, self.m_occFriendlyGen);
+            std::vector<TargetRiskDefCache> targetCaches(targets.size());
+            std::vector<CapThreatDef> simDefsScratch;
+            simDefsScratch.reserve(friendlyDefs.size() + ADJACENT_DIRECTION_COUNT);
             MilliFunds maxHqRisk = 0;
             std::vector<EnemyRiskMatchArc> arcs;
             for (std::size_t ti = 0; ti < targets.size(); ++ti)
@@ -2943,7 +3402,8 @@ namespace Coordinator
                 for (std::size_t ei = 0; ei < enemyCappers.size(); ++ei)
                 {
                     const EnemyRiskQuote quote = quoteEnemyRiskCapture(
-                        self, friendlyDefs, travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
+                        self, friendlyDefs, targetCaches[ti], factoryMask, simDefsScratch,
+                        travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
                         capPts, baseHorizon, includesSilo, enemyCappers[ei], tgt, {});
                     if (self.m_strategicTravelBudgetExhausted)
                         return 0;
@@ -2977,7 +3437,8 @@ namespace Coordinator
                 const EnemyRiskQuote quote = routeEnd.tile == INVALID_TILE
                     ? arc.quote
                     : quoteEnemyRiskCapture(
-                          self, friendlyDefs, travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
+                          self, friendlyDefs, targetCaches[arc.target], factoryMask, simDefsScratch,
+                          travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
                           capPts, baseHorizon, includesSilo, enemyCappers[arc.capper], tgt, routeEnd);
                 if (self.m_strategicTravelBudgetExhausted)
                     return 0;
@@ -6698,7 +7159,7 @@ namespace Coordinator
             return effectiveArrT;
 
         const int firstStrikeTurn = effectiveArrT + 1;
-        std::vector<StockHelper::CapThreatDef> simDefs;
+        std::vector<CapThreatDef> simDefs;
         simDefs.reserve(liveDefs.size());
         int fallbackCapKi = capKi;
         if (fallbackCapKi < 0)

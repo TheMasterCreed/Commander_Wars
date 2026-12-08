@@ -868,6 +868,11 @@ namespace Coordinator
             std::vector<std::int32_t> repairDistIdxByKi;
             std::vector<std::int32_t> repairMaskIdxByKi;
             std::vector<std::vector<std::int32_t>> unownedPropPathDistByGrid;
+            bool flatDefenseValid{false};
+            bool flatDefenseMinBoundValid{false};
+            int minDefenseStars{0};
+            std::vector<TerrainDefenseRule> flatDefenseTable;
+            std::vector<int> unitProdTmplIdx;
             std::vector<std::vector<std::int32_t>> enemyPropPathDistByGrid;
             std::vector<std::vector<std::int32_t>> openPropPathDistByGrid;
             std::vector<std::vector<std::int32_t>> unownedFactoryPathDistByGrid;
@@ -1354,6 +1359,11 @@ namespace Coordinator
             std::vector<std::pair<std::int32_t, double>> safeEndThreatsScratch;
             std::vector<TilePoint> pullbackEscScratch;
             std::vector<TilePoint> pullbackSurvEscScratch;
+            std::vector<std::vector<TilePoint>> pullbackDefEscCache;
+            std::vector<std::uint8_t> pullbackDefEscReady;
+            std::uint32_t curCoverSqGen{0};
+            std::vector<std::uint32_t> coverSqGen;
+            std::vector<MilliFunds> coverSqVal;
             std::vector<std::pair<MilliFunds, std::size_t>> wingmanThreatsScratch;
             std::uint32_t curTrSeenCapperGen{0};
             std::vector<std::uint32_t> trSeenCapperGen;

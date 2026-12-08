@@ -317,11 +317,27 @@ namespace Coordinator
     {
         if (!m_local.defense)
             return TerrainDefenseRule{};
+        const auto defenseAt = [&](TilePoint at) -> TerrainDefenseRule {
+            if (m_static && m_static->flatDefenseValid &&
+                ki >= 0 && static_cast<std::size_t>(ki) < m_static->unitCount &&
+                at.x >= 0 && at.x < m_local.width && at.y >= 0 && at.y < m_local.height)
+            {
+                const std::size_t cell = static_cast<std::size_t>(at.y) * static_cast<std::size_t>(m_local.width) +
+                    static_cast<std::size_t>(at.x);
+                return m_static->flatDefenseTable[static_cast<std::size_t>(ki) * m_static->cellCount + cell];
+            }
+            return m_local.defense(ki, at);
+        };
         if (move <= 0)
-            return m_local.defense(ki, from);
+            return defenseAt(from);
         const int gridId = (ki >= 0 && static_cast<std::size_t>(ki) < m_local.units.size())
             ? pawnTravelGrid(m_local.units[static_cast<std::size_t>(ki)]) : -1;
         const int effGrid = effectiveGridId(gridId);
+        // Reuse single forwardTurnSteppedField lookup instead of 4 reverseTileDistField queries on 1-turn budget.
+        const std::vector<std::int32_t> * turnField =
+            (effGrid >= 0 && move > 0 && maxCostBudget == move && gridMaxFiniteCost(effGrid) > 1)
+                ? forwardTurnSteppedField(effGrid, from, move)
+                : nullptr;
         bool foundReachable = false;
         TerrainDefenseRule bestReach{};
         bool foundAny = false;
@@ -334,24 +350,40 @@ namespace Coordinator
                 continue;
             if (effGrid >= 0 && !tileEnterable(m_local.grids[static_cast<std::size_t>(effGrid)], adj))
                 continue;
-            const TerrainDefenseRule def = m_local.defense(ki, adj);
+            const TerrainDefenseRule def = defenseAt(adj);
             if (!foundAny || def.stars > bestAny.stars)
             {
                 foundAny = true;
                 bestAny = def;
             }
-            if ((!foundReachable || def.stars > bestReach.stars) &&
-                (adj == from || gridTileDistance(effGrid, from, adj, false) <= maxCostBudget))
+            if (!foundReachable || def.stars > bestReach.stars)
             {
-                foundReachable = true;
-                bestReach = def;
+                bool reachable = (adj == from);
+                if (!reachable)
+                {
+                    if (turnField != nullptr)
+                    {
+                        const std::size_t adjCell = static_cast<std::size_t>(adj.y) * static_cast<std::size_t>(m_local.width) +
+                            static_cast<std::size_t>(adj.x);
+                        reachable = adjCell < turnField->size() && (*turnField)[adjCell] <= maxCostBudget;
+                    }
+                    else
+                    {
+                        reachable = gridTileDistance(effGrid, from, adj, false) <= maxCostBudget;
+                    }
+                }
+                if (reachable)
+                {
+                    foundReachable = true;
+                    bestReach = def;
+                }
             }
         }
         if (foundReachable)
             return bestReach;
         if (foundAny)
             return bestAny;
-        return m_local.defense(ki, from);
+        return defenseAt(from);
     }
 
     struct UnifiedTeamEvaluator::ForwardCombatMemoState
@@ -972,38 +1004,221 @@ namespace Coordinator
             return best;
         }
 
+        static TerrainDefenseRule fastDefenseAt(
+            const UnifiedTeamEvaluator & self, int ki, TilePoint at)
+        {
+            if (self.m_static && self.m_static->flatDefenseValid &&
+                ki >= 0 && static_cast<std::size_t>(ki) < self.m_static->unitCount &&
+                at.x >= 0 && at.x < self.m_local.width && at.y >= 0 && at.y < self.m_local.height)
+            {
+                const std::size_t cell = static_cast<std::size_t>(at.y) * static_cast<std::size_t>(self.m_local.width) +
+                    static_cast<std::size_t>(at.x);
+                return self.m_static->flatDefenseTable[static_cast<std::size_t>(ki) * self.m_static->cellCount + cell];
+            }
+            return self.m_local.defense ? self.m_local.defense(ki, at) : TerrainDefenseRule{};
+        }
+
+        static std::uint32_t nextCoverSqGen(UnifiedTeamEvaluator::FastCache & fast)
+        {
+            if (fast.curCoverSqGen == std::numeric_limits<std::uint32_t>::max())
+            {
+                std::fill(fast.coverSqGen.begin(), fast.coverSqGen.end(), 0);
+                fast.curCoverSqGen = 1;
+            }
+            else
+            {
+                ++fast.curCoverSqGen;
+            }
+            return fast.curCoverSqGen;
+        }
+
+        struct PullbackEscCache
+        {
+            std::vector<std::vector<TilePoint>> localCache;
+            std::vector<std::uint8_t> localReady;
+            std::vector<std::vector<TilePoint>> * cache{nullptr};
+            std::vector<std::uint8_t> * ready{nullptr};
+
+            void init(const UnifiedTeamEvaluator & self, std::size_t dCount)
+            {
+                if (self.m_fast != nullptr)
+                {
+                    cache = &self.m_fast->pullbackDefEscCache;
+                    ready = &self.m_fast->pullbackDefEscReady;
+                }
+                else
+                {
+                    cache = &localCache;
+                    ready = &localReady;
+                }
+                if (cache->size() < dCount)
+                    cache->resize(dCount);
+                ready->assign(dCount, 0);
+            }
+
+            const std::vector<TilePoint> & getOrCompute(
+                const UnifiedTeamEvaluator & self,
+                std::size_t di,
+                const FwdUnitEntry & tgt,
+                std::uint32_t defOccGen,
+                const std::vector<std::uint32_t> & defOccGrid)
+            {
+                if ((*ready)[di] == 0)
+                {
+                    const auto & grid = self.m_local.grids[static_cast<std::size_t>(tgt.grid)];
+                    const int maxStep = std::max(1, self.gridMaxFiniteCost(tgt.grid));
+                    const std::vector<std::uint32_t> emptyOpp;
+                    collectDialReachableUnoccupied(
+                        self, grid, tgt.pos, tgt.move, tgt.ignoresCollision,
+                        0, emptyOpp, defOccGen, defOccGrid, maxStep, (*cache)[di]);
+                    (*ready)[di] = 1;
+                }
+                return (*cache)[di];
+            }
+        };
+
+        static TerrainDefenseRule meleeFiringDefenseWithField(
+            const UnifiedTeamEvaluator & self,
+            int ki,
+            TilePoint from,
+            TilePoint target,
+            int move,
+            int effGrid,
+            const std::vector<std::int32_t> * turnField)
+        {
+            if (turnField == nullptr || !self.m_local.defense)
+                return self.bestMeleeFiringDefense(ki, from, target, move, std::max(1, move));
+            const int w = self.m_local.width;
+            const int h = self.m_local.height;
+            const auto & grid = self.m_local.grids[static_cast<std::size_t>(effGrid)];
+            bool foundReachable = false;
+            TerrainDefenseRule bestReach{};
+            bool foundAny = false;
+            TerrainDefenseRule bestAny{};
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                const TilePoint adj{target.x + step.dx, target.y + step.dy};
+                if (adj.x < 0 || adj.x >= w || adj.y < 0 || adj.y >= h)
+                    continue;
+                if (!UnifiedTeamEvaluator::tileEnterable(grid, adj))
+                    continue;
+                const TerrainDefenseRule def = fastDefenseAt(self, ki, adj);
+                if (!foundAny || def.stars > bestAny.stars)
+                {
+                    foundAny = true;
+                    bestAny = def;
+                }
+                if (!foundReachable || def.stars > bestReach.stars)
+                {
+                    const std::size_t adjCell = static_cast<std::size_t>(adj.y) * static_cast<std::size_t>(w) +
+                        static_cast<std::size_t>(adj.x);
+                    if (adj == from || (adjCell < turnField->size() && (*turnField)[adjCell] <= move))
+                    {
+                        foundReachable = true;
+                        bestReach = def;
+                    }
+                }
+            }
+            if (foundReachable)
+                return bestReach;
+            if (foundAny)
+                return bestAny;
+            return fastDefenseAt(self, ki, from);
+        }
+
         static MilliFunds coverRetaliationNetAtSquare(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & c,
             double cHp,
             int cMove,
             int cMaxReach,
+            int cEffGrid,
+            const std::vector<std::int32_t> * cTurnField,
             const FwdUnitEntry & att,
             double attPostHp,
-            TilePoint checkSq)
+            TilePoint checkSq,
+            MilliFunds minRequiredNet)
         {
             const int md = manhattanDistance(c.pos, checkSq);
             bool reaches = false;
             if (cMove == 0)
+            {
                 reaches = (md >= c.minR && md <= c.maxR);
+            }
             else if (cMaxReach < 0 || md <= cMaxReach)
-                reaches = self.unitThreatensInOneTurn(c.ki, c.pos, checkSq, cMove, c.minR, c.maxR);
-            if (!reaches)
+            {
+                if (cTurnField != nullptr)
+                {
+                    if (md <= 1)
+                    {
+                        reaches = true;
+                    }
+                    else
+                    {
+                        const int w = self.m_local.width;
+                        const int h = self.m_local.height;
+                        for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                        {
+                            const StepVector sv = entryStep(dir);
+                            const int ax = checkSq.x + sv.dx;
+                            const int ay = checkSq.y + sv.dy;
+                            if (ax < 0 || ax >= w || ay < 0 || ay >= h)
+                                continue;
+                            const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
+                                static_cast<std::size_t>(ax);
+                            if (aCell < cTurnField->size() && (*cTurnField)[aCell] <= cMove)
+                            {
+                                reaches = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    reaches = self.unitThreatensInOneTurn(c.ki, c.pos, checkSq, cMove, c.minR, c.maxR);
+                }
+            }
+            if (!reaches || cHp <= 0.0 || attPostHp <= 0.0)
                 return 0;
             const int cDist = (cMove == 0) ? std::clamp(md, c.minR, c.maxR) : c.minR;
-            const TerrainDefenseRule checkDef = self.m_local.defense
-                ? self.m_local.defense(att.ki, checkSq) : TerrainDefenseRule{};
-            TerrainDefenseRule cDef{};
-            if (cMove == 0 && self.m_local.defense)
-                cDef = self.m_local.defense(c.ki, c.pos);
-            else if (cMove > 0 && cDist == 1)
-                cDef = self.bestMeleeFiringDefense(c.ki, c.pos, checkSq, cMove, std::max(1, cMove));
-            return computeCoverRetaliationNet(self, c, cHp, cDef, cDist, att, attPostHp, checkDef);
+            const double wBase = self.maxWeaponBaseDamage(c.ki, att.ki, cDist);
+            if (wBase <= 0.0)
+                return 0;
+            const TerrainDefenseRule checkDef = fastDefenseAt(self, att.ki, checkSq);
+            const double rawW = terrainReducedDamage(checkDef, wBase, cHp, ceilHpSteps(attPostHp));
+            const double wHit = engineShotDamage(rawW);
+            if (wHit <= 0.0)
+                return 0;
+            const double sAfterW = engineHpAfterReply(attPostHp, wHit);
+            const MilliFunds sLossW = combatCapitalLoss(att.cost, attPostHp, sAfterW);
+            // Skip bestMeleeFiringDefense when gross retaliation already falls short of arcNetLoss.
+            if (sLossW < minRequiredNet)
+                return 0;
+            MilliFunds wCtrLoss = 0;
+            if (sAfterW > 0.0 && self.unitCanCounterAtDistance(att.ki, cDist))
+            {
+                const double sCtrW = self.maxWeaponBaseDamage(att.ki, c.ki, cDist);
+                if (sCtrW > 0.0)
+                {
+                    TerrainDefenseRule cDef{};
+                    if (cMove == 0)
+                        cDef = fastDefenseAt(self, c.ki, c.pos);
+                    else if (cMove > 0 && cDist == 1)
+                        cDef = meleeFiringDefenseWithField(self, c.ki, c.pos, checkSq, cMove, cEffGrid, cTurnField);
+                    const double rawWC = sameActionCounterDamage(cDef, sCtrW, attPostHp, rawW, ceilHpSteps(cHp));
+                    wCtrLoss = combatCapitalLoss(c.cost, cHp, engineHpAfterReply(cHp, engineShotDamage(rawWC)));
+                }
+            }
+            return std::max<MilliFunds>(0, sLossW - wCtrLoss);
         }
 
         static bool canPullbackToCover(
             const UnifiedTeamEvaluator & self,
             std::span<const FwdUnitEntry> defenders,
+            std::size_t tgtIdx,
+            PullbackEscCache & escCache,
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
             std::span<const std::uint8_t> coverClaimed,
@@ -1020,40 +1235,80 @@ namespace Coordinator
                 return false;
             if (tgt.grid < 0 || static_cast<std::size_t>(tgt.grid) >= self.m_local.grids.size() || tgt.move <= 0)
                 return false;
-            const auto & grid = self.m_local.grids[static_cast<std::size_t>(tgt.grid)];
-            const int maxStep = std::max(1, self.gridMaxFiniteCost(tgt.grid));
-            std::vector<TilePoint> localEsc;
-            auto & escTiles = self.m_fast ? self.m_fast->pullbackEscScratch : localEsc;
-            const std::vector<std::uint32_t> emptyOpp;
-            collectDialReachableUnoccupied(
-                self, grid,
-                tgt.pos, tgt.move, tgt.ignoresCollision,
-                0, emptyOpp, defOccGen, defOccGrid, maxStep, escTiles);
-            if (escTiles.empty())
-                return false;
             const double qBase = self.maxWeaponBaseDamage(att.ki, tgt.ki, att.minR);
             if (qBase <= 0.0)
+                return false;
+            const int tgtSteps = ceilHpSteps(tgt.hp);
+            if (att.maxR > 1)
+            {
+                // Stationary indirect attacker fires from att.pos, so test cover at att.pos before scanning escape tiles.
+                for (std::size_t ci = 0; ci < defenders.size(); ++ci)
+                {
+                    if (coverClaimed[ci] != 0)
+                        continue;
+                    const auto & c = defenders[ci];
+                    if (c.ki == tgt.ki || !c.hasWeapons || c.hp <= 0.0 || c.usedInF1Ret || c.readyTurn > attFt ||
+                        (c.f1ShotsUsed > 0 && c.f1ShotsUsed >= c.maxAmmo))
+                    {
+                        continue;
+                    }
+                    if (self.maxWeaponBaseDamage(c.ki, att.ki, c.minR) <= 0.0)
+                        continue;
+                    const int cMove = c.canMoveAndFire ? c.move : 0;
+                    const int cEffGrid = self.effectiveGridId(c.grid);
+                    const int cMinStep = cEffGrid >= 0 ? self.gridMinStepCost(cEffGrid) : 0;
+                    const int cMaxReach = (cMove > 0 && cMinStep >= 1) ? (cMove / cMinStep + c.maxR) : -1;
+                    if (coverRetaliationNetAtSquare(
+                            self, c, c.hp, cMove, cMaxReach, cEffGrid, nullptr, att, attPostHp, att.pos, arcNetLoss) < arcNetLoss)
+                        continue;
+                    const auto & escTiles = escCache.getOrCompute(self, tgtIdx, tgt, defOccGen, defOccGrid);
+                    for (const TilePoint q : escTiles)
+                    {
+                        const TerrainDefenseRule qDef = fastDefenseAt(self, tgt.ki, q);
+                        const double qHit = engineShotDamage(terrainReducedDamage(qDef, qBase, att.hp, tgtSteps));
+                        if (qHit > 0.0 && engineHpAfterReply(tgt.hp, qHit) > 0.0)
+                        {
+                            coverIdxOut = ci;
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            }
+            const auto & escTiles = escCache.getOrCompute(self, tgtIdx, tgt, defOccGen, defOccGrid);
+            if (escTiles.empty())
                 return false;
             std::vector<TilePoint> localSurvEsc;
             auto & survEscTiles = self.m_fast ? self.m_fast->pullbackSurvEscScratch : localSurvEsc;
             survEscTiles.clear();
             survEscTiles.reserve(escTiles.size());
-            const int tgtSteps = ceilHpSteps(tgt.hp);
             for (const TilePoint q : escTiles)
             {
-                const TerrainDefenseRule qDef = self.m_local.defense
-                    ? self.m_local.defense(tgt.ki, q) : TerrainDefenseRule{};
+                const TerrainDefenseRule qDef = fastDefenseAt(self, tgt.ki, q);
                 const double qHit = engineShotDamage(terrainReducedDamage(qDef, qBase, att.hp, tgtSteps));
                 if (qHit > 0.0 && engineHpAfterReply(tgt.hp, qHit) > 0.0)
                     survEscTiles.push_back(q);
             }
             if (survEscTiles.empty())
                 return false;
+            const auto & grid = self.m_local.grids[static_cast<std::size_t>(tgt.grid)];
             const int attEffGrid = self.effectiveGridId(att.grid);
             const auto * attGrid = (attEffGrid >= 0 && static_cast<std::size_t>(attEffGrid) < self.m_local.grids.size())
                 ? &self.m_local.grids[static_cast<std::size_t>(attEffGrid)] : &grid;
             const int tgtMinStep = self.gridMinStepCost(tgt.grid);
             const int tgtMaxSteps = tgtMinStep >= 1 ? (tgt.move / tgtMinStep) : -1;
+            const int mapWidth = self.m_local.width;
+            const bool canMemoSq = self.m_fast != nullptr && self.m_fast->coverSqGen.size() == self.m_cellCount && mapWidth > 0;
+            const bool hasMinDefBound = self.m_static && self.m_static->flatDefenseMinBoundValid &&
+                att.ki >= 0 && static_cast<std::size_t>(att.ki) < self.m_static->unitCount && self.m_static->cellCount > 0;
+            TerrainDefenseRule minDefRule{};
+            if (hasMinDefBound)
+            {
+                minDefRule = self.m_static->flatDefenseTable[static_cast<std::size_t>(att.ki) * self.m_static->cellCount];
+                minDefRule.stars = self.m_static->minDefenseStars;
+            }
+            const int attPostSteps = ceilHpSteps(attPostHp);
             for (std::size_t ci = 0; ci < defenders.size(); ++ci)
             {
                 if (coverClaimed[ci] != 0)
@@ -1064,30 +1319,39 @@ namespace Coordinator
                 {
                     continue;
                 }
-                if (self.maxWeaponBaseDamage(c.ki, att.ki, c.minR) <= 0.0)
+                const double cBase = self.maxWeaponBaseDamage(c.ki, att.ki, c.minR);
+                if (cBase <= 0.0)
                     continue;
+                if (hasMinDefBound && c.minR == c.maxR)
+                {
+                    const double maxRaw = terrainReducedDamage(minDefRule, cBase, c.hp, attPostSteps);
+                    const MilliFunds maxGross = combatCapitalLoss(
+                        att.cost, attPostHp, engineHpAfterReply(attPostHp, engineShotDamage(maxRaw)));
+                    if (maxGross < arcNetLoss)
+                        continue;
+                }
                 const int cMove = c.canMoveAndFire ? c.move : 0;
                 const int cEffGrid = self.effectiveGridId(c.grid);
                 const int cMinStep = cEffGrid >= 0 ? self.gridMinStepCost(cEffGrid) : 0;
                 const int cMaxReach = (cMove > 0 && cMinStep >= 1) ? (cMove / cMinStep + c.maxR) : -1;
-                if (att.maxR > 1)
-                {
-                    // Stationary indirect attacker fires from att.pos, never from tgt's fallback tile q.
-                    if (coverRetaliationNetAtSquare(self, c, c.hp, cMove, cMaxReach, att, attPostHp, att.pos) >= arcNetLoss)
-                    {
-                        coverIdxOut = ci;
-                        return true;
-                    }
-                    continue;
-                }
                 if (tgtMaxSteps >= 0 && (cMove == 0 || cMinStep >= 1))
                 {
                     const int cMaxSteps = (cMove > 0 && cMinStep >= 1) ? (cMove / cMinStep) : 0;
                     if (manhattanDistance(c.pos, tgt.pos) > tgtMaxSteps + cMaxSteps + c.maxR + 1)
                         continue;
                 }
+                const std::vector<std::int32_t> * cTurnField =
+                    (cMove > 0 && c.minR == 1 && c.maxR == 1 && cEffGrid >= 0 && self.gridMaxFiniteCost(cEffGrid) > 1)
+                        ? self.forwardTurnSteppedField(cEffGrid, c.pos, cMove)
+                        : nullptr;
+                const std::uint32_t sqGen = canMemoSq ? nextCoverSqGen(*self.m_fast) : 0;
                 for (const TilePoint q : survEscTiles)
                 {
+                    const int qDist = manhattanDistance(c.pos, q);
+                    if (cMove > 0 && cMaxReach >= 0 && qDist > cMaxReach + 1)
+                        continue;
+                    if (cMove == 0 && (qDist > c.maxR + 1 || qDist + 1 < c.minR))
+                        continue;
                     bool anyEnterableFireSq = false;
                     bool sqCovered = true;
                     for (const EntryDirection dir : ENTRY_DIRECTIONS)
@@ -1097,7 +1361,30 @@ namespace Coordinator
                         if (!attGrid->onGrid(fireSq.x, fireSq.y) || !UnifiedTeamEvaluator::tileEnterable(*attGrid, fireSq))
                             continue;
                         anyEnterableFireSq = true;
-                        if (coverRetaliationNetAtSquare(self, c, c.hp, cMove, cMaxReach, att, attPostHp, fireSq) < arcNetLoss)
+                        MilliFunds retNet = 0;
+                        if (canMemoSq)
+                        {
+                            const std::size_t sqCell =
+                                static_cast<std::size_t>(fireSq.y) * static_cast<std::size_t>(mapWidth) +
+                                static_cast<std::size_t>(fireSq.x);
+                            if (self.m_fast->coverSqGen[sqCell] == sqGen)
+                            {
+                                retNet = self.m_fast->coverSqVal[sqCell];
+                            }
+                            else
+                            {
+                                retNet = coverRetaliationNetAtSquare(
+                                    self, c, c.hp, cMove, cMaxReach, cEffGrid, cTurnField, att, attPostHp, fireSq, arcNetLoss);
+                                self.m_fast->coverSqGen[sqCell] = sqGen;
+                                self.m_fast->coverSqVal[sqCell] = retNet;
+                            }
+                        }
+                        else
+                        {
+                            retNet = coverRetaliationNetAtSquare(
+                                self, c, c.hp, cMove, cMaxReach, cEffGrid, cTurnField, att, attPostHp, fireSq, arcNetLoss);
+                        }
+                        if (retNet < arcNetLoss)
                         {
                             sqCovered = false;
                             break;
@@ -1201,8 +1488,8 @@ namespace Coordinator
             const auto & s = shooters[si];
             const auto & d = defenders[di];
             const TilePoint targetPos = (s.minR > 1 || mc == 0) ? s.pos : d.pos;
-            const TerrainDefenseRule sWingmanDef = ((s.minR > 1 || mc == 0) && self.m_local.defense)
-                ? self.m_local.defense(s.ki, s.pos) : TerrainDefenseRule{};
+            const TerrainDefenseRule sWingmanDef = (s.minR > 1 || mc == 0)
+                ? fastDefenseAt(self, s.ki, s.pos) : TerrainDefenseRule{};
             std::vector<std::pair<MilliFunds, std::size_t>> localWingmanThreats;
             auto & wingmanThreats = self.m_fast ? self.m_fast->wingmanThreatsScratch : localWingmanThreats;
             wingmanThreats.clear();
@@ -1479,7 +1766,7 @@ namespace Coordinator
             const double dBaseHp = d.hp;
             const TilePoint dEffTile = timing.usedFromTileT1 ? d.initTile : d.pos;
             out.baseDmg = baseDmg;
-            out.dDef = self.m_local.defense ? self.m_local.defense(d.ki, dEffTile) : TerrainDefenseRule{};
+            out.dDef = fastDefenseAt(self, d.ki, dEffTile);
             const int dRep = timing.usedFromTileT1 ? 0 : repairStepsAt(self, d.ki, d.pos);
             out.dDefHp = (dRep > 0 && dBaseHp < UNIFIED_HP_STEPS_DOUBLE)
                 ? std::min(UNIFIED_HP_STEPS_DOUBLE, dBaseHp + static_cast<double>(dRep) * static_cast<double>(timing.ft))
@@ -1503,7 +1790,7 @@ namespace Coordinator
                         out.sDef = self.bestMeleeFiringDefense(s.ki, s.pos, d.pos, s.move, std::max(1, s.move));
                     if (timing.stationary && self.m_local.defense)
                     {
-                        const TerrainDefenseRule pDef = self.m_local.defense(s.ki, s.pos);
+                        const TerrainDefenseRule pDef = fastDefenseAt(self, s.ki, s.pos);
                         if (pDef.stars > out.sDef.stars)
                             out.sDef = pDef;
                     }
@@ -1625,6 +1912,8 @@ namespace Coordinator
                 return std::tuple{a.trade.ft, a.trade.net, a.si, a.di} <
                     std::tuple{b.trade.ft, b.trade.net, b.si, b.di};
             });
+            PullbackEscCache pullbackEscCache;
+            pullbackEscCache.init(self, dCount);
             for (const auto & pa : pendingArcs)
             {
                 const std::size_t si = pa.si;
@@ -1637,7 +1926,7 @@ namespace Coordinator
                 {
                     std::size_t covIdx = dCount;
                     if (canPullbackToCover(
-                            self, defenders, defOccGen, defOccGrid, pullbackCoverClaimed,
+                            self, defenders, di, pullbackEscCache, defOccGen, defOccGrid, pullbackCoverClaimed,
                             s, d, timing.stationary, trade.sAfterSame, trade.ft, trade.net, covIdx))
                     {
                         if (covIdx < dCount)
@@ -1830,7 +2119,7 @@ namespace Coordinator
                         fDef = self.bestMeleeFiringDefense(u.ki, u.pos, q, u.move, std::max(1, u.move));
                     if (stationaryU && self.m_local.defense)
                     {
-                        const TerrainDefenseRule uPosDef = self.m_local.defense(u.ki, u.pos);
+                        const TerrainDefenseRule uPosDef = fastDefenseAt(self, u.ki, u.pos);
                         if (uPosDef.stars > fDef.stars)
                             fDef = uPosDef;
                     }
@@ -1851,7 +2140,7 @@ namespace Coordinator
             bool & pruned)
         {
             pruned = false;
-            const TerrainDefenseRule qDef = self.m_local.defense ? self.m_local.defense(le.ki, q) : TerrainDefenseRule{};
+            const TerrainDefenseRule qDef = fastDefenseAt(self, le.ki, q);
             // When an F1-safe tile is already known, reject F1-unsafe tiles first before any multi-turn path lookup.
             if (horizon > 1 && std::get<0>(floorKey) > 0)
             {
@@ -1963,7 +2252,7 @@ namespace Coordinator
                 if (le.ki >= 0 && static_cast<std::size_t>(le.ki) < self.m_knowledge.units().size() &&
                     self.m_knowledge.units()[static_cast<std::size_t>(le.ki)].capturePoints > 0)
                     continue;
-                const TerrainDefenseRule initEDef = self.m_local.defense ? self.m_local.defense(le.ki, le.pos) : TerrainDefenseRule{};
+                const TerrainDefenseRule initEDef = fastDefenseAt(self, le.ki, le.pos);
                 const FwdUnitEntry * threateningU = nullptr;
                 for (const auto & u : ours)
                 {
@@ -2191,7 +2480,7 @@ namespace Coordinator
                     if (std::find(claimedSquares.begin(), claimedSquares.end(), adj) != claimedSquares.end())
                         continue;
                 }
-                const int stars = self.m_local.defense ? self.m_local.defense(s.ki, adj).stars : 0;
+                const int stars = fastDefenseAt(self, s.ki, adj).stars;
                 if (bestSq != INVALID_TILE && stars < bestStars)
                     continue;
                 const int dCost = adj == s.pos ? 0 : self.gridTileDistance(effGrid, s.pos, adj, s.ignoresCollision);
@@ -2928,6 +3217,14 @@ namespace Coordinator
                 ArcReachTiming timing;
                 ArcTradeOutcome trade;
             };
+            struct DeferredFloorTiming
+            {
+                std::size_t si{0};
+                std::size_t di{0};
+                double baseDmg{0.0};
+                ArcReachTiming timing;
+            };
+            std::vector<DeferredFloorTiming> deferredFloorTimings;
             std::vector<PendingF1FloorArc> pendingFloorArcs;
 
             for (std::size_t si = 0; si < sCount; ++si)
@@ -2952,6 +3249,11 @@ namespace Coordinator
                         continue;
                     if (timing.ft > 1 && s.minR > 1)
                         continue;
+                    if (timing.ft >= 2)
+                    {
+                        deferredFloorTimings.push_back(DeferredFloorTiming{si, di, baseDmg, timing});
+                        continue;
+                    }
                     const ArcTradeOutcome trade = computeArcTrade(
                         self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing, allyMatchedWingman);
                     if (!trade.valid || (trade.ft > 1 && s.minR > 1))
@@ -2974,20 +3276,52 @@ namespace Coordinator
                         effNet, profit, trade.hit, trade.sAfterSame});
                 }
             }
+            // Skip Turn-2+ trade and pullback-cover floor calculation when zero Turn-1 F1 arcs exist.
+            if (f1ArcsOut.empty())
+            {
+                laterFloorByShooterOut.assign(sCount, 0);
+                return;
+            }
+            std::vector<std::uint8_t> shooterHasF1Arc(sCount, 0);
+            for (const auto & a : f1ArcsOut)
+                shooterHasF1Arc[a.shooterIdx] = 1;
+            for (const auto & dt : deferredFloorTimings)
+            {
+                const auto & s = shooters[dt.si];
+                const ArcTradeOutcome trade = computeArcTrade(
+                    self, horizon, shooters, defenders, dt.si, dt.di, s.hp, dt.baseDmg, dt.timing, allyMatchedWingman);
+                if (trade.valid)
+                    pendingFloorArcs.push_back(PendingF1FloorArc{dt.si, dt.di, dt.timing, trade});
+            }
             std::stable_sort(pendingFloorArcs.begin(), pendingFloorArcs.end(),
                              [](const PendingF1FloorArc & a, const PendingF1FloorArc & b) {
                                  return std::tuple{a.trade.ft, a.trade.net, a.si, a.di} <
                                      std::tuple{b.trade.ft, b.trade.net, b.si, b.di};
                              });
-            for (const auto & pa : pendingFloorArcs)
+            std::size_t neededEnd = 0;
+            for (std::size_t idx = 0; idx < pendingFloorArcs.size(); ++idx)
             {
+                const auto & pa = pendingFloorArcs[idx];
+                if (shooterHasF1Arc[pa.si] != 0 && targetHasF1Attacker[pa.di] == 0)
+                    neededEnd = idx + 1;
+            }
+            if (neededEnd == 0)
+            {
+                laterFloorByShooterOut.assign(sCount, 0);
+                return;
+            }
+            PullbackEscCache f1PullbackEscCache;
+            f1PullbackEscCache.init(self, dCount);
+            for (std::size_t idx = 0; idx < neededEnd; ++idx)
+            {
+                const auto & pa = pendingFloorArcs[idx];
                 const auto & s = shooters[pa.si];
                 const auto & d = defenders[pa.di];
                 if (d.move >= s.move)
                 {
                     std::size_t covIdx = dCount;
                     if (canPullbackToCover(
-                            self, defenders, defOccGen, defOccGrid, pullbackCoverClaimed,
+                            self, defenders, pa.di, f1PullbackEscCache, defOccGen, defOccGrid, pullbackCoverClaimed,
                             s, d, pa.timing.stationary, pa.trade.sAfterSame, pa.trade.ft, pa.trade.net, covIdx))
                     {
                         if (covIdx < dCount)
