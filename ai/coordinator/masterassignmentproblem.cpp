@@ -239,7 +239,7 @@ namespace
         return static_cast<std::int32_t>(found - resources.begin());
     }
 
-    bool exclusiveResource(MasterResourceKind kind)
+    bool capacityConstrainedResource(MasterResourceKind kind)
     {
         return kind == MasterResourceKind::Destination ||
                kind == MasterResourceKind::Capture ||
@@ -403,11 +403,32 @@ namespace Coordinator
         }
         for (const auto & usage : lhs->resources)
         {
-            if (exclusiveResource(m_resources[static_cast<std::size_t>(usage.resourceIndex)].kind) &&
-                std::any_of(rhs->resources.begin(), rhs->resources.end(),
-                            [&](const auto & other) { return usage.resourceIndex == other.resourceIndex; }))
+            const MasterResourceKind kind = m_resources[static_cast<std::size_t>(usage.resourceIndex)].kind;
+            if (!capacityConstrainedResource(kind))
             {
-                return true;
+                continue;
+            }
+            for (const auto & other : rhs->resources)
+            {
+                if (usage.resourceIndex != other.resourceIndex)
+                {
+                    continue;
+                }
+                const std::int32_t capacity = std::min(usage.capacity, other.capacity);
+                std::int32_t demand = usage.demand + other.demand;
+                for (const auto & fixed : m_fixedResourceUsage)
+                {
+                    if (fixed.usage.resourceIndex == usage.resourceIndex &&
+                        fixed.candidate.actorSlot != left.actorSlot &&
+                        fixed.candidate.actorSlot != right.actorSlot)
+                    {
+                        demand += fixed.usage.demand;
+                    }
+                }
+                if (demand > capacity)
+                {
+                    return true;
+                }
             }
         }
         return false;
