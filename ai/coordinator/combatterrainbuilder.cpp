@@ -298,13 +298,18 @@ namespace Coordinator
             {
                 if (isTerrainTargetId(b) || pMap == nullptr || pKnowledge == nullptr || pOracle == nullptr)
                     return OwnFireReport{};
-                Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, a);
-                Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, b);
-                if (ua == nullptr || ub == nullptr)
-                    return OwnFireReport{};
-                const auto & victim = pKnowledge->units()[static_cast<std::size_t>(b)];
-                return pOracle->estimateAtHp(a, *ua, from, b, *ub, {victim.x, victim.y},
-                                             actorHp, targetHp, targetAmmo);
+                OwnFireReport out;
+                // DamageOracle touches QJSEngine/GameMap, so marshal off-thread misses to the UI main thread.
+                runOnUiMainThreadSync([&]() {
+                    Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, a);
+                    Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, b);
+                    if (ua == nullptr || ub == nullptr)
+                        return;
+                    const auto & victim = pKnowledge->units()[static_cast<std::size_t>(b)];
+                    out = pOracle->estimateAtHp(a, *ua, from, b, *ub, {victim.x, victim.y},
+                                                actorHp, targetHp, targetAmmo);
+                });
+                return out;
             }
         };
 
@@ -336,19 +341,18 @@ namespace Coordinator
                     const std::size_t idx = static_cast<std::size_t>(a) * unitCount + static_cast<std::size_t>(b);
                     if ((*weaponD1Filled)[idx] == 0)
                     {
-                        Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, a);
-                        Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, b);
-                        if (ua != nullptr && ub != nullptr)
-                        {
-                            const auto & ku = pKnowledge->units()[static_cast<std::size_t>(a)];
-                            const double raw = pOracle->baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
-                            (*weaponD1)[idx] = scaleWeaponAtDistance(
-                                *pMap, activeFormula, hasCombatMods, *ua, *ub, distance, raw);
-                        }
-                        else
-                        {
-                            (*weaponD1)[idx] = INVALID_QUERY_DAMAGE;
-                        }
+                        double dmg = INVALID_QUERY_DAMAGE;
+                        runOnUiMainThreadSync([&]() {
+                            Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, a);
+                            Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, b);
+                            if (ua != nullptr && ub != nullptr)
+                            {
+                                const auto & ku = pKnowledge->units()[static_cast<std::size_t>(a)];
+                                const double raw = pOracle->baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
+                                dmg = scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, raw);
+                            }
+                        });
+                        (*weaponD1)[idx] = dmg;
                         (*weaponD1Filled)[idx] = 1;
                     }
                     return (*weaponD1)[idx];
@@ -356,19 +360,18 @@ namespace Coordinator
                 auto [it, fresh] = cache.try_emplace({a, b, distance});
                 if (fresh)
                 {
-                    Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, a);
-                    Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, b);
-                    if (ua != nullptr && ub != nullptr)
-                    {
-                        const auto & ku = pKnowledge->units()[static_cast<std::size_t>(a)];
-                        const double raw = pOracle->baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
-                        it->second = scaleWeaponAtDistance(
-                            *pMap, activeFormula, hasCombatMods, *ua, *ub, distance, raw);
-                    }
-                    else
-                    {
-                        it->second = INVALID_QUERY_DAMAGE;
-                    }
+                    double dmg = INVALID_QUERY_DAMAGE;
+                    runOnUiMainThreadSync([&]() {
+                        Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, a);
+                        Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, b);
+                        if (ua != nullptr && ub != nullptr)
+                        {
+                            const auto & ku = pKnowledge->units()[static_cast<std::size_t>(a)];
+                            const double raw = pOracle->baseDamageAgainst(*ua, *ub, distance, ku.minRange, ku.maxRange);
+                            dmg = scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, raw);
+                        }
+                    });
+                    it->second = dmg;
                 }
                 return it->second;
             }
@@ -403,23 +406,20 @@ namespace Coordinator
                         static_cast<std::size_t>(actor) * unitCount + static_cast<std::size_t>(target);
                     if ((*weaponSlotsD1Filled)[idx] == 0)
                     {
-                        Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, actor);
-                        Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, target);
-                        if (ua != nullptr && ub != nullptr)
-                        {
-                            const auto & unit = pKnowledge->units()[static_cast<std::size_t>(actor)];
-                            const double s0 = pOracle->bestSlotDamage(
-                                *ua, *ub, distance, unit.minRange, unit.maxRange, true, false);
-                            const double s1 = pOracle->bestSlotDamage(
-                                *ua, *ub, distance, unit.minRange, unit.maxRange, false, true);
-                            (*weaponSlotsD1)[idx] = {
-                                scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s0),
-                                scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s1)};
-                        }
-                        else
-                        {
-                            (*weaponSlotsD1)[idx] = {INVALID_SLOT_DAMAGE, INVALID_SLOT_DAMAGE};
-                        }
+                        std::array<double, 2> slotDamages{INVALID_SLOT_DAMAGE, INVALID_SLOT_DAMAGE};
+                        runOnUiMainThreadSync([&]() {
+                            Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, actor);
+                            Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, target);
+                            if (ua != nullptr && ub != nullptr)
+                            {
+                                const auto & unit = pKnowledge->units()[static_cast<std::size_t>(actor)];
+                                const double s0 = pOracle->bestSlotDamage(*ua, *ub, distance, unit.minRange, unit.maxRange, true, false);
+                                const double s1 = pOracle->bestSlotDamage(*ua, *ub, distance, unit.minRange, unit.maxRange, false, true);
+                                slotDamages = {scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s0),
+                                               scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s1)};
+                            }
+                        });
+                        (*weaponSlotsD1)[idx] = slotDamages;
                         (*weaponSlotsD1Filled)[idx] = 1;
                     }
                     return (*weaponSlotsD1)[idx];
@@ -427,23 +427,20 @@ namespace Coordinator
                 auto [it, fresh] = cache.try_emplace({actor, target, distance});
                 if (fresh)
                 {
-                    Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, actor);
-                    Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, target);
-                    if (ua != nullptr && ub != nullptr)
-                    {
-                        const auto & unit = pKnowledge->units()[static_cast<std::size_t>(actor)];
-                        const double s0 = pOracle->bestSlotDamage(
-                            *ua, *ub, distance, unit.minRange, unit.maxRange, true, false);
-                        const double s1 = pOracle->bestSlotDamage(
-                            *ua, *ub, distance, unit.minRange, unit.maxRange, false, true);
-                        it->second = {
-                            scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s0),
-                            scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s1)};
-                    }
-                    else
-                    {
-                        it->second = {INVALID_SLOT_DAMAGE, INVALID_SLOT_DAMAGE};
-                    }
+                    std::array<double, 2> slotDamages{INVALID_SLOT_DAMAGE, INVALID_SLOT_DAMAGE};
+                    runOnUiMainThreadSync([&]() {
+                        Unit * ua = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, actor);
+                        Unit * ub = resolveLiveUnit(*pMap, *pKnowledge, liveUnits, target);
+                        if (ua != nullptr && ub != nullptr)
+                        {
+                            const auto & unit = pKnowledge->units()[static_cast<std::size_t>(actor)];
+                            const double s0 = pOracle->bestSlotDamage(*ua, *ub, distance, unit.minRange, unit.maxRange, true, false);
+                            const double s1 = pOracle->bestSlotDamage(*ua, *ub, distance, unit.minRange, unit.maxRange, false, true);
+                            slotDamages = {scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s0),
+                                           scaleWeaponAtDistance(*pMap, activeFormula, hasCombatMods, *ua, *ub, distance, s1)};
+                        }
+                    });
+                    it->second = slotDamages;
                 }
                 return it->second;
             }

@@ -3736,6 +3736,105 @@ namespace Coordinator
         }
     }
 
+    namespace
+    {
+        constexpr double SEARCH_PROFILE_NS_TO_MS = 1'000'000.0;
+        constexpr int SEARCH_PROFILE_MS_PREC = 3;
+
+        template <typename Fn>
+        void runProfiledSearchPass(
+            QFile & profile, const std::int64_t & work, const UnifiedTeamEvaluator & evaluator,
+            const char * name, Fn && run)
+        {
+            if (!profile.isOpen())
+            {
+                run();
+                return;
+            }
+            const auto beforeWork = work;
+            const int beforeEvals = evaluator.evalCount();
+            const int beforePruned = evaluator.prunedCount();
+            QElapsedTimer timer;
+            timer.start();
+            run();
+            const double ms = timer.nsecsElapsed() / SEARCH_PROFILE_NS_TO_MS;
+            const QByteArray line = QByteArray(name) + " ms=" + QByteArray::number(ms, 'f', SEARCH_PROFILE_MS_PREC) +
+                " evals=" + QByteArray::number(evaluator.evalCount() - beforeEvals) +
+                " pruned=" + QByteArray::number(evaluator.prunedCount() - beforePruned) +
+                " work_before=" + QByteArray::number(beforeWork) +
+                " work_after=" + QByteArray::number(work) + '\n';
+            if (profile.write(line) != line.size() || !profile.flush())
+            {
+                qWarning().noquote() << "Unified search profile" << profile.fileName() << profile.errorString();
+                profile.close();
+            }
+        }
+
+        void runOptimizeUnifiedTeamPasses(
+            const MasterAssignmentProblem & problem,
+            std::int64_t & work,
+            std::int64_t replayTariff,
+            UnifiedTeamEvaluator & evaluator,
+            UnifiedSearchContext & ctx,
+            UnifiedTeamSearchResult & out)
+        {
+            QFile profile(qEnvironmentVariable("COW_UNIFIED_SEARCH_PROFILE"));
+            if (!profile.fileName().isEmpty() && !profile.open(QIODevice::WriteOnly | QIODevice::Append))
+                qWarning().noquote() << "Unified search profile" << profile.fileName() << profile.errorString();
+            if (profile.isOpen())
+            {
+                const QByteArray hdr = "search_start actors=" + QByteArray::number(problem.actors().size()) + '\n';
+                if (profile.write(hdr) != hdr.size() || !profile.flush())
+                    profile.close();
+            }
+            const auto pass = [&](const char * name, auto && run) {
+                runProfiledSearchPass(profile, work, evaluator, name, run);
+            };
+
+            pass("seeds", [&] { ctx.initializeBaselineAndSeeds(); });
+            if (!out.bestScore.valid)
+                return;
+
+            pass("descent", [&] { ctx.runCoordinateDescent(true); });
+            pass("unowned_property_vacate", [&] { ctx.runUnownedPropertyBlockerVacatePass(); });
+            pass("general_vacate_with_followup_descent", [&] {
+                if (ctx.runGeneralVacateAndCyclePass() > 0 && work >= replayTariff)
+                    ctx.runCoordinateDescent(false);
+            });
+            pass("enemy_factory_refill", [&] { ctx.runEnemyFactoryRefillPass(); });
+            pass("transport_chain", [&] { ctx.runTransportChainPass(); });
+            pass("embark_vacate_dock", [&] { ctx.runEmbarkVacateDockPass(); });
+            pass("capture_helper", [&] { ctx.runOpenCaptureHelperPass(); });
+            pass("retreat_and_plug_swap", [&] { ctx.runE0RetreatAndPlugSwapPass(); });
+            pass("fire_handoff", [&] { ctx.runFireHandoffPass(); });
+            pass("focus_fire_wave", [&] { ctx.runFocusFireWavePass(); });
+            pass("wallbreak", [&] { ctx.runWallbreakPass(); });
+            if (out.pairImprovements == 0 && work >= replayTariff)
+            {
+                pass("coupled_component_escape_with_followup_descent", [&] {
+                    if (ctx.runCoupledComponentEscapePass() > 0 && work >= replayTariff)
+                        ctx.runCoordinateDescent(false);
+                });
+            }
+            SearchPhaseProfile convergenceProfile;
+            if (profile.isOpen())
+            {
+                convergenceProfile = [&](const char * name, const std::function<void()> & run) {
+                    if (profile.isOpen())
+                    {
+                        const QByteArray hdr = QByteArray("post_pair_phase_start phase=") + name + '\n';
+                        if (profile.write(hdr) != hdr.size() || !profile.flush())
+                            profile.close();
+                    }
+                    pass(name, run);
+                };
+            }
+            pass("post_pair_convergence_and_polish_inclusive", [&] {
+                ctx.runPostPairConvergenceAndPolish(convergenceProfile ? &convergenceProfile : nullptr);
+            });
+        }
+    } // namespace
+
     UnifiedTeamSearchResult optimizeUnifiedTeam(
         const MasterAssignmentProblem & problem,
         const BattlefieldKnowledge & knowledge,
@@ -3755,6 +3854,7 @@ namespace Coordinator
         bool disableDirtyDescent)
     {
         UnifiedTeamSearchResult out;
+        // Prewarm combat tables on the Qt main thread before offloading the search loop.
         UnifiedTeamEvaluator evaluator(
             problem, knowledge, field, properties, local, actingBoard, replayTariff, work,
             std::move(hqRankFn), std::move(buildSlotsFn), productionModel, std::move(hqRankWorkerFactory));
@@ -3768,93 +3868,16 @@ namespace Coordinator
             startingTeam, stockProposed, replayTariff, work, evaluator,
             std::move(allowedByPrior), out, disableDirtyDescent);
 
-        QFile profile(qEnvironmentVariable("COW_UNIFIED_SEARCH_PROFILE"));
-        const auto reportProfileError = [&] {
-            qWarning().noquote() << "Unified search profile" << profile.fileName() << profile.errorString();
-        };
-        if (!profile.fileName().isEmpty() && !profile.open(QIODevice::WriteOnly | QIODevice::Append))
-        {
-            reportProfileError();
-        }
-        const auto writeProfile = [&](const QByteArray & line) {
-            if (profile.write(line) != line.size() || !profile.flush())
-            {
-                reportProfileError();
-                profile.close();
-            }
-        };
-        if (profile.isOpen())
-        {
-            writeProfile("search_start actors=" + QByteArray::number(problem.actors().size()) + '\n');
-        }
-        const auto profilePass = [&](const char * name, auto && run) {
-            if (!profile.isOpen())
-            {
-                run();
-                return;
-            }
-            const auto beforeWork = work;
-            const int beforeEvals = evaluator.evalCount();
-            const int beforePruned = evaluator.prunedCount();
-            QElapsedTimer timer;
-            timer.start();
-            run();
-            const double ms = timer.nsecsElapsed() / 1'000'000.0;
-            writeProfile(QByteArray(name) + " ms=" + QByteArray::number(ms, 'f', 3) +
-                         " evals=" + QByteArray::number(evaluator.evalCount() - beforeEvals) +
-                         " pruned=" + QByteArray::number(evaluator.prunedCount() - beforePruned) +
-                         " work_before=" + QByteArray::number(beforeWork) +
-                         " work_after=" + QByteArray::number(work) + '\n');
-        };
-
-        profilePass("seeds", [&] { ctx.initializeBaselineAndSeeds(); });
-        if (!out.bestScore.valid)
-        {
-            out.evals = evaluator.evalCount();
-            out.pruned = evaluator.prunedCount();
-            return out;
-        }
-
-        profilePass("descent", [&] { ctx.runCoordinateDescent(true); });
-        profilePass("unowned_property_vacate", [&] { ctx.runUnownedPropertyBlockerVacatePass(); });
-        profilePass("general_vacate_with_followup_descent", [&] {
-            if (ctx.runGeneralVacateAndCyclePass() > 0 && work >= replayTariff)
-            {
-                ctx.runCoordinateDescent(false);
-            }
-        });
-        profilePass("enemy_factory_refill", [&] { ctx.runEnemyFactoryRefillPass(); });
-        profilePass("transport_chain", [&] { ctx.runTransportChainPass(); });
-        profilePass("embark_vacate_dock", [&] { ctx.runEmbarkVacateDockPass(); });
-        profilePass("capture_helper", [&] { ctx.runOpenCaptureHelperPass(); });
-        profilePass("retreat_and_plug_swap", [&] { ctx.runE0RetreatAndPlugSwapPass(); });
-        profilePass("fire_handoff", [&] { ctx.runFireHandoffPass(); });
-        profilePass("focus_fire_wave", [&] { ctx.runFocusFireWavePass(); });
-        profilePass("wallbreak", [&] { ctx.runWallbreakPass(); });
-        if (out.pairImprovements == 0 && work >= replayTariff)
-        {
-            profilePass("coupled_component_escape_with_followup_descent", [&] {
-                if (ctx.runCoupledComponentEscapePass() > 0 && work >= replayTariff)
-                {
-                    ctx.runCoordinateDescent(false);
-                }
-            });
-        }
-        SearchPhaseProfile convergenceProfile;
-        if (profile.isOpen())
-        {
-            convergenceProfile = [&](const char * name, const std::function<void()> & run) {
-                if (profile.isOpen())
-                    writeProfile(QByteArray("post_pair_phase_start phase=") + name + '\n');
-                profilePass(name, run);
-            };
-        }
-        profilePass("post_pair_convergence_and_polish_inclusive", [&] {
-            ctx.runPostPairConvergenceAndPolish(convergenceProfile ? &convergenceProfile : nullptr);
+        runOffMainThreadWithUiPump([&]() {
+            runOptimizeUnifiedTeamPasses(problem, work, replayTariff, evaluator, ctx, out);
         });
 
         out.evals = evaluator.evalCount();
         out.pruned = evaluator.prunedCount();
+        if (!out.bestScore.valid)
+        {
+            return out;
+        }
         const bool teamOrOrderChanged =
             out.bestTeam != std::vector<int>(startingTeam.begin(), startingTeam.end()) ||
             !out.bestFireOrders.empty();

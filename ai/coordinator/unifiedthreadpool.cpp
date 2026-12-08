@@ -1,6 +1,8 @@
 #include "ai/coordinator/unifiedthreadpool.h"
+#include "ai/coordinator/coordinatorcommon.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <exception>
@@ -8,6 +10,9 @@
 #include <thread>
 #include <vector>
 
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QThread>
 #include <QtDebug>
 #include <QtEnvironmentVariables>
 
@@ -25,6 +30,29 @@ namespace Coordinator
 namespace
 {
     constexpr int UNIFIED_ENV_PARSE_BASE = 10;
+    constexpr std::chrono::milliseconds UI_PUMP_WAIT_INTERVAL{16};
+    constexpr int UI_PUMP_MAX_EVENT_SLICE_MS = 5;
+
+    struct ActiveUiPumpSession
+    {
+        std::mutex mtx;
+        std::condition_variable mainCv;
+        std::condition_variable callDoneCv;
+        bool done{false};
+        OffMainThreadRunFn pendingFn{nullptr};
+        void * pendingCtx{nullptr};
+        std::exception_ptr pendingExc;
+        bool pendingComplete{false};
+    };
+
+    std::atomic<ActiveUiPumpSession *> g_activeUiPumpSession{nullptr};
+    std::mutex g_uiMarshalCallMutex;
+
+    bool & threadLocalInOffMainThreadPump()
+    {
+        thread_local bool active = false;
+        return active;
+    }
 
     int & threadLocalUnifiedThreadOverride()
     {
@@ -319,6 +347,137 @@ namespace
         if (rethrowExc)
         {
             std::rethrow_exception(rethrowExc);
+        }
+    }
+
+    void runOffMainThreadWithUiPumpImpl(OffMainThreadRunFn fn, void * ctx)
+    {
+        if (fn == nullptr)
+        {
+            return;
+        }
+        QThread * const uiThr = uiMainThread().load(std::memory_order_relaxed);
+        QCoreApplication * const app = QCoreApplication::instance();
+        const bool canOffload = uiThr != nullptr && app != nullptr && !QCoreApplication::closingDown() &&
+            QThread::currentThread() == uiThr && !detail::threadLocalInUnifiedPool() &&
+            !threadLocalInOffMainThreadPump() &&
+            g_activeUiPumpSession.load(std::memory_order_acquire) == nullptr;
+        if (!canOffload)
+        {
+            fn(ctx);
+            return;
+        }
+        struct ReentryGuard
+        {
+            bool & flag;
+            explicit ReentryGuard(bool & f) : flag(f) { flag = true; }
+            ~ReentryGuard() { flag = false; }
+        } guard(threadLocalInOffMainThreadPump());
+
+        const int inheritedThreadOverride = threadLocalUnifiedThreadOverride();
+        ActiveUiPumpSession session;
+        struct SessionGuard
+        {
+            explicit SessionGuard(ActiveUiPumpSession * s)
+            {
+                g_activeUiPumpSession.store(s, std::memory_order_release);
+            }
+            ~SessionGuard() { g_activeUiPumpSession.store(nullptr, std::memory_order_release); }
+        } sessionGuard(&session);
+        std::exception_ptr workerExc;
+        std::thread worker([&]() {
+            if (inheritedThreadOverride > 0)
+                threadLocalUnifiedThreadOverride() = inheritedThreadOverride;
+            try { fn(ctx); }
+            catch (...) { workerExc = std::current_exception(); }
+            {
+                std::lock_guard<std::mutex> lock(session.mtx);
+                session.done = true;
+            }
+            session.mainCv.notify_one();
+        });
+        for (;;)
+        {
+            OffMainThreadRunFn callFn = nullptr;
+            void * callCtx = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(session.mtx);
+                session.mainCv.wait_for(lock, UI_PUMP_WAIT_INTERVAL, [&]() {
+                    return session.done || session.pendingFn != nullptr;
+                });
+                if (session.pendingFn != nullptr)
+                {
+                    callFn = session.pendingFn;
+                    callCtx = session.pendingCtx;
+                    session.pendingFn = nullptr;
+                    session.pendingCtx = nullptr;
+                }
+                else if (session.done)
+                {
+                    break;
+                }
+            }
+            if (callFn != nullptr)
+            {
+                std::exception_ptr callExc;
+                try { callFn(callCtx); }
+                catch (...) { callExc = std::current_exception(); }
+                {
+                    std::lock_guard<std::mutex> lock(session.mtx);
+                    session.pendingExc = callExc;
+                    session.pendingComplete = true;
+                }
+                session.callDoneCv.notify_one();
+                continue;
+            }
+            // Exclude user input so UI clicks cannot mutate GameMap while the worker reads pure-C++ copies.
+            if (!QCoreApplication::closingDown())
+            {
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, UI_PUMP_MAX_EVENT_SLICE_MS);
+            }
+        }
+        worker.join();
+        if (workerExc)
+        {
+            std::rethrow_exception(workerExc);
+        }
+    }
+
+    void runOnUiMainThreadSyncImpl(OffMainThreadRunFn fn, void * ctx)
+    {
+        if (fn == nullptr)
+        {
+            return;
+        }
+        QThread * const uiThr = uiMainThread().load(std::memory_order_relaxed);
+        if (uiThr == nullptr || QThread::currentThread() == uiThr)
+        {
+            fn(ctx);
+            return;
+        }
+        ActiveUiPumpSession * const session = g_activeUiPumpSession.load(std::memory_order_acquire);
+        Q_ASSERT(session != nullptr);
+        if (session == nullptr)
+        {
+            fn(ctx);
+            return;
+        }
+        std::lock_guard<std::mutex> marshalLock(g_uiMarshalCallMutex);
+        std::exception_ptr exc;
+        {
+            std::unique_lock<std::mutex> lock(session->mtx);
+            session->pendingFn = fn;
+            session->pendingCtx = ctx;
+            session->pendingExc = nullptr;
+            session->pendingComplete = false;
+            session->mainCv.notify_one();
+            session->callDoneCv.wait(lock, [&]() { return session->pendingComplete; });
+            exc = session->pendingExc;
+            session->pendingExc = nullptr;
+        }
+        if (exc)
+        {
+            std::rethrow_exception(exc);
         }
     }
 }

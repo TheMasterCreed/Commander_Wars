@@ -424,7 +424,10 @@ CoordinatedAi::CoordinatedAi(GameMap* pMap)
     if (pApp != nullptr && !pApp->getNoUi())
     {
         if (Interpreter * pInterpreter = Interpreter::getInstance(); pInterpreter != nullptr)
+        {
             g_uiPumpMainThread.store(pInterpreter->thread(), std::memory_order_relaxed);
+            Coordinator::uiMainThread().store(pInterpreter->thread(), std::memory_order_relaxed);
+        }
         Coordinator::uiEventPumpHook().store(&pumpCoordinatedUiEvents, std::memory_order_relaxed);
     }
     setupJsThis(this);
@@ -2322,8 +2325,10 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                 profStart = now;
             }
             const auto planStart = ProfileClock::now();
-            const auto plan = model.planBuilds(
-                openSites, Coordinator::toMilliFunds(currentFunds), {}, &turnWork);
+            Coordinator::ProductionPlan plan;
+            Coordinator::runOffMainThreadWithUiPump([&]() {
+                plan = model.planBuilds(openSites, Coordinator::toMilliFunds(currentFunds), {}, &turnWork);
+            });
             profPlanMs = std::chrono::duration_cast<std::chrono::nanoseconds>(ProfileClock::now() - planStart).count() /
                 PROFILE_NS_TO_MS;
             if (profileEnabled)
@@ -3540,7 +3545,10 @@ CoordinatedAi::CounterfactualCoEval CoordinatedAi::evaluateCounterfactualCoBoard
     const auto model = Coordinator::buildLiveUnifiedProductionModel(
         *m_pMap, *m_pPlayer, m_dayStartKnowledge, m_mobilityFields, prodOracle, m_properties, m_propertyStock, false,
         rememberedStealth, &m_turnWorkRemaining, &m_enemyProdCache);
-    const auto prodPlan = model.planBuilds(postPlanOpenSites, spendableFunds, {}, &m_turnWorkRemaining);
+    Coordinator::ProductionPlan prodPlan;
+    Coordinator::runOffMainThreadWithUiPump([&]() {
+        prodPlan = model.planBuilds(postPlanOpenSites, spendableFunds, {}, &m_turnWorkRemaining);
+    });
     if (prodPlan.budgetExhausted)
     {
         return out;
@@ -4882,8 +4890,10 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
             const auto model = Coordinator::buildLiveUnifiedProductionModel(
                 *m_pMap, *pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
                 rememberedStealth, &snapProdWork, &m_enemyProdCache);
-            snap.productionPlan = model.planBuilds(
-                snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapProdWork);
+            Coordinator::runOffMainThreadWithUiPump([&]() {
+                snap.productionPlan = model.planBuilds(
+                    snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapProdWork);
+            });
             snap.productionValid = true;
             snap.nextTurnIncome = model.nextTurnIncome();
         }

@@ -3,6 +3,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+
+class QThread;
 
 namespace Coordinator
 {
@@ -115,5 +118,36 @@ namespace Coordinator
     {
         if (const UiEventPumpFn hook = uiEventPumpHook().load(std::memory_order_relaxed); hook != nullptr)
             hook();
+    }
+
+    inline std::atomic<QThread *> & uiMainThread()
+    {
+        static std::atomic<QThread *> thread{nullptr};
+        return thread;
+    }
+
+    using OffMainThreadRunFn = void (*)(void *);
+
+    void runOffMainThreadWithUiPumpImpl(OffMainThreadRunFn fn, void * ctx);
+    void runOnUiMainThreadSyncImpl(OffMainThreadRunFn fn, void * ctx);
+
+    template <typename Fn>
+    void runOffMainThreadWithUiPump(Fn && fn)
+    {
+        using FnDecay = std::remove_reference_t<Fn>;
+        auto trampoline = [](void * raw) {
+            (*static_cast<FnDecay *>(raw))();
+        };
+        runOffMainThreadWithUiPumpImpl(trampoline, static_cast<void *>(&fn));
+    }
+
+    template <typename Fn>
+    void runOnUiMainThreadSync(Fn && fn)
+    {
+        using FnDecay = std::remove_reference_t<Fn>;
+        auto trampoline = [](void * raw) {
+            (*static_cast<FnDecay *>(raw))();
+        };
+        runOnUiMainThreadSyncImpl(trampoline, static_cast<void *>(&fn));
     }
 }

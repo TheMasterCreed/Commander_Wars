@@ -718,10 +718,13 @@ namespace Coordinator
             }
 
             const std::int64_t workBeforePre = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
-            auto eModel0Ptr = std::make_shared<UnifiedProductionModel>(
-                eInp, ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false));
+            auto eFwd0 = ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false);
+            std::shared_ptr<UnifiedProductionModel> eModel0Ptr;
+            runOffMainThreadWithUiPump([&]() {
+                eModel0Ptr = std::make_shared<UnifiedProductionModel>(eInp, std::move(eFwd0));
+                eModel0Ptr->clearStoredWorkPointer();
+            });
             UnifiedProductionModel & eModel0 = *eModel0Ptr;
-            eModel0.clearStoredWorkPointer();
             const std::int64_t workAfterPre = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
             const std::int64_t preUsed = std::max<std::int64_t>(0, workBeforePre - workAfterPre);
             bool anyWaveExhausted = hasSideWork && preUsed > 0 && workAfterPre <= 0;
@@ -729,10 +732,14 @@ namespace Coordinator
             const std::int64_t sideBudget = workAfterPre;
             const std::int64_t wave0Share = sideBudget / 2;
             std::int64_t wave0Work = wave0Share;
-            const ProductionPlan ePlan0 = enemyRoster.openWave0Tiles.empty()
-                ? ProductionPlan{.remainingFunds = eWave0Budget}
-                : eModel0.planBuilds(enemyRoster.openWave0Tiles, eWave0Budget, {},
-                                     hasSideWork ? &wave0Work : nullptr);
+            ProductionPlan ePlan0{.remainingFunds = eWave0Budget};
+            if (!enemyRoster.openWave0Tiles.empty())
+            {
+                runOffMainThreadWithUiPump([&]() {
+                    ePlan0 = eModel0.planBuilds(enemyRoster.openWave0Tiles, eWave0Budget, {},
+                                                hasSideWork ? &wave0Work : nullptr);
+                });
+            }
             constexpr std::int64_t UNSAFE_SINGLE_PASS_MIN_BUDGET = std::numeric_limits<std::int64_t>::max();
             std::int64_t used0 = 0;
             std::int64_t wave0MinBudget = 0;
@@ -818,10 +825,15 @@ namespace Coordinator
                     std::int64_t tauWork = tauShare;
                     curEInp.currentFunds = waveBudget;
                     curEInp.workLeft = hasSideWork ? &tauWork : nullptr;
-                    UnifiedProductionModel nextMdl = curModelPtr->cloneForNextWave(curEInp);
-                    nextMdl.clearStoredWorkPointer();
-                    const ProductionPlan tauPlan = nextMdl.planBuilds(
-                        enemyRoster.ownSiteTiles, waveBudget, {}, hasSideWork ? &tauWork : nullptr);
+                    std::optional<UnifiedProductionModel> nextMdlOpt;
+                    ProductionPlan tauPlan;
+                    runOffMainThreadWithUiPump([&]() {
+                        nextMdlOpt.emplace(curModelPtr->cloneForNextWave(curEInp));
+                        nextMdlOpt->clearStoredWorkPointer();
+                        tauPlan = nextMdlOpt->planBuilds(
+                            enemyRoster.ownSiteTiles, waveBudget, {}, hasSideWork ? &tauWork : nullptr);
+                    });
+                    UnifiedProductionModel & nextMdl = *nextMdlOpt;
                     std::int64_t tauUsed = 0;
                     std::int64_t tauMinBudget = 0;
                     if (hasSideWork)
@@ -1330,25 +1342,30 @@ namespace Coordinator
             friendlyOrder, friendlyPositiveTrades);
         plS8 += timer.lapMs();
 
-        UnifiedProductionModel builtModel(input, ctx.collectPrecomputedForward(ownRoster.canonToLocal, true));
-        if (reusedEnemyModels.size() == 1)
-            builtModel.installPrecomputedEnemyModel(std::move(reusedEnemyModels.front().second), workLeft);
-        else if (reusedEnemyModels.size() >= 2)
-            builtModel.installPrecomputedEnemyModels(std::move(reusedEnemyModels), workLeft);
-        if (input.computeEnemySiteSurpluses)
-            builtModel.prewarmForParallelEval(true, workLeft);
-        builtModel.clearStoredWorkPointer();
-        if (computeEnemyBlockDenial && !ownRoster.ownSiteTiles.empty())
+        auto ownFwd = ctx.collectPrecomputedForward(ownRoster.canonToLocal, true);
+        const qint32 ownUnitLimit = ctx.pRules != nullptr ? ctx.pRules->getUnitLimit() : 0;
+        const bool wantOwnPlan0 = computeEnemyBlockDenial && !ownRoster.ownSiteTiles.empty() &&
+            (ownUnitLimit <= 0 || ctx.ownerUnitCount(player) < ownUnitLimit);
+        std::optional<UnifiedProductionModel> builtModelOpt;
+        ProductionPlan ownPlan0;
+        runOffMainThreadWithUiPump([&]() {
+            builtModelOpt.emplace(input, std::move(ownFwd));
+            if (reusedEnemyModels.size() == 1)
+                builtModelOpt->installPrecomputedEnemyModel(std::move(reusedEnemyModels.front().second), workLeft);
+            else if (reusedEnemyModels.size() >= 2)
+                builtModelOpt->installPrecomputedEnemyModels(std::move(reusedEnemyModels), workLeft);
+            if (input.computeEnemySiteSurpluses)
+                builtModelOpt->prewarmForParallelEval(true, workLeft);
+            builtModelOpt->clearStoredWorkPointer();
+            if (wantOwnPlan0)
+                ownPlan0 = builtModelOpt->planBuilds(ownRoster.ownSiteTiles, builtModelOpt->currentFunds(), {}, workLeft);
+        });
+        UnifiedProductionModel builtModel = std::move(*builtModelOpt);
+        if (wantOwnPlan0)
         {
-            const qint32 ownUnitLimit = ctx.pRules != nullptr ? ctx.pRules->getUnitLimit() : 0;
-            if (ownUnitLimit <= 0 || ctx.ownerUnitCount(player) < ownUnitLimit)
-            {
-                const ProductionPlan ownPlan0 = builtModel.planBuilds(
-                    ownRoster.ownSiteTiles, builtModel.currentFunds(), {}, workLeft);
-                builtModel.setProjectedOwnSpawns(buildProjectedSpawnsForOrders(
-                    ctx, player, builtModel.input(), ownPlan0, ownRoster.templateProbes,
-                    ownRoster.hostileLiveUnits, ownRoster.hostileLiveUnitKis, true));
-            }
+            builtModel.setProjectedOwnSpawns(buildProjectedSpawnsForOrders(
+                ctx, player, builtModel.input(), ownPlan0, ownRoster.templateProbes,
+                ownRoster.hostileLiveUnits, ownRoster.hostileLiveUnitKis, true));
         }
         plPre += timer.lapMs();
         writeProfileTiming(profilePath, plS1, plS2, plS3Prep, plS3Em0, plS3Em1, plS3Blk, plS45, plS6, plS7, plS8, plPre);
