@@ -453,6 +453,7 @@ namespace Coordinator
             auto & meta = sc.siteTmplCombatMeta[stKey];
             meta.targetableEnemies.clear();
             meta.firstTargetAmbushPool.clear();
+            meta.firstTargetCounterPool.clear();
             meta.counterEnemies.clear();
             meta.covRelevantEnemies.clear();
             meta.stopRelevantEnemies.clear();
@@ -559,8 +560,8 @@ namespace Coordinator
                                                  landMinY, landMaxY, minR, maxR, hasSpatialRange, scanMaxR);
                     meta.targetableEnemies.push_back(FastCache::TargetableEnemyEntry{
                         static_cast<int>(ei), mt, minSetup, enemy.spawnDelayTurns + 1, firstSq,
-                        baseDmg, retDmg, enemyStrike, ourCounter, ambOff, ambLen, fasterFlank, openFieldMobile,
-                        fasterFleeing, indRet, escapableOffshoreNaval});
+                        baseDmg, retDmg, enemyStrike, ourCounter, ambOff, ambLen, 0, 0, {},
+                        fasterFlank, openFieldMobile, fasterFleeing, indRet, escapableOffshoreNaval});
                     meta.stopRelevantEnemies.push_back(ei);
                     meta.maxFrontSlots = std::max(meta.maxFrontSlots, enemy.directAttackSlots);
                     covMark[ei] = 1;
@@ -585,6 +586,52 @@ namespace Coordinator
                         covMark[ei] = 1;
                     }
                 }
+            }
+            for (auto & te : meta.targetableEnemies)
+            {
+                te.counterOff = static_cast<std::uint32_t>(meta.firstTargetCounterPool.size());
+                if (te.firstBestSq != INVALID_TILE)
+                {
+                    for (std::size_t ci = 0; ci < meta.counterEnemies.size(); ++ci)
+                    {
+                        const auto & ce = meta.counterEnemies[ci];
+                        if (static_cast<int>(ce.ei) == te.ei)
+                            continue;
+                        std::int32_t tEng = 0;
+                        if (ce.needsEngageCheck)
+                        {
+                            tEng = enemyAttackTurnsToTile(ce.ei, te.firstBestSq);
+                            if (tEng >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                                continue;
+                        }
+                        meta.firstTargetCounterPool.push_back({static_cast<std::uint16_t>(ci), tEng});
+                        te.firstTargetCounterMask.set(ce.ei);
+                    }
+                    if (static_cast<std::size_t>(tmplIdx) < sc.tmplHardCounters.size())
+                    {
+                        for (const auto & hc : sc.tmplHardCounters[static_cast<std::size_t>(tmplIdx)])
+                        {
+                            if (hc.ej == te.ei || hc.ej < 0 || static_cast<std::size_t>(hc.ej) >= enemyCount)
+                                continue;
+                            const std::size_t uEj = static_cast<std::size_t>(hc.ej);
+                            if (te.firstTargetCounterMask.test(uEj))
+                                continue;
+                            const auto & rep = m_input.enemies[uEj];
+                            if (!hc.canMoveAndFire)
+                            {
+                                const int repDist = manhattanDistance(rep.tile, te.firstBestSq);
+                                if (repDist < rep.minRange || repDist > rep.maxRange)
+                                    continue;
+                            }
+                            else if (enemyAttackTurnsToTile(uEj, te.firstBestSq) >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                            {
+                                continue;
+                            }
+                            te.firstTargetCounterMask.set(uEj);
+                        }
+                    }
+                }
+                te.counterLen = static_cast<std::uint32_t>(meta.firstTargetCounterPool.size()) - te.counterOff;
             }
             if (!tmpl.canMoveAndFire && static_cast<std::size_t>(tmplIdx) < sc.tmplAmbushAlways.size())
             {
@@ -653,6 +700,7 @@ namespace Coordinator
         const std::size_t enemyCount = m_input.enemies.size();
 
         dyn.inHorizonCounterIndices.clear();
+        dyn.counterIdxToDynPos.assign(meta.counterEnemies.size(), -1);
         dyn.baseCounterThreat.clear();
         dyn.inHorizonCounterIndices.reserve(meta.counterEnemies.size());
         dyn.baseCounterThreat.reserve(meta.counterEnemies.size());
@@ -661,6 +709,7 @@ namespace Coordinator
             const auto & ce = meta.counterEnemies[ci];
             if (ce.hasEnemyPos && 1 + ce.eReachTurns >= horizon)
                 continue;
+            dyn.counterIdxToDynPos[ci] = static_cast<std::int32_t>(dyn.inHorizonCounterIndices.size());
             dyn.inHorizonCounterIndices.push_back(static_cast<std::uint16_t>(ci));
             const auto & enemy = m_input.enemies[ce.ei];
             const double baseCov = ce.ei < snapMut.baseEnemyCoverage.size() ? snapMut.baseEnemyCoverage[ce.ei] : 0.0;
@@ -1253,21 +1302,42 @@ namespace Coordinator
             {
                 return ctx.spawnTurn + fc.counterArriveTurns;
             }
-            const auto & ct = ctx.input.templates[static_cast<std::size_t>(fc.counterTmplIdx)];
-            if (ct.movementPoints <= 0 || ct.gridId < 0 || ct.gridId >= static_cast<int>(ctx.input.grids.size()) ||
-                fc.enemySiteIdx >= static_cast<int>(ctx.input.sites.size()))
+            const FactoryArriveKey key{fc.enemySiteIdx, fc.counterTmplIdx, targetSq.x, targetSq.y};
+            if (const auto it = ctx.sc.factoryArriveCache.find(key); it != ctx.sc.factoryArriveCache.end())
             {
-                return UNIFIED_PROD_UNREACHABLE_TURNS;
+                return it->second >= UNIFIED_PROD_UNREACHABLE_TURNS
+                    ? UNIFIED_PROD_UNREACHABLE_TURNS : (ctx.spawnTurn + it->second);
             }
-            const std::vector<std::int32_t> * ctFwd = Access::getSiteForward(ctx.model, ct.gridId, fc.enemySiteIdx);
-            const std::int32_t ctMinR = std::max<std::int32_t>(1, ct.minRange);
-            const std::int32_t ctMaxR = std::max(ctMinR, ct.maxRange);
-            const std::int32_t ctTurns = Access::exactMoveTurnsToRing(
-                ctx.model, ct.gridId, ctx.input.sites[static_cast<std::size_t>(fc.enemySiteIdx)].tile, targetSq,
-                ctMinR, ctMaxR, ct.movementPoints, nullptr, ctFwd);
-            if (ctTurns >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                return UNIFIED_PROD_UNREACHABLE_TURNS;
-            return ctx.spawnTurn + 1 + ctTurns + ((ctTurns > 0 && !ct.canMoveAndFire) ? 1 : 0);
+            const bool useWorkerCache = ctx.fast.isParallelWorker || ctx.sc.frozen;
+            if (useWorkerCache)
+            {
+                if (const auto wit = ctx.fast.workerFactoryArriveCache.find(key);
+                    wit != ctx.fast.workerFactoryArriveCache.end())
+                {
+                    return wit->second >= UNIFIED_PROD_UNREACHABLE_TURNS
+                        ? UNIFIED_PROD_UNREACHABLE_TURNS : (ctx.spawnTurn + wit->second);
+                }
+            }
+            const auto & ct = ctx.input.templates[static_cast<std::size_t>(fc.counterTmplIdx)];
+            std::int32_t offset = UNIFIED_PROD_UNREACHABLE_TURNS;
+            if (ct.movementPoints > 0 && ct.gridId >= 0 && ct.gridId < static_cast<int>(ctx.input.grids.size()) &&
+                fc.enemySiteIdx < static_cast<int>(ctx.input.sites.size()))
+            {
+                const std::vector<std::int32_t> * ctFwd = Access::getSiteForward(ctx.model, ct.gridId, fc.enemySiteIdx);
+                const std::int32_t ctMinR = std::max<std::int32_t>(1, ct.minRange);
+                const std::int32_t ctMaxR = std::max(ctMinR, ct.maxRange);
+                const std::int32_t ctTurns = Access::exactMoveTurnsToRing(
+                    ctx.model, ct.gridId, ctx.input.sites[static_cast<std::size_t>(fc.enemySiteIdx)].tile, targetSq,
+                    ctMinR, ctMaxR, ct.movementPoints, nullptr, ctFwd);
+                if (ctTurns < UNIFIED_PROD_UNREACHABLE_TURNS)
+                    offset = 1 + ctTurns + ((ctTurns > 0 && !ct.canMoveAndFire) ? 1 : 0);
+            }
+            if (useWorkerCache)
+                ctx.fast.workerFactoryArriveCache.emplace(key, offset);
+            else
+                ctx.sc.factoryArriveCache.emplace(key, offset);
+            return offset >= UNIFIED_PROD_UNREACHABLE_TURNS
+                ? UNIFIED_PROD_UNREACHABLE_TURNS : (ctx.spawnTurn + offset);
         }
 
         struct CoveredReliefResult
@@ -1489,7 +1559,8 @@ namespace Coordinator
 
         double target1RiskAdjustedRate(const CombatSimContext & ctx, int targetEi, TilePoint bestSq,
                                      std::int32_t fireTurn, double targetGain, std::int32_t turnsUsed,
-                                     bool screened, bool useBaseCov);
+                                     bool screened, bool useBaseCov,
+                                     const FastCache::TargetableEnemyEntry * tePtr = nullptr);
 
         bool simulateDirectTarget1Entry(CombatSimContext & ctx, std::uint16_t origIdx, double cov,
                                         std::int32_t prevStopTurn, bool useBaseCov,
@@ -1664,7 +1735,7 @@ namespace Coordinator
             entryOut.ei = ei;
             entryOut.origIdx = origIdx;
             entryOut.rate = target1RiskAdjustedRate(
-                ctx, ei, bestSq, fireTurn, targetGain, turnsUsed, false, useBaseCov);
+                ctx, ei, bestSq, fireTurn, targetGain, turnsUsed, false, useBaseCov, &te);
             entryOut.gain = targetGain;
             entryOut.denialGain = targetDenialGain;
             entryOut.relief = std::move(relief.relief);
@@ -1680,12 +1751,7 @@ namespace Coordinator
             return true;
         }
 
-        struct AmbushStrikerCand
-        {
-            double strike{0.0};
-            double ambHp{0.0};
-            bool isDirect{true};
-        };
+        using AmbushStrikerCand = FastCache::CombatAmbushStrikerCand;
 
         void collectAmbushListCands(const CombatSimContext & ctx,
                                     const std::vector<FastCache::AmbushEnemyEntry> & list,
@@ -1740,7 +1806,8 @@ namespace Coordinator
                     setupScreened = false;
                 }
             }
-            std::vector<AmbushStrikerCand> cands;
+            auto & cands = ctx.fast.scratchAmbushCands;
+            cands.clear();
             const std::int32_t ambushWindow = fireTurn - ctx.spawnTurn;
             if (firstTarget && tePtr != nullptr)
             {
@@ -2089,15 +2156,7 @@ namespace Coordinator
             }
         }
 
-        struct ReplyStrikeCand
-        {
-            std::size_t ei{0};
-            double hit{0.0};
-            double net1v1{0.0};
-            bool tookCounter{true};
-            bool isDirect{true};
-            bool nearT1Counter{false};
-        };
+        using ReplyStrikeCand = FastCache::CombatReplyStrikeCand;
 
         void considerReplyEnemyCandidate(
             const CombatSimContext & ctx, std::size_t rei, double eStrike, double ourCounter,
@@ -2171,88 +2230,103 @@ namespace Coordinator
             }
             if (refSq == INVALID_TILE)
                 return 0.0;
-            const double ctDefF = Access::modelUnitDefenseFactor(ctx.model, ct, 0, UNIFIED_PROD_FULL_HP);
-            double totalDeter = 0.0;
-            for (const auto & fu : ctx.input.friendlyCombatUnits)
+            const SpatialDeterKey sKey{fc.counterTmplIdx, refSq.x, refSq.y, arriveAtSq};
+            bool foundCached = false;
+            double rawTotalDeter = 0.0;
+            if (const auto it = ctx.fast.spatialDeterCache.find(sKey); it != ctx.fast.spatialDeterCache.end())
             {
-                if (fu.liveCapital <= 0 || fu.tile == INVALID_TILE || fu.templateIndex < 0 ||
-                    static_cast<std::size_t>(fu.templateIndex) >= ctx.input.templates.size())
+                rawTotalDeter = it->second;
+                foundCached = true;
+            }
+            else if (ctx.fast.masterTomorrowReadCache != nullptr)
+            {
+                if (const auto mIt = ctx.fast.masterTomorrowReadCache->spatialDeterCache.find(sKey);
+                    mIt != ctx.fast.masterTomorrowReadCache->spatialDeterCache.end())
                 {
-                    continue;
+                    rawTotalDeter = mIt->second;
+                    foundCached = true;
                 }
-                const auto & ft = ctx.input.templates[static_cast<std::size_t>(fu.templateIndex)];
-                if (!ft.hasWeapons || static_cast<std::size_t>(fc.counterTmplIdx) >= ft.baseDamageVsTemplate.size())
-                    continue;
-                if (ct.isStealthCapable)
+            }
+            if (!foundCached)
+            {
+                const double ctDefF = Access::modelUnitDefenseFactor(ctx.model, ct, 0, UNIFIED_PROD_FULL_HP);
+                for (const auto & fu : ctx.input.friendlyCombatUnits)
                 {
-                    const bool canHitSt = static_cast<std::size_t>(fc.counterTmplIdx) < ft.canAttackStealthedTemplate.size()
-                        ? (ft.canAttackStealthedTemplate[static_cast<std::size_t>(fc.counterTmplIdx)] != 0)
-                        : ft.canMoveAndFire;
-                    if (!canHitSt)
-                        continue;
-                }
-                const double fDmg = ft.baseDamageVsTemplate[static_cast<std::size_t>(fc.counterTmplIdx)];
-                if (fDmg <= 0.0)
-                    continue;
-                const MilliFunds fFullCost = fu.replacementCost > 0 ? fu.replacementCost : ft.cost;
-                if (fFullCost <= 0)
-                    continue;
-                const double fHp = std::clamp(
-                    (UNIFIED_PROD_FULL_HP * static_cast<double>(fu.liveCapital)) / static_cast<double>(fFullCost),
-                    0.0, UNIFIED_PROD_FULL_HP);
-                if (fHp <= 0.0)
-                    continue;
-                const double fDealtHp = std::min(
-                    UNIFIED_PROD_FULL_HP,
-                    (fDmg * (fHp / UNIFIED_PROD_FULL_HP) * ctDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                const double ctAfterHp = std::max(0.0, UNIFIED_PROD_FULL_HP - fDealtHp);
-                const double ctLoss = (static_cast<double>(ct.cost) * fDealtHp) / UNIFIED_PROD_FULL_HP;
-                const std::int32_t fMinR = std::max<std::int32_t>(1, fu.minRange);
-                const std::int32_t fMaxR = std::max(fMinR, fu.maxRange);
-                double fLoss = 0.0;
-                if (ctAfterHp > 0.0 && ct.hasWeapons &&
-                    static_cast<std::size_t>(fu.templateIndex) < ct.baseDamageVsTemplate.size() &&
-                    ProdInternal::canDefenderCounter(fMinR, ct.minRange, ct.maxRange, ct.canCounterOnRangeAttacks))
-                {
-                    const bool ctCanHitF = !ft.isStealthCapable ||
-                        (static_cast<std::size_t>(fu.templateIndex) < ct.canAttackStealthedTemplate.size()
-                             ? (ct.canAttackStealthedTemplate[static_cast<std::size_t>(fu.templateIndex)] != 0)
-                             : ct.canMoveAndFire);
-                    if (ctCanHitF)
+                    if (fu.liveCapital <= 0 || fu.tile == INVALID_TILE || fu.templateIndex < 0 ||
+                        static_cast<std::size_t>(fu.templateIndex) >= ctx.input.templates.size())
                     {
-                        const double ctRet = std::max(0.0, ct.baseDamageVsTemplate[static_cast<std::size_t>(fu.templateIndex)]);
-                        if (ctRet > 0.0)
+                        continue;
+                    }
+                    const auto & ft = ctx.input.templates[static_cast<std::size_t>(fu.templateIndex)];
+                    if (!ft.hasWeapons || static_cast<std::size_t>(fc.counterTmplIdx) >= ft.baseDamageVsTemplate.size())
+                        continue;
+                    if (ct.isStealthCapable)
+                    {
+                        const bool canHitSt = static_cast<std::size_t>(fc.counterTmplIdx) < ft.canAttackStealthedTemplate.size()
+                            ? (ft.canAttackStealthedTemplate[static_cast<std::size_t>(fc.counterTmplIdx)] != 0)
+                            : ft.canMoveAndFire;
+                        if (!canHitSt)
+                            continue;
+                    }
+                    const double fDmg = ft.baseDamageVsTemplate[static_cast<std::size_t>(fc.counterTmplIdx)];
+                    if (fDmg <= 0.0)
+                        continue;
+                    const MilliFunds fFullCost = fu.replacementCost > 0 ? fu.replacementCost : ft.cost;
+                    if (fFullCost <= 0)
+                        continue;
+                    const double fHp = std::clamp(
+                        (UNIFIED_PROD_FULL_HP * static_cast<double>(fu.liveCapital)) / static_cast<double>(fFullCost),
+                        0.0, UNIFIED_PROD_FULL_HP);
+                    if (fHp <= 0.0)
+                        continue;
+                    const double fDealtHp = std::min(
+                        UNIFIED_PROD_FULL_HP,
+                        (fDmg * (fHp / UNIFIED_PROD_FULL_HP) * ctDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                    const double ctAfterHp = std::max(0.0, UNIFIED_PROD_FULL_HP - fDealtHp);
+                    const double ctLoss = (static_cast<double>(ct.cost) * fDealtHp) / UNIFIED_PROD_FULL_HP;
+                    const std::int32_t fMinR = std::max<std::int32_t>(1, fu.minRange);
+                    const std::int32_t fMaxR = std::max(fMinR, fu.maxRange);
+                    double fLoss = 0.0;
+                    if (ctAfterHp > 0.0 && ct.hasWeapons &&
+                        static_cast<std::size_t>(fu.templateIndex) < ct.baseDamageVsTemplate.size() &&
+                        ProdInternal::canDefenderCounter(fMinR, ct.minRange, ct.maxRange, ct.canCounterOnRangeAttacks))
+                    {
+                        const bool ctCanHitF = !ft.isStealthCapable ||
+                            (static_cast<std::size_t>(fu.templateIndex) < ct.canAttackStealthedTemplate.size()
+                                 ? (ct.canAttackStealthedTemplate[static_cast<std::size_t>(fu.templateIndex)] != 0)
+                                 : ct.canMoveAndFire);
+                        if (ctCanHitF)
                         {
-                            const double fDefF = Access::modelUnitDefenseFactor(ctx.model, ft, 0, fHp);
-                            const double retHp = std::min(
-                                fHp, (ctRet * (ctAfterHp / UNIFIED_PROD_FULL_HP) * fDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                            fLoss = (static_cast<double>(fFullCost) * retHp) / UNIFIED_PROD_FULL_HP;
+                            const double ctRet = std::max(0.0, ct.baseDamageVsTemplate[static_cast<std::size_t>(fu.templateIndex)]);
+                            if (ctRet > 0.0)
+                            {
+                                const double fDefF = Access::modelUnitDefenseFactor(ctx.model, ft, 0, fHp);
+                                const double retHp = std::min(
+                                    fHp, (ctRet * (ctAfterHp / UNIFIED_PROD_FULL_HP) * fDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                                fLoss = (static_cast<double>(fFullCost) * retHp) / UNIFIED_PROD_FULL_HP;
+                            }
                         }
                     }
+                    const double deterNet = ctLoss - fLoss;
+                    if (deterNet <= 0.0)
+                        continue;
+                    const std::int32_t moveT = Access::exactMoveTurnsToRing(
+                        ctx.model, fu.gridId, fu.tile, refSq, fMinR, fMaxR, fu.movementPoints);
+                    if (moveT >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                        continue;
+                    const std::int32_t setupT = (!fu.canMoveAndFire && moveT > 0) ? 1 : 0;
+                    if (moveT + setupT > arriveAtSq)
+                        continue;
+                    rawTotalDeter += deterNet;
                 }
-                const double deterNet = ctLoss - fLoss;
-                if (deterNet <= 0.0)
-                    continue;
-                const std::int32_t moveT = Access::exactMoveTurnsToRing(
-                    ctx.model, fu.gridId, fu.tile, refSq, fMinR, fMaxR, fu.movementPoints);
-                if (moveT >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                    continue;
-                const std::int32_t setupT = (!fu.canMoveAndFire && moveT > 0) ? 1 : 0;
-                if (moveT + setupT > arriveAtSq)
-                    continue;
-                totalDeter += deterNet;
-                if (totalDeter >= fc.rawExcess)
-                    return fc.rawExcess;
+                ctx.fast.spatialDeterCache.emplace(sKey, rawTotalDeter);
             }
-            return std::min(totalDeter, static_cast<double>(ct.cost));
+            if (rawTotalDeter >= fc.rawExcess)
+                return fc.rawExcess;
+            return std::min(rawTotalDeter, static_cast<double>(ct.cost));
         }
 
-        struct FactorySiteHitCand
-        {
-            int enemySiteIdx{-1};
-            double hitHp{0.0};
-            bool isDirect{true};
-        };
+        using FactorySiteHitCand = FastCache::CombatFactorySiteHitCand;
 
         void collectFactoryReplyHits(const CombatSimContext & ctx,
                                      const std::vector<FastCache::FactoryCounterEntry> & fcVec,
@@ -2295,7 +2369,8 @@ namespace Coordinator
             const bool effScreenedChain = usedBoarding ? usedBoardScreened : ctx.indirectProtectedByScreen;
             if (curTile != INVALID_TILE && (!ctx.dyn.inHorizonCounterIndices.empty() || usedBoarding))
             {
-                std::vector<ReplyStrikeCand> cands;
+                auto & cands = ctx.fast.scratchReplyCands;
+                cands.clear();
                 if (!usedBoarding)
                 {
                     cands.reserve(ctx.dyn.inHorizonCounterIndices.size());
@@ -2373,7 +2448,8 @@ namespace Coordinator
             }
             if (curHp > 0.0 && (ctx.stKey < ctx.sc.factoryCounters.size() || !boardFactoryCounters.empty()))
             {
-                std::vector<FactorySiteHitCand> siteBest;
+                auto & siteBest = ctx.fast.scratchFactorySiteHits;
+                siteBest.clear();
                 if (ctx.stKey < ctx.sc.factoryCounters.size())
                 {
                     collectFactoryReplyHits(ctx, ctx.sc.factoryCounters[ctx.stKey],
@@ -2406,12 +2482,7 @@ namespace Coordinator
             }
         }
 
-        struct FactorySiteRiskCand
-        {
-            int enemySiteIdx{-1};
-            double excess{0.0};
-            bool isDirect{true};
-        };
+        using FactorySiteRiskCand = FastCache::CombatFactorySiteRiskCand;
 
         void collectFactoryCounterRisks(const CombatSimContext & ctx,
                                         const std::vector<FastCache::FactoryCounterEntry> & fcVec,
@@ -2485,14 +2556,74 @@ namespace Coordinator
             return totalRisk;
         }
 
+        void appendTarget1CounterRisk(const CombatSimContext & ctx, int targetEi, TilePoint bestSq,
+                                      std::int32_t fireTurn, bool screened, bool useBaseCov,
+                                      const FastCache::CounterEnemyEntry & ce, std::size_t dynIdx,
+                                      std::int32_t precomputedTEng,
+                                      std::vector<std::pair<double, bool>> & counterRisks)
+        {
+            if (static_cast<int>(ce.ei) == targetEi || ctx.engaged[ce.ei] != 0)
+                return;
+            if (screened && ce.skippedWhenScreened &&
+                Access::enemyBlockedByScreenWall(
+                    ctx.model, ce.ei, ctx.totalScreenBodies, ctx.hasDirectParity, ctx.domainFrontSlots))
+            {
+                return;
+            }
+            const auto & enemy = ctx.input.enemies[ce.ei];
+            double arrivalScale = 1.0;
+            if (ce.needsEngageCheck)
+            {
+                const std::int32_t tEng = precomputedTEng >= 0
+                    ? precomputedTEng : Access::enemyAttackTurnsToTile(ctx.model, ce.ei, bestSq);
+                if (tEng >= ctx.horizon)
+                    return;
+                if (fireTurn < ctx.horizon && tEng > fireTurn)
+                {
+                    arrivalScale = static_cast<double>(ctx.horizon - tEng) /
+                        static_cast<double>(std::max<std::int32_t>(1, ctx.horizon - fireTurn));
+                }
+            }
+            double cov = 0.0;
+            if (useBaseCov)
+            {
+                if (ce.ei < ctx.snap.baseEnemyCoverage.size())
+                    cov = ctx.snap.baseEnemyCoverage[ce.ei];
+            }
+            else if (ce.ei < ctx.coverage.size() && ctx.coverage[ce.ei] > 0.0)
+            {
+                cov = ctx.coverage[ce.ei];
+            }
+            double counterThreat = 0.0;
+            if (std::bit_cast<std::uint64_t>(cov) == ctx.snap.baseEnemyCoverageBits[ce.ei])
+            {
+                counterThreat = ctx.dyn.baseCounterThreat[dynIdx] * arrivalScale;
+            }
+            else
+            {
+                const double remaining = Access::enemyRemainingShare(ctx.model, enemy, cov);
+                if (remaining <= 0.0)
+                    return;
+                counterThreat = ProdInternal::inlineEnemyFirstStrikeNetThreat(
+                    ctx.tmpl, enemy, enemy.hp * remaining, ce.enemyStrike, ce.ourCounter, enemy.minRange,
+                    ctx.input.useAdvanceWars4DamageFormula, ctx.input.terrainDefensePerStarPct,
+                    ctx.input.hpDefenseReduction) * arrivalScale;
+            }
+            if (counterThreat > 0.0)
+                counterRisks.emplace_back(counterThreat, enemy.minRange <= 1);
+        }
+
         double target1RiskAdjustedRate(const CombatSimContext & ctx, int targetEi, TilePoint bestSq,
                                      std::int32_t fireTurn, double targetGain, std::int32_t turnsUsed,
-                                     bool screened, bool useBaseCov)
+                                     bool screened, bool useBaseCov,
+                                     const FastCache::TargetableEnemyEntry * tePtr)
         {
-            std::vector<std::pair<double, bool>> counterRisks;
+            auto & counterRisks = ctx.fast.scratchCounterRisks;
+            counterRisks.clear();
             if (ctx.stKey < ctx.sc.factoryCounters.size() && !ctx.sc.factoryCounters[ctx.stKey].empty())
             {
-                std::vector<FactorySiteRiskCand> siteBest;
+                auto & siteBest = ctx.fast.scratchFactorySiteRisks;
+                siteBest.clear();
                 collectFactoryCounterRisks(
                     ctx, ctx.sc.factoryCounters[ctx.stKey], screened, bestSq, fireTurn, siteBest);
                 for (const auto & sc : siteBest)
@@ -2500,50 +2631,32 @@ namespace Coordinator
             }
             if (bestSq != INVALID_TILE)
             {
-                for (std::size_t idx = 0; idx < ctx.dyn.inHorizonCounterIndices.size(); ++idx)
+                if (tePtr != nullptr && bestSq == tePtr->firstBestSq)
                 {
-                    const auto & ce = ctx.meta.counterEnemies[ctx.dyn.inHorizonCounterIndices[idx]];
-                    if (static_cast<int>(ce.ei) == targetEi || ctx.engaged[ce.ei] != 0)
-                        continue;
-                    if (screened && ce.skippedWhenScreened &&
-                        Access::enemyBlockedByScreenWall(
-                            ctx.model, ce.ei, ctx.totalScreenBodies, ctx.hasDirectParity, ctx.domainFrontSlots))
+                    const std::size_t endIdx =
+                        static_cast<std::size_t>(tePtr->counterOff) + static_cast<std::size_t>(tePtr->counterLen);
+                    for (std::size_t pi = tePtr->counterOff; pi < endIdx; ++pi)
                     {
-                        continue;
-                    }
-                    const auto & enemy = ctx.input.enemies[ce.ei];
-                    double arrivalScale = 1.0;
-                    if (ce.needsEngageCheck)
-                    {
-                        const std::int32_t tEng = Access::enemyAttackTurnsToTile(ctx.model, ce.ei, bestSq);
-                        if (tEng >= ctx.horizon)
+                        const auto & pc = ctx.meta.firstTargetCounterPool[pi];
+                        const std::int32_t dynPos = pc.metaCounterIdx < ctx.dyn.counterIdxToDynPos.size()
+                            ? ctx.dyn.counterIdxToDynPos[pc.metaCounterIdx] : -1;
+                        if (dynPos < 0)
                             continue;
-                        if (fireTurn < ctx.horizon && tEng > fireTurn)
-                        {
-                            arrivalScale = static_cast<double>(ctx.horizon - tEng) /
-                                static_cast<double>(std::max<std::int32_t>(1, ctx.horizon - fireTurn));
-                        }
+                        appendTarget1CounterRisk(
+                            ctx, targetEi, bestSq, fireTurn, screened, useBaseCov,
+                            ctx.meta.counterEnemies[pc.metaCounterIdx], static_cast<std::size_t>(dynPos),
+                            pc.tEng, counterRisks);
                     }
-                    const double cov = useBaseCov
-                        ? (ce.ei < ctx.snap.baseEnemyCoverage.size() ? ctx.snap.baseEnemyCoverage[ce.ei] : 0.0)
-                        : (ce.ei < ctx.coverage.size() && ctx.coverage[ce.ei] > 0.0 ? ctx.coverage[ce.ei] : 0.0);
-                    double counterThreat = 0.0;
-                    if (std::bit_cast<std::uint64_t>(cov) == ctx.snap.baseEnemyCoverageBits[ce.ei])
+                }
+                else
+                {
+                    for (std::size_t idx = 0; idx < ctx.dyn.inHorizonCounterIndices.size(); ++idx)
                     {
-                        counterThreat = ctx.dyn.baseCounterThreat[idx] * arrivalScale;
+                        const auto & ce = ctx.meta.counterEnemies[ctx.dyn.inHorizonCounterIndices[idx]];
+                        appendTarget1CounterRisk(
+                            ctx, targetEi, bestSq, fireTurn, screened, useBaseCov,
+                            ce, idx, -1, counterRisks);
                     }
-                    else
-                    {
-                        const double remaining = Access::enemyRemainingShare(ctx.model, enemy, cov);
-                        if (remaining <= 0.0)
-                            continue;
-                        counterThreat = ProdInternal::inlineEnemyFirstStrikeNetThreat(
-                            ctx.tmpl, enemy, enemy.hp * remaining, ce.enemyStrike, ce.ourCounter, enemy.minRange,
-                            ctx.input.useAdvanceWars4DamageFormula, ctx.input.terrainDefensePerStarPct,
-                            ctx.input.hpDefenseReduction) * arrivalScale;
-                    }
-                    if (counterThreat > 0.0)
-                        counterRisks.emplace_back(counterThreat, enemy.minRange <= 1);
                 }
             }
             const double totalCounterThreat = sumConservedCounterRisks(ctx, counterRisks);
@@ -2560,7 +2673,8 @@ namespace Coordinator
             double & combatOffense, double & totalDenialOffense)
         {
             const bool effIndirectScreened = usedBoarding ? usedBoardScreened : ctx.indirectProtectedByScreen;
-            std::vector<std::pair<double, bool>> positiveCounterRisks;
+            auto & positiveCounterRisks = ctx.fast.scratchCounterRisks;
+            positiveCounterRisks.clear();
             for (std::size_t idx = 0; idx < ctx.dyn.inHorizonCounterIndices.size(); ++idx)
             {
                 const auto & ce = ctx.meta.counterEnemies[ctx.dyn.inHorizonCounterIndices[idx]];
@@ -2654,7 +2768,8 @@ namespace Coordinator
                         positiveCounterRisks.emplace_back(threat, enemy.minRange <= 1);
                 }
             }
-            std::vector<FactorySiteRiskCand> factoryRisks;
+            auto & factoryRisks = ctx.fast.scratchFactorySiteRisks;
+            factoryRisks.clear();
             if (ctx.stKey < ctx.sc.factoryCounters.size())
             {
                 collectFactoryCounterRisks(ctx, ctx.sc.factoryCounters[ctx.stKey],
@@ -2683,16 +2798,7 @@ namespace Coordinator
                 const MilliFunds localFriendlyCap =
                     ctx.snap.enemyLocalFriendlyCap[static_cast<std::size_t>(firstTargetEi)] +
                     std::max(effFrontBoughtCap, otherWaveMass);
-                struct FocusStriker
-                {
-                    std::size_t ei{0};
-                    double remHp{0.0};
-                    double enemyStrike{0.0};
-                    double ourCounter{0.0};
-                    double arrivalScale{1.0};
-                    MilliFunds liveCap{0};
-                    bool isDirect{true};
-                };
+                using FocusStriker = FastCache::CombatFocusStriker;
                 std::optional<double> firstTargetAfterHp;
                 double shot1RetHp = 0.0;
                 if (!firstTargetKilled && firstTargetEi >= 0 &&
@@ -2724,7 +2830,8 @@ namespace Coordinator
                         }
                     }
                 }
-                std::vector<FocusStriker> focusList;
+                auto & focusList = ctx.fast.scratchFocusStrikers;
+                focusList.clear();
                 MilliFunds uncovLocalEnemyCap = 0;
                 for (const std::size_t cIdx : ctx.dyn.inHorizonCounterIndices)
                 {
@@ -3164,6 +3271,36 @@ namespace Coordinator
                 }
             }
         }
+        else if (stKey < snap.boardCombatAllCovEnemies.size() && !snap.boardCombatAllCovEnemies[stKey].empty())
+        {
+            const auto & bCov = snap.boardCombatAllCovEnemies[stKey];
+            covBits.resize(bCov.size());
+            for (std::size_t i = 0; i < bCov.size(); ++i)
+            {
+                const std::size_t ei = bCov[i];
+                const double c = (ei < coverage.size() && coverage[ei] > 0.0) ? coverage[ei] : 0.0;
+                covBits[i] = std::bit_cast<std::uint64_t>(c);
+            }
+            const auto & bStop = snap.boardCombatAllStopEnemies[stKey];
+            stopBuf.resize(bStop.size());
+            for (std::size_t i = 0; i < bStop.size(); ++i)
+            {
+                const std::size_t ei = static_cast<std::size_t>(bStop[i]);
+                const double c = ei < coverage.size() ? coverage[ei] : 0.0;
+                std::int32_t st = (c > 0.0 && ei < threatStopTurns.size()) ? threatStopTurns[ei] : horizon;
+                if (st > 0 && st < horizon)
+                {
+                    const auto & tf = m_enemyThreatFromTurn[ei];
+                    if (static_cast<std::size_t>(st) >= tf.size() || tf[static_cast<std::size_t>(st)] <= 0)
+                        st = horizon;
+                }
+                else
+                {
+                    st = horizon;
+                }
+                stopBuf[i] = st;
+            }
+        }
         else
         {
             const std::size_t totalE = m_input.enemies.size();
@@ -3258,7 +3395,8 @@ namespace Coordinator
         bool usedBoarding = false;
         bool usedBoughtBoarding = false;
         bool usedBoardScreened = false;
-        std::vector<FastCache::FactoryCounterEntry> boardFactoryCounters;
+        auto & boardFactoryCounters = m_fast->scratchBoardFactoryCounters;
+        boardFactoryCounters.clear();
         bool boardFactoryCountersBuilt = false;
         std::int32_t targetsEngaged = 0;
         std::int32_t firstFireTurn = UNIFIED_PROD_UNREACHABLE_TURNS;
@@ -3290,23 +3428,26 @@ namespace Coordinator
             pick.bestEndTurn = horizon;
 
             const bool useSitePrecomp = firstTarget && !isResidualOrigin;
-            bool hcCovDirty = false;
-            if (useSitePrecomp && !canUseCombatBoard && tmpl.canMoveAndFire)
+            const std::vector<std::pair<std::int32_t, TilePoint>> * curTarget2Moves = nullptr;
+            if (useSitePrecomp && tmpl.canMoveAndFire)
             {
+                DynamicBitMask dirtyCounterMask;
                 for (const auto & hc : hardCounters)
                 {
                     const std::size_t uEj = static_cast<std::size_t>(hc.ej);
                     const double c = (uEj < coverage.size() && coverage[uEj] > 0.0) ? coverage[uEj] : 0.0;
                     if (std::bit_cast<std::uint64_t>(c) != snap.baseEnemyCoverageBits[uEj])
-                    {
-                        hcCovDirty = true;
-                        break;
-                    }
+                        dirtyCounterMask.set(uEj);
                 }
-            }
-            if (!hcCovDirty && useSitePrecomp && !canUseCombatBoard && tmpl.canMoveAndFire)
-            {
-                const BaseT1Key t1Key{stKey, spawnTurn, combatView.effDirectVehicles, false};
+                for (const std::uint16_t ci : dyn.inHorizonCounterIndices)
+                {
+                    const std::size_t uEj = meta.counterEnemies[ci].ei;
+                    const double c = (uEj < coverage.size() && coverage[uEj] > 0.0) ? coverage[uEj] : 0.0;
+                    if (std::bit_cast<std::uint64_t>(c) != snap.baseEnemyCoverageBits[uEj])
+                        dirtyCounterMask.set(uEj);
+                }
+                const BaseT1Key t1Key{stKey, spawnTurn, combatView.effDirectVehicles,
+                                      meta.maroonedGroundLandmass && canUseCombatBoard};
                 auto t1It = m_fast->baseT1Cache.find(t1Key);
                 if (t1It == m_fast->baseT1Cache.end())
                 {
@@ -3328,12 +3469,15 @@ namespace Coordinator
                     t1It = m_fast->baseT1Cache.emplace(t1Key, std::move(entries)).first;
                 }
                 DynamicBitMask dirtyT1Mask;
+                const bool anyDirtyCounter = dirtyCounterMask.any();
                 for (const std::uint16_t origIdx : waveTargetIdxList)
                 {
-                    const std::size_t ei = static_cast<std::size_t>(meta.targetableEnemies[origIdx].ei);
+                    const auto & te = meta.targetableEnemies[origIdx];
+                    const std::size_t ei = static_cast<std::size_t>(te.ei);
                     const double c = (ei < coverage.size() && coverage[ei] > 0.0) ? coverage[ei] : 0.0;
                     bool isDirty = std::bit_cast<std::uint64_t>(c) != snap.baseEnemyCoverageBits[ei] ||
-                        (c > 0.0 && ei < m_enemyPerTurnThreat.size() && m_enemyPerTurnThreat[ei] > 0);
+                        (c > 0.0 && ei < m_enemyPerTurnThreat.size() && m_enemyPerTurnThreat[ei] > 0) ||
+                        (anyDirtyCounter && dirtyCounterMask.intersects(te.firstTargetCounterMask));
                     if (!isDirty && c > 0.0 && ei < threatStopTurns.size())
                     {
                         const std::int32_t st = threatStopTurns[ei];
@@ -3402,8 +3546,7 @@ namespace Coordinator
             }
             else
             {
-                const std::vector<std::pair<std::int32_t, TilePoint>> * curTarget2Moves =
-                    useSitePrecomp ? nullptr : computeTarget2MovesForTile(simCtx, curTile);
+                curTarget2Moves = useSitePrecomp ? nullptr : computeTarget2MovesForTile(simCtx, curTile);
                 for (const std::uint16_t teIdx : waveTargetIdxList)
                 {
                     const auto & te = meta.targetableEnemies[teIdx];
@@ -3646,9 +3789,11 @@ namespace Coordinator
                     if (targetGain <= 0.0)
                         continue;
                     const std::int32_t turnsUsed = std::max<std::int32_t>(1, simTurn - curTurn);
+                    const FastCache::TargetableEnemyEntry * teForRisk = useSitePrecomp ? &te : nullptr;
                     const double rate = firstTarget
                         ? target1RiskAdjustedRate(
-                              simCtx, ei, bestSq, fireTurn, targetGain, turnsUsed, indirectProtectedByScreen, false)
+                              simCtx, ei, bestSq, fireTurn, targetGain, turnsUsed,
+                              indirectProtectedByScreen, false, teForRisk)
                         : (targetGain / static_cast<double>(turnsUsed));
                     if (rate > pick.bestRate || (rate == pick.bestRate && targetGain > pick.bestGain))
                     {
@@ -3670,28 +3815,28 @@ namespace Coordinator
                         pick.bestEi = ei;
                     }
                 }
-                if (canUseCombatBoard && (firstTarget || usedBoarding))
+            }
+            if (canUseCombatBoard && (firstTarget || usedBoarding))
+            {
+                if (effCombatBoardMask.test(0) &&
+                    stKey < snap.waitingTransportCombatBySiteTmpl.size())
                 {
-                    if (effCombatBoardMask.test(0) &&
-                        stKey < snap.waitingTransportCombatBySiteTmpl.size())
+                    for (const auto & bleg : snap.waitingTransportCombatBySiteTmpl[stKey])
                     {
-                        for (const auto & bleg : snap.waitingTransportCombatBySiteTmpl[stKey])
-                        {
-                            evaluateBoardLegCandidate(simCtx, bleg, false, firstTarget, curTurn, curTile,
-                                                      curHp, remScreenBodies, curTarget2Moves, pick);
-                        }
+                        evaluateBoardLegCandidate(simCtx, bleg, false, firstTarget, curTurn, curTile,
+                                                  curHp, remScreenBodies, curTarget2Moves, pick);
                     }
-                    const bool hasBoughtActive = ((effCombatBoardMask.lo >> 1) != 0ULL) || !effCombatBoardMask.hi.empty();
-                    if (hasBoughtActive && stKey < snap.boughtTransportCombatBySiteTmpl.size())
+                }
+                const bool hasBoughtActive = ((effCombatBoardMask.lo >> 1) != 0ULL) || !effCombatBoardMask.hi.empty();
+                if (hasBoughtActive && stKey < snap.boughtTransportCombatBySiteTmpl.size())
+                {
+                    for (const auto & bleg : snap.boughtTransportCombatBySiteTmpl[stKey])
                     {
-                        for (const auto & bleg : snap.boughtTransportCombatBySiteTmpl[stKey])
+                        if (bleg.sourceSiteIdx >= 0 &&
+                            effCombatBoardMask.test(static_cast<std::size_t>(bleg.sourceSiteIdx) + 1))
                         {
-                            if (bleg.sourceSiteIdx >= 0 &&
-                                effCombatBoardMask.test(static_cast<std::size_t>(bleg.sourceSiteIdx) + 1))
-                            {
-                                evaluateBoardLegCandidate(simCtx, bleg, true, firstTarget, curTurn, curTile,
-                                                          curHp, remScreenBodies, curTarget2Moves, pick);
-                            }
+                            evaluateBoardLegCandidate(simCtx, bleg, true, firstTarget, curTurn, curTile,
+                                                      curHp, remScreenBodies, curTarget2Moves, pick);
                         }
                     }
                 }

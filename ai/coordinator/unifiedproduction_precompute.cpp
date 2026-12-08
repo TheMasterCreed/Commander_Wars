@@ -2415,6 +2415,234 @@ namespace Coordinator
                 }
     }
 
+    namespace
+    {
+        void addBoardReadTile(const ProductionModelInput & input, TilePoint sq,
+                              std::vector<std::uint32_t> & tileStamp, std::uint32_t gen,
+                              std::vector<TilePoint> & outTiles)
+        {
+            if (sq == INVALID_TILE || sq.x < 0 || sq.x >= input.width ||
+                sq.y < 0 || sq.y >= input.height)
+            {
+                return;
+            }
+            const std::size_t idx =
+                static_cast<std::size_t>(sq.y) * static_cast<std::size_t>(input.width) +
+                static_cast<std::size_t>(sq.x);
+            if (tileStamp[idx] == gen)
+                return;
+            tileStamp[idx] = gen;
+            outTiles.push_back(sq);
+        }
+
+        void appendRingTilesForBoardReadMask(
+            const ProductionModelInput & input, const ProductionUnitTemplate & tmpl,
+            TilePoint center, std::int32_t scanMaxR,
+            std::vector<std::uint32_t> & tileStamp, std::uint32_t gen,
+            std::vector<TilePoint> & outTiles)
+        {
+            if (center == INVALID_TILE || input.width <= 0 || input.height <= 0)
+                return;
+            addBoardReadTile(input, center, tileStamp, gen, outTiles);
+            const bool hasGrid = tmpl.gridId >= 0 && tmpl.gridId < static_cast<int>(input.grids.size());
+            const int x0 = std::max(0, center.x - scanMaxR);
+            const int x1 = std::min(input.width - 1, center.x + scanMaxR);
+            const int y0 = std::max(0, center.y - scanMaxR);
+            const int y1 = std::min(input.height - 1, center.y + scanMaxR);
+            for (int y = y0; y <= y1; ++y)
+            {
+                for (int x = x0; x <= x1; ++x)
+                {
+                    const TilePoint sq{x, y};
+                    if (manhattanDistance(sq, center) > scanMaxR)
+                        continue;
+                    if (hasGrid && !input.grids[static_cast<std::size_t>(tmpl.gridId)].tileEnterable(x, y))
+                        continue;
+                    addBoardReadTile(input, sq, tileStamp, gen, outTiles);
+                }
+            }
+        }
+
+        void scanBoardLegsForReadMask(
+            const ProductionModelInput & input, const ProductionUnitTemplate & tmpl,
+            const std::vector<UnifiedProductionInternalAccess::FastCache::WaitingTransportCombatLeg> & legs,
+            std::size_t enemyCount, std::int32_t scanMaxR,
+            DynamicBitMask & covMask, DynamicBitMask & stopMask,
+            std::vector<std::uint32_t> & tileStamp, std::uint32_t gen,
+            std::vector<TilePoint> & possibleTiles)
+        {
+            for (const auto & bl : legs)
+            {
+                if (bl.enemyIdx >= enemyCount)
+                    continue;
+                covMask.set(bl.enemyIdx);
+                stopMask.set(bl.enemyIdx);
+                addBoardReadTile(input, bl.bestFireSq, tileStamp, gen, possibleTiles);
+                addBoardReadTile(input, bl.unloadTile, tileStamp, gen, possibleTiles);
+                appendRingTilesForBoardReadMask(
+                    input, tmpl, input.enemies[bl.enemyIdx].tile, scanMaxR,
+                    tileStamp, gen, possibleTiles);
+            }
+        }
+
+        void populateBoardCombatReadMasks(const UnifiedProductionModel & model,
+                                          UnifiedProductionInternalAccess::DynamicSnapshot & dyn)
+        {
+            using Access = UnifiedProductionInternalAccess;
+            const auto & input = Access::input(model);
+            const auto & fast = Access::fast(model);
+            const auto & sc = *fast.sc;
+            const std::size_t siteCount = fast.siteCount;
+            const std::size_t tmplCount = fast.tmplCount;
+            const std::size_t enemyCount = input.enemies.size();
+            const std::int32_t H = std::max<std::int32_t>(1, input.horizonTurns);
+            if (input.width <= 0 || input.height <= 0 || enemyCount == 0)
+                return;
+            const std::size_t mapCells =
+                static_cast<std::size_t>(input.width) * static_cast<std::size_t>(input.height);
+            std::vector<std::uint32_t> tileStamp(mapCells, 0);
+            std::uint32_t gen = 0;
+            std::vector<TilePoint> possibleTiles;
+            for (std::size_t si = 0; si < siteCount; ++si)
+            {
+                for (std::size_t ti = 0; ti < tmplCount; ++ti)
+                {
+                    const std::size_t stKey = si * tmplCount + ti;
+                    const bool hasWait = stKey < dyn.waitingTransportCombatBySiteTmpl.size() &&
+                        !dyn.waitingTransportCombatBySiteTmpl[stKey].empty();
+                    const bool hasBought = stKey < dyn.boughtTransportCombatBySiteTmpl.size() &&
+                        !dyn.boughtTransportCombatBySiteTmpl[stKey].empty();
+                    if (!hasWait && !hasBought)
+                        continue;
+                    Access::ensureSiteTmplPrecomputed(model, static_cast<int>(si), static_cast<int>(ti));
+                    Access::ensureDynSiteTmplCombat(model, static_cast<int>(si), static_cast<int>(ti));
+                    const auto & tmpl = input.templates[ti];
+                    const std::int32_t minR = std::max<std::int32_t>(1, tmpl.minRange);
+                    const std::int32_t maxR = std::max<std::int32_t>(minR, tmpl.maxRange);
+                    const std::int32_t scanMaxR =
+                        !tmpl.tileMaxRange.empty() ? std::max(maxR, tmpl.maxPossibleRange) : maxR;
+                    DynamicBitMask covMask;
+                    DynamicBitMask stopMask;
+                    if (++gen == 0)
+                    {
+                        std::fill(tileStamp.begin(), tileStamp.end(), 0);
+                        gen = 1;
+                    }
+                    possibleTiles.clear();
+                    if (hasWait)
+                    {
+                        scanBoardLegsForReadMask(
+                            input, tmpl, dyn.waitingTransportCombatBySiteTmpl[stKey],
+                            enemyCount, scanMaxR, covMask, stopMask, tileStamp, gen, possibleTiles);
+                    }
+                    if (hasBought)
+                    {
+                        scanBoardLegsForReadMask(
+                            input, tmpl, dyn.boughtTransportCombatBySiteTmpl[stKey],
+                            enemyCount, scanMaxR, covMask, stopMask, tileStamp, gen, possibleTiles);
+                    }
+                    if (stKey < sc.siteTmplCombatMeta.size())
+                    {
+                        for (const auto & te : sc.siteTmplCombatMeta[stKey].targetableEnemies)
+                        {
+                            addBoardReadTile(input, te.firstBestSq, tileStamp, gen, possibleTiles);
+                            if (te.ei >= 0 && static_cast<std::size_t>(te.ei) < enemyCount)
+                            {
+                                appendRingTilesForBoardReadMask(
+                                    input, tmpl, input.enemies[static_cast<std::size_t>(te.ei)].tile, scanMaxR,
+                                    tileStamp, gen, possibleTiles);
+                            }
+                        }
+                    }
+                    const auto visBurn = tmpl.dailyFuelBurn.value_or(0);
+                    const auto actBurn = tmpl.isStealthCapable
+                        ? std::max(visBurn, tmpl.hiddenDailyFuelBurn.value_or(0)) : visBurn;
+                    const bool trackFuel = tmpl.maxFuel > 0 && tmpl.dailyFuelBurn &&
+                        (!tmpl.isStealthCapable || tmpl.hiddenDailyFuelBurn) && actBurn > 0;
+                    if (trackFuel)
+                    {
+                        for (const auto & ownS : input.sites)
+                        {
+                            if (ownS.owner == OwnerSign::Ours &&
+                                std::ranges::find(ownS.buildableTemplateIndices, static_cast<int>(ti)) !=
+                                    ownS.buildableTemplateIndices.end())
+                            {
+                                addBoardReadTile(input, ownS.tile, tileStamp, gen, possibleTiles);
+                            }
+                        }
+                    }
+                    if (ti < sc.tmplHardCounters.size())
+                    {
+                        for (const auto & hc : sc.tmplHardCounters[ti])
+                        {
+                            if (hc.ej >= 0 && static_cast<std::size_t>(hc.ej) < enemyCount)
+                            {
+                                covMask.set(static_cast<std::size_t>(hc.ej));
+                                stopMask.set(static_cast<std::size_t>(hc.ej));
+                            }
+                        }
+                    }
+                    if (!tmpl.canMoveAndFire && ti < sc.tmplAmbushAlways.size())
+                    {
+                        for (const auto & amb : sc.tmplAmbushAlways[ti])
+                        {
+                            if (amb.ej >= 0 && static_cast<std::size_t>(amb.ej) < enemyCount)
+                                covMask.set(static_cast<std::size_t>(amb.ej));
+                        }
+                        for (const auto & amb : sc.tmplAmbushUnscreened[ti])
+                        {
+                            if (amb.ej >= 0 && static_cast<std::size_t>(amb.ej) < enemyCount)
+                                covMask.set(static_cast<std::size_t>(amb.ej));
+                        }
+                    }
+                    for (std::size_t rei = 0; rei < enemyCount; ++rei)
+                    {
+                        if (covMask.test(rei))
+                            continue;
+                        const auto & rep = input.enemies[rei];
+                        if (rep.hp <= 0.0 || rep.replacementCost <= 0)
+                            continue;
+                        if (rei >= tmpl.enemyFirstStrikeVsMe.size() ||
+                            tmpl.enemyFirstStrikeVsMe[rei] <= 0.0 ||
+                            !Access::enemyCanStrikeTemplate(model, tmpl, rei, rep))
+                        {
+                            continue;
+                        }
+                        for (const TilePoint sq : possibleTiles)
+                        {
+                            if (Access::enemyAttackTurnsToTile(model, rei, sq) < H)
+                            {
+                                covMask.set(rei);
+                                break;
+                            }
+                        }
+                    }
+                    dyn.boardCombatCovMask[stKey] = covMask;
+                    DynamicBitMask allCov = covMask;
+                    DynamicBitMask allStop = stopMask;
+                    if (stKey < dyn.dynSiteTmplCombat.size() && dyn.dynSiteTmplCombat[stKey].ready)
+                    {
+                        const auto & dtc = dyn.dynSiteTmplCombat[stKey];
+                        allCov.orWith(dtc.activeCovMaskUnion[0]);
+                        for (const std::uint16_t ei : dtc.waveStopEnemyIds[0])
+                            allStop.set(static_cast<std::size_t>(ei));
+                    }
+                    auto & allCovVec = dyn.boardCombatAllCovEnemies[stKey];
+                    auto & allStopVec = dyn.boardCombatAllStopEnemies[stKey];
+                    allCovVec.clear();
+                    allStopVec.clear();
+                    for (std::size_t ei = 0; ei < enemyCount; ++ei)
+                    {
+                        if (allCov.test(ei))
+                            allCovVec.push_back(ei);
+                        if (allStop.test(ei))
+                            allStopVec.push_back(static_cast<std::uint16_t>(ei));
+                    }
+                }
+            }
+        }
+    } // namespace
+
     void UnifiedProductionModel::recomputeDynamicTables()
     {
         if (!valid() || !m_fast)
@@ -2468,6 +2696,7 @@ namespace Coordinator
                     recomputeDynPhaseOverrunIslandEvac(combatCtx);
                     recomputeDynPhaseCombatFerrySiteTmpl(combatCtx);
                     recomputeDynPhaseCombatFerryLiveTransports(combatCtx);
+                    populateBoardCombatReadMasks(*this, dyn);
                 }
             }
             if (!dyn.guardedFerryEnemyList.empty() || !dyn.hqGuardEnemyList.empty() || fast.anyCombatTransportTemplate)
@@ -3694,6 +3923,9 @@ namespace Coordinator
         dyn.paidFerryDocks.clear();
         dyn.waitingTransportCombatBySiteTmpl.assign(siteCount * tmplCount, {});
         dyn.boughtTransportCombatBySiteTmpl.assign(siteCount * tmplCount, {});
+        dyn.boardCombatCovMask.assign(siteCount * tmplCount, {});
+        dyn.boardCombatAllCovEnemies.assign(siteCount * tmplCount, {});
+        dyn.boardCombatAllStopEnemies.assign(siteCount * tmplCount, {});
         dyn.totalWaitingLiveTransportSlots = 0;
         dyn.totalWaitingLiveCombatTransportSlots = 0;
         dyn.totalLiveIdleCombatTransportCount = 0;

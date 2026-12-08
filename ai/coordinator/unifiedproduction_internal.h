@@ -60,6 +60,7 @@ namespace Coordinator
         constexpr std::size_t PROD_SCREEN_CACHE_MAX_ENTRIES = 65536;
         constexpr std::size_t PROD_CARRY_CACHE_MAX_ENTRIES = 262144;
         constexpr std::size_t PROD_TMRW_CACHE_MAX_ENTRIES = 262144;
+        constexpr std::size_t PROD_CARRY_COV_READS_MAX_ENTRIES = 64;
         constexpr std::size_t PROD_MAX_TOMORROW_EXTRA_INTERVALS = 32;
         constexpr std::int32_t PROD_EXACT_SUBTREE_KEY_TAG_BASE = -2000;
         constexpr std::size_t PROD_STATE_BOUND_CACHE_BUCKETS = 256;
@@ -607,6 +608,46 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.x));
                 prodHashCombine(h, static_cast<std::size_t>(k.y));
                 prodHashCombine(h, static_cast<std::size_t>(k.screened));
+                return h;
+            }
+        };
+
+        struct FactoryArriveKey
+        {
+            int enemySiteIdx{0};
+            int counterTmplIdx{0};
+            int x{0};
+            int y{0};
+            friend bool operator==(const FactoryArriveKey &, const FactoryArriveKey &) = default;
+        };
+        struct FactoryArriveKeyHash
+        {
+            std::size_t operator()(const FactoryArriveKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.enemySiteIdx) * PROD_HASH_MIX;
+                prodHashCombine(h, static_cast<std::size_t>(k.counterTmplIdx));
+                prodHashCombine(h, static_cast<std::size_t>(k.x));
+                prodHashCombine(h, static_cast<std::size_t>(k.y));
+                return h;
+            }
+        };
+
+        struct SpatialDeterKey
+        {
+            int counterTmplIdx{0};
+            int x{0};
+            int y{0};
+            std::int32_t arriveAtSq{0};
+            friend bool operator==(const SpatialDeterKey &, const SpatialDeterKey &) = default;
+        };
+        struct SpatialDeterKeyHash
+        {
+            std::size_t operator()(const SpatialDeterKey & k) const noexcept
+            {
+                std::size_t h = static_cast<std::size_t>(k.counterTmplIdx) * PROD_HASH_MIX;
+                prodHashCombine(h, static_cast<std::size_t>(k.x));
+                prodHashCombine(h, static_cast<std::size_t>(k.y));
+                prodHashCombine(h, static_cast<std::size_t>(k.arriveAtSq));
                 return h;
             }
         };
@@ -1263,6 +1304,7 @@ namespace Coordinator
 
         struct CarryCoverageReads
         {
+            std::int32_t wave{0};
             std::vector<int> sites;
             DynamicBitMask observed;
             bool observesAll{};
@@ -1271,7 +1313,7 @@ namespace Coordinator
         struct CarryoverLpCurve
         {
             std::vector<MilliFunds> prices;
-            std::vector<CarryoverLpEndpoint> bestEndpoints;
+            std::shared_ptr<std::vector<CarryoverLpEndpoint>> bestEndpoints;
             std::optional<std::size_t> pendingRepriceSite;
             MilliFunds solvedUpTo{0};
             bool exhausted{false};
@@ -1282,6 +1324,20 @@ namespace Coordinator
             std::vector<std::size_t> siteHullPos;
             int activeSiteCount{0};
             MilliFunds spent{0};
+
+            std::span<const CarryoverLpEndpoint> endpoints() const noexcept
+            {
+                if (!bestEndpoints)
+                    return {};
+                return *bestEndpoints;
+            }
+
+            std::vector<CarryoverLpEndpoint> & ensureEndpoints()
+            {
+                if (!bestEndpoints)
+                    bestEndpoints = std::make_shared<std::vector<CarryoverLpEndpoint>>();
+                return *bestEndpoints;
+            }
         };
 
         struct FactoryCounterEntry
@@ -1462,6 +1518,12 @@ namespace Coordinator
             bool unscreenedOnly{false};
         };
 
+        struct Target1CounterEntry
+        {
+            std::uint16_t metaCounterIdx{0};
+            std::int32_t tEng{UNIFIED_PROD_UNREACHABLE_TURNS};
+        };
+
         struct TargetableEnemyEntry
         {
             int ei{0};
@@ -1475,6 +1537,9 @@ namespace Coordinator
             double counterDmg{0.0};
             std::uint32_t ambushOff{0};
             std::uint32_t ambushLen{0};
+            std::uint32_t counterOff{0};
+            std::uint32_t counterLen{0};
+            DynamicBitMask firstTargetCounterMask;
             bool fasterFleeingFlank{false};
             bool openFieldMobile{false};
             bool fasterFleeingEnemy{false};
@@ -1486,6 +1551,7 @@ namespace Coordinator
         {
             std::vector<TargetableEnemyEntry> targetableEnemies;
             std::vector<Target1AmbushEntry> firstTargetAmbushPool;
+            std::vector<Target1CounterEntry> firstTargetCounterPool;
             std::vector<CounterEnemyEntry> counterEnemies;
             std::vector<std::size_t> covRelevantEnemies;
             std::vector<std::size_t> stopRelevantEnemies;
@@ -1516,6 +1582,7 @@ namespace Coordinator
             std::array<std::vector<std::uint16_t>, PROD_WAVE_BUCKETS> waveTargetEnemyIds;
             std::array<std::vector<std::uint16_t>, PROD_WAVE_BUCKETS> waveStopEnemyIds;
             std::vector<std::uint16_t> inHorizonCounterIndices;
+            std::vector<std::int32_t> counterIdxToDynPos;
             std::vector<double> baseCounterThreat;
             bool ready{false};
         };
@@ -1767,6 +1834,7 @@ namespace Coordinator
             std::unordered_map<TurnSteppedKey, std::vector<std::int32_t>, TurnSteppedKeyHash> turnSteppedTurns;
             std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> target2MoveCache;
             std::unordered_map<HardCounterSqKey, std::vector<HardCounterAtSqEntry>, HardCounterSqKeyHash> hardCounterAtSqCache;
+            std::unordered_map<FactoryArriveKey, std::int32_t, FactoryArriveKeyHash> factoryArriveCache;
             std::vector<std::vector<std::vector<std::pair<TilePoint, std::int32_t>>>> propDropsByTrTmpl;
             std::vector<int> bestCapTiByTrTmpl;
         };
@@ -1831,6 +1899,9 @@ namespace Coordinator
             std::map<std::tuple<std::size_t, int, std::int32_t>, std::vector<FerryStopRow>> paidFerryDocks;
             std::vector<std::vector<WaitingTransportCombatLeg>> waitingTransportCombatBySiteTmpl;
             std::vector<std::vector<WaitingTransportCombatLeg>> boughtTransportCombatBySiteTmpl;
+            std::vector<DynamicBitMask> boardCombatCovMask;
+            std::vector<std::vector<std::size_t>> boardCombatAllCovEnemies;
+            std::vector<std::vector<std::uint16_t>> boardCombatAllStopEnemies;
             std::int32_t totalWaitingLiveTransportSlots{0};
             std::int32_t totalWaitingLiveCombatTransportSlots{0};
             std::int32_t totalLiveIdleCombatTransportCount{0};
@@ -2045,9 +2116,54 @@ namespace Coordinator
             subCacheStopArena.clear();
             subCacheFrontCapArena.clear();
         }
+        struct CombatAmbushStrikerCand
+        {
+            double strike{0.0};
+            double ambHp{0.0};
+            bool isDirect{true};
+        };
+        struct CombatReplyStrikeCand
+        {
+            std::size_t ei{0};
+            double hit{0.0};
+            double net1v1{0.0};
+            bool tookCounter{true};
+            bool isDirect{true};
+            bool nearT1Counter{false};
+        };
+        struct CombatFactorySiteHitCand
+        {
+            int enemySiteIdx{-1};
+            double hitHp{0.0};
+            bool isDirect{true};
+        };
+        struct CombatFactorySiteRiskCand
+        {
+            int enemySiteIdx{-1};
+            double excess{0.0};
+            bool isDirect{true};
+        };
+        struct CombatFocusStriker
+        {
+            std::size_t ei{0};
+            double remHp{0.0};
+            double enemyStrike{0.0};
+            double ourCounter{0.0};
+            double arrivalScale{1.0};
+            MilliFunds liveCap{0};
+            bool isDirect{true};
+        };
+        std::vector<CombatAmbushStrikerCand> scratchAmbushCands;
+        std::vector<CombatReplyStrikeCand> scratchReplyCands;
+        std::vector<CombatFactorySiteHitCand> scratchFactorySiteHits;
+        std::vector<CombatFactorySiteRiskCand> scratchFactorySiteRisks;
+        std::vector<std::pair<double, bool>> scratchCounterRisks;
+        std::vector<CombatFocusStriker> scratchFocusStrikers;
+        std::vector<FactoryCounterEntry> scratchBoardFactoryCounters;
         std::unordered_map<CarryoverLpKey, CarryoverLpCurve, CarryoverLpKeyHash, CarryoverLpKeyEq> carryoverLpCache;
         std::map<std::int32_t, CarryRootQuotes> carryRootQuotes;
-        std::map<std::int32_t, CarryCoverageReads> carryCoverageReads;
+        std::vector<CarryCoverageReads> carryCoverageReads;
+        std::unordered_map<SpatialDeterKey, double, SpatialDeterKeyHash> spatialDeterCache;
         std::unordered_map<CapperCacheKey, CapperCacheVal, CapperCacheKeyHash, CapperCacheKeyEq> capperCache;
         std::unordered_map<TransportCacheKey, TransportCacheVal, TransportCacheKeyHash, TransportCacheKeyEq> transportCache;
         std::unordered_map<ScreenCacheKey, MilliFunds, ScreenCacheKeyHash, ScreenCacheKeyEq> screenCache;
@@ -2086,6 +2202,7 @@ namespace Coordinator
         std::map<PaidFerryPassengerLoadKey, PaidFerryPassengerLoadPrefix> paidFerryPassengerLoadCache;
         std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> workerTarget2MoveCache;
         std::unordered_map<HardCounterSqKey, std::vector<HardCounterAtSqEntry>, HardCounterSqKeyHash> workerHardCounterAtSqCache;
+        std::unordered_map<FactoryArriveKey, std::int32_t, FactoryArriveKeyHash> workerFactoryArriveCache;
         std::unordered_map<std::size_t, E0Spawn0Result> workerSiteTmplE0Spawn0;
 
         static std::uint32_t makeCombatHashTag(std::size_t h) noexcept

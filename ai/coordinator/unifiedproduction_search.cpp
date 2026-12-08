@@ -286,7 +286,7 @@ namespace Coordinator
         struct TomorrowEntryRef
         {
             const FastCache::TomorrowArenaKey * key{nullptr};
-            FastCache::TomorrowValue val;
+            FastCache::TomorrowValue * val{nullptr};
             std::span<const int> sites;
             std::span<const std::uint64_t> qcov;
             std::span<const std::int32_t> claims;
@@ -327,28 +327,29 @@ namespace Coordinator
 
         void insertTomorrowCashInterval(FastCache::TomorrowValue & dst, FastCache::TomorrowCashInterval iv);
 
-        struct SavedTomorrowEntry
+        constexpr std::size_t PROD_WORKER_CARRY_MERGE_FULL_MAX = 4096;
+
+        struct WorkerTomorrowSnapshot
         {
-            FastCache::TomorrowArenaKey key;
-            FastCache::TomorrowValue val;
-            std::vector<int> sites;
-            std::vector<std::uint64_t> qcov;
-            std::vector<std::int32_t> claims;
-            std::vector<std::int32_t> stops;
-            std::vector<MilliFunds> frontCap;
+            std::vector<std::pair<FastCache::TomorrowArenaKey, FastCache::TomorrowValue>> entries;
+            std::vector<int> siteArena;
+            std::vector<std::uint64_t> qcovArena;
+            std::vector<std::int32_t> claimsArena;
+            std::vector<std::int32_t> stopArena;
+            std::vector<MilliFunds> frontCapArena;
         };
 
-        std::vector<SavedTomorrowEntry> extractWorkerTomorrowSnapshot(const FastCache & workerFast)
+        WorkerTomorrowSnapshot extractWorkerTomorrowSnapshot(FastCache & workerFast)
         {
-            std::vector<SavedTomorrowEntry> out;
+            WorkerTomorrowSnapshot out;
             if (workerFast.tomorrowCache.empty())
                 return out;
             std::vector<TomorrowEntryRef> sortedEntries;
             sortedEntries.reserve(workerFast.tomorrowCache.size());
-            for (const auto & [wKey, wVal] : workerFast.tomorrowCache)
+            for (auto & [wKey, wVal] : workerFast.tomorrowCache)
             {
                 sortedEntries.push_back(TomorrowEntryRef{
-                    &wKey, wVal,
+                    &wKey, &wVal,
                     resolveArenaSpan(workerFast.tomorrowSiteArena, wKey.sitesSpan),
                     resolveArenaSpan(workerFast.tomorrowQcovArena, wKey.qcovSpan),
                     resolveArenaSpan(workerFast.tomorrowClaimsArena, wKey.claimsSpan),
@@ -356,29 +357,31 @@ namespace Coordinator
                     resolveArenaSpan(workerFast.tomorrowFrontCapArena, wKey.frontCapSpan)});
             }
             std::ranges::sort(sortedEntries, compareTomorrowEntryRef);
-            out.reserve(sortedEntries.size());
+            out.entries.reserve(sortedEntries.size());
             for (const auto & e : sortedEntries)
-            {
-                out.push_back(SavedTomorrowEntry{
-                    *e.key, e.val,
-                    std::vector<int>(e.sites.begin(), e.sites.end()),
-                    std::vector<std::uint64_t>(e.qcov.begin(), e.qcov.end()),
-                    std::vector<std::int32_t>(e.claims.begin(), e.claims.end()),
-                    std::vector<std::int32_t>(e.stops.begin(), e.stops.end()),
-                    std::vector<MilliFunds>(e.frontCap.begin(), e.frontCap.end())});
-            }
+                out.entries.emplace_back(*e.key, std::move(*e.val));
+            out.siteArena = std::move(workerFast.tomorrowSiteArena);
+            out.qcovArena = std::move(workerFast.tomorrowQcovArena);
+            out.claimsArena = std::move(workerFast.tomorrowClaimsArena);
+            out.stopArena = std::move(workerFast.tomorrowStopArena);
+            out.frontCapArena = std::move(workerFast.tomorrowFrontCapArena);
+            workerFast.tomorrowCache.clear();
             return out;
         }
 
-        void mergeTomorrowSnapshotIntoMaster(FastCache & dst, std::vector<SavedTomorrowEntry> & entries)
+        void mergeTomorrowSnapshotIntoMaster(FastCache & dst, WorkerTomorrowSnapshot & snap)
         {
-            if (entries.empty() || dst.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
+            if (snap.entries.empty() || dst.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
                 return;
-            for (auto & e : entries)
+            for (auto & [wKey, wVal] : snap.entries)
             {
                 if (dst.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
                     break;
-                const auto & wKey = e.key;
+                const auto sites = resolveArenaSpan(snap.siteArena, wKey.sitesSpan);
+                const auto qcov = resolveArenaSpan(snap.qcovArena, wKey.qcovSpan);
+                const auto claims = resolveArenaSpan(snap.claimsArena, wKey.claimsSpan);
+                const auto stops = resolveArenaSpan(snap.stopArena, wKey.stopSpan);
+                const auto frontCap = resolveArenaSpan(snap.frontCapArena, wKey.frontCapSpan);
                 const FastCache::TomorrowCacheKeyView wView{
                     wKey.startWave, wKey.tomorrowFunds,
                     wKey.directCapital, wKey.directVehicles, wKey.combatCount,
@@ -388,46 +391,21 @@ namespace Coordinator
                     wKey.boughtCapperTransportSlots, wKey.boughtTotalCapperTransportSlots,
                     wKey.boughtCombatTrSiteMask.view(), wKey.supportReservationMask.view(),
                     wKey.capperFerrySeatState.view(), wKey.absorbedE0StrikerMask.view(),
-                    e.sites, e.qcov, e.claims, e.stops, e.frontCap};
+                    sites, qcov, claims, stops, frontCap};
                 if (const auto found = dst.tomorrowCache.find(wView); found != dst.tomorrowCache.end())
                 {
-                    insertTomorrowCashInterval(found->second, {e.val.value, e.val.minFunds, e.val.maxFunds});
-                    for (const auto & iv : e.val.extra)
+                    insertTomorrowCashInterval(found->second, {wVal.value, wVal.minFunds, wVal.maxFunds});
+                    for (const auto & iv : wVal.extra)
                         insertTomorrowCashInterval(found->second, iv);
                     continue;
                 }
-                FastCache::TomorrowArenaKey mKey = wKey;
-                mKey.sitesSpan = appendToArena(dst.tomorrowSiteArena, std::span<const int>(e.sites));
-                mKey.qcovSpan = appendToArena(dst.tomorrowQcovArena, std::span<const std::uint64_t>(e.qcov));
-                mKey.claimsSpan = appendToArena(dst.tomorrowClaimsArena, std::span<const std::int32_t>(e.claims));
-                mKey.stopSpan = appendToArena(dst.tomorrowStopArena, std::span<const std::int32_t>(e.stops));
-                mKey.frontCapSpan = appendToArena(dst.tomorrowFrontCapArena, std::span<const MilliFunds>(e.frontCap));
-                dst.tomorrowCache.emplace(std::move(mKey), std::move(e.val));
-            }
-        }
-
-        void restoreObservedW1Wallet(
-            const DynamicBitMask * observedW1, const GreedyTurnOutcome & dawn, GreedyTurnOutcome & wallet)
-        {
-            if (observedW1 == nullptr)
-                return;
-            for (std::size_t i = 0; i < wallet.coverage.size() && i < dawn.coverage.size(); ++i)
-                if (!observedW1->test(i))
-                    wallet.coverage[i] = dawn.coverage[i];
-            for (std::size_t i = 0; i < wallet.threatStopTurns.size() && i < dawn.threatStopTurns.size(); ++i)
-                if (!observedW1->test(i))
-                    wallet.threatStopTurns[i] = dawn.threatStopTurns[i];
-            std::erase_if(wallet.coveredRelief, [&](const auto & band) { return !observedW1->test(band.enemyIdx); });
-            std::vector<CoveredReliefBand> unread;
-            std::ranges::copy_if(dawn.coveredRelief, std::back_inserter(unread),
-                [&](const auto & band) { return !observedW1->test(band.enemyIdx); });
-            if (!unread.empty())
-            {
-                std::vector<CoveredReliefBand> merged;
-                merged.reserve(wallet.coveredRelief.size() + unread.size());
-                std::ranges::merge(wallet.coveredRelief, unread, std::back_inserter(merged), {},
-                                   &CoveredReliefBand::enemyIdx, &CoveredReliefBand::enemyIdx);
-                wallet.coveredRelief = std::move(merged);
+                FastCache::TomorrowArenaKey mKey = std::move(wKey);
+                mKey.sitesSpan = appendToArena(dst.tomorrowSiteArena, sites);
+                mKey.qcovSpan = appendToArena(dst.tomorrowQcovArena, qcov);
+                mKey.claimsSpan = appendToArena(dst.tomorrowClaimsArena, claims);
+                mKey.stopSpan = appendToArena(dst.tomorrowStopArena, stops);
+                mKey.frontCapSpan = appendToArena(dst.tomorrowFrontCapArena, frontCap);
+                dst.tomorrowCache.emplace(std::move(mKey), std::move(wVal));
             }
         }
 
@@ -451,15 +429,14 @@ namespace Coordinator
             std::span<const MilliFunds> frontCap;
         };
 
-        struct SavedCarryEntry
+        struct WorkerCarrySnapshot
         {
-            FastCache::CarryoverLpKey key;
-            FastCache::CarryoverLpCurve val;
-            std::vector<int> sites;
-            std::vector<std::uint64_t> cov;
-            std::vector<std::int32_t> claims;
-            std::vector<std::int32_t> stops;
-            std::vector<MilliFunds> frontCap;
+            std::vector<std::pair<FastCache::CarryoverLpKey, FastCache::CarryoverLpCurve>> entries;
+            std::vector<int> siteArena;
+            std::vector<std::uint64_t> covArena;
+            std::vector<std::int32_t> claimsArena;
+            std::vector<std::int32_t> stopArena;
+            std::vector<MilliFunds> frontCapArena;
         };
 
         bool compareCarryEntryRef(const CarryEntryRef & a, const CarryEntryRef & b) noexcept
@@ -493,16 +470,20 @@ namespace Coordinator
             return std::ranges::lexicographical_compare(a.frontCap, b.frontCap);
         }
 
-        std::vector<SavedCarryEntry> extractWorkerCarrySnapshot(FastCache & workerFast)
+        WorkerCarrySnapshot extractWorkerCarrySnapshot(FastCache & workerFast, bool wave1OnlyIfLarge = false)
         {
-            std::vector<SavedCarryEntry> out;
+            WorkerCarrySnapshot out;
             if (workerFast.carryoverLpCache.empty())
                 return out;
+            const bool filterWave1 =
+                wave1OnlyIfLarge && workerFast.carryoverLpCache.size() > PROD_WORKER_CARRY_MERGE_FULL_MAX;
             std::vector<CarryEntryRef> sortedEntries;
-            sortedEntries.reserve(workerFast.carryoverLpCache.size());
+            sortedEntries.reserve(filterWave1 ? PROD_WORKER_CARRY_MERGE_FULL_MAX : workerFast.carryoverLpCache.size());
             for (auto & [wKey, wVal] : workerFast.carryoverLpCache)
             {
                 if (!wVal.exhausted && wVal.solvedUpTo <= 0)
+                    continue;
+                if (filterWave1 && wKey.nextWave != 1)
                     continue;
                 sortedEntries.push_back(CarryEntryRef{
                     &wKey, &wVal,
@@ -512,30 +493,34 @@ namespace Coordinator
                     resolveArenaSpan(workerFast.carryStopArena, wKey.stopSpan),
                     resolveArenaSpan(workerFast.carryFrontCapArena, wKey.frontCapSpan)});
             }
+            if (sortedEntries.empty())
+                return out;
             std::ranges::sort(sortedEntries, compareCarryEntryRef);
-            out.reserve(sortedEntries.size());
+            out.entries.reserve(sortedEntries.size());
             for (const auto & e : sortedEntries)
-            {
-                out.push_back(SavedCarryEntry{
-                    *e.key, std::move(*e.val),
-                    std::vector<int>(e.sites.begin(), e.sites.end()),
-                    std::vector<std::uint64_t>(e.cov.begin(), e.cov.end()),
-                    std::vector<std::int32_t>(e.claims.begin(), e.claims.end()),
-                    std::vector<std::int32_t>(e.stops.begin(), e.stops.end()),
-                    std::vector<MilliFunds>(e.frontCap.begin(), e.frontCap.end())});
-            }
+                out.entries.emplace_back(*e.key, std::move(*e.val));
+            out.siteArena = std::move(workerFast.carrySiteArena);
+            out.covArena = std::move(workerFast.carryCovArena);
+            out.claimsArena = std::move(workerFast.carryClaimsArena);
+            out.stopArena = std::move(workerFast.carryStopArena);
+            out.frontCapArena = std::move(workerFast.carryFrontCapArena);
+            workerFast.carryoverLpCache.clear();
             return out;
         }
 
-        void mergeCarrySnapshotIntoMaster(FastCache & dst, std::vector<SavedCarryEntry> & entries)
+        void mergeCarrySnapshotIntoMaster(FastCache & dst, WorkerCarrySnapshot & snap)
         {
-            if (entries.empty() || dst.carryoverLpCache.size() >= PROD_CARRY_CACHE_MAX_ENTRIES)
+            if (snap.entries.empty() || dst.carryoverLpCache.size() >= PROD_CARRY_CACHE_MAX_ENTRIES)
                 return;
-            for (auto & e : entries)
+            for (auto & [wKey, wVal] : snap.entries)
             {
                 if (dst.carryoverLpCache.size() >= PROD_CARRY_CACHE_MAX_ENTRIES)
                     break;
-                const auto & wKey = e.key;
+                const auto sites = resolveArenaSpan(snap.siteArena, wKey.sitesSpan);
+                const auto cov = resolveArenaSpan(snap.covArena, wKey.covSpan);
+                const auto claims = resolveArenaSpan(snap.claimsArena, wKey.claimsSpan);
+                const auto stops = resolveArenaSpan(snap.stopArena, wKey.stopSpan);
+                const auto frontCap = resolveArenaSpan(snap.frontCapArena, wKey.frontCapSpan);
                 const FastCache::CarryoverLpKeyView wView{
                     wKey.nextWave, wKey.directCapital, wKey.directVehicles, wKey.combatCount,
                     wKey.screenBodies, wKey.screenVehicles, wKey.indirectCount, wKey.capperCount,
@@ -544,22 +529,22 @@ namespace Coordinator
                     wKey.boughtCapperTransportSlots, wKey.boughtTotalCapperTransportSlots,
                     wKey.boughtCombatTrSiteMask.view(), wKey.supportReservationMask.view(),
                     wKey.capperFerrySeatState.view(), wKey.absorbedE0StrikerMask.view(),
-                    e.sites, e.cov, e.claims, e.stops, e.frontCap};
+                    sites, cov, claims, stops, frontCap};
                 if (const auto found = dst.carryoverLpCache.find(wView); found != dst.carryoverLpCache.end())
                 {
-                    const bool better = (!found->second.exhausted && e.val.exhausted) ||
-                        (found->second.exhausted == e.val.exhausted && e.val.solvedUpTo > found->second.solvedUpTo);
+                    const bool better = (!found->second.exhausted && wVal.exhausted) ||
+                        (found->second.exhausted == wVal.exhausted && wVal.solvedUpTo > found->second.solvedUpTo);
                     if (better)
-                        found->second = std::move(e.val);
+                        found->second = std::move(wVal);
                     continue;
                 }
-                FastCache::CarryoverLpKey mKey = wKey;
-                mKey.sitesSpan = appendToArena(dst.carrySiteArena, std::span<const int>(e.sites));
-                mKey.covSpan = appendToArena(dst.carryCovArena, std::span<const std::uint64_t>(e.cov));
-                mKey.claimsSpan = appendToArena(dst.carryClaimsArena, std::span<const std::int32_t>(e.claims));
-                mKey.stopSpan = appendToArena(dst.carryStopArena, std::span<const std::int32_t>(e.stops));
-                mKey.frontCapSpan = appendToArena(dst.carryFrontCapArena, std::span<const MilliFunds>(e.frontCap));
-                dst.carryoverLpCache.emplace(std::move(mKey), std::move(e.val));
+                FastCache::CarryoverLpKey mKey = std::move(wKey);
+                mKey.sitesSpan = appendToArena(dst.carrySiteArena, sites);
+                mKey.covSpan = appendToArena(dst.carryCovArena, cov);
+                mKey.claimsSpan = appendToArena(dst.carryClaimsArena, claims);
+                mKey.stopSpan = appendToArena(dst.carryStopArena, stops);
+                mKey.frontCapSpan = appendToArena(dst.carryFrontCapArena, frontCap);
+                dst.carryoverLpCache.emplace(std::move(mKey), std::move(wVal));
             }
         }
 
@@ -599,12 +584,11 @@ namespace Coordinator
 
         void finalizeWorkerTaskCaches(
             FastCache & workerFast, bool taskExhausted,
-            std::vector<SavedTomorrowEntry> & tomorrowOut,
-            std::vector<SavedCarryEntry> & carryOut)
+            WorkerTomorrowSnapshot & tomorrowOut,
+            WorkerCarrySnapshot & carryOut)
         {
             tomorrowOut = extractWorkerTomorrowSnapshot(workerFast);
-            if (taskExhausted)
-                carryOut = extractWorkerCarrySnapshot(workerFast);
+            carryOut = extractWorkerCarrySnapshot(workerFast, !taskExhausted);
             resetWorkerTaskWorkCaches(workerFast);
         }
 
@@ -2741,16 +2725,24 @@ namespace Coordinator
             }
         };
 
-        const DynamicBitMask * carryCoverageReadMask(const UnifiedProductionModel & mdl,
-                                                    std::span<const int> sites, std::int32_t wave)
+        bool lookupCarryCoverageReadMask(const UnifiedProductionModel & mdl,
+                                         std::span<const int> sites, std::int32_t wave,
+                                         DynamicBitMask & outMask)
         {
             const auto & input = Access::input(mdl);
             auto * fast = const_cast<FastCache *>(Access::fastPtr(mdl));
             if (fast == nullptr || input.disableSearchBounds)
-                return nullptr;
-            auto & row = fast->carryCoverageReads[wave];
-            if (std::ranges::equal(row.sites, sites))
-                return row.observesAll ? nullptr : &row.observed;
+                return false;
+            for (const auto & row : fast->carryCoverageReads)
+            {
+                if (row.wave == wave && std::ranges::equal(row.sites, sites))
+                {
+                    if (row.observesAll)
+                        return false;
+                    outMask = row.observed;
+                    return true;
+                }
+            }
             const auto & snap = fast->snap();
             DynamicBitMask observed = snap.guardedFerryEnemyMask;
             observed.orWith(snap.hqGuardEnemyMask);
@@ -2758,13 +2750,6 @@ namespace Coordinator
             observed.orWith(snap.capperDoomEnemyMask);
             bool observesAll = false;
             const auto bucket = static_cast<std::size_t>(std::clamp<std::int32_t>(wave, 0, PROD_WAVE_BUCKETS - 1));
-            for (std::size_t ei = 0; ei < input.enemies.size(); ++ei)
-            {
-                const auto & enemy = input.enemies[ei];
-                if (!enemy.isProjected && enemy.hp > 0.0 &&
-                    ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen))
-                    observed.set(ei);
-            }
             for (const int site : sites)
             {
                 const auto sIdx = static_cast<std::size_t>(site);
@@ -2799,15 +2784,19 @@ namespace Coordinator
                           !snap.boughtTransportCombatBySiteTmpl[key].empty()));
                     if (canBoard)
                     {
-                        observesAll = true;
-                        break;
+                        if (key >= snap.boardCombatCovMask.size() || !snap.boardCombatCovMask[key].any())
+                        {
+                            observesAll = true;
+                            break;
+                        }
+                        observed.orWith(snap.boardCombatCovMask[key]);
                     }
                     if (Access::combatMoveTurns(mdl)[sIdx][tIdx] >= UNIFIED_PROD_UNREACHABLE_TURNS)
                         continue;
                     if (key >= snap.dynSiteTmplCombat.size() || !snap.dynSiteTmplCombat[key].ready)
                     {
                         // The next query may have completed native prewarming.
-                        return nullptr;
+                        return false;
                     }
                     const auto & combat = snap.dynSiteTmplCombat[key];
                     observed.orWith(combat.activeCovMaskUnion[bucket]);
@@ -2817,8 +2806,46 @@ namespace Coordinator
                 if (observesAll)
                     break;
             }
-            row = {std::vector<int>(sites.begin(), sites.end()), std::move(observed), observesAll};
-            return row.observesAll ? nullptr : &row.observed;
+            if (fast->carryCoverageReads.size() >= PROD_CARRY_COV_READS_MAX_ENTRIES)
+                fast->carryCoverageReads.clear();
+            if (!observesAll)
+                outMask = observed;
+            fast->carryCoverageReads.push_back(
+                {wave, std::vector<int>(sites.begin(), sites.end()), std::move(observed), observesAll});
+            return !observesAll;
+        }
+
+        const DynamicBitMask * buildFutureCarryCoverageReadMask(
+            const UnifiedProductionModel & mdl, std::span<const int> sites,
+            std::int32_t startWave, DynamicBitMask & outMask)
+        {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            if (fast == nullptr || input.disableSearchBounds)
+                return nullptr;
+            if (!lookupCarryCoverageReadMask(mdl, sites, startWave, outMask))
+                return nullptr;
+            const bool needWave2 = startWave < 2 && input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN;
+            if (needWave2)
+            {
+                DynamicBitMask m2;
+                if (!lookupCarryCoverageReadMask(mdl, sites, 2, m2))
+                    return nullptr;
+                outMask.orWith(m2);
+            }
+            const auto & snap = fast->snap();
+            for (const int site : sites)
+            {
+                const auto sIdx = static_cast<std::size_t>(site);
+                if (sIdx < snap.siteOverrunTurn.size() &&
+                    snap.siteOverrunTurn[sIdx] < input.horizonTurns - 1 &&
+                    sIdx < snap.siteOverrunEnemies.size())
+                {
+                    for (const auto ei : snap.siteOverrunEnemies[sIdx])
+                        outMask.set(ei);
+                }
+            }
+            return &outMask;
         }
 
         DynamicBitMask keepLiveFerrySeats(const DynamicBitMask & seats, std::int32_t liveSlotCount)
@@ -3221,13 +3248,14 @@ namespace Coordinator
                     // Tomorrow's forecast compares each whole endpoint.
                     // For greedy later waves only direct-score record highs
                     // can be selected by the settled slope policy.
+                    const auto curEndpoints = curve.endpoints();
                     const bool record = wave == 1 ? realized.remainingFunds < 0 :
-                        realized.utility > 0 && (curve.bestEndpoints.empty() ||
+                        realized.utility > 0 && (curEndpoints.empty() ||
                         std::tie(realized.utility, realized.remainingFunds) >
-                        std::tie(curve.bestEndpoints.back().outcome.utility, curve.bestEndpoints.back().outcome.remainingFunds));
+                        std::tie(curEndpoints.back().outcome.utility, curEndpoints.back().outcome.remainingFunds));
                     if (record)
                     {
-                        curve.bestEndpoints.push_back({nextSpent, realized});
+                        curve.ensureEndpoints().push_back({nextSpent, realized});
                     }
                     if (nextSpent >= targetFunds)
                     {
@@ -3253,9 +3281,10 @@ namespace Coordinator
                                           const GreedyTurnOutcome & state, MilliFunds funds, std::int32_t wave,
                                           const DynamicBitMask * observed)
         {
-            const auto end = std::ranges::upper_bound(curve.bestEndpoints, funds, {},
+            const auto endpoints = curve.endpoints();
+            const auto end = std::ranges::upper_bound(endpoints, funds, {},
                                                        &FastCache::CarryoverLpEndpoint::nominalCost);
-            if (end == curve.bestEndpoints.begin())
+            if (end == endpoints.begin())
             {
                 auto defer = state;
                 defer.utility = 0;
@@ -3264,7 +3293,7 @@ namespace Coordinator
             }
             auto winner = std::prev(end);
             if (wave == 1)
-                winner = std::max_element(curve.bestEndpoints.begin(), end, [](const auto & a, const auto & b) {
+                winner = std::max_element(endpoints.begin(), end, [](const auto & a, const auto & b) {
                     return std::tie(a.outcome.utility, a.outcome.remainingFunds) <
                         std::tie(b.outcome.utility, b.outcome.remainingFunds);
                 });
@@ -5188,7 +5217,8 @@ namespace Coordinator
                                           std::span<const int> sites, std::int32_t cacheWave,
                                           std::vector<std::uint64_t> & coverageBits,
                                           std::vector<std::int32_t> & stopKey,
-                                          FastCache::TomorrowCacheKeyView & view);
+                                          FastCache::TomorrowCacheKeyView & view,
+                                          const DynamicBitMask * observed = nullptr);
 
         bool anyFutureSiteOverrun(
             const UnifiedProductionModel & mdl, const GreedyTurnOutcome & state,
@@ -5233,37 +5263,44 @@ namespace Coordinator
                 viewOut.projectedClaims = projectActiveClaims;
                 return;
             }
-            const DynamicBitMask * m0 = w0ReadSites.empty() ? nullptr : carryCoverageReadMask(mdl, w0ReadSites, 0);
-            const bool needW1 = input.horizonTurns > 2 && !futureSites.empty();
-            const DynamicBitMask * m1 = needW1 ? carryCoverageReadMask(mdl, futureSites, 1) : nullptr;
-            const bool needW2 = includeWave2 && input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN && !futureSites.empty();
-            const DynamicBitMask * m2 = needW2 ? carryCoverageReadMask(mdl, futureSites, 2) : nullptr;
-            const bool canProjectCov =
-                (w0ReadSites.empty() || m0 != nullptr) &&
-                (!needW1 || m1 != nullptr) &&
-                (!needW2 || m2 != nullptr);
             DynamicBitMask obsMask;
-            if (canProjectCov)
+            DynamicBitMask tmpMask;
+            bool canProjectCov = true;
+            if (!w0ReadSites.empty())
             {
-                if (m0 != nullptr)
-                    obsMask.orWith(*m0);
-                if (m1 != nullptr)
-                    obsMask.orWith(*m1);
-                if (m2 != nullptr)
-                    obsMask.orWith(*m2);
-                if (needW2)
+                if (lookupCarryCoverageReadMask(mdl, w0ReadSites, 0, tmpMask))
+                    obsMask.orWith(tmpMask);
+                else
+                    canProjectCov = false;
+            }
+            const bool needW1 = input.horizonTurns > 2 && !futureSites.empty();
+            if (canProjectCov && needW1)
+            {
+                if (lookupCarryCoverageReadMask(mdl, futureSites, 1, tmpMask))
+                    obsMask.orWith(tmpMask);
+                else
+                    canProjectCov = false;
+            }
+            const bool needW2 = includeWave2 && input.horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN && !futureSites.empty();
+            if (canProjectCov && needW2)
+            {
+                if (lookupCarryCoverageReadMask(mdl, futureSites, 2, tmpMask))
+                    obsMask.orWith(tmpMask);
+                else
+                    canProjectCov = false;
+            }
+            if (canProjectCov && needW2)
+            {
+                const auto & snap = fast->snap();
+                for (const int fSite : futureSites)
                 {
-                    const auto & snap = fast->snap();
-                    for (const int fSite : futureSites)
+                    const auto sIdx = static_cast<std::size_t>(fSite);
+                    if (sIdx < snap.siteOverrunTurn.size() &&
+                        snap.siteOverrunTurn[sIdx] < input.horizonTurns - 1 &&
+                        sIdx < snap.siteOverrunEnemies.size())
                     {
-                        const auto sIdx = static_cast<std::size_t>(fSite);
-                        if (sIdx < snap.siteOverrunTurn.size() &&
-                            snap.siteOverrunTurn[sIdx] < input.horizonTurns - 1 &&
-                            sIdx < snap.siteOverrunEnemies.size())
-                        {
-                            for (const auto ei : snap.siteOverrunEnemies[sIdx])
-                                obsMask.set(ei);
-                        }
+                        for (const auto ei : snap.siteOverrunEnemies[sIdx])
+                            obsMask.set(ei);
                     }
                 }
             }
@@ -5683,12 +5720,21 @@ namespace Coordinator
             return true;
         }
 
+        struct ExactSubtreeKeyScratch
+        {
+            std::vector<int> usedPrefixSites;
+            std::vector<std::uint64_t> subCovBits;
+            std::vector<std::int32_t> subStopKey;
+            std::vector<std::int32_t> subClaims;
+        };
+
         void runExactSubtreeVisit(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             std::size_t pos, const GreedyTurnOutcome & state, std::span<std::uint8_t> usedSites,
             std::size_t frameDepth, bool hasStagedCapper, bool stagedCapTrPending,
             std::int64_t & workSpent,
             std::vector<ExactScoreFrame> & scoreStack,
+            std::vector<ExactSubtreeKeyScratch> & keyScratchStack,
             std::vector<ProductionBuildOrder> & localOrders,
             std::vector<std::pair<int, int>> & localOrderSiteTmpl,
             ProductionPlan & localBest,
@@ -5754,10 +5800,11 @@ namespace Coordinator
                 state.ferryBoardings.empty() &&
                 state.boughtCapperTransportSlots == ctx.rootState.boughtCapperTransportSlots &&
                 state.boughtCombatTransportSlots == ctx.rootState.boughtCombatTransportSlots;
-            std::vector<int> usedPrefixSites;
-            std::vector<std::uint64_t> subCovBits;
-            std::vector<std::int32_t> subStopKey;
-            std::vector<std::int32_t> subClaims;
+            auto & keyScratch = keyScratchStack[pos];
+            auto & usedPrefixSites = keyScratch.usedPrefixSites;
+            auto & subCovBits = keyScratch.subCovBits;
+            auto & subStopKey = keyScratch.subStopKey;
+            auto & subClaims = keyScratch.subClaims;
             FastCache::TomorrowCacheKeyView subView;
             const std::size_t baseOrderCount = localOrders.size();
             const MilliFunds beforeTotal = localBest.totalValue;
@@ -5780,6 +5827,7 @@ namespace Coordinator
             if (canMemoSubtree && canonPrefixSorted)
             {
                 // Include full ctx.sites so exactSubtreeCache never collides across distinct open-site subsets.
+                usedPrefixSites.clear();
                 usedPrefixSites.reserve(nSites + pos);
                 for (const int s : ctx.sites)
                     usedPrefixSites.push_back(s);
@@ -6023,7 +6071,7 @@ namespace Coordinator
                     runExactSubtreeVisit(
                         ctx, mdl, pos + 1, next, usedSites, childDepth,
                         hasStagedCapper || stagedCap, nextStagedCapTrPending,
-                        workSpent, scoreStack,
+                        workSpent, scoreStack, keyScratchStack,
                         localOrders, localOrderSiteTmpl, targetBest, replayedCanonOrders);
                     localOrderSiteTmpl.pop_back();
                     localOrders.pop_back();
@@ -6095,7 +6143,7 @@ namespace Coordinator
             }
             runExactSubtreeVisit(
                 ctx, mdl, pos + 1, state, usedSites, frameDepth, hasStagedCapper,
-                stagedCapTrPending, workSpent, scoreStack,
+                stagedCapTrPending, workSpent, scoreStack, keyScratchStack,
                 localOrders, localOrderSiteTmpl, localBest, replayedCanonOrders);
             if (canMemoSubtree && canonPrefixSorted && !localBest.budgetExhausted && !beforeExh)
             {
@@ -6166,11 +6214,12 @@ namespace Coordinator
             std::vector<ProductionBuildOrder> localOrders = std::move(initOrders);
             std::vector<std::pair<int, int>> localOrderSiteTmpl = std::move(initOrderSiteTmpl);
             std::set<std::vector<std::pair<int, int>>> replayedCanonOrders;
+            std::vector<ExactSubtreeKeyScratch> keyScratchStack(nSites + 1);
             std::int64_t workSpent = 0;
             runExactSubtreeVisit(
                 ctx, mdl, startPos, startState, usedSites, 0,
                 initStagedCapper, initStagedCapTrPending, workSpent,
-                scoreStack, localOrders, localOrderSiteTmpl, localBest, &replayedCanonOrders);
+                scoreStack, keyScratchStack, localOrders, localOrderSiteTmpl, localBest, &replayedCanonOrders);
             localBest.workUsed += workSpent;
             if (workUsedOut != nullptr)
                 *workUsedOut = workSpent;
@@ -6392,7 +6441,8 @@ namespace Coordinator
                                           std::span<const int> sites, std::int32_t cacheWave,
                                           std::vector<std::uint64_t> & coverageBits,
                                           std::vector<std::int32_t> & stopKey,
-                                          FastCache::TomorrowCacheKeyView & view)
+                                          FastCache::TomorrowCacheKeyView & view,
+                                          const DynamicBitMask * observed)
         {
             const auto & input = Access::input(mdl);
             const auto * fast = Access::fastPtr(mdl);
@@ -6402,11 +6452,23 @@ namespace Coordinator
                 (fast == nullptr || fast->anyTransportTemplate || fast->snap().totalWaitingLiveTransportSlots > 0)
                     ? state.capperCount : 0;
             coverageBits.resize(state.coverage.size());
-            std::ranges::transform(state.coverage, coverageBits.begin(), [](double coverage) {
-                return std::bit_cast<std::uint64_t>(coverage);
-            });
-            stopKey.assign(state.threatStopTurns.begin(), state.threatStopTurns.end());
-            appendCoveredReliefKey(stopKey, state.coveredRelief);
+            if (observed != nullptr)
+            {
+                for (std::size_t i = 0; i < state.coverage.size(); ++i)
+                    coverageBits[i] = observed->test(i) ? std::bit_cast<std::uint64_t>(state.coverage[i]) : 0;
+                stopKey.resize(state.threatStopTurns.size());
+                for (std::size_t i = 0; i < state.threatStopTurns.size(); ++i)
+                    stopKey[i] = observed->test(i) ? state.threatStopTurns[i] : input.horizonTurns;
+                appendCoveredReliefKey(stopKey, state.coveredRelief, observed);
+            }
+            else
+            {
+                std::ranges::transform(state.coverage, coverageBits.begin(), [](double coverage) {
+                    return std::bit_cast<std::uint64_t>(coverage);
+                });
+                stopKey.assign(state.threatStopTurns.begin(), state.threatStopTurns.end());
+                appendCoveredReliefKey(stopKey, state.coveredRelief);
+            }
             static const DynamicBitMask emptyCarryTmrwMask;
             const NavalState normNaval = normalizeCacheNaval(fast, state.naval);
             const DynamicBitMaskView normAbsorbedE0 =
@@ -8115,225 +8177,270 @@ namespace Coordinator
         return best;
     }
 
+    namespace
+    {
+        struct QuoteAtDawn
+        {
+            GreedyTurnOutcome funded;
+            GreedyTurnOutcome ordinary;
+            bool fundedSettled{false};
+            bool ordinarySettled{false};
+        };
+
+        struct CarryoverLpEvalState
+        {
+            const UnifiedProductionModel & mdl;
+            std::span<const int> allOwnSites;
+            bool reuseCashRange{true};
+            std::int64_t workBudget{0};
+            std::int64_t carryMissWork{0};
+            bool unfinished{false};
+            MilliFunds cheaperBy{0};
+            MilliFunds richerBy{0};
+            MilliFunds bestFunded{0};
+            MilliFunds bestOrdinary{0};
+        };
+
+        MilliFunds accrueCarryWaveFunds(const UnifiedProductionModel & mdl, MilliFunds cash,
+                                        std::int32_t wave, std::span<const std::int32_t> claims)
+        {
+            const auto & input = Access::input(mdl);
+            constexpr auto maxFunds = std::numeric_limits<MilliFunds>::max();
+            MilliFunds repair = 0;
+            if (wave == 1)
+                repair = input.nextTurnRepairBill;
+            else if (wave == 2)
+                repair = input.wave2RepairBill;
+            const auto updated = static_cast<__int128>(cash) + Access::scheduledIncomeForWave(mdl, wave, claims) - repair;
+            return static_cast<MilliFunds>(std::clamp<__int128>(updated, 0, maxFunds));
+        }
+
+        bool chargeCarryWave(CarryoverLpEvalState & st) noexcept
+        {
+            if (st.carryMissWork >= st.workBudget)
+                st.unfinished = true;
+            if (st.unfinished)
+                return false;
+            ++st.carryMissWork;
+            return true;
+        }
+
+        MilliFunds sumCarryGain(MilliFunds current, MilliFunds gain) noexcept
+        {
+            constexpr auto maxFunds = std::numeric_limits<MilliFunds>::max();
+            return static_cast<MilliFunds>(std::min<__int128>(maxFunds, static_cast<__int128>(current) + gain));
+        }
+
+        QuoteAtDawn quoteCarryDawn(CarryoverLpEvalState & st,
+                                   const GreedyTurnOutcome & physical,
+                                   std::int32_t wave, MilliFunds fundedCash, MilliFunds ordinaryCash,
+                                   std::int64_t rootLane)
+        {
+            constexpr auto maxFunds = std::numeric_limits<MilliFunds>::max();
+            FastCache::CarryoverLpCurve local;
+            const auto probe = fundedCash < maxFunds ? fundedCash + 1 : maxFunds;
+            DynamicBitMask obsMask;
+            const DynamicBitMask * observed =
+                lookupCarryCoverageReadMask(st.mdl, st.allOwnSites, wave, obsMask) ? &obsMask : nullptr;
+            const auto & curve = ensureWaveCarryoverCurve(
+                st.mdl, st.allOwnSites, physical, wave, probe,
+                local, st.carryMissWork, st.workBudget, st.unfinished, observed, rootLane);
+            const bool complete = curve.exhausted || fundedCash == maxFunds;
+            if (st.reuseCashRange && !st.unfinished)
+            {
+                const auto next = std::ranges::upper_bound(curve.prices, fundedCash);
+                const auto floor = next == curve.prices.begin() ? 0 : *std::prev(next);
+                const auto ceiling = next == curve.prices.end() ? maxFunds : *next - 1;
+                st.cheaperBy = std::min(st.cheaperBy, fundedCash - floor);
+                st.richerBy = std::min(st.richerBy, ceiling - fundedCash);
+            }
+            return QuoteAtDawn{carryPortfolioAt(curve, physical, fundedCash, wave, observed),
+                carryPortfolioAt(curve, physical, ordinaryCash, wave, observed),
+                complete && curve.spent <= fundedCash, complete && curve.spent <= ordinaryCash};
+        }
+
+        void finishCarryLaunch(CarryoverLpEvalState & st, QuoteAtDawn quote, std::int32_t wave,
+                               MilliFunds prefixValue, bool nextLaunchHasSamePrefix, bool fromOrdinaryPrefix)
+        {
+            const auto & input = Access::input(st.mdl);
+            const std::int64_t lane = 2 + 2LL * wave + fromOrdinaryPrefix;
+            bool ordinaryActive = true;
+            auto fundedValue = prefixValue;
+            auto ordinaryValue = prefixValue;
+            for (;;)
+            {
+                fundedValue = sumCarryGain(fundedValue, quote.funded.utility);
+                st.bestFunded = std::max(st.bestFunded, fundedValue);
+                if (ordinaryActive)
+                {
+                    ordinaryValue = sumCarryGain(ordinaryValue, quote.ordinary.utility);
+                    st.bestOrdinary = std::max(st.bestOrdinary, ordinaryValue);
+                }
+                if (nextLaunchHasSamePrefix || !quote.fundedSettled || ++wave >= input.horizonTurns - 1 || !chargeCarryWave(st))
+                    break;
+                nextLaunchHasSamePrefix = false;
+                ordinaryActive = ordinaryActive && quote.ordinarySettled;
+                const auto totalFunded = accrueCarryWaveFunds(st.mdl, quote.funded.remainingFunds, wave, quote.funded.claims);
+                const auto totalOrdinary = ordinaryActive
+                    ? accrueCarryWaveFunds(st.mdl, quote.ordinary.remainingFunds, wave, quote.ordinary.claims) : 0;
+                quote = quoteCarryDawn(st, quote.funded, wave, totalFunded, totalOrdinary, lane);
+            }
+        }
+
+        MilliFunds evaluateWaveCarryoverLpImpl(
+            const UnifiedProductionModel & mdl, std::span<const int> allOwnSites,
+            const GreedyTurnOutcome & postWave, MilliFunds openingCash,
+            std::int32_t nextWave, std::int64_t * workUsedOut, std::int64_t workBudgetOverride,
+            bool * budgetExhaustedOut, std::pair<MilliFunds, MilliFunds> * cashRangeOut,
+            bool * prunedByFloorOut)
+        {
+            const auto & input = Access::input(mdl);
+            auto * fast = const_cast<FastCache *>(Access::fastPtr(mdl));
+            if (prunedByFloorOut != nullptr)
+                *prunedByFloorOut = false;
+            const bool profOn = fast != nullptr && fast->prof.enabled;
+            FastCache::ScopedTimer carryTimer(profOn, fast != nullptr ? &fast->prof.carryNs : nullptr);
+            constexpr auto maxCarryFunds = std::numeric_limits<MilliFunds>::max();
+            if (allOwnSites.empty() || nextWave <= 0 || nextWave >= input.horizonTurns - 1)
+            {
+                if (cashRangeOut != nullptr)
+                    *cashRangeOut = {0, maxCarryFunds};
+                return 0;
+            }
+            if (openingCash <= 0)
+            {
+                if (cashRangeOut != nullptr)
+                    *cashRangeOut = {0, 0};
+                return 0;
+            }
+
+            const bool reuseCashRange = !input.disableSearchBounds;
+            std::vector<std::uint64_t> coverageBits;
+            std::vector<std::int32_t> stopKey;
+            DynamicBitMask liveCarrySeats;
+            DynamicBitMask futureObsMask;
+            const DynamicBitMask * observedCarry =
+                buildFutureCarryCoverageReadMask(mdl, allOwnSites, nextWave, futureObsMask);
+            FastCache::TomorrowCacheKeyView view;
+            const bool useCarryTmrwCache = fast != nullptr && relaxedExtraBudget(*fast) == 0;
+            if (useCarryTmrwCache)
+            {
+                populateCarryTomorrowKeyView(mdl, postWave, allOwnSites, -nextWave, coverageBits, stopKey, view, observedCarry);
+                // Wave >= 1 carryover clears wave-0 bought capper slots, bought ferry seats, E0 striker mask, and frontBoughtCap.
+                view.boughtCapperTransportSlots = 0;
+                liveCarrySeats = fast->snap().transportTablesReady
+                    ? keepLiveFerrySeats(postWave.capperFerrySeatState, fast->snap().totalWaitingLiveTransportSlots)
+                    : postWave.capperFerrySeatState;
+                view.capperFerrySeatState = liveCarrySeats.view();
+                view.absorbedE0StrikerMask = {};
+                view.frontBoughtCap = {};
+                view.tomorrowFunds = reuseCashRange ? 0 : openingCash;
+                const auto cachedAt = [&](const FastCache & source) -> std::optional<FastCache::TomorrowCashInterval> {
+                    const auto it = source.tomorrowCache.find(view);
+                    if (it != source.tomorrowCache.end())
+                        return it->second.find(openingCash);
+                    return std::nullopt;
+                };
+                const auto local = cachedAt(*fast);
+                const auto cached = local || fast->masterTomorrowReadCache == nullptr
+                    ? local : cachedAt(*fast->masterTomorrowReadCache);
+                if (cached)
+                {
+                    if (profOn)
+                        ++fast->prof.tmrwHit;
+                    if (cashRangeOut != nullptr)
+                        *cashRangeOut = {cached->minFunds, cached->maxFunds};
+                    return cached->value;
+                }
+                if (profOn)
+                    ++fast->prof.tmrwMiss;
+            }
+            bool missingBudget = false;
+            const auto workBudget = resolveCallerProdWorkBudget(input, nullptr, workBudgetOverride, missingBudget);
+            constexpr auto maxFunds = std::numeric_limits<MilliFunds>::max();
+            // Intersect observed cash cells along every evaluated launch to certify the same final forecast.
+            CarryoverLpEvalState st{
+                mdl, allOwnSites, reuseCashRange, workBudget, 0,
+                missingBudget || workBudget <= 0, openingCash, maxFunds - openingCash, 0, 0};
+
+            auto backbone = postWave;
+            backbone.remainingFunds = 0;
+            backbone.utility = 0;
+            MilliFunds backboneValue = 0;
+            MilliFunds backboneAvailable = openingCash;
+            MilliFunds deferredCash = 0;
+            MilliFunds deferredAvailable = openingCash;
+            for (auto wave = nextWave; wave < input.horizonTurns - 1 && chargeCarryWave(st); ++wave)
+            {
+                deferredCash = accrueCarryWaveFunds(mdl, deferredCash, wave, postWave.claims);
+                deferredAvailable = accrueCarryWaveFunds(mdl, deferredAvailable, wave, postWave.claims);
+                if (backboneValue == 0)
+                {
+                    auto quote = quoteCarryDawn(st, postWave, wave, deferredAvailable, deferredCash, 0);
+                    const auto paid = deferredCash - quote.ordinary.remainingFunds;
+                    auto paidState = quote.funded;
+                    paidState.remainingFunds -= deferredAvailable - deferredCash;
+                    const bool sameStep = paidState == quote.ordinary;
+                    backbone = quote.ordinary;
+                    backboneAvailable = deferredAvailable - paid;
+                    backboneValue = backbone.utility;
+                    finishCarryLaunch(st, std::move(quote), wave, 0, sameStep, false);
+                    continue;
+                }
+                auto deferred = quoteCarryDawn(st, postWave, wave, deferredAvailable, deferredCash, 0);
+                const bool deferredAgain = deferred.funded.utility == 0 && deferred.ordinary.utility == 0;
+                finishCarryLaunch(st, std::move(deferred), wave, 0, deferredAgain, false);
+                if (st.unfinished)
+                    break;
+                const auto ordinaryDawn = accrueCarryWaveFunds(mdl, backbone.remainingFunds, wave, backbone.claims);
+                backboneAvailable = accrueCarryWaveFunds(mdl, backboneAvailable, wave, backbone.claims);
+                auto quote = quoteCarryDawn(st, backbone, wave, backboneAvailable, ordinaryDawn, 1);
+                auto paidState = quote.funded;
+                paidState.remainingFunds -= backboneAvailable - ordinaryDawn;
+                const bool sameStep = paidState == quote.ordinary;
+                backboneAvailable -= ordinaryDawn - quote.ordinary.remainingFunds;
+                const auto prefix = backboneValue;
+                backbone = quote.ordinary;
+                backboneValue = sumCarryGain(backboneValue, backbone.utility);
+                finishCarryLaunch(st, std::move(quote), wave, prefix, sameStep, true);
+            }
+            const auto bestValue = std::max<MilliFunds>(0, st.bestFunded - st.bestOrdinary);
+            if (workUsedOut != nullptr)
+                *workUsedOut += st.carryMissWork;
+            if (st.unfinished)
+            {
+                if (budgetExhaustedOut != nullptr)
+                    *budgetExhaustedOut = true;
+                return 0;
+            }
+            const MilliFunds rangeMin = reuseCashRange ? (openingCash - st.cheaperBy) : openingCash;
+            const MilliFunds rangeMax = reuseCashRange ? (openingCash + st.richerBy) : openingCash;
+            if (cashRangeOut != nullptr)
+                *cashRangeOut = {rangeMin, rangeMax};
+            if (useCarryTmrwCache)
+                storeTomorrowValue(*fast, view, {bestValue, rangeMin, rangeMax});
+            return bestValue;
+        }
+    } // namespace
+
     MilliFunds UnifiedProductionModel::evaluateWaveCarryoverLp(
         std::span<const int> allOwnSites, const GreedyTurnOutcome & postWave, std::int32_t nextWave,
         bool, std::int64_t * workUsedOut, std::int64_t workBudgetOverride, bool * budgetExhaustedOut,
         std::pair<MilliFunds, MilliFunds> * cashRangeOut,
         MilliFunds floorHint, bool * prunedByFloorOut) const
     {
-        if (prunedByFloorOut != nullptr)
-            *prunedByFloorOut = false;
         (void)floorHint;
-        const bool profOn = m_fast && m_fast->prof.enabled;
-        FastCache::ScopedTimer carryTimer(profOn, m_fast ? &m_fast->prof.carryNs : nullptr);
-        constexpr auto maxCarryFunds = std::numeric_limits<MilliFunds>::max();
-        if (allOwnSites.empty() || nextWave <= 0 || nextWave >= m_input.horizonTurns - 1)
-        {
-            if (cashRangeOut != nullptr)
-                *cashRangeOut = {0, maxCarryFunds};
-            return 0;
-        }
-        if (postWave.remainingFunds <= 0)
-        {
-            if (cashRangeOut != nullptr)
-                *cashRangeOut = {0, 0};
-            return 0;
-        }
-
-        const bool reuseCashRange = !m_input.disableSearchBounds;
-        const auto openingCash = postWave.remainingFunds;
-        std::vector<std::uint64_t> coverageBits;
-        std::vector<std::int32_t> stopKey;
-        DynamicBitMask liveCarrySeats;
-        FastCache::TomorrowCacheKeyView view;
-        const bool useCarryTmrwCache = m_fast != nullptr && relaxedExtraBudget(*m_fast) == 0;
-        if (useCarryTmrwCache)
-        {
-            populateCarryTomorrowKeyView(*this, postWave, allOwnSites, -nextWave, coverageBits, stopKey, view);
-            // Wave >= 1 carryover clears wave-0 bought capper slots, bought ferry seats, E0 striker mask, and frontBoughtCap.
-            view.boughtCapperTransportSlots = 0;
-            liveCarrySeats = m_fast->snap().transportTablesReady
-                ? keepLiveFerrySeats(postWave.capperFerrySeatState, m_fast->snap().totalWaitingLiveTransportSlots)
-                : postWave.capperFerrySeatState;
-            view.capperFerrySeatState = liveCarrySeats.view();
-            view.absorbedE0StrikerMask = {};
-            view.frontBoughtCap = {};
-            if (reuseCashRange)
-                view.tomorrowFunds = 0;
-            const auto cachedAt = [&](const FastCache & source) -> std::optional<FastCache::TomorrowCashInterval> {
-                const auto it = source.tomorrowCache.find(view);
-                if (it != source.tomorrowCache.end())
-                    return it->second.find(openingCash);
-                return std::nullopt;
-            };
-            const auto local = cachedAt(*m_fast);
-            const auto cached = local || m_fast->masterTomorrowReadCache == nullptr
-                ? local : cachedAt(*m_fast->masterTomorrowReadCache);
-            if (cached)
-            {
-                if (profOn)
-                    ++m_fast->prof.tmrwHit;
-                if (cashRangeOut != nullptr)
-                    *cashRangeOut = {cached->minFunds, cached->maxFunds};
-                return cached->value;
-            }
-            if (profOn)
-                ++m_fast->prof.tmrwMiss;
-        }
-        bool missingBudget = false;
-        const auto workBudget = resolveCallerProdWorkBudget(m_input, nullptr, workBudgetOverride, missingBudget);
-        std::int64_t carryMissWork = 0;
-        bool unfinished = missingBudget || workBudget <= 0;
-        constexpr auto maxFunds = std::numeric_limits<MilliFunds>::max();
-        const auto accrue = [&](MilliFunds cash, std::int32_t wave, std::span<const std::int32_t> claims) {
-            const auto repair = wave == 1 ? m_input.nextTurnRepairBill : wave == 2 ? m_input.wave2RepairBill : 0;
-            const auto updated = static_cast<__int128>(cash) + scheduledIncomeForWave(wave, claims) - repair;
-            return static_cast<MilliFunds>(std::clamp<__int128>(updated, 0, maxFunds));
-        };
-        const auto chargeWave = [&] {
-            if (carryMissWork >= workBudget)
-                unfinished = true;
-            if (unfinished)
-                return false;
-            ++carryMissWork;
-            return true;
-        };
-        const auto sumGain = [](MilliFunds current, MilliFunds gain) {
-            return static_cast<MilliFunds>(std::min<__int128>(maxFunds, static_cast<__int128>(current) + gain));
-        };
-        // Between two native portfolio prices the admitted endpoints are
-        // unchanged. Every fixed purchase debit and clamped dawn is
-        // nonexpansive in opening cash, so intersect the observed cash cells
-        // along every evaluated launch to certify the same final forecast.
-        MilliFunds cheaperBy = openingCash;
-        MilliFunds richerBy = maxFunds - openingCash;
-        struct QuoteAtDawn
-        {
-            GreedyTurnOutcome funded;
-            GreedyTurnOutcome ordinary;
-            bool fundedSettled;
-            bool ordinarySettled;
-        };
-        const auto quoteAtDawn = [&](const GreedyTurnOutcome & physical, std::int32_t wave,
-                                     MilliFunds fundedCash, MilliFunds ordinaryCash, std::int64_t rootLane) {
-            FastCache::CarryoverLpCurve local;
-            // Look beyond the boundary, even at exact cash. A prior richer
-            // query must not change whether the whole dated curve fits.
-            const auto probe = fundedCash < maxFunds ? fundedCash + 1 : maxFunds;
-            const auto * observed = carryCoverageReadMask(*this, allOwnSites, wave);
-            const auto & curve = ensureWaveCarryoverCurve(*this, allOwnSites, physical, wave, probe,
-                local, carryMissWork, workBudget, unfinished, observed, rootLane);
-            const bool complete = curve.exhausted || fundedCash == maxFunds;
-            if (reuseCashRange && !unfinished)
-            {
-                const auto next = std::ranges::upper_bound(curve.prices, fundedCash);
-                const auto floor = next == curve.prices.begin() ? 0 : *std::prev(next);
-                const auto ceiling = next == curve.prices.end() ? maxFunds : *next - 1;
-                cheaperBy = std::min(cheaperBy, fundedCash - floor);
-                richerBy = std::min(richerBy, ceiling - fundedCash);
-            }
-            return QuoteAtDawn{carryPortfolioAt(curve, physical, fundedCash, wave, observed),
-                carryPortfolioAt(curve, physical, ordinaryCash, wave, observed),
-                complete && curve.spent <= fundedCash, complete && curve.spent <= ordinaryCash};
-        };
-        MilliFunds bestFunded = 0, bestOrdinary = 0;
-        const auto finishLaunch = [&](QuoteAtDawn quote, std::int32_t wave, MilliFunds prefixValue,
-                                      bool nextLaunchHasSamePrefix, bool fromOrdinaryPrefix) {
-            const std::int64_t lane = 2 + 2LL * wave + fromOrdinaryPrefix;
-            // Every portfolio prefix is a complete witness by deferring all
-            // later launches. Continue along one greedy successor only when
-            // the entire native dated curve fits. That successor is then
-            // independent of the querying wallet. If a larger wallet opens
-            // later steps, every smaller wallet's earlier stopping point is
-            // still in the prefix maximum. The unused cash stays on the board.
-            bool ordinaryActive = true;
-            auto fundedValue = prefixValue;
-            auto ordinaryValue = prefixValue;
-            for (;;)
-            {
-                fundedValue = sumGain(fundedValue, quote.funded.utility);
-                bestFunded = std::max(bestFunded, fundedValue);
-                if (ordinaryActive)
-                {
-                    ordinaryValue = sumGain(ordinaryValue, quote.ordinary.utility);
-                    bestOrdinary = std::max(bestOrdinary, ordinaryValue);
-                }
-                if (nextLaunchHasSamePrefix || !quote.fundedSettled || ++wave >= m_input.horizonTurns - 1 || !chargeWave())
-                    break;
-                nextLaunchHasSamePrefix = false;
-                ordinaryActive = ordinaryActive && quote.ordinarySettled;
-                const auto totalFunded = accrue(quote.funded.remainingFunds, wave, quote.funded.claims);
-                const auto totalOrdinary = ordinaryActive
-                    ? accrue(quote.ordinary.remainingFunds, wave, quote.ordinary.claims) : 0;
-                quote = quoteAtDawn(quote.funded, wave, totalFunded, totalOrdinary, lane);
-            }
-        };
-
-        auto backbone = postWave;
-        backbone.remainingFunds = 0;
-        backbone.utility = 0;
-        MilliFunds backboneValue = 0;
-        MilliFunds backboneAvailable = postWave.remainingFunds;
-        MilliFunds deferredCash = 0;
-        MilliFunds deferredAvailable = postWave.remainingFunds;
-        for (auto wave = nextWave; wave < m_input.horizonTurns - 1 && chargeWave(); ++wave)
-        {
-            deferredCash = accrue(deferredCash, wave, postWave.claims);
-            deferredAvailable = accrue(deferredAvailable, wave, postWave.claims);
-            if (backboneValue == 0)
-            {
-                auto quote = quoteAtDawn(postWave, wave, deferredAvailable, deferredCash, 0);
-                const auto paid = deferredCash - quote.ordinary.remainingFunds;
-                auto paidState = quote.funded;
-                paidState.remainingFunds -= deferredAvailable - deferredCash;
-                const bool sameStep = paidState == quote.ordinary;
-                backbone = quote.ordinary;
-                backboneAvailable = deferredAvailable - paid;
-                backboneValue = backbone.utility;
-                finishLaunch(std::move(quote), wave, 0, sameStep, false);
-                continue;
-            }
-            auto deferred = quoteAtDawn(postWave, wave, deferredAvailable, deferredCash, 0);
-            const bool deferredAgain = deferred.funded.utility == 0 && deferred.ordinary.utility == 0;
-            finishLaunch(std::move(deferred), wave, 0, deferredAgain, false);
-            if (unfinished)
-                break;
-            const auto ordinaryDawn = accrue(backbone.remainingFunds, wave, backbone.claims);
-            backboneAvailable = accrue(backboneAvailable, wave, backbone.claims);
-            auto quote = quoteAtDawn(backbone, wave, backboneAvailable, ordinaryDawn, 1);
-            auto paidState = quote.funded;
-            paidState.remainingFunds -= backboneAvailable - ordinaryDawn;
-            const bool sameStep = paidState == quote.ordinary;
-            backboneAvailable -= ordinaryDawn - quote.ordinary.remainingFunds;
-            const auto prefix = backboneValue;
-            backbone = quote.ordinary;
-            backboneValue = sumGain(backboneValue, backbone.utility);
-            finishLaunch(std::move(quote), wave, prefix, sameStep, true);
-        }
-        const auto bestValue = std::max<MilliFunds>(0, bestFunded - bestOrdinary);
-        if (workUsedOut != nullptr)
-            *workUsedOut += carryMissWork;
-        if (unfinished)
-        {
-            if (budgetExhaustedOut != nullptr)
-                *budgetExhaustedOut = true;
-            return 0;
-        }
-        const MilliFunds rangeMin = reuseCashRange ? (openingCash - cheaperBy) : openingCash;
-        const MilliFunds rangeMax = reuseCashRange ? (openingCash + richerBy) : openingCash;
-        if (cashRangeOut != nullptr)
-            *cashRangeOut = {rangeMin, rangeMax};
-        if (useCarryTmrwCache)
-            storeTomorrowValue(*m_fast, view, {bestValue, rangeMin, rangeMax});
-        return bestValue;
+        return evaluateWaveCarryoverLpImpl(
+            *this, allOwnSites, postWave, postWave.remainingFunds, nextWave,
+            workUsedOut, workBudgetOverride, budgetExhaustedOut, cashRangeOut, prunedByFloorOut);
     }
 
     namespace
     {
         void compareTomorrowOutcome(
             const UnifiedProductionModel & mdl, std::span<const int> allOwnSites,
-            bool projectActiveClaims, bool reuseCashRange, MilliFunds waveFunds,
-            const GreedyTurnOutcome & out, MilliFunds epCost, std::int64_t budget,
+            bool reuseCashRange, MilliFunds waveFunds,
+            const GreedyTurnOutcome & out, MilliFunds epRemFunds, MilliFunds epCost, std::int64_t budget,
             std::int64_t & subWork, bool & subExhausted, MilliFunds & cashFloor,
             MilliFunds & cashCeiling, MilliFunds & totalFuture)
         {
@@ -8345,16 +8452,17 @@ namespace Coordinator
             ++subWork;
             constexpr auto maxRangeFunds = std::numeric_limits<MilliFunds>::max();
             __int128 total = out.utility;
-            if (out.remainingFunds > 0 && mdl.input().horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
+            if (epRemFunds > 0 && mdl.input().horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
             {
                 if (subWork == budget)
                 {
                     subExhausted = true;
                     return;
                 }
-                std::pair<MilliFunds, MilliFunds> epRange{out.remainingFunds, out.remainingFunds};
-                total += Access::evaluateWaveCarryoverLp(mdl, allOwnSites, out, 2, projectActiveClaims,
-                    &subWork, budget - subWork, &subExhausted, reuseCashRange ? &epRange : nullptr);
+                std::pair<MilliFunds, MilliFunds> epRange{epRemFunds, epRemFunds};
+                total += evaluateWaveCarryoverLpImpl(
+                    mdl, allOwnSites, out, epRemFunds, 2,
+                    &subWork, budget - subWork, &subExhausted, reuseCashRange ? &epRange : nullptr, nullptr);
                 if (reuseCashRange && !subExhausted)
                 {
                     cashFloor = std::max(cashFloor, epCost + epRange.first);
@@ -8362,7 +8470,7 @@ namespace Coordinator
                         epRange.second > maxRangeFunds - epCost ? maxRangeFunds : (epCost + epRange.second));
                 }
             }
-            else if (reuseCashRange && out.remainingFunds <= 0 && mdl.input().horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
+            else if (reuseCashRange && epRemFunds <= 0 && mdl.input().horizonTurns > MIN_HORIZON_FOR_WAVE2_SPAWN)
                 cashCeiling = std::min(cashCeiling, waveFunds);
             if (!subExhausted)
                 totalFuture = std::max(totalFuture, static_cast<MilliFunds>(std::min<__int128>(maxRangeFunds, total)));
@@ -8411,17 +8519,32 @@ namespace Coordinator
             : ferrySeatState;
         std::vector<std::uint64_t> coverageBits;
         std::vector<std::int32_t> stopKey;
+        DynamicBitMask futureObsMask;
+        const DynamicBitMask * observedFuture =
+            buildFutureCarryCoverageReadMask(*this, allOwnSites, startWave, futureObsMask);
         FastCache::TomorrowCacheKeyView view;
         const bool reuseCashRange = !m_input.disableSearchBounds && startWave == 1;
         const bool useTomorrowCache = m_fast != nullptr && relaxedExtraBudget(*m_fast) == 0;
         if (useTomorrowCache)
         {
-            stopKey.assign(initStopTurns.begin(), initStopTurns.end());
-            appendCoveredReliefKey(stopKey, state.coveredRelief);
             coverageBits.resize(state.coverage.size());
-            std::ranges::transform(state.coverage, coverageBits.begin(), [](double value) {
-                return std::bit_cast<std::uint64_t>(value);
-            });
+            if (observedFuture != nullptr)
+            {
+                for (std::size_t i = 0; i < state.coverage.size(); ++i)
+                    coverageBits[i] = observedFuture->test(i) ? std::bit_cast<std::uint64_t>(state.coverage[i]) : 0;
+                stopKey.resize(initStopTurns.size());
+                for (std::size_t i = 0; i < initStopTurns.size(); ++i)
+                    stopKey[i] = observedFuture->test(i) ? initStopTurns[i] : m_input.horizonTurns;
+                appendCoveredReliefKey(stopKey, state.coveredRelief, observedFuture);
+            }
+            else
+            {
+                stopKey.assign(initStopTurns.begin(), initStopTurns.end());
+                appendCoveredReliefKey(stopKey, state.coveredRelief);
+                std::ranges::transform(state.coverage, coverageBits.begin(), [](double value) {
+                    return std::bit_cast<std::uint64_t>(value);
+                });
+            }
             const std::int32_t normCombatCnt =
                 (state.directCapital > 0 || state.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0) ? 1 : 0;
             const std::int32_t normCapperCnt =
@@ -8491,60 +8614,53 @@ namespace Coordinator
                 boughtCombatSiteMask, dawnSeats, {state.coveredRelief.begin(), state.coveredRelief.end()}};
             cashFloor = 0;
             cashCeiling = maxRangeFunds;
-            const auto compare = [&](const GreedyTurnOutcome & out, MilliFunds epCost) {
-                compareTomorrowOutcome(*this, allOwnSites, projectActiveClaims, reuseCashRange, waveFunds,
-                    out, epCost, budget, subWork, subExhausted, cashFloor, cashCeiling, totalFuture);
+            const auto compare = [&](const GreedyTurnOutcome & out, MilliFunds epRem, MilliFunds epCost) {
+                compareTomorrowOutcome(*this, allOwnSites, reuseCashRange, waveFunds,
+                    out, epRem, epCost, budget, subWork, subExhausted, cashFloor, cashCeiling, totalFuture);
             };
             if (!subExhausted)
             {
                 FastCache::CarryoverLpCurve local;
                 const MilliFunds probeFunds = (reuseCashRange && waveFunds < maxRangeFunds)
                     ? (waveFunds + 1) : waveFunds;
-                const DynamicBitMask * const observedW1 = carryCoverageReadMask(*this, allOwnSites, startWave);
                 const auto & curve = ensureWaveCarryoverCurve(*this, allOwnSites, dawn, startWave, probeFunds,
-                    local, subWork, budget, subExhausted, observedW1);
-                const auto end = std::ranges::upper_bound(curve.bestEndpoints, waveFunds, {},
+                    local, subWork, budget, subExhausted, observedFuture);
+                // Pin endpoint storage via shared_ptr so carryoverLpCache eviction during wave-2 probes stays safe with zero copies.
+                const auto endpointsPin = curve.bestEndpoints;
+                const auto endpoints = endpointsPin
+                    ? std::span<const FastCache::CarryoverLpEndpoint>(*endpointsPin)
+                    : std::span<const FastCache::CarryoverLpEndpoint>{};
+                const auto end = std::ranges::upper_bound(endpoints, waveFunds, {},
                                                            &FastCache::CarryoverLpEndpoint::nominalCost);
                 if (reuseCashRange)
                 {
-                    cashFloor = (end == curve.bestEndpoints.begin()) ? 0 : std::prev(end)->nominalCost;
-                    if (end != curve.bestEndpoints.end())
+                    cashFloor = (end == endpoints.begin()) ? 0 : std::prev(end)->nominalCost;
+                    if (end != endpoints.end())
                         cashCeiling = std::min(cashCeiling, end->nominalCost - 1);
                     else if (!curve.exhausted)
                         cashCeiling = std::min(cashCeiling, waveFunds);
                 }
-                // Late queries can evict the wave-one curve. Retain the
-                // affordable prefix that can still be compared after defer.
-                const auto endpointCount = end - curve.bestEndpoints.begin();
+                const auto endpointCount = end - endpoints.begin();
                 const auto allowed = std::min<__int128>(endpointCount,
                     std::max<std::int64_t>(0, budget - subWork - 1));
-                const auto retainedEnd = curve.bestEndpoints.begin() + static_cast<std::ptrdiff_t>(allowed);
-                const std::vector<FastCache::CarryoverLpEndpoint> affordable(curve.bestEndpoints.begin(), retainedEnd);
+                const auto affordable = endpoints.first(static_cast<std::size_t>(allowed));
                 bool skippedRem2ByCarryBound = false;
-                auto tryEndpoint = [&](const GreedyTurnOutcome & outcome, MilliFunds epCost, MilliFunds rem2, bool isDefer) {
+                auto tryEndpoint = [&](const GreedyTurnOutcome & outcome, MilliFunds epCost, MilliFunds rem2) {
                     const MilliFunds carryUb = evalCarryUbWithHint(carryHint, m_input.disableSearchBounds, rem2);
                     const MilliFunds maxTot = carryUb > maxRangeFunds - outcome.utility
                         ? maxRangeFunds : (outcome.utility + carryUb);
                     if (maxTot < totalFuture) { if (rem2 > 0) skippedRem2ByCarryBound = true; return; }
                     if (floorHint > totalFuture && !m_input.disableSearchBounds && maxTot < floorHint) { prunedByFloor = true; return; }
-                    if (isDefer) { compare(outcome, epCost); return; }
-                    auto wallet = outcome;
-                    wallet.remainingFunds += waveFunds;
-                    restoreObservedW1Wallet(observedW1, dawn, wallet);
-                    compare(wallet, epCost);
+                    compare(outcome, outcome.remainingFunds + waveFunds, epCost);
                 };
-                for (auto it = affordable.rbegin(); it != affordable.rend(); ++it)
+                for (std::size_t i = affordable.size(); i-- > 0;)
                 {
                     if (subExhausted)
                         break;
-                    tryEndpoint(it->outcome, it->nominalCost, waveFunds - it->nominalCost, false);
+                    tryEndpoint(affordable[i].outcome, affordable[i].nominalCost, waveFunds - affordable[i].nominalCost);
                 }
                 if (!subExhausted)
-                {
-                    auto deferDawn = dawn;
-                    deferDawn.remainingFunds = waveFunds;
-                    tryEndpoint(deferDawn, 0, waveFunds, true);
-                }
+                    tryEndpoint(dawn, 0, waveFunds);
                 if (reuseCashRange && skippedRem2ByCarryBound)
                 {
                     cashFloor = waveFunds;
@@ -9151,8 +9267,8 @@ namespace Coordinator
                             tl.init(nSites, best.saveOnlyValue);
                     }
                     std::vector<std::int64_t> taskWorkUsed(actCount, 0);
-                    std::vector<std::vector<SavedTomorrowEntry>> taskTomorrow(actCount);
-                    std::vector<std::vector<SavedCarryEntry>> taskCarry(actCount);
+                    std::vector<WorkerTomorrowSnapshot> taskTomorrow(actCount);
+                    std::vector<WorkerCarrySnapshot> taskCarry(actCount);
                     // Dispatch richest branches first (LPT) to avoid single-thread tail while reducing in canonical k order.
                     std::vector<std::size_t> dispatchOrder(actCount);
                     std::iota(dispatchOrder.begin(), dispatchOrder.end(), 0);
@@ -9227,11 +9343,8 @@ namespace Coordinator
                             rootLoo.mergeFrom(taskLoos[k]);
                         }
                     }
-                    if (!stillExhausted.empty())
-                    {
-                        for (std::size_t k = 0; k < actCount; ++k)
-                            mergeCarrySnapshotIntoMaster(*m_fast, taskCarry[k]);
-                    }
+                    for (std::size_t k = 0; k < actCount; ++k)
+                        mergeCarrySnapshotIntoMaster(*m_fast, taskCarry[k]);
                     activeBranches = std::move(stillExhausted);
                     finishPhase(&FastCache::ProdProfileStats::exactTaskReductionNs);
                 }

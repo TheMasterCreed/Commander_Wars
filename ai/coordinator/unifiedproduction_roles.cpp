@@ -5626,10 +5626,18 @@ namespace Coordinator
                  !snap.waitingTransportCombatBySiteTmpl[stKey].empty()) ||
                 (stKey < snap.boughtTransportCombatBySiteTmpl.size() &&
                  !snap.boughtTransportCombatBySiteTmpl[stKey].empty());
+            const bool hasBoardMask = stKey < snap.boardCombatCovMask.size() &&
+                snap.boardCombatCovMask[stKey].any();
+            const bool boardSpecificDirty = hasBoardLegs && (dirty.combatTransportSlotsChanged ||
+                (combatBoardMask.any() &&
+                 (hasBoardMask
+                      ? (dirty.covOrStopChangedMask.intersects(snap.boardCombatCovMask[stKey]) ||
+                         (dirty.claimsChanged && !snap.guardedFerryEnemyList.empty() &&
+                          snap.boardCombatCovMask[stKey].intersects(snap.guardedFerryEnemyMask)))
+                      : (dirty.claimsChanged || dirty.covOrStopChangedMask.any()))));
             if (stKey >= sc.siteTmplCombatMeta.size() || sc.siteTmplPrecomputed[stKey] == 0 ||
                 stKey >= snap.dynSiteTmplCombat.size() || !snap.dynSiteTmplCombat[stKey].ready ||
-                (hasBoardLegs && (dirty.combatTransportSlotsChanged ||
-                 (combatBoardMask.any() && (dirty.claimsChanged || dirty.covOrStopChangedMask.any())))))
+                boardSpecificDirty)
             {
                 dirtyMask |= CachedTemplateScore::VALID_CBT;
             }

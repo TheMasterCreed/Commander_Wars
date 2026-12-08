@@ -642,6 +642,7 @@ namespace Coordinator
         screenCache.clear();
         screenCovArena.clear();
         baseT1Cache.clear();
+        spatialDeterCache.clear();
         resetCombatCache();
     }
 
