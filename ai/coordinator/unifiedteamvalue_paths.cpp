@@ -1546,9 +1546,7 @@ namespace Coordinator
             return gridTurnSteppedState(effGrid, from, target, movePoints, true);
         const int maxStep = gridMaxFiniteCost(effGrid);
         if (maxStep > 0 && maxStep <= 1)
-            return attackRingPathCost(NO_UNIT, from, target, effMin, effMax) >= UNIFIED_UNREACHABLE_COST
-                ? UNIFIED_UNREACHABLE_COST
-                : projectedSpawnAttackRingCost(effGrid, from, target, effMin, effMax);
+            return projectedSpawnAttackRingCost(effGrid, from, target, effMin, effMax);
         const std::vector<std::int32_t> * field = forwardTurnSteppedField(effGrid, from, movePoints);
         if (field == nullptr)
             return UNIFIED_UNREACHABLE_COST;

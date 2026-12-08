@@ -1542,11 +1542,13 @@ namespace Coordinator
             noopSameTurnMemo.emplace(memoKey, res);
             return res;
         };
+        bool passIsLiveActor = false;
         if (static_cast<std::size_t>(passKi) < slotByKi.size())
         {
             const int pSlot = slotByKi[static_cast<std::size_t>(passKi)];
             if (pSlot >= 0)
             {
+                passIsLiveActor = true;
                 const auto & pMember = problem.actors()[static_cast<std::size_t>(pSlot)];
                 if (std::ranges::any_of(pMember.candidates, [&](const MasterCandidate & c) {
                         return c.plannable && c.destination == unloadTile &&
@@ -1559,9 +1561,10 @@ namespace Coordinator
         }
         const int passMove = std::max(1, pp.movement);
         const int footDist = turnSteppedState(passKi, pp.tile, unloadTile, false);
+        // If passKi is a live actor whose candidates excluded unloadTile, live enemy blockers prevent walking there this turn.
         if (footDist <= passMove)
         {
-            return memoize(true);
+            return memoize(!passIsLiveActor);
         }
         if (pp.hasNativeWeapon)
         {

@@ -1,5 +1,6 @@
 #include "ai/coordinator/replypassevaluation.h"
 #include "ai/coordinator/masterreplyactions.h"
+#include "ai/coordinator/unifiedspecialactions.h"
 
 #include <algorithm>
 #include <cmath>
@@ -423,6 +424,95 @@ namespace Coordinator
         }
         if (board.combat != nullptr)
         {
+            const auto & units = board.combat->units;
+            const int defaultDamage = board.combat->siloRules.damageSteps;
+            const int defaultRadius = board.combat->siloRules.blastRadius;
+            if (defaultDamage != 0)
+            {
+                // Apply causal F0 silo missile splash to both sides before E0 reply runs.
+                for (std::size_t aIdx = 0; aIdx < actions.size(); ++aIdx)
+                {
+                    if (aIdx >= prepared.resolved.own.chain.outcomes.size() ||
+                        prepared.resolved.own.chain.outcomes[aIdx].hpSteps <= 0)
+                    {
+                        continue;
+                    }
+                    const CandidateBundle & cand = *actions[aIdx].pCandidate;
+                    for (const auto & comp : cand.bundle.components)
+                    {
+                        if (comp.kind != ComponentKind::Service ||
+                            comp.service.serviceKind != ServiceActionKind::Missile ||
+                            comp.service.missileTargetTile == INVALID_TILE)
+                        {
+                            continue;
+                        }
+                        const TilePoint center = comp.service.missileTargetTile;
+                        const int radius = comp.service.missileRadius >= 0 ? comp.service.missileRadius : defaultRadius;
+                        const double minHp = comp.service.missileSpecialDestruction ? 0.0 : UNIFIED_NONLETHAL_MIN_REAL_HP;
+                        const double dmgDouble = static_cast<double>(defaultDamage);
+                        for (int eKi = 0; eKi < static_cast<int>(units.size()); ++eKi)
+                        {
+                            const auto & ep = units[static_cast<std::size_t>(eKi)];
+                            if (!ep.present || !ep.enemy || ep.tile == INVALID_TILE)
+                                continue;
+                            if (manhattanDistance(ep.tile, center) > radius)
+                                continue;
+                            double curReal = ep.realHp >= 0.0 ? ep.realHp : static_cast<double>(UNIT_HP_STEPS);
+                            if (const auto itR = prepared.resolved.own.targetRealAfter.find(eKi);
+                                itR != prepared.resolved.own.targetRealAfter.end())
+                            {
+                                curReal = itR->second;
+                            }
+                            else if (const auto itC = prepared.resolved.own.chain.chain.find(eKi);
+                                     itC != prepared.resolved.own.chain.chain.end())
+                            {
+                                curReal = std::min(curReal, static_cast<double>(itC->second.after));
+                            }
+                            if (curReal <= 0.0)
+                                continue;
+                            const double nextReal = std::max(minHp, curReal - dmgDouble);
+                            const int nextSteps = nextReal <= 0.0 ? 0 : ceilHpSteps(nextReal);
+                            prepared.resolved.own.targetRealAfter[eKi] = nextReal;
+                            if (const auto itC = prepared.resolved.own.chain.chain.find(eKi);
+                                itC != prepared.resolved.own.chain.chain.end())
+                            {
+                                itC->second.after = nextSteps;
+                            }
+                            else
+                            {
+                                prepared.resolved.own.chain.chain[eKi] = {ceilHpSteps(curReal), nextSteps};
+                            }
+                        }
+                        for (std::size_t tIdx = 0; tIdx < prepared.resolved.entries.size() &&
+                                                   tIdx < prepared.resolved.targets.size();
+                             ++tIdx)
+                        {
+                            if (tIdx < actions.size() && isTransportLoadBundle(actions[tIdx].pCandidate->bundle))
+                                continue;
+                            if (prepared.resolved.entries[tIdx].hpStepsBefore <= 0 ||
+                                prepared.resolved.targets[tIdx].target.hp <= 0.0)
+                            {
+                                continue;
+                            }
+                            if (manhattanDistance(prepared.resolved.entries[tIdx].destination, center) > radius)
+                                continue;
+                            const double curReal = prepared.resolved.targets[tIdx].target.hp;
+                            const double nextReal = std::max(minHp, curReal - dmgDouble);
+                            const int nextSteps = nextReal <= 0.0 ? 0 : ceilHpSteps(nextReal);
+                            prepared.resolved.targets[tIdx].target.hp = nextReal;
+                            prepared.resolved.entries[tIdx].hpStepsBefore = nextSteps;
+                            if (tIdx < prepared.resolved.own.chain.outcomes.size())
+                            {
+                                prepared.resolved.own.chain.outcomes[tIdx].hpSteps = nextSteps;
+                            }
+                            if (tIdx < prepared.resolved.own.hpAfterActions.size())
+                            {
+                                prepared.resolved.own.hpAfterActions[tIdx] = nextReal;
+                            }
+                        }
+                    }
+                }
+            }
             for (const auto & entry : prepared.initialActors)
             {
                 const auto & cand = problem.actors()[static_cast<std::size_t>(entry.actorSlot)]

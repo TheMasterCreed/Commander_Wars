@@ -930,10 +930,13 @@ namespace Coordinator
                 checkedAdd(total, f1Res.minimaxTotal);
                 return total;
             }
-            MilliFunds detE0SumAll = 0;
+            MilliFunds detAllSum = 0;
             for (const auto & [e, cap] : f1Res.deterredE0RealizedByShooter)
-                checkedAdd(detE0SumAll, cap);
-            checkedAdd(total, std::max<MilliFunds>(0, f1Res.minimaxTotal - detE0SumAll));
+                checkedAdd(detAllSum, cap);
+            for (const auto & [e, cap] : f1Res.deterredVacateRealizedByShooter)
+                checkedAdd(detAllSum, cap);
+            checkedAdd(total, std::max<MilliFunds>(0, f1Res.minimaxTotal - detAllSum));
+            // Only add back deterred E0 eval.shots because detVac.totalLoss already excluded deterred vacate strikes.
             for (const int e : deterredShooters)
             {
                 if (const auto it = f1Res.deterredE0RealizedByShooter.find(e);
@@ -1156,7 +1159,38 @@ namespace Coordinator
             }
 
             profile.next(Profile::Phase::Forward);
-            const F1RetaliationResult * fwdF1 = deterredShooters.empty() ? &f1Res : nullptr;
+            F1RetaliationResult filteredF1;
+            const F1RetaliationResult * fwdF1 = &f1Res;
+            if (!deterredShooters.empty())
+            {
+                // Preserve executed F1 retaliations for all non-deterred shooters (including partial-deterrence branches).
+                filteredF1.enemyAfterF1 = f1Res.enemyAfterF1;
+                filteredF1.usedFriendlies = f1Res.usedFriendlies;
+                filteredF1.friendlyNextPos = f1Res.friendlyNextPos;
+                filteredF1.friendlyAfterF1 = f1Res.friendlyAfterF1;
+                filteredF1.deterredShooters.assign(deterredShooters.begin(), deterredShooters.end());
+                for (const int e : f1Res.deterredShooters)
+                {
+                    if (std::ranges::find(deterredShooters, e) != deterredShooters.end())
+                        continue;
+                    if (const auto itE = f1Res.deterredEnemyAfterF1ByShooter.find(e);
+                        itE != f1Res.deterredEnemyAfterF1ByShooter.end())
+                    {
+                        filteredF1.enemyAfterF1[e] = itE->second;
+                    }
+                    if (const auto itR = f1Res.deterredRetaliatorsDetailByShooter.find(e);
+                        itR != f1Res.deterredRetaliatorsDetailByShooter.end())
+                    {
+                        for (const auto & [rKi, rDest, rAfter] : itR->second)
+                        {
+                            filteredF1.usedFriendlies.push_back(rKi);
+                            filteredF1.friendlyNextPos[rKi] = rDest;
+                            filteredF1.friendlyAfterF1[rKi] = rAfter;
+                        }
+                    }
+                }
+                fwdF1 = &filteredF1;
+            }
             // Compute forward combat first so m_fast->overmatch and post-F1 state stay consistent downstream.
             F1ForwardOutcome f1FwdOut;
             const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false, &f1FwdOut);

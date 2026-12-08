@@ -127,7 +127,10 @@ namespace Coordinator
         std::vector<int> deterredCapShooters;
         FlatIntMap<MilliFunds> deterredF1NetByShooter;
         FlatIntMap<MilliFunds> deterredE0RealizedByShooter;
+        FlatIntMap<MilliFunds> deterredVacateRealizedByShooter;
         FlatIntMap<std::vector<std::pair<int, TilePoint>>> deterredRetaliatorsByShooter;
+        FlatIntMap<std::vector<std::tuple<int, TilePoint, double>>> deterredRetaliatorsDetailByShooter;
+        FlatIntMap<double> deterredEnemyAfterF1ByShooter;
         FlatIntMap<double> executedEnemyAfterF1;
         std::vector<int> executedUsedFriendlies;
         FlatIntMap<TilePoint> executedFriendlyNextPos;
@@ -507,7 +510,8 @@ namespace Coordinator
                                          TilePoint ignoredFriendlyTile = INVALID_TILE) const;
         std::optional<double> defenderHpAfterCover(const CaptureCoverActor & fc, const CaptureCoverActor & d,
                                                    TilePoint tile, std::uint32_t occEnemyGen = 0,
-                                                   std::uint32_t occFriendlyGen = 0) const;
+                                                   std::uint32_t occFriendlyGen = 0,
+                                                   MilliFunds savedStake = 0) const;
         bool isCaptureTileCovered(const CaptureCoverActor & fc, const CaptureCoverActor & d, TilePoint tile,
                                   std::uint32_t occEnemyGen = 0, std::uint32_t occFriendlyGen = 0) const;
         bool testCaptureTileCovered(const CaptureCoverActor & fc, const CaptureCoverActor & d, TilePoint tile) const;

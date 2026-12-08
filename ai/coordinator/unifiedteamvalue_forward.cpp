@@ -3883,27 +3883,29 @@ namespace Coordinator
         }
 
         static int computeF1MeleeOtherUnitDist(
-            const UnifiedTeamEvaluator & self, int effGrid, TilePoint adj, int move, int sKi, int dKi)
+            const UnifiedTeamEvaluator & self, int effGrid, TilePoint adj, int move, int sKi, int dKi,
+            std::span<const FwdUnitEntry> shooters, std::span<const FwdUnitEntry> defenders)
         {
             int otherUnitDist = std::numeric_limits<int>::max();
-            for (std::size_t uKi = 0; uKi < self.m_local.units.size(); ++uKi)
-            {
-                const int ki = static_cast<int>(uKi);
-                if (ki == sKi || ki == dKi || !self.m_local.units[uKi].present)
-                    continue;
-                const TilePoint uPos = self.m_local.units[uKi].tile;
-                if (uPos != INVALID_TILE)
+            const auto scanSide = [&](std::span<const FwdUnitEntry> side) {
+                for (const auto & u : side)
                 {
-                    const int ud = adj == uPos ? 0 : self.gridTurnSteppedTurns(effGrid, adj, uPos, move, true);
+                    if (u.ki == sKi || u.ki == dKi || u.hp <= 0.0 || u.pos == INVALID_TILE)
+                        continue;
+                    const int ud = adj == u.pos ? 0 : self.gridTurnSteppedTurns(effGrid, adj, u.pos, move, true);
                     if (ud < UNIFIED_UNREACHABLE_COST)
                         otherUnitDist = std::min(otherUnitDist, ud);
                 }
-            }
+            };
+            scanSide(shooters);
+            scanSide(defenders);
             return otherUnitDist;
         }
 
         static TilePoint pickF1MeleeSquare(
             const UnifiedTeamEvaluator & self,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const FwdUnitEntry> defenders,
             const FwdUnitEntry & s,
             const FwdUnitEntry & d,
             std::uint8_t adjMask,
@@ -3980,10 +3982,12 @@ namespace Coordinator
                 }
                 if (!hasBestOtherUnitDist)
                 {
-                    bestOtherUnitDist = computeF1MeleeOtherUnitDist(self, effGrid, bestSq, s.move, s.ki, d.ki);
+                    bestOtherUnitDist = computeF1MeleeOtherUnitDist(
+                        self, effGrid, bestSq, s.move, s.ki, d.ki, shooters, defenders);
                     hasBestOtherUnitDist = true;
                 }
-                const int otherUnitDist = computeF1MeleeOtherUnitDist(self, effGrid, adj, s.move, s.ki, d.ki);
+                const int otherUnitDist = computeF1MeleeOtherUnitDist(
+                    self, effGrid, adj, s.move, s.ki, d.ki, shooters, defenders);
                 if (otherUnitDist < bestOtherUnitDist || (otherUnitDist == bestOtherUnitDist && centerL1 < bestCenterL1))
                 {
                     bestSq = adj;
@@ -4882,7 +4886,7 @@ namespace Coordinator
             if (!arc.stationary && s.minR == 1)
             {
                 fireSq = pickF1MeleeSquare(
-                    self, s, defenders[di], arc.adjMask, defOccGen, defOccGrid, claimedSquares);
+                    self, shooters, defenders, s, defenders[di], arc.adjMask, defOccGen, defOccGrid, claimedSquares);
                 if (fireSq != s.pos)
                     claimedSquares.push_back(fireSq);
             }
