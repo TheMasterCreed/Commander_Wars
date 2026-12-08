@@ -5584,12 +5584,27 @@ namespace Coordinator
             const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
             if (!isTransportLoadBundle(cand.source.bundle))
                 continue;
+            const int ki = member.knowledgeUnitIndex;
+            const bool validKi = (ki >= 0 && static_cast<std::size_t>(ki) < m_unitCount);
+            const bool unloadedAlive = validKi &&
+                state.isLoadBundled[static_cast<std::size_t>(ki)] == 0 &&
+                state.aliveAfterReply[static_cast<std::size_t>(ki)] != 0 &&
+                state.posAfterReply[static_cast<std::size_t>(ki)] != INVALID_TILE;
+            const TilePoint unloadPos = unloadedAlive ? state.posAfterReply[static_cast<std::size_t>(ki)] : INVALID_TILE;
+            const int lostSteps = unloadedAlive
+                ? std::clamp(actor.dayStartSteps - ceilHpSteps(state.hpAfterReply[static_cast<std::size_t>(ki)]),
+                             0, CanonicalPlanActionKey::MAX_STEPS_LOST)
+                : 0;
             for (CanonicalPlanActionKey & act : key)
             {
                 if (act.row() == actor.stockRow)
                 {
+                    // Same-turn load+unload exits transport onto unloadTile; keep it live in regular stock once.
+                    const int tx = unloadedAlive ? unloadPos.x : act.x();
+                    const int ty = unloadedAlive ? unloadPos.y : act.y();
+                    const int sl = unloadedAlive ? lostSteps : act.stepsLost();
                     if (const auto upd = CanonicalPlanActionKey::checkedFromAction(
-                            actor.stockRow, act.x(), act.y(), false, act.stepsLost(), true);
+                            actor.stockRow, tx, ty, false, sl, !unloadedAlive);
                         upd.has_value())
                         act = *upd;
                 }
@@ -5661,7 +5676,7 @@ namespace Coordinator
                     continue;
                 const std::size_t u = static_cast<std::size_t>(ki);
                 const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
-                if (isTransportLoadBundle(cand.source.bundle))
+                if (isTransportLoadBundle(cand.source.bundle) && state.isLoadBundled[u] != 0)
                     continue;
                 const bool aliveF1 = state.aliveAfterReply[u] != 0 && state.hpAfterReply[u] > 0.0;
                 const bool finishedF1CapBeforeE1 = cand.capture.has_value() && cand.capture->turnsUntilOwned == 1 &&

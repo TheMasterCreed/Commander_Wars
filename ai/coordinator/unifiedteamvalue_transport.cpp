@@ -3208,14 +3208,10 @@ namespace Coordinator
             std::vector<std::uint8_t> usedPassenger(self.m_unitCount, 0);
             std::vector<int> usedVirtualCount(self.m_cellCount, 0);
             std::vector<int> loadedNowMask(self.m_unitCount, 0);
-            std::vector<TilePoint> loadedOriginTile(self.m_unitCount, INVALID_TILE);
             for (const auto & lr : loadActions)
             {
                 if (lr.passKi >= 0 && static_cast<std::size_t>(lr.passKi) < self.m_unitCount)
-                {
                     loadedNowMask[static_cast<std::size_t>(lr.passKi)] = 1;
-                    loadedOriginTile[static_cast<std::size_t>(lr.passKi)] = lr.originTile;
-                }
             }
             // Pool convoy combat cargo so multi-Lander beaches unlock guarded towns/artillery screens (Phase D 14d-3).
             std::vector<int> convoyCombatKis;
@@ -3270,8 +3266,8 @@ namespace Coordinator
                     const int cKi = ud.cargoKi;
                     if (cKi < 0 || static_cast<std::size_t>(cKi) >= self.m_local.units.size())
                         continue;
-                    if (loadedNowMask[static_cast<std::size_t>(cKi)] != 0 &&
-                        loadedOriginTile[static_cast<std::size_t>(cKi)] == ud.unloadTile)
+                    // Same-turn load+unload already cleared isLoadBundled and moved posAfterReply for stock/forward.
+                    if (loadedNowMask[static_cast<std::size_t>(cKi)] != 0)
                         continue;
                     const auto & cp = self.m_local.units[static_cast<std::size_t>(cKi)];
                     const int cGrid = UnifiedTeamEvaluator::pawnTravelGrid(cp);
