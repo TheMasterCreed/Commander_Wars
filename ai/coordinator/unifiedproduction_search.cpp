@@ -336,12 +336,22 @@ namespace Coordinator
 
         void insertTomorrowCashInterval(FastCache::TomorrowValue & dst, FastCache::TomorrowCashInterval iv);
 
-        void mergeWorkerTomorrowCache(FastCache & dst, FastCache & workerFast)
+        struct SavedTomorrowEntry
         {
-            workerFast.masterTomorrowReadCache = nullptr;
-            workerFast.masterCarryReadCache = nullptr;
-            if (workerFast.tomorrowCache.empty() || dst.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
-                return;
+            FastCache::TomorrowArenaKey key;
+            FastCache::TomorrowValue val;
+            std::vector<int> sites;
+            std::vector<std::uint64_t> qcov;
+            std::vector<std::int32_t> claims;
+            std::vector<std::int32_t> stops;
+            std::vector<MilliFunds> frontCap;
+        };
+
+        std::vector<SavedTomorrowEntry> extractWorkerTomorrowSnapshot(const FastCache & workerFast)
+        {
+            std::vector<SavedTomorrowEntry> out;
+            if (workerFast.tomorrowCache.empty())
+                return out;
             std::vector<TomorrowEntryRef> sortedEntries;
             sortedEntries.reserve(workerFast.tomorrowCache.size());
             for (const auto & [wKey, wVal] : workerFast.tomorrowCache)
@@ -355,11 +365,29 @@ namespace Coordinator
                     resolveArenaSpan(workerFast.tomorrowFrontCapArena, wKey.frontCapSpan)});
             }
             std::ranges::sort(sortedEntries, compareTomorrowEntryRef);
+            out.reserve(sortedEntries.size());
             for (const auto & e : sortedEntries)
+            {
+                out.push_back(SavedTomorrowEntry{
+                    *e.key, e.val,
+                    std::vector<int>(e.sites.begin(), e.sites.end()),
+                    std::vector<std::uint64_t>(e.qcov.begin(), e.qcov.end()),
+                    std::vector<std::int32_t>(e.claims.begin(), e.claims.end()),
+                    std::vector<std::int32_t>(e.stops.begin(), e.stops.end()),
+                    std::vector<MilliFunds>(e.frontCap.begin(), e.frontCap.end())});
+            }
+            return out;
+        }
+
+        void mergeTomorrowSnapshotIntoMaster(FastCache & dst, std::vector<SavedTomorrowEntry> & entries)
+        {
+            if (entries.empty() || dst.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
+                return;
+            for (auto & e : entries)
             {
                 if (dst.tomorrowCache.size() >= PROD_TMRW_CACHE_MAX_ENTRIES)
                     break;
-                const auto & wKey = *e.key;
+                const auto & wKey = e.key;
                 const FastCache::TomorrowCacheKeyView wView{
                     wKey.startWave, wKey.tomorrowFunds,
                     wKey.directCapital, wKey.directVehicles, wKey.combatCount,
@@ -378,12 +406,12 @@ namespace Coordinator
                     continue;
                 }
                 FastCache::TomorrowArenaKey mKey = wKey;
-                mKey.sitesSpan = appendToArena(dst.tomorrowSiteArena, e.sites);
-                mKey.qcovSpan = appendToArena(dst.tomorrowQcovArena, e.qcov);
-                mKey.claimsSpan = appendToArena(dst.tomorrowClaimsArena, e.claims);
-                mKey.stopSpan = appendToArena(dst.tomorrowStopArena, e.stops);
-                mKey.frontCapSpan = appendToArena(dst.tomorrowFrontCapArena, e.frontCap);
-                dst.tomorrowCache.emplace(std::move(mKey), e.val);
+                mKey.sitesSpan = appendToArena(dst.tomorrowSiteArena, std::span<const int>(e.sites));
+                mKey.qcovSpan = appendToArena(dst.tomorrowQcovArena, std::span<const std::uint64_t>(e.qcov));
+                mKey.claimsSpan = appendToArena(dst.tomorrowClaimsArena, std::span<const std::int32_t>(e.claims));
+                mKey.stopSpan = appendToArena(dst.tomorrowStopArena, std::span<const std::int32_t>(e.stops));
+                mKey.frontCapSpan = appendToArena(dst.tomorrowFrontCapArena, std::span<const MilliFunds>(e.frontCap));
+                dst.tomorrowCache.emplace(std::move(mKey), std::move(e.val));
             }
         }
 
@@ -435,6 +463,174 @@ namespace Coordinator
             else
                 eff.antiSubCapital = std::min(eff.antiSubCapital, scRef.maxOwnSubAntiSubThreshold);
             return eff;
+        }
+
+        struct CarryEntryRef
+        {
+            const FastCache::CarryoverLpKey * key{nullptr};
+            FastCache::CarryoverLpCurve * val{nullptr};
+            std::span<const int> sites;
+            std::span<const std::uint64_t> cov;
+            std::span<const std::int32_t> claims;
+            std::span<const std::int32_t> stops;
+            std::span<const MilliFunds> frontCap;
+        };
+
+        struct SavedCarryEntry
+        {
+            FastCache::CarryoverLpKey key;
+            FastCache::CarryoverLpCurve val;
+            std::vector<int> sites;
+            std::vector<std::uint64_t> cov;
+            std::vector<std::int32_t> claims;
+            std::vector<std::int32_t> stops;
+            std::vector<MilliFunds> frontCap;
+        };
+
+        bool compareCarryEntryRef(const CarryEntryRef & a, const CarryEntryRef & b) noexcept
+        {
+            const auto & ka = *a.key;
+            const auto & kb = *b.key;
+            const auto keyFields = [](const FastCache::CarryoverLpKey & k) noexcept {
+                return std::tie(
+                    k.nextWave, k.directCapital, k.directVehicles, k.combatCount,
+                    k.screenBodies, k.screenVehicles, k.indirectCount, k.capperCount,
+                    k.antiAirCapital, k.naval, k.projectedClaims,
+                    k.combatTransportSlots, k.boughtCombatTransportSlots,
+                    k.boughtCapperTransportSlots, k.boughtTotalCapperTransportSlots,
+                    k.boughtCombatTrSiteMask.lo, k.boughtCombatTrSiteMask.hi,
+                    k.supportReservationMask.lo, k.supportReservationMask.hi,
+                    k.capperFerrySeatState.lo, k.capperFerrySeatState.hi,
+                    k.absorbedE0StrikerMask.lo, k.absorbedE0StrikerMask.hi);
+            };
+            const auto ta = keyFields(ka);
+            const auto tb = keyFields(kb);
+            if (ta != tb)
+                return ta < tb;
+            if (!std::ranges::equal(a.sites, b.sites))
+                return std::ranges::lexicographical_compare(a.sites, b.sites);
+            if (!std::ranges::equal(a.cov, b.cov))
+                return std::ranges::lexicographical_compare(a.cov, b.cov);
+            if (!std::ranges::equal(a.claims, b.claims))
+                return std::ranges::lexicographical_compare(a.claims, b.claims);
+            if (!std::ranges::equal(a.stops, b.stops))
+                return std::ranges::lexicographical_compare(a.stops, b.stops);
+            return std::ranges::lexicographical_compare(a.frontCap, b.frontCap);
+        }
+
+        std::vector<SavedCarryEntry> extractWorkerCarrySnapshot(FastCache & workerFast)
+        {
+            std::vector<SavedCarryEntry> out;
+            if (workerFast.carryoverLpCache.empty())
+                return out;
+            std::vector<CarryEntryRef> sortedEntries;
+            sortedEntries.reserve(workerFast.carryoverLpCache.size());
+            for (auto & [wKey, wVal] : workerFast.carryoverLpCache)
+            {
+                if (!wVal.exhausted && wVal.solvedUpTo <= 0)
+                    continue;
+                sortedEntries.push_back(CarryEntryRef{
+                    &wKey, &wVal,
+                    resolveArenaSpan(workerFast.carrySiteArena, wKey.sitesSpan),
+                    resolveArenaSpan(workerFast.carryCovArena, wKey.covSpan),
+                    resolveArenaSpan(workerFast.carryClaimsArena, wKey.claimsSpan),
+                    resolveArenaSpan(workerFast.carryStopArena, wKey.stopSpan),
+                    resolveArenaSpan(workerFast.carryFrontCapArena, wKey.frontCapSpan)});
+            }
+            std::ranges::sort(sortedEntries, compareCarryEntryRef);
+            out.reserve(sortedEntries.size());
+            for (const auto & e : sortedEntries)
+            {
+                out.push_back(SavedCarryEntry{
+                    *e.key, std::move(*e.val),
+                    std::vector<int>(e.sites.begin(), e.sites.end()),
+                    std::vector<std::uint64_t>(e.cov.begin(), e.cov.end()),
+                    std::vector<std::int32_t>(e.claims.begin(), e.claims.end()),
+                    std::vector<std::int32_t>(e.stops.begin(), e.stops.end()),
+                    std::vector<MilliFunds>(e.frontCap.begin(), e.frontCap.end())});
+            }
+            return out;
+        }
+
+        void mergeCarrySnapshotIntoMaster(FastCache & dst, std::vector<SavedCarryEntry> & entries)
+        {
+            if (entries.empty() || dst.carryoverLpCache.size() >= PROD_CARRY_CACHE_MAX_ENTRIES)
+                return;
+            for (auto & e : entries)
+            {
+                if (dst.carryoverLpCache.size() >= PROD_CARRY_CACHE_MAX_ENTRIES)
+                    break;
+                const auto & wKey = e.key;
+                const FastCache::CarryoverLpKeyView wView{
+                    wKey.nextWave, wKey.directCapital, wKey.directVehicles, wKey.combatCount,
+                    wKey.screenBodies, wKey.screenVehicles, wKey.indirectCount, wKey.capperCount,
+                    wKey.antiAirCapital, wKey.naval, wKey.projectedClaims,
+                    wKey.combatTransportSlots, wKey.boughtCombatTransportSlots,
+                    wKey.boughtCapperTransportSlots, wKey.boughtTotalCapperTransportSlots,
+                    wKey.boughtCombatTrSiteMask.view(), wKey.supportReservationMask.view(),
+                    wKey.capperFerrySeatState.view(), wKey.absorbedE0StrikerMask.view(),
+                    e.sites, e.cov, e.claims, e.stops, e.frontCap};
+                if (const auto found = dst.carryoverLpCache.find(wView); found != dst.carryoverLpCache.end())
+                {
+                    const bool better = (!found->second.exhausted && e.val.exhausted) ||
+                        (found->second.exhausted == e.val.exhausted && e.val.solvedUpTo > found->second.solvedUpTo);
+                    if (better)
+                        found->second = std::move(e.val);
+                    continue;
+                }
+                FastCache::CarryoverLpKey mKey = wKey;
+                mKey.sitesSpan = appendToArena(dst.carrySiteArena, std::span<const int>(e.sites));
+                mKey.covSpan = appendToArena(dst.carryCovArena, std::span<const std::uint64_t>(e.cov));
+                mKey.claimsSpan = appendToArena(dst.carryClaimsArena, std::span<const std::int32_t>(e.claims));
+                mKey.stopSpan = appendToArena(dst.carryStopArena, std::span<const std::int32_t>(e.stops));
+                mKey.frontCapSpan = appendToArena(dst.carryFrontCapArena, std::span<const MilliFunds>(e.frontCap));
+                dst.carryoverLpCache.emplace(std::move(mKey), std::move(e.val));
+            }
+        }
+
+        // Clears work-sensitive caches between tasks while keeping pure combat/screen/geometry memos warm.
+        void resetWorkerTaskWorkCaches(FastCache & f)
+        {
+            f.tomorrowCache.clear();
+            f.tomorrowSiteArena.clear();
+            f.tomorrowQcovArena.clear();
+            f.tomorrowClaimsArena.clear();
+            f.tomorrowStopArena.clear();
+            f.tomorrowFrontCapArena.clear();
+            f.clearSubtreeCaches();
+            f.carryoverLpCache.clear();
+            f.carryRootQuotes.clear();
+            f.carryCoverageReads.clear();
+            f.carrySiteArena.clear();
+            f.carryCovArena.clear();
+            f.carryClaimsArena.clear();
+            f.carryStopArena.clear();
+            f.carryFrontCapArena.clear();
+            f.capperCache.clear();
+            f.capperClaimsArena.clear();
+            f.transportCache.clear();
+            f.greedyMemo.clear();
+            f.greedyMemoSiteArena.clear();
+            f.greedyMemoCovArena.clear();
+            f.greedyMemoClaimsArena.clear();
+            f.greedyMemoStopArena.clear();
+            f.greedyMemoFrontCapArena.clear();
+            f.paidFerryTurnFields.clear();
+            f.paidFerryFuelByPrefix.clear();
+            f.paidFerryPassengerLoadCache.clear();
+            f.exactSubsetPlanCache.clear();
+            f.exactSubsetSupersetBuckets.clear();
+        }
+
+        void finalizeWorkerTaskCaches(
+            FastCache & workerFast, bool taskExhausted,
+            std::vector<SavedTomorrowEntry> & tomorrowOut,
+            std::vector<SavedCarryEntry> & carryOut)
+        {
+            tomorrowOut = extractWorkerTomorrowSnapshot(workerFast);
+            if (taskExhausted)
+                carryOut = extractWorkerCarrySnapshot(workerFast);
+            resetWorkerTaskWorkCaches(workerFast);
         }
 
         ExactSubsetPlanKey makeExactPlanKey(MilliFunds funds, bool projectActiveClaims,
@@ -2889,6 +3085,7 @@ namespace Coordinator
                 {
                     initState.boughtCapperTransportSlots = 0;
                     initState.ferryBoardings.clear();
+                    initState.absorbedE0StrikerMask = {};
                     if (fast != nullptr && fast->snap().transportTablesReady)
                     {
                         initState.capperFerrySeatState = keepLiveFerrySeats(
@@ -7993,11 +8190,20 @@ namespace Coordinator
         const auto openingCash = postWave.remainingFunds;
         std::vector<std::uint64_t> coverageBits;
         std::vector<std::int32_t> stopKey;
+        DynamicBitMask liveCarrySeats;
         FastCache::TomorrowCacheKeyView view;
         const bool useCarryTmrwCache = m_fast != nullptr && relaxedExtraBudget(*m_fast) == 0;
         if (useCarryTmrwCache)
         {
             populateCarryTomorrowKeyView(*this, postWave, allOwnSites, -nextWave, coverageBits, stopKey, view);
+            // Wave >= 1 carryover clears wave-0 bought capper slots, bought ferry seats, E0 striker mask, and frontBoughtCap.
+            view.boughtCapperTransportSlots = 0;
+            liveCarrySeats = m_fast->snap().transportTablesReady
+                ? keepLiveFerrySeats(postWave.capperFerrySeatState, m_fast->snap().totalWaitingLiveTransportSlots)
+                : postWave.capperFerrySeatState;
+            view.capperFerrySeatState = liveCarrySeats.view();
+            view.absorbedE0StrikerMask = {};
+            view.frontBoughtCap = {};
             if (reuseCashRange)
                 view.tomorrowFunds = 0;
             const auto cachedAt = [&](const FastCache & source) -> std::optional<FastCache::TomorrowCashInterval> {
@@ -8247,8 +8453,10 @@ namespace Coordinator
         const DynamicBitMask emptyTmrwMask;
         const auto & boughtCombatSiteMask = state.boughtCombatTrSiteMask ? *state.boughtCombatTrSiteMask : emptyTmrwMask;
         const auto & supportReservationMask = state.supportReservationMask ? *state.supportReservationMask : emptyTmrwMask;
-        const auto & ferrySeatState = state.capperFerrySeatState ? *state.capperFerrySeatState : emptyTmrwMask;
-        const auto & absorbedE0Mask = state.absorbedE0StrikerMask ? *state.absorbedE0StrikerMask : emptyTmrwMask;
+        const DynamicBitMask & ferrySeatState = state.capperFerrySeatState ? *state.capperFerrySeatState : emptyTmrwMask;
+        const DynamicBitMask liveDawnSeats = (m_fast != nullptr && m_fast->snap().transportTablesReady)
+            ? keepLiveFerrySeats(ferrySeatState, m_fast->snap().totalWaitingLiveTransportSlots)
+            : ferrySeatState;
         std::vector<std::uint64_t> coverageBits;
         std::vector<std::int32_t> stopKey;
         FastCache::TomorrowCacheKeyView view;
@@ -8273,9 +8481,8 @@ namespace Coordinator
                 startWave, reuseCashRange ? 0 : waveFunds, state.directCapital, state.directVehicles, normCombatCnt,
                 state.screens.additionalBodies, state.screens.assignedVehicles, state.indirectCount,
                 normCapperCnt, normAa, normNaval, projectActiveClaims, state.combatTransportSlots,
-                state.boughtCombatTransportSlots, state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
-                boughtCombatSiteMask.view(), supportReservationMask.view(), ferrySeatState.view(),
-                startWave > 0 ? emptyTmrwMask.view() : absorbedE0Mask.view(),
+                state.boughtCombatTransportSlots, 0, state.boughtTotalCapperTransportSlots,
+                boughtCombatSiteMask.view(), supportReservationMask.view(), liveDawnSeats.view(), {},
                 allOwnSites, coverageBits, state.claimedTurns, stopKey, {}};
             if (const auto it = m_fast->tomorrowCache.find(view); it != m_fast->tomorrowCache.end())
             {
@@ -8329,7 +8536,7 @@ namespace Coordinator
                 state.indirectCount, state.capperCount, initAntiAir,
                 std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
                 initNaval, state.combatTransportSlots, supportReservationMask, {}, 0,
-                absorbedE0Mask, state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
+                emptyTmrwMask, state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
                 boughtCombatSiteMask, dawnSeats, {state.coveredRelief.begin(), state.coveredRelief.end()}};
             cashFloor = 0;
             cashCeiling = maxRangeFunds;
@@ -8413,7 +8620,7 @@ namespace Coordinator
                                     state.indirectCount, state.capperCount, initAntiAir,
                                     std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
                                     initNaval, state.combatTransportSlots, supportReservationMask,
-                                    {}, startWave > 0 ? 0 : state.boughtCapperTransportSlots, absorbedE0Mask,
+                                    {}, startWave > 0 ? 0 : state.boughtCapperTransportSlots, emptyTmrwMask,
                                     state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
                                     boughtCombatSiteMask, waveSeats, {state.coveredRelief.begin(), state.coveredRelief.end()}};
 
@@ -8940,31 +9147,9 @@ namespace Coordinator
                 ranParallel = true;
                 usedMultiBranchSplit = true;
                 multiBranchRootCandWork = rootCandWork;
-                // Run top root branch first to tighten seedFloor and warm tomorrowCache/carryoverLpCache before fork.
-                if (remPlanBudget <= 0)
-                {
-                    best.budgetExhausted = true;
-                }
-                else
-                {
-                    ctx.branchWorkBudget = remPlanBudget;
-                    ProductionPlan b0Out = best;
-                    b0Out.workUsed = 0;
-                    b0Out.budgetExhausted = false;
-                    std::int64_t b0Work = 0;
-                    runExactSubtree(
-                        ctx, *this, rootBranches[0].startPos, rootBranches[0].state, rootBranches[0].orders,
-                        rootBranches[0].orderSiteTmpl, rootBranches[0].stagedCapper,
-                        rootBranches[0].stagedCapTrPending, b0Out, &b0Work);
-                    multiBranchB0Work = b0Work;
-                    mergePlanByValue(best, b0Out);
-                    ctx.seedFloor = std::max(ctx.seedFloor, best.totalValue);
-                    remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - b0Work);
-                }
-
                 std::vector<int> activeBranches;
-                activeBranches.reserve(static_cast<std::size_t>(branchCount - 1));
-                for (int bIdx = 1; bIdx < branchCount; ++bIdx)
+                activeBranches.reserve(static_cast<std::size_t>(branchCount));
+                for (int bIdx = 0; bIdx < branchCount; ++bIdx)
                     activeBranches.push_back(bIdx);
                 std::vector<std::int64_t> prevLimits(static_cast<std::size_t>(branchCount), 0);
 
@@ -8972,6 +9157,16 @@ namespace Coordinator
                 if (!activeBranches.empty())
                     prewarmFutureSitesBeforeFreeze(*this, futureSites);
                 finishPhase(&FastCache::ProdProfileStats::exactPrewarmNs);
+
+                const bool useParallelPool = exactThreads > 1 && branchCount > 1 && !detail::threadLocalInUnifiedPool();
+                const int poolWorkers = useParallelPool ? std::min(exactThreads, branchCount) : 1;
+                std::vector<UnifiedProductionModel> workerModels;
+                workerModels.reserve(static_cast<std::size_t>(poolWorkers));
+                for (int w = 0; w < poolWorkers; ++w)
+                {
+                    workerModels.push_back(cloneForParallelWorker());
+                    Access::bindWorkerMasterReadCaches(workerModels.back(), *this);
+                }
 
                 while (!activeBranches.empty())
                 {
@@ -9005,37 +9200,41 @@ namespace Coordinator
                             tl.init(nSites, best.saveOnlyValue);
                     }
                     std::vector<std::int64_t> taskWorkUsed(actCount, 0);
-                    std::vector<UnifiedProductionModel> taskModels;
-                    taskModels.reserve(actCount);
-                    for (std::size_t k = 0; k < actCount; ++k)
-                    {
-                        taskModels.push_back(cloneForParallelWorker());
-                        Access::bindWorkerMasterReadCaches(taskModels.back(), *this);
-                    }
+                    std::vector<std::vector<SavedTomorrowEntry>> taskTomorrow(actCount);
+                    std::vector<std::vector<SavedCarryEntry>> taskCarry(actCount);
+                    // Dispatch richest branches first (LPT) to avoid single-thread tail while reducing in canonical k order.
+                    std::vector<std::size_t> dispatchOrder(actCount);
+                    std::iota(dispatchOrder.begin(), dispatchOrder.end(), 0);
+                    std::ranges::sort(dispatchOrder, [&](std::size_t a, std::size_t b) {
+                        const auto remA = rootBranches[static_cast<std::size_t>(activeBranches[a])].state.remainingFunds;
+                        const auto remB = rootBranches[static_cast<std::size_t>(activeBranches[b])].state.remainingFunds;
+                        return remA != remB ? remA > remB : a < b;
+                    });
                     finishPhase(&FastCache::ProdProfileStats::exactTaskSetupNs);
-                    const auto runOneTask = [&](std::size_t k) {
-                        const int bIdx = activeBranches[k];
-                        const auto & br = rootBranches[static_cast<std::size_t>(bIdx)];
+                    const auto runOneTask = [&](int workerId, std::size_t k) {
+                        const auto & br = rootBranches[static_cast<std::size_t>(activeBranches[k])];
+                        UnifiedProductionModel & wModel = workerModels[static_cast<std::size_t>(workerId)];
                         ExactSearchCtx taskCtx = ctx;
                         taskCtx.branchWorkBudget = taskBudgets[k];
                         taskCtx.leaveOneOut = rootLoo.valid ? &taskLoos[k] : nullptr;
                         runExactSubtree(
-                            taskCtx, taskModels[k], br.startPos, br.state, br.orders, br.orderSiteTmpl,
-                            br.stagedCapper, br.stagedCapTrPending,
-                            taskOuts[k], &taskWorkUsed[k]);
+                            taskCtx, wModel, br.startPos, br.state, br.orders, br.orderSiteTmpl,
+                            br.stagedCapper, br.stagedCapTrPending, taskOuts[k], &taskWorkUsed[k]);
+                        if (wModel.m_fast)
+                            finalizeWorkerTaskCaches(*wModel.m_fast, taskOuts[k].budgetExhausted, taskTomorrow[k], taskCarry[k]);
                     };
                     const FastCache::StaticCache::ScopedFreeze scFreeze(m_fast->sc.get());
-                    if (exactThreads > 1 && actCount > 1 && !detail::threadLocalInUnifiedPool())
+                    if (useParallelPool && actCount > 1)
                     {
-                        const int numWorkers = std::min(exactThreads, static_cast<int>(actCount));
+                        const int effWorkers = std::min(poolWorkers, static_cast<int>(actCount));
                         UnifiedThreadPool::instance().parallelFor(
-                            static_cast<int>(actCount), numWorkers,
-                            [&](int, int kIdx) { runOneTask(static_cast<std::size_t>(kIdx)); });
+                            static_cast<int>(actCount), effWorkers,
+                            [&](int workerId, int dIdx) { runOneTask(workerId, dispatchOrder[static_cast<std::size_t>(dIdx)]); });
                     }
                     else
                     {
-                        for (std::size_t k = 0; k < actCount; ++k)
-                            runOneTask(k);
+                        for (const std::size_t k : dispatchOrder)
+                            runOneTask(0, k);
                     }
                     finishPhase(&FastCache::ProdProfileStats::exactTaskDispatchNs);
                     ++multiBranchBatches;
@@ -9056,8 +9255,7 @@ namespace Coordinator
                     std::vector<int> stillExhausted;
                     for (std::size_t k = 0; k < actCount; ++k)
                     {
-                        if (taskModels[k].m_fast)
-                            mergeWorkerTomorrowCache(*m_fast, *taskModels[k].m_fast);
+                        mergeTomorrowSnapshotIntoMaster(*m_fast, taskTomorrow[k]);
                         if (profOn)
                             m_fast->prof.exactBranchWork += taskWorkUsed[k];
                         remPlanBudget = std::max<std::int64_t>(0, remPlanBudget - taskWorkUsed[k]);
@@ -9078,8 +9276,22 @@ namespace Coordinator
                             rootLoo.mergeFrom(taskLoos[k]);
                         }
                     }
+                    if (!stillExhausted.empty())
+                    {
+                        for (std::size_t k = 0; k < actCount; ++k)
+                            mergeCarrySnapshotIntoMaster(*m_fast, taskCarry[k]);
+                    }
                     activeBranches = std::move(stillExhausted);
                     finishPhase(&FastCache::ProdProfileStats::exactTaskReductionNs);
+                }
+                for (auto & wm : workerModels)
+                {
+                    if (wm.m_fast)
+                    {
+                        wm.m_fast->masterTomorrowReadCache = nullptr;
+                        wm.m_fast->masterCarryReadCache = nullptr;
+                        wm.m_fast->masterExactPlanReadCache = nullptr;
+                    }
                 }
             }
             else
