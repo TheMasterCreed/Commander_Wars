@@ -435,7 +435,6 @@ namespace Coordinator
             std::int32_t effIndirectCount{0};
             std::int32_t effAntiSubRank{0};
             std::int32_t effGroundAntiFlakRank{0};
-            std::int32_t effStealthAntiSubRank{0};
             MilliFunds effFrontBoughtCap{0};
             MilliFunds effAntiAirState{0};
             std::int32_t effDomainFrontSlots{0};
@@ -461,7 +460,6 @@ namespace Coordinator
             std::int32_t effIndirectCount{0};
             std::int32_t effAntiSubRank{0};
             std::int32_t effGroundAntiFlakRank{0};
-            std::int32_t effStealthAntiSubRank{0};
             MilliFunds effFrontBoughtCap{0};
             MilliFunds effAntiAirState{0};
             std::int32_t effDomainFrontSlots{0};
@@ -511,7 +509,6 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.effAntiSubRank));
                 prodHashCombine(h, static_cast<std::size_t>(k.effGroundAntiFlakRank));
-                prodHashCombine(h, static_cast<std::size_t>(k.effStealthAntiSubRank));
                 prodHashCombine(h, static_cast<std::size_t>(k.effFrontBoughtCap));
                 prodHashCombine(h, static_cast<std::size_t>(k.effAntiAirState));
                 prodHashCombine(h, static_cast<std::size_t>(k.effDomainFrontSlots));
@@ -565,7 +562,6 @@ namespace Coordinator
                     a.effIndirectCount == b.effIndirectCount &&
                     a.effAntiSubRank == b.effAntiSubRank &&
                     a.effGroundAntiFlakRank == b.effGroundAntiFlakRank &&
-                    a.effStealthAntiSubRank == b.effStealthAntiSubRank &&
                     a.effFrontBoughtCap == b.effFrontBoughtCap &&
                     a.effAntiAirState == b.effAntiAirState &&
                     a.effDomainFrontSlots == b.effDomainFrontSlots &&
@@ -1333,9 +1329,6 @@ namespace Coordinator
             int counterTmplIdx{-1};
             MilliFunds groundDeterThreshold{-1};
             bool isGroundCounterVsAir{false};
-            MilliFunds stealthVulnThreshold{-1};
-            MilliFunds existingNonStealthPreyCap{0};
-            bool isAntiStealthCounterVsStealth{false};
         };
 
         struct IndirectZoneEntry
@@ -1530,7 +1523,6 @@ namespace Coordinator
             bool hasAirAaFactoryCounter{false};
             bool hasSubAntiSubFactoryCounter{false};
             bool hasGroundAntiFlakFactoryCounter{false};
-            bool hasAntiStealthFactoryCounter{false};
             bool maroonedGroundLandmass{false};
         };
 

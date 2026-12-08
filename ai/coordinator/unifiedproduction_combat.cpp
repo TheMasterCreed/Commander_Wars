@@ -219,24 +219,7 @@ namespace Coordinator
             bool hasAa = false;
             bool hasSub = false;
             bool hasGroundAntiFlak = false;
-            bool hasAntiStealth = false;
-            MilliFunds enemyStealthVulnCap = 0;
             const bool tmplIsAir = ProdInternal::isAirUnitType(tmpl.unitType, tmpl.bypassesGroundDefense);
-            if (tmpl.isStealthCapable)
-            {
-                for (std::size_t ei = 0; ei < input.enemies.size(); ++ei)
-                {
-                    const auto & e = input.enemies[ei];
-                    if (e.hp <= 0.0 || e.isProjected || e.replacementCost <= 0)
-                        continue;
-                    if (ei < tmpl.baseDamageVsEnemy.size() && tmpl.baseDamageVsEnemy[ei] > 0.0 &&
-                        !Access::enemyCanStrikeTemplate(model, tmpl, ei, e))
-                    {
-                        enemyStealthVulnCap += static_cast<MilliFunds>(std::llround(
-                            (static_cast<double>(e.replacementCost) * e.hp) / UNIFIED_PROD_FULL_HP));
-                    }
-                }
-            }
             for (int eSiteIdx = 0; eSiteIdx < static_cast<int>(fast.siteCount); ++eSiteIdx)
             {
                 const auto & eSite = input.sites[static_cast<std::size_t>(eSiteIdx)];
@@ -350,57 +333,9 @@ namespace Coordinator
                         tmplIsAir && ProdInternal::isGroundDomainUnit(ct.unitType, ct.bypassesGroundDefense);
                     const MilliFunds groundDeterThresh =
                         isGroundCounterVsAir ? (input.enemyDirectCapital + ct.cost / 2) : -1;
-                    const bool isAntiStealthVsStealth =
-                        tmpl.isStealthCapable && !ct.isStealthCapable && ctCanHitStealthed;
-                    MilliFunds existingNonStealthPreyCap = 0;
-                    if (isAntiStealthVsStealth)
-                    {
-                        for (const auto & fu : input.friendlyCombatUnits)
-                        {
-                            if (fu.liveCapital <= 0 || fu.templateIndex < 0 ||
-                                static_cast<std::size_t>(fu.templateIndex) >= fast.tmplCount)
-                            {
-                                continue;
-                            }
-                            const auto & preyTmpl = input.templates[static_cast<std::size_t>(fu.templateIndex)];
-                            if (preyTmpl.isStealthCapable ||
-                                static_cast<std::size_t>(fu.templateIndex) >= ct.baseDamageVsTemplate.size())
-                            {
-                                continue;
-                            }
-                            const double ctVsPrey = ct.baseDamageVsTemplate[static_cast<std::size_t>(fu.templateIndex)];
-                            if (ctVsPrey <= 0.0)
-                                continue;
-                            const double preyRet =
-                                (preyTmpl.hasWeapons &&
-                                 static_cast<std::size_t>(cti) < preyTmpl.baseDamageVsTemplate.size() &&
-                                 ProdInternal::canDefenderCounter(ct.minRange, preyTmpl.minRange, preyTmpl.maxRange,
-                                                                  preyTmpl.canCounterOnRangeAttacks))
-                                ? std::max(0.0, preyTmpl.baseDamageVsTemplate[static_cast<std::size_t>(cti)])
-                                : 0.0;
-                            ProductionEnemyUnit preyEnemy;
-                            preyEnemy.replacementCost = preyTmpl.cost;
-                            preyEnemy.hp = UNIFIED_PROD_FULL_HP;
-                            preyEnemy.movementPoints = preyTmpl.movementPoints;
-                            preyEnemy.minRange = preyTmpl.minRange;
-                            preyEnemy.maxRange = preyTmpl.maxRange;
-                            preyEnemy.canMoveAndFire = preyTmpl.canMoveAndFire;
-                            preyEnemy.canCounterOnRangeAttacks = preyTmpl.canCounterOnRangeAttacks;
-                            preyEnemy.bypassesGroundScreen = preyTmpl.bypassesGroundDefense;
-                            preyEnemy.defenseBonusPct = preyTmpl.defenseBonusPct;
-                            preyEnemy.unitType = preyTmpl.unitType;
-                            preyEnemy.ignoresCollision = preyTmpl.ignoresCollision;
-                            if (Access::modelFirstStrikeNetTrade(model, ct, preyEnemy, ctVsPrey, preyRet, ct.minRange) > 0.0)
-                                existingNonStealthPreyCap += fu.liveCapital;
-                        }
-                    }
-                    const MilliFunds stealthVulnThresh = isAntiStealthVsStealth
-                        ? std::max<MilliFunds>(0, enemyStealthVulnCap - ct.cost / 2)
-                        : -1;
                     if (aaThresh >= 0) hasAa = true;
                     if (subThresh >= 0) hasSub = true;
                     if (groundDeterThresh >= 0) hasGroundAntiFlak = true;
-                    if (isAntiStealthVsStealth) hasAntiStealth = true;
                     entries.push_back({
                         sReachTurns,
                         aaThresh,
@@ -413,10 +348,7 @@ namespace Coordinator
                         eSiteIdx,
                         cti,
                         groundDeterThresh,
-                        isGroundCounterVsAir,
-                        stealthVulnThresh,
-                        existingNonStealthPreyCap,
-                        isAntiStealthVsStealth
+                        isGroundCounterVsAir
                     });
                 }
             }
@@ -437,7 +369,6 @@ namespace Coordinator
                 sc.siteTmplCombatMeta[stKey].hasAirAaFactoryCounter = hasAa;
                 sc.siteTmplCombatMeta[stKey].hasSubAntiSubFactoryCounter = hasSub;
                 sc.siteTmplCombatMeta[stKey].hasGroundAntiFlakFactoryCounter = hasGroundAntiFlak;
-                sc.siteTmplCombatMeta[stKey].hasAntiStealthFactoryCounter = hasAntiStealth;
             }
         }
     } // namespace
@@ -2231,10 +2162,7 @@ namespace Coordinator
                         eSiteIdx,
                         cti,
                         groundDeterThresh,
-                        isGroundCounterVsAir,
-                        -1,
-                        0,
-                        false
+                        isGroundCounterVsAir
                     });
                 }
             }
@@ -2320,15 +2248,6 @@ namespace Coordinator
                     continue;
                 if (fc.groundDeterThreshold >= 0 && ctx.friendlyDirectCapital >= fc.groundDeterThreshold)
                     continue;
-                if (fc.isAntiStealthCounterVsStealth)
-                {
-                    const MilliFunds stealthPlusPrey = ctx.effNaval.stealthCapital + fc.existingNonStealthPreyCap;
-                    if (stealthPlusPrey <= 0 ||
-                        (fc.stealthVulnThreshold >= 0 && stealthPlusPrey <= fc.stealthVulnThreshold))
-                    {
-                        continue;
-                    }
-                }
                 const std::int32_t arriveAtSq = factoryCounterArriveAtTile(ctx, fc, curTile);
                 if (arriveAtSq >= ctx.horizon || curTurn < arriveAtSq)
                     continue;
@@ -2472,15 +2391,6 @@ namespace Coordinator
                     continue;
                 if (fc.groundDeterThreshold >= 0 && ctx.friendlyDirectCapital >= fc.groundDeterThreshold)
                     continue;
-                if (fc.isAntiStealthCounterVsStealth)
-                {
-                    const MilliFunds stealthPlusPrey = ctx.effNaval.stealthCapital + fc.existingNonStealthPreyCap;
-                    if (stealthPlusPrey <= 0 ||
-                        (fc.stealthVulnThreshold >= 0 && stealthPlusPrey <= fc.stealthVulnThreshold))
-                    {
-                        continue;
-                    }
-                }
                 double effExcess = fc.rawExcess;
                 if (firstEngageSq != INVALID_TILE)
                 {
@@ -2998,7 +2908,6 @@ namespace Coordinator
 
         std::int32_t effAntiSubRank = 0;
         std::int32_t effGroundAntiFlakRank = 0;
-        std::int32_t effStealthAntiSubRank = 0;
         if (stKey < sc.factoryCounters.size())
         {
             const auto & fcs = sc.factoryCounters[stKey];
@@ -3018,21 +2927,6 @@ namespace Coordinator
                 {
                     if (fc.groundDeterThreshold >= 0 && friendlyDirectCapital >= fc.groundDeterThreshold)
                         ++effGroundAntiFlakRank;
-                }
-            }
-            if (meta.hasAntiStealthFactoryCounter && tmpl.isStealthCapable)
-            {
-                for (const auto & fc : fcs)
-                {
-                    if (fc.isAntiStealthCounterVsStealth)
-                    {
-                        const MilliFunds stealthPlusPrey = effNaval.stealthCapital + fc.existingNonStealthPreyCap;
-                        if (stealthPlusPrey <= 0 ||
-                            (fc.stealthVulnThreshold >= 0 && stealthPlusPrey <= fc.stealthVulnThreshold))
-                        {
-                            ++effStealthAntiSubRank;
-                        }
-                    }
                 }
             }
         }
@@ -3078,7 +2972,6 @@ namespace Coordinator
         combatView.effIndirectCount = isIndirect ? domainIndirectCount : 0;
         combatView.effAntiSubRank = effAntiSubRank;
         combatView.effGroundAntiFlakRank = effGroundAntiFlakRank;
-        combatView.effStealthAntiSubRank = effStealthAntiSubRank;
         // Without boarding, anti-air capital only changes which static factory
         // thresholds are met. Boarding can uncover additional counters at runtime.
         const auto & aaThresholds = meta.factoryAntiAirThresholds;

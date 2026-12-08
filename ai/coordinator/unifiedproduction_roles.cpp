@@ -5662,8 +5662,6 @@ namespace Coordinator
                     m_input.enemySubCapital > 0;
                 const bool groundAntiFlakHit = dirty.directCapChanged && meta.hasGroundAntiFlakFactoryCounter &&
                     ProdInternal::isAirUnitType(tmpl.unitType, tmpl.bypassesGroundDefense);
-                const bool antiStealthHit = dirty.navalChanged && meta.hasAntiStealthFactoryCounter &&
-                    tmpl.isStealthCapable;
                 const bool guardUnlockClaimsDirty = (dirty.claimsChanged && !snap.guardedFerryEnemyList.empty() &&
                     (isIndirect ? dyn.activeCovMaskUnion[turnBkt] : dyn.activeCovMask[turnBkt][0])
                         .intersects(snap.guardedFerryEnemyMask)) ||
@@ -5679,7 +5677,7 @@ namespace Coordinator
                     if (dirty.covOrStopChangedMask.intersects(dyn.activeCovMaskUnion[turnBkt]) ||
                         dirty.directCapChanged || dirty.directVehChanged ||
                         dirty.screensChanged || dirty.indirectChanged ||
-                        (isNaval && dirty.navalChanged) || aaHit || antiSubHit || antiStealthHit ||
+                        (isNaval && dirty.navalChanged) || aaHit || antiSubHit ||
                         guardUnlockClaimsDirty || zoneClaimsDirty || overmatchFrontHit)
                     {
                         dirtyMask |= CachedTemplateScore::VALID_CBT;
@@ -5690,7 +5688,7 @@ namespace Coordinator
                     if (dirty.covOrStopChangedMask.intersects(dyn.activeCovMask[turnBkt][0]) ||
                         (isGroundDirect && dirty.directChokeChanged) ||
                         (isNaval && dirty.navalChanged) || aaHit || antiSubHit || groundAntiFlakHit ||
-                        antiStealthHit || guardUnlockClaimsDirty || overmatchFrontHit)
+                        guardUnlockClaimsDirty || overmatchFrontHit)
                     {
                         dirtyMask |= CachedTemplateScore::VALID_CBT;
                     }

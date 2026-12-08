@@ -601,7 +601,6 @@ namespace Coordinator
         ent.key.effIndirectCount = view.effIndirectCount;
         ent.key.effAntiSubRank = view.effAntiSubRank;
         ent.key.effGroundAntiFlakRank = view.effGroundAntiFlakRank;
-        ent.key.effStealthAntiSubRank = view.effStealthAntiSubRank;
         ent.key.effFrontBoughtCap = view.effFrontBoughtCap;
         ent.key.effAntiAirState = view.effAntiAirState;
         ent.key.effDomainFrontSlots = view.effDomainFrontSlots;
