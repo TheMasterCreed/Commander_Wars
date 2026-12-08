@@ -32,17 +32,21 @@ var Constructor = function()
     {
         return qsTr("Black Boat");
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 1 + unit.getFuelCostModifier(position, 1);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 1 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 1);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
         UNIT.transporterRefilling(unit, map);
     };
@@ -107,3 +111,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var BLACK_BOAT = new Constructor();
+BLACK_BOAT.dawnTransportRefillQuoteHandler = BLACK_BOAT.startOfTurn;
+BLACK_BOAT.dawnFuelQuoteHandler = BLACK_BOAT.startOfTurn;
+BLACK_BOAT.dawnFuelQuoteGetter = BLACK_BOAT.getDawnFuelUpkeep;

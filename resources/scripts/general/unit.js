@@ -114,6 +114,11 @@ var UNIT =
     },
     startOfTurn : null,
 
+    getDawnFuelUpkeep : function(unit, position, hidden, map)
+    {
+        return 0;
+    },
+
     canMoveAndFire : function(unit, map)
     {
         return false;
@@ -445,3 +450,13 @@ var UNIT =
     },
     getEditorPlacementSound : null,
 };
+
+UNIT.usesStandardRepair = (function(standardRepair)
+{
+    return function()
+    {
+        return UNIT.repairUnit === standardRepair;
+    };
+})(UNIT.repairUnit);
+
+UNIT.transportRefillQuoteHandler = UNIT.transporterRefilling;

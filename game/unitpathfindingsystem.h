@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 
+#include <QSet>
 #include "coreengine/pathfindingsystem.h"
 
 #include "game/unit.h"
@@ -42,6 +43,7 @@ public:
     void setFast(bool fast);
     CollisionIgnore getIgnoreEnemies() const;
     void setIgnoreEnemies(CollisionIgnore ignoreEnemies);
+    void setIgnoredEnemyUnits(const QSet<qint32> & unitIds);
     bool getUseBasecosts() const;
     void setUseBasecosts(bool useBasecosts);
 
@@ -74,6 +76,7 @@ protected:
     bool m_supportsShortCuts{true};
     bool m_useBasecosts{false};
     CollisionIgnore m_ignoreEnemies{CollisionIgnore::Off};
+    QSet<qint32> m_ignoredEnemyUnitIds;
     GameMap* m_pMap{nullptr};
 
 private:

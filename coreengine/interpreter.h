@@ -53,6 +53,10 @@ public:
     {
         return m_pInstance.get() != nullptr;
     }
+    static bool isCurrentThreadOwner()
+    {
+        return exists() && m_pInstance->thread() == QThread::currentThread();
+    }
     static Interpreter* createInstance(QObject* pParent);
     virtual ~Interpreter();
     static void release();
@@ -70,6 +74,11 @@ public:
     static bool reloadInterpreter(QString runtime);
 
     bool getInJsCall() const;
+    // Counts every interpreter path that runs script or writes or exposes a global binding.
+    quint64 getRealmEntries() const
+    {
+        return m_realmEntries;
+    }
     void trackJsObject(spQObject pObj);
     std::uint64_t scriptEpoch() const;
     static std::uint64_t currentScriptEpoch();
@@ -212,6 +221,7 @@ private:
     std::vector<spQObject> m_jsObjects;
     std::vector<JsThisData> m_ownedObjects;
     qint32 m_jsCallCount{0};
+    quint64 m_realmEntries{0};
     QJSValue m_globalObject;
     QString m_mapGlobalName;
     const GameMap* m_boundMap{nullptr};

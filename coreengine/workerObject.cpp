@@ -44,6 +44,11 @@
 
 #include "ui_reader/uifactory.h"
 
+#ifdef COW_AI_ARENA_TESTING
+#include "tests/arena/arenatestsupport.h"
+#include "tests/arena/arenamatchrunner.h"
+#endif
+
 WorkerObject::WorkerObject()
 {
 #ifdef GRAPHICSUPPORT
@@ -223,13 +228,28 @@ void WorkerObject::start()
     }
     pLoadingScreen->hide();
     m_started = true;
+#ifdef COW_AI_ARENA_TESTING
+    auto* pTestSupport = pInterpreter->findChild<AiArenaTestSupport*>();
+    if (pTestSupport != nullptr && pTestSupport->ownsStandaloneStartup())
+    {
+        CONSOLE_PRINT("Standalone arena owns startup", GameConsole::eDEBUG);
+        return;
+    }
+#endif
     CONSOLE_PRINT("WorkerThread::start Finalizing", GameConsole::eDEBUG);
     emit pApp->sigNextStartUpStep(GameEnums::StartupPhase::StartupPhase_Finalizing);
 }
 
 void WorkerObject::showMainwindow()
 {
-
+#ifdef COW_AI_ARENA_TESTING
+    if (ArenaMatchRunner::shouldRun())
+    {
+        auto* pRunner = new ArenaMatchRunner(this);
+        pRunner->run();
+        return;
+    }
+#endif
     CONSOLE_PRINT("WorkerThread::showMainwindow", GameConsole::eDEBUG);
     Interpreter* pInterpreter = Interpreter::getInstance();
     pInterpreter->threadProcessEvents();

@@ -19,11 +19,10 @@ SUBMARINE.getBaseCost = function()
 {
     return 20000;
 };
-SUBMARINE.startOfTurn = function(unit, map)
+SUBMARINE.getDawnFuelUpkeep = function(unit, position, hidden, map)
 {
-    // pay unit upkeep
-    var fuelCosts = 1 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 1);
-    if (unit.getHidden())
+    var fuelCosts = 1 + unit.getFuelCostModifier(position, 1);
+    if (hidden)
     {
         fuelCosts += 4;
     }
@@ -31,8 +30,14 @@ SUBMARINE.startOfTurn = function(unit, map)
     {
         fuelCosts = 0;
     }
-    unit.setFuel(unit.getFuel() - fuelCosts);
+    return fuelCosts;
 };
+SUBMARINE.startOfTurn = function(unit, map)
+{
+    unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
+};
+SUBMARINE.dawnFuelQuoteHandler = SUBMARINE.startOfTurn;
+SUBMARINE.dawnFuelQuoteGetter = SUBMARINE.getDawnFuelUpkeep;
 SUBMARINE.buildedUnit = function(unit, player, map)
 {
 };

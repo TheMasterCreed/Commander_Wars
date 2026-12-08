@@ -725,6 +725,7 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/game/co.cpp ${COW_ROOT_DIR}/game/co.h
     ${COW_ROOT_DIR}/game/player.cpp ${COW_ROOT_DIR}/game/player.h
     ${COW_ROOT_DIR}/game/unit.cpp ${COW_ROOT_DIR}/game/unit.h
+    ${COW_ROOT_DIR}/game/weaponrangecheck.h
     ${COW_ROOT_DIR}/game/terrainfindingsystem.cpp ${COW_ROOT_DIR}/game/terrainfindingsystem.h
     ${COW_ROOT_DIR}/game/gameaction.cpp ${COW_ROOT_DIR}/game/gameaction.h
     ${COW_ROOT_DIR}/game/unitpathfindingsystem.cpp ${COW_ROOT_DIR}/game/unitpathfindingsystem.h
@@ -815,6 +816,98 @@ set(Commander_Wars_SRCS
     ${COW_ROOT_DIR}/ai/capturebuildingselector.h ${COW_ROOT_DIR}/ai/capturebuildingselector.cpp
     ${COW_ROOT_DIR}/ai/aiprocesspipe.h ${COW_ROOT_DIR}/ai/aiprocesspipe.cpp
     ${COW_ROOT_DIR}/ai/trainingdatagenerator.h ${COW_ROOT_DIR}/ai/trainingdatagenerator.cpp
+    ${COW_ROOT_DIR}/ai/coordinatedai.cpp ${COW_ROOT_DIR}/ai/coordinatedai.h
+    ${COW_ROOT_DIR}/ai/coordinator/coordinatorcommon.h
+    ${COW_ROOT_DIR}/ai/coordinator/refinementledger.h ${COW_ROOT_DIR}/ai/coordinator/refinementledger.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/combatmath.h ${COW_ROOT_DIR}/ai/coordinator/combatmath.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/economicledger.h
+    ${COW_ROOT_DIR}/ai/coordinator/terminalvalue.h
+    ${COW_ROOT_DIR}/ai/coordinator/ownershipschedule.h
+    ${COW_ROOT_DIR}/ai/coordinator/bundlevaluation.h
+    ${COW_ROOT_DIR}/ai/coordinator/candidatebundle.h
+    ${COW_ROOT_DIR}/ai/coordinator/planstockvaluer.h
+    ${COW_ROOT_DIR}/ai/coordinator/relativestockcomparison.h
+    ${COW_ROOT_DIR}/ai/coordinator/relativestockaudit.h
+    ${COW_ROOT_DIR}/ai/coordinator/relativestockrefinement.h
+    ${COW_ROOT_DIR}/ai/coordinator/relativestocksession.h ${COW_ROOT_DIR}/ai/coordinator/relativestocksession.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/turnplan.h ${COW_ROOT_DIR}/ai/coordinator/turnplan.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/mobilityfield.h ${COW_ROOT_DIR}/ai/coordinator/mobilityfield.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/mobilityfieldcache.h ${COW_ROOT_DIR}/ai/coordinator/mobilityfieldcache.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/battlefieldknowledge.h ${COW_ROOT_DIR}/ai/coordinator/battlefieldknowledge.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/attackopportunityfield.h ${COW_ROOT_DIR}/ai/coordinator/attackopportunityfield.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/attackopportunitybuilder.h ${COW_ROOT_DIR}/ai/coordinator/attackopportunitybuilder.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/propertyeconomics.h
+    ${COW_ROOT_DIR}/ai/coordinator/propertyeconomicsbuilder.h ${COW_ROOT_DIR}/ai/coordinator/propertyeconomicsbuilder.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/propertystock.h ${COW_ROOT_DIR}/ai/coordinator/propertystock.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/propertystockfield.h
+    ${COW_ROOT_DIR}/ai/coordinator/propertystockbuilder.h ${COW_ROOT_DIR}/ai/coordinator/propertystockbuilder.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/propertystockpricing.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/propertystocksequential.h ${COW_ROOT_DIR}/ai/coordinator/propertystocksequential.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/packingdualcertificate.h ${COW_ROOT_DIR}/ai/coordinator/packingdualcertificate.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/sequentialthreshold.h ${COW_ROOT_DIR}/ai/coordinator/sequentialthreshold.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/sequentialpackingcertificate.h ${COW_ROOT_DIR}/ai/coordinator/sequentialpackingcertificate.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/replystockcontext.h
+    ${COW_ROOT_DIR}/ai/coordinator/damageoracle.h ${COW_ROOT_DIR}/ai/coordinator/damageoracle.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/decisiontrace.h ${COW_ROOT_DIR}/ai/coordinator/decisiontrace.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedthreadpool.h ${COW_ROOT_DIR}/ai/coordinator/unifiedthreadpool.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/bundlebuilder.h ${COW_ROOT_DIR}/ai/coordinator/bundlebuilder.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/capturedanger.h ${COW_ROOT_DIR}/ai/coordinator/capturedanger.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/capturedangerstream.h
+    ${COW_ROOT_DIR}/ai/coordinator/capturedangerdecisions.h ${COW_ROOT_DIR}/ai/coordinator/capturedangerdecisions.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/combatforecast.h ${COW_ROOT_DIR}/ai/coordinator/combatforecast.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.h ${COW_ROOT_DIR}/ai/coordinator/combatmilestone.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/combatterrainbuilder.h ${COW_ROOT_DIR}/ai/coordinator/combatterrainbuilder.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/victoryrulewatch.h ${COW_ROOT_DIR}/ai/coordinator/victoryrulewatch.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedtelemetry.h ${COW_ROOT_DIR}/ai/coordinator/unifiedtelemetry.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_internal.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_precompute.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_mobility.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_combat.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_roles.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproduction_search.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedspecialactions.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedspecialactions.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive_internal.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.h ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive_helpers.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedproductionlive_tactical.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.h ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_paths.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_combat.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_forward.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_stock.cpp ${COW_ROOT_DIR}/ai/coordinator/unifiedteamvalue_transport.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_internal.h
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_descent.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_vacate.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/unifiedteamsearch_waves.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/capturedangerpricing.h
+    ${COW_ROOT_DIR}/ai/coordinator/replypredictionmode.h
+    ${COW_ROOT_DIR}/ai/coordinator/replyfacts.h
+    ${COW_ROOT_DIR}/ai/coordinator/replyprediction.h ${COW_ROOT_DIR}/ai/coordinator/replyprediction.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/opentacticalrefinement.h ${COW_ROOT_DIR}/ai/coordinator/opentacticalrefinement.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/ownactionmeasurement.h ${COW_ROOT_DIR}/ai/coordinator/ownactionmeasurement.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/stockreplykeys.h
+    ${COW_ROOT_DIR}/ai/coordinator/replypassevaluation.h ${COW_ROOT_DIR}/ai/coordinator/replypassevaluation.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/masterreplyactions.h
+    ${COW_ROOT_DIR}/ai/coordinator/replypass.h ${COW_ROOT_DIR}/ai/coordinator/replypass.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/masterplanhandoff.h ${COW_ROOT_DIR}/ai/coordinator/masterplanhandoff.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/replyfactsbuilder.h ${COW_ROOT_DIR}/ai/coordinator/replyfactsbuilder.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/bundleassignment.h ${COW_ROOT_DIR}/ai/coordinator/bundleassignment.cpp ${COW_ROOT_DIR}/ai/coordinator/bundleassignmentcore.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/masterassignmentproblem.h ${COW_ROOT_DIR}/ai/coordinator/masterassignmentproblem.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/masterassignmentstate.h
+    ${COW_ROOT_DIR}/ai/coordinator/masterassignmentfuture.h ${COW_ROOT_DIR}/ai/coordinator/masterassignmentfuture.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/masterplanpricing.h ${COW_ROOT_DIR}/ai/coordinator/masterplanpricing.cpp
+    ${COW_ROOT_DIR}/ai/coordinator/masterassignmentprofile.h
+    ${COW_ROOT_DIR}/ai/coordinator/assignmentvaluation.h
+    ${COW_ROOT_DIR}/ai/coordinator/planidentity.h
+    ${COW_ROOT_DIR}/ai/coordinator/engineactionbuilder.h ${COW_ROOT_DIR}/ai/coordinator/engineactionbuilder.cpp
+    ${COW_ROOT_DIR}/ai/airandom.h ${COW_ROOT_DIR}/ai/airandom.cpp
+    ${COW_ROOT_DIR}/ai/influencecontest.h
+    ${COW_ROOT_DIR}/ai/unloadselection.h
+    ${COW_ROOT_DIR}/ai/fastbattleestimate.h
+    ${COW_ROOT_DIR}/ai/buildingthreat.h
+    ${COW_ROOT_DIR}/ai/farawaycapturereservations.h
+    ${COW_ROOT_DIR}/ai/counterdamagememo.h
     # production system
     ${COW_ROOT_DIR}/ai/productionSystem/productionactiondata.h ${COW_ROOT_DIR}/ai/productionSystem/productionactiondata.cpp
     ${COW_ROOT_DIR}/ai/productionSystem/simpleproductionsystem.h ${COW_ROOT_DIR}/ai/productionSystem/simpleproductionsystem.cpp

@@ -3,6 +3,7 @@
 
 #include <QObject>
 #include <QVector>
+#include <optional>
 
 #include "coreengine/fileserializable.h"
 #include "coreengine/jscallbackregistry.h"
@@ -127,6 +128,19 @@ public:
      * @return
      */
     Unit::ModdingFlags getModdingFlags() const;
+    bool hasTemporaryBonuses() const
+    {
+        return !m_OffensiveBonus.isEmpty() || !m_DefensiveBonus.isEmpty() ||
+               !m_VisionBonus.isEmpty() || !m_MovementBonus.isEmpty() || !m_FirerangeBonus.isEmpty();
+    }
+    bool hasMultiTurnPath() const
+    {
+        return !m_MultiTurnPath.isEmpty();
+    }
+    bool hasVirtualHp() const
+    {
+        return m_virtualHp > 0;
+    }
     /**
      * @brief applyMod
      */
@@ -778,6 +792,13 @@ public:
      * @brief startOfTurn
      */
     Q_INVOKABLE void startOfTurn();
+    Q_INVOKABLE qint32 getDawnFuelUpkeep(QPoint position, bool hidden);
+    // Scripts register the dawn handler and its matching read-only quote together.
+    std::optional<qint32> quoteDawnFuelUpkeep(QPoint position, bool hidden);
+    bool refreshesTransportPassengersAtDawn() const;
+    bool refillsTransportPassengersAtDawn() const;
+    std::optional<qint32> quoteLoadedDawnFuelBurn() const;
+    bool preservesPassengerActivationAtDawn() const;
     /**
      * @brief updateIconDuration
      * @param player
@@ -1182,6 +1203,7 @@ protected:
      */
     qint32 getCoBonus(QPoint position, const QString & function, qint32(Player::*pBonusFunction)(QPoint, Unit*, const QString &));
 private:
+    std::optional<qint32> readDawnFuelUpkeep(QPoint position, bool hidden);
     qint32 m_unitIdx{-1};
     QVector<oxygine::spSprite> m_pUnitWaitSprites;
     QVector<oxygine::spSprite> m_pUnitSprites;
@@ -1239,6 +1261,7 @@ private:
 
     QVector<QPoint> m_cloaked;
     bool m_Hidden{false};
+    std::optional<bool> m_dawnFuelHiddenOverride;
 
     bool m_IgnoreUnitCollision{false};
 

@@ -22,21 +22,25 @@ var Constructor = function()
         unit.setMaxRange(6);
         unit.setVision(1);
     };
-	this.startOfTurn = function(unit, map)
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 1 + unit.getFuelCostModifier(position, 1);
+        if (hidden)
+        {
+            fuelCosts += 4;
+        }
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
+    this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 1 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 1);
-            if (unit.getHidden())
-            {
-                fuelCosts += 4;
-            }
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
     };
     this.actionList = ["ACTION_FIRE", "ACTION_STEALTH", "ACTION_UNSTEALTH", "ACTION_JOIN", "ACTION_WAIT", "ACTION_CO_UNIT_0", "ACTION_CO_UNIT_1"];
@@ -123,3 +127,5 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var ZCOUNIT_MISSILE_SUB = new Constructor();
+ZCOUNIT_MISSILE_SUB.dawnFuelQuoteHandler = ZCOUNIT_MISSILE_SUB.startOfTurn;
+ZCOUNIT_MISSILE_SUB.dawnFuelQuoteGetter = ZCOUNIT_MISSILE_SUB.getDawnFuelUpkeep;

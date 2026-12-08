@@ -41,6 +41,20 @@ constexpr const char *const OBJECT_READY_PREFIX = "Ready_";
 constexpr const char *const OBJECT_CO1_PREFIX = "CO1_";
 constexpr const char *const OBJECT_CO2_PREFIX = "CO2_";
 
+namespace
+{
+QStringList choiceNames(const QVector<AiChoice> & choices)
+{
+    QStringList names;
+    names.reserve(choices.size());
+    for (const AiChoice & choice : choices)
+    {
+        names.append(choice.displayName);
+    }
+    return names;
+}
+}
+
 PlayerSelection::PlayerSelection(qint32 width, qint32 heigth)
 {
 #ifdef GRAPHICSUPPORT
@@ -79,7 +93,8 @@ bool PlayerSelection::isOpenPlayer(qint32 player)
         DropDownmenu *pDropDownmenu = getCastedObject<DropDownmenu>(OBJECT_AI_PREFIX + QString::number(player));
         if (pDropDownmenu != nullptr)
         {
-            if (pDropDownmenu->getCurrentItem() == pDropDownmenu->getItemCount() - 1)
+            const auto type = aiTypeForRow(pDropDownmenu->getCurrentItem());
+            if (type.has_value() && *type == GameEnums::AiTypes_Open)
             {
                 ret = true;
             }
@@ -106,7 +121,8 @@ bool PlayerSelection::isClosedPlayer(qint32 player)
             {
                 if (m_pNetworkInterface->getIsServer())
                 {
-                    if (pDropDownmenu->getCurrentItem() == pDropDownmenu->getItemCount() - 2)
+                    const auto type = aiTypeForRow(pDropDownmenu->getCurrentItem());
+                    if (type.has_value() && *type == GameEnums::AiTypes_Closed)
                     {
                         ret = true;
                     }
@@ -118,10 +134,15 @@ bool PlayerSelection::isClosedPlayer(qint32 player)
                     ret = true;
                 }
             }
-            else if (pDropDownmenu->getCurrentItem() == pDropDownmenu->getItemCount() - 1 &&
-                     pDropDownmenu->getItemCount() > 1)
+            else
             {
-                ret = true;
+                const auto type = aiTypeForRow(pDropDownmenu->getCurrentItem());
+                if (type.has_value() &&
+                    *type == GameEnums::AiTypes_Closed &&
+                    pDropDownmenu->getItemCount() > 1)
+                {
+                    ret = true;
+                }
             }
         }
         else if (player >= 0 &&
@@ -460,7 +481,7 @@ void PlayerSelection::initializeMap(bool relaunchedLobby)
                 if (pPlayer->getBaseGameInput() != nullptr)
                 {
                     auto ai = pPlayer->getBaseGameInput()->getAiType();
-                    if (ai > GameEnums::AiTypes_Human)
+                    if (isComputerAiType(ai))
                     {
                         allHuman = false;
                     }
@@ -542,7 +563,7 @@ void PlayerSelection::initializeMap(bool relaunchedLobby)
                         m_pMap->getPlayer(i)->setPlayerNameId(Settings::getInstance()->getUsername());
                     }
                 }
-                else if (controType <= GameEnums::AiTypes::AiTypes_ProxyAi)
+                else if (GameEnums::isInternalAiType(controType))
                 {
                     // skip other ai types
                 }
@@ -570,9 +591,6 @@ void PlayerSelection::showPlayerSelection(bool relaunchedLobby)
 void PlayerSelection::updateInitialState(bool relaunchedLobby)
 {
     CONSOLE_PRINT("PlayerSelection::updateInitialState", GameConsole::eDEBUG);
-    // add player selection information
-    QStringList aiList = getAiNames();
-    QStringList defaultAiList = getDefaultAiNames();
     if (m_saveGame && m_pNetworkInterface.get() != nullptr && !Mainapp::getSlave())
     {
         if (getIsServerNetworkInterface())
@@ -604,20 +622,21 @@ void PlayerSelection::updateInitialState(bool relaunchedLobby)
         {
             Player *pPlayer = m_pMap->getPlayer(i);
             DropDownmenu *pPlayerAi = getCastedObject<DropDownmenu>(OBJECT_AI_PREFIX + QString::number(i));
-            auto aiType = pPlayer->getControlType();
-            qint32 ai = static_cast<qint32>(aiType);
+            GameEnums::AiTypes ai = pPlayer->getControlType();
             // update co view
             selectInitialCos(i);
             // update ai view
-            selectInitialAi(relaunchedLobby, i, pPlayerAi, ai, aiList, defaultAiList);
+            selectInitialAi(relaunchedLobby, i, pPlayerAi, ai);
             createInitialAi(pPlayerAi, ai, i);
         }
     }
 }
 
-void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player, DropDownmenu *pPlayerAi, qint32 &ai, const QStringList &aiList, const QStringList &defaultAiList)
+void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player,
+                                      DropDownmenu *pPlayerAi,
+                                      GameEnums::AiTypes & ai)
 {
-    CONSOLE_PRINT("PlayerSelection::selectInitialAi player=" + QString::number(player) + " ai=" + QString::number(ai) + " relaunchedLobby=" + QString::number(relaunchedLobby), GameConsole::eDEBUG);
+    CONSOLE_PRINT("PlayerSelection::selectInitialAi player=" + QString::number(player) + " ai=" + QString::number(static_cast<qint32>(ai)) + " relaunchedLobby=" + QString::number(relaunchedLobby), GameConsole::eDEBUG);
     Player *pPlayer = m_pMap->getPlayer(player);
     const bool isCampaign = getIsCampaign();
     if (relaunchedLobby)
@@ -629,19 +648,23 @@ void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player, DropD
     }
     else if (isCampaign)
     {
-        if (ai == 0)
+        if (ai == GameEnums::AiTypes_Human)
         {
-            ai = 0;
+            ai = GameEnums::AiTypes_Human;
             if (pPlayerAi != nullptr)
             {
-                pPlayerAi->setCurrentItem(0);
+                pPlayerAi->setCurrentItem(rowForAiType(ai));
             }
         }
         else
         {
             if (pPlayerAi != nullptr)
             {
-                pPlayerAi->setCurrentItemText(defaultAiList[ai]);
+                const auto choice = choiceForAiType(ai);
+                if (choice.has_value())
+                {
+                    pPlayerAi->setCurrentItemText(choice->displayName);
+                }
                 pPlayerAi->setEnabled(false);
             }
         }
@@ -663,14 +686,26 @@ void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player, DropD
                     ai = GameEnums::AiTypes_Open;
                     if (pPlayerAi != nullptr)
                     {
-                        pPlayerAi->setCurrentItem(aiList.size() - 1);
+                        pPlayerAi->setCurrentItem(rowForAiType(ai));
                     }
                 }
                 else
                 {
                     if (pPlayerAi != nullptr)
                     {
-                        pPlayerAi->setCurrentItem(ai);
+                        const qint32 row = rowForAiType(ai);
+                        if (row >= 0)
+                        {
+                            pPlayerAi->setCurrentItem(row);
+                        }
+                        else
+                        {
+                            const auto choice = choiceForAiType(ai);
+                            if (choice.has_value())
+                            {
+                                pPlayerAi->setCurrentItemText(choice->displayName);
+                            }
+                        }
                     }
                 }
             }
@@ -679,8 +714,8 @@ void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player, DropD
                 ai = GameEnums::AiTypes_Open;
                 if (pPlayerAi != nullptr)
                 {
-                    CONSOLE_PRINT("PlayerSelection::selectInitialAi player=" + QString::number(player) + " new ai=" + QString::number(ai) + " relaunchedLobby=" + QString::number(relaunchedLobby), GameConsole::eDEBUG);
-                    pPlayerAi->setCurrentItem(aiList.size() - 1);
+                    CONSOLE_PRINT("PlayerSelection::selectInitialAi player=" + QString::number(player) + " new ai=" + QString::number(static_cast<qint32>(ai)) + " relaunchedLobby=" + QString::number(relaunchedLobby), GameConsole::eDEBUG);
+                    pPlayerAi->setCurrentItem(rowForAiType(ai));
                 }
             }
             else
@@ -688,8 +723,8 @@ void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player, DropD
                 ai = GameEnums::AiTypes_Human;
                 if (pPlayerAi != nullptr)
                 {
-                    CONSOLE_PRINT("PlayerSelection::selectInitialAi player=" + QString::number(player) + " new ai=" + QString::number(ai) + " relaunchedLobby=" + QString::number(relaunchedLobby), GameConsole::eDEBUG);
-                    pPlayerAi->setCurrentItem(0);
+                    CONSOLE_PRINT("PlayerSelection::selectInitialAi player=" + QString::number(player) + " new ai=" + QString::number(static_cast<qint32>(ai)) + " relaunchedLobby=" + QString::number(relaunchedLobby), GameConsole::eDEBUG);
+                    pPlayerAi->setCurrentItem(rowForAiType(ai));
                 }
             }
         }
@@ -698,7 +733,7 @@ void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player, DropD
             ai = GameEnums::AiTypes_Normal;
             if (pPlayerAi != nullptr)
             {
-                pPlayerAi->setCurrentItem(ai);
+                pPlayerAi->setCurrentItemText(getNameFromAiType(ai));
                 pPlayerAi->setEnabled(false);
             }
         }
@@ -711,15 +746,15 @@ void PlayerSelection::selectInitialAi(bool relaunchedLobby, qint32 player, DropD
             ai = GameEnums::AiTypes_Closed;
             if (pPlayerAi != nullptr)
             {
-                pPlayerAi->setCurrentItem(ai);
+                pPlayerAi->setCurrentItem(rowForAiType(ai));
             }
         }
         else
         {
-            ai = static_cast<qint32>(input->getAiType());
+            ai = input->getAiType();
             if (pPlayerAi != nullptr)
             {
-                pPlayerAi->setCurrentItem(ai);
+                pPlayerAi->setCurrentItem(rowForAiType(ai));
             }
         }
     }
@@ -729,6 +764,7 @@ void PlayerSelection::createInitialAi(DropDownmenu *pPlayerAi, qint32 ai, qint32
 {
     CONSOLE_PRINT("PlayerSelection::createInitialAi for player " + QString::number(player) + " with control type " + QString::number(ai), GameConsole::eDEBUG);
     Player *pPlayer = m_pMap->getPlayer(player);
+    const auto aiType = static_cast<GameEnums::AiTypes>(ai);
     // create initial selected ai's
     QString displayName = pPlayer->getPlayerNameId();
     if (pPlayerAi != nullptr && ai != GameEnums::AiTypes_Human)
@@ -736,19 +772,19 @@ void PlayerSelection::createInitialAi(DropDownmenu *pPlayerAi, qint32 ai, qint32
         displayName = pPlayerAi->getCurrentItemText();
         pPlayer->setPlayerNameId(displayName);
     }
-    if (getIsCampaign() && ai > 0)
+    if (getIsCampaign() && isComputerAiType(aiType))
     {
-        createAi(player, static_cast<GameEnums::AiTypes>(ai), displayName);
+        createAi(player, aiType, displayName);
     }
     else if ((m_pNetworkInterface.get() == nullptr ||
               m_pNetworkInterface->getIsServer() ||
               m_isServerGame))
     {
-        selectPlayerAi(player, static_cast<GameEnums::AiTypes>(ai));
+        selectPlayerAi(player, aiType);
     }
     else
     {
-        createAi(player, static_cast<GameEnums::AiTypes>(ai), displayName);
+        createAi(player, aiType, displayName);
     }
 }
 
@@ -1296,22 +1332,22 @@ void PlayerSelection::selectPlayerAi(qint32 player, GameEnums::AiTypes eAiType)
         {
             if (eAiType == GameEnums::AiTypes_Open)
             {
-                pDropDownmenu->setCurrentItem(pDropDownmenu->getItemCount() - 1);
+                pDropDownmenu->setCurrentItem(rowForAiType(eAiType));
             }
             else if (eAiType == GameEnums::AiTypes_Closed)
             {
                 if (m_pNetworkInterface.get() != nullptr)
                 {
-                    pDropDownmenu->setCurrentItem(pDropDownmenu->getItemCount() - 2);
+                    pDropDownmenu->setCurrentItem(rowForAiType(eAiType));
                 }
                 else
                 {
-                    pDropDownmenu->setCurrentItem(pDropDownmenu->getItemCount() - 1);
+                    pDropDownmenu->setCurrentItem(rowForAiType(eAiType));
                 }
             }
             else
             {
-                pDropDownmenu->setCurrentItem(static_cast<qint32>(eAiType));
+                pDropDownmenu->setCurrentItem(rowForAiType(eAiType));
             }
         }
         selectAI(player, true);
@@ -1335,7 +1371,11 @@ void PlayerSelection::selectAI(qint32 player, bool forced)
         DropDownmenu *pDropDownmenu = getCastedObject<DropDownmenu>(OBJECT_AI_PREFIX + QString::number(player));
         if (pDropDownmenu != nullptr)
         {
-            type = static_cast<GameEnums::AiTypes>(pDropDownmenu->getCurrentItem());
+            const auto selectedType = aiTypeForRow(pDropDownmenu->getCurrentItem());
+            if (selectedType.has_value())
+            {
+                type = *selectedType;
+            }
         }
         if (isOpenPlayer(player))
         {
@@ -1356,10 +1396,10 @@ void PlayerSelection::selectAI(qint32 player, bool forced)
         }
         else
         {
-            QStringList aiTypes = getDefaultAiNames();
-            if (type >= 0 && type < aiTypes.size())
+            const auto choice = choiceForAiType(type);
+            if (choice.has_value())
             {
-                name = aiTypes[type];
+                name = choice->displayName;
             }
         }
     }
@@ -1442,45 +1482,113 @@ void PlayerSelection::createAi(qint32 player, GameEnums::AiTypes type, QString d
 
 QStringList PlayerSelection::getDefaultAiNames() const
 {
-    QStringList defaultAiList = {tr("Human"), tr("Very Easy"), tr("Normal"), tr("Normal Off."), tr("Normal Def.")}; // heavy ai disabled cause it's not finished
-#if HEAVY_AI
-    Interpreter *pInterpreter = Interpreter::getInstance();
-    GameManager *pGameManager = GameManager::getInstance();
-    // heavy ai enable code
-    for (qint32 i = 0; i < pGameManager->getHeavyAiCount(); ++i)
-    {
-        QString id = pGameManager->getHeavyAiID(i);
-        QJSValue aiName = pInterpreter->doFunction(id, "getName");
-        defaultAiList.append(aiName.toString());
-    }
-#endif
-    defaultAiList.append(tr("Closed"));
-    return defaultAiList;
+    return choiceNames(getDefaultAiChoices());
 }
 
 QStringList PlayerSelection::getAiNames() const
 {
-    QStringList aiList = getDefaultAiNames();
+    return choiceNames(getAiChoices());
+}
+
+QVector<AiChoice> PlayerSelection::getDefaultAiChoices() const
+{
+    QVector<AiChoice> choices = {
+        {GameEnums::AiTypes_Human, tr("Human")},
+        {GameEnums::AiTypes_VeryEasy, tr("Very Easy")},
+        {GameEnums::AiTypes_Normal, tr("Normal")},
+        {GameEnums::AiTypes_NormalOffensive, tr("Normal Off.")},
+        {GameEnums::AiTypes_NormalDefensive, tr("Normal Def.")},
+    };
+#if HEAVY_AI
+    Interpreter *pInterpreter = Interpreter::getInstance();
+    GameManager *pGameManager = GameManager::getInstance();
+    for (qint32 i = 0; i < pGameManager->getHeavyAiCount(); ++i)
+    {
+        const auto type = GameManager::getHeavyAiType(i);
+        if (type.has_value())
+        {
+            const QString id = pGameManager->getHeavyAiID(i);
+            const QJSValue aiName = pInterpreter->doFunction(id, "getName");
+            choices.append({*type, aiName.toString()});
+        }
+    }
+#endif
+    choices.append({GameEnums::AiTypes_Coordinated, tr("Creedfish")});
+    choices.append({GameEnums::AiTypes_Closed, tr("Closed")});
+    return choices;
+}
+
+QVector<AiChoice> PlayerSelection::getAiChoices() const
+{
+    QVector<AiChoice> choices = getDefaultAiChoices();
     if (getIsCampaign())
     {
-        aiList = {tr("Human")};
+        choices = {{GameEnums::AiTypes_Human, tr("Human")}};
         if (m_pNetworkInterface.get() != nullptr)
         {
-            aiList.append(tr("Open"));
+            choices.append({GameEnums::AiTypes_Open, tr("Open")});
         }
     }
     else if (m_pNetworkInterface.get() != nullptr)
     {
         if (m_pNetworkInterface->getIsServer())
         {
-            aiList.append(tr("Open"));
+            choices.append({GameEnums::AiTypes_Open, tr("Open")});
         }
         else
         {
-            aiList = {tr("Human"), tr("Open")};
+            choices = {
+                {GameEnums::AiTypes_Human, tr("Human")},
+                {GameEnums::AiTypes_Open, tr("Open")},
+            };
         }
     }
-    return aiList;
+    return choices;
+}
+
+std::optional<GameEnums::AiTypes> PlayerSelection::aiTypeForRow(qint32 row) const
+{
+    const QVector<AiChoice> choices = getAiChoices();
+    if (row < 0 || row >= choices.size())
+    {
+        return std::nullopt;
+    }
+    return choices.at(row).type;
+}
+
+qint32 PlayerSelection::rowForAiType(GameEnums::AiTypes type) const
+{
+    const QVector<AiChoice> choices = getAiChoices();
+    for (qint32 row = 0; row < choices.size(); ++row)
+    {
+        if (choices.at(row).type == type)
+        {
+            return row;
+        }
+    }
+    return -1;
+}
+
+std::optional<AiChoice> PlayerSelection::choiceForAiType(GameEnums::AiTypes type) const
+{
+    const QVector<AiChoice> choices = getDefaultAiChoices();
+    for (const AiChoice & choice : choices)
+    {
+        if (choice.type == type)
+        {
+            return choice;
+        }
+    }
+    if (type == GameEnums::AiTypes_Open)
+    {
+        return AiChoice{type, tr("Open")};
+    }
+    return std::nullopt;
+}
+
+bool PlayerSelection::isComputerAiType(GameEnums::AiTypes type) const
+{
+    return GameManager::getInstance()->isComputerAiType(type);
 }
 
 QStringList PlayerSelection::getTeamNames() const
@@ -1887,7 +1995,14 @@ void PlayerSelection::requestPlayer(quint64 socketID, QDataStream &stream)
         stream >> aiType;
         bool serverRequest = false;
         stream >> serverRequest;
-        GameEnums::AiTypes eAiType = static_cast<GameEnums::AiTypes>(aiType);
+        const auto eAiType = static_cast<GameEnums::AiTypes>(aiType);
+        if (stream.status() != QDataStream::Ok ||
+            !GameManager::getInstance()->isKnownAiType(eAiType))
+        {
+            stream.setStatus(QDataStream::ReadCorruptData);
+            CONSOLE_PRINT("Rejected invalid requested AI type " + QString::number(aiType), GameConsole::eERROR);
+            return;
+        }
         const bool isAutoMatch = getIsAutoMatch();
         if (isAutoMatch && eAiType != GameEnums::AiTypes_Human)
         {
@@ -1918,9 +2033,7 @@ void PlayerSelection::requestPlayer(quint64 socketID, QDataStream &stream)
                 else if (!isAutoMatch && Mainapp::getSlave() &&
                          pPlayer->getSocketId() == 0 &&
                          pPlayer->getBaseGameInput() != nullptr &&
-                         pPlayer->getControlType() > GameEnums::AiTypes::AiTypes_Human &&
-                         pPlayer->getControlType() != GameEnums::AiTypes::AiTypes_Open &&
-                         pPlayer->getControlType() != GameEnums::AiTypes::AiTypes_Closed)
+                         isComputerAiType(pPlayer->getControlType()))
                 {
                     CONSOLE_PRINT("Slave player " + QString::number(i) + " ai " + pPlayer->getPlayerNameId() + " control type " + QString::number(pPlayer->getControlType()) + " transferred control to socket " + QString::number(socketID), GameConsole::eDEBUG);
                     remoteChangePlayerOwner(socketID, pPlayer->getPlayerNameId(), i, pPlayer->getControlType(), true, true);
@@ -1948,9 +2061,7 @@ void PlayerSelection::requestPlayer(quint64 socketID, QDataStream &stream)
                             CONSOLE_PRINT("Player is " + QString::number(i) + " is currently owned by username " + pPlayer->getPlayerNameId() + " and socket " + QString::number(pPlayer->getSocketId()), GameConsole::eDEBUG);
                             // an ai slot transferred to this socket must not block its own seat request
                             bool ownAiSlot = pPlayer->getSocketId() == socketID &&
-                                             pPlayer->getControlType() > GameEnums::AiTypes::AiTypes_Human &&
-                                             pPlayer->getControlType() != GameEnums::AiTypes::AiTypes_Open &&
-                                             pPlayer->getControlType() != GameEnums::AiTypes::AiTypes_Closed;
+                                             isComputerAiType(pPlayer->getControlType());
                             if (!ownAiSlot &&
                                 (pPlayer->getSocketId() == socketID ||
                                  pPlayer->getPlayerNameId() == username))
@@ -2098,12 +2209,12 @@ bool PlayerSelection::joinAllowed(quint64 socketId, QString username, GameEnums:
 QString PlayerSelection::getNameFromAiType(GameEnums::AiTypes aiType) const
 {
     QString name;
-    QStringList aiList = getAiNames();
+    const auto choice = choiceForAiType(aiType);
     if (aiType == GameEnums::AiTypes::AiTypes_Open)
     {
-        if (aiList.size() > 0)
+        if (choice.has_value())
         {
-            name = aiList[aiList.size() - 1];
+            name = choice->displayName;
         }
         else
         {
@@ -2112,9 +2223,9 @@ QString PlayerSelection::getNameFromAiType(GameEnums::AiTypes aiType) const
     }
     else if (aiType == GameEnums::AiTypes::AiTypes_Closed)
     {
-        if (aiList.size() > 2)
+        if (choice.has_value())
         {
-            name = aiList[aiList.size() - 2];
+            name = choice->displayName;
         }
         else
         {
@@ -2123,9 +2234,9 @@ QString PlayerSelection::getNameFromAiType(GameEnums::AiTypes aiType) const
     }
     else
     {
-        if (aiType < aiList.size() - 2)
+        if (choice.has_value())
         {
-            name = aiList[aiType];
+            name = choice->displayName;
         }
         else
         {
@@ -2152,6 +2263,14 @@ void PlayerSelection::changePlayer(quint64 socketId, QDataStream &stream)
         stream >> player;
         stream >> aiType;
         stream >> setup;
+        const auto originalAiType = static_cast<GameEnums::AiTypes>(aiType);
+        if (stream.status() != QDataStream::Ok ||
+            !GameManager::getInstance()->isKnownAiType(originalAiType))
+        {
+            stream.setStatus(QDataStream::ReadCorruptData);
+            CONSOLE_PRINT("Rejected invalid player change AI type " + QString::number(aiType), GameConsole::eERROR);
+            return;
+        }
         CONSOLE_PRINT("Remote change of Player " + QString::number(player) + " with name " + name + " for socket " + QString::number(socket) + " and ai " + QString::number(aiType) + " in setup " + QString::number(setup), GameConsole::eDEBUG);
         if (getIsAutoMatch() && m_pNetworkInterface->getIsServer() && clientRequest &&
             (aiType != GameEnums::AiTypes_Human || !senderOwnsPlayer(socketId, player)))
@@ -2167,17 +2286,13 @@ void PlayerSelection::changePlayer(quint64 socketId, QDataStream &stream)
         if (socket != m_pNetworkInterface->getSocketID() ||
             aiType != GameEnums::AiTypes::AiTypes_ProxyAi)
         {
-            GameEnums::AiTypes originalAiType = static_cast<GameEnums::AiTypes>(aiType);
             if (player >= 0 && player < m_playerSockets.size() && m_pMap != nullptr)
             {
-                if (aiType != GameEnums::AiTypes::AiTypes_Open &&
-                    aiType != GameEnums::AiTypes::AiTypes_Closed)
+                quint64 playerSocket = socket;
+                if (aiType == GameEnums::AiTypes::AiTypes_Open ||
+                    aiType == GameEnums::AiTypes::AiTypes_Closed)
                 {
-                    m_playerSockets[player] = socket;
-                }
-                else
-                {
-                    m_playerSockets[player] = 0;
+                    playerSocket = 0;
                     name = getNameFromAiType(static_cast<GameEnums::AiTypes>(aiType));
                 }
                 if (Mainapp::getSlave())
@@ -2211,8 +2326,13 @@ void PlayerSelection::changePlayer(quint64 socketId, QDataStream &stream)
                     CONSOLE_PRINT("Remapped change of Player " + QString::number(player) + " with name " + name + " for socket " + QString::number(socket) + " and ai " + QString::number(aiType) + " after validation. Orignal ai " + QString::number(originalAiType), GameConsole::eDEBUG);
                 }
                 GameEnums::AiTypes eAiType = static_cast<GameEnums::AiTypes>(aiType);
-                setPlayerAi(player, eAiType, name);
                 m_pMap->getPlayer(player)->deserializeObject(stream);
+                if (stream.status() != QDataStream::Ok)
+                {
+                    return;
+                }
+                m_playerSockets[player] = playerSocket;
+                setPlayerAi(player, eAiType, name);
                 m_pMap->getPlayer(player)->setBaseGameInput(BaseGameInputIF::createAi(m_pMap, eAiType));
                 m_pMap->getPlayer(player)->setPlayerNameId(name);
                 m_pMap->getPlayer(player)->setControlType(originalAiType);
@@ -2740,9 +2860,11 @@ void PlayerSelection::setPlayerReady(bool value)
     const quint64 localSocketID = m_pNetworkInterface->getIsServer() ? 0 : m_pNetworkInterface->getSocketID();
     for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
     {
+        const auto controlType = m_pMap->getPlayer(i)->getControlType();
         if (m_playerSockets[i] == localSocketID &&
-            m_pMap->getPlayer(i)->getControlType() >= GameEnums::AiTypes_Human &&
-            m_pMap->getPlayer(i)->getControlType() != GameEnums::AiTypes_Open)
+            (controlType == GameEnums::AiTypes_Human ||
+             controlType == GameEnums::AiTypes_Closed ||
+             isComputerAiType(controlType)))
         {
             m_playerReadyFlags[i] = value;
             Checkbox *pCheckbox = getCastedObject<Checkbox>(OBJECT_READY_PREFIX + QString::number(i));

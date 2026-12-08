@@ -3,6 +3,8 @@
 #include "coreengine/audiomanager.h"
 #include "coreengine/virtualpaths.h"
 
+#include "ai/airandom.h"
+
 #include "gameinput/basegameinputif.h"
 #include "gameinput/humanplayerinput.h"
 
@@ -16,6 +18,7 @@
 
 #include "menue/gamemenue.h"
 
+#include "resource_management/gamemanager.h"
 #include "resource_management/unitspritemanager.h"
 
 oxygine::spResAnim Player::m_neutralTableAnim;
@@ -2005,6 +2008,31 @@ QPoint Player::getRockettarget(qint32 radius, qint32 damage, qreal ownUnitValue,
 
 QPoint Player::getSiloRockettarget(qint32 radius, qint32 damage, qint32 & highestDamage, qreal ownUnitValue, GameEnums::RocketTarget targetType, QmlVectorPoint* pSearchArea)
 {    
+    return getSiloRockettarget(radius, damage, highestDamage, nullptr, ownUnitValue, targetType, pSearchArea);
+}
+
+QPoint Player::getSiloRockettarget(qint32 radius, qint32 damage, qint32 & highestDamage, AiRandom * random, qreal ownUnitValue, GameEnums::RocketTarget targetType, QmlVectorPoint* pSearchArea)
+{
+    const QVector<QPoint> targets = collectSiloRockettargets(radius, damage, highestDamage, ownUnitValue, targetType, pSearchArea);
+    if (!targets.isEmpty())
+    {
+        const qint32 lastIndex = static_cast<qint32>(targets.size() - 1);
+        const qint32 index = random != nullptr ? random->bounded(0, lastIndex)
+                                               : GlobalUtils::randInt(0, lastIndex);
+        return targets[index];
+    }
+    return QPoint(-1, -1);
+}
+
+qint32 Player::getSiloRockettargetDamage(qint32 radius, qint32 damage, qreal ownUnitValue, GameEnums::RocketTarget targetType, QmlVectorPoint* pSearchArea)
+{
+    qint32 highestDamage = -1;
+    collectSiloRockettargets(radius, damage, highestDamage, ownUnitValue, targetType, pSearchArea);
+    return highestDamage;
+}
+
+QVector<QPoint> Player::collectSiloRockettargets(qint32 radius, qint32 damage, qint32 & highestDamage, qreal ownUnitValue, GameEnums::RocketTarget targetType, QmlVectorPoint* pSearchArea)
+{
     const auto& offsets = GlobalUtils::getCircleOffsets(0, radius);
     highestDamage = -1;
     QVector<QPoint> targets;
@@ -2048,14 +2076,7 @@ QPoint Player::getSiloRockettarget(qint32 radius, qint32 damage, qint32 & highes
             }
         }
     }
-    if (targets.size() > 0)
-    {
-        return targets[GlobalUtils::randInt(0, targets.size() - 1)];
-    }
-    else
-    {
-        return QPoint(-1, -1);
-    }
+    return targets;
 }
 
 qint32 Player::getAverageCost()
@@ -2468,7 +2489,13 @@ void Player::deserializer(QDataStream& pStream, bool fast)
         if (version > 4)
         {
             pStream >> m_isDefeated;
-            m_pBaseGameInput = BaseGameInputIF::deserializeInterface(m_pMap, pStream, version);
+            spBaseGameInputIF pBaseGameInput =
+                BaseGameInputIF::deserializeInterface(m_pMap, pStream, version);
+            if (pStream.status() != QDataStream::Ok)
+            {
+                return;
+            }
+            m_pBaseGameInput = pBaseGameInput;
             if (m_pBaseGameInput.get() != nullptr)
             {
                 m_pBaseGameInput->setPlayer(this);
@@ -2630,9 +2657,26 @@ void Player::deserializer(QDataStream& pStream, bool fast)
     }
     if (version > 16)
     {
-        qint32 type;
-        pStream >> type;
-        m_controlType = static_cast<GameEnums::AiTypes>(type);
+        qint32 typeInt = 0;
+        pStream >> typeInt;
+        if (pStream.status() != QDataStream::Ok)
+        {
+            return;
+        }
+        const auto type = static_cast<GameEnums::AiTypes>(typeInt);
+        if (GameManager::getInstance()->isKnownAiType(type))
+        {
+            m_controlType = type;
+        }
+        else if (m_pBaseGameInput.get() != nullptr)
+        {
+            // Legacy maps may store uninitialized controlType bytes; recover from the loaded AI input.
+            m_controlType = m_pBaseGameInput->getAiType();
+        }
+        else
+        {
+            m_controlType = GameEnums::AiTypes_Human;
+        }
     }
     else
     {

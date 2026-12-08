@@ -17,7 +17,7 @@ class Building;
 class NormalAi;
 using spNormalAi = std::shared_ptr<NormalAi>;
 
-class NormalAi final : public CoreAI
+class NormalAi : public CoreAI
 {
     Q_OBJECT
     enum FundsMode
@@ -114,11 +114,16 @@ public:
         Max,
     };
 
+    static const QString DEFAULT_INI_FILE;
+    static const QString DEFAULT_JS_NAME;
+
     explicit NormalAi(GameMap* pMap, const QString & configurationFile, GameEnums::AiTypes aiType, const QString & jsName);
     virtual ~NormalAi() = default;
 
     virtual void resetToTurnStart() override;
     virtual void onGameStart() override;
+protected:
+    virtual bool useBuildingActions(spQmlVectorBuilding & pBuildings, spQmlVectorUnit & pUnits);
 public slots:
     virtual void process() override;
 public:
@@ -152,6 +157,16 @@ public:
      */
     Q_INVOKABLE void hideFrontMap();
 protected:
+    enum class ScriptBinding
+    {
+        Immediate,
+        Deferred,
+    };
+
+    NormalAi(GameMap* pMap, const QString & configurationFile, GameEnums::AiTypes aiType,
+             const QString & jsName, ScriptBinding binding);
+
+    bool holdForPause();
     bool performActionSteps(spQmlVectorUnit & pUnits, spQmlVectorUnit & pEnemyUnits,
                             spQmlVectorBuilding & pBuildings, spQmlVectorBuilding & pEnemyBuildings);
     /**
@@ -356,8 +371,8 @@ protected:
      * @param pUnits
      * @return
      */
-    bool buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit & pUnits,
-                    spQmlVectorUnit & pEnemyUnits, spQmlVectorBuilding & pEnemyBuildings);
+    virtual bool buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit & pUnits,
+                            spQmlVectorUnit & pEnemyUnits, spQmlVectorBuilding & pEnemyBuildings);
     /**
      * @brief getEnemyDamageCounts
      * @param pUnits

@@ -10,6 +10,9 @@
 #include "3rd_party/oxygine-framework/oxygine/actor/Stage.h"
 
 #include "menue/gamemenue.h"
+#ifdef COW_CREEDFISH_COACH
+#include "ai/coordinator/creedfishcoach.h"
+#endif
 #include "menue/victorymenue.h"
 #include "menue/movementplanner.h"
 
@@ -207,6 +210,9 @@ GameMenue::GameMenue(spGameMap pMap, bool clearPlayerlist)
 GameMenue::~GameMenue()
 {
     CONSOLE_PRINT("Deleting GameMenue", GameConsole::eDEBUG);
+#ifdef COW_CREEDFISH_COACH
+    m_pCreedfishCoach.reset();
+#endif
     exitMovementPlanner();
 }
 
@@ -1679,8 +1685,25 @@ void GameMenue::loadGameMenue()
     connect(this, &GameMenue::sigLoadSaveGame, this, &GameMenue::loadSaveGame, Qt::QueuedConnection);
     connect(&m_autosaveTimer, &QTimer::timeout, this, &GameMenue::autosaveTimer, Qt::QueuedConnection);
     connect(&m_actionPerformer, &ActionPerformer::sigActionPerformed, this, &GameMenue::checkMovementPlanner, Qt::QueuedConnection);
+#ifdef COW_CREEDFISH_COACH
+    if (m_pNetworkInterface.get() == nullptr && !m_isReplay && !Settings::getInstance()->getAiSlave())
+    {
+        m_pCreedfishCoach = std::make_unique<Coordinator::CreedfishCoach>(this, m_pMap.get());
+        connect(&m_actionPerformer, &ActionPerformer::sigPrePerformAction, this,
+                [this](spGameAction pAction) {
+                    if (m_pCreedfishCoach != nullptr)
+                        m_pCreedfishCoach->onPreAction(pAction);
+                }, Qt::DirectConnection);
+        connect(&m_actionPerformer, &ActionPerformer::sigActionPerformed, this,
+                [this]() {
+                    if (m_pCreedfishCoach != nullptr)
+                        m_pCreedfishCoach->onPostAction();
+                }, Qt::QueuedConnection);
+    }
+#endif
 
-    connect(GameAnimationFactory::getInstance(), &GameAnimationFactory::animationsFinished, &m_actionPerformer, &ActionPerformer::actionPerformed, Qt::QueuedConnection);
+    m_animationCompletionConnection = connect(GameAnimationFactory::getInstance(), &GameAnimationFactory::animationsFinished,
+        &m_actionPerformer, &ActionPerformer::actionPerformed, Qt::QueuedConnection);
     connect(m_Cursor.get(), &Cursor::sigCursorMoved, m_IngameInfoBar.get(), &IngameInfoBar::updateCursorInfo, Qt::QueuedConnection);
     connect(m_Cursor.get(), &Cursor::sigCursorMoved, this, &GameMenue::cursorMoved, Qt::QueuedConnection);
 
@@ -1820,6 +1843,11 @@ void GameMenue::showChat()
 ActionPerformer* GameMenue::getActionPerformer()
 {
     return &m_actionPerformer;
+}
+
+bool GameMenue::hasAnimationCompletionConnection() const
+{
+    return bool(m_animationCompletionConnection);
 }
 
 NetworkInterface* GameMenue::getNetworkInterface()
@@ -2070,6 +2098,12 @@ void GameMenue::victory(qint32 team)
     // create victorys
     if (team >= 0 && m_terminated == 0)
     {
+#ifdef COW_CREEDFISH_COACH
+        if (m_pCreedfishCoach != nullptr)
+        {
+            m_pCreedfishCoach->onVictory(team);
+        }
+#endif
         for (qint32 i = 0; i < m_pMap->getPlayerCount(); i++)
         {
             Player* pPlayer = m_pMap->getPlayer(i);
@@ -2735,6 +2769,16 @@ void GameMenue::keyInput(oxygine::KeyEvent event)
             {
                 toggleAiPause();
             }
+#ifdef COW_CREEDFISH_COACH
+            else if (cur == Qt::Key_F8 && m_pCreedfishCoach != nullptr)
+            {
+                m_pCreedfishCoach->cycleOverlayMode();
+            }
+            else if (cur == Qt::Key_F9 && m_pCreedfishCoach != nullptr)
+            {
+                m_pCreedfishCoach->stepExecuteNext();
+            }
+#endif
             else if (cur == Settings::getInstance()->getKey_quicksave1())
             {
                 saveMap(Settings::getInstance()->getUserPath() + "savegames/quicksave1.sav");

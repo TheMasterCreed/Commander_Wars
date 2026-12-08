@@ -20,21 +20,26 @@ STEALTHBOMBER.getBaseCost = function()
 {
     return 24000;
 };
-STEALTHBOMBER.startOfTurn = function(unit, map)
+STEALTHBOMBER.getDawnFuelUpkeep = function(unit, position, hidden, map)
 {
-    // pay unit upkeep
     var fuelCosts = 5;
-    if (unit.getHidden())
+    if (hidden)
     {
         fuelCosts += 3;
     }
-    fuelCosts = fuelCosts + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), fuelCosts);
+    fuelCosts = fuelCosts + unit.getFuelCostModifier(position, fuelCosts);
     if (fuelCosts < 0)
     {
         fuelCosts = 0;
     }
-    unit.setFuel(unit.getFuel() - fuelCosts);
+    return fuelCosts;
 };
+STEALTHBOMBER.startOfTurn = function(unit, map)
+{
+    unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
+};
+STEALTHBOMBER.dawnFuelQuoteHandler = STEALTHBOMBER.startOfTurn;
+STEALTHBOMBER.dawnFuelQuoteGetter = STEALTHBOMBER.getDawnFuelUpkeep;
 STEALTHBOMBER.buildedUnit = function(unit, player, map)
 {
 };

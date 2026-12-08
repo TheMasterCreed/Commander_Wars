@@ -176,6 +176,11 @@ var BUILDING =
     },
     endOfTurn : null,
 
+    getDefaultRepairSteps : function(building, map)
+    {
+        return 2;
+    },
+
     startOfTurn : function(building, map)
     {
         var owner = building.getOwner();
@@ -237,7 +242,7 @@ var BUILDING =
              (constructionList.indexOf(unit.getUnitID()) >= 0));
     },
 
-    replenishUnit : function(building, map, health = 2, fuelAmount = 1, ammo1Amount = 1, ammo2Amount = 1, always = false)
+    replenishUnit : function(building, map, health = BUILDING.getDefaultRepairSteps(building, map), fuelAmount = 1, ammo1Amount = 1, ammo2Amount = 1, always = false)
     {
         // default impl replenishes our units
         // gets called at the start of a turn
@@ -456,3 +461,33 @@ var BUILDING =
         return BUILDING.hqIds.includes(building.getBuildingID());
     },
 };
+
+// A custom dawn handler can declare its own pure base repair quote.
+BUILDING.usesStandardRepair = (function(standardReplenish, standardRepair)
+{
+    return function()
+    {
+        return BUILDING.replenishUnit === standardReplenish && BUILDING.repairUnit === standardRepair &&
+            typeof UNIT !== 'undefined' && typeof UNIT.usesStandardRepair === 'function' && UNIT.usesStandardRepair();
+    };
+})(BUILDING.replenishUnit, BUILDING.repairUnit);
+
+BUILDING.quoteDawnBaseRepairSteps = (function(standardStartOfTurn, standardRepairSteps)
+{
+    return function(building, map)
+    {
+        const buildingScript = Global[building.getBuildingID()];
+        return buildingScript.startOfTurn === standardStartOfTurn && BUILDING.usesStandardRepair() &&
+            BUILDING.getDefaultRepairSteps === standardRepairSteps
+            ? standardRepairSteps(building, map) : null;
+    };
+})(BUILDING.startOfTurn, BUILDING.getDefaultRepairSteps);
+
+BUILDING.quoteOwnDawnFuelShare = (function(standardStartOfTurn)
+{
+    return function(building, map)
+    {
+        const script = Global[building.getBuildingID()];
+        return script.startOfTurn === standardStartOfTurn && BUILDING.usesStandardRepair() ? 1 : null;
+    };
+})(BUILDING.startOfTurn);

@@ -1,7 +1,7 @@
 ;var COUNTERPOINTAI =
 {
     // Reject persisted state from earlier strategy revisions.
-    STRATEGY_VERSION : 13,
+    STRATEGY_VERSION : 16,
     DOMAIN_GROUND : "ground",
     DOMAIN_AIR : "air",
     DOMAIN_NAVAL : "naval",
@@ -12,8 +12,10 @@
     PHASE_ORDINARY : "ordinary",
     ORDER_MODE_DAMAGE : "damage",
     ORDER_MODE_INVERSE : "inverse",
+    DEPLOYMENT_UNKNOWN : -1,
+    DEPLOYMENT_UNREACHABLE : -2,
     PLANNER_STATE_VARIABLE_ID : "COUNTERPOINT_STATE",
-    PLANNER_STATE_SCHEMA_VERSION : 1,
+    PLANNER_STATE_SCHEMA_VERSION : 4,
     // Rejection sampling changes every seeded sequence.
     RNG_ALGORITHM_VERSION : 2,
     // Fallbacks paired with the tunable of the same name by _tunable, so an install carrying an
@@ -32,10 +34,21 @@
     COUNTER_SAVE_MIN_DAY_DEFAULT : 3,
     COUNTER_GAP_RATIO_DEFAULT : 0.5,
     COUNTER_WORTH_RATIO_DEFAULT : 1.5,
+    COUNTER_UTILITY_WORTH_RATIO_DEFAULT : 1.25,
+    SAVE_DELAY_UTILITY_TAX_DEFAULT : 0.25,
     ADJACENCY_DAMAGE_NORM_DEFAULT : 100,
     COVERAGE_QUALITY_DAMAGE_DEFAULT : 55,
     INDIRECT_SATURATION_FREE_COUNT_DEFAULT : 2,
     INDIRECT_SATURATION_COST_WEIGHT_DEFAULT : 60,
+    SAME_TURN_DUPLICATE_FACTOR_DEFAULT : 0.55,
+    INDIRECT_ROLE_FREE_COUNT_DEFAULT : 2,
+    INDIRECT_ROLE_STACK_FACTOR_DEFAULT : 0.75,
+    DEPLOYMENT_TARGET_SAMPLE_DEFAULT : 3,
+    MAX_DEPLOYMENT_PATH_QUERIES_DEFAULT : 256,
+    MAX_DEPLOYMENT_PATH_NODES_DEFAULT : 65536,
+    DEPLOYMENT_TURN_WEIGHT_DEFAULT : 0.30,
+    DEPLOYMENT_FACTOR_FLOOR_DEFAULT : 0.35,
+    DEPLOYMENT_UNREACHABLE_FACTOR_DEFAULT : 0.05,
     HOLD_FOR_BETTER_RATIO_DEFAULT : 0.25,
     MAX_STRATEGIC_HOLDS_PER_TURN_DEFAULT : 3,
     PHANTOM_RETAL_WEIGHT_DEFAULT : 0.5,
@@ -87,6 +100,12 @@
         MAX_PLANNER_DRAW_COUNT : 1000000000,
         MAX_PLANNER_STATE_LENGTH : 8388608,
         MAX_CANDIDATE_COUNT : 65536,
+        MAX_COVERAGE_PROFILE_ENTRIES : 16,
+        MAX_DYNAMIC_BASELINE_COUNTS : 65536,
+        MAX_DYNAMIC_BASELINE_THREATS : 65536,
+        DEPLOYMENT_TARGET_SAMPLE : 16,
+        MAX_DEPLOYMENT_PATH_QUERIES : 1024,
+        MAX_DEPLOYMENT_PATH_NODES : 1048576,
         // Kept under the signed limit of the engine's bounded random API.
         MAX_RANDOM_WEIGHT_TOTAL : 1000000000
     },
@@ -758,6 +777,224 @@
         return coverage;
     },
 
+    _staticThreatRecords : function(context)
+    {
+        var byId = Object.create(null);
+        var enemies = context.enemyComposition || [];
+        for (var enemyIndex = 0; enemyIndex < enemies.length; ++enemyIndex)
+        {
+            var enemy = enemies[enemyIndex];
+            var enemyId = COUNTERPOINTAI._unitId(enemy);
+            var key = "#" + enemyId;
+            if (enemyId === "")
+            {
+                continue;
+            }
+            var hp = Math.max(0, COUNTERPOINTAI._readNumber(enemy, "hpSum", 0));
+            if (enemy.canCapture === true)
+            {
+                hp = COUNTERPOINTAI._softcapCapperHP(hp);
+            }
+            if (byId[key] === undefined)
+            {
+                byId[key] = {
+                    key : key,
+                    id : enemyId,
+                    need : 0,
+                    baseCoverage : 0,
+                    isAirThreat : false
+                };
+            }
+            byId[key].need += hp * COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE;
+            byId[key].baseCoverage = Math.max(
+                byId[key].baseCoverage,
+                COUNTERPOINTAI._contextNumber(
+                    context,
+                    "ownCoverage",
+                    COUNTERPOINTAI._unitKey(enemy),
+                    0
+                )
+            );
+            byId[key].isAirThreat = byId[key].isAirThreat ||
+                COUNTERPOINTAI._isAirThreat(enemy);
+        }
+        var phantoms = context.phantomThreats || [];
+        for (var phantomIndex = 0; phantomIndex < phantoms.length; ++phantomIndex)
+        {
+            var phantom = phantoms[phantomIndex];
+            var phantomId = COUNTERPOINTAI._unitId(phantom);
+            var phantomKey = "#" + phantomId;
+            if (phantomId === "")
+            {
+                continue;
+            }
+            if (byId[phantomKey] === undefined)
+            {
+                byId[phantomKey] = {
+                    key : phantomKey,
+                    id : phantomId,
+                    need : 0,
+                    baseCoverage : 0,
+                    isAirThreat : false
+                };
+            }
+            byId[phantomKey].need += COUNTERPOINTAI.PHANTOM_RETAL_HP *
+                COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE;
+            byId[phantomKey].baseCoverage = Math.max(
+                byId[phantomKey].baseCoverage,
+                COUNTERPOINTAI._contextNumber(
+                    context,
+                    "phantomCoverage",
+                    COUNTERPOINTAI._unitKey(phantom),
+                    0
+                )
+            );
+            byId[phantomKey].isAirThreat = byId[phantomKey].isAirThreat ||
+                COUNTERPOINTAI._isAirThreat(phantom);
+        }
+        var records = [];
+        for (var threatKey in byId)
+        {
+            records.push(byId[threatKey]);
+        }
+        records.sort(function(left, right)
+        {
+            return left.key < right.key ? -1 : left.key > right.key ? 1 : 0;
+        });
+        return records.slice(
+            0,
+            COUNTERPOINTAI._plannerLimit("MAX_DYNAMIC_BASELINE_THREATS", 1)
+        );
+    },
+
+    _staticThreatIndexes : function(records)
+    {
+        var indexes = Object.create(null);
+        for (var index = 0; index < records.length; ++index)
+        {
+            indexes[records[index].key] = index;
+        }
+        return indexes;
+    },
+
+    _compactOffenseProfile : function(evaluation, threatIndexes)
+    {
+        var realProfile = [];
+        var phantomProfile = [];
+        var threats = evaluation.threatProfile || [];
+        for (var index = 0; index < threats.length; ++index)
+        {
+            var threat = threats[index];
+            var threatIndex = threatIndexes[threat.key];
+            if (threatIndex === undefined || !(threat.staticContribution > 0))
+            {
+                continue;
+            }
+            var entry = {
+                threatIndex : threatIndex,
+                phantom : threat.phantom === true,
+                offensiveContribution : Math.min(
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                    threat.staticContribution
+                )
+            };
+            (entry.phantom ? phantomProfile : realProfile).push(entry);
+        }
+        var sortProfile = function(left, right)
+        {
+            if (left.offensiveContribution !== right.offensiveContribution)
+            {
+                return right.offensiveContribution -
+                    left.offensiveContribution;
+            }
+            if (left.threatIndex !== right.threatIndex)
+            {
+                return left.threatIndex - right.threatIndex;
+            }
+            return left.phantom === right.phantom ? 0 :
+                (left.phantom ? 1 : -1);
+        };
+        realProfile.sort(sortProfile);
+        phantomProfile.sort(sortProfile);
+        var limit = COUNTERPOINTAI._coverageProfileLimit();
+        return realProfile.slice(0, limit).concat(
+            phantomProfile.slice(0, limit)
+        );
+    },
+
+    _compactCoverageProfile : function(evaluation, threatIndexes)
+    {
+        var byIndex = Object.create(null);
+        var threats = evaluation.threatProfile || [];
+        for (var index = 0; index < threats.length; ++index)
+        {
+            var threat = threats[index];
+            var threatIndex = threatIndexes[threat.key];
+            if (threatIndex === undefined || !(threat.staticContribution > 0))
+            {
+                continue;
+            }
+            var key = "#" + threatIndex;
+            var previous = byIndex[key];
+            if (previous === undefined)
+            {
+                byIndex[key] = {
+                    threatIndex : threatIndex,
+                    coverageDelta : Math.min(
+                        COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                        threat.coverageDelta
+                    ),
+                    staticContribution : Math.min(
+                        COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                        threat.staticContribution
+                    )
+                };
+            }
+            else
+            {
+                previous.staticContribution = Math.min(
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                    previous.staticContribution + threat.staticContribution
+                );
+                previous.coverageDelta = Math.max(
+                    previous.coverageDelta,
+                    threat.coverageDelta
+                );
+            }
+        }
+        var compact = [];
+        for (var profileKey in byIndex)
+        {
+            compact.push(byIndex[profileKey]);
+        }
+        compact.sort(function(left, right)
+        {
+            if (left.staticContribution !== right.staticContribution)
+            {
+                return right.staticContribution -
+                    left.staticContribution;
+            }
+            return left.threatIndex - right.threatIndex;
+        });
+        compact = compact.slice(0, COUNTERPOINTAI._coverageProfileLimit());
+        var total = 0;
+        for (var totalIndex = 0; totalIndex < compact.length; ++totalIndex)
+        {
+            total += compact[totalIndex].staticContribution;
+        }
+        var profile = [];
+        for (var compactIndex = 0; compactIndex < compact.length; ++compactIndex)
+        {
+            profile.push({
+                threatIndex : compact[compactIndex].threatIndex,
+                coverageDelta : compact[compactIndex].coverageDelta,
+                staticWeight : total > 0 ?
+                    compact[compactIndex].staticContribution / total : 0
+            });
+        }
+        return profile;
+    },
+
     // Share one coverage curve between real and phantom threats.
     _coverageGapFactor : function(coverage, threatNeed, candidateValue)
     {
@@ -1043,11 +1280,6 @@
         return COUNTERPOINTAI._readUnitNumber(context[mapName], unitId, fallback);
     },
 
-    _ownCount : function(context, unitId)
-    {
-        return Math.max(0, COUNTERPOINTAI._contextNumber(context, "ownCounts", unitId, 0));
-    },
-
     _navalOffenseFactor : function(candidate, candidateId, targetDomain, scoreContext,
                                     indirectChannel)
     {
@@ -1076,7 +1308,7 @@
         return 1;
     },
 
-    _indirectChannelFactor : function(candidateId, ownCount, scoreContext)
+    _staticIndirectChannelFactor : function(candidateId, scoreContext)
     {
         var rangeDelta = COUNTERPOINTAI._contextNumber(
             scoreContext,
@@ -1090,10 +1322,6 @@
         }
         var factor = rangeDelta < 1 ? COUNTERPOINTAI.INDIRECT_TAX :
             COUNTERPOINTAI.INDIRECT_SPECIALIST_BONUS;
-        if (rangeDelta < 1 && ownCount >= 1)
-        {
-            factor *= Math.pow(COUNTERPOINTAI.INDIRECT_STACK_PENALTY, ownCount);
-        }
         return COUNTERPOINTAI._safeFactor(factor);
     },
 
@@ -1164,7 +1392,7 @@
     },
 
     _hybridChannelOffense : function(candidate, candidateId, enemy, damage, indirectChannel,
-                                      valueRatio, ownCount, scoreContext)
+                                      valueRatio, scoreContext)
     {
         if (damage <= 0)
         {
@@ -1249,18 +1477,34 @@
         return moves.length % 2 === 0 ? (moves[mid - 1] + moves[mid]) / 2 : moves[mid];
     },
 
-    _scoreUnitAgainstEnemies : function(candidate, enemyComposition, context)
+    _combatScoreFromComponents : function(offenseScore, defenseScore,
+                                           rawDefenseScore)
+    {
+        var discountedScore = offenseScore - defenseScore;
+        return discountedScore > 0 ?
+            discountedScore : offenseScore - rawDefenseScore;
+    },
+
+    _evaluateStaticCombat : function(candidate, enemyComposition, staticContext)
     {
         var enemies = enemyComposition || [];
         var enemyLength = COUNTERPOINTAI._collectionLength(enemies);
-        var scoreContext = context || {};
+        var scoreContext = staticContext || {};
         var phantomLength = COUNTERPOINTAI._collectionLength(
             scoreContext.phantomThreats
         );
         if (candidate === null || candidate === undefined ||
             (enemyLength === 0 && phantomLength === 0))
         {
-            return 0;
+            return {
+                baseCombatScore : 0,
+                staticDefenseScore : 0,
+                staticRawDefenseScore : 0,
+                staticCombatFactor : 1,
+                threatProfile : [],
+                airCoverageDelta : 0,
+                airNeed : 0
+            };
         }
         var candidateId = COUNTERPOINTAI._unitId(candidate);
         var candidateValue = COUNTERPOINTAI._strategicValue(candidate);
@@ -1270,17 +1514,10 @@
         var isHybrid = hasDirectChannel && hasIndirectChannel;
         var isIndirect = hasIndirectChannel && !hasDirectChannel;
         var isTank = COUNTERPOINTAI._isTankClass(candidate);
-        var ownCount = COUNTERPOINTAI._ownCount(scoreContext, candidateId);
 
-        // A transporter that cannot take a ground unit is no ferry, whatever its cargo bay says, so
-        // it falls through and is scored on its guns like any other warship.
         if (scoreContext.islandMode === true && candidate.isTransporter === true &&
             COUNTERPOINTAI._readFlag(scoreContext.groundCarriers, candidateId))
         {
-            // Scored from a fixed reference rather than the hull's own price. A cost proportional
-            // score cancels against the division by cost in _netDamageWeights, leaving every hull
-            // with identical efficiency and the pick decided by the cost term alone, which rises.
-            // That preferred a transport purely for being expensive.
             var transportScore = COUNTERPOINTAI.COST_SCALE *
                 COUNTERPOINTAI.TRANSPORT_BASE_SCORE_FACTOR;
             if (candidate.domain === COUNTERPOINTAI.DOMAIN_NAVAL ||
@@ -1291,23 +1528,15 @@
                     COUNTERPOINTAI.ISLAND_NAVAL_TRANSPORT_BONUS
                 );
             }
-            var ferryStats = scoreContext.tankFerryStats || {};
-            if (COUNTERPOINTAI._isTankCapableTransport(candidate) &&
-                COUNTERPOINTAI._readNumber(ferryStats, "tanks", 0) >
-                COUNTERPOINTAI._readNumber(ferryStats, "capacity", 0))
-            {
-                transportScore *= COUNTERPOINTAI._safeFactor(
-                    COUNTERPOINTAI.ISLAND_TANK_FERRY_DEMAND_BOOST
-                );
-            }
-            if (ownCount >= 1)
-            {
-                transportScore *= Math.pow(
-                    COUNTERPOINTAI._safeFactor(COUNTERPOINTAI.ISLAND_TRANSPORT_DIVERSITY),
-                    ownCount
-                );
-            }
-            return transportScore;
+            return {
+                baseCombatScore : COUNTERPOINTAI._finiteNumber(transportScore, 0),
+                staticDefenseScore : 0,
+                staticRawDefenseScore : 0,
+                staticCombatFactor : 1,
+                threatProfile : [],
+                airCoverageDelta : 0,
+                airNeed : 0
+            };
         }
 
         // Weak attackers must not dilute hard-counter retaliation.
@@ -1341,13 +1570,11 @@
         var offenseContributions = [];
         var defenseContributions = [];
         var rawDefenseContributions = [];
-        var threatProfile = scoreContext.threatProfile ||
+        var staticThreats = [];
+        var enemyRoles = scoreContext.threatProfile ||
             COUNTERPOINTAI._analyzeEnemyComp(enemies);
         var airNeedTotal = 0;
-        var airCovTotal = Math.max(
-            0,
-            COUNTERPOINTAI._readNumber(scoreContext, "ownAirCoverage", 0)
-        );
+        var bestAirDamage = 0;
 
         for (var enemyIndex = 0; enemyIndex < enemyLength; ++enemyIndex)
         {
@@ -1400,7 +1627,6 @@
                     COUNTERPOINTAI._directDamageAgainst(candidate, enemyId),
                     false,
                     valueRatio,
-                    ownCount,
                     scoreContext
                 );
                 hybridIndirectOffense = COUNTERPOINTAI._hybridChannelOffense(
@@ -1410,7 +1636,6 @@
                     COUNTERPOINTAI._indirectDamageAgainst(candidate, enemyId),
                     true,
                     valueRatio,
-                    ownCount,
                     scoreContext
                 );
                 offense = Math.max(hybridDirectOffense, hybridIndirectOffense);
@@ -1436,35 +1661,28 @@
             if (enemy.domain === COUNTERPOINTAI.DOMAIN_AIR)
             {
                 roleFactor += roleCoefficient *
-                    COUNTERPOINTAI._readNumber(threatProfile, "airShare", 0);
+                    COUNTERPOINTAI._readNumber(enemyRoles, "airShare", 0);
             }
             if (enemy.domain === COUNTERPOINTAI.DOMAIN_NAVAL)
             {
                 roleFactor += roleCoefficient *
-                    COUNTERPOINTAI._readNumber(threatProfile, "navalShare", 0);
+                    COUNTERPOINTAI._readNumber(enemyRoles, "navalShare", 0);
             }
             var enemyIsIndirect = COUNTERPOINTAI._isPureIndirect(enemy);
             if (enemyIsIndirect)
             {
                 roleFactor += COUNTERPOINTAI.INDIRECT_ROLE_SHARE_FACTOR *
-                    COUNTERPOINTAI._readNumber(threatProfile, "indirectShare", 0);
+                    COUNTERPOINTAI._readNumber(enemyRoles, "indirectShare", 0);
             }
 
-            var coverage = COUNTERPOINTAI._contextNumber(
-                scoreContext,
-                "ownCoverage",
-                enemyKey,
-                0
-            );
             var threatNeed = enemyHp * COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE;
-            var gapFactor = COUNTERPOINTAI._coverageGapFactor(
-                coverage,
-                threatNeed,
-                candidateValue
-            );
             if (COUNTERPOINTAI._isAirThreat(enemy))
             {
                 airNeedTotal += threatNeed;
+                bestAirDamage = Math.max(
+                    bestAirDamage,
+                    COUNTERPOINTAI._damageAgainst(candidate, enemyId)
+                );
             }
 
             var offenseContribution = 0;
@@ -1472,15 +1690,14 @@
             var rawDefenseContribution = 0;
             if (isHybrid)
             {
-                var indirectChannelFactor = COUNTERPOINTAI._indirectChannelFactor(
+                var indirectChannelFactor = COUNTERPOINTAI._staticIndirectChannelFactor(
                     candidateId,
-                    ownCount,
                     scoreContext
                 );
                 var hybridChoice = COUNTERPOINTAI._hybridMatchupChoice(
                     hybridDirectOffense,
                     hybridIndirectOffense,
-                    enemyHp * threatFactor * roleFactor * gapFactor,
+                    enemyHp * threatFactor * roleFactor,
                     baseDefense,
                     indirectChannelFactor
                 );
@@ -1491,9 +1708,24 @@
             else if (offense > 0)
             {
                 offenseContribution = enemyHp * offense * threatFactor *
-                    offenseCounterFactor * roleFactor * gapFactor * mobilityFactor;
+                    offenseCounterFactor * roleFactor * mobilityFactor;
             }
             offenseContributions.push(offenseContribution);
+            if (offenseContribution > 0)
+            {
+                staticThreats.push({
+                    key : "#" + enemyId,
+                    id : enemyId,
+                    coverageKey : enemyKey,
+                    need : threatNeed,
+                    coverageDelta : COUNTERPOINTAI._coverageDamage(
+                        COUNTERPOINTAI._damageAgainst(candidate, enemyId),
+                        COUNTERPOINTAI._tunable("COVERAGE_QUALITY_DAMAGE")
+                    ),
+                    staticContribution : offenseContribution,
+                    phantom : false
+                });
+            }
 
             if (!isHybrid && baseDefense > 0)
             {
@@ -1527,17 +1759,6 @@
                 {
                     phantomThreat *= COUNTERPOINTAI.CAP_THREAT_MULTIPLIER;
                 }
-                // Credit only phantom threats not already covered by the roster.
-                var phantomGapFactor = COUNTERPOINTAI._coverageGapFactor(
-                    COUNTERPOINTAI._contextNumber(
-                        scoreContext,
-                        "phantomCoverage",
-                        COUNTERPOINTAI._unitKey(phantom),
-                        0
-                    ),
-                    COUNTERPOINTAI.PHANTOM_RETAL_HP * COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE,
-                    candidateValue
-                );
                 var phantomDefense = COUNTERPOINTAI._enemyChannelDefense(
                     phantom,
                     candidateId,
@@ -1576,7 +1797,6 @@
                             phantomDirectOffense,
                             false,
                             candidateValue / phantomValue,
-                            ownCount,
                             scoreContext
                         );
                         var phantomIndirectValue = COUNTERPOINTAI._hybridChannelOffense(
@@ -1586,7 +1806,6 @@
                             phantomIndirectOffense,
                             true,
                             candidateValue / phantomValue,
-                            ownCount,
                             scoreContext
                         );
                         phantomChoice = COUNTERPOINTAI._hybridMatchupChoice(
@@ -1601,9 +1820,8 @@
                                 1,
                                 isTank
                             ),
-                            COUNTERPOINTAI._indirectChannelFactor(
+                            COUNTERPOINTAI._staticIndirectChannelFactor(
                                 candidateId,
-                                ownCount,
                                 scoreContext
                             )
                         );
@@ -1632,6 +1850,7 @@
                             );
                     }
                 }
+                var phantomContribution;
                 if (isHybrid)
                 {
                     phantomWorst = Math.max(phantomWorst, phantomChoice.rawDefense);
@@ -1639,10 +1858,7 @@
                         phantomDiscountedWorst,
                         phantomChoice.defense
                     );
-                    phantomBest = Math.max(
-                        phantomBest,
-                        phantomOffenseValue * phantomGapFactor
-                    );
+                    phantomContribution = phantomOffenseValue;
                 }
                 else
                 {
@@ -1652,11 +1868,31 @@
                         phantomDefense * (isIndirect ?
                             COUNTERPOINTAI.INDIRECT_DEFENSE_FACTOR : 1)
                     );
-                    phantomBest = Math.max(
-                        phantomBest,
-                        COUNTERPOINTAI.PHANTOM_RETAL_HP * phantomThreat *
-                            phantomOffenseValue * phantomGapFactor
-                    );
+                    phantomContribution = COUNTERPOINTAI.PHANTOM_RETAL_HP *
+                        phantomThreat * phantomOffenseValue;
+                }
+                phantomBest = Math.max(phantomBest, phantomContribution);
+                if (phantomContribution > 0)
+                {
+                    staticThreats.push({
+                        key : "#" + COUNTERPOINTAI._unitId(phantom),
+                        id : COUNTERPOINTAI._unitId(phantom),
+                        coverageKey : COUNTERPOINTAI._unitKey(phantom),
+                        need : COUNTERPOINTAI.PHANTOM_RETAL_HP *
+                            COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE,
+                        coverageDelta : COUNTERPOINTAI._coverageDamage(
+                            COUNTERPOINTAI._phantomDamageTaken(
+                                phantom,
+                                candidate,
+                                "damageTakenById",
+                                false
+                            ),
+                            COUNTERPOINTAI._tunable("COVERAGE_QUALITY_DAMAGE")
+                        ),
+                        staticContribution : phantomContribution *
+                            phantomOffenseWeight,
+                        phantom : true
+                    });
                 }
             }
             if (phantomWeight > 0 && phantomWorst > 0)
@@ -1683,8 +1919,12 @@
             rawDefenseContributions,
             COUNTERPOINTAI.TOP_N_WEIGHTS
         );
-        var discountedScore = offenseScore - defenseScore;
-        var score = discountedScore > 0 ? discountedScore : offenseScore - rawDefenseScore;
+        var score = COUNTERPOINTAI._combatScoreFromComponents(
+            offenseScore,
+            defenseScore,
+            rawDefenseScore
+        );
+        var staticCombatFactor = 1;
         var indirectRangeDelta = COUNTERPOINTAI._contextNumber(
             scoreContext,
             "indirectRangeDeltas",
@@ -1693,65 +1933,36 @@
         );
         if (isIndirect && indirectRangeDelta < 1)
         {
-            score = COUNTERPOINTAI._flipFactor(score, COUNTERPOINTAI.INDIRECT_TAX);
+            staticCombatFactor *= COUNTERPOINTAI._safeFactor(
+                COUNTERPOINTAI.INDIRECT_TAX
+            );
         }
         else if (isIndirect)
         {
-            score = COUNTERPOINTAI._flipFactor(
-                score,
+            staticCombatFactor *= COUNTERPOINTAI._safeFactor(
                 COUNTERPOINTAI.INDIRECT_SPECIALIST_BONUS
             );
         }
         if (isTank)
         {
-            score = COUNTERPOINTAI._flipFactor(score, COUNTERPOINTAI.TANK_BONUS);
-        }
-        // Apply absolute reach once here; per-enemy mobility already handles being outrun.
-        var mobilityMovement = candidate.domain === COUNTERPOINTAI.DOMAIN_AIR ?
-            candidateMovement * COUNTERPOINTAI._tunable("MOBILITY_AIR_REACH_BONUS") :
-            candidateMovement;
-        score = COUNTERPOINTAI._flipFactor(
-            score,
-            COUNTERPOINTAI._intrinsicMobilityFactor(
-                mobilityMovement,
-                COUNTERPOINTAI._readNumber(scoreContext, "mobilityReference", 0)
-            )
-        );
-        // Demote AA when no fielded or buildable attack-air exists.
-        if (COUNTERPOINTAI._isAASpecialist(candidate) &&
-            COUNTERPOINTAI._readNumber(threatProfile, "attackAirShare", 0) <= 0 &&
-            scoreContext.phantomAirPresent !== true)
-        {
-            score = COUNTERPOINTAI._flipFactor(
-                score,
-                COUNTERPOINTAI._tunable("AA_NO_AIR_DISCOUNT")
+            staticCombatFactor *= COUNTERPOINTAI._safeFactor(
+                COUNTERPOINTAI.TANK_BONUS
             );
         }
-        if (COUNTERPOINTAI._isAASpecialist(candidate) && airNeedTotal > 0)
+        if (COUNTERPOINTAI._isAASpecialist(candidate) &&
+            COUNTERPOINTAI._readNumber(enemyRoles, "attackAirShare", 0) <= 0 &&
+            scoreContext.phantomAirPresent !== true)
         {
-            var airShortfall = COUNTERPOINTAI._clamp(1 - airCovTotal / airNeedTotal, 0, 1);
-            if (airShortfall > 0)
-            {
-                var airShare = Math.max(
-                    COUNTERPOINTAI.AA_SHARE_FLOOR,
-                    COUNTERPOINTAI._readNumber(threatProfile, "attackAirShare", 0)
-                );
-                score = COUNTERPOINTAI._flipFactor(
-                    score,
-                    Math.min(
-                        COUNTERPOINTAI._tunable("AA_COVERAGE_BOOST_MAX"),
-                        1 + COUNTERPOINTAI._tunable("AA_COVERAGE_URGENCY") * airShortfall / airShare
-                    )
-                );
-            }
+            staticCombatFactor *= COUNTERPOINTAI._safeFactor(
+                COUNTERPOINTAI._tunable("AA_NO_AIR_DISCOUNT")
+            );
         }
         if (scoreContext.islandMode === true)
         {
             if (candidate.domain === COUNTERPOINTAI.DOMAIN_GROUND &&
                 candidate.canCapture !== true && candidate.isTransporter !== true)
             {
-                score = COUNTERPOINTAI._flipFactor(
-                    score,
+                staticCombatFactor *= COUNTERPOINTAI._safeFactor(
                     isTank ? COUNTERPOINTAI.ISLAND_GROUND_TANK_PENALTY :
                         COUNTERPOINTAI.ISLAND_GROUND_SUPPORT_PENALTY
                 );
@@ -1759,38 +1970,36 @@
             else if (candidate.domain === COUNTERPOINTAI.DOMAIN_NAVAL &&
                      candidate.isTransporter !== true)
             {
-                score = COUNTERPOINTAI._flipFactor(score, COUNTERPOINTAI.ISLAND_NAVAL_BONUS);
+                staticCombatFactor *= COUNTERPOINTAI._safeFactor(
+                    COUNTERPOINTAI.ISLAND_NAVAL_BONUS
+                );
             }
             else if (candidate.domain === COUNTERPOINTAI.DOMAIN_AIR &&
                      candidate.isTransporter !== true)
             {
-                score = COUNTERPOINTAI._flipFactor(score, COUNTERPOINTAI.ISLAND_AIR_BONUS);
+                staticCombatFactor *= COUNTERPOINTAI._safeFactor(
+                    COUNTERPOINTAI.ISLAND_AIR_BONUS
+                );
             }
         }
-        if (ownCount >= 1)
-        {
-            score = COUNTERPOINTAI._flipFactor(
-                score,
-                Math.pow(COUNTERPOINTAI.UNIT_DIVERSITY_FACTOR, ownCount)
-            );
-        }
-        if (isIndirect && indirectRangeDelta < 1 && ownCount >= 1)
-        {
-            score = COUNTERPOINTAI._flipFactor(
-                score,
-                Math.pow(COUNTERPOINTAI.INDIRECT_STACK_PENALTY, ownCount)
-            );
-            // Deduct saturation so indirect scores can fall below negative alternatives.
-            var surplusCopies = ownCount -
-                COUNTERPOINTAI._tunable("INDIRECT_SATURATION_FREE_COUNT");
-            if (surplusCopies > 0)
-            {
-                score -= COUNTERPOINTAI._tunable("INDIRECT_SATURATION_COST_WEIGHT") *
-                    surplusCopies *
-                    Math.max(1, candidateValue / COUNTERPOINTAI.COST_SCALE);
-            }
-        }
-        return COUNTERPOINTAI._finiteNumber(score, 0);
+        score = COUNTERPOINTAI._flipFactor(score, staticCombatFactor);
+        return {
+            baseCombatScore : COUNTERPOINTAI._finiteNumber(score, 0),
+            staticDefenseScore : COUNTERPOINTAI._finiteNumber(defenseScore, 0),
+            staticRawDefenseScore :
+                COUNTERPOINTAI._finiteNumber(rawDefenseScore, 0),
+            staticCombatFactor :
+                COUNTERPOINTAI._safeFactor(staticCombatFactor),
+            threatProfile : staticThreats,
+            airCoverageDelta : Math.min(
+                COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE,
+                COUNTERPOINTAI._coverageDamage(
+                    bestAirDamage,
+                    COUNTERPOINTAI._tunable("COVERAGE_QUALITY_DAMAGE")
+                )
+            ),
+            airNeed : airNeedTotal
+        };
     },
 
     _normalizeWeights : function(rawWeights)
@@ -2003,11 +2212,16 @@
         var scores = [];
         for (var scoreIndex = 0; scoreIndex < length; ++scoreIndex)
         {
-            scores.push(COUNTERPOINTAI._scoreUnitAgainstEnemies(
-                COUNTERPOINTAI._collectionAt(candidates, scoreIndex),
-                enemies,
-                scoreContext
-            ));
+            var candidate = COUNTERPOINTAI._collectionAt(candidates, scoreIndex);
+            var utility = COUNTERPOINTAI._finiteNumber(
+                candidate.purchaseUtility,
+                NaN
+            );
+            if (!isFinite(utility))
+            {
+                utility = 0;
+            }
+            scores.push(utility);
         }
 
         var ranks = [];
@@ -2048,17 +2262,8 @@
             var rawWeight = 1;
             if (scores[weightIndex] > 0)
             {
-                var valueUnits = Math.max(
-                    1,
-                    COUNTERPOINTAI._strategicValue(
-                        COUNTERPOINTAI._collectionAt(candidates, weightIndex)
-                    ) / COUNTERPOINTAI.COST_SCALE
-                );
-                var efficiency = scores[weightIndex] / valueUnits;
-                rawWeight = Math.max(1, Math.floor(
-                    Math.pow(efficiency, COUNTERPOINTAI.SCORE_EFFICIENCY_EXPONENT) *
-                    Math.pow(valueUnits, COUNTERPOINTAI.SCORE_VALUE_EXPONENT)
-                )) * rankCeiling;
+                rawWeight = Math.max(1, Math.floor(scores[weightIndex])) *
+                    rankCeiling;
             }
             else
             {
@@ -2142,6 +2347,102 @@
             Math.floor(value) === value && value >= minimum && value <= maximum;
     },
 
+    _validPlannerNumber : function(value, minimum, maximum)
+    {
+        return typeof value === "number" && isFinite(value) &&
+            value >= minimum && value <= maximum;
+    },
+
+    _coverageProfileLimit : function()
+    {
+        return COUNTERPOINTAI._plannerLimit(
+            "MAX_COVERAGE_PROFILE_ENTRIES",
+            1
+        );
+    },
+
+    _validOffenseProfile : function(profile, threatCount)
+    {
+        var limit = COUNTERPOINTAI._coverageProfileLimit();
+        if (!Array.isArray(profile) ||
+            profile.length > limit * 2 ||
+            (profile.length > 0 && threatCount <= 0))
+        {
+            return false;
+        }
+        var realCount = 0;
+        var phantomCount = 0;
+        for (var index = 0; index < profile.length; ++index)
+        {
+            var entry = profile[index];
+            if (entry === null || typeof entry !== "object" ||
+                !COUNTERPOINTAI._validPlannerInteger(
+                    entry.threatIndex,
+                    0,
+                    Math.max(0, threatCount - 1)
+                ) ||
+                typeof entry.phantom !== "boolean" ||
+                !COUNTERPOINTAI._validPlannerNumber(
+                    entry.offensiveContribution,
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ))
+            {
+                return false;
+            }
+            if (entry.phantom)
+            {
+                phantomCount += 1;
+            }
+            else
+            {
+                realCount += 1;
+            }
+            if (realCount > limit || phantomCount > limit)
+            {
+                return false;
+            }
+        }
+        return true;
+    },
+
+    _validCoverageProfile : function(profile, threatCount)
+    {
+        if (!Array.isArray(profile) ||
+            profile.length > COUNTERPOINTAI._coverageProfileLimit() ||
+            (profile.length > 0 && threatCount <= 0))
+        {
+            return false;
+        }
+        var indexes = Object.create(null);
+        for (var index = 0; index < profile.length; ++index)
+        {
+            var entry = profile[index];
+            if (entry === null || typeof entry !== "object" ||
+                !COUNTERPOINTAI._validPlannerInteger(
+                    entry.threatIndex,
+                    0,
+                    Math.max(0, threatCount - 1)
+                ) ||
+                !COUNTERPOINTAI._validPlannerNumber(
+                    entry.coverageDelta,
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ) ||
+                !COUNTERPOINTAI._validPlannerNumber(
+                    entry.staticWeight,
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ) ||
+                indexes["#" + entry.threatIndex] === true)
+            {
+                return false;
+            }
+            indexes["#" + entry.threatIndex] = true;
+        }
+        return true;
+    },
+
     _validPlannerJitter : function(value)
     {
         return value === null || COUNTERPOINTAI._validPlannerInteger(
@@ -2171,7 +2472,7 @@
         return true;
     },
 
-    _validPlannerCandidate : function(candidate, candidateCount)
+    _validPlannerCandidate : function(candidate, candidateCount, threatCount)
     {
         if (candidate === null || typeof candidate !== "object" ||
             typeof candidate.id !== "string" || candidate.id.length === 0 ||
@@ -2195,14 +2496,74 @@
             typeof candidate.domain !== "string" ||
             typeof candidate.canCapture !== "boolean" ||
             typeof candidate.isTransporter !== "boolean" ||
-            typeof candidate.isAA !== "boolean" ||
+            typeof candidate.isAASpecialist !== "boolean" ||
+            typeof candidate.countsTowardAATarget !== "boolean" ||
+            typeof candidate.legalIgnoringFunds !== "boolean" ||
             typeof candidate.isIndirect !== "boolean" ||
-            (candidate.orderScore !== undefined &&
-             !COUNTERPOINTAI._validPlannerInteger(
-                 candidate.orderScore,
-                 -COUNTERPOINTAI.PLANNER_VALUE_MAX,
-                 COUNTERPOINTAI.PLANNER_VALUE_MAX
-             )))
+            typeof candidate.canTransportTank !== "boolean" ||
+            typeof candidate.isGroundFerry !== "boolean" ||
+            !COUNTERPOINTAI._validPlannerInteger(
+                candidate.ferryCapacity,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            typeof candidate.indirectStacked !== "boolean" ||
+            typeof candidate.turnOnePriority !== "boolean" ||
+            typeof candidate.urgentFerry !== "boolean" ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.intrinsicMobilityFactor,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.baseCombatScore,
+                -COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.staticDefenseScore,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.staticRawDefenseScore,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.staticCombatFactor,
+                COUNTERPOINTAI.FACTOR_MIN,
+                COUNTERPOINTAI.FACTOR_MAX
+            ) ||
+            !COUNTERPOINTAI._validOffenseProfile(
+                candidate.offenseProfile,
+                threatCount
+            ) ||
+            !COUNTERPOINTAI._validCoverageProfile(
+                candidate.coverageProfile,
+                threatCount
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.airCoverageDelta,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.deploymentTurns,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            typeof candidate.deploymentKnown !== "boolean" ||
+            typeof candidate.deploymentUnreachable !== "boolean" ||
+            (candidate.deploymentUnreachable && !candidate.deploymentKnown) ||
+            (candidate.deploymentKnown &&
+             !candidate.deploymentUnreachable &&
+             candidate.deploymentTurns < 1) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                candidate.purchaseUtility,
+                -COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ))
         {
             return false;
         }
@@ -2210,7 +2571,7 @@
             COUNTERPOINTAI._isKnownDomain(candidate.domain);
     },
 
-    _validPlannerPlan : function(plan)
+    _validPlannerPlan : function(plan, threatCount)
     {
         var candidateLimit = COUNTERPOINTAI._plannerLimit("MAX_PLAN_CANDIDATES", 1);
         if (plan === null || typeof plan !== "object" ||
@@ -2240,6 +2601,11 @@
                 0,
                 COUNTERPOINTAI.PLANNER_VALUE_MAX
             ) ||
+            !COUNTERPOINTAI._validPlannerInteger(
+                plan.valueReach,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
             typeof plan.freeOnly !== "boolean" ||
             typeof plan.hasPaid !== "boolean" ||
             typeof plan.hasFree !== "boolean" ||
@@ -2250,6 +2616,7 @@
             typeof plan.allowCapperBorrow !== "boolean" ||
             typeof plan.forcedBuild !== "boolean" ||
             typeof plan.randomSurplusFunded !== "boolean" ||
+            typeof plan.executed !== "boolean" ||
             typeof plan.complete !== "boolean" ||
             !Array.isArray(plan.candidates) ||
             plan.candidates.length === 0 || plan.candidates.length > candidateLimit ||
@@ -2262,13 +2629,19 @@
         {
             return false;
         }
+        if (plan.executed &&
+            (!plan.complete || plan.selected < 0 || plan.skipped))
+        {
+            return false;
+        }
         for (var candidateIndex = 0;
              candidateIndex < plan.candidates.length;
              ++candidateIndex)
         {
             if (!COUNTERPOINTAI._validPlannerCandidate(
                     plan.candidates[candidateIndex],
-                    plan.candidates.length
+                    plan.candidates.length,
+                    threatCount
                 ))
             {
                 return false;
@@ -2332,6 +2705,119 @@
             );
     },
 
+    _validRoleCounts : function(roles)
+    {
+        if (roles === null || typeof roles !== "object")
+        {
+            return false;
+        }
+        var names = ["indirect"];
+        for (var index = 0; index < names.length; ++index)
+        {
+            if (!COUNTERPOINTAI._validPlannerInteger(
+                    roles[names[index]],
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ))
+            {
+                return false;
+            }
+        }
+        return true;
+    },
+
+    _validDynamicBaseline : function(baseline)
+    {
+        if (baseline === null || typeof baseline !== "object" ||
+            !Array.isArray(baseline.fieldedCounts) ||
+            baseline.fieldedCounts.length >
+                COUNTERPOINTAI._plannerLimit("MAX_DYNAMIC_BASELINE_COUNTS", 1) ||
+            !Array.isArray(baseline.threats) ||
+            baseline.threats.length >
+                COUNTERPOINTAI._plannerLimit("MAX_DYNAMIC_BASELINE_THREATS", 1) ||
+            !COUNTERPOINTAI._validRoleCounts(baseline.fieldedRoles) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                baseline.baseAirCoverage,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                baseline.airNeed,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerNumber(
+                baseline.attackAirShare,
+                0,
+                1
+            ) ||
+            !COUNTERPOINTAI._validPlannerInteger(
+                baseline.tankFerryTanks,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ) ||
+            !COUNTERPOINTAI._validPlannerInteger(
+                baseline.tankFerryCapacity,
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ))
+        {
+            return false;
+        }
+        var unitIds = Object.create(null);
+        for (var countIndex = 0;
+             countIndex < baseline.fieldedCounts.length;
+             ++countIndex)
+        {
+            var countRecord = baseline.fieldedCounts[countIndex];
+            if (countRecord === null || typeof countRecord !== "object" ||
+                typeof countRecord.id !== "string" || countRecord.id.length === 0 ||
+                countRecord.id.length > COUNTERPOINTAI.PLANNER_ID_LENGTH_HARD_LIMIT ||
+                !COUNTERPOINTAI._validPlannerInteger(
+                    countRecord.count,
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ) ||
+                unitIds["#" + countRecord.id] === true)
+            {
+                return false;
+            }
+            unitIds["#" + countRecord.id] = true;
+        }
+        var threatKeys = Object.create(null);
+        var threatIds = Object.create(null);
+        for (var threatIndex = 0;
+             threatIndex < baseline.threats.length;
+             ++threatIndex)
+        {
+            var threat = baseline.threats[threatIndex];
+            if (threat === null || typeof threat !== "object" ||
+                typeof threat.key !== "string" || threat.key.length === 0 ||
+                threat.key.length > COUNTERPOINTAI.PLANNER_KEY_LENGTH_HARD_LIMIT ||
+                typeof threat.id !== "string" || threat.id.length === 0 ||
+                threat.id.length > COUNTERPOINTAI.PLANNER_ID_LENGTH_HARD_LIMIT ||
+                !COUNTERPOINTAI._validPlannerNumber(
+                    threat.need,
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ) ||
+                !COUNTERPOINTAI._validPlannerNumber(
+                    threat.baseCoverage,
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ) ||
+                typeof threat.isAirThreat !== "boolean" ||
+                threatKeys[threat.key] === true ||
+                threatIds["#" + threat.id] === true)
+            {
+                return false;
+            }
+            threatKeys[threat.key] = true;
+            threatIds["#" + threat.id] = true;
+        }
+        return true;
+    },
+
     _validPlannerState : function(state)
     {
         if (state === null || state === undefined ||
@@ -2344,6 +2830,7 @@
             typeof state.ordinaryPrepared !== "boolean" ||
             !COUNTERPOINTAI._validPlannerJitter(state.specialRandomFundingJitter) ||
             !COUNTERPOINTAI._validPlannerJitter(state.ordinaryRandomFundingJitter) ||
+            !COUNTERPOINTAI._validDynamicBaseline(state.dynamicBaseline) ||
             !COUNTERPOINTAI._validTurnTargets(state.turnTargets))
         {
             return false;
@@ -2391,7 +2878,11 @@
         for (var planIndex = 0; planIndex < state.plans.length; ++planIndex)
         {
             var plan = state.plans[planIndex];
-            if (!COUNTERPOINTAI._validPlannerPlan(plan) || keys[plan.key] === true)
+            if (!COUNTERPOINTAI._validPlannerPlan(
+                    plan,
+                    state.dynamicBaseline.threats.length
+                ) ||
+                keys[plan.key] === true)
             {
                 return false;
             }
@@ -2574,7 +3065,7 @@
     {
         return COUNTERPOINTAI._plannerStateFitsAfter(state, planIndex, function(plans)
             {
-                COUNTERPOINTAI._completePlan(plans, planIndex, spent);
+                COUNTERPOINTAI._recordSuccessfulBuild(plans, planIndex, spent);
             }) &&
             COUNTERPOINTAI._plannerStateFitsAfter(state, planIndex, function(plans)
             {
@@ -2614,6 +3105,7 @@
             ordinaryPrepared : false,
             specialRandomFundingJitter : null,
             ordinaryRandomFundingJitter : null,
+            dynamicBaseline : null,
             turnTargets : { aaPerTurn : -1, indirectRemaining : -1 },
             plans : []
         };
@@ -2741,6 +3233,11 @@
         var costs = data.getTransactionCosts();
         var values = data.getStrategicValues();
         var enabled = data.getEnabledList();
+        var legalIgnoringFunds = null;
+        if (typeof data.getLegalIgnoringFundsList === "function")
+        {
+            legalIgnoringFunds = data.getLegalIgnoringFundsList();
+        }
         var length = Math.min(
             COUNTERPOINTAI._collectionLength(ids),
             COUNTERPOINTAI._collectionLength(costs),
@@ -2760,6 +3257,8 @@
                 COUNTERPOINTAI._collectionAt(costs, index),
                 -1
             ));
+            var isEnabled =
+                COUNTERPOINTAI._collectionAt(enabled, index) === true;
             candidates.push({
                 id : id,
                 ordinal : ordinal,
@@ -2768,12 +3267,38 @@
                     COUNTERPOINTAI._collectionAt(values, index),
                     1
                 ))),
-                enabled : COUNTERPOINTAI._collectionAt(enabled, index) === true,
+                enabled : isEnabled,
+                // Legacy action data has no independent legality signal.
+                legalIgnoringFunds : legalIgnoringFunds === null ?
+                    isEnabled :
+                    COUNTERPOINTAI._collectionAt(
+                        legalIgnoringFunds,
+                        index
+                    ) === true,
                 domain : "",
                 canCapture : false,
                 isTransporter : false,
-                isAA : false,
-                isIndirect : false
+                isAASpecialist : false,
+                countsTowardAATarget : false,
+                isIndirect : false,
+                canTransportTank : false,
+                isGroundFerry : false,
+                ferryCapacity : 0,
+                indirectStacked : false,
+                turnOnePriority : false,
+                urgentFerry : false,
+                intrinsicMobilityFactor : 1,
+                baseCombatScore : 0,
+                staticDefenseScore : 0,
+                staticRawDefenseScore : 0,
+                staticCombatFactor : 1,
+                offenseProfile : [],
+                coverageProfile : [],
+                airCoverageDelta : 0,
+                deploymentTurns : 0,
+                deploymentKnown : false,
+                deploymentUnreachable : false,
+                purchaseUtility : 0
             });
         }
         return candidates;
@@ -2836,6 +3361,7 @@
             actionId : actionId,
             phase : phase,
             reservedBudget : 0,
+            valueReach : 0,
             freeOnly : false,
             hasPaid : false,
             hasFree : false,
@@ -2851,6 +3377,7 @@
             order : [],
             rejected : rejected,
             selected : -1,
+            executed : false,
             complete : false
         };
         COUNTERPOINTAI._refreshPlanCostKinds(plan);
@@ -3638,18 +4165,6 @@
         }
     },
 
-    _ownCounts : function(ownComposition)
-    {
-        var counts = Object.create(null);
-        for (var index = 0; index < ownComposition.length; ++index)
-        {
-            var entry = ownComposition[index];
-            var key = "#" + entry.id;
-            counts[key] = (counts[key] || 0) + entry.count;
-        }
-        return counts;
-    },
-
     _tankFerryStats : function(ownSnapshots)
     {
         var stats = { tanks : 0, tankTrans : 0, capacity : 0 };
@@ -3879,14 +4394,13 @@
             COUNTERPOINTAI._fieldedHpById(enemySnapshots),
             damageCache
         );
-        return {
+        var context = {
             plans : plans,
             roster : roster,
             groundCarriers : roster.carriers,
             enemyComposition : enemyComposition,
             ownComposition : ownComposition,
             ownSnapshots : ownSnapshots,
-            ownCounts : COUNTERPOINTAI._ownCounts(ownComposition),
             ownCoverage : COUNTERPOINTAI._computeOwnCoverage(
                 ownComposition,
                 enemyComposition
@@ -3925,7 +4439,549 @@
             ),
             banIndirects : banIndirects,
             indirectCo : indirectCo,
-            fieldedIndirects : COUNTERPOINTAI._countPureIndirects(ownSnapshots)
+            fieldedIndirects : COUNTERPOINTAI._countPureIndirects(ownSnapshots),
+            deploymentSystem : system,
+            deploymentMap : map,
+            deploymentEnemies : enemyUnits,
+            deploymentQueries : 0,
+            deploymentCache : Object.create(null),
+            deploymentTargetCache : Object.create(null)
+        };
+        context.staticThreats = COUNTERPOINTAI._staticThreatRecords(context);
+        context.staticThreatIndexes = COUNTERPOINTAI._staticThreatIndexes(
+            context.staticThreats
+        );
+        return context;
+    },
+
+    _roleCounts : function(composition)
+    {
+        var roles = { indirect : 0 };
+        for (var index = 0; index < composition.length; ++index)
+        {
+            var unit = composition[index];
+            var count = COUNTERPOINTAI._wholeCount(
+                COUNTERPOINTAI._readNumber(unit, "count", 0)
+            );
+            if (COUNTERPOINTAI._isPureIndirect(unit))
+            {
+                roles.indirect += count;
+            }
+        }
+        roles.indirect = Math.min(
+            COUNTERPOINTAI.PLANNER_VALUE_MAX,
+            roles.indirect
+        );
+        return roles;
+    },
+
+    _fieldedCountRecords : function(composition)
+    {
+        var counts = Object.create(null);
+        for (var index = 0; index < composition.length; ++index)
+        {
+            var unitId = COUNTERPOINTAI._unitId(composition[index]);
+            if (unitId !== "")
+            {
+                var key = "#" + unitId;
+                counts[key] = (counts[key] || 0) + COUNTERPOINTAI._wholeCount(
+                    COUNTERPOINTAI._readNumber(
+                        composition[index],
+                        "count",
+                        0
+                    )
+                );
+            }
+        }
+        var records = [];
+        for (var countKey in counts)
+        {
+            records.push({
+                id : countKey.substring(1),
+                count : Math.min(
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                    counts[countKey]
+                )
+            });
+        }
+        records.sort(function(left, right)
+        {
+            return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
+        });
+        return records.slice(
+            0,
+            COUNTERPOINTAI._plannerLimit("MAX_DYNAMIC_BASELINE_COUNTS", 1)
+        );
+    },
+
+    _airThreatNeed : function(enemyComposition)
+    {
+        var need = 0;
+        for (var index = 0; index < enemyComposition.length; ++index)
+        {
+            var enemy = enemyComposition[index];
+            if (!COUNTERPOINTAI._isAirThreat(enemy))
+            {
+                continue;
+            }
+            var hp = Math.max(0, COUNTERPOINTAI._readNumber(enemy, "hpSum", 0));
+            if (enemy.canCapture === true)
+            {
+                hp = COUNTERPOINTAI._softcapCapperHP(hp);
+            }
+            need += hp * COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE;
+        }
+        return need;
+    },
+
+    _ensureDynamicBaseline : function(state, context)
+    {
+        if (state.dynamicBaseline !== null)
+        {
+            return;
+        }
+        var threats = [];
+        for (var index = 0; index < context.staticThreats.length; ++index)
+        {
+            var threat = context.staticThreats[index];
+            threats.push({
+                key : threat.key,
+                id : threat.id,
+                need : COUNTERPOINTAI._clamp(
+                    COUNTERPOINTAI._finiteNumber(threat.need, 0),
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ),
+                baseCoverage : COUNTERPOINTAI._clamp(
+                    COUNTERPOINTAI._finiteNumber(threat.baseCoverage, 0),
+                    0,
+                    COUNTERPOINTAI.PLANNER_VALUE_MAX
+                ),
+                isAirThreat : threat.isAirThreat === true
+            });
+        }
+        state.dynamicBaseline = {
+            fieldedCounts : COUNTERPOINTAI._fieldedCountRecords(
+                context.ownComposition
+            ),
+            fieldedRoles : COUNTERPOINTAI._roleCounts(context.ownComposition),
+            threats : threats,
+            baseAirCoverage : COUNTERPOINTAI._clamp(
+                COUNTERPOINTAI._finiteNumber(context.ownAirCoverage, 0),
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ),
+            airNeed : COUNTERPOINTAI._clamp(
+                COUNTERPOINTAI._airThreatNeed(context.enemyComposition),
+                0,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            ),
+            attackAirShare : COUNTERPOINTAI._clamp(
+                COUNTERPOINTAI._readNumber(
+                    context.threatProfile,
+                    "attackAirShare",
+                    0
+                ),
+                0,
+                1
+            ),
+            tankFerryTanks : Math.min(
+                COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                COUNTERPOINTAI._wholeCount(
+                    COUNTERPOINTAI._readNumber(
+                        context.tankFerryStats,
+                        "tanks",
+                        0
+                    )
+                )
+            ),
+            tankFerryCapacity : Math.min(
+                COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                COUNTERPOINTAI._wholeCount(
+                    COUNTERPOINTAI._readNumber(
+                        context.tankFerryStats,
+                        "capacity",
+                        0
+                    )
+                )
+            )
+        };
+    },
+
+    _copyRoleCounts : function(roles)
+    {
+        return { indirect : roles.indirect };
+    },
+
+    _copyCountMap : function(source)
+    {
+        var copy = Object.create(null);
+        for (var key in source)
+        {
+            copy[key] = source[key];
+        }
+        return copy;
+    },
+
+    _applyCandidateProjection : function(projected, candidate)
+    {
+        var key = "#" + candidate.id;
+        projected.countsById[key] = (projected.countsById[key] || 0) + 1;
+        projected.builtThisTurnById[key] =
+            (projected.builtThisTurnById[key] || 0) + 1;
+        if (candidate.isIndirect)
+        {
+            projected.roleCounts.indirect += 1;
+            projected.completedBuildCounts.indirect += 1;
+        }
+        if (candidate.countsTowardAATarget)
+        {
+            projected.completedBuildCounts.groundAA += 1;
+        }
+        for (var index = 0; index < candidate.coverageProfile.length; ++index)
+        {
+            var coverage = candidate.coverageProfile[index];
+            if (coverage.threatIndex >= 0 &&
+                coverage.threatIndex < projected.coverageByThreat.length)
+            {
+                projected.coverageByThreat[coverage.threatIndex] +=
+                    coverage.coverageDelta;
+            }
+        }
+        projected.airCoverage += candidate.airCoverageDelta;
+        if (candidate.isGroundFerry && candidate.canTransportTank)
+        {
+            projected.tankFerryCapacity = Math.min(
+                COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                projected.tankFerryCapacity + candidate.ferryCapacity
+            );
+        }
+        return projected;
+    },
+
+    _projectedTurnContext : function(state)
+    {
+        var baseline = state.dynamicBaseline;
+        var countsById = Object.create(null);
+        for (var countIndex = 0;
+             countIndex < baseline.fieldedCounts.length;
+             ++countIndex)
+        {
+            var count = baseline.fieldedCounts[countIndex];
+            countsById["#" + count.id] = count.count;
+        }
+        var coverage = [];
+        for (var threatIndex = 0;
+             threatIndex < baseline.threats.length;
+             ++threatIndex)
+        {
+            coverage.push(baseline.threats[threatIndex].baseCoverage);
+        }
+        var projected = {
+            baseline : baseline,
+            countsById : countsById,
+            builtThisTurnById : Object.create(null),
+            roleCounts : COUNTERPOINTAI._copyRoleCounts(baseline.fieldedRoles),
+            completedBuildCounts : { groundAA : 0, indirect : 0 },
+            coverageByThreat : coverage,
+            airCoverage : baseline.baseAirCoverage,
+            tankFerryCapacity : baseline.tankFerryCapacity
+        };
+        for (var planIndex = 0; planIndex < state.plans.length; ++planIndex)
+        {
+            var plan = state.plans[planIndex];
+            if (plan.executed !== true || plan.selected < 0 ||
+                plan.selected >= plan.candidates.length)
+            {
+                continue;
+            }
+            COUNTERPOINTAI._applyCandidateProjection(
+                projected,
+                plan.candidates[plan.selected]
+            );
+        }
+        return projected;
+    },
+
+    _projectedWithCandidate : function(projected, candidate)
+    {
+        var copy = {
+            baseline : projected.baseline,
+            countsById : COUNTERPOINTAI._copyCountMap(projected.countsById),
+            builtThisTurnById : COUNTERPOINTAI._copyCountMap(
+                projected.builtThisTurnById
+            ),
+            roleCounts : COUNTERPOINTAI._copyRoleCounts(projected.roleCounts),
+            completedBuildCounts : {
+                groundAA : projected.completedBuildCounts.groundAA,
+                indirect : projected.completedBuildCounts.indirect
+            },
+            coverageByThreat : projected.coverageByThreat.slice(),
+            airCoverage : projected.airCoverage,
+            tankFerryCapacity : projected.tankFerryCapacity
+        };
+        return COUNTERPOINTAI._applyCandidateProjection(copy, candidate);
+    },
+
+    _projectedCombatScore : function(candidate, projected)
+    {
+        var baseline = projected.baseline;
+        var offenseContributions = [];
+        var bestPhantomContribution = 0;
+        for (var index = 0; index < candidate.offenseProfile.length; ++index)
+        {
+            var profile = candidate.offenseProfile[index];
+            if (profile.threatIndex < 0 ||
+                profile.threatIndex >= baseline.threats.length)
+            {
+                continue;
+            }
+            var contribution =
+                Math.max(0, profile.offensiveContribution) *
+                COUNTERPOINTAI._coverageGapFactor(
+                    projected.coverageByThreat[profile.threatIndex],
+                    baseline.threats[profile.threatIndex].need,
+                    candidate.strategicValue
+                );
+            if (profile.phantom)
+            {
+                bestPhantomContribution = Math.max(
+                    bestPhantomContribution,
+                    contribution
+                );
+            }
+            else
+            {
+                offenseContributions.push(contribution);
+            }
+        }
+        if (bestPhantomContribution > 0)
+        {
+            offenseContributions.push(bestPhantomContribution);
+        }
+        if (offenseContributions.length === 0)
+        {
+            return COUNTERPOINTAI._finiteNumber(
+                candidate.baseCombatScore,
+                0
+            );
+        }
+        var offenseScore = COUNTERPOINTAI._sumTopN(
+            offenseContributions,
+            COUNTERPOINTAI.TOP_N_WEIGHTS
+        );
+        return COUNTERPOINTAI._flipFactor(
+            COUNTERPOINTAI._combatScoreFromComponents(
+                offenseScore,
+                candidate.staticDefenseScore,
+                candidate.staticRawDefenseScore
+            ),
+            candidate.staticCombatFactor
+        );
+    },
+
+    _purchaseUtility : function(adjustedCombatScore, liveCost, candidate)
+    {
+        var score = COUNTERPOINTAI._finiteNumber(adjustedCombatScore, 0);
+        if (score <= 0)
+        {
+            return score;
+        }
+        var transactionCost = COUNTERPOINTAI._finiteNumber(liveCost, -1);
+        if (transactionCost < 0)
+        {
+            transactionCost = COUNTERPOINTAI._finiteNumber(
+                candidate.transactionCost,
+                -1
+            );
+        }
+        if (transactionCost < 0)
+        {
+            transactionCost = COUNTERPOINTAI._strategicValue(candidate);
+        }
+        var valueUnits = Math.max(1, transactionCost / COUNTERPOINTAI.COST_SCALE);
+        var magnitude = Math.pow(
+            score / valueUnits,
+            COUNTERPOINTAI.SCORE_EFFICIENCY_EXPONENT
+        ) * Math.pow(valueUnits, COUNTERPOINTAI.SCORE_VALUE_EXPONENT);
+        return COUNTERPOINTAI._clamp(
+            magnitude,
+            0,
+            COUNTERPOINTAI.PLANNER_VALUE_MAX
+        );
+    },
+
+    _evaluateMarginalPurchase : function(candidate, plan, projectedContext, liveCost)
+    {
+        var projected = projectedContext;
+        var baseline = projected.baseline;
+        var builtCopies = COUNTERPOINTAI._readUnitNumber(
+            projected.builtThisTurnById,
+            candidate.id,
+            0
+        );
+        var totalCopies = COUNTERPOINTAI._readUnitNumber(
+            projected.countsById,
+            candidate.id,
+            0
+        );
+        var fieldedCopies = Math.max(0, totalCopies - builtCopies);
+        var adjusted = COUNTERPOINTAI._projectedCombatScore(
+            candidate,
+            projected
+        );
+        if (candidate.isGroundFerry)
+        {
+            if (candidate.canTransportTank &&
+                baseline.tankFerryTanks > projected.tankFerryCapacity)
+            {
+                adjusted = COUNTERPOINTAI._flipFactor(
+                    adjusted,
+                    COUNTERPOINTAI.ISLAND_TANK_FERRY_DEMAND_BOOST
+                );
+            }
+            if (totalCopies > 0)
+            {
+                adjusted = COUNTERPOINTAI._flipFactor(
+                    adjusted,
+                    Math.pow(
+                        COUNTERPOINTAI.ISLAND_TRANSPORT_DIVERSITY,
+                        totalCopies
+                    )
+                );
+            }
+        }
+        else if (fieldedCopies > 0)
+        {
+            adjusted = COUNTERPOINTAI._flipFactor(
+                adjusted,
+                Math.pow(COUNTERPOINTAI.UNIT_DIVERSITY_FACTOR, fieldedCopies)
+            );
+        }
+        var duplicateExempt = candidate.turnOnePriority === true ||
+            candidate.urgentFerry === true ||
+            (plan !== null && plan !== undefined &&
+             plan.forcedBuild === true && candidate.canCapture === true);
+        if (!duplicateExempt && builtCopies > 0)
+        {
+            adjusted = COUNTERPOINTAI._flipFactor(
+                adjusted,
+                Math.pow(
+                    COUNTERPOINTAI._tunable("SAME_TURN_DUPLICATE_FACTOR"),
+                    builtCopies
+                )
+            );
+        }
+        if (candidate.isAASpecialist && baseline.airNeed > 0)
+        {
+            var airShortfall = COUNTERPOINTAI._clamp(
+                1 - projected.airCoverage / baseline.airNeed,
+                0,
+                1
+            );
+            if (airShortfall > 0)
+            {
+                adjusted = COUNTERPOINTAI._flipFactor(
+                    adjusted,
+                    Math.min(
+                        COUNTERPOINTAI._tunable("AA_COVERAGE_BOOST_MAX"),
+                        1 + COUNTERPOINTAI._tunable("AA_COVERAGE_URGENCY") *
+                            airShortfall / Math.max(
+                                COUNTERPOINTAI.AA_SHARE_FLOOR,
+                                baseline.attackAirShare
+                            )
+                    )
+                );
+            }
+        }
+        if (candidate.indirectStacked && totalCopies > 0)
+        {
+            adjusted = COUNTERPOINTAI._flipFactor(
+                adjusted,
+                Math.pow(
+                    COUNTERPOINTAI.INDIRECT_STACK_PENALTY,
+                    totalCopies
+                )
+            );
+            var surplusCopies = totalCopies -
+                COUNTERPOINTAI._tunable("INDIRECT_SATURATION_FREE_COUNT");
+            if (surplusCopies > 0)
+            {
+                adjusted -= COUNTERPOINTAI._tunable(
+                    "INDIRECT_SATURATION_COST_WEIGHT"
+                ) * surplusCopies * Math.max(
+                    1,
+                    candidate.strategicValue / COUNTERPOINTAI.COST_SCALE
+                );
+            }
+        }
+        if (candidate.isIndirect)
+        {
+            var excessIndirects = Math.max(
+                0,
+                projected.roleCounts.indirect + 1 -
+                    COUNTERPOINTAI._tunable("INDIRECT_ROLE_FREE_COUNT")
+            );
+            if (excessIndirects > 0)
+            {
+                adjusted = COUNTERPOINTAI._flipFactor(
+                    adjusted,
+                    Math.pow(
+                        COUNTERPOINTAI._tunable("INDIRECT_ROLE_STACK_FACTOR"),
+                        excessIndirects
+                    )
+                );
+            }
+        }
+        var deploymentFactor = candidate.intrinsicMobilityFactor;
+        if (candidate.deploymentKnown === true)
+        {
+            if (candidate.deploymentUnreachable === true)
+            {
+                deploymentFactor = COUNTERPOINTAI._clamp(
+                    COUNTERPOINTAI._tunable(
+                        "DEPLOYMENT_UNREACHABLE_FACTOR"
+                    ),
+                    0,
+                    1
+                );
+            }
+            else
+            {
+                var deploymentFloor = COUNTERPOINTAI._clamp(
+                    COUNTERPOINTAI._tunable("DEPLOYMENT_FACTOR_FLOOR"),
+                    0,
+                    1
+                );
+                deploymentFactor = COUNTERPOINTAI._clamp(
+                    1 / (
+                        1 +
+                        Math.max(
+                            0,
+                            COUNTERPOINTAI._tunable(
+                                "DEPLOYMENT_TURN_WEIGHT"
+                            )
+                        ) *
+                        Math.max(0, candidate.deploymentTurns - 1)
+                    ),
+                    deploymentFloor,
+                    1
+                );
+            }
+        }
+        adjusted = COUNTERPOINTAI._flipFactor(adjusted, deploymentFactor);
+        adjusted = COUNTERPOINTAI._clamp(
+            COUNTERPOINTAI._finiteNumber(adjusted, 0),
+            -COUNTERPOINTAI.PLANNER_VALUE_MAX,
+            COUNTERPOINTAI.PLANNER_VALUE_MAX
+        );
+        return {
+            adjustedCombatScore : adjusted,
+            purchaseUtility : COUNTERPOINTAI._purchaseUtility(
+                adjusted,
+                liveCost,
+                candidate
+            )
         };
     },
 
@@ -4432,11 +5488,14 @@
             {
                 continue;
             }
-            var score = typeof candidate.orderScore === "number" ? candidate.orderScore : 0;
-            if (score > 0 && (score > valuedScore ||
-                (score === valuedScore && candidate.transactionCost < valuedCost)))
+            var utility = COUNTERPOINTAI._finiteNumber(
+                candidate.purchaseUtility,
+                0
+            );
+            if (utility > 0 && (utility > valuedScore ||
+                (utility === valuedScore && candidate.transactionCost < valuedCost)))
             {
-                valuedScore = score;
+                valuedScore = utility;
                 valuedCost = candidate.transactionCost;
             }
         }
@@ -5039,11 +6098,355 @@
         );
     },
 
-    // Future counters are enabled purchases above the surplus left after production floors.
-    _futureCounterAnswers : function(context, enemyId, surplus, reach)
+    _candidateCoverageDelta : function(candidate, threatIndex)
+    {
+        for (var index = 0; index < candidate.coverageProfile.length; ++index)
+        {
+            if (candidate.coverageProfile[index].threatIndex === threatIndex)
+            {
+                return Math.max(
+                    0,
+                    COUNTERPOINTAI._finiteNumber(
+                        candidate.coverageProfile[index].coverageDelta,
+                        0
+                    )
+                );
+            }
+        }
+        return 0;
+    },
+
+    _counterTurnSaturated : function(candidate, projected, turnTargets)
+    {
+        if (turnTargets === undefined || turnTargets === null)
+        {
+            return false;
+        }
+        var completed = projected.completedBuildCounts;
+        if (candidate.countsTowardAATarget === true &&
+            turnTargets.aaPerTurn >= 0 &&
+            completed.groundAA >= turnTargets.aaPerTurn)
+        {
+            return true;
+        }
+        return candidate.isIndirect === true &&
+            turnTargets.indirectRemaining >= 0 &&
+            completed.indirect >= turnTargets.indirectRemaining;
+    },
+
+    _counterCandidateLegal : function(context, plan, candidateIndex,
+                                       currentAffordability)
+    {
+        var candidate = plan.candidates[candidateIndex];
+        return candidate !== undefined &&
+            candidate.transactionCost >= 0 &&
+            !COUNTERPOINTAI._candidateRejected(plan, candidateIndex) &&
+            (COUNTERPOINTAI._capperBuildsAllowed() ||
+             candidate.canCapture !== true) &&
+            (context.banIndirects !== true ||
+             candidate.isIndirect !== true) &&
+            (currentAffordability === true ?
+                candidate.enabled === true :
+                candidate.legalIgnoringFunds === true);
+    },
+
+    _counterCandidateAllowed : function(context, plan, candidateIndex,
+                                         budget, currentAffordability,
+                                         projected, turnTargets)
+    {
+        var candidate = plan.candidates[candidateIndex];
+        return COUNTERPOINTAI._counterCandidateLegal(
+            context,
+            plan,
+            candidateIndex,
+            currentAffordability
+        ) &&
+            candidate.transactionCost <= budget &&
+            !COUNTERPOINTAI._counterTurnSaturated(
+                candidate,
+                projected,
+                turnTargets
+            );
+    },
+
+    _counterPaidPlanIndexes : function(context)
+    {
+        var indexes = [];
+        var plans = context.plans || [];
+        for (var planIndex = 0; planIndex < plans.length; ++planIndex)
+        {
+            var plan = plans[planIndex];
+            if (plan.actionId === COUNTERPOINTAI.ACTION_BUILD_UNITS &&
+                plan.hasPaid && !plan.complete && !plan.skipped)
+            {
+                indexes.push(planIndex);
+            }
+        }
+        return indexes;
+    },
+
+    _counterBestPlanCandidate : function(context, plan, budget, projected,
+                                          currentAffordability, turnTargets)
+    {
+        var best = {
+            candidateIndex : -1,
+            utility : 0,
+            cost : COUNTERPOINTAI.PLANNER_VALUE_MAX,
+            orderPosition : COUNTERPOINTAI.PLANNER_VALUE_MAX
+        };
+        for (var candidateIndex = 0;
+             candidateIndex < plan.candidates.length;
+             ++candidateIndex)
+        {
+            if (!COUNTERPOINTAI._counterCandidateAllowed(
+                    context,
+                    plan,
+                    candidateIndex,
+                    budget,
+                    currentAffordability,
+                    projected,
+                    turnTargets
+                ))
+            {
+                continue;
+            }
+            var candidate = plan.candidates[candidateIndex];
+            var utility = COUNTERPOINTAI._candidateUtility(
+                candidate,
+                plan,
+                projected,
+                candidate.transactionCost
+            );
+            var orderPosition = plan.order.indexOf(candidateIndex);
+            if (orderPosition < 0)
+            {
+                orderPosition = plan.candidates.length + candidateIndex;
+            }
+            if (utility > best.utility ||
+                (utility === best.utility &&
+                 (candidate.transactionCost < best.cost ||
+                  (candidate.transactionCost === best.cost &&
+                   (orderPosition < best.orderPosition ||
+                    (orderPosition === best.orderPosition &&
+                     candidateIndex < best.candidateIndex))))))
+            {
+                best.candidateIndex = candidateIndex;
+                best.utility = utility;
+                best.cost = candidate.transactionCost;
+                best.orderPosition = orderPosition;
+            }
+        }
+        return best;
+    },
+
+    _counterLineupOpportunity : function(context, surplus, projected,
+                                          threatIndex, forcedAnswer,
+                                          turnTargets)
+    {
+        var plans = context.plans || [];
+        var paidIndexes = COUNTERPOINTAI._counterPaidPlanIndexes(context);
+        var opportunity = {
+            totalUtility : 0,
+            coverageGain : 0,
+            totalSpent : 0,
+            feasible : true,
+            lineup : []
+        };
+        if (paidIndexes.length === 0)
+        {
+            return opportunity;
+        }
+        var floors = Object.create(null);
+        var remainingFunds = Math.max(0, surplus);
+        for (var floorIndex = 0;
+             floorIndex < paidIndexes.length;
+             ++floorIndex)
+        {
+            var floorPlanIndex = paidIndexes[floorIndex];
+            floors["#" + floorPlanIndex] = COUNTERPOINTAI._planFloor(
+                plans[floorPlanIndex]
+            );
+            remainingFunds += floors["#" + floorPlanIndex];
+        }
+        var hypothetical = projected;
+        var forcedPlanIndex = -1;
+        if (forcedAnswer !== null && forcedAnswer !== undefined)
+        {
+            forcedPlanIndex = forcedAnswer.planIndex;
+            var siblingFloors = 0;
+            for (var siblingIndex = 0;
+                 siblingIndex < paidIndexes.length;
+                 ++siblingIndex)
+            {
+                var siblingPlanIndex = paidIndexes[siblingIndex];
+                if (siblingPlanIndex !== forcedPlanIndex)
+                {
+                    siblingFloors += floors["#" + siblingPlanIndex];
+                }
+            }
+            var forcedPlan = plans[forcedPlanIndex];
+            var forcedBudget = Math.max(
+                0,
+                remainingFunds - siblingFloors
+            );
+            if (forcedPlan === undefined ||
+                !COUNTERPOINTAI._counterCandidateAllowed(
+                    context,
+                    forcedPlan,
+                    forcedAnswer.candidateIndex,
+                    forcedBudget,
+                    false,
+                    hypothetical,
+                    turnTargets
+                ))
+            {
+                opportunity.feasible = false;
+                return opportunity;
+            }
+            var forcedCandidate =
+                forcedPlan.candidates[forcedAnswer.candidateIndex];
+            var forcedUtility = COUNTERPOINTAI._candidateUtility(
+                forcedCandidate,
+                forcedPlan,
+                hypothetical,
+                forcedCandidate.transactionCost
+            );
+            if (forcedUtility <= 0)
+            {
+                opportunity.feasible = false;
+                return opportunity;
+            }
+            opportunity.totalUtility += forcedUtility;
+            opportunity.coverageGain +=
+                COUNTERPOINTAI._candidateCoverageDelta(
+                    forcedCandidate,
+                    threatIndex
+                );
+            opportunity.totalSpent += forcedCandidate.transactionCost;
+            opportunity.lineup.push({
+                planKey : forcedPlan.key,
+                candidateId : forcedCandidate.id
+            });
+            remainingFunds -= forcedCandidate.transactionCost;
+            hypothetical = COUNTERPOINTAI._projectedWithCandidate(
+                hypothetical,
+                forcedCandidate
+            );
+        }
+        var unfilled = [];
+        for (var paidIndex = 0; paidIndex < paidIndexes.length; ++paidIndex)
+        {
+            var planIndex = paidIndexes[paidIndex];
+            if (planIndex === forcedPlanIndex)
+            {
+                continue;
+            }
+            unfilled.push(planIndex);
+        }
+        while (unfilled.length > 0)
+        {
+            var unfilledFloors = 0;
+            for (var floorSumIndex = 0;
+                 floorSumIndex < unfilled.length;
+                 ++floorSumIndex)
+            {
+                unfilledFloors += floors["#" + unfilled[floorSumIndex]];
+            }
+            var globalBest = null;
+            for (var unfilledIndex = 0;
+                 unfilledIndex < unfilled.length;
+                 ++unfilledIndex)
+            {
+                var candidatePlanIndex = unfilled[unfilledIndex];
+                var candidatePlan = plans[candidatePlanIndex];
+                var selected = COUNTERPOINTAI._counterBestPlanCandidate(
+                    context,
+                    candidatePlan,
+                    Math.max(
+                        0,
+                        remainingFunds -
+                            (unfilledFloors -
+                             floors["#" + candidatePlanIndex])
+                    ),
+                    hypothetical,
+                    forcedAnswer === null || forcedAnswer === undefined,
+                    turnTargets
+                );
+                if (selected.candidateIndex < 0 || selected.utility <= 0)
+                {
+                    continue;
+                }
+                if (globalBest === null ||
+                    selected.utility > globalBest.selected.utility ||
+                    (selected.utility === globalBest.selected.utility &&
+                     (selected.cost < globalBest.selected.cost ||
+                      (selected.cost === globalBest.selected.cost &&
+                       (selected.orderPosition <
+                            globalBest.selected.orderPosition ||
+                        (selected.orderPosition ===
+                             globalBest.selected.orderPosition &&
+                         (candidatePlan.key < globalBest.plan.key ||
+                          (candidatePlan.key === globalBest.plan.key &&
+                           selected.candidateIndex <
+                               globalBest.selected.candidateIndex))))))))
+                {
+                    globalBest = {
+                        unfilledIndex : unfilledIndex,
+                        planIndex : candidatePlanIndex,
+                        plan : candidatePlan,
+                        selected : selected
+                    };
+                }
+            }
+            if (globalBest === null)
+            {
+                break;
+            }
+            unfilled.splice(globalBest.unfilledIndex, 1);
+            var plan = globalBest.plan;
+            var candidate =
+                plan.candidates[globalBest.selected.candidateIndex];
+            opportunity.totalUtility += globalBest.selected.utility;
+            opportunity.coverageGain +=
+                COUNTERPOINTAI._candidateCoverageDelta(
+                    candidate,
+                    threatIndex
+                );
+            opportunity.totalSpent += candidate.transactionCost;
+            opportunity.lineup.push({
+                planKey : plan.key,
+                candidateId : candidate.id
+            });
+            remainingFunds -= candidate.transactionCost;
+            hypothetical = COUNTERPOINTAI._projectedWithCandidate(
+                hypothetical,
+                candidate
+            );
+        }
+        opportunity.lineup.sort(function(left, right)
+        {
+            return left.planKey !== right.planKey ?
+                (left.planKey < right.planKey ? -1 : 1) :
+                (left.candidateId < right.candidateId ? -1 :
+                    (left.candidateId > right.candidateId ? 1 : 0));
+        });
+        return opportunity;
+    },
+
+    // Future counters must add meaningful coverage and positive canonical utility.
+    _futureCounterAnswers : function(context, threatIndex, surplus, reach,
+                                     projected, perTurn, turns, remainingNeed,
+                                     turnTargets)
     {
         var answers = [];
         var plans = context.plans || [];
+        var meaningfulCoverage = Math.min(
+            remainingNeed,
+            Math.max(
+                1,
+                COUNTERPOINTAI._tunable("COVERAGE_QUALITY_DAMAGE")
+            )
+        );
         for (var planIndex = 0; planIndex < plans.length; ++planIndex)
         {
             var plan = plans[planIndex];
@@ -5058,169 +6461,153 @@
             {
                 var candidate = plan.candidates[candidateIndex];
                 var cost = candidate.transactionCost;
-                if (candidate.scoreData === undefined || !candidate.enabled ||
-                    cost <= surplus || cost > reach || cost < 0 ||
-                    COUNTERPOINTAI._candidateRejected(plan, candidateIndex) ||
-                    (!COUNTERPOINTAI._capperBuildsAllowed() && candidate.canCapture) ||
-                    (context.banIndirects &&
-                     COUNTERPOINTAI._isPureIndirect(candidate.scoreData)))
+                if (!COUNTERPOINTAI._counterCandidateAllowed(
+                        context,
+                        plan,
+                        candidateIndex,
+                        reach,
+                        false,
+                        projected,
+                        turnTargets
+                    ) ||
+                    cost <= surplus)
                 {
                     continue;
                 }
-                var damage = COUNTERPOINTAI._usableDamageAgainst(
-                    candidate.scoreData,
-                    enemyId,
-                    context.banIndirects
+                var coverageGain = COUNTERPOINTAI._candidateCoverageDelta(
+                    candidate,
+                    threatIndex
                 );
-                if (damage > 0)
+                var turnsNeeded = Math.max(
+                    1,
+                    Math.ceil((cost - surplus) / Math.max(1, perTurn))
+                );
+                var utility = COUNTERPOINTAI._candidateUtility(
+                    candidate,
+                    plan,
+                    projected,
+                    cost
+                );
+                if (coverageGain >= meaningfulCoverage &&
+                    turnsNeeded <= turns && utility > 0)
                 {
-                    answers.push({ damage : damage, cost : cost });
+                    answers.push({
+                        planIndex : planIndex,
+                        candidateIndex : candidateIndex,
+                        cost : cost,
+                        coverageGain : coverageGain,
+                        turnsNeeded : turnsNeeded,
+                        utility : utility
+                    });
                 }
             }
         }
         return answers;
     },
 
-    _currentCounterOpportunity : function(context, enemyId, surplus)
+    _currentCounterOpportunity : function(context, threatIndex, surplus,
+                                           projected, turnTargets)
     {
-        var plans = context.plans || [];
-        var paidPlans = [];
-        for (var planIndex = 0; planIndex < plans.length; ++planIndex)
-        {
-            if (plans[planIndex].hasPaid && !plans[planIndex].complete &&
-                !plans[planIndex].skipped &&
-                plans[planIndex].actionId === COUNTERPOINTAI.ACTION_BUILD_UNITS)
-            {
-                paidPlans.push(plans[planIndex]);
-            }
-        }
-        var opportunity = { best : 0, total : 0 };
-        if (paidPlans.length === 0)
-        {
-            return opportunity;
-        }
-        var fairSurplus = Math.ceil(Math.max(0, surplus) / paidPlans.length);
-        for (var paidIndex = 0; paidIndex < paidPlans.length; ++paidIndex)
-        {
-            var plan = paidPlans[paidIndex];
-            var budget = COUNTERPOINTAI._planFloor(plan) + fairSurplus;
-            var bestDamage = 0;
-            for (var candidateIndex = 0;
-                 candidateIndex < plan.candidates.length;
-                 ++candidateIndex)
-            {
-                var candidate = plan.candidates[candidateIndex];
-                if (candidate.scoreData === undefined || !candidate.enabled ||
-                    candidate.transactionCost < 0 ||
-                    candidate.transactionCost > budget ||
-                    COUNTERPOINTAI._candidateRejected(plan, candidateIndex) ||
-                    (!COUNTERPOINTAI._capperBuildsAllowed() && candidate.canCapture) ||
-                    (context.banIndirects &&
-                     COUNTERPOINTAI._isPureIndirect(candidate.scoreData)))
-                {
-                    continue;
-                }
-                bestDamage = Math.max(
-                    bestDamage,
-                    COUNTERPOINTAI._usableDamageAgainst(
-                        candidate.scoreData,
-                        enemyId,
-                        context.banIndirects
-                    )
-                );
-            }
-            opportunity.best = Math.max(opportunity.best, bestDamage);
-            opportunity.total += bestDamage;
-        }
-        return opportunity;
+        return COUNTERPOINTAI._counterLineupOpportunity(
+            context,
+            surplus,
+            projected,
+            threatIndex,
+            null,
+            turnTargets
+        );
     },
 
-    _counterRequiredDamage : function(bestDamage, totalDamage, baseRatio, held, surplus)
+    _counterUtilityWorthRatio : function()
     {
-        var base = bestDamage * Math.max(1, COUNTERPOINTAI._finiteNumber(baseRatio, 1));
-        var full = Math.max(base, totalDamage);
-        var share = surplus > 0 ? COUNTERPOINTAI._clamp(held / surplus, 0, 1) : 0;
-        return base + (full - base) * share;
+        if (typeof COUNTERPOINTAI.COUNTER_UTILITY_WORTH_RATIO === "number" &&
+            isFinite(COUNTERPOINTAI.COUNTER_UTILITY_WORTH_RATIO))
+        {
+            return COUNTERPOINTAI.COUNTER_UTILITY_WORTH_RATIO;
+        }
+        return COUNTERPOINTAI._tunable("COUNTER_WORTH_RATIO");
     },
 
-    // Pick the cheapest future answer that clears its own production opportunity cost.
-    _counterTarget : function(system, context, surplus, perTurn, turns)
+    _counterTarget : function(context, projected, surplus, perTurn, turns,
+                              turnTargets)
     {
-        var enemies = context.enemyComposition;
-        var length = COUNTERPOINTAI._collectionLength(enemies);
+        var baseline = projected.baseline;
         var reach = surplus + perTurn * Math.max(1, Math.floor(turns));
         var gapRatio = COUNTERPOINTAI._tunable("COUNTER_GAP_RATIO");
-        var worthRatio = COUNTERPOINTAI._tunable("COUNTER_WORTH_RATIO");
-        var best = 0;
-        for (var index = 0; index < length; ++index)
+        var worthRatio = Math.max(
+            1,
+            COUNTERPOINTAI._counterUtilityWorthRatio()
+        );
+        var delayTax = Math.max(
+            0,
+            COUNTERPOINTAI._tunable("SAVE_DELAY_UTILITY_TAX")
+        );
+        var bestCost = 0;
+        var bestGain = 0;
+        for (var threatIndex = 0;
+             threatIndex < baseline.threats.length;
+             ++threatIndex)
         {
-            var enemy = COUNTERPOINTAI._collectionAt(enemies, index);
-            var enemyId = COUNTERPOINTAI._unitId(enemy);
-            if (enemyId === "")
-            {
-                continue;
-            }
-            var enemyHp = Math.max(0, COUNTERPOINTAI._readNumber(enemy, "hpSum", 0));
-            if (enemy.canCapture === true)
-            {
-                enemyHp = COUNTERPOINTAI._softcapCapperHP(enemyHp);
-            }
-            // Same ratio the scoring uses for its gap factor, so "under covered" means one thing.
-            var threatNeed = enemyHp * COUNTERPOINTAI.COVERAGE_DAMAGE_SCALE;
+            var threatNeed = baseline.threats[threatIndex].need;
             if (threatNeed <= 0)
             {
                 continue;
             }
-            var coverage = COUNTERPOINTAI._contextNumber(
-                context,
-                "ownCoverage",
-                COUNTERPOINTAI._unitKey(enemy),
-                0
-            );
+            var coverage = projected.coverageByThreat[threatIndex];
             if (coverage / threatNeed >= gapRatio)
+            {
+                continue;
+            }
+            var remainingNeed = Math.max(0, threatNeed - coverage);
+            var current = COUNTERPOINTAI._currentCounterOpportunity(
+                context,
+                threatIndex,
+                surplus,
+                projected,
+                turnTargets
+            );
+            if (current.coverageGain >= remainingNeed)
             {
                 continue;
             }
             var answers = COUNTERPOINTAI._futureCounterAnswers(
                 context,
-                enemyId,
+                threatIndex,
                 surplus,
-                reach
+                reach,
+                projected,
+                perTurn,
+                turns,
+                remainingNeed,
+                turnTargets
             );
-            var current = COUNTERPOINTAI._currentCounterOpportunity(
-                context,
-                enemyId,
-                surplus
-            );
-            var remainingNeed = Math.max(0, threatNeed - coverage);
-            if (current.total >= remainingNeed)
-            {
-                continue;
-            }
             for (var answerIndex = 0; answerIndex < answers.length; ++answerIndex)
             {
                 var answer = answers[answerIndex];
-                var held = COUNTERPOINTAI._savingHold(
-                    surplus,
-                    perTurn,
-                    answer.cost,
-                    turns
+                var future = COUNTERPOINTAI._counterLineupOpportunity(
+                    context,
+                    surplus + perTurn * answer.turnsNeeded,
+                    projected,
+                    threatIndex,
+                    answer,
+                    turnTargets
                 );
-                var requiredDamage = COUNTERPOINTAI._counterRequiredDamage(
-                    current.best,
-                    current.total,
-                    worthRatio,
-                    held,
-                    surplus
-                );
-                if (held > 0 && answer.damage >= requiredDamage &&
-                    (best <= 0 || answer.cost < best))
+                var delayedUtility = future.totalUtility /
+                    (1 + delayTax * answer.turnsNeeded);
+                var requiredUtility = current.totalUtility * worthRatio;
+                var gain = delayedUtility - requiredUtility;
+                if (future.feasible &&
+                    future.coverageGain > current.coverageGain &&
+                    gain > 0 &&
+                    (bestCost <= 0 || gain > bestGain ||
+                     (gain === bestGain && answer.cost < bestCost)))
                 {
-                    best = answer.cost;
+                    bestCost = answer.cost;
+                    bestGain = gain;
                 }
             }
         }
-        return best;
+        return bestCost;
     },
 
     // Bank for a counter the way a player does: a threat we are not equipped for, and a unit that
@@ -5231,7 +6618,8 @@
     // there is no ferry, though: it also means the hull is affordable right now. Reading the two
     // the same let a counter bank exactly the money the hull was about to be bought with, and the
     // port passed the turn with nothing built.
-    _savingDecision : function(system, ai, context, funds, day, blockedCount)
+    _savingDecision : function(system, ai, context, projected, funds, day,
+                                blockedCount, turnTargets)
     {
         var ferry = context.ferry;
         var held = COUNTERPOINTAI._ferrySaving(ai, context.roster, ferry, funds);
@@ -5248,10 +6636,19 @@
         {
             return 0;
         }
-        return COUNTERPOINTAI._counterSaving(system, ai, context, funds, day);
+        return COUNTERPOINTAI._counterSaving(
+            system,
+            ai,
+            context,
+            projected,
+            funds,
+            day,
+            turnTargets
+        );
     },
 
-    _counterSaving : function(system, ai, context, funds, day)
+    _counterSaving : function(system, ai, context, projected, funds, day,
+                              turnTargets)
     {
         // Early on the enemy army is barely on the board, so the coverage ratio is mostly noise and
         // a hold costs a unit of opening presence to answer a threat that is not there yet.
@@ -5270,11 +6667,12 @@
             spare.surplus,
             spare.perTurn,
             COUNTERPOINTAI._counterTarget(
-                system,
                 context,
+                projected,
                 spare.surplus,
                 spare.perTurn,
-                turns
+                turns,
+                turnTargets
             ),
             turns
         );
@@ -5651,6 +7049,7 @@
                 (cheapest < 0 || cheapest > plan.reservedBudget);
             if (plan.skipped !== true && (outsideSubset || fundedButUnaffordable))
             {
+                plan.executed = false;
                 plan.complete = true;
             }
         }
@@ -5668,10 +7067,15 @@
         var maySkip = state.day >= COUNTERPOINTAI.RANDOM_BASE_SKIP_MIN_DAY &&
             safeFunds >= COUNTERPOINTAI.RANDOM_BASE_SKIP_MIN_FUNDS;
         var dynamicCap = COUNTERPOINTAI.FACTORY_BUDGET_CAP_FLOOR;
+        var valueReach = Math.min(
+            COUNTERPOINTAI.PLANNER_VALUE_MAX,
+            COUNTERPOINTAI._wholeCount(reach)
+        );
         for (var planIndex = 0; planIndex < plans.length; ++planIndex)
         {
             var plan = plans[planIndex];
             plan.reservedBudget = 0;
+            plan.valueReach = valueReach;
             if (!plan.hasPaid)
             {
                 continue;
@@ -5823,6 +7227,7 @@
                 }
                 reclaimed += freed;
                 paidPlans[paidIndex].reservedBudget = 0;
+                paidPlans[paidIndex].executed = false;
                 paidPlans[paidIndex].complete = true;
             }
             else if (!paidPlans[paidIndex].complete &&
@@ -5938,6 +7343,12 @@
         COUNTERPOINTAI._releasePlanBudget(plans, planIndex, spent);
     },
 
+    _recordSuccessfulBuild : function(plans, planIndex, spent)
+    {
+        plans[planIndex].executed = true;
+        COUNTERPOINTAI._completePlan(plans, planIndex, spent);
+    },
+
     _abandonPlan : function(plans, planIndex)
     {
         var plan = plans[planIndex];
@@ -5948,6 +7359,7 @@
         plan.randomSurplusFunded = false;
         plan.available = false;
         plan.selected = -1;
+        plan.executed = false;
         COUNTERPOINTAI._completePlan(plans, planIndex, 0);
     },
 
@@ -5958,51 +7370,327 @@
         COUNTERPOINTAI._rejectCandidate(plan, candidateIndex);
     },
 
+    _deploymentTarget : function(context, plan, unitId)
+    {
+        var key = plan.x + "," + plan.y + "#" + unitId;
+        if (context.deploymentTargetCache[key] !== undefined)
+        {
+            return context.deploymentTargetCache[key];
+        }
+        var best = null;
+        var bestDistance = COUNTERPOINTAI.PLANNER_VALUE_MAX;
+        var length = COUNTERPOINTAI._collectionLength(
+            context.deploymentEnemies
+        );
+        for (var index = 0; index < length; ++index)
+        {
+            var enemy = COUNTERPOINTAI._collectionAt(
+                context.deploymentEnemies,
+                index
+            );
+            if (enemy === null || enemy === undefined ||
+                String(enemy.getUnitID()) !== unitId)
+            {
+                continue;
+            }
+            var x = enemy.getX();
+            var y = enemy.getY();
+            var distance = Math.abs(plan.x - x) + Math.abs(plan.y - y);
+            if (best === null || distance < bestDistance ||
+                (distance === bestDistance &&
+                 (x < best.x || (x === best.x && y < best.y))))
+            {
+                best = { x : x, y : y };
+                bestDistance = distance;
+            }
+        }
+        context.deploymentTargetCache[key] = best;
+        return best;
+    },
+
+    _deploymentNodeLimit : function(context)
+    {
+        var map = context.deploymentMap;
+        if (map === null || map === undefined ||
+            typeof map.getMapWidth !== "function" ||
+            typeof map.getMapHeight !== "function")
+        {
+            return 0;
+        }
+        var tiles = Math.max(
+            0,
+            Math.floor(
+                COUNTERPOINTAI._finiteNumber(map.getMapWidth(), 0) *
+                COUNTERPOINTAI._finiteNumber(map.getMapHeight(), 0)
+            )
+        );
+        return Math.min(
+            tiles,
+            COUNTERPOINTAI._plannerLimit("MAX_DEPLOYMENT_PATH_NODES", 1)
+        );
+    },
+
+    _deploymentQuery : function(candidate, plan, context, target,
+                                 minRange, maxRange)
+    {
+        var system = context.deploymentSystem;
+        if (system === null || system === undefined ||
+            typeof system.estimateCounterpointDeploymentTurns !== "function" ||
+            typeof system.getDummyUnit !== "function")
+        {
+            return COUNTERPOINTAI.DEPLOYMENT_UNKNOWN;
+        }
+        var dummy = system.getDummyUnit(candidate.id);
+        if (dummy === null || dummy === undefined)
+        {
+            return COUNTERPOINTAI.DEPLOYMENT_UNKNOWN;
+        }
+        var nodeLimit = COUNTERPOINTAI._deploymentNodeLimit(context);
+        if (nodeLimit <= 0)
+        {
+            return COUNTERPOINTAI.DEPLOYMENT_UNKNOWN;
+        }
+        var key = String(dummy.getMovementType()) + "#" + candidate.id +
+            "@" + plan.x + "," + plan.y +
+            ">" + target.x + "," + target.y +
+            ":" + minRange + "-" + maxRange +
+            ":" + (candidate.isIndirect ? "1" : "0") +
+            ":" + nodeLimit;
+        if (context.deploymentCache[key] !== undefined)
+        {
+            return context.deploymentCache[key];
+        }
+        if (context.deploymentQueries >=
+            COUNTERPOINTAI._plannerLimit("MAX_DEPLOYMENT_PATH_QUERIES", 1))
+        {
+            context.deploymentBudgetExhausted = true;
+            return COUNTERPOINTAI.DEPLOYMENT_UNKNOWN;
+        }
+        context.deploymentQueries += 1;
+        var result = COUNTERPOINTAI.DEPLOYMENT_UNKNOWN;
+        try
+        {
+            result = Math.floor(COUNTERPOINTAI._finiteNumber(
+                system.estimateCounterpointDeploymentTurns(
+                    plan.x,
+                    plan.y,
+                    candidate.id,
+                    target.x,
+                    target.y,
+                    minRange,
+                    maxRange,
+                    candidate.isIndirect,
+                    nodeLimit
+                ),
+                COUNTERPOINTAI.DEPLOYMENT_UNKNOWN
+            ));
+        }
+        catch (error)
+        {
+            result = COUNTERPOINTAI.DEPLOYMENT_UNKNOWN;
+        }
+        if (result <= 0 &&
+            result !== COUNTERPOINTAI.DEPLOYMENT_UNREACHABLE)
+        {
+            result = COUNTERPOINTAI.DEPLOYMENT_UNKNOWN;
+        }
+        context.deploymentCache[key] = result;
+        return result;
+    },
+
+    _estimateCandidateDeployment : function(candidate, plan, context)
+    {
+        candidate.deploymentTurns = 0;
+        candidate.deploymentKnown = false;
+        candidate.deploymentUnreachable = false;
+        if (!Array.isArray(candidate.coverageProfile) ||
+            candidate.coverageProfile.length === 0 ||
+            !Array.isArray(context.staticThreats) ||
+            context.staticThreats.length === 0 ||
+            candidate.scoreData === null ||
+            candidate.scoreData === undefined)
+        {
+            return;
+        }
+        if (context.deploymentCache === null ||
+            context.deploymentCache === undefined)
+        {
+            context.deploymentCache = Object.create(null);
+        }
+        if (context.deploymentTargetCache === null ||
+            context.deploymentTargetCache === undefined)
+        {
+            context.deploymentTargetCache = Object.create(null);
+        }
+        context.deploymentQueries = COUNTERPOINTAI._wholeCount(
+            context.deploymentQueries
+        );
+        if (context.deploymentQueries >=
+            COUNTERPOINTAI._plannerLimit("MAX_DEPLOYMENT_PATH_QUERIES", 1))
+        {
+            context.deploymentBudgetExhausted = true;
+            return;
+        }
+        var data = candidate.scoreData;
+        var minRange = Math.max(
+            1,
+            Math.floor(COUNTERPOINTAI._readNumber(data, "minRange", 1))
+        );
+        var rangeDelta = COUNTERPOINTAI._hasIndirectChannel(data) ?
+            COUNTERPOINTAI._contextNumber(
+                context,
+                "indirectRangeDeltas",
+                candidate.id,
+                0
+            ) : 0;
+        var maxRange = Math.max(
+            minRange,
+            Math.floor(
+                COUNTERPOINTAI._readNumber(data, "maxRange", minRange) +
+                rangeDelta
+            )
+        );
+        var sampleLimit = COUNTERPOINTAI._plannerLimit(
+            "DEPLOYMENT_TARGET_SAMPLE",
+            1
+        );
+        var sampled = 0;
+        var unreachable = 0;
+        var totalWeight = 0;
+        var weightedTurns = 0;
+        for (var profileIndex = 0;
+             profileIndex < candidate.coverageProfile.length &&
+             sampled < sampleLimit;
+             ++profileIndex)
+        {
+            var profile = candidate.coverageProfile[profileIndex];
+            if (profile.threatIndex < 0 ||
+                profile.threatIndex >= context.staticThreats.length)
+            {
+                continue;
+            }
+            var threat = context.staticThreats[profile.threatIndex];
+            var target = COUNTERPOINTAI._deploymentTarget(
+                context,
+                plan,
+                threat.id
+            );
+            if (target === null)
+            {
+                continue;
+            }
+            sampled += 1;
+            var result = COUNTERPOINTAI._deploymentQuery(
+                candidate,
+                plan,
+                context,
+                target,
+                minRange,
+                maxRange
+            );
+            if (result > 0)
+            {
+                var weight = Math.max(
+                    0,
+                    COUNTERPOINTAI._finiteNumber(profile.staticWeight, 0)
+                );
+                weightedTurns += weight * result;
+                totalWeight += weight;
+            }
+            else if (result === COUNTERPOINTAI.DEPLOYMENT_UNREACHABLE)
+            {
+                unreachable += 1;
+            }
+        }
+        if (totalWeight > 0)
+        {
+            candidate.deploymentTurns = COUNTERPOINTAI._clamp(
+                weightedTurns / totalWeight,
+                1,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            );
+            candidate.deploymentKnown = true;
+        }
+        else if (sampled > 0 && unreachable === sampled)
+        {
+            candidate.deploymentKnown = true;
+            candidate.deploymentUnreachable = true;
+        }
+    },
+
     _scoreContext : function(context)
     {
         return {
-            ownCounts : context.ownCounts,
-            ownCoverage : context.ownCoverage,
-            ownAirCoverage : context.ownAirCoverage,
             threatProfile : context.threatProfile,
             phantomThreats : context.phantomThreats,
-            phantomCoverage : context.phantomCoverage,
             phantomAirPresent : context.phantomAirPresent,
             indirectRangeDeltas : context.indirectRangeDeltas,
             banIndirects : context.banIndirects,
-            tankFerryStats : context.tankFerryStats,
             groundCarriers : context.groundCarriers,
             islandMode : context.islandMode
         };
     },
 
-    _setCandidateOrderScore : function(candidate, context)
+    _setCandidateStaticScore : function(candidate, context)
     {
-        if (context.islandMode === true && candidate.isTransporter === true &&
-            COUNTERPOINTAI._readFlag(context.groundCarriers, candidate.id))
-        {
-            return;
-        }
-        var rawScore = COUNTERPOINTAI._scoreUnitAgainstEnemies(
+        var scoreContext = COUNTERPOINTAI._scoreContext(context);
+        var evaluation = COUNTERPOINTAI._evaluateStaticCombat(
             candidate.scoreData,
             context.enemyComposition,
-            COUNTERPOINTAI._scoreContext(context)
+            scoreContext
         );
-        var roundedScore = Math.round(rawScore);
-        if (rawScore < 0 && roundedScore === 0)
-        {
-            roundedScore = -1;
-        }
-        candidate.orderScore = COUNTERPOINTAI._clamp(
-            roundedScore,
+        candidate.baseCombatScore = COUNTERPOINTAI._clamp(
+            COUNTERPOINTAI._finiteNumber(evaluation.baseCombatScore, 0),
             -COUNTERPOINTAI.PLANNER_VALUE_MAX,
+            COUNTERPOINTAI.PLANNER_VALUE_MAX
+        );
+        candidate.staticDefenseScore = COUNTERPOINTAI._clamp(
+            COUNTERPOINTAI._finiteNumber(
+                evaluation.staticDefenseScore,
+                0
+            ),
+            0,
+            COUNTERPOINTAI.PLANNER_VALUE_MAX
+        );
+        candidate.staticRawDefenseScore = COUNTERPOINTAI._clamp(
+            COUNTERPOINTAI._finiteNumber(
+                evaluation.staticRawDefenseScore,
+                0
+            ),
+            0,
+            COUNTERPOINTAI.PLANNER_VALUE_MAX
+        );
+        candidate.staticCombatFactor = COUNTERPOINTAI._safeFactor(
+            evaluation.staticCombatFactor
+        );
+        candidate.offenseProfile = COUNTERPOINTAI._compactOffenseProfile(
+            evaluation,
+            context.staticThreatIndexes
+        );
+        candidate.coverageProfile = COUNTERPOINTAI._compactCoverageProfile(
+            evaluation,
+            context.staticThreatIndexes
+        );
+        candidate.airCoverageDelta = COUNTERPOINTAI._clamp(
+            COUNTERPOINTAI._finiteNumber(evaluation.airCoverageDelta, 0),
+            0,
             COUNTERPOINTAI.PLANNER_VALUE_MAX
         );
     },
 
-    _scorePlanCandidates : function(plans, context, turn)
+    _scorePlanCandidates : function(plans, context, turn, projected)
     {
-        var dynamic = COUNTERPOINTAI.DYNAMIC_FLOOR !== false;
+        var scoringCandidates = [];
+        var evaluatedCandidates = [];
+        COUNTERPOINTAI._visitPlanCandidates(plans, function(candidate)
+        {
+            if (candidate.scoreData !== undefined && candidate.scoreData !== null)
+            {
+                scoringCandidates.push(candidate.scoreData);
+            }
+        });
+        context.mobilityReference = COUNTERPOINTAI._medianMovement(scoringCandidates);
+        context.deploymentBudgetExhausted = false;
         for (var planIndex = 0; planIndex < plans.length; ++planIndex)
         {
             var plan = plans[planIndex];
@@ -6014,13 +7702,115 @@
                 }
                 var candidate = plan.candidates[index];
                 var data = candidate.scoreData;
-                candidate.isAA = data !== undefined && data !== null && COUNTERPOINTAI._countsAsAntiAir(data);
+                candidate.isAASpecialist = data !== undefined &&
+                    data !== null &&
+                    COUNTERPOINTAI._isAASpecialist(data);
+                candidate.countsTowardAATarget = data !== undefined &&
+                    data !== null &&
+                    COUNTERPOINTAI._countsAsAntiAir(data);
                 candidate.isIndirect = data !== undefined && data !== null && COUNTERPOINTAI._isPureIndirect(data);
-                if (dynamic && !(turn <= 1 && candidate.canCapture === true))
+                candidate.canTransportTank = data !== undefined && data !== null &&
+                    COUNTERPOINTAI._isTankCapableTransport(data);
+                candidate.isGroundFerry = data !== undefined && data !== null &&
+                    context.islandMode === true &&
+                    candidate.isTransporter === true &&
+                    COUNTERPOINTAI._readFlag(
+                        context.groundCarriers,
+                        candidate.id
+                    );
+                candidate.ferryCapacity =
+                    candidate.isGroundFerry && candidate.canTransportTank ?
+                        Math.max(
+                            1,
+                            COUNTERPOINTAI._wholeCount(
+                                COUNTERPOINTAI._readNumber(
+                                    data,
+                                    "loadingPlace",
+                                    1
+                                )
+                            )
+                        ) : 0;
+                candidate.turnOnePriority = turn <= 1 &&
+                    COUNTERPOINTAI.TURN1_FORCE_CAPPERS !== false &&
+                    candidate.canCapture === true;
+                candidate.urgentFerry = context.ferry !== null &&
+                    context.ferry !== undefined &&
+                    context.ferry.urgent === true &&
+                    context.ferry.plans[plan.key] === true &&
+                    candidate.isTransporter === true &&
+                    context.ferry.needed[candidate.domain] === true &&
+                    COUNTERPOINTAI._readFlag(
+                        context.groundCarriers,
+                        candidate.id
+                    );
+                var movement = data === undefined || data === null ? 0 :
+                    Math.max(0, COUNTERPOINTAI._readNumber(data, "movement", 0));
+                candidate.indirectStacked = candidate.isIndirect &&
+                    COUNTERPOINTAI._contextNumber(
+                        context,
+                        "indirectRangeDeltas",
+                        candidate.id,
+                        0
+                    ) < 1;
+                var mobilityMovement = candidate.domain === COUNTERPOINTAI.DOMAIN_AIR ?
+                    movement *
+                        COUNTERPOINTAI._tunable("MOBILITY_AIR_REACH_BONUS") :
+                    movement;
+                candidate.intrinsicMobilityFactor =
+                    COUNTERPOINTAI._intrinsicMobilityFactor(
+                        mobilityMovement,
+                        context.mobilityReference
+                    );
+                if (!(turn <= 1 && candidate.canCapture === true))
                 {
-                    COUNTERPOINTAI._setCandidateOrderScore(candidate, context);
+                    COUNTERPOINTAI._setCandidateStaticScore(
+                        candidate,
+                        context
+                    );
                 }
+                COUNTERPOINTAI._estimateCandidateDeployment(
+                    candidate,
+                    plan,
+                    context
+                );
+                evaluatedCandidates.push({
+                    candidate : candidate,
+                    plan : plan
+                });
             }
+        }
+        if (context.deploymentBudgetExhausted === true)
+        {
+            for (var resetIndex = 0;
+                 resetIndex < evaluatedCandidates.length;
+                 ++resetIndex)
+            {
+                var resetCandidate =
+                    evaluatedCandidates[resetIndex].candidate;
+                resetCandidate.deploymentTurns = 0;
+                resetCandidate.deploymentKnown = false;
+                resetCandidate.deploymentUnreachable = false;
+            }
+        }
+        for (var evaluatedIndex = 0;
+             evaluatedIndex < evaluatedCandidates.length;
+             ++evaluatedIndex)
+        {
+            var evaluated = evaluatedCandidates[evaluatedIndex];
+            var marginal = COUNTERPOINTAI._evaluateMarginalPurchase(
+                evaluated.candidate,
+                evaluated.plan,
+                projected,
+                evaluated.candidate.transactionCost
+            );
+            evaluated.candidate.purchaseUtility = COUNTERPOINTAI._clamp(
+                COUNTERPOINTAI._finiteNumber(
+                    marginal.purchaseUtility,
+                    0
+                ),
+                -COUNTERPOINTAI.PLANNER_VALUE_MAX,
+                COUNTERPOINTAI.PLANNER_VALUE_MAX
+            );
         }
     },
 
@@ -6039,7 +7829,7 @@
         return total;
     },
 
-    _ownAACount : function(ownComposition)
+    _ownGroundAACount : function(ownComposition)
     {
         var length = COUNTERPOINTAI._collectionLength(ownComposition);
         var total = 0;
@@ -6069,7 +7859,7 @@
             aaPerTurn = Math.max(
                 0,
                 Math.max(1, Math.round(airUnits / ratio)) -
-                    COUNTERPOINTAI._ownAACount(context.ownComposition)
+                    COUNTERPOINTAI._ownGroundAACount(context.ownComposition)
             );
         }
         var cap = COUNTERPOINTAI._tunable("MAX_INDIRECT_UNITS");
@@ -6086,7 +7876,7 @@
         for (var index = 0; index < plans.length; ++index)
         {
             var plan = plans[index];
-            if (plan.complete === true && plan.selected >= 0 &&
+            if (plan.executed === true && plan.selected >= 0 &&
                 plan.candidates && plan.candidates[plan.selected] &&
                 plan.candidates[plan.selected][flag] === true)
             {
@@ -6102,8 +7892,12 @@
         {
             return false;
         }
-        if (candidate.isAA === true && turnTargets.aaPerTurn >= 0 &&
-            COUNTERPOINTAI._countCompletedBuilds(plans, "isAA") >= turnTargets.aaPerTurn)
+        if (candidate.countsTowardAATarget === true &&
+            turnTargets.aaPerTurn >= 0 &&
+            COUNTERPOINTAI._countCompletedBuilds(
+                plans,
+                "countsTowardAATarget"
+            ) >= turnTargets.aaPerTurn)
         {
             return true;
         }
@@ -6134,7 +7928,7 @@
             else if (mode === COUNTERPOINTAI.ORDER_MODE_DAMAGE)
             {
                 normalized = COUNTERPOINTAI._netDamageWeights(
-                    scoreCandidates,
+                    remaining,
                     context.enemyComposition,
                     COUNTERPOINTAI._scoreContext(context)
                 );
@@ -6283,10 +8077,6 @@
         for (var availableIndex = 0; availableIndex < available.length; ++availableIndex)
         {
             var entry = available[availableIndex];
-            if (turn > 1 || !entry.canCapture)
-            {
-                COUNTERPOINTAI._setCandidateOrderScore(entry, context);
-            }
             if (entry.canCapture)
             {
                 cappers.push(entry);
@@ -6414,7 +8204,7 @@
     {
         return candidate.canCapture !== true &&
                candidate.isTransporter !== true &&
-               typeof candidate.orderScore === "number";
+               typeof candidate.purchaseUtility === "number";
     },
 
     _negativeScorerSkipped : function(candidate, affordableAlternative)
@@ -6425,7 +8215,7 @@
         }
         return affordableAlternative === true &&
                COUNTERPOINTAI._scoredCombatCandidate(candidate) &&
-               candidate.orderScore < 0;
+               candidate.purchaseUtility < 0;
     },
 
     // Only scored fallback transports are eligible for rejection.
@@ -6437,25 +8227,57 @@
         }
         return affordableAlternative === true &&
                candidate.isTransporter === true &&
-               typeof candidate.orderScore === "number" &&
-               candidate.orderScore < 0;
+               typeof candidate.purchaseUtility === "number" &&
+               candidate.purchaseUtility < 0;
     },
 
-    // Never defer an economic capper for a higher combat score.
-    _holdForBetterCandidate : function(candidate, bestMissedScore)
+    // Never defer an economic capper for a higher combat utility.
+    _holdForBetterCandidate : function(candidate, bestMissedUtility)
     {
         var ratio = COUNTERPOINTAI._tunable("HOLD_FOR_BETTER_RATIO");
-        if (!(ratio > 0) || bestMissedScore <= 0 ||
+        if (!(ratio > 0) || bestMissedUtility <= 0 ||
             !COUNTERPOINTAI._scoredCombatCandidate(candidate))
         {
             return false;
         }
-        return candidate.orderScore < bestMissedScore * ratio;
+        return candidate.purchaseUtility < bestMissedUtility * ratio;
     },
 
-    _bestPlanOpportunityScore : function(plan, budget)
+    _planOrderPosition : function(plan, candidateIndex)
     {
-        var best = 0;
+        var position = plan.order.indexOf(candidateIndex);
+        return position < 0 ? COUNTERPOINTAI.PLANNER_VALUE_MAX : position;
+    },
+
+    _candidateUtility : function(candidate, plan, projected, liveCost)
+    {
+        var evaluated = COUNTERPOINTAI._evaluateMarginalPurchase(
+            candidate,
+            plan,
+            projected,
+            liveCost
+        );
+        return COUNTERPOINTAI._clamp(
+            COUNTERPOINTAI._finiteNumber(evaluated.purchaseUtility, 0),
+            -COUNTERPOINTAI.PLANNER_VALUE_MAX,
+            COUNTERPOINTAI.PLANNER_VALUE_MAX
+        );
+    },
+
+    _updateCandidateUtility : function(candidate, plan, projected, liveCost)
+    {
+        candidate.purchaseUtility = COUNTERPOINTAI._candidateUtility(
+            candidate,
+            plan,
+            projected,
+            liveCost
+        );
+        return candidate.purchaseUtility;
+    },
+
+    _bestPlanOpportunity : function(plan, budget, projected, plans, turnTargets)
+    {
+        var best = { utility : 0, candidateIndex : -1 };
         for (var orderIndex = 0; orderIndex < plan.order.length; ++orderIndex)
         {
             var candidateIndex = plan.order[orderIndex];
@@ -6466,82 +8288,172 @@
             var candidate = plan.candidates[candidateIndex];
             if (candidate.enabled === true && candidate.transactionCost >= 0 &&
                 candidate.transactionCost <= budget &&
-                typeof candidate.orderScore === "number")
+                !COUNTERPOINTAI._turnSaturatedSkipped(
+                    candidate,
+                    plans,
+                    turnTargets
+                ))
             {
-                best = Math.max(best, candidate.orderScore);
+                var utility = COUNTERPOINTAI._candidateUtility(
+                    candidate,
+                    plan,
+                    projected,
+                    candidate.transactionCost
+                );
+                if (candidate.urgentFerry === true ||
+                    candidate.turnOnePriority === true ||
+                    (plan.allowCapperBorrow === true &&
+                     candidate.canCapture === true))
+                {
+                    return {
+                        utility : Math.max(0, utility),
+                        candidateIndex : candidateIndex
+                    };
+                }
+                if (utility > best.utility)
+                {
+                    best.utility = utility;
+                    best.candidateIndex = candidateIndex;
+                }
             }
         }
-        return Math.max(0, best);
+        return best;
     },
 
-    _productionLineupScore : function(plans, planIndex, candidateIndex)
+    _bestPlanOpportunityScore : function(plan, budget, projected, plans, turnTargets)
     {
+        if (projected === undefined)
+        {
+            var best = 0;
+            for (var index = 0; index < plan.candidates.length; ++index)
+            {
+                var candidate = plan.candidates[index];
+                if (!COUNTERPOINTAI._candidateRejected(plan, index) &&
+                    candidate.enabled === true &&
+                    candidate.transactionCost >= 0 &&
+                    candidate.transactionCost <= budget)
+                {
+                    best = Math.max(
+                        best,
+                        COUNTERPOINTAI._finiteNumber(
+                            candidate.purchaseUtility,
+                            0
+                        )
+                    );
+                }
+            }
+            return Math.max(0, best);
+        }
+        return COUNTERPOINTAI._bestPlanOpportunity(
+            plan,
+            budget,
+            projected,
+            plans,
+            turnTargets
+        ).utility;
+    },
+
+    _productionLineupScore : function(state, planIndex, candidateIndex,
+                                       liveCost, projected, turnTargets)
+    {
+        var plans = state.plans;
         var plan = plans[planIndex];
         var candidate = plan.candidates[candidateIndex];
-        var score = Math.max(0, candidate.orderScore);
+        var score = Math.max(
+            0,
+            COUNTERPOINTAI._candidateUtility(
+                candidate,
+                plan,
+                projected,
+                liveCost
+            )
+        );
         var targets = COUNTERPOINTAI._remainingBudgetPlans(plans, planIndex);
         if (targets.length === 0)
         {
             return score;
         }
-        var remainder = Math.max(0, plan.reservedBudget - candidate.transactionCost);
+        var hypothetical = COUNTERPOINTAI._projectedWithCandidate(
+            projected,
+            candidate
+        );
+        var remainder = Math.max(0, plan.reservedBudget - liveCost);
         var perPlan = Math.floor(remainder / targets.length);
         var extra = remainder - perPlan * targets.length;
         for (var targetIndex = 0; targetIndex < targets.length; ++targetIndex)
         {
             var addition = perPlan + (targetIndex < extra ? 1 : 0);
-            score += COUNTERPOINTAI._bestPlanOpportunityScore(
+            var opportunity = COUNTERPOINTAI._bestPlanOpportunity(
                 targets[targetIndex],
-                targets[targetIndex].reservedBudget + addition
+                targets[targetIndex].reservedBudget + addition,
+                hypothetical,
+                plans,
+                turnTargets
             );
+            score += opportunity.utility;
+            if (opportunity.candidateIndex >= 0)
+            {
+                hypothetical = COUNTERPOINTAI._projectedWithCandidate(
+                    hypothetical,
+                    targets[targetIndex].candidates[
+                        opportunity.candidateIndex
+                    ]
+                );
+            }
         }
         return score;
     },
 
-    _opportunityAwareCandidate : function(plans, planIndex, candidateIndex, turnTargets)
+    _opportunityAwareCandidate : function(state, planIndex, candidateIndexes,
+                                           projected, turnTargets)
     {
+        var plans = state.plans;
         var plan = plans[planIndex];
-        var candidate = plan.candidates[candidateIndex];
-        if (plan.phase !== COUNTERPOINTAI.PHASE_ORDINARY ||
-            plan.strategicHoldEligible === true || plan.strategicHold === true ||
-            plan.allowCapperBorrow === true ||
-            COUNTERPOINTAI.RECYCLE_UNUSED_BUDGET === false ||
-            typeof candidate.orderScore !== "number" || candidate.orderScore <= 0)
+        var compareLineups = plan.phase === COUNTERPOINTAI.PHASE_ORDINARY &&
+            plan.strategicHold !== true &&
+            plan.allowCapperBorrow !== true &&
+            COUNTERPOINTAI.RECYCLE_UNUSED_BUDGET !== false;
+        var bestIndex = -1;
+        var bestScore = -COUNTERPOINTAI.PLANNER_VALUE_MAX;
+        var bestUtility = -COUNTERPOINTAI.PLANNER_VALUE_MAX;
+        for (var index = 0; index < candidateIndexes.length; ++index)
         {
-            return candidateIndex;
-        }
-        var bestIndex = candidateIndex;
-        var bestLineupScore = COUNTERPOINTAI._productionLineupScore(
-            plans,
-            planIndex,
-            candidateIndex
-        );
-        for (var orderIndex = 0; orderIndex < plan.order.length; ++orderIndex)
-        {
-            var alternativeIndex = plan.order[orderIndex];
-            if (alternativeIndex === candidateIndex ||
-                COUNTERPOINTAI._candidateRejected(plan, alternativeIndex))
-            {
-                continue;
-            }
-            var alternative = plan.candidates[alternativeIndex];
-            if (alternative.enabled !== true || alternative.transactionCost < 0 ||
-                alternative.transactionCost >= candidate.transactionCost ||
-                alternative.transactionCost > plan.reservedBudget ||
-                typeof alternative.orderScore !== "number" || alternative.orderScore <= 0 ||
-                COUNTERPOINTAI._turnSaturatedSkipped(alternative, plans, turnTargets))
-            {
-                continue;
-            }
-            var lineupScore = COUNTERPOINTAI._productionLineupScore(
-                plans,
-                planIndex,
-                alternativeIndex
+            var candidateIndex = candidateIndexes[index];
+            var candidate = plan.candidates[candidateIndex];
+            var utility = COUNTERPOINTAI._finiteNumber(
+                candidate.purchaseUtility,
+                0
             );
-            if (lineupScore > bestLineupScore)
+            var score = compareLineups ?
+                COUNTERPOINTAI._productionLineupScore(
+                    state,
+                    planIndex,
+                    candidateIndex,
+                    candidate.transactionCost,
+                    projected,
+                    turnTargets
+                ) :
+                utility;
+            var betterTie = score === bestScore &&
+                (bestIndex < 0 ||
+                 utility > bestUtility ||
+                 (utility === bestUtility &&
+                  (candidate.transactionCost <
+                    plan.candidates[bestIndex].transactionCost ||
+                   (candidate.transactionCost ===
+                        plan.candidates[bestIndex].transactionCost &&
+                    COUNTERPOINTAI._planOrderPosition(
+                        plan,
+                        candidateIndex
+                    ) < COUNTERPOINTAI._planOrderPosition(
+                        plan,
+                        bestIndex
+                    )))));
+            if (bestIndex < 0 || score > bestScore || betterTie)
             {
-                bestIndex = alternativeIndex;
-                bestLineupScore = lineupScore;
+                bestIndex = candidateIndex;
+                bestScore = score;
+                bestUtility = utility;
             }
         }
         return bestIndex;
@@ -6634,20 +8546,22 @@
         return held < limit;
     },
 
-    _selectPlanCandidate : function(plans, planIndex, funds, turnTargets)
+    _selectPlanCandidate : function(state, planIndex, funds, turnTargets)
     {
+        var plans = state.plans;
         var plan = plans[planIndex];
         plan.selected = -1;
-        // Reset forcedBuild so its reserve bypass cannot leak across retries.
         plan.forcedBuild = false;
         var retryable = false;
-        var fallbackCandidateIndexes = [];
-        var bestMissedScore = 0;
+        var projected = COUNTERPOINTAI._projectedTurnContext(state);
+        var bestMissedUtility = 0;
         var heldAffordable = false;
         var heldCandidateIndex = -1;
         var canStartStrategicHold = COUNTERPOINTAI._canStartStrategicHold(plans, planIndex);
         var safeFunds = COUNTERPOINTAI._wholeCount(funds);
         var affordableAlternative = false;
+        var priorityCandidateIndexes = [];
+        var candidateIndexes = [];
         for (var missedIndex = 0; missedIndex < plan.order.length; ++missedIndex)
         {
             var missedCandidateIndex = plan.order[missedIndex];
@@ -6656,6 +8570,15 @@
                 continue;
             }
             var missedCandidate = plan.candidates[missedCandidateIndex];
+            if (missedCandidate.transactionCost >= 0)
+            {
+                COUNTERPOINTAI._updateCandidateUtility(
+                    missedCandidate,
+                    plan,
+                    projected,
+                    missedCandidate.transactionCost
+                );
+            }
             if (missedCandidate.enabled === true &&
                 missedCandidate.transactionCost >= 0 &&
                 (missedCandidate.transactionCost <= plan.reservedBudget ||
@@ -6670,22 +8593,24 @@
                     turnTargets
                 ) &&
                 ((COUNTERPOINTAI._scoredCombatCandidate(missedCandidate) &&
-                  missedCandidate.orderScore >= 0) ||
-                 missedCandidate.canCapture === true))
+                  missedCandidate.purchaseUtility >= 0) ||
+                 missedCandidate.canCapture === true ||
+                 missedCandidate.urgentFerry === true))
             {
                 affordableAlternative = true;
             }
             if (missedCandidate.transactionCost < 0 ||
-                typeof missedCandidate.orderScore !== "number" ||
-                missedCandidate.orderScore <= 0)
+                missedCandidate.purchaseUtility <= 0)
             {
                 continue;
             }
             var missedByBudget = missedCandidate.enabled === true &&
-                missedCandidate.transactionCost > plan.reservedBudget;
-            if (missedByBudget && missedCandidate.orderScore > bestMissedScore)
+                missedCandidate.transactionCost > plan.reservedBudget &&
+                missedCandidate.transactionCost <= plan.valueReach;
+            if (missedByBudget &&
+                missedCandidate.purchaseUtility > bestMissedUtility)
             {
-                bestMissedScore = missedCandidate.orderScore;
+                bestMissedUtility = missedCandidate.purchaseUtility;
             }
         }
         for (var orderIndex = 0; orderIndex < plan.order.length; ++orderIndex)
@@ -6701,88 +8626,124 @@
                 retryable = true;
                 continue;
             }
-            if (COUNTERPOINTAI._negativeScorerSkipped(candidate, affordableAlternative) ||
-                COUNTERPOINTAI._unwantedTransporterSkipped(candidate, affordableAlternative) ||
-                COUNTERPOINTAI._turnSaturatedSkipped(candidate, plans, turnTargets))
+            var policyPriority = candidate.urgentFerry === true ||
+                candidate.turnOnePriority === true ||
+                (plan.allowCapperBorrow === true &&
+                 candidate.canCapture === true);
+            if (COUNTERPOINTAI._turnSaturatedSkipped(
+                    candidate,
+                    plans,
+                    turnTargets
+                ) ||
+                (!policyPriority &&
+                 (COUNTERPOINTAI._negativeScorerSkipped(
+                      candidate,
+                      affordableAlternative
+                  ) ||
+                  COUNTERPOINTAI._unwantedTransporterSkipped(
+                      candidate,
+                      affordableAlternative
+                  ))))
             {
                 continue;
             }
-            if (candidate.transactionCost === 0)
+            var withinReserve = candidate.transactionCost <=
+                plan.reservedBudget;
+            var unreserved = COUNTERPOINTAI._canUseUnreservedFunds(
+                plan,
+                candidate.transactionCost,
+                safeFunds
+            );
+            var borrowable = candidate.canCapture === true &&
+                plan.allowCapperBorrow === true;
+            if (!withinReserve && !unreserved && !borrowable)
             {
-                COUNTERPOINTAI._restoreBorrowedBudget(plans, plan);
-                if (canStartStrategicHold &&
-                    COUNTERPOINTAI._holdForBetterCandidate(candidate, bestMissedScore))
-                {
-                    plan.strategicHold = true;
-                }
-                plan.selected = candidateIndex;
-                return true;
+                retryable = true;
+                continue;
             }
-            if (candidate.transactionCost <= plan.reservedBudget)
-            {
-                // Keep walking after a hold so a stronger affordable candidate can still win.
-                if ((canStartStrategicHold &&
-                     COUNTERPOINTAI._holdForBetterCandidate(candidate, bestMissedScore)) ||
-                    (heldAffordable && typeof candidate.orderScore !== "number"))
-                {
-                    heldAffordable = true;
-                    if (heldCandidateIndex < 0 || candidate.transactionCost <
-                        plan.candidates[heldCandidateIndex].transactionCost)
-                    {
-                        heldCandidateIndex = candidateIndex;
-                    }
-                    continue;
-                }
-                plan.selected = COUNTERPOINTAI._opportunityAwareCandidate(
-                    plans,
-                    planIndex,
-                    candidateIndex,
-                    turnTargets
-                );
-                return true;
-            }
-            if (candidate.canCapture && plan.allowCapperBorrow &&
-                COUNTERPOINTAI._borrowForCandidate(
-                    plans,
-                    planIndex,
-                    candidate.transactionCost
+            if (canStartStrategicHold &&
+                COUNTERPOINTAI._holdForBetterCandidate(
+                    candidate,
+                    bestMissedUtility
                 ))
-            {
-                plan.selected = candidateIndex;
-                return true;
-            }
-            if (COUNTERPOINTAI._canUseUnreservedFunds(
-                    plan,
-                    candidate.transactionCost,
-                    funds
-                ))
-            {
-                fallbackCandidateIndexes.push(candidateIndex);
-            }
-            retryable = true;
-        }
-        // A fallback may buy the high scorer that established the hold threshold.
-        for (var fallbackIndex = 0;
-             fallbackIndex < fallbackCandidateIndexes.length;
-             ++fallbackIndex)
-        {
-            var fallbackCandidate = plan.candidates[fallbackCandidateIndexes[fallbackIndex]];
-            if ((canStartStrategicHold &&
-                 COUNTERPOINTAI._holdForBetterCandidate(fallbackCandidate, bestMissedScore)) ||
-                (heldAffordable && typeof fallbackCandidate.orderScore !== "number"))
             {
                 heldAffordable = true;
-                if (heldCandidateIndex < 0 || fallbackCandidate.transactionCost <
+                if (heldCandidateIndex < 0 || candidate.transactionCost <
                     plan.candidates[heldCandidateIndex].transactionCost)
                 {
-                    heldCandidateIndex = fallbackCandidateIndexes[fallbackIndex];
+                    heldCandidateIndex = candidateIndex;
                 }
                 continue;
             }
-            plan.selected = fallbackCandidateIndexes[fallbackIndex];
+            if (policyPriority)
+            {
+                priorityCandidateIndexes.push(candidateIndex);
+            }
+            else
+            {
+                candidateIndexes.push(candidateIndex);
+            }
+        }
+        for (var priorityIndex = 0;
+             priorityIndex < priorityCandidateIndexes.length;
+             ++priorityIndex)
+        {
+            var priorityCandidateIndex =
+                priorityCandidateIndexes[priorityIndex];
+            var priorityCandidate =
+                plan.candidates[priorityCandidateIndex];
+            if (priorityCandidate.transactionCost > plan.reservedBudget &&
+                !COUNTERPOINTAI._canUseUnreservedFunds(
+                    plan,
+                    priorityCandidate.transactionCost,
+                    safeFunds
+                ) &&
+                !COUNTERPOINTAI._borrowForCandidate(
+                    plans,
+                    planIndex,
+                    priorityCandidate.transactionCost
+                ))
+            {
+                retryable = true;
+                continue;
+            }
+            if (priorityCandidate.transactionCost === 0)
+            {
+                COUNTERPOINTAI._restoreBorrowedBudget(plans, plan);
+            }
+            plan.selected = priorityCandidateIndex;
             return true;
         }
-        // Build cheaply while keeping the holder's surplus committed for the stronger unit.
+        var positiveCandidateIndexes = [];
+        for (var positiveIndex = 0;
+             positiveIndex < candidateIndexes.length;
+             ++positiveIndex)
+        {
+            if (plan.candidates[candidateIndexes[positiveIndex]]
+                    .purchaseUtility > 0)
+            {
+                positiveCandidateIndexes.push(
+                    candidateIndexes[positiveIndex]
+                );
+            }
+        }
+        var selectionPool = positiveCandidateIndexes.length > 0 ?
+            positiveCandidateIndexes : candidateIndexes;
+        if (selectionPool.length > 0)
+        {
+            plan.selected = COUNTERPOINTAI._opportunityAwareCandidate(
+                state,
+                planIndex,
+                selectionPool,
+                projected,
+                turnTargets
+            );
+            if (plan.candidates[plan.selected].transactionCost === 0)
+            {
+                COUNTERPOINTAI._restoreBorrowedBudget(plans, plan);
+            }
+            return true;
+        }
         if (heldAffordable)
         {
             plan.strategicHold = true;
@@ -6801,6 +8762,12 @@
             if (rescueIndex >= 0)
             {
                 plan.forcedBuild = true;
+                COUNTERPOINTAI._updateCandidateUtility(
+                    plan.candidates[rescueIndex],
+                    plan,
+                    projected,
+                    plan.candidates[rescueIndex].transactionCost
+                );
                 plan.selected = rescueIndex;
                 return true;
             }
@@ -6956,6 +8923,11 @@
             enemyBuildings,
             map
         );
+        COUNTERPOINTAI._ensureDynamicBaseline(state, context);
+        context.staticThreats = state.dynamicBaseline.threats;
+        context.staticThreatIndexes = COUNTERPOINTAI._staticThreatIndexes(
+            context.staticThreats
+        );
         var blocked = COUNTERPOINTAI._blockedProductionStatus(
             system,
             ai,
@@ -6967,6 +8939,22 @@
         var available = Math.max(0, ai.getPlayer().getFunds() -
             blocked.capperReserve -
             COUNTERPOINTAI._strategicHeldFunds(state.plans));
+        COUNTERPOINTAI._designateStrategicHolders(
+            plans,
+            enemyUnits,
+            ordinaryPhase ? blocked.count : 0
+        );
+        if (state.specialPrepared !== true && state.ordinaryPrepared !== true)
+        {
+            state.turnTargets = COUNTERPOINTAI._computeTurnTargets(context);
+        }
+        var projected = COUNTERPOINTAI._projectedTurnContext(state);
+        COUNTERPOINTAI._scorePlanCandidates(
+            plans,
+            context,
+            map.getCurrentDay(),
+            projected
+        );
         // Preserve the first hold decision after spending changes the treasury.
         if (ordinaryPhase && state.ordinaryPrepared !== true)
         {
@@ -6976,20 +8964,12 @@
                 system,
                 ai,
                 context,
+                projected,
                 ai.getPlayer().getFunds(),
                 state.day,
-                blocked.count
+                blocked.count,
+                state.turnTargets
             );
-        }
-        COUNTERPOINTAI._designateStrategicHolders(
-            plans,
-            enemyUnits,
-            ordinaryPhase ? blocked.count : 0
-        );
-        COUNTERPOINTAI._scorePlanCandidates(plans, context, map.getCurrentDay());
-        if (state.specialPrepared !== true && state.ordinaryPrepared !== true)
-        {
-            state.turnTargets = COUNTERPOINTAI._computeTurnTargets(context);
         }
         var spendable = Math.max(0, available -
             Math.max(0, COUNTERPOINTAI._finiteNumber(state.heldFunds, 0)));
@@ -7108,6 +9088,7 @@
                  ++missingIndex)
             {
                 plan.candidates[missingIndex].enabled = false;
+                plan.candidates[missingIndex].legalIgnoringFunds = false;
                 plan.candidates[missingIndex].transactionCost = -1;
             }
             COUNTERPOINTAI._refreshPlanCostKinds(plan);
@@ -7132,6 +9113,7 @@
             if (liveIndex < 0)
             {
                 candidate.enabled = false;
+                candidate.legalIgnoringFunds = false;
                 candidate.transactionCost = -1;
             }
             else
@@ -7139,6 +9121,8 @@
                 candidate.transactionCost = live[liveIndex].transactionCost;
                 candidate.strategicValue = live[liveIndex].strategicValue;
                 candidate.enabled = live[liveIndex].enabled;
+                candidate.legalIgnoringFunds =
+                    live[liveIndex].legalIgnoringFunds;
             }
         }
         COUNTERPOINTAI._refreshPlanCostKinds(plan);
@@ -7198,18 +9182,50 @@
         return { index : liveIndex, cost : cost };
     },
 
+    _updatePlanFromLiveLists : function(plan, ids, costs, enabled)
+    {
+        for (var candidateIndex = 0;
+             candidateIndex < plan.candidates.length;
+             ++candidateIndex)
+        {
+            var candidate = plan.candidates[candidateIndex];
+            var live = COUNTERPOINTAI._validateLiveCandidate(
+                candidate,
+                ids,
+                costs,
+                enabled
+            );
+            candidate.enabled = live.index >= 0;
+            candidate.transactionCost = live.cost;
+        }
+        COUNTERPOINTAI._refreshPlanCostKinds(plan);
+    },
+
     _planIndex : function(plans, plan)
     {
         return COUNTERPOINTAI._planIndexByKey(plans, plan.key);
     },
 
-    _resolveLivePlanCandidate : function(plans, planIndex, ids, costs, enabled, funds, turnTargets)
+    _resolveLivePlanCandidate : function(state, planIndex, ids, costs, enabled,
+                                          funds, turnTargets)
     {
+        var plans = state.plans;
         var plan = plans[planIndex];
+        COUNTERPOINTAI._updatePlanFromLiveLists(
+            plan,
+            ids,
+            costs,
+            enabled
+        );
         while (!plan.complete)
         {
             if (plan.selected < 0 &&
-                !COUNTERPOINTAI._selectPlanCandidate(plans, planIndex, funds, turnTargets))
+                !COUNTERPOINTAI._selectPlanCandidate(
+                    state,
+                    planIndex,
+                    funds,
+                    turnTargets
+                ))
             {
                 return null;
             }
@@ -7313,7 +9329,7 @@
             );
         }
         var resolved = COUNTERPOINTAI._resolveLivePlanCandidate(
-            state.plans,
+            state,
             planIndex,
             ids,
             costs,
@@ -7366,7 +9382,7 @@
         var candidateIndex = plan.selected;
         if (succeeded === true)
         {
-            COUNTERPOINTAI._completePlan(
+            COUNTERPOINTAI._recordSuccessfulBuild(
                 state.plans,
                 planIndex,
                 plan.candidates[candidateIndex].transactionCost
@@ -7397,7 +9413,7 @@
             return false;
         }
         var retry = COUNTERPOINTAI._selectPlanCandidate(
-            state.plans,
+            state,
             planIndex,
             COUNTERPOINTAI._spendableFunds(state, ai),
             state.turnTargets
@@ -7488,7 +9504,7 @@
                         while (!plan.complete)
                         {
                             var resolved = COUNTERPOINTAI._resolveLivePlanCandidate(
-                                state.plans,
+                                state,
                                 planIndex,
                                 ids,
                                 costs,
@@ -7518,7 +9534,7 @@
                                     resolved.cost
                                 ))
                             {
-                                COUNTERPOINTAI._completePlan(
+                                COUNTERPOINTAI._recordSuccessfulBuild(
                                     state.plans,
                                     planIndex,
                                     resolved.cost

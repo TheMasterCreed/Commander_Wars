@@ -1,5 +1,6 @@
 #include "3rd_party/oxygine-framework/oxygine/actor/Stage.h"
 
+#include <algorithm>
 #include <QSettings>
 #include <QTranslator>
 #include <QLocale>
@@ -237,6 +238,33 @@ bool Settings::getSpawnAiProcess()
 void Settings::setSpawnAiProcess(bool newSpawnAiProcess)
 {
     m_spawnAiProcess = newSpawnAiProcess;
+}
+
+bool Settings::getCoordinatedAiStockControl()
+{
+    return m_coordinatedAiStockControl;
+}
+
+void Settings::setCoordinatedAiStockControl(bool newCoordinatedAiStockControl)
+{
+    m_coordinatedAiStockControl = newCoordinatedAiStockControl;
+}
+
+qint32 Settings::getCoordinatedHorizon() const
+{
+    return m_coordinatedHorizon;
+}
+
+void Settings::setCoordinatedHorizon(qint32 newCoordinatedHorizon)
+{
+    if (newCoordinatedHorizon <= COORDINATED_HORIZON_AUTO)
+    {
+        m_coordinatedHorizon = COORDINATED_HORIZON_AUTO;
+    }
+    else
+    {
+        m_coordinatedHorizon = std::clamp(newCoordinatedHorizon, COORDINATED_HORIZON_MIN, COORDINATED_HORIZON_MAX);
+    }
 }
 
 bool Settings::getAutomaticUpdates()
@@ -1349,6 +1377,36 @@ void Settings::setLogActions(bool LogActions)
     m_LogActions = LogActions;
 }
 
+bool Settings::getCoordinatedDecisionLog()
+{
+    return m_coordinatedDecisionLog;
+}
+
+void Settings::setCoordinatedDecisionLog(bool enabled)
+{
+    m_coordinatedDecisionLog = enabled;
+}
+
+bool Settings::getCoordinatedDecisionLogCandidates()
+{
+    return m_coordinatedDecisionLogCandidates;
+}
+
+void Settings::setCoordinatedDecisionLogCandidates(bool enabled)
+{
+    m_coordinatedDecisionLogCandidates = enabled;
+}
+
+bool Settings::getCoordinatedDecisionLogStock()
+{
+    return m_coordinatedDecisionLogStock;
+}
+
+void Settings::setCoordinatedDecisionLogStock(bool enabled)
+{
+    m_coordinatedDecisionLogStock = enabled;
+}
+
 QStringList Settings::getActiveModVersions()
 {
     return m_activeModVersions;
@@ -1563,6 +1621,8 @@ void Settings::setup()
             MemoryManagement::create<Value<qint32>>("Game", "PauseAfterAction", &m_pauseAfterAction, 0, 0, 100),
             MemoryManagement::create<Value<QString>>("Game", "AiPipeUuid", &m_pipeUuid, "", "", ""),
             MemoryManagement::create<Value<bool>>("Game", "UseAiProcess", &m_spawnAiProcess, false, false, true),
+            MemoryManagement::create<Value<bool>>("Game", "CoordinatedAiStockControl", &m_coordinatedAiStockControl, false, false, true),
+            MemoryManagement::create<Value<qint32>>("Game", "CoordinatedHorizon", &m_coordinatedHorizon, COORDINATED_HORIZON_AUTO, COORDINATED_HORIZON_AUTO, COORDINATED_HORIZON_MAX),
             MemoryManagement::create<Value<qint32>>("Game", "DebounceTime", &m_debounceTimeMs, 20, 0, std::numeric_limits<qint32>::max()),
             MemoryManagement::create<Value<bool>>("Game", "AutoShowAttackableFields", &m_autoShowAttackableFields, true, false, true),
 
@@ -1614,6 +1674,9 @@ void Settings::setup()
             MemoryManagement::create<Value<QStringList>>(kModsSettingsGroup, kModsSettingsGroup, &m_activeMods, QStringList(), QStringList(), QStringList()),
             // logging
             MemoryManagement::create<Value<bool>>("Logging", "LogActions", &m_LogActions, false, false, true),
+            MemoryManagement::create<Value<bool>>("Logging", "CoordinatedDecisionLog", &m_coordinatedDecisionLog, false, false, true),
+            MemoryManagement::create<Value<bool>>("Logging", "CoordinatedDecisionLogCandidates", &m_coordinatedDecisionLogCandidates, false, false, true),
+            MemoryManagement::create<Value<bool>>("Logging", "CoordinatedDecisionLogStock", &m_coordinatedDecisionLogStock, false, false, true),
             MemoryManagement::create<Value<GameConsole::eLogLevels>>("Logging", "LogLevel", &m_defaultLogLevel, static_cast<GameConsole::eLogLevels>(DEBUG_LEVEL), GameConsole::eLogLevels::eOFF, GameConsole::eLogLevels::eFATAL),
             MemoryManagement::create<Value<quint64>>("Logging", "LogModules", &m_defaultLogModuls, GameConsole::eGeneral | GameConsole::eJavaScript | GameConsole::eGamepad, 0, std::numeric_limits<quint64>::max()),
             MemoryManagement::create<Value<bool>>("Logging", "CreateAiTrainingData", &m_createAiTrainingData, false, false, true),

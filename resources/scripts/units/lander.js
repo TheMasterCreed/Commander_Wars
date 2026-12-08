@@ -32,17 +32,21 @@ var Constructor = function()
     {
         return qsTr("Lander");
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 1 + unit.getFuelCostModifier(position, 1);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 1 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 1);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
             UNIT.transporterRefilling(unit, map);
         }
     };
@@ -117,3 +121,6 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var LANDER = new Constructor();
+LANDER.dawnTransportRefillQuoteHandler = LANDER.startOfTurn;
+LANDER.dawnFuelQuoteHandler = LANDER.startOfTurn;
+LANDER.dawnFuelQuoteGetter = LANDER.getDawnFuelUpkeep;

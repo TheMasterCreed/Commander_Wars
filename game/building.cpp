@@ -1,4 +1,8 @@
 #include "game/building.h"
+
+#include <cmath>
+#include <limits>
+
 #include "game/player.h"
 #include "game/terrain.h"
 #include "game/gamemap.h"
@@ -800,6 +804,28 @@ QVector<qint32> Building::getRepairTypes()
     return retList;
 }
 
+std::optional<qint32> Building::quoteDawnBaseRepairSteps()
+{
+    const QJSValueList arguments{getJsThis(), GameMap::getMapJsThis(m_pMap)};
+    const auto quote = Interpreter::getInstance()->doFunction(m_BuildingID, QStringLiteral("quoteDawnBaseRepairSteps"), arguments);
+    if (!quote.isNumber())
+        return std::nullopt;
+    const double steps = quote.toNumber();
+    if (steps < 0 || steps > std::numeric_limits<qint32>::max() || std::trunc(steps) != steps)
+        return std::nullopt;
+    return static_cast<qint32>(steps);
+}
+
+std::optional<double> Building::quoteOwnDawnFuelShare()
+{
+    const QJSValueList arguments{getJsThis(), GameMap::getMapJsThis(m_pMap)};
+    const auto quote = Interpreter::getInstance()->doFunction(m_BuildingID, QStringLiteral("quoteOwnDawnFuelShare"), arguments);
+    if (!quote.isNumber())
+        return std::nullopt;
+    const auto share = quote.toNumber();
+    return share >= 0.0 && share <= 1.0 ? std::optional(share) : std::nullopt;
+}
+
 QStringList Building::getConstructionList()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
@@ -1282,6 +1308,13 @@ bool Building::isCaptureBuilding()
 bool Building::isMissile()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
+    const QString actionId = QLatin1String(CoreAI::ACTION_MISSILE);
+    const auto launchLookup = pInterpreter->callbackRegistry().lookupFallback(actionId, QStringLiteral("getMissileLaunchBuildings"));
+    if (launchLookup.state == CallbackLookupState::Callable)
+    {
+        QJSValue erg = pInterpreter->invokeResolved(launchLookup.handle, GameMap::getMapJsThis(m_pMap));
+        return Interpreter::toStringList(erg).contains(m_BuildingID);
+    }
     if (QJSValue func = pInterpreter->tryResolveSlot(CoreAI::ACTION_MISSILE, JsCallbackId::GetMissileBuildings);
         func.isCallable())
     {

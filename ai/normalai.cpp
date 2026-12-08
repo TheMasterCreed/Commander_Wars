@@ -14,6 +14,8 @@
 #include "game/building.h"
 #include "game/unitpathfindingsystem.h"
 
+#include "ai/counterdamagememo.h"
+#include "ai/influencecontest.h"
 #include "ai/normalai.h"
 #include "ai/targetedunitpathfindingsystem.h"
 
@@ -23,9 +25,19 @@
 namespace
 {
 const QString COUNTERPOINT_PROFILE_INI = QStringLiteral("normal/counterpoint.ini");
+constexpr qint32 FUNDS_MODE_ROLL_HIGH = 100;
 }
 
+const QString NormalAi::DEFAULT_INI_FILE = QStringLiteral("normal.ini");
+const QString NormalAi::DEFAULT_JS_NAME = QStringLiteral("NORMALAI");
+
 NormalAi::NormalAi(GameMap *pMap, const QString &configurationFile, GameEnums::AiTypes aiType, const QString &jsName)
+    : NormalAi(pMap, configurationFile, aiType, jsName, ScriptBinding::Immediate)
+{
+}
+
+NormalAi::NormalAi(GameMap *pMap, const QString &configurationFile, GameEnums::AiTypes aiType,
+                   const QString &jsName, ScriptBinding binding)
     : CoreAI(pMap, aiType, jsName),
     m_InfluenceFrontMap(pMap, m_IslandMaps),
     m_captureBuildingSelector(*this),
@@ -36,7 +48,10 @@ NormalAi::NormalAi(GameMap *pMap, const QString &configurationFile, GameEnums::A
 #endif
     CONSOLE_PRINT("Creating normal ai", GameConsole::eDEBUG);
     Interpreter::setCppOwnerShip(this);
-    setupJsThis(this);
+    if (binding == ScriptBinding::Immediate)
+    {
+        setupJsThis(this);
+    }
     m_timer.setSingleShot(false);
     connect(&m_timer, &QTimer::timeout, this, &NormalAi::process, Qt::QueuedConnection);
     m_iniData = {
@@ -184,29 +199,38 @@ NormalAi::NormalAi(GameMap *pMap, const QString &configurationFile, GameEnums::A
     m_BuildingChanceModifier.insert("MECH", 1.1f);
 }
 
-void NormalAi::process()
+bool NormalAi::holdForPause()
 {
-    AI_CONSOLE_PRINT("NormalAi::process()", GameConsole::eDEBUG);
     if (m_pause)
     {
         m_timer.start(1000);
+        return true;
+    }
+    m_timer.stop();
+    return false;
+}
+
+void NormalAi::process()
+{
+    AI_CONSOLE_PRINT("NormalAi::process()", GameConsole::eDEBUG);
+    if (holdForPause())
+    {
         return;
     }
-    else
-    {
-        m_timer.stop();
-    }
     spQmlVectorBuilding pBuildings = m_pPlayer->getSpBuildings();
-    pBuildings->randomize();
+    {
+        AiRandomScope randomScope(*this);
+        pBuildings->randomize(randomScope.stream());
+    }
     spQmlVectorUnit pUnits = m_pPlayer->getSpUnits();
     spQmlVectorUnit pEnemyUnits;
     spQmlVectorBuilding pEnemyBuildings;
-    qint32 cost = 0;
-    m_pPlayer->getSiloRockettarget(2, 3, cost);
+    const qint32 cost = m_pPlayer->getSiloRockettargetDamage(Player::DEFAULT_SILO_TARGET_RADIUS,
+                                                             Player::DEFAULT_SILO_TARGET_DAMAGE);
     m_missileTarget = (cost >= m_minSiloDamage);
     // Special production actions are claimed inside useBuilding, so planning has to be ready first.
     m_productionSystem.prepareProduction(pBuildings.get(), pUnits.get());
-    if (useBuilding(pBuildings, pUnits))
+    if (useBuildingActions(pBuildings, pUnits))
     {
     }
     else
@@ -258,6 +282,11 @@ void NormalAi::process()
             }
         }
     }
+}
+
+bool NormalAi::useBuildingActions(spQmlVectorBuilding & pBuildings, spQmlVectorUnit & pUnits)
+{
+    return useBuilding(pBuildings, pUnits);
 }
 
 void NormalAi::toggleAiPause()
@@ -316,7 +345,8 @@ void NormalAi::onGameStart()
     if (m_pMap != nullptr &&
         m_pMap->getGameRules() != nullptr &&
         m_pMap->getGameRules()->getAiBehaviorMode() == GameEnums::AiBehavior_Counterpoint &&
-        getAiType() == GameEnums::AiTypes_Normal &&
+        (getAiType() == GameEnums::AiTypes_Normal ||
+         getAiType() == GameEnums::AiTypes_Coordinated) &&
         getLoadedIniCount(COUNTERPOINT_PROFILE_INI) == 0)
     {
         loadIni(COUNTERPOINT_PROFILE_INI);
@@ -1173,7 +1203,7 @@ bool NormalAi::moveUnit(spGameAction &pAction, MoveUnitData *pUnitData, spQmlVec
                     (ret[0].z() >= -pUnit->getCoUnitValue() * m_minSuicideDamage ||
                      lockedUnit))
                 {
-                    qint32 selection = GlobalUtils::randIntBase(0, ret.size() - 1);
+                    qint32 selection = randomIntBase(0, ret.size() - 1);
                     QVector3D target = ret[selection];
                     CoreAI::addSelectedFieldData(pAction, QPoint(static_cast<qint32>(target.x()),
                                                                  static_cast<qint32>(target.y())));
@@ -1245,7 +1275,7 @@ bool NormalAi::moveUnit(spGameAction &pAction, MoveUnitData *pUnitData, spQmlVec
                         if (pAction->canBePerformed())
                         {
                             spMarkedFieldData pData = pAction->getMarkedFieldStepData();
-                            QPoint point = pData->getPoints()->at(GlobalUtils::randIntBase(0, pData->getPoints()->size() - 1));
+                            QPoint point = pData->getPoints()->at(randomIntBase(0, pData->getPoints()->size() - 1));
                             CoreAI::addSelectedFieldData(pAction, point);
                             emit sigPerformAction(pAction);
                             return true;
@@ -1263,7 +1293,7 @@ bool NormalAi::moveUnit(spGameAction &pAction, MoveUnitData *pUnitData, spQmlVec
                     getBestAttacksFromField(pUnit, pAction, ret, moveTargets);
                     if (ret.size() > 0 && ret[0].z() >= -pUnit->getCoUnitValue() * m_minSuicideDamage)
                     {
-                        qint32 selection = GlobalUtils::randIntBase(0, ret.size() - 1);
+                        qint32 selection = randomIntBase(0, ret.size() - 1);
                         QVector3D target = ret[selection];
                         CoreAI::addSelectedFieldData(pAction, QPoint(static_cast<qint32>(target.x()),
                                                                      static_cast<qint32>(target.y())));
@@ -1315,7 +1345,7 @@ bool NormalAi::suicide(spGameAction &pAction, Unit *pUnit, UnitPathFindingSystem
     CoreAI::getBestTarget(pUnit, pAction, &turnPfs, ret, moveTargetFields, movepoints + 1);
     if (ret.size() > 0 && ret[0].z() >= -pUnit->getCoUnitValue() * m_minSuicideDamage)
     {
-        qint32 selection = GlobalUtils::randIntBase(0, ret.size() - 1);
+        qint32 selection = randomIntBase(0, ret.size() - 1);
         QVector3D target = ret[selection];
         auto path = turnPfs.getPathFast(static_cast<qint32>(moveTargetFields[selection].x()),
                                         static_cast<qint32>(moveTargetFields[selection].y()));
@@ -1625,7 +1655,7 @@ float NormalAi::calculateCounterDamage(MoveUnitData &curUnitData, QPoint newPosi
     Interpreter *pInterpreter = Interpreter::getInstance();
     pInterpreter->threadProcessEvents();
     Unit *pUnit = curUnitData.pUnit.get();
-    std::map<QString, qint32> unitDamageData;
+    CounterDamage::Memo<QString> unitDamageData;
     float counterDamage = 0;
     for (auto &enemyData : m_EnemyUnits)
     {
@@ -1636,11 +1666,7 @@ float NormalAi::calculateCounterDamage(MoveUnitData &curUnitData, QPoint newPosi
             qint32 distance = GlobalUtils::getDistance(newPosition, enemyPos);
             qint32 maxFireRange = enemyData.maxFireRange;
             bool hasDamage = unitDamageData.contains(pNextEnemy->getUnitID());
-            float unitDamage = -1;
-            if (hasDamage)
-            {
-                unitDamage = unitDamageData[pNextEnemy->getUnitID()];
-            }
+            float unitDamage = unitDamageData.value(pNextEnemy->getUnitID());
             qint32 moveRange = 0;
             bool canMoveAndFire = false;
             if (distance <= enemyData.movementPoints + maxFireRange)
@@ -1679,7 +1705,7 @@ float NormalAi::calculateCounterDamage(MoveUnitData &curUnitData, QPoint newPosi
                                                                        ignoreOutOfVisionRange);
                             if (damageData.x() >= 0)
                             {
-                                unitDamageData.insert_or_assign(pNextEnemy->getUnitID(), damageData.x() * Unit::MAX_UNIT_HP / pNextEnemy->getHp());
+                                unitDamageData.store(pNextEnemy->getUnitID(), damageData.x() * Unit::MAX_UNIT_HP / pNextEnemy->getHp(), enemyDamage);
                             }
                         }
                         if (damageData.x() >= m_notAttackableDamage)
@@ -1729,7 +1755,7 @@ float NormalAi::calculateCounterDamage(MoveUnitData &curUnitData, QPoint newPosi
                                                                                ignoreOutOfVisionRange);
                                     if (damageData.x() >= 0)
                                     {
-                                        unitDamageData.insert_or_assign(pNextEnemy->getUnitID(), damageData.x() * Unit::MAX_UNIT_HP / pNextEnemy->getHp());
+                                        unitDamageData.store(pNextEnemy->getUnitID(), damageData.x() * Unit::MAX_UNIT_HP / pNextEnemy->getHp(), enemyDamage);
                                     }
                                 }
                                 found = true;
@@ -1799,7 +1825,7 @@ float NormalAi::calculateCounterDamage(MoveUnitData &curUnitData, QPoint newPosi
 float NormalAi::calculateCounteBuildingDamage(Unit *pUnit, QPoint newPosition, spQmlVectorBuilding &pBuildings, spQmlVectorBuilding &pEnemyBuildings) const
 {
     float counterDamage = 0.0f;
-    for (auto &pBuilding : pEnemyBuildings->getVector())
+    for (auto &pBuilding : pBuildings->getVector())
     {
         counterDamage += calcBuildingDamage(pUnit, newPosition, pBuilding.get());
     }
@@ -2063,18 +2089,8 @@ void NormalAi::calcVirtualDamage()
 float NormalAi::getMapInfluenceModifier(Unit *pUnit, qint32 x, qint32 y) const
 {
     const auto *info = m_InfluenceFrontMap.getInfluenceInfo(x, y);
-    float enemyInfluence = info->getEnemyInfluence();
-    float ownInfluence = info->getOwnInfluence();
-    float influence = 0.0f;
+    const float influence = InfluenceContest::getRatio(info->getOwnInfluence(), info->getEnemyInfluence());
     float influenceDamage = 0.0f;
-    if (enemyInfluence > ownInfluence && ownInfluence > 0)
-    {
-        influence = 1.0f - ownInfluence / enemyInfluence;
-    }
-    else if (enemyInfluence > 0)
-    {
-        influence = - (1.0f - enemyInfluence / ownInfluence);
-    }
     if (qAbs(influence) > m_influenceIgnoreValue)
     {
         influenceDamage = influence * pUnit->getCoUnitValue() * m_influenceMultiplier;
@@ -2155,7 +2171,7 @@ bool NormalAi::buildUnits(spQmlVectorBuilding &pBuildings, spQmlVectorUnit &pUni
     // calc average costs if we would build same cost units on every building
     float fundsPerFactory = funds - m_cappedFunds * (productionBuildings - 1) * m_fundsPerBuildingFactorD;
     AI_CONSOLE_PRINT("NormalAI: Funds: " + QString::number(funds) + " funds for the next factory: " + QString::number(fundsPerFactory), GameConsole::eDEBUG);
-    auto chance = GlobalUtils::randInt(0, 100);
+    auto chance = randomInt(0, FUNDS_MODE_ROLL_HIGH);
     if (funds >= m_spamingFunds && productionBuildings > 1 && chance <= m_spamLightUnitChance)
     {
         fundsPerFactory = m_spamingFunds;
@@ -2356,7 +2372,7 @@ bool NormalAi::buildUnits(spQmlVectorBuilding &pBuildings, spQmlVectorUnit &pUni
 
     if (buildingIdx.size() > 0)
     {
-        qint32 item = GlobalUtils::randIntBase(0, buildingIdx.size() - 1);
+        qint32 item = randomIntBase(0, buildingIdx.size() - 1);
         Building *pBuilding = pBuildings->at(buildingIdx[item]);
         pAction->setTarget(QPoint(pBuilding->Building::getX(), pBuilding->Building::getY()));
         spMenuData pData = pAction->getMenuStepData();

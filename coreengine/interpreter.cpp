@@ -6,6 +6,14 @@
 #include "coreengine/gameconsole.h"
 #include "coreengine/virtualpaths.h"
 
+#ifdef COW_COUNTERPOINT_TESTING
+#include "tests/counterpoint_ai/counterpointtestsupport.h"
+#endif
+
+#ifdef COW_AI_ARENA_TESTING
+#include "tests/arena/arenatestsupport.h"
+#endif
+
 #include "resource_management/fontmanager.h"
 #include "resource_management/cospritemanager.h"
 #include "resource_management/terrainmanager.h"
@@ -209,6 +217,24 @@ void Interpreter::init()
     QJSValue movementTableManager = newQObject(MovementTableManager::getInstance());
     globalObject().setProperty("movementTableManager", movementTableManager);
 
+#ifdef COW_COUNTERPOINT_TESTING
+    if (qEnvironmentVariable("COW_COUNTERPOINT_TEST") == QStringLiteral("1"))
+    {
+        auto* pTestSupport = new CounterpointTestSupport(this);
+        setCppOwnerShip(pTestSupport);
+        globalObject().setProperty(QStringLiteral("counterpointTest"), newQObject(pTestSupport));
+    }
+#endif
+
+#ifdef COW_AI_ARENA_TESTING
+    if (qEnvironmentVariable(AiArenaTestSupport::ENVIRONMENT_FLAG) == QStringLiteral("1"))
+    {
+        auto* pTestSupport = new AiArenaTestSupport(this);
+        setCppOwnerShip(pTestSupport);
+        globalObject().setProperty(AiArenaTestSupport::JS_GLOBAL_NAME, newQObject(pTestSupport));
+    }
+#endif
+
     GameEnums::registerEnums();
 
     installExtensions(QJSEngine::Extension::AllExtensions);
@@ -250,6 +276,7 @@ bool Interpreter::openScript(const QString & script, bool setup)
         // QJSEngine drops the name of a qrc script when the path starts with a doubled slash
         const QString scriptName = GlobalUtils::collapseDoubleSlashes(script);
         m_scriptFunctionSource->storeScriptText(scriptName, contents);
+        ++m_realmEntries;
         m_mapGlobalClean = false;
         QJSValue value = evaluate(contents, scriptName);
         m_mapGlobalClean = false;
@@ -273,6 +300,7 @@ bool Interpreter::loadScript(const QString & content, const QString & script)
     CONSOLE_PRINT_MODULE("Interpreter::loadScript: " + script, GameConsole::eDEBUG, GameConsole::eJavaScript);
     const QString scriptName = GlobalUtils::collapseDoubleSlashes(script);
     m_scriptFunctionSource->storeScriptText(scriptName, content);
+    ++m_realmEntries;
     m_mapGlobalClean = false;
     QJSValue value = evaluate(content, scriptName);
     m_mapGlobalClean = false;
@@ -293,6 +321,7 @@ QJSValue Interpreter::doFunction(const QString & func, const QJSValueList& args)
     clearJsStack();
     QJSValue funcPointer = m_globalObject.property(func);
     ++m_inJsCall;
+    ++m_realmEntries;
     m_mapGlobalClean = false;
     QJSValue ret = funcPointer.call(args);
     m_mapGlobalClean = false;
@@ -316,6 +345,7 @@ QJSValue Interpreter::doFunction(const QString & obj, const QString & func, cons
     {
         QJSValue funcPointer = resolved.handle;
         ++m_inJsCall;
+        ++m_realmEntries;
         m_mapGlobalClean = false;
         ret = funcPointer.call(args);
         m_mapGlobalClean = false;
@@ -345,6 +375,7 @@ QJSValue Interpreter::doString(const QString & task)
 {
     clearJsStack();
     ++m_inJsCall;
+    ++m_realmEntries;
     m_mapGlobalClean = false;
     QJSValue value = evaluate(task, "GameCode");
     m_mapGlobalClean = false;
@@ -369,24 +400,28 @@ void Interpreter::printError(const QJSValue & value)
 
 void Interpreter::pushInt(const QString & name, qint32 value)
 {
+    ++m_realmEntries;
     globalObject().setProperty(name, value);
     invalidateScriptEpoch();
 }
 
 void Interpreter::pushDouble(const QString & name, double value)
 {
+    ++m_realmEntries;
     globalObject().setProperty(name, value);
     invalidateScriptEpoch();
 }
 
 void Interpreter::pushString(const QString & name, const QString & value)
 {
+    ++m_realmEntries;
     globalObject().setProperty(name, value);
     invalidateScriptEpoch();
 }
 
 void Interpreter::pushObject(const QString & name, QObject* object)
 {
+    ++m_realmEntries;
     QJSValue newQObj = newQObject(object);
     globalObject().setProperty(name, newQObj);
     invalidateScriptEpoch();
@@ -463,12 +498,14 @@ QString Interpreter::getGlobalString(const QString & var)
 
 QJSValue Interpreter::getGlobal(const QString & var)
 {
+    ++m_realmEntries;
     QJSValue value = globalObject().property(var);
     return value;
 }
 
 void Interpreter::setGlobal(const QString & var, const QJSValue & obj)
 {
+    ++m_realmEntries;
     m_globalObject.setProperty(var, obj);
     m_mapGlobalClean = false;
     invalidateScriptEpoch();
@@ -589,6 +626,7 @@ QJSValue Interpreter::invokeResolvedAtDepth(const QJSValue& func, std::size_t de
     Q_ASSERT(thread() == QThread::currentThread());
     clearJsStack();
     ++m_inJsCall;
+    ++m_realmEntries;
     m_mapGlobalClean = false;
     QJSValue ret = func.call(m_argScratchPool[depth]);
     m_mapGlobalClean = false;

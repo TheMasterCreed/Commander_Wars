@@ -63,17 +63,21 @@ var Constructor = function()
         animation.setSound("moveair.wav", -2);
         return animation;
     };
+    this.getDawnFuelUpkeep = function(unit, position, hidden, map)
+    {
+        var fuelCosts = 5 + unit.getFuelCostModifier(position, 5);
+        if (fuelCosts < 0)
+        {
+            fuelCosts = 0;
+        }
+        return fuelCosts;
+    };
     this.startOfTurn = function(unit, map)
     {
         if (unit.getTerrain() !== null)
         {
             // pay unit upkeep
-            var fuelCosts = 5 + unit.getFuelCostModifier(Qt.point(unit.getX(), unit.getY()), 5);
-            if (fuelCosts < 0)
-            {
-                fuelCosts = 0;
-            }
-            unit.setFuel(unit.getFuel() - fuelCosts);
+            unit.setFuel(unit.getFuel() - unit.getDawnFuelUpkeep(Qt.point(unit.getX(), unit.getY()), unit.getHidden()));
         }
     };
     this.getTerrainAnimationBase = function(unit, terrain, defender, map)
@@ -113,3 +117,5 @@ var Constructor = function()
 
 Constructor.prototype = UNIT;
 var WATERPLANE = new Constructor();
+WATERPLANE.dawnFuelQuoteHandler = WATERPLANE.startOfTurn;
+WATERPLANE.dawnFuelQuoteGetter = WATERPLANE.getDawnFuelUpkeep;

@@ -446,6 +446,23 @@
                 <x>10</x>
                 <y>lastY + lastHeight + 10</y>
                 <width>300</width>
+                <text>QT_TRANSLATE_NOOP("GAME","Coordinated AI horizon:")</text>
+                <font>"main"</font>
+                <fontSize>24</fontSize>
+            </Label>
+            <DropDownMenu>
+                <x>lastX + lastWidth + 10</x>
+                <y>lastY</y>
+                <width>200</width>
+                <tooltip>QT_TRANSLATE_NOOP("GAME","Lookahead turn horizon for Coordinated AI (Auto scales with map size; 4-20 overrides the horizon).")</tooltip>
+                <startValue>OptionMenu.getCoordinatedHorizonIndex()</startValue>
+                <items>OptionMenu.getCoordinatedHorizonModes()</items>
+                <onEvent>OptionMenu.setCoordinatedHorizonIndex(input)</onEvent>
+            </DropDownMenu>
+            <Label>
+                <x>10</x>
+                <y>lastY + lastHeight + 10</y>
+                <width>300</width>
                 <text>QT_TRANSLATE_NOOP("GAME","Show PC cursor:")</text>
                 <font>"main"</font>
                 <fontSize>24</fontSize>

@@ -1,4 +1,6 @@
 #include "ai/coreai.h"
+#include "ai/buildingthreat.h"
+#include "ai/fastbattleestimate.h"
 #include "ai/targetedunitpathfindingsystem.h"
 #include "ai/aiprocesspipe.h"
 
@@ -9,6 +11,7 @@
 #include "game/player.h"
 #include "game/co.h"
 #include "game/actionperformer.h"
+#include "game/gameanimation/gameanimationfactory.h"
 
 #include "menue/basegamemenu.h"
 
@@ -24,9 +27,19 @@
 #include <QSettings>
 #include <map>
 
+static_assert(FastBattleEstimate::HP_SCALE == Unit::MAX_UNIT_HP, "the pure estimate must use the engine hp scale");
+static_assert(BuildingThreat::HP_SCALE == Unit::MAX_UNIT_HP, "the building threat must use the engine hp scale");
+
 namespace
 {
 const QString BUILDING_MENU_RESULT_FUNCTION = QStringLiteral("onBuildingMenuItemResult");
+// Pin seed serialization across Qt upgrades.
+constexpr QDataStream::Version AI_SEED_STREAM_VERSION = QDataStream::Version::Qt_6_5;
+const QString AI_SEED_NAMESPACE = QStringLiteral("coordinated-ai-core");
+constexpr AiRandomAlgorithm AI_RANDOM_ALGORITHM = AiRandomAlgorithm::V2;
+constexpr qint32 AI_RANDOM_FIRST_GENERATION = 0;
+constexpr qint32 FLARE_TIE_BREAK_HIGH = 10;
+constexpr qint32 FLARE_TIE_BREAK_THRESHOLD = 5;
 }
 
 const char* const CoreAI::ACTION_WAIT = "ACTION_WAIT";
@@ -70,6 +83,12 @@ const char* const CoreAI::ACTION_PRODUCE_OOZIUM_FREE = "ACTION_PRODUCE_OOZIUM_FR
 
 const char* const CoreAI::UNIT_INFANTRY = "INFANTRY";
 const char* const CoreAI::BUILDING_HQ = "HQ";
+
+const char* const CoreAI::AI_RANDOM_ALGORITHM_VARIABLE = "CORE_AI_RANDOM_ALGORITHM";
+const char* const CoreAI::AI_RANDOM_PLAYER_VARIABLE = "CORE_AI_RANDOM_PLAYER";
+const char* const CoreAI::AI_RANDOM_DAY_VARIABLE = "CORE_AI_RANDOM_DAY";
+const char* const CoreAI::AI_RANDOM_SEED_VARIABLE = "CORE_AI_RANDOM_SEED";
+const char* const CoreAI::AI_RANDOM_DRAW_COUNTER_VARIABLE = "CORE_AI_RANDOM_DRAW_COUNTER";
 
 std::map<QString, float> CoreAI::m_baseDamageTable;
 
@@ -334,7 +353,9 @@ void CoreAI::nextAction()
         if (m_pMenu != nullptr &&
             m_pMap != nullptr &&
             m_pPlayer == m_pMap->getCurrentPlayer() &&
-            m_pMenu->getGameStarted())
+            m_pMenu->getGameStarted() &&
+            (m_pMenu->getActionPerformer() == nullptr || !m_pMenu->getActionPerformer()->getActionRunning()) &&
+            GameAnimationFactory::getAnimationCount() == 0)
         {
             if (m_pause)
             {
@@ -370,8 +391,9 @@ void CoreAI::prepareEnemieData(spQmlVectorUnit & pUnits, spQmlVectorBuilding &pB
         pEnemyUnits->pruneEnemies(pUnits.get(), pBuildings.get(), m_ownBuildingPruneRange, m_enemyPruneRange);
         pEnemyBuildings->pruneEnemieBuildings(pUnits, m_enemyPruneRange);
     }
-    pEnemyUnits->randomize();
-    pEnemyBuildings->randomize();
+    AiRandomScope randomScope(*this);
+    pEnemyUnits->randomize(randomScope.stream());
+    pEnemyBuildings->randomize(randomScope.stream());
 }
 
 bool CoreAI::contains(std::vector<QVector3D>& points, const QPoint & point)
@@ -520,12 +542,7 @@ float CoreAI::calcBuildingDamage(Unit* pUnit, const QPoint newPosition, Building
                 {
                     if (pTargets->contains(pos))
                     {
-                        float damage = pBuilding->getDamage(pUnit);
-                        if (damage > pUnit->getHp())
-                        {
-                            damage = pBuilding->getHp();
-                        }
-                        counterDamage = damage / Unit::MAX_UNIT_HP * pUnit->getUnitCosts();
+                        counterDamage = BuildingThreat::threatValue(pBuilding->getDamage(pUnit), BuildingThreat::Target{pUnit->getHp(), pUnit->getUnitCosts()});
                     }
                 }
             }
@@ -740,9 +757,7 @@ void CoreAI::getAttacksFromField(Unit* pUnit, spGameAction & pAction, std::vecto
                 DamageData data;
                 data.x = target.x();
                 data.y = target.y();
-                data.fundsDamage = dmg.fundsDamage;
-                data.hpDamage = dmg.atkHpDamage;
-                data.hpDamageDifference = dmg.hpDamage;
+                FastBattleEstimate::fillDamageData(dmg, data);
                 ret.push_back(data);
                 QPoint point = pAction->getActionTarget();
                 moveTargetFields.push_back(QVector3D(point.x(), point.y(), 1 + stealthMalus));
@@ -782,27 +797,14 @@ bool CoreAI::isAttackOnTerrainAllowed(Terrain* pTerrain, float damage) const
 
 CoreAI::FundsDamageData CoreAI::calcFundsDamage(const QRectF & damage, Unit* pAtk, Unit* pDef) const
 {
-    float atkDamage = static_cast<float>(damage.x()) / Unit::MAX_UNIT_HP;
-    if (atkDamage > pDef->getHp())
-    {
-        atkDamage = pDef->getHp();
-    }
-    float hpDamage = atkDamage;
-    float fundsDamage = pDef->getUnitCosts() * atkDamage / Unit::MAX_UNIT_HP;
-    if (damage.width() >= 0.0)
-    {
-        hpDamage -= damage.width() / Unit::MAX_UNIT_HP;
-        float counterDamage = static_cast<float>(damage.width()) / Unit::MAX_UNIT_HP;
-        if (counterDamage > pAtk->getHp())
-        {
-            counterDamage = pAtk->getHp();
-        }
-        fundsDamage -= pAtk->getUnitCosts() * counterDamage / Unit::MAX_UNIT_HP * m_ownUnitValue;
-    }
+    const auto estimate = FastBattleEstimate::evaluate(damage.x(), damage.width(),
+                                                       FastBattleEstimate::Combatant{pAtk->getHp(), pAtk->getUnitCosts()},
+                                                       FastBattleEstimate::Combatant{pDef->getHp(), pDef->getUnitCosts()},
+                                                       m_ownUnitValue);
     FundsDamageData dmg;
-    dmg.atkHpDamage = atkDamage;
-    dmg.fundsDamage = fundsDamage;
-    dmg.hpDamage = hpDamage;
+    dmg.atkHpDamage = estimate.attackerHpDamage;
+    dmg.fundsDamage = estimate.fundsDamage;
+    dmg.hpDamage = estimate.hpDamageDifference;
     return dmg;
 }
 
@@ -1724,7 +1726,8 @@ void CoreAI::getBestFlareTarget(Unit* pUnit, spGameAction & pAction, UnitPathFin
                                 flareTarget  = target;
                                 moveTargetField  = targetPos;
                             }
-                            else if (score == currentScore && GlobalUtils::randInt(0, 10) > 5)
+                            else if (score == currentScore &&
+                                     randomInt(0, FLARE_TIE_BREAK_HIGH) > FLARE_TIE_BREAK_THRESHOLD)
                             {
                                 flareTarget  = target;
                                 moveTargetField  = targetPos;
@@ -2306,6 +2309,126 @@ void CoreAI::resetToTurnStart()
     resetMoveMap();
 }
 
+qint32 CoreAI::randomInt(qint32 low, qint32 high)
+{
+    return drawRandomInt(low, high, LegacyRandomFunction::Seeded);
+}
+
+qint32 CoreAI::randomIntBase(qint32 low, qint32 high)
+{
+    return drawRandomInt(low, high, LegacyRandomFunction::Unseeded);
+}
+
+CoreAI::AiRandomScope::AiRandomScope(CoreAI & ai)
+    : m_ai(ai),
+      m_pStream(ai.usesLegacyAiRandom() ? nullptr : &ai.m_aiRandom)
+{
+    if (m_pStream == nullptr)
+    {
+        return;
+    }
+    if (m_ai.m_aiRandomScopeDepth == 0)
+    {
+        m_ai.ensureAiRandomSeeded();
+    }
+    ++m_ai.m_aiRandomScopeDepth;
+}
+
+CoreAI::AiRandomScope::~AiRandomScope()
+{
+    if (m_pStream == nullptr)
+    {
+        return;
+    }
+    --m_ai.m_aiRandomScopeDepth;
+    if (m_ai.m_aiRandomScopeDepth == 0)
+    {
+        m_ai.storeAiRandomStream();
+    }
+}
+
+AiRandom * CoreAI::AiRandomScope::stream()
+{
+    return m_pStream;
+}
+
+qint32 CoreAI::drawRandomInt(qint32 low, qint32 high, LegacyRandomFunction legacyFunction)
+{
+    AiRandomScope randomScope(*this);
+    AiRandom * random = randomScope.stream();
+    if (random != nullptr)
+    {
+        return random->bounded(low, high);
+    }
+    return legacyFunction == LegacyRandomFunction::Seeded ? GlobalUtils::randInt(low, high)
+                                                          : GlobalUtils::randIntBase(low, high);
+}
+
+quint32 CoreAI::deriveAiSeed(AiRandomAlgorithm algorithmVersion, qint32 generation) const
+{
+    if (m_pMap == nullptr || m_pPlayer == nullptr)
+    {
+        CONSOLE_PRINT("Ai seed unavailable, falling back to a shared stream", GameConsole::eERROR);
+        return 0;
+    }
+    return AiRandom::deriveSeed(AI_SEED_NAMESPACE,
+                                AI_SEED_STREAM_VERSION,
+                                static_cast<qint32>(algorithmVersion),
+                                m_pPlayer->getPlayerID(),
+                                m_pMap->getCurrentDay(),
+                                generation,
+                                m_pMap->getMapHash());
+}
+
+void CoreAI::ensureAiRandomSeeded()
+{
+    const qint32 playerId = (m_pPlayer != nullptr) ? m_pPlayer->getPlayerID() : -1;
+    const qint32 currentDay = (m_pMap != nullptr) ? m_pMap->getCurrentDay() : -1;
+    // Stored state is the only copy that survives deserialization.
+    if (restoreAiRandomState(playerId, currentDay))
+    {
+        return;
+    }
+    m_aiRandom.reseed(deriveAiSeed(AI_RANDOM_ALGORITHM, AI_RANDOM_FIRST_GENERATION));
+    storeAiRandomState(playerId, currentDay);
+}
+
+bool CoreAI::restoreAiRandomState(qint32 playerId, qint32 currentDay)
+{
+    ScriptVariable* pAlgorithm = m_Variables.getVariable(AI_RANDOM_ALGORITHM_VARIABLE);
+    ScriptVariable* pPlayerId = m_Variables.getVariable(AI_RANDOM_PLAYER_VARIABLE);
+    ScriptVariable* pDay = m_Variables.getVariable(AI_RANDOM_DAY_VARIABLE);
+    ScriptVariable* pSeed = m_Variables.getVariable(AI_RANDOM_SEED_VARIABLE);
+    ScriptVariable* pDrawCounter = m_Variables.getVariable(AI_RANDOM_DRAW_COUNTER_VARIABLE);
+    if (pAlgorithm == nullptr || pPlayerId == nullptr || pDay == nullptr ||
+        pSeed == nullptr || pDrawCounter == nullptr)
+    {
+        return false;
+    }
+    if (pAlgorithm->readDataInt32() != static_cast<qint32>(AI_RANDOM_ALGORITHM) ||
+        pPlayerId->readDataInt32() != playerId ||
+        pDay->readDataInt32() != currentDay)
+    {
+        return false;
+    }
+    m_aiRandom.restore(pSeed->readDataUint32(), pDrawCounter->readDataUint32());
+    return true;
+}
+
+void CoreAI::storeAiRandomState(qint32 playerId, qint32 currentDay)
+{
+    m_Variables.createVariable(AI_RANDOM_ALGORITHM_VARIABLE)->writeDataInt32(static_cast<qint32>(AI_RANDOM_ALGORITHM));
+    m_Variables.createVariable(AI_RANDOM_PLAYER_VARIABLE)->writeDataInt32(playerId);
+    m_Variables.createVariable(AI_RANDOM_DAY_VARIABLE)->writeDataInt32(currentDay);
+    storeAiRandomStream();
+}
+
+void CoreAI::storeAiRandomStream()
+{
+    m_Variables.createVariable(AI_RANDOM_SEED_VARIABLE)->writeDataUint32(m_aiRandom.getSeed());
+    m_Variables.createVariable(AI_RANDOM_DRAW_COUNTER_VARIABLE)->writeDataUint32(m_aiRandom.getDrawCounter());
+}
+
 void CoreAI::finishTurn()
 {
     AI_CONSOLE_PRINT("CoreAI::finishTurn(()", GameConsole::eDEBUG);
@@ -2474,7 +2597,7 @@ void CoreAI::addBuildingActionFieldStep(spGameAction & pAction)
     addSelectedFieldData(pAction, target);
 }
 
-QPoint CoreAI::pickFallbackBuildingActionTarget(const spMarkedFieldData & pData) const
+QPoint CoreAI::pickFallbackBuildingActionTarget(const spMarkedFieldData & pData)
 {
     QPoint target(0, 0);
     qint32 maxValue = std::numeric_limits<qint32>::lowest();
@@ -2518,7 +2641,7 @@ QPoint CoreAI::pickFallbackBuildingActionTarget(const spMarkedFieldData & pData)
         }
         if (index < 0)
         {
-            target = points.at(GlobalUtils::randIntBase(0, points.size() -1));
+            target = points.at(randomIntBase(0, points.size() - 1));
         }
         else
         {
@@ -2579,7 +2702,7 @@ bool CoreAI::handleBuildingActionMenuStep(spGameAction & pAction, spQmlVectorUni
         {
             return false;
         }
-        selection = GlobalUtils::randIntBase(0, items.size() - 1);
+        selection = randomIntBase(0, items.size() - 1);
     }
     if (selection == GameEnums::MenuSelection_Restart)
     {
@@ -2843,12 +2966,14 @@ qint32 CoreAI::getEnemyUnitCountNearOwnUnits(QmlVectorUnit * pUnits, QmlVectorUn
     qint32 count = 0;
     for (auto & pUnit : pEnemyUnits->getVector())
     {
-        if (pUnit->getHp() >= minHp &&
+        if (pUnit->onMap() &&
+            pUnit->getHp() >= minHp &&
             unitIds.contains(pUnit->getUnitID()))
         {
             for (auto & ownUnit : pUnits->getVector())
             {
-                if (GlobalUtils::getDistance(ownUnit->getPosition(), pUnit->getPosition()) <= distance)
+                if (ownUnit->onMap() &&
+                    GlobalUtils::getDistance(ownUnit->getPosition(), pUnit->getPosition()) <= distance)
                 {
                     ++count;
                     break;
@@ -2869,6 +2994,10 @@ qint32 CoreAI::getBuildingCountsOnEnemyIslands(QmlVectorUnit * pUnits, QmlVector
         bool reachable = false;
         for (auto & pUnit : pUnits->getVector())
         {
+            if (!pUnit->onMap())
+            {
+                continue;
+            }
             qint32 island = getIslandIndex(pUnit.get());
             if (onSameIsland(island, pUnit->getX(), pUnit->getY(), x, y))
             {
@@ -3018,10 +3147,14 @@ bool CoreAI::canTransportToEnemy(Unit* pUnit, Unit* pLoadedUnit, spQmlVectorUnit
     std::vector<QVector3D> targets;
     for (auto & pEnemy : pEnemyUnits->getVector())
     {
+        if (!pEnemy->onMap())
+        {
+            continue;
+        }
         qint32 x = pEnemy->Unit::getX();
         qint32 y = pEnemy->Unit::getY();
         qint32 targetIsland = m_IslandMaps[loadedUnitIslandIdx]->getIsland(x, y);
-        if (targetIsland >= 0  && !GlobalUtils::contains(checkedIslands, targetIsland))
+        if (targetIsland >= 0 && !GlobalUtils::contains(checkedIslands, targetIsland))
         {
             if (pLoadedUnit->isAttackable(pEnemy.get(), true))
             {
@@ -3114,24 +3247,26 @@ void CoreAI::getAttacksFromFieldFast(Unit* pUnit, QPoint position, std::span<con
                 DamageData data;
                 data.x = finalPos.x();
                 data.y = finalPos.y();
-                data.fundsDamage = dmg.fundsDamage;
-                data.hpDamage = dmg.hpDamage;
-                data.hpDamageDifference = dmg.hpDamage;
+                FastBattleEstimate::fillDamageData(dmg, data);
                 ret.push_back(data);
             }
         }
     }
 }
 
+QPointF CoreAI::getBaseDamageAgainst(Unit* pAttacker, Unit* pDefender)
+{
+    return getBaseDamage(pAttacker, pDefender);
+}
+
 QRectF CoreAI::calcUnitDamageFast(Unit* pAttacker, Unit* pDefender)
 {
+    const auto damage = FastBattleEstimate::exchangeBaseDamage(&CoreAI::getBaseDamageAgainst, pAttacker, pDefender);
     QRectF ret;
-    QPointF atkDmg = getBaseDamage(pAttacker, pDefender);
-    QPointF defDmg = getBaseDamage(pAttacker, pDefender);
-    ret.setX(atkDmg.x());
-    ret.setY(atkDmg.y());
-    ret.setWidth(defDmg.x());
-    ret.setHeight(defDmg.y());
+    ret.setX(damage.attack.x());
+    ret.setY(damage.attack.y());
+    ret.setWidth(damage.counter.x());
+    ret.setHeight(damage.counter.y());
     return ret;
 }
 

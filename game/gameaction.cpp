@@ -11,8 +11,31 @@
 #include "game/player.h"
 #include "game/co.h"
 
+#include <QScopedValueRollback>
+
 const char* const GameAction::INPUTSTEP_FIELD = "FIELD";
 const char* const GameAction::INPUTSTEP_MENU = "MENU";
+static constexpr quint32 ACTION_SEED_BOUND = std::numeric_limits<quint32>::max();
+
+#ifdef COW_ACTION_SEED_TESTING
+QRandomGenerator GameAction::m_pinnedSeedGenerator;
+bool GameAction::m_actionSeedsPinned{false};
+#endif
+
+namespace
+{
+class GlobalActionSeedContext final
+{
+public:
+    bool isActive() const { return GlobalUtils::getUseSeed(); }
+    void activate(quint32 seed)
+    {
+        GlobalUtils::seed(seed);
+        GlobalUtils::setUseSeed(true);
+    }
+    void deactivate() { GlobalUtils::setUseSeed(false); }
+};
+}
 
 GameAction::GameAction(GameMap* pMap)
     : m_target(-1, -1),
@@ -25,11 +48,11 @@ GameAction::GameAction(GameMap* pMap)
     Interpreter::setCppOwnerShip(this);
     setupJsThis(this);
     m_buffer.open(QIODevice::ReadWrite);
-    m_seed = QRandomGenerator::global()->bounded(std::numeric_limits<quint32>::max());
+    m_seed = nextActionSeed();
 }
 
 GameAction::GameAction(const QString & actionID, GameMap* pMap)
-    : GameAction(actionID, pMap, QRandomGenerator::global()->bounded(std::numeric_limits<quint32>::max()))
+    : GameAction(actionID, pMap, nextActionSeed())
 {
 }
 
@@ -46,6 +69,35 @@ GameAction::GameAction(const QString & actionID, GameMap* pMap, quint32 seed)
     Interpreter::setCppOwnerShip(this);
     setupJsThis(this);
     m_buffer.open(QIODevice::ReadWrite);
+}
+
+#ifdef COW_ACTION_SEED_TESTING
+void GameAction::pinActionSeeds(quint32 masterSeed)
+{
+    m_pinnedSeedGenerator.seed(masterSeed);
+    m_actionSeedsPinned = true;
+}
+
+void GameAction::unpinActionSeeds()
+{
+    m_actionSeedsPinned = false;
+}
+
+bool GameAction::getActionSeedsPinned()
+{
+    return m_actionSeedsPinned;
+}
+#endif
+
+quint32 GameAction::nextActionSeed()
+{
+#ifdef COW_ACTION_SEED_TESTING
+    if (m_actionSeedsPinned)
+    {
+        return m_pinnedSeedGenerator.bounded(ACTION_SEED_BOUND);
+    }
+#endif
+    return QRandomGenerator::global()->bounded(ACTION_SEED_BOUND);
 }
 
 void GameAction::setSeed(quint32 seed)
@@ -299,6 +351,22 @@ bool GameAction::canBePerformed(const QString & actionID, bool emptyField, Playe
     return false;
 }
 
+bool GameAction::canBePerformedAfterVacating(const QString &actionID, Player &player, Unit &occupant)
+{
+    if (getMovementTarget() != &occupant || getTargetUnit() == &occupant || occupant.getOwner() != &player)
+        return false;
+    const QScopedValueRollback<Unit *> preview(m_previewVacatingUnit, &occupant);
+    return canBePerformed(actionID, false, &player);
+}
+
+bool GameAction::canBePerformedAfterClearing(const QString &actionID, Player &player, Unit &occupant)
+{
+    if (getMovementTarget() != &occupant || getTargetUnit() == &occupant || !player.isEnemyUnit(&occupant))
+        return false;
+    const QScopedValueRollback<Unit *> preview(m_previewVacatingUnit, &occupant);
+    return canBePerformed(actionID, false, &player);
+}
+
 bool GameAction::isFinalStep()
 {
     return isFinalStep(m_actionID);
@@ -306,6 +374,8 @@ bool GameAction::isFinalStep()
 
 bool GameAction::isFinalStep(const QString & actionID)
 {
+    GlobalActionSeedContext seedContext;
+    GameActionSeed::Scope seedScope(seedContext, m_seed);
     Interpreter* pInterpreter = Interpreter::getInstance();
     QString function1 = "isFinalStep";
     QJSValueList args({getJsThis(),
@@ -475,6 +545,8 @@ Unit* GameAction::getMovementTarget()
     if (m_pMap->onMap(actionTarget.x(), actionTarget.y()))
     {
         pUnit = m_pMap->getTerrain(actionTarget.x(), actionTarget.y())->getUnit();
+        if (pUnit != nullptr && pUnit == m_previewVacatingUnit)
+            return nullptr;
         // ignore stealthed units
         if (pUnit != nullptr)
         {
@@ -548,7 +620,7 @@ void GameAction::serializeObject(QDataStream& stream) const
     {
         stream << static_cast<qint8>(data[i]);
     }
-    stream << m_seed;
+    GameActionSeed::write(stream, m_seed);
     qint32 size = m_MultiTurnPath.size();
     stream << size;
     for (qint32 i = 0; i < size; i++)
@@ -588,7 +660,7 @@ void GameAction::deserializeObject(QDataStream& stream)
         // stream into action buffer
         m_actionData << value;
     }
-    stream >> m_seed;
+    GameActionSeed::read(stream, m_seed);
     if (version > 1)
     {
         qint32 size = 0;

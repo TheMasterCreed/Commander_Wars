@@ -106,6 +106,9 @@ public:
     Q_INVOKABLE void nextTurnPlayerTimeout();
 signals:
     void sigPerformAction(spGameAction pGameAction, bool fromAiPipe = false);
+#ifdef COW_CREEDFISH_COACH
+    void sigPrePerformAction(spGameAction pGameAction);
+#endif
     void sigActionPerformed();
     void sigAiProcesseSendAction(spGameAction pGameAction);
 

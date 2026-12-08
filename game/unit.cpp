@@ -1,4 +1,7 @@
 #include <QColor>
+#include <QScopeGuard>
+#include <cmath>
+#include <limits>
 
 #include "3rd_party/oxygine-framework/oxygine/tween/tweentogglevisibility.h"
 
@@ -19,11 +22,21 @@
 #include "game/building.h"
 #include "game/player.h"
 #include "game/unit.h"
+#include "game/scopedcombatunitstate.h"
+#include "game/weaponrangecheck.h"
 #include "game/gameanimation/gameanimation.h"
 
 #include "menue/editormenue.h"
 
 static constexpr qreal FLOAT_PRECISION = 100.0f;
+
+static_assert(static_cast<qint32>(WeaponRangeCheck::WeaponType::Both) == GameEnums::WeaponType_Both);
+static_assert(static_cast<qint32>(WeaponRangeCheck::WeaponType::Direct) == GameEnums::WeaponType_Direct);
+static_assert(static_cast<qint32>(WeaponRangeCheck::WeaponType::Indirect) == GameEnums::WeaponType_Indirect);
+static_assert(static_cast<qint32>(WeaponRangeCheck::RangeCheck::All) == GameEnums::AttackRangeCheck_All);
+static_assert(static_cast<qint32>(WeaponRangeCheck::RangeCheck::None) == GameEnums::AttackRangeCheck_None);
+static_assert(static_cast<qint32>(WeaponRangeCheck::RangeCheck::OnlyMin) == GameEnums::AttackRangeCheck_OnlyMin);
+static_assert(static_cast<qint32>(WeaponRangeCheck::RangeCheck::OnlyMax) == GameEnums::AttackRangeCheck_OnlyMax);
 
 Unit::Unit(GameMap* pMap)
     : m_pMap(pMap)
@@ -964,7 +977,7 @@ qint32 Unit::getCoUnitValue()
 
 qint32 Unit::getUnitValue()
 {
-    return static_cast<qint32>(getCosts() * m_hp / Unit::MAX_UNIT_HP);
+    return static_cast<qint32>(getCosts() * getHp() / Unit::MAX_UNIT_HP);
 }
 
 bool Unit::canBeRepaired(QPoint position)
@@ -1120,13 +1133,16 @@ bool Unit::isAttackable(Unit* pDefender, bool ignoreOutOfVisionRange, QPoint uni
 bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, qint32 targetX, qint32 targetY, GameEnums::AttackRangeCheck rangeCheck)
 {
     GameEnums::WeaponType weaponType = GameEnums::WeaponType::WeaponType_Both;
+    WeaponRangeCheck::Slot slot;
     if (weaponIndex == 0)
     {
         weaponType = getTypeOfWeapon1();
+        slot = {!m_weapon1ID.isEmpty(), hasAmmo1()};
     }
     else
     {
         weaponType = getTypeOfWeapon2();
+        slot = {!m_weapon2ID.isEmpty(), hasAmmo2()};
     }
     bool ret = false;
     Interpreter* pInterpreter = Interpreter::getInstance();
@@ -1168,7 +1184,7 @@ bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, q
                 canUse = !erg.isBool() || erg.toBool();
             }
         }
-        if (canUse)
+        if (canUse && slot.isUsable())
         {
             if (rangeCheck == GameEnums::AttackRangeCheck_None)
             {
@@ -1179,9 +1195,9 @@ bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, q
                 const qint32 distance = GlobalUtils::getDistance(QPoint(unitX, unitY), QPoint(targetX, targetY));
                 if (weaponType == GameEnums::WeaponType::WeaponType_Direct)
                 {
-                    ret = (distance == 1);
+                    ret = (distance == WeaponRangeCheck::DIRECT_RANGE);
                 }
-                else if (weaponType == GameEnums::WeaponType::WeaponType_Both && distance == 1)
+                else if (weaponType == GameEnums::WeaponType::WeaponType_Both && distance == WeaponRangeCheck::DIRECT_RANGE)
                 {
                     ret = true;
                 }
@@ -1189,8 +1205,12 @@ bool Unit::canAttackWithWeapon(qint32 weaponIndex, qint32 unitX, qint32 unitY, q
                          weaponType == GameEnums::WeaponType::WeaponType_Both)
                 {
                     const auto [minRange, maxRange] = getAttackRangeBounds(QPoint(unitX, unitY));
-                    ret = (distance >= minRange || rangeCheck == GameEnums::AttackRangeCheck_OnlyMax) &&
-                          (distance <= maxRange || rangeCheck == GameEnums::AttackRangeCheck_OnlyMin);
+                    ret = WeaponRangeCheck::canAttack(slot,
+                                                      static_cast<WeaponRangeCheck::WeaponType>(weaponType),
+                                                      distance,
+                                                      minRange,
+                                                      maxRange,
+                                                      static_cast<WeaponRangeCheck::RangeCheck>(rangeCheck));
                 }
             }
         }
@@ -2133,6 +2153,84 @@ void Unit::endOfTurn()
     }
 }
 
+qint32 Unit::getDawnFuelUpkeep(QPoint position, bool hidden)
+{
+    return readDawnFuelUpkeep(position, hidden).value_or(0);
+}
+
+std::optional<qint32> Unit::readDawnFuelUpkeep(QPoint position, bool hidden)
+{
+    const auto previousHiddenOverride = m_dawnFuelHiddenOverride;
+    const auto restoreHidden = qScopeGuard([&] { m_dawnFuelHiddenOverride = previousHiddenOverride; });
+    m_dawnFuelHiddenOverride = hidden;
+    auto * interpreter = Interpreter::getInstance();
+    const QJSValueList arguments{getJsThis(), interpreter->toScriptValue(position), hidden, GameMap::getMapJsThis(m_pMap)};
+    const auto value = interpreter->doFunction(m_UnitID, QStringLiteral("getDawnFuelUpkeep"), arguments);
+    if (!value.isNumber())
+        return std::nullopt;
+    const double fuel = value.toNumber();
+    if (!(fuel >= 0.0 && fuel <= std::numeric_limits<qint32>::max()) || std::trunc(fuel) != fuel)
+        return std::nullopt;
+    return static_cast<qint32>(fuel);
+}
+
+std::optional<qint32> Unit::quoteDawnFuelUpkeep(QPoint position, bool hidden)
+{
+    const auto rules = Interpreter::getInstance()->getGlobal(m_UnitID);
+    const auto dawn = rules.property(QStringLiteral("startOfTurn"));
+    if (!dawn.isCallable())
+        return 0;
+    const auto getter = rules.property(QStringLiteral("getDawnFuelUpkeep"));
+    if (!dawn.strictlyEquals(rules.property(QStringLiteral("dawnFuelQuoteHandler"))) || !getter.isCallable() ||
+        !getter.strictlyEquals(rules.property(QStringLiteral("dawnFuelQuoteGetter"))))
+        return std::nullopt;
+    return readDawnFuelUpkeep(position, hidden);
+}
+
+bool Unit::refreshesTransportPassengersAtDawn() const
+{
+    auto * interpreter = Interpreter::getInstance();
+    const auto rules = interpreter->getGlobal(m_UnitID);
+    const auto dawn = rules.property(QStringLiteral("startOfTurn"));
+    if (!dawn.isCallable())
+        return false;
+    if (dawn.strictlyEquals(rules.property(QStringLiteral("dawnAlwaysRefreshPassengersHandler"))))
+        return true;
+    if (m_pMap == nullptr || m_pMap->getGameRules() == nullptr || !m_pMap->getGameRules()->getTransporterRefresh())
+        return false;
+    const auto shared = interpreter->getGlobal(QStringLiteral("UNIT"));
+    const auto refill = shared.property(QStringLiteral("transporterRefilling"));
+    return refill.isCallable() && refill.strictlyEquals(shared.property(QStringLiteral("transportRefillQuoteHandler"))) &&
+           dawn.strictlyEquals(rules.property(QStringLiteral("dawnTransportRefillQuoteHandler")));
+}
+
+bool Unit::refillsTransportPassengersAtDawn() const
+{
+    auto * interpreter = Interpreter::getInstance();
+    const auto unit = interpreter->getGlobal(m_UnitID);
+    const auto shared = interpreter->getGlobal(QStringLiteral("UNIT"));
+    const auto refill = shared.property(QStringLiteral("transporterRefilling"));
+    const auto dawn = unit.property(QStringLiteral("startOfTurn"));
+    return refill.isCallable() && refill.strictlyEquals(shared.property(QStringLiteral("transportRefillQuoteHandler"))) &&
+        dawn.isCallable() && dawn.strictlyEquals(unit.property(QStringLiteral("dawnTransportRefillQuoteHandler")));
+}
+
+std::optional<qint32> Unit::quoteLoadedDawnFuelBurn() const
+{
+    const auto unit = Interpreter::getInstance()->getGlobal(m_UnitID);
+    const auto dawn = unit.property(QStringLiteral("startOfTurn"));
+    if (!dawn.isCallable() || dawn.strictlyEquals(unit.property(QStringLiteral("dawnFuelSkipsCargoHandler"))))
+        return 0;
+    return std::nullopt;
+}
+
+bool Unit::preservesPassengerActivationAtDawn() const
+{
+    const auto rules = Interpreter::getInstance()->getGlobal(m_UnitID);
+    const auto dawn = rules.property(QStringLiteral("startOfTurn"));
+    return !dawn.isCallable() || dawn.strictlyEquals(rules.property(QStringLiteral("dawnPreservesPassengerActivationHandler")));
+}
+
 void Unit::startOfTurn()
 {
     Interpreter* pInterpreter = Interpreter::getInstance();
@@ -2370,19 +2468,14 @@ void Unit::setMaxAmmo2(const qint32 value)
 
 qint32 Unit::getAmmo2() const
 {
+    if (const auto *state = ScopedCombatUnitState::forUnit(this))
+        return state->ammo[1];
     return m_ammo2;
 }
 
 bool Unit::hasAmmo2() const
 {
-    if ((m_maxAmmo2 < 0) || (m_ammo2 > 0))
-    {
-        return true;
-    }
-    else
-    {
-        return false;
-    }
+    return WeaponRangeCheck::hasAmmo(getAmmo2(), m_maxAmmo2);
 }
 
 QString Unit::getWeapon2ID() const
@@ -2458,6 +2551,8 @@ void Unit::setWeapon1ID(const QString & value)
 
 qint32 Unit::getAmmo1() const
 {
+    if (const auto *state = ScopedCombatUnitState::forUnit(this))
+        return state->ammo[0];
     return m_ammo1;
 }
 
@@ -2497,14 +2592,7 @@ void Unit::setAmmo1(const qint32 value)
 
 bool Unit::hasAmmo1() const
 {
-    if ((m_maxAmmo1 < 0) || (m_ammo1 > 0))
-    {
-        return true;
-    }
-    else
-    {
-        return false;
-    }
+    return WeaponRangeCheck::hasAmmo(getAmmo1(), m_maxAmmo1);
 }
 
 void Unit::reduceAmmo1(qint32 value)
@@ -2517,12 +2605,14 @@ void Unit::reduceAmmo1(qint32 value)
 
 qreal Unit::getHp() const
 {
+    if (const auto *state = ScopedCombatUnitState::forUnit(this))
+        return state->hp;
     return m_hp;
 }
 
 qint32 Unit::getHpRounded() const
 {
-    return GlobalUtils::roundUp(m_hp);
+    return GlobalUtils::roundUp(getHp());
 }
 
 void Unit::setHp(const qreal value, bool updateVisuals)
@@ -2540,22 +2630,25 @@ void Unit::setHp(const qreal value, bool updateVisuals)
 
 void Unit::setVirtualHpValue(const qreal value)
 {
-    m_virtualHp = PrecisionGrid::floor(value, FLOAT_PRECISION);
+    const auto hp = PrecisionGrid::floor(value, FLOAT_PRECISION);
+    if (auto *state = ScopedCombatUnitState::forUnit(this))
+        state->virtualHp = hp;
+    else
+        m_virtualHp = hp;
 }
 
 
 qreal Unit::getVirtualHpValue() const
 {
+    if (const auto *state = ScopedCombatUnitState::forUnit(this))
+        return state->virtualHp;
     return m_virtualHp;
 }
 
 qreal Unit::getVirtualHp() const
 {
-    if (m_virtualHp > 0.0)
-    {
-        return m_virtualHp;
-    }
-    return m_hp;
+    const auto hp = getVirtualHpValue();
+    return hp > 0 ? hp : getHp();
 }
 
 bool Unit::getHpHidden(Player* pPlayer)
@@ -3228,6 +3321,16 @@ GameAnimation* Unit::killUnit()
 void Unit::increaseCapturePoints(QPoint position)
 {
     m_capturePoints += getCaptureRate(position);
+    CO* pCO = m_pOwner->getCO(0);
+    if (pCO != nullptr)
+    {
+        pCO->consumeCaptureBonus(this, position);
+    }
+    pCO = m_pOwner->getCO(1);
+    if (pCO != nullptr)
+    {
+        pCO->consumeCaptureBonus(this, position);
+    }
     // update icons
     setCapturePoints(m_capturePoints);
 }
@@ -3697,7 +3800,7 @@ void Unit::setIgnoreUnitCollision(bool IgnoreUnitCollision)
 
 bool Unit::isStatusStealthed() const
 {
-    return (m_Hidden || (m_cloaked.size() > 0));
+    return getHidden() || !m_cloaked.empty();
 }
 
 bool Unit::isStatusStealthedAndInvisible(Player* pPlayer, bool & terrainHide)
@@ -3713,7 +3816,7 @@ bool Unit::isStatusStealthedAndInvisible(Player* pPlayer, bool & terrainHide)
 
 bool Unit::getHidden() const
 {
-    return m_Hidden;
+    return m_dawnFuelHiddenOverride.value_or(m_Hidden);
 }
 
 void Unit::setHidden(bool Hidden)

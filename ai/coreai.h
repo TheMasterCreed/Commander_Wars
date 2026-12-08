@@ -9,6 +9,7 @@
 #include "game/gameaction.h"
 #include "game/unitpathfindingsystem.h"
 
+#include "ai/airandom.h"
 #include "ai/islandmap.h"
 #include "ai/targetedunitpathfindingsystem.h"
 #include "ai/productionSystem/simpleproductionsystem.h"
@@ -184,6 +185,12 @@ public:
 
     static const char* const BUILDING_HQ;
     static const char* const UNIT_INFANTRY;
+
+    static const char* const AI_RANDOM_ALGORITHM_VARIABLE;
+    static const char* const AI_RANDOM_PLAYER_VARIABLE;
+    static const char* const AI_RANDOM_DAY_VARIABLE;
+    static const char* const AI_RANDOM_SEED_VARIABLE;
+    static const char* const AI_RANDOM_DRAW_COUNTER_VARIABLE;
 
     explicit CoreAI(GameMap* pMap, GameEnums::AiTypes aiType, QString jsName);
     virtual ~CoreAI() = default;
@@ -399,6 +406,21 @@ public:
     {
         return &m_Variables;
     }
+    Q_INVOKABLE qint32 randomInt(qint32 low, qint32 high);
+    qint32 randomIntBase(qint32 low, qint32 high);
+    class AiRandomScope final
+    {
+    public:
+        explicit AiRandomScope(CoreAI & ai);
+        ~AiRandomScope();
+        AiRandomScope(const AiRandomScope &) = delete;
+        AiRandomScope & operator=(const AiRandomScope &) = delete;
+        AiRandom * stream();
+
+    private:
+        CoreAI & m_ai;
+        AiRandom * m_pStream{nullptr};
+    };
     /**
      * @brief loadIni
      * @param file
@@ -796,12 +818,16 @@ protected:
         bool restartBuildingScan{false};
         QString pendingMenuScript;
     };
+    virtual bool usesLegacyAiRandom() const
+    {
+        return false;
+    }
     BuildingActionResult tryBuildingAction(Building* pBuilding, const QString & actionId, spQmlVectorUnit & pUnits, spQmlVectorBuilding & pBuildings, qint32 & remainingBuildingScanRestarts);
     void walkBuildingActionSteps(spGameAction & pAction, spQmlVectorUnit & pUnits, spQmlVectorBuilding & pBuildings, BuildingActionState & state, qint32 & remainingBuildingScanRestarts);
     void addBuildingActionFieldStep(spGameAction & pAction);
     // Returns true when the step walk should continue with the next input step.
     bool handleBuildingActionMenuStep(spGameAction & pAction, spQmlVectorUnit & pUnits, spQmlVectorBuilding & pBuildings, BuildingActionState & state, qint32 & remainingBuildingScanRestarts);
-    QPoint pickFallbackBuildingActionTarget(const spMarkedFieldData & pData) const;
+    QPoint pickFallbackBuildingActionTarget(const spMarkedFieldData & pData);
     // Returns whether the script consumed the failure, which also stops walking the action's steps.
     bool applyBuildingMenuFailure(spGameAction & pFailedAction, const QString & scriptName, BuildingActionState & state, qint32 & remainingBuildingScanRestarts);
     bool requestBuildingScanRestart(qint32 & remainingBuildingScanRestarts) const;
@@ -834,7 +860,10 @@ protected:
      * @return
      */
     static float getBaseDamage(const QString & weaponID, Unit* pDefender);
+    // Named so the overloaded getBaseDamage collapses to one oracle for exchangeBaseDamage.
+    static QPointF getBaseDamageAgainst(Unit* pAttacker, Unit* pDefender);
 protected:
+    friend class SimpleProductionSystem;
     std::vector<spIslandMap> m_IslandMaps;
     double m_buildingValue{1.0f};
     double m_ownUnitValue{1.0f};
@@ -868,6 +897,19 @@ protected:
     static std::map<QString, float> m_baseDamageTable;
 
 private:
+    enum class LegacyRandomFunction
+    {
+        Seeded,
+        Unseeded,
+    };
+
+    quint32 deriveAiSeed(AiRandomAlgorithm algorithmVersion, qint32 generation) const;
+    qint32 drawRandomInt(qint32 low, qint32 high, LegacyRandomFunction legacyFunction);
+    void ensureAiRandomSeeded();
+    bool restoreAiRandomState(qint32 playerId, qint32 currentDay);
+    void storeAiRandomState(qint32 playerId, qint32 currentDay);
+    void storeAiRandomStream();
+
     bool finish{false};
     struct FlareInfo
     {
@@ -883,4 +925,6 @@ private:
     };
     ExplodeInfo m_explodeInfo;
     QStringList m_iniFiles;
+    AiRandom m_aiRandom;
+    qint32 m_aiRandomScopeDepth{0};
 };

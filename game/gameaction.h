@@ -6,6 +6,7 @@
 #include <QVector>
 #include <QBuffer>
 #include <QDataStream>
+#include <QRandomGenerator>
 
 #include "gameinput/menudata.h"
 #include "gameinput/markedfielddata.h"
@@ -20,6 +21,49 @@
 class GameMap;
 class GameAction;
 using spGameAction = std::shared_ptr<GameAction>;
+
+namespace GameActionSeed
+{
+inline void write(QDataStream & stream, quint32 seed) { stream << seed; }
+
+inline bool read(QDataStream & stream, quint32 & seed)
+{
+    quint32 value = 0;
+    stream >> value;
+    if (stream.status() != QDataStream::Ok)
+    {
+        return false;
+    }
+    seed = value;
+    return true;
+}
+template <typename Context>
+class Scope final
+{
+public:
+    Scope(Context & context, quint32 seed)
+        : m_context(context),
+          m_owner(!context.isActive())
+    {
+        if (m_owner)
+        {
+            m_context.activate(seed);
+        }
+    }
+    ~Scope()
+    {
+        if (m_owner)
+        {
+            m_context.deactivate();
+        }
+    }
+    Scope(const Scope &) = delete;
+    Scope & operator=(const Scope &) = delete;
+private:
+    Context & m_context;
+    const bool m_owner;
+};
+}
 
 class GameAction final : public QObject, public FileSerializable, public JsThis
 {
@@ -39,6 +83,11 @@ public:
     explicit GameAction(const QString & actionID, GameMap* pMap);
     explicit GameAction(const QString & actionID, GameMap* pMap, quint32 seed);
     virtual ~GameAction() = default;
+#ifdef COW_ACTION_SEED_TESTING
+    static void pinActionSeeds(quint32 masterSeed);
+    static void unpinActionSeeds();
+    static bool getActionSeedsPinned();
+#endif
     /**
      * @brief setTarget sets the target for the current action
      * @param point
@@ -189,6 +238,9 @@ public:
      * @return
      */
     Q_INVOKABLE bool canBePerformed(const QString & actionID, bool emptyField = false, Player* pUsingPlayer = nullptr);
+    // Preview one planned departure without modifying the game map. Execution uses normal eligibility.
+    bool canBePerformedAfterVacating(const QString &actionID, Player &player, Unit &occupant);
+    bool canBePerformedAfterClearing(const QString &actionID, Player &player, Unit &occupant);
     /**
      * @brief isFinalStep
      * @return true if we have all data to perform this action
@@ -392,6 +444,12 @@ public:
 protected:
     void printAction();
 private:
+    static quint32 nextActionSeed();
+#ifdef COW_ACTION_SEED_TESTING
+    static QRandomGenerator m_pinnedSeedGenerator;
+    static bool m_actionSeedsPinned;
+#endif
+
     QString m_actionID;
     /**
      * @brief m_target unit, building on which we perfom the action
@@ -421,6 +479,7 @@ private:
       * needed for ai simulations
       */
     Unit* m_pTargetUnit{nullptr};
+    Unit *m_previewVacatingUnit{nullptr};
     spUnit m_perfomingUnit;
     QVector<QPoint> m_MultiTurnPath;
     bool m_isLocal{false};

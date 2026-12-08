@@ -6,12 +6,11 @@ var Constructor = function()
         var unit = action.getTargetUnit();
         var actionTargetField = action.getActionTarget();
         var targetField = action.getTarget();
-        var missileBuildings = ACTION_MISSILE.getMissileBuildings();
         if (ACTION.isEmptyFieldAndHasNotMoved(action, unit, actionTargetField, targetField, map))
         {
             var building = action.getMovementBuilding();
             if ((building !== null) &&
-                (missileBuildings.indexOf(building.getBuildingID()) >= 0))
+                (launchBuildings(map).indexOf(building.getBuildingID()) >= 0))
             {
                 return true;
             }
@@ -19,7 +18,7 @@ var Constructor = function()
         return false;
     };
 
-    this.getMissileBuildings = function()
+    this.getMissileBuildings = function(map)
     {
         return ["SILO_ROCKET"];
     };
@@ -99,35 +98,80 @@ var Constructor = function()
         animation.setEndOfAnimationCall("ACTION_MISSILE", "performPostAnimation");
     };
 
+    this.getRadius = function(map)
+    {
+        return 2;
+    };
+    this.getDamage = function(map)
+    {
+        return 3;
+    };
+    function launchBuildings(map)
+    {
+        var buildings = ACTION_MISSILE.getMissileBuildings(map);
+        return Array.isArray(buildings) ? buildings.filter(id => typeof id === "string") : [];
+    }
+    Object.defineProperty(this, "getMissileLaunchBuildings", { value: launchBuildings });
+    // Mods may supply the individual rule hooks. Prediction and execution
+    // share this normalized aggregate through the same action object.
+    Object.defineProperty(this, "getRuleParameters", { value: function(map)
+    {
+        function validInt(value)
+        {
+            return Number.isInteger(value) && value >= 0 && value <= 2147483647;
+        }
+        var radius = ACTION_MISSILE.getRadius(map);
+        var damage = ACTION_MISSILE.getDamage(map);
+        var diameter = Math.max(0, map.getMapWidth() + map.getMapHeight() - 2);
+        return {
+            radius: Math.min(validInt(radius) ? radius : 2, diameter),
+            damage: validInt(damage) ? damage : 3,
+            buildings: launchBuildings(map)
+        };
+    }});
+
     this.performPostAnimation = function(postAnimation, map)
     {
-        var radius = 2;
-        var damage = 3;
-        var fields = globals.getCircle(0, radius);
-        // check all fields we can attack
-        var size = fields.size();
+        var rules = ACTION_MISSILE.getRuleParameters(map);
+        var radius = rules.radius;
+        var damage = rules.damage;
+        var targetX = ACTION_MISSILE.postAnimationTargetX;
+        var targetY = ACTION_MISSILE.postAnimationTargetY;
         var specialDestruction = map.getGameRules().getSpecialDestruction();
-        for (var i = 0; i < size; i++)
+        function hit(x, y)
         {
-            var x = fields.at(i).x + ACTION_MISSILE.postAnimationTargetX;
-            var y = fields.at(i).y + ACTION_MISSILE.postAnimationTargetY;
-            // check with which weapon we can attack and if we could deal damage with this weapon
-            if (map.onMap(x, y))
+            var unit = map.getTerrain(x, y).getUnit();
+            if (unit !== null)
             {
-                var unit = map.getTerrain(x, y).getUnit();
-                if (unit !== null)
+                var hp = unit.getHpRounded() - damage;
+                unit.setHp(!specialDestruction && hp <= 0.1 ? 0.1 : hp);
+                if (unit.getHp() <= 0)
                 {
-                    var newHp = unit.getHpRounded() - damage;
-                    if (!specialDestruction && newHp <= 0.1)
-                    {
-                        newHp = 0.1;
-                    }
-                    unit.setHp(newHp);
-                    if (unit.getHp() <= 0)
-                    {
-                        unit.killUnit();
-                    }
+                    unit.killUnit();
                 }
+            }
+        }
+        // Visit the same rings as getCircle, clipping each diagonal to the map.
+        function hitSegment(x, y, dx, dy, length)
+        {
+            var xMax = map.getMapWidth() - 1;
+            var yMax = map.getMapHeight() - 1;
+            var first = Math.max(1, dx > 0 ? -x : x - xMax, dy > 0 ? -y : y - yMax);
+            var last = Math.min(length, dx > 0 ? xMax - x : x, dy > 0 ? yMax - y : y);
+            for (var step = first; step <= last; ++step)
+            {
+                hit(x + step * dx, y + step * dy);
+            }
+        }
+        if (damage > 0 && map.onMap(targetX, targetY))
+        {
+            hit(targetX, targetY);
+            for (var ring = 1; ring <= radius; ++ring)
+            {
+                hitSegment(targetX - ring, targetY, 1, 1, ring);
+                hitSegment(targetX, targetY + ring, 1, -1, ring);
+                hitSegment(targetX + ring, targetY, -1, -1, ring);
+                hitSegment(targetX, targetY - ring, -1, 1, ring);
             }
         }
         var animation = GameAnimationFactory.createAnimation(map, ACTION_MISSILE.postAnimationTargetX - radius, ACTION_MISSILE.postAnimationTargetY - radius - 2, 50);

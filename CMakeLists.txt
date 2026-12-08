@@ -43,6 +43,7 @@ option(PRECOMPILED_HEADERS "Whether to use precompiled headers to speed up compi
 option(ENABLE_UBSAN "Enable Undefined Behavior Sanitizer (Linux/GCC only)" OFF)
 option(ENABLE_ASAN "Enable Address Sanitizer for memory leak detection (Linux/GCC only)" OFF)
 option(ENABLE_VALGRIND "Enable Valgrind instrumentation for memory debugging (Linux/GCC only)" OFF)
+option(COW_CREEDFISH_COACH "Enable dev-only offline Creedfish Coach overlay and telemetry" OFF)
 option(SCRIPTSOURCESUPPORT "Exposes script function source text to JS. Needs the QtQml private headers and is disabled when they are missing" ON)
 
 set(UPDATE_FILE "Commander_Wars-Win10_x64"  CACHE STRING "UPDATE File")
@@ -85,7 +86,8 @@ find_package(Qt6 COMPONENTS Widgets REQUIRED)
 find_package(Qt6 COMPONENTS Xml REQUIRED)
 find_package(Qt6 COMPONENTS Sql REQUIRED)
 if (SCRIPTSOURCESUPPORT)
-    find_package(Qt6 COMPONENTS QmlPrivate REQUIRED)
+    # Qt 6.10+ splits QmlPrivate into its own package; Qt 6.8 ships it inside Qt6::Qml.
+    find_package(Qt6 COMPONENTS QmlPrivate QUIET)
 endif()
 if (GRAPHICSUPPORT)
     find_package(Qt6 COMPONENTS OpenGL REQUIRED)
@@ -234,6 +236,16 @@ qt_add_executable(${PROJECT_NAME} MANUAL_FINALIZATION
     ${${PROJECT_NAME}_AUDIO_SRCS}
     ${WIN_ICON}
 )
+
+if (COW_CREEDFISH_COACH)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE COW_CREEDFISH_COACH)
+    target_sources(${PROJECT_NAME} PRIVATE
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoach.h
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoach.cpp
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoachdiag.h
+        ${COW_ROOT_DIR}/ai/coordinator/creedfishcoachdiag.cpp
+    )
+endif()
 
 if (PRECOMPILED_HEADERS)
     cow_setup_precompiled_headers(${PROJECT_NAME})

@@ -90,6 +90,12 @@
     strategy.INDIRECT_TAX = 0.70;
     // Extra multiplier per indirect of that type already owned, compounding with each one.
     strategy.INDIRECT_STACK_PENALTY = 0.5;
+    // Multiplier for each additional same-turn copy.
+    strategy.SAME_TURN_DUPLICATE_FACTOR = 0.55;
+    // Pure indirects above this projected count receive role-wide damping.
+    strategy.INDIRECT_ROLE_FREE_COUNT = 2;
+    // Multiplier for each pure indirect above the free count.
+    strategy.INDIRECT_ROLE_STACK_FACTOR = 0.75;
     strategy.INDIRECT_SATURATION_FREE_COUNT = 2;
     // Let saturated indirect scores cross below competing negative scores.
     strategy.INDIRECT_SATURATION_COST_WEIGHT = 60;
@@ -206,6 +212,10 @@
     // buys, as a damage multiple. 1.5 means it must hit half again as hard, which stops the AI
     // waiting a turn for a marginal upgrade over something it could build right now.
     strategy.COUNTER_WORTH_RATIO = 1.5;
+    // Delayed future lineups must beat the current lineup by this ratio.
+    strategy.COUNTER_UTILITY_WORTH_RATIO = 1.25;
+    // Utility lost per turn spent waiting for a future counter.
+    strategy.SAVE_DELAY_UTILITY_TAX = 0.25;
     // Turns of income the counter saving may plan across, same meaning as the ferry setting above.
     // 1 keeps it to answers that are one turn away, which is what a player usually does.
     strategy.COUNTER_SAVE_MAX_TURNS = 1;
@@ -290,6 +300,14 @@
     strategy.MOBILITY_VALUE_CEIL = 1.5;
     // Credit air movement for ignoring terrain; one disables the bonus.
     strategy.MOBILITY_AIR_REACH_BONUS = 1.25;
+    // Relevant threat profiles sampled for factory deployment time.
+    strategy.DEPLOYMENT_TARGET_SAMPLE = 3;
+    // Penalty added for each deployment turn after the first.
+    strategy.DEPLOYMENT_TURN_WEIGHT = 0.30;
+    // Lowest multiplier for a reachable deployment estimate.
+    strategy.DEPLOYMENT_FACTOR_FLOOR = 0.35;
+    // Multiplier used only for a confidently unreachable deployment.
+    strategy.DEPLOYMENT_UNREACHABLE_FACTOR = 0.05;
     // Per duplicate score multiplier applied to every unit type, keeping armies mixed.
     strategy.UNIT_DIVERSITY_FACTOR = 0.85;
     // Exponent on cost in the cost biased ordering. Raising it favours expensive units harder.
@@ -308,6 +326,16 @@
     strategy.MAX_RANDOM_WEIGHT_TOTAL = 1000000000;
     // Most buildable units weighed in one pass. Past this the pass gives up rather than crawl.
     strategy.MAX_CANDIDATE_COUNT = 65536;
+    // Most compact threat entries retained per candidate.
+    strategy.MAX_COVERAGE_PROFILE_ENTRIES = 16;
+    // Most fielded unit ids retained in the daily baseline.
+    strategy.MAX_DYNAMIC_BASELINE_COUNTS = 65536;
+    // Most enemy unit ids retained in the daily baseline.
+    strategy.MAX_DYNAMIC_BASELINE_THREATS = 65536;
+    // Most engine deployment queries in one planning pass.
+    strategy.MAX_DEPLOYMENT_PATH_QUERIES = 256;
+    // Most map nodes expanded by one deployment query.
+    strategy.MAX_DEPLOYMENT_PATH_NODES = 65536;
     // Most production plans tracked in a turn, one per building or special action.
     strategy.MAX_PLAN_COUNT = 512;
     // Most candidates stored on a single plan.
