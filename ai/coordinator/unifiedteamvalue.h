@@ -191,6 +191,8 @@ namespace Coordinator
             std::size_t right{0};
             std::int64_t cap{0};
             MilliFunds unitProfitFull{0};
+            bool consumesMeleeSlot{false};
+            int maxMeleeSlots{0};
             friend bool operator==(const BipartiteFlowArc &, const BipartiteFlowArc &) = default;
         };
 
@@ -228,6 +230,19 @@ namespace Coordinator
             std::vector<MilliFunds> rightProfit;
             std::vector<int> leftPrimaryRight;
             std::vector<std::int64_t> leftPrimaryFlow;
+            std::vector<std::vector<std::size_t>> ssaLeftAdj;
+            std::vector<std::vector<std::size_t>> ssaRightCandArcs;
+            std::vector<int> ssaRightMaxMelee;
+            std::vector<std::size_t> ssaAssignedArc;
+            std::vector<std::vector<std::size_t>> ssaRightArcs;
+            std::vector<int> ssaRightMeleeUsed;
+            std::vector<MilliFunds> ssaRightVal;
+            std::vector<std::uint32_t> ssaRightVer;
+            std::vector<std::size_t> ssaLeftBestR;
+            std::vector<std::uint32_t> ssaLeftBestRVer;
+            std::vector<MilliFunds> ssaLeftBestGain;
+            std::vector<std::size_t> ssaLeftBestAi;
+            std::vector<MilliFunds> ssaLeftBestNewRVal;
         };
 
         // Unassigned rows return columnCount and contribute zero.
@@ -348,6 +363,7 @@ namespace Coordinator
         struct TransportMemoState;
         struct StockMemoState;
         struct ForwardCombatMemoState;
+        struct CoverEvalScratch;
         struct OpenSiteMemoDelta;
         struct PathCacheDelta;
 
@@ -1364,7 +1380,11 @@ namespace Coordinator
             std::uint32_t curCoverSqGen{0};
             std::vector<std::uint32_t> coverSqGen;
             std::vector<MilliFunds> coverSqVal;
+            std::uint32_t curCoverSqFullGen{0};
+            std::vector<std::uint32_t> coverSqGenFull;
+            std::vector<MilliFunds> coverSqValFull;
             std::vector<std::pair<MilliFunds, std::size_t>> wingmanThreatsScratch;
+            std::shared_ptr<CoverEvalScratch> coverScratch;
             std::uint32_t curTrSeenCapperGen{0};
             std::vector<std::uint32_t> trSeenCapperGen;
             std::vector<int> ferryPropGuardClearTurn;

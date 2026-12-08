@@ -36,7 +36,6 @@ namespace Coordinator
             int unloadDelay{1};
             int horizon{1};
             int virtualSpawnOffset{NO_VIRTUAL_SPAWN};
-            bool sameTileAsTr{false};
 
             friend bool operator==(const EmbarkReduceKey &, const EmbarkReduceKey &) = default;
         };
@@ -55,7 +54,6 @@ namespace Coordinator
                 h = hashCombine(h, static_cast<std::size_t>(k.unloadDelay));
                 h = hashCombine(h, static_cast<std::size_t>(k.horizon));
                 h = hashCombine(h, static_cast<std::size_t>(k.virtualSpawnOffset));
-                h = hashCombine(h, static_cast<std::size_t>(k.sameTileAsTr ? 1U : 0U));
                 return h;
             }
         };
@@ -1817,9 +1815,9 @@ namespace Coordinator
                 return out;
             const std::size_t propBegin = forEnemy ? self.m_static->friendlyFerryPropEnd : 0;
             const std::size_t propEnd = forEnemy ? self.m_static->ferryProperties.size() : self.m_static->friendlyFerryPropEnd;
-            const bool sameTileAsTr = virtualSpawnOffset < 0 && trPawn.tile == passPos;
+            (void)trPawn;
             const EmbarkReduceKey rKey{
-                info.trKi, trPos, passGrid, passPos, passMove, unloadDelay, horizon, virtualSpawnOffset, sameTileAsTr};
+                info.trKi, trPos, passGrid, passPos, passMove, unloadDelay, horizon, virtualSpawnOffset};
             const std::vector<ReducedDropEntry> * reducedPtr = nullptr;
             std::vector<ReducedDropEntry> localReduced;
             if (self.m_isWorkerClone && self.m_masterOwner != nullptr &&
@@ -1892,9 +1890,7 @@ namespace Coordinator
                     int effPassT = (pT == 0) ? 1 : pT;
                     if (virtualSpawnOffset >= 0)
                         effPassT = virtualSpawnOffset + std::max(1, pT);
-                    const int tLoad = sameTileAsTr
-                        ? 1
-                        : std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPassT));
+                    const int tLoad = std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPassT));
                     if (tLoad + unloadDelay >= horizon)
                         continue;
                     const std::size_t embCell = static_cast<std::size_t>(emb.embarkTile.y) * static_cast<std::size_t>(self.m_local.width) +
@@ -2183,7 +2179,7 @@ namespace Coordinator
                         if (pT >= UNIFIED_UNREACHABLE_COST)
                             continue;
                         const int effPT = (pT == 0) ? 1 : pT;
-                        const int tLoad = trPawn.tile == pPos ? 1 : std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPT));
+                        const int tLoad = std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPT));
                         if (tLoad >= pOvTurn || tLoad + unloadDelay >= horizon)
                             continue;
                         const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
