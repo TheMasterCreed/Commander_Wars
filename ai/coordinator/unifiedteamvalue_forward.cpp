@@ -57,11 +57,18 @@ namespace Coordinator
             const std::vector<std::int32_t> * turnField{nullptr};
         };
 
+        struct CoverContributor
+        {
+            std::size_t coverIdx{0};
+            MilliFunds net{0};
+        };
+
         std::vector<EligibleCoverDefender> eligibleCovers;
         std::vector<std::uint8_t> tentMatched;
         std::vector<std::uint8_t> bestTentMatched;
-        std::vector<std::size_t> sqContributors;
-        std::vector<std::size_t> allContributors;
+        std::vector<CoverContributor> sqContributors;
+        std::vector<CoverContributor> bestSqContributors;
+        std::vector<CoverContributor> allContributors;
         std::vector<TilePoint> ringSquares;
         std::vector<FastSafeEndThreat> threatDefs;
         std::vector<std::vector<WingmanArcInfo>> wingmenByDef;
@@ -104,6 +111,55 @@ namespace Coordinator
         constexpr unsigned SPLITMIX_SHIFT_3 = 31;
         constexpr unsigned HASH_COMBINE_LSHIFT = 6;
         constexpr unsigned HASH_COMBINE_RSHIFT = 2;
+        constexpr int COVER_MINCUT_INF_DIVISOR = 4;
+        constexpr MilliFunds COVER_MINCUT_INF = std::numeric_limits<MilliFunds>::max() / COVER_MINCUT_INF_DIVISOR;
+        constexpr int COVER_DINIC_SRC = 0;
+        constexpr int COVER_DINIC_SNK = 1;
+        constexpr int COVER_DINIC_BASE_NODES = 2;
+        constexpr int COVER_NODES_PER_SHOOTER = 2;
+        constexpr std::uint8_t COVER_TOUCH_SHARED_THRESHOLD = 2;
+
+        enum class Pass2ArcCoverMode
+        {
+            SoloCovered,
+            Uncovered,
+            SelectiveSolo,
+        };
+
+        struct CoverDinicScratch
+        {
+            std::vector<int> adjHead;
+            std::vector<int> edgeTo;
+            std::vector<int> edgeNext;
+            std::vector<MilliFunds> edgeCap;
+            std::vector<int> level;
+            std::vector<int> iter;
+            std::vector<int> bfsQueue;
+            std::vector<std::uint8_t> reachable;
+        };
+
+        struct CoverSlotThreat
+        {
+            std::size_t coverIdx{0};
+            std::int32_t turn{0};
+            MilliFunds weight{0};
+            int shooterKi{0};
+            std::size_t localIdx{0};
+        };
+
+        struct Pass2WaveOutcome
+        {
+            MilliFunds totalNet{0};
+            std::vector<MilliFunds> leftProfit;
+            std::vector<MilliFunds> rightProfit;
+            std::vector<std::int64_t> rightUsed;
+            std::vector<std::int32_t> primaryTurn;
+            std::vector<int> primaryTarget;
+            std::vector<std::int32_t> bestTurn;
+            std::vector<double> t1StrikeDmg;
+            std::vector<std::int32_t> defCausalTurn;
+            std::vector<double> defPostHp;
+        };
 
         template <typename V>
         struct ArenaKeyMap
@@ -787,11 +843,39 @@ namespace Coordinator
         std::vector<ForwardArcCandidate> indirectArcs;
         std::vector<std::uint8_t> defVisible;
         std::vector<std::uint8_t> allyMatchedWingman;
-        std::vector<std::size_t> arcContribs;
+        std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> arcContribs;
         std::vector<TeamValueDetail::BipartiteFlowArc> flowArcs;
         std::vector<std::size_t> extraOwner;
-        std::vector<std::uint8_t> committedCoverClaimed;
-        std::vector<std::uint8_t> shooterClaimedCover;
+        std::vector<std::uint8_t> coverTouchCount;
+        std::vector<std::size_t> coverLastShooter;
+        std::vector<std::uint8_t> coverForceSoloArc;
+        std::vector<int> coverRestrictTarget;
+        std::vector<int> coverStrat2Target;
+        std::vector<std::uint8_t> coverDroppedMask;
+        std::vector<std::uint8_t> coverPenalizedMask;
+        std::vector<std::size_t> coverArcByShooter;
+        std::vector<MilliFunds> coverShooterTotalP;
+        std::vector<MilliFunds> coverShooterFinalNet;
+        std::vector<std::int32_t> coverShooterFinalTurn;
+        std::vector<std::uint8_t> coverShooterActive;
+        std::vector<int> coverCompVisited;
+        std::vector<std::vector<std::size_t>> coverDefToShooters;
+        std::vector<std::size_t> coverCompShooters;
+        std::vector<std::int32_t> coverCompTurns;
+        std::vector<std::int32_t> coverUniqueTurns;
+        std::vector<MilliFunds> coverCompScaledP;
+        std::vector<MilliFunds> coverCompScaledCap;
+        std::vector<std::uint8_t> coverCompActive;
+        std::vector<std::uint8_t> coverCompBestActive;
+        std::vector<CoverSlotThreat> coverSlotThreats;
+        CoverDinicScratch coverDinic;
+        std::vector<std::int32_t> coverSoloBestTurn;
+        std::vector<double> coverSoloT1Dmg;
+        std::vector<std::int32_t> coverTmpBestTurn;
+        std::vector<double> coverTmpT1Dmg;
+        Pass2WaveOutcome coverWave1;
+        Pass2WaveOutcome coverWave2;
+        Pass2WaveOutcome coverWave3;
         std::vector<double> chosenShotHit;
         std::vector<TilePoint> fleeEscapeTiles;
         std::vector<const FwdUnitEntry *> fleeDamagingOurs;
@@ -1886,7 +1970,7 @@ namespace Coordinator
             std::vector<std::pair<MilliFunds, std::size_t>> & threatsScratch,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
             std::int32_t & effFtInOut,
-            std::vector<std::size_t> * contributorsOut)
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut)
         {
             if (contributorsOut != nullptr)
                 contributorsOut->clear();
@@ -1986,9 +2070,10 @@ namespace Coordinator
                 if (curNet > 0)
                 {
                     if (contributorsOut != nullptr)
-                        contributorsOut->push_back(ec.idx);
+                        contributorsOut->push_back({ec.idx, curNet});
                     checkedAdd(uncoveredNet, curNet);
-                    if (uncoveredNet >= arcNet)
+                    // Preserve full contributor list when multi-attacker cover resolution needs backup defenders.
+                    if (contributorsOut == nullptr && uncoveredNet >= arcNet)
                         return arcNet;
                 }
             }
@@ -2012,7 +2097,7 @@ namespace Coordinator
             MilliFunds arcNetLoss,
             std::vector<std::uint8_t> & allyMatchedWingman,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
-            std::vector<std::size_t> * claimedCoversOut)
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * claimedCoversOut)
         {
             if (claimedCoversOut != nullptr)
                 claimedCoversOut->clear();
@@ -2197,8 +2282,13 @@ namespace Coordinator
             {
                 if (claimedCoversOut != nullptr)
                 {
-                    // Populate contributing cover defenders once on the winning pullback tile.
+                    // Record cover contributors strictly from the winning minimum-penalty firing square around bestQ.
                     auto & sqContributors = coverScratch.sqContributors;
+                    auto & bestSqContribs = coverScratch.bestSqContributors;
+                    bestSqContribs.clear();
+                    bool foundBestSq = false;
+                    MilliFunds minSqPen = 0;
+                    std::int32_t minSqFt = effFtInOut;
                     for (const EntryDirection dir : ENTRY_DIRECTIONS)
                     {
                         const StepVector sv = entryStep(dir);
@@ -2220,12 +2310,16 @@ namespace Coordinator
                             threatsScratch, coverScratch, sqEffFt, &sqContributors);
                         if (pen == bestPenalty)
                             bestEffFt = std::max(bestEffFt, sqEffFt);
-                        for (const std::size_t ci : sqContributors)
+                        if (!foundBestSq || pen < minSqPen || (pen == minSqPen && sqEffFt < minSqFt))
                         {
-                            if (std::ranges::find(*claimedCoversOut, ci) == claimedCoversOut->end())
-                                claimedCoversOut->push_back(ci);
+                            foundBestSq = true;
+                            minSqPen = pen;
+                            minSqFt = sqEffFt;
+                            bestSqContribs.swap(sqContributors);
                         }
                     }
+                    if (foundBestSq)
+                        *claimedCoversOut = bestSqContribs;
                 }
                 if (bestPenalty < arcNetLoss)
                     effFtInOut = std::max(effFtInOut, bestEffFt);
@@ -2317,8 +2411,11 @@ namespace Coordinator
             const std::vector<std::uint32_t> & defOccGrid,
             std::int32_t & effFt,
             std::vector<std::uint8_t> & allyMatchedWingman,
-            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut = nullptr)
         {
+            if (contributorsOut != nullptr)
+                contributorsOut->clear();
             if (defenders.size() < 2 || sAfterSame <= 0.0 || arcNet <= 0)
                 return 0;
             const auto & s = shooters[si];
@@ -2347,7 +2444,7 @@ namespace Coordinator
             {
                 return evaluateCoverPenaltyAtSquare(
                     self, horizon, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, arcNet, s.pos, 0, allyMatchedWingman, wingmanThreats, coverScratch, effFt, nullptr);
+                    sAfterSame, arcNet, s.pos, 0, allyMatchedWingman, wingmanThreats, coverScratch, effFt, contributorsOut);
             }
             const int sEffGrid = self.effectiveGridId(s.grid);
             const int mapWidth = self.m_local.width;
@@ -2423,7 +2520,7 @@ namespace Coordinator
                 {
                     return evaluateCoverPenaltyAtSquare(
                         self, horizon, shooters, si, defenders, eligibleCovers,
-                        sAfterSame, arcNet, d.pos, 0, allyMatchedWingman, wingmanThreats, coverScratch, effFt, nullptr);
+                        sAfterSame, arcNet, d.pos, 0, allyMatchedWingman, wingmanThreats, coverScratch, effFt, contributorsOut);
                 }
                 for (std::size_t k = 0; k < sqCount; ++k)
                 {
@@ -2442,17 +2539,22 @@ namespace Coordinator
                 MilliFunds bestPen = arcNet;
                 std::int32_t bestFt = effFt;
                 bool anySq = false;
+                auto * sqContribsPtr = contributorsOut != nullptr ? &coverScratch.sqContributors : nullptr;
+                auto & bestSqContribs = coverScratch.bestSqContributors;
+                bestSqContribs.clear();
                 for (std::size_t k = 0; k < sqCount; ++k)
                 {
                     std::int32_t sqFt = effFt;
                     const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                         self, horizon, shooters, si, defenders, eligibleCovers,
-                        sAfterSame, arcNet, sqList[k], 0, allyMatchedWingman, wingmanThreats, coverScratch, sqFt, nullptr);
+                        sAfterSame, arcNet, sqList[k], 0, allyMatchedWingman, wingmanThreats, coverScratch, sqFt, sqContribsPtr);
                     if (!anySq || pen < bestPen || (pen == bestPen && sqFt < bestFt))
                     {
                         anySq = true;
                         bestPen = pen;
                         bestFt = sqFt;
+                        if (sqContribsPtr != nullptr)
+                            bestSqContribs.swap(*sqContribsPtr);
                     }
                     if (bestPen == 0)
                     {
@@ -2460,6 +2562,8 @@ namespace Coordinator
                         return 0;
                     }
                 }
+                if (contributorsOut != nullptr && anySq)
+                    *contributorsOut = bestSqContribs;
                 effFt = bestFt;
                 return bestPen;
             }
@@ -2487,17 +2591,22 @@ namespace Coordinator
             MilliFunds bestPen = arcNet;
             std::int32_t bestFt = effFt;
             bool anyValidSq = false;
+            auto * sqContribsPtr = contributorsOut != nullptr ? &coverScratch.sqContributors : nullptr;
+            auto & bestSqContribs = coverScratch.bestSqContributors;
+            bestSqContribs.clear();
             for (const TilePoint sq : ringSquares)
             {
                 std::int32_t sqFt = effFt;
                 const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                     self, horizon, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, arcNet, sq, 0, allyMatchedWingman, wingmanThreats, coverScratch, sqFt, nullptr);
+                    sAfterSame, arcNet, sq, 0, allyMatchedWingman, wingmanThreats, coverScratch, sqFt, sqContribsPtr);
                 if (!anyValidSq || pen < bestPen || (pen == bestPen && sqFt < bestFt))
                 {
                     anyValidSq = true;
                     bestPen = pen;
                     bestFt = sqFt;
+                    if (sqContribsPtr != nullptr)
+                        bestSqContribs.swap(*sqContribsPtr);
                 }
                 if (bestPen == 0)
                 {
@@ -2507,6 +2616,8 @@ namespace Coordinator
             }
             if (!anyValidSq)
                 return 0;
+            if (contributorsOut != nullptr)
+                *contributorsOut = bestSqContribs;
             effFt = bestFt;
             return bestPen;
         }
@@ -3309,8 +3420,12 @@ namespace Coordinator
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
             std::vector<std::uint8_t> & allyMatchedWingman,
-            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * wingmanContribsOut = nullptr,
+            bool retainFullyDeterred = false)
         {
+            if (wingmanContribsOut != nullptr)
+                wingmanContribsOut->clear();
             ArcTradeOutcome out;
             out.ft = timing.ft;
             const auto & s = shooters[si];
@@ -3361,10 +3476,12 @@ namespace Coordinator
             {
                 out.wingmanPenalty = computeUncoveredWingmanPenalty(
                     self, horizon, shooters, defenders, si, di, timing.stationary, out.sAfterSame, out.baseNet,
-                    defOccGen, defOccGrid, out.ft, allyMatchedWingman, coverScratch);
+                    defOccGen, defOccGrid, out.ft, allyMatchedWingman, coverScratch, wingmanContribsOut);
             }
-            out.net = out.baseNet - out.wingmanPenalty;
-            if (out.net <= 0 || out.ft >= horizon)
+            out.net = std::max<MilliFunds>(0, out.baseNet - out.wingmanPenalty);
+            if (out.ft >= horizon)
+                return out;
+            if (out.net <= 0 && !retainFullyDeterred)
                 return out;
             out.valid = true;
             return out;
@@ -3391,16 +3508,36 @@ namespace Coordinator
             std::vector<ForwardArcCandidate> & candidatesOut,
             std::vector<ForwardArcCandidate> & indirectArcsOut,
             std::vector<std::int32_t> & bestTurnOut,
-            std::vector<double> & t1StrikeDmgOut)
+            std::vector<double> & t1StrikeDmgOut,
+            Pass2ArcCoverMode coverMode = Pass2ArcCoverMode::SoloCovered,
+            std::span<const std::uint8_t> forceSoloArc = {},
+            std::span<const int> restrictTargetByShooter = {})
         {
             const std::size_t dCount = defenders.size();
             candidatesOut.clear();
             indirectArcsOut.clear();
             bestTurnOut.assign(dCount, horizon);
             t1StrikeDmgOut.assign(dCount, 0.0);
-            for (const auto & pa : arcsIn)
+            for (std::size_t arcIdx = 0; arcIdx < arcsIn.size(); ++arcIdx)
             {
-                const MilliFunds netAfter = pa.trade.net - pa.pbPen;
+                const auto & pa = arcsIn[arcIdx];
+                if (!restrictTargetByShooter.empty())
+                {
+                    if (pa.si >= restrictTargetByShooter.size() ||
+                        restrictTargetByShooter[pa.si] != static_cast<int>(pa.di))
+                        continue;
+                }
+                MilliFunds netAfter = pa.trade.net - pa.pbPen;
+                if (coverMode == Pass2ArcCoverMode::Uncovered)
+                {
+                    netAfter = pa.trade.baseNet;
+                }
+                else if (coverMode == Pass2ArcCoverMode::SelectiveSolo)
+                {
+                    const bool applySolo = arcIdx < forceSoloArc.size() && forceSoloArc[arcIdx] != 0;
+                    if (!applySolo)
+                        netAfter = pa.trade.baseNet;
+                }
                 const std::int32_t ftAfter = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
                 if (netAfter <= 0 || ftAfter >= horizon)
                     continue;
@@ -3509,6 +3646,737 @@ namespace Coordinator
             }
         }
 
+        static void dinicReset(CoverDinicScratch & d, int nodeCount)
+        {
+            d.adjHead.assign(static_cast<std::size_t>(nodeCount), -1);
+            d.edgeTo.clear();
+            d.edgeNext.clear();
+            d.edgeCap.clear();
+        }
+
+        static void dinicAddEdge(CoverDinicScratch & d, int u, int v, MilliFunds cap)
+        {
+            if (cap <= 0)
+                return;
+            const int fwd = static_cast<int>(d.edgeTo.size());
+            d.edgeTo.push_back(v);
+            d.edgeCap.push_back(cap);
+            d.edgeNext.push_back(d.adjHead[static_cast<std::size_t>(u)]);
+            d.adjHead[static_cast<std::size_t>(u)] = fwd;
+            const int rev = static_cast<int>(d.edgeTo.size());
+            d.edgeTo.push_back(u);
+            d.edgeCap.push_back(0);
+            d.edgeNext.push_back(d.adjHead[static_cast<std::size_t>(v)]);
+            d.adjHead[static_cast<std::size_t>(v)] = rev;
+        }
+
+        static bool dinicBfs(CoverDinicScratch & d, int src, int snk)
+        {
+            d.level.assign(d.adjHead.size(), -1);
+            d.bfsQueue.clear();
+            d.level[static_cast<std::size_t>(src)] = 0;
+            d.bfsQueue.push_back(src);
+            for (std::size_t head = 0; head < d.bfsQueue.size(); ++head)
+            {
+                const int u = d.bfsQueue[head];
+                const int nextLvl = d.level[static_cast<std::size_t>(u)] + 1;
+                for (int e = d.adjHead[static_cast<std::size_t>(u)]; e >= 0; e = d.edgeNext[static_cast<std::size_t>(e)])
+                {
+                    if (d.edgeCap[static_cast<std::size_t>(e)] <= 0)
+                        continue;
+                    const int v = d.edgeTo[static_cast<std::size_t>(e)];
+                    if (d.level[static_cast<std::size_t>(v)] >= 0)
+                        continue;
+                    d.level[static_cast<std::size_t>(v)] = nextLvl;
+                    d.bfsQueue.push_back(v);
+                }
+            }
+            return d.level[static_cast<std::size_t>(snk)] >= 0;
+        }
+
+        static MilliFunds dinicDfs(CoverDinicScratch & d, int u, int snk, MilliFunds pushed)
+        {
+            if (u == snk || pushed <= 0)
+                return pushed;
+            const int targetLvl = d.level[static_cast<std::size_t>(u)] + 1;
+            for (int & e = d.iter[static_cast<std::size_t>(u)]; e >= 0; e = d.edgeNext[static_cast<std::size_t>(e)])
+            {
+                const MilliFunds cap = d.edgeCap[static_cast<std::size_t>(e)];
+                if (cap <= 0)
+                    continue;
+                const int v = d.edgeTo[static_cast<std::size_t>(e)];
+                if (d.level[static_cast<std::size_t>(v)] != targetLvl)
+                    continue;
+                const MilliFunds tr = dinicDfs(d, v, snk, std::min(pushed, cap));
+                if (tr > 0)
+                {
+                    d.edgeCap[static_cast<std::size_t>(e)] -= tr;
+                    d.edgeCap[static_cast<std::size_t>(e ^ 1)] += tr;
+                    return tr;
+                }
+            }
+            return 0;
+        }
+
+        static MilliFunds dinicMaxFlow(CoverDinicScratch & d, int src, int snk)
+        {
+            MilliFunds total = 0;
+            while (dinicBfs(d, src, snk))
+            {
+                d.iter = d.adjHead;
+                for (;;)
+                {
+                    const MilliFunds pushed = dinicDfs(d, src, snk, COVER_MINCUT_INF);
+                    if (pushed <= 0)
+                        break;
+                    total += pushed;
+                }
+            }
+            d.reachable.assign(d.adjHead.size(), 0);
+            d.bfsQueue.clear();
+            d.reachable[static_cast<std::size_t>(src)] = 1;
+            d.bfsQueue.push_back(src);
+            for (std::size_t head = 0; head < d.bfsQueue.size(); ++head)
+            {
+                const int u = d.bfsQueue[head];
+                for (int e = d.adjHead[static_cast<std::size_t>(u)]; e >= 0; e = d.edgeNext[static_cast<std::size_t>(e)])
+                {
+                    if (d.edgeCap[static_cast<std::size_t>(e)] <= 0)
+                        continue;
+                    const int v = d.edgeTo[static_cast<std::size_t>(e)];
+                    if (d.reachable[static_cast<std::size_t>(v)] != 0)
+                        continue;
+                    d.reachable[static_cast<std::size_t>(v)] = 1;
+                    d.bfsQueue.push_back(v);
+                }
+            }
+            return total;
+        }
+
+        static MilliFunds solveCoverComponentMinCut(
+            int horizon,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const PendingPass2FlowArc> pendingArcs,
+            const UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            std::span<const std::size_t> compShooters,
+            std::span<const std::size_t> arcByShooter,
+            std::span<const MilliFunds> shooterTotalP,
+            std::int32_t syncTurn,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            std::vector<MilliFunds> & scaledPOut,
+            std::vector<std::int32_t> & effTurnsOut,
+            std::vector<std::uint8_t> & activeLocalOut)
+        {
+            const std::size_t m = compShooters.size();
+            scaledPOut.assign(m, 0);
+            effTurnsOut.assign(m, horizon);
+            activeLocalOut.assign(m, 0);
+            auto & scaledCap = fwdScratch.coverCompScaledCap;
+            scaledCap.assign(m, 0);
+            auto & slotThreats = fwdScratch.coverSlotThreats;
+            slotThreats.clear();
+
+            MilliFunds sumP = 0;
+            for (std::size_t li = 0; li < m; ++li)
+            {
+                const std::size_t si = compShooters[li];
+                const auto & pa = pendingArcs[arcByShooter[si]];
+                const std::int32_t natFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                const std::int32_t effT = (syncTurn > natFt) ? syncTurn : natFt;
+                effTurnsOut[li] = effT;
+                if (effT >= horizon)
+                    continue;
+                MilliFunds pVal = shooterTotalP[si];
+                if (effT > natFt)
+                {
+                    pVal = static_cast<MilliFunds>(
+                        (static_cast<__int128>(pVal) * static_cast<__int128>(horizon - effT)) /
+                        static_cast<__int128>(horizon - natFt));
+                }
+                if (pVal <= 0)
+                    continue;
+                scaledPOut[li] = pVal;
+                checkedAdd(sumP, pVal);
+                const MilliFunds rawCap = combatCapitalLoss(shooters[si].cost, pa.trade.sAfterSame, 0.0);
+                const MilliFunds sCap = (rawCap * static_cast<MilliFunds>(horizon - effT)) / horizon;
+                scaledCap[li] = sCap;
+                if (sCap <= 0)
+                    continue;
+                for (std::size_t k = 0; k < pa.contribCount; ++k)
+                {
+                    const auto & cc = coverScratch.allContributors[pa.contribStart + k];
+                    const MilliFunds w = std::min(sCap, (cc.net * static_cast<MilliFunds>(horizon - effT)) / horizon);
+                    if (w > 0)
+                        slotThreats.push_back({cc.coverIdx, effT, w, shooters[si].ki, li});
+                }
+            }
+            if (sumP <= 0)
+                return 0;
+
+            std::stable_sort(slotThreats.begin(), slotThreats.end(), [](const CoverSlotThreat & a, const CoverSlotThreat & b) {
+                return std::tuple{a.coverIdx, a.turn, a.weight, a.shooterKi, a.localIdx} <
+                    std::tuple{b.coverIdx, b.turn, b.weight, b.shooterKi, b.localIdx};
+            });
+
+            // Count distinct (coverIdx, turn, weight) chain nodes upfront so Dinic adjacency is sized once.
+            int chainNodes = 0;
+            for (std::size_t i = 0; i < slotThreats.size(); ++i)
+            {
+                if (i == 0 ||
+                    slotThreats[i].coverIdx != slotThreats[i - 1].coverIdx ||
+                    slotThreats[i].turn != slotThreats[i - 1].turn ||
+                    slotThreats[i].weight != slotThreats[i - 1].weight)
+                {
+                    ++chainNodes;
+                }
+            }
+            const int baseNodes = COVER_DINIC_BASE_NODES + static_cast<int>(m) * COVER_NODES_PER_SHOOTER;
+            auto & dinic = fwdScratch.coverDinic;
+            dinicReset(dinic, baseNodes + chainNodes);
+
+            for (std::size_t li = 0; li < m; ++li)
+            {
+                if (scaledPOut[li] <= 0)
+                    continue;
+                const int shotNode = COVER_DINIC_BASE_NODES + static_cast<int>(li) * COVER_NODES_PER_SHOOTER;
+                const int capNode = shotNode + 1;
+                dinicAddEdge(dinic, COVER_DINIC_SRC, shotNode, scaledPOut[li]);
+                if (scaledCap[li] > 0)
+                    dinicAddEdge(dinic, shotNode, capNode, scaledCap[li]);
+            }
+
+            int nextNode = baseNodes;
+            std::size_t idx = 0;
+            while (idx < slotThreats.size())
+            {
+                const std::size_t ci = slotThreats[idx].coverIdx;
+                const std::int32_t turn = slotThreats[idx].turn;
+                MilliFunds prevW = 0;
+                int prevNode = -1;
+                while (idx < slotThreats.size() && slotThreats[idx].coverIdx == ci && slotThreats[idx].turn == turn)
+                {
+                    const MilliFunds curW = slotThreats[idx].weight;
+                    const int curNode = nextNode++;
+                    dinicAddEdge(dinic, curNode, COVER_DINIC_SNK, curW - prevW);
+                    if (prevNode >= 0)
+                        dinicAddEdge(dinic, curNode, prevNode, COVER_MINCUT_INF);
+                    while (idx < slotThreats.size() && slotThreats[idx].coverIdx == ci &&
+                           slotThreats[idx].turn == turn && slotThreats[idx].weight == curW)
+                    {
+                        const int capNode = COVER_DINIC_BASE_NODES +
+                            static_cast<int>(slotThreats[idx].localIdx) * COVER_NODES_PER_SHOOTER + 1;
+                        dinicAddEdge(dinic, capNode, curNode, COVER_MINCUT_INF);
+                        ++idx;
+                    }
+                    prevW = curW;
+                    prevNode = curNode;
+                }
+            }
+
+            const MilliFunds minCut = dinicMaxFlow(dinic, COVER_DINIC_SRC, COVER_DINIC_SNK);
+            const MilliFunds compNet = sumP > minCut ? (sumP - minCut) : 0;
+            if (compNet > 0)
+            {
+                for (std::size_t li = 0; li < m; ++li)
+                {
+                    const int shotNode = COVER_DINIC_BASE_NODES + static_cast<int>(li) * COVER_NODES_PER_SHOOTER;
+                    if (scaledPOut[li] > 0 && dinic.reachable[static_cast<std::size_t>(shotNode)] != 0)
+                        activeLocalOut[li] = 1;
+                }
+            }
+            return compNet;
+        }
+
+        static void materializeWaveOutcome(
+            int horizon,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const FwdUnitEntry> defenders,
+            std::span<const PendingPass2FlowArc> pendingArcs,
+            const UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            std::span<const ForwardArcCandidate> candidates,
+            std::span<const std::size_t> extraOwner,
+            const TeamValueDetail::BipartiteFlowScratch & scratch,
+            std::span<const std::int32_t> soloBestTurn,
+            std::span<const double> soloT1Dmg,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            Pass2WaveOutcome & out,
+            std::vector<std::uint8_t> * droppedOut = nullptr,
+            std::vector<std::uint8_t> * penalizedOut = nullptr,
+            std::vector<int> * stratTargetOut = nullptr)
+        {
+            const std::size_t sCount = shooters.size();
+            const std::size_t dCount = defenders.size();
+            constexpr std::size_t NO_ARC_IDX = std::numeric_limits<std::size_t>::max();
+            auto & arcByShooter = fwdScratch.coverArcByShooter;
+            auto & shooterTotalP = fwdScratch.coverShooterTotalP;
+            auto & shooterFinalNet = fwdScratch.coverShooterFinalNet;
+            auto & shooterFinalTurn = fwdScratch.coverShooterFinalTurn;
+            auto & shooterActive = fwdScratch.coverShooterActive;
+            arcByShooter.assign(sCount, NO_ARC_IDX);
+            shooterTotalP.assign(sCount, 0);
+            shooterFinalNet.assign(sCount, 0);
+            shooterFinalTurn.assign(sCount, horizon);
+            shooterActive.assign(sCount, 0);
+            if (droppedOut != nullptr)
+                droppedOut->assign(sCount, 0);
+            if (penalizedOut != nullptr)
+                penalizedOut->assign(sCount, 0);
+            if (stratTargetOut != nullptr)
+                stratTargetOut->assign(sCount, NO_UNIT);
+
+            for (std::size_t si = 0; si < sCount; ++si)
+            {
+                if (si < scratch.leftProfit.size())
+                    shooterTotalP[si] = scratch.leftProfit[si];
+                if (stratTargetOut != nullptr && si < scratch.leftPrimaryRight.size() && scratch.leftPrimaryRight[si] >= 0)
+                    (*stratTargetOut)[si] = scratch.leftPrimaryRight[si];
+            }
+            for (std::size_t k = 0; k < extraOwner.size(); ++k)
+            {
+                const std::size_t ownerSi = extraOwner[k];
+                if (ownerSi < sCount && sCount + k < scratch.leftProfit.size())
+                    checkedAdd(shooterTotalP[ownerSi], scratch.leftProfit[sCount + k]);
+            }
+            for (std::size_t ai = 0; ai < pendingArcs.size(); ++ai)
+            {
+                const auto & pa = pendingArcs[ai];
+                if (pa.si < scratch.leftPrimaryRight.size() &&
+                    scratch.leftPrimaryRight[pa.si] == static_cast<int>(pa.di) &&
+                    shooterTotalP[pa.si] > 0)
+                {
+                    arcByShooter[pa.si] = ai;
+                }
+            }
+
+            auto & defToShooters = fwdScratch.coverDefToShooters;
+            if (defToShooters.size() < dCount)
+                defToShooters.resize(dCount);
+            for (std::size_t di = 0; di < dCount; ++di)
+                defToShooters[di].clear();
+
+            MilliFunds totalNet = 0;
+            for (std::size_t si = 0; si < sCount; ++si)
+            {
+                if (shooterTotalP[si] <= 0 || arcByShooter[si] == NO_ARC_IDX)
+                    continue;
+                const auto & pa = pendingArcs[arcByShooter[si]];
+                const std::int32_t natFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                if (pa.contribCount == 0)
+                {
+                    shooterActive[si] = 1;
+                    shooterFinalNet[si] = shooterTotalP[si];
+                    shooterFinalTurn[si] = natFt;
+                    checkedAdd(totalNet, shooterTotalP[si]);
+                }
+                else
+                {
+                    for (std::size_t k = 0; k < pa.contribCount; ++k)
+                    {
+                        const std::size_t ci = coverScratch.allContributors[pa.contribStart + k].coverIdx;
+                        if (ci < dCount)
+                            defToShooters[ci].push_back(si);
+                    }
+                }
+            }
+
+            auto & visited = fwdScratch.coverCompVisited;
+            visited.assign(sCount, 0);
+            auto & compShooters = fwdScratch.coverCompShooters;
+            auto & compTurns = fwdScratch.coverCompTurns;
+            auto & uniqueTurns = fwdScratch.coverUniqueTurns;
+            auto & compScaledP = fwdScratch.coverCompScaledP;
+            auto & compActive = fwdScratch.coverCompActive;
+            auto & compBestActive = fwdScratch.coverCompBestActive;
+
+            for (std::size_t seedSi = 0; seedSi < sCount; ++seedSi)
+            {
+                if (visited[seedSi] != 0 || shooterTotalP[seedSi] <= 0 || arcByShooter[seedSi] == NO_ARC_IDX)
+                    continue;
+                if (pendingArcs[arcByShooter[seedSi]].contribCount == 0)
+                    continue;
+                compShooters.clear();
+                visited[seedSi] = 1;
+                compShooters.push_back(seedSi);
+                for (std::size_t qh = 0; qh < compShooters.size(); ++qh)
+                {
+                    const std::size_t uSi = compShooters[qh];
+                    const auto & pa = pendingArcs[arcByShooter[uSi]];
+                    for (std::size_t k = 0; k < pa.contribCount; ++k)
+                    {
+                        const std::size_t ci = coverScratch.allContributors[pa.contribStart + k].coverIdx;
+                        if (ci >= dCount)
+                            continue;
+                        for (const std::size_t nbrSi : defToShooters[ci])
+                        {
+                            if (visited[nbrSi] == 0)
+                            {
+                                visited[nbrSi] = 1;
+                                compShooters.push_back(nbrSi);
+                            }
+                        }
+                    }
+                }
+                std::sort(compShooters.begin(), compShooters.end());
+
+                uniqueTurns.clear();
+                for (const std::size_t si : compShooters)
+                {
+                    const auto & pa = pendingArcs[arcByShooter[si]];
+                    const std::int32_t ft = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                    if (std::ranges::find(uniqueTurns, ft) == uniqueTurns.end())
+                        uniqueTurns.push_back(ft);
+                }
+                std::sort(uniqueTurns.begin(), uniqueTurns.end());
+
+                MilliFunds bestNet = solveCoverComponentMinCut(
+                    horizon, shooters, pendingArcs, coverScratch, compShooters, arcByShooter,
+                    shooterTotalP, 0, fwdScratch, compScaledP, compTurns, compBestActive);
+                std::int32_t bestSyncT = 0;
+
+                if (uniqueTurns.size() >= 2)
+                {
+                    bool anyCoverSpansTurns = false;
+                    for (const std::size_t si : compShooters)
+                    {
+                        const auto & pa = pendingArcs[arcByShooter[si]];
+                        for (std::size_t k = 0; k < pa.contribCount && !anyCoverSpansTurns; ++k)
+                        {
+                            const std::size_t ci = coverScratch.allContributors[pa.contribStart + k].coverIdx;
+                            if (ci >= dCount || defToShooters[ci].size() < 2)
+                                continue;
+                            const auto & firstPa = pendingArcs[arcByShooter[defToShooters[ci][0]]];
+                            const std::int32_t firstFt = firstPa.pullbackEligible ? firstPa.pbFt : firstPa.trade.ft;
+                            for (std::size_t j = 1; j < defToShooters[ci].size(); ++j)
+                            {
+                                const auto & otherPa = pendingArcs[arcByShooter[defToShooters[ci][j]]];
+                                const std::int32_t otherFt = otherPa.pullbackEligible ? otherPa.pbFt : otherPa.trade.ft;
+                                if (otherFt != firstFt)
+                                {
+                                    anyCoverSpansTurns = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (anyCoverSpansTurns)
+                    {
+                        for (std::size_t ti = 1; ti < uniqueTurns.size(); ++ti)
+                        {
+                            const std::int32_t candSyncT = uniqueTurns[ti];
+                            if (candSyncT >= horizon)
+                                break;
+                            const MilliFunds candNet = solveCoverComponentMinCut(
+                                horizon, shooters, pendingArcs, coverScratch, compShooters, arcByShooter,
+                                shooterTotalP, candSyncT, fwdScratch, compScaledP, compTurns, compActive);
+                            if (candNet > bestNet)
+                            {
+                                bestNet = candNet;
+                                bestSyncT = candSyncT;
+                                compBestActive = compActive;
+                            }
+                        }
+                    }
+                }
+
+                checkedAdd(totalNet, bestNet);
+                if (bestNet <= 0)
+                {
+                    if (droppedOut != nullptr)
+                    {
+                        for (const std::size_t si : compShooters)
+                            (*droppedOut)[si] = 1;
+                    }
+                    continue;
+                }
+
+                // Recompute scaled profits at bestSyncT and conserve integer remainder across active shooters.
+                MilliFunds sumActiveP = 0;
+                compScaledP.assign(compShooters.size(), 0);
+                compTurns.assign(compShooters.size(), horizon);
+                for (std::size_t li = 0; li < compShooters.size(); ++li)
+                {
+                    const std::size_t si = compShooters[li];
+                    const auto & pa = pendingArcs[arcByShooter[si]];
+                    const std::int32_t natFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                    const std::int32_t effT = (bestSyncT > natFt) ? bestSyncT : natFt;
+                    compTurns[li] = effT;
+                    if (compBestActive[li] == 0)
+                    {
+                        if (droppedOut != nullptr)
+                            (*droppedOut)[si] = 1;
+                        continue;
+                    }
+                    MilliFunds pVal = shooterTotalP[si];
+                    if (effT > natFt)
+                    {
+                        pVal = static_cast<MilliFunds>(
+                            (static_cast<__int128>(pVal) * static_cast<__int128>(horizon - effT)) /
+                            static_cast<__int128>(horizon - natFt));
+                    }
+                    compScaledP[li] = pVal;
+                    checkedAdd(sumActiveP, pVal);
+                }
+                if (sumActiveP <= 0)
+                    continue;
+
+                MilliFunds allocatedSum = 0;
+                for (std::size_t li = 0; li < compShooters.size(); ++li)
+                {
+                    if (compBestActive[li] == 0)
+                        continue;
+                    const std::size_t si = compShooters[li];
+                    const MilliFunds share = static_cast<MilliFunds>(
+                        (static_cast<__int128>(compScaledP[li]) * static_cast<__int128>(bestNet)) /
+                        static_cast<__int128>(sumActiveP));
+                    shooterActive[si] = 1;
+                    shooterFinalNet[si] = share;
+                    shooterFinalTurn[si] = compTurns[li];
+                    allocatedSum += share;
+                }
+                MilliFunds rem = bestNet - allocatedSum;
+                for (std::size_t li = 0; li < compShooters.size() && rem > 0; ++li)
+                {
+                    if (compBestActive[li] == 0)
+                        continue;
+                    const std::size_t si = compShooters[li];
+                    ++shooterFinalNet[si];
+                    --rem;
+                }
+                if (penalizedOut != nullptr)
+                {
+                    for (std::size_t li = 0; li < compShooters.size(); ++li)
+                    {
+                        const std::size_t si = compShooters[li];
+                        if (compBestActive[li] != 0 && shooterFinalNet[si] < shooterTotalP[si])
+                            (*penalizedOut)[si] = 1;
+                    }
+                }
+            }
+
+            out.totalNet = totalNet;
+            out.leftProfit.assign(sCount, 0);
+            out.rightProfit.assign(dCount, 0);
+            out.rightUsed.assign(dCount, 0);
+            out.primaryTurn.assign(sCount, horizon);
+            out.primaryTarget.assign(sCount, NO_UNIT);
+            out.bestTurn.assign(soloBestTurn.begin(), soloBestTurn.end());
+            out.t1StrikeDmg.assign(soloT1Dmg.begin(), soloT1Dmg.end());
+            out.defCausalTurn.assign(dCount, horizon);
+            out.defPostHp.resize(dCount);
+            for (std::size_t di = 0; di < dCount; ++di)
+                out.defPostHp[di] = defenders[di].hp;
+
+            // Conserve sum(leftProfit) == sum(rightProfit) == totalNet across primary and extra indirect arcs.
+            for (std::size_t si = 0; si < sCount; ++si)
+            {
+                if (shooterActive[si] == 0 || shooterFinalNet[si] <= 0)
+                    continue;
+                const int primDi = si < scratch.leftPrimaryRight.size() ? scratch.leftPrimaryRight[si] : -1;
+                if (primDi < 0 || static_cast<std::size_t>(primDi) >= dCount)
+                    continue;
+                const MilliFunds finalNet = shooterFinalNet[si];
+                const MilliFunds totalP = shooterTotalP[si];
+                out.leftProfit[si] = finalNet;
+                if (finalNet == totalP)
+                {
+                    const MilliFunds primP = si < scratch.leftProfit.size() ? scratch.leftProfit[si] : 0;
+                    checkedAdd(out.rightProfit[static_cast<std::size_t>(primDi)], primP);
+                    if (si < scratch.leftPrimaryFlow.size())
+                    {
+                        out.rightUsed[static_cast<std::size_t>(primDi)] = std::min(
+                            TeamValueDetail::BIPARTITE_FLOW_SCALE,
+                            out.rightUsed[static_cast<std::size_t>(primDi)] + scratch.leftPrimaryFlow[si]);
+                    }
+                }
+                else
+                {
+                    const MilliFunds primP = si < scratch.leftProfit.size() ? scratch.leftProfit[si] : 0;
+                    MilliFunds assignedToExtra = 0;
+                    for (std::size_t k = 0; k < extraOwner.size(); ++k)
+                    {
+                        if (extraOwner[k] != si)
+                            continue;
+                        const std::size_t vLeft = sCount + k;
+                        const int extraDi = vLeft < scratch.leftPrimaryRight.size() ? scratch.leftPrimaryRight[vLeft] : -1;
+                        const MilliFunds extraP = vLeft < scratch.leftProfit.size() ? scratch.leftProfit[vLeft] : 0;
+                        if (extraDi < 0 || static_cast<std::size_t>(extraDi) >= dCount || extraP <= 0)
+                            continue;
+                        const MilliFunds extraNet = static_cast<MilliFunds>(
+                            (static_cast<__int128>(extraP) * static_cast<__int128>(finalNet)) /
+                            static_cast<__int128>(totalP));
+                        checkedAdd(out.rightProfit[static_cast<std::size_t>(extraDi)], extraNet);
+                        assignedToExtra += extraNet;
+                        if (vLeft < scratch.leftPrimaryFlow.size())
+                        {
+                            out.rightUsed[static_cast<std::size_t>(extraDi)] = std::min(
+                                TeamValueDetail::BIPARTITE_FLOW_SCALE,
+                                out.rightUsed[static_cast<std::size_t>(extraDi)] + scratch.leftPrimaryFlow[vLeft]);
+                        }
+                    }
+                    const MilliFunds primNet = finalNet - assignedToExtra;
+                    if (primP > 0 || primNet > 0)
+                        checkedAdd(out.rightProfit[static_cast<std::size_t>(primDi)], primNet);
+                    if (si < scratch.leftPrimaryFlow.size())
+                    {
+                        out.rightUsed[static_cast<std::size_t>(primDi)] = std::min(
+                            TeamValueDetail::BIPARTITE_FLOW_SCALE,
+                            out.rightUsed[static_cast<std::size_t>(primDi)] + scratch.leftPrimaryFlow[si]);
+                    }
+                }
+            }
+            for (std::size_t k = 0; k < extraOwner.size(); ++k)
+            {
+                const std::size_t ownerSi = extraOwner[k];
+                if (ownerSi >= sCount || shooterActive[ownerSi] == 0 ||
+                    shooterFinalNet[ownerSi] != shooterTotalP[ownerSi])
+                    continue;
+                const std::size_t vLeft = sCount + k;
+                const int extraDi = vLeft < scratch.leftPrimaryRight.size() ? scratch.leftPrimaryRight[vLeft] : -1;
+                const MilliFunds extraP = vLeft < scratch.leftProfit.size() ? scratch.leftProfit[vLeft] : 0;
+                if (extraDi < 0 || static_cast<std::size_t>(extraDi) >= dCount || extraP <= 0)
+                    continue;
+                checkedAdd(out.rightProfit[static_cast<std::size_t>(extraDi)], extraP);
+                if (vLeft < scratch.leftPrimaryFlow.size())
+                {
+                    out.rightUsed[static_cast<std::size_t>(extraDi)] = std::min(
+                        TeamValueDetail::BIPARTITE_FLOW_SCALE,
+                        out.rightUsed[static_cast<std::size_t>(extraDi)] + scratch.leftPrimaryFlow[vLeft]);
+                }
+            }
+
+            auto & chosenShotHit = fwdScratch.chosenShotHit;
+            chosenShotHit.assign(sCount, 0.0);
+            for (std::size_t si = 0; si < sCount; ++si)
+            {
+                if (shooterActive[si] == 0 || shooterFinalNet[si] <= 0)
+                    continue;
+                if (si < scratch.leftPrimaryRight.size() && scratch.leftPrimaryRight[si] >= 0)
+                {
+                    const std::size_t di = static_cast<std::size_t>(scratch.leftPrimaryRight[si]);
+                    const std::int32_t effT = shooterFinalTurn[si];
+                    out.primaryTarget[si] = static_cast<int>(di);
+                    out.primaryTurn[si] = effT;
+                    out.bestTurn[di] = std::min(out.bestTurn[di], effT);
+                    if (effT < out.defCausalTurn[di])
+                        out.defCausalTurn[di] = effT;
+                    for (const auto & c : candidates)
+                    {
+                        if (c.shooterIdx == si && c.targetIdx == di)
+                        {
+                            chosenShotHit[si] = c.shotHit;
+                            if (effT == 1)
+                                out.t1StrikeDmg[di] = std::max(out.t1StrikeDmg[di], c.shotHit);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (std::size_t si = 0; si < sCount; ++si)
+            {
+                const int diSigned = out.primaryTarget[si];
+                if (diSigned < 0 || chosenShotHit[si] <= 0.0)
+                    continue;
+                const std::size_t di = static_cast<std::size_t>(diSigned);
+                if (out.primaryTurn[si] <= out.defCausalTurn[di])
+                    out.defPostHp[di] = std::max(0.0, engineHpAfterReply(out.defPostHp[di], chosenShotHit[si]));
+            }
+        }
+
+        static void evaluatePass2Strategy(
+            const UnifiedTeamEvaluator & self,
+            UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
+            int horizon,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const FwdUnitEntry> defenders,
+            std::uint32_t defOccGen,
+            const std::vector<std::uint32_t> & defOccGrid,
+            std::span<const PendingPass2FlowArc> pendingArcs,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            TeamValueDetail::BipartiteFlowScratch & scratch,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            Pass2ArcCoverMode coverMode,
+            std::span<const std::uint8_t> forceSoloArc,
+            std::span<const std::int32_t> soloBestTurn,
+            std::span<const double> soloT1Dmg,
+            Pass2WaveOutcome & out,
+            std::vector<std::uint8_t> * droppedOut = nullptr,
+            std::vector<std::uint8_t> * penalizedOut = nullptr,
+            std::vector<int> * stratTargetOut = nullptr)
+        {
+            const std::size_t sCount = shooters.size();
+            const std::size_t dCount = defenders.size();
+            auto & candidates = fwdScratch.candidates;
+            auto & indirectArcs = fwdScratch.indirectArcs;
+            auto & flowArcs = fwdScratch.flowArcs;
+            auto & extraOwner = fwdScratch.extraOwner;
+            auto & tmpBestTurn = fwdScratch.coverTmpBestTurn;
+            auto & tmpT1Dmg = fwdScratch.coverTmpT1Dmg;
+            populatePass2Candidates(
+                horizon, shooters, defenders, pendingArcs, candidates, indirectArcs,
+                tmpBestTurn, tmpT1Dmg, coverMode, forceSoloArc);
+            if (candidates.empty())
+            {
+                out.totalNet = 0;
+                out.leftProfit.assign(sCount, 0);
+                out.rightProfit.assign(dCount, 0);
+                out.rightUsed.assign(dCount, 0);
+                out.primaryTurn.assign(sCount, horizon);
+                out.primaryTarget.assign(sCount, NO_UNIT);
+                out.bestTurn.assign(soloBestTurn.begin(), soloBestTurn.end());
+                out.t1StrikeDmg.assign(soloT1Dmg.begin(), soloT1Dmg.end());
+                out.defCausalTurn.assign(dCount, horizon);
+                out.defPostHp.resize(dCount);
+                for (std::size_t di = 0; di < dCount; ++di)
+                    out.defPostHp[di] = defenders[di].hp;
+                if (droppedOut != nullptr)
+                    droppedOut->assign(sCount, 0);
+                if (penalizedOut != nullptr)
+                    penalizedOut->assign(sCount, 0);
+                if (stratTargetOut != nullptr)
+                    stratTargetOut->assign(sCount, NO_UNIT);
+                return;
+            }
+            std::size_t totalLeft = sCount;
+            extraOwner.clear();
+            buildPass2FlowArcs(
+                self, horizon, shooters, defenders, defOccGen, defOccGrid,
+                candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
+            solveSideFlow(self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
+
+            // Re-price non-Uncovered assignments using uncovered capacities before Min-Cut so cover is never double-counted.
+            if (coverMode != Pass2ArcCoverMode::Uncovered)
+            {
+                auto & restrictTarget = fwdScratch.coverRestrictTarget;
+                restrictTarget.assign(sCount, NO_UNIT);
+                bool anyAssigned = false;
+                for (std::size_t si = 0; si < sCount; ++si)
+                {
+                    if (si < scratch.leftProfit.size() && scratch.leftProfit[si] > 0 &&
+                        si < scratch.leftPrimaryRight.size() && scratch.leftPrimaryRight[si] >= 0)
+                    {
+                        restrictTarget[si] = scratch.leftPrimaryRight[si];
+                        anyAssigned = true;
+                    }
+                }
+                if (anyAssigned)
+                {
+                    populatePass2Candidates(
+                        horizon, shooters, defenders, pendingArcs, candidates, indirectArcs,
+                        tmpBestTurn, tmpT1Dmg, Pass2ArcCoverMode::Uncovered, {}, restrictTarget);
+                    totalLeft = sCount;
+                    extraOwner.clear();
+                    buildPass2FlowArcs(
+                        self, horizon, shooters, defenders, defOccGen, defOccGrid,
+                        candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
+                    solveSideFlow(self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
+                }
+            }
+
+            materializeWaveOutcome(
+                horizon, shooters, defenders, pendingArcs, coverScratch, candidates, extraOwner,
+                scratch, soloBestTurn, soloT1Dmg, fwdScratch, out, droppedOut, penalizedOut, stratTargetOut);
+        }
+
         static MilliFunds buildSideFlow(
             const UnifiedTeamEvaluator & self,
             UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo, int horizon,
@@ -3571,6 +4439,7 @@ namespace Coordinator
             coverScratch.resetForSide(sCount, dCount);
             auto & allyMatchedWingman = fwdScratch.allyMatchedWingman;
             allyMatchedWingman.assign(sCount, 0);
+            auto & arcContribs = fwdScratch.arcContribs;
             std::vector<PendingPass2FlowArc> pendingArcs;
             pendingArcs.reserve(sCount * dCount);
             const bool canReuseF1Timing = reusableTimings != nullptr && defOccUnchanged &&
@@ -3618,16 +4487,25 @@ namespace Coordinator
                         continue;
                     const ArcTradeOutcome trade = computeArcTrade(
                         self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing,
-                        defOccGen, defOccGrid, allyMatchedWingman, coverScratch);
+                        defOccGen, defOccGrid, allyMatchedWingman, coverScratch, &arcContribs, true);
                     if (!trade.valid)
                         continue;
                     const bool pbElig = (trade.ft >= 2 && d.move >= s.move && !timing.stationary && s.maxR <= 1);
-                    pendingArcs.push_back(PendingPass2FlowArc{si, di, timing, trade, pbElig, 0, trade.ft, 0, 0});
+                    std::size_t contribStart = 0;
+                    std::size_t contribCount = 0;
+                    if (!pbElig && !arcContribs.empty())
+                    {
+                        contribStart = coverScratch.allContributors.size();
+                        contribCount = arcContribs.size();
+                        coverScratch.allContributors.insert(
+                            coverScratch.allContributors.end(), arcContribs.begin(), arcContribs.end());
+                    }
+                    pendingArcs.push_back(
+                        PendingPass2FlowArc{si, di, timing, trade, pbElig, 0, trade.ft, contribStart, contribCount});
                 }
             }
             PullbackEscCache pullbackEscCache;
             pullbackEscCache.init(self, dCount);
-            auto & arcContribs = fwdScratch.arcContribs;
             // Evaluate pullback cover with zero premature claims so deterred or unpicked arcs never drain cover defenders.
             for (auto & pa : pendingArcs)
             {
@@ -3636,7 +4514,7 @@ namespace Coordinator
                 pa.pbFt = pa.trade.ft;
                 pa.pbPen = computePullbackCoverPenalty(
                     self, horizon, shooters, pa.si, defenders, pa.di, pullbackEscCache, defOccGen, defOccGrid,
-                    {}, pa.timing.stationary, pa.trade.sAfterSame, pa.pbFt, pa.trade.net,
+                    {}, pa.timing.stationary, pa.trade.sAfterSame, pa.pbFt, pa.trade.baseNet,
                     allyMatchedWingman, coverScratch, &arcContribs);
                 if (!arcContribs.empty())
                 {
@@ -3647,137 +4525,204 @@ namespace Coordinator
                 }
             }
 
-            populatePass2Candidates(
-                horizon, shooters, defenders, pendingArcs, candidates, indirectArcs, bestTurnOut, t1StrikeDmgOut);
-            if (candidates.empty())
+            // Detect shared cover defenders across distinct shooters to keep solo-cover fast path zero-overhead.
+            auto & coverTouchCount = fwdScratch.coverTouchCount;
+            auto & coverLastShooter = fwdScratch.coverLastShooter;
+            coverTouchCount.assign(dCount, 0);
+            coverLastShooter.assign(dCount, sCount);
+            bool anySharedCover = false;
+            for (const auto & pa : pendingArcs)
             {
-                rightProfitOut.assign(dCount, 0);
-                rightUsedOut.assign(dCount, 0);
-                leftProfitOut.assign(sCount, 0);
-                return 0;
+                for (std::size_t k = 0; k < pa.contribCount; ++k)
+                {
+                    const std::size_t ci = coverScratch.allContributors[pa.contribStart + k].coverIdx;
+                    if (ci < dCount && coverLastShooter[ci] != pa.si)
+                    {
+                        coverLastShooter[ci] = pa.si;
+                        if (coverTouchCount[ci] < COVER_TOUCH_SHARED_THRESHOLD)
+                        {
+                            ++coverTouchCount[ci];
+                            if (coverTouchCount[ci] >= COVER_TOUCH_SHARED_THRESHOLD)
+                                anySharedCover = true;
+                        }
+                    }
+                }
             }
-
-            auto & flowArcs = fwdScratch.flowArcs;
-            flowArcs.clear();
-            std::size_t totalLeft = sCount;
-            auto & extraOwner = fwdScratch.extraOwner;
-            extraOwner.clear();
-            buildPass2FlowArcs(
-                self, horizon, shooters, defenders, defOccGen, defOccGrid,
-                candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
 
             TeamValueDetail::BipartiteFlowScratch localScratch;
             auto & scratch = memo != nullptr ? memo->scratch : localScratch;
-            MilliFunds flowTotal = solveSideFlow(
-                self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
 
-            // Reserve cover defenders strictly on committed pullback strikes and re-evaluate non-claiming shooters once.
-            auto & committedCoverClaimed = fwdScratch.committedCoverClaimed;
-            committedCoverClaimed.assign(dCount, 0);
-            auto & shooterClaimedCover = fwdScratch.shooterClaimedCover;
-            shooterClaimedCover.assign(sCount, 0);
-            bool anyCommittedCover = false;
+            if (!anySharedCover)
+            {
+                populatePass2Candidates(
+                    horizon, shooters, defenders, pendingArcs, candidates, indirectArcs, bestTurnOut, t1StrikeDmgOut);
+                if (candidates.empty())
+                {
+                    rightProfitOut.assign(dCount, 0);
+                    rightUsedOut.assign(dCount, 0);
+                    leftProfitOut.assign(sCount, 0);
+                    return 0;
+                }
+                auto & flowArcs = fwdScratch.flowArcs;
+                flowArcs.clear();
+                std::size_t totalLeft = sCount;
+                auto & extraOwner = fwdScratch.extraOwner;
+                extraOwner.clear();
+                buildPass2FlowArcs(
+                    self, horizon, shooters, defenders, defOccGen, defOccGrid,
+                    candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
+                const MilliFunds flowTotal = solveSideFlow(
+                    self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
+                rightProfitOut = scratch.rightProfit;
+                rightUsedOut = scratch.rightUsedFlow;
+                leftProfitOut.assign(
+                    scratch.leftProfit.begin(), scratch.leftProfit.begin() + static_cast<std::ptrdiff_t>(sCount));
+                for (std::size_t k = 0; k < extraOwner.size(); ++k)
+                {
+                    const std::size_t ownerSi = extraOwner[k];
+                    if (ownerSi < sCount && sCount + k < scratch.leftProfit.size())
+                        checkedAdd(leftProfitOut[ownerSi], scratch.leftProfit[sCount + k]);
+                }
+                auto & chosenShotHit = fwdScratch.chosenShotHit;
+                chosenShotHit.assign(sCount, 0.0);
+                for (std::size_t si = 0; si < sCount; ++si)
+                {
+                    if (si < scratch.leftPrimaryRight.size() && scratch.leftPrimaryRight[si] >= 0)
+                    {
+                        const std::size_t di = static_cast<std::size_t>(scratch.leftPrimaryRight[si]);
+                        primaryTargetOut[si] = static_cast<int>(di);
+                        for (const auto & c : candidates)
+                        {
+                            if (c.shooterIdx == si && c.targetIdx == di)
+                            {
+                                primaryTurnOut[si] = c.firstTurn;
+                                chosenShotHit[si] = c.shotHit;
+                                if (c.firstTurn < defCausalStrikeTurnOut[di])
+                                    defCausalStrikeTurnOut[di] = c.firstTurn;
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (std::size_t si = 0; si < sCount; ++si)
+                {
+                    const int diSigned = primaryTargetOut[si];
+                    if (diSigned < 0 || chosenShotHit[si] <= 0.0)
+                        continue;
+                    const std::size_t di = static_cast<std::size_t>(diSigned);
+                    if (primaryTurnOut[si] <= defCausalStrikeTurnOut[di])
+                        defPostStrikeHpOut[di] = std::max(0.0, engineHpAfterReply(defPostStrikeHpOut[di], chosenShotHit[si]));
+                }
+                return flowTotal;
+            }
+
+            // Record baseline solo-surviving timing/T1 damage so dropped attackers never fabricate threats.
+            auto & soloBestTurn = fwdScratch.coverSoloBestTurn;
+            auto & soloT1Dmg = fwdScratch.coverSoloT1Dmg;
+            soloBestTurn.assign(dCount, horizon);
+            soloT1Dmg.assign(dCount, 0.0);
             for (const auto & pa : pendingArcs)
             {
-                if (!pa.pullbackEligible || pa.pbPen <= 0 || pa.contribCount == 0)
-                    continue;
-                if (pa.si < scratch.leftPrimaryRight.size() &&
-                    scratch.leftPrimaryRight[pa.si] == static_cast<int>(pa.di))
+                const MilliFunds soloNet = pa.trade.net - pa.pbPen;
+                const std::int32_t soloFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                if (soloNet > 0 && soloFt < horizon)
                 {
-                    shooterClaimedCover[pa.si] = 1;
-                    for (std::size_t k = 0; k < pa.contribCount; ++k)
-                    {
-                        const std::size_t ci = coverScratch.allContributors[pa.contribStart + k];
-                        if (ci < dCount)
-                        {
-                            committedCoverClaimed[ci] = 1;
-                            anyCommittedCover = true;
-                        }
-                    }
+                    soloBestTurn[pa.di] = std::min(soloBestTurn[pa.di], soloFt);
+                    if (soloFt == 1)
+                        soloT1Dmg[pa.di] = std::max(soloT1Dmg[pa.di], pa.trade.hit);
                 }
             }
-            if (anyCommittedCover)
+
+            auto & wave1 = fwdScratch.coverWave1;
+            auto & wave2 = fwdScratch.coverWave2;
+            auto & wave3 = fwdScratch.coverWave3;
+            auto & droppedMask = fwdScratch.coverDroppedMask;
+            auto & penalizedMask = fwdScratch.coverPenalizedMask;
+            auto & strat2Target = fwdScratch.coverStrat2Target;
+
+            evaluatePass2Strategy(
+                self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
+                scratch, fwdScratch, Pass2ArcCoverMode::SoloCovered, {}, soloBestTurn, soloT1Dmg, wave1);
+            evaluatePass2Strategy(
+                self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
+                scratch, fwdScratch, Pass2ArcCoverMode::Uncovered, {}, soloBestTurn, soloT1Dmg, wave2,
+                &droppedMask, &penalizedMask, &strat2Target);
+
+            bool runStrat3 = false;
+            auto & forceSoloArc = fwdScratch.coverForceSoloArc;
+            forceSoloArc.assign(pendingArcs.size(), 0);
+            for (std::size_t si = 0; si < sCount; ++si)
             {
-                bool anyUpdated = false;
-                for (auto & pa : pendingArcs)
+                if (droppedMask[si] != 0)
                 {
-                    if (!pa.pullbackEligible || pa.pbPen <= 0 || shooterClaimedCover[pa.si] != 0)
+                    runStrat3 = true;
+                    break;
+                }
+            }
+            if (!runStrat3)
+            {
+                for (std::size_t si = 0; si < sCount && !runStrat3; ++si)
+                {
+                    if (penalizedMask[si] == 0 || strat2Target[si] < 0)
                         continue;
-                    bool overlaps = false;
-                    for (std::size_t k = 0; k < pa.contribCount; ++k)
+                    MilliFunds curArcSoloPen = 0;
+                    for (const auto & pa : pendingArcs)
                     {
-                        const std::size_t ci = coverScratch.allContributors[pa.contribStart + k];
-                        if (ci < dCount && committedCoverClaimed[ci] != 0)
+                        if (pa.si == si && static_cast<int>(pa.di) == strat2Target[si])
                         {
-                            overlaps = true;
+                            curArcSoloPen = pa.pullbackEligible ? pa.pbPen : pa.trade.wingmanPenalty;
                             break;
                         }
                     }
-                    if (!overlaps)
-                        continue;
-                    std::int32_t newFt = pa.trade.ft;
-                    const MilliFunds newPen = computePullbackCoverPenalty(
-                        self, horizon, shooters, pa.si, defenders, pa.di, pullbackEscCache, defOccGen, defOccGrid,
-                        committedCoverClaimed, pa.timing.stationary, pa.trade.sAfterSame, newFt, pa.trade.net,
-                        allyMatchedWingman, coverScratch, nullptr);
-                    if (newPen != pa.pbPen || newFt != pa.pbFt)
+                    for (const auto & pa : pendingArcs)
                     {
-                        pa.pbPen = newPen;
-                        pa.pbFt = newFt;
-                        anyUpdated = true;
-                    }
-                }
-                if (anyUpdated)
-                {
-                    populatePass2Candidates(
-                        horizon, shooters, defenders, pendingArcs, candidates, indirectArcs, bestTurnOut, t1StrikeDmgOut);
-                    buildPass2FlowArcs(
-                        self, horizon, shooters, defenders, defOccGen, defOccGrid,
-                        candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
-                    flowTotal = solveSideFlow(
-                        self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
-                }
-            }
-            rightProfitOut = scratch.rightProfit;
-            rightUsedOut = scratch.rightUsedFlow;
-            leftProfitOut.assign(scratch.leftProfit.begin(), scratch.leftProfit.begin() + static_cast<std::ptrdiff_t>(sCount));
-            for (std::size_t k = 0; k < extraOwner.size(); ++k)
-            {
-                const std::size_t ownerSi = extraOwner[k];
-                if (ownerSi < sCount && sCount + k < scratch.leftProfit.size())
-                    checkedAdd(leftProfitOut[ownerSi], scratch.leftProfit[sCount + k]);
-            }
-            auto & chosenShotHit = fwdScratch.chosenShotHit;
-            chosenShotHit.assign(sCount, 0.0);
-            for (std::size_t si = 0; si < sCount; ++si)
-            {
-                if (si < scratch.leftPrimaryRight.size() && scratch.leftPrimaryRight[si] >= 0)
-                {
-                    const std::size_t di = static_cast<std::size_t>(scratch.leftPrimaryRight[si]);
-                    primaryTargetOut[si] = static_cast<int>(di);
-                    for (const auto & c : candidates)
-                    {
-                        if (c.shooterIdx == si && c.targetIdx == di)
+                        if (pa.si == si && static_cast<int>(pa.di) != strat2Target[si])
                         {
-                            primaryTurnOut[si] = c.firstTurn;
-                            chosenShotHit[si] = c.shotHit;
-                            if (c.firstTurn < defCausalStrikeTurnOut[di])
-                                defCausalStrikeTurnOut[di] = c.firstTurn;
-                            break;
+                            const MilliFunds altPen = pa.pullbackEligible ? pa.pbPen : pa.trade.wingmanPenalty;
+                            if (altPen < curArcSoloPen)
+                            {
+                                runStrat3 = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
-            for (std::size_t si = 0; si < sCount; ++si)
+
+            bool hasWave3 = false;
+            if (runStrat3)
             {
-                const int diSigned = primaryTargetOut[si];
-                if (diSigned < 0 || chosenShotHit[si] <= 0.0)
-                    continue;
-                const std::size_t di = static_cast<std::size_t>(diSigned);
-                if (primaryTurnOut[si] <= defCausalStrikeTurnOut[di])
-                    defPostStrikeHpOut[di] = std::max(0.0, engineHpAfterReply(defPostStrikeHpOut[di], chosenShotHit[si]));
+                for (std::size_t ai = 0; ai < pendingArcs.size(); ++ai)
+                {
+                    const auto & pa = pendingArcs[ai];
+                    if (droppedMask[pa.si] != 0 ||
+                        (penalizedMask[pa.si] != 0 && static_cast<int>(pa.di) == strat2Target[pa.si]))
+                    {
+                        forceSoloArc[ai] = 1;
+                    }
+                }
+                evaluatePass2Strategy(
+                    self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
+                    scratch, fwdScratch, Pass2ArcCoverMode::SelectiveSolo, forceSoloArc, soloBestTurn, soloT1Dmg, wave3);
+                hasWave3 = true;
             }
-            return flowTotal;
+
+            const Pass2WaveOutcome * winner = &wave1;
+            if (wave2.totalNet > winner->totalNet)
+                winner = &wave2;
+            if (hasWave3 && wave3.totalNet > winner->totalNet)
+                winner = &wave3;
+
+            rightProfitOut = winner->rightProfit;
+            rightUsedOut = winner->rightUsed;
+            leftProfitOut = winner->leftProfit;
+            bestTurnOut = winner->bestTurn;
+            primaryTurnOut = winner->primaryTurn;
+            primaryTargetOut = winner->primaryTarget;
+            t1StrikeDmgOut = winner->t1StrikeDmg;
+            defCausalStrikeTurnOut = winner->defCausalTurn;
+            defPostStrikeHpOut = winner->defPostHp;
+            return winner->totalNet;
         }
 
         using E0EscapeKey = std::tuple<int, int, MilliFunds, int, int>;
