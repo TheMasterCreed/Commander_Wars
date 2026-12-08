@@ -2457,6 +2457,13 @@ namespace Coordinator
         worker.m_fast->carryFrontCapArena.clear();
         worker.m_fast->exactSubsetPlanCache.clear();
         worker.m_fast->exactSubsetSupersetBuckets.clear();
+        worker.m_fast->greedyMemo.clear();
+        worker.m_fast->greedyMemoSiteArena.clear();
+        worker.m_fast->greedyMemoCovArena.clear();
+        worker.m_fast->greedyMemoClaimsArena.clear();
+        worker.m_fast->greedyMemoStopArena.clear();
+        worker.m_fast->greedyMemoFrontCapArena.clear();
+        worker.m_fast->paidFerryPassengerLoadCache.clear();
     }
 
 } // namespace Coordinator

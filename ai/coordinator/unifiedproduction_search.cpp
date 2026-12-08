@@ -9383,4 +9383,20 @@ namespace Coordinator
             }
         }
     }
+
+    void UnifiedProductionInternalAccess::mergeWorkerReadCachesIntoMaster(
+        UnifiedProductionModel & master, std::span<UnifiedProductionModel> workers)
+    {
+        if (!master.m_fast)
+            return;
+        for (auto & worker : workers)
+        {
+            if (!worker.m_fast)
+                continue;
+            auto tmrw = extractWorkerTomorrowSnapshot(*worker.m_fast);
+            auto carry = extractWorkerCarrySnapshot(*worker.m_fast);
+            mergeTomorrowSnapshotIntoMaster(*master.m_fast, tmrw);
+            mergeCarrySnapshotIntoMaster(*master.m_fast, carry);
+        }
+    }
 } // namespace Coordinator

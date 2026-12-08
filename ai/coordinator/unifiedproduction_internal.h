@@ -2690,6 +2690,8 @@ namespace Coordinator
                                                                std::int64_t * workUsedOut = nullptr);
         static void evaluateSingleSiteCaptureSurplus(const UnifiedProductionModel & m, int si,
                                                      const SiteCaptureSurplusContext & ctx);
+        static void mergeWorkerReadCachesIntoMaster(UnifiedProductionModel & master,
+                                                    std::span<UnifiedProductionModel> workers);
         static bool tryLookupCertifiedLeaveOneOut(
             const UnifiedProductionModel & m, std::span<const TilePoint> fullOpenSites,
             TilePoint excludedTile, MilliFunds spendableFunds, MilliFunds & outVal);

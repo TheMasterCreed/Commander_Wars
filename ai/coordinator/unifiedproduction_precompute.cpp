@@ -6883,37 +6883,81 @@ namespace Coordinator
                 p = std::min(p, m_input.planWorkBudget);
             return p;
         };
-        std::int64_t baseSurplusUsed = 0;
-        const std::int64_t liveShare = currentAvailPool();
-        const MilliFunds baselineLive = (!hasExplicitPool || liveShare > 0)
-            ? UnifiedProductionInternalAccess::evaluateSitesSurplusWith(
-                  *this, ownSites, liveProbeBudget, baseCoverage, baseClaimed, liveShare, &baseSurplusUsed)
-            : 0;
-        if (parentSurplusWork != nullptr)
-            *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - baseSurplusUsed);
         // Let the multi-wave rollout itself claim properties and cover enemies turn-by-turn from true physical state.
         const std::vector<std::int32_t> & futureClaimed = baseClaimed;
         const std::vector<double> & futureCoverage = baseCoverage;
         const std::int32_t rolloutWaves = incWaves;
-        std::int64_t futSurplusUsed = 0;
-        const std::int64_t futShare = currentAvailPool();
-        const MilliFunds baselineFuture = (!hasExplicitPool || futShare > 0)
-            ? UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
-                  *this, ownSites, steadyBudget, rolloutWaves, futureCoverage, futureClaimed, futShare, &futSurplusUsed)
-            : 0;
+        const bool needGrowthBaseline = growthBudget > steadyBudget;
+        static constexpr std::size_t SURPLUS_BASE_TASKS_WITH_GROWTH = 3;
+        const std::size_t baseTaskCount = needGrowthBaseline ? SURPLUS_BASE_TASKS_WITH_GROWTH : 2;
+        std::array<MilliFunds, SURPLUS_BASE_TASKS_WITH_GROWTH> baseResults{0, 0, 0};
+        std::array<std::int64_t, SURPLUS_BASE_TASKS_WITH_GROWTH> baseUsed{0, 0, 0};
+        std::array<std::int64_t, SURPLUS_BASE_TASKS_WITH_GROWTH> baseShares{0, 0, 0};
+        if (hasExplicitPool)
+        {
+            const std::int64_t basePool = currentAvailPool();
+            for (std::size_t bi = 0; bi < baseTaskCount; ++bi)
+                baseShares[bi] = deterministicTaskWorkShare(basePool, bi, baseTaskCount);
+        }
+        const auto runBaselineTask = [&](const UnifiedProductionModel & mdl, std::size_t bi) {
+            const std::int64_t share = baseShares[bi];
+            if (hasExplicitPool && share <= 0)
+                return;
+            if (bi == 0)
+                baseResults[0] = UnifiedProductionInternalAccess::evaluateSitesSurplusWith(
+                    mdl, ownSites, liveProbeBudget, baseCoverage, baseClaimed, share, &baseUsed[0]);
+            else
+                baseResults[bi] = UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
+                    mdl, ownSites, bi == 1 ? steadyBudget : growthBudget, rolloutWaves,
+                    futureCoverage, futureClaimed, share, &baseUsed[bi]);
+        };
+
+        const int poolThreads = resolvedUnifiedThreadCount();
+        const bool canParallelSurplus =
+            !fast.isParallelWorker && poolThreads > 1 && !detail::threadLocalInUnifiedPool();
+        std::vector<UnifiedProductionModel> workers;
+        if (!fast.isParallelWorker)
+        {
+            const std::size_t siteWorkersTarget = canParallelSurplus
+                ? std::min<std::size_t>(static_cast<std::size_t>(poolThreads), siteCount)
+                : 1;
+            const std::size_t workerCount = std::max(baseTaskCount, siteWorkersTarget);
+            workers.reserve(workerCount);
+            for (std::size_t wi = 0; wi < workerCount; ++wi)
+            {
+                workers.push_back(cloneForParallelWorker());
+                UnifiedProductionInternalAccess::bindWorkerMasterReadCaches(workers.back(), *this);
+            }
+            if (canParallelSurplus)
+            {
+                const int baseWorkers = std::min<int>(poolThreads, static_cast<int>(baseTaskCount));
+                UnifiedThreadPool::instance().parallelFor(
+                    static_cast<int>(baseTaskCount), baseWorkers, [&](int, int idx) {
+                        runBaselineTask(workers[static_cast<std::size_t>(idx)], static_cast<std::size_t>(idx));
+                    });
+            }
+            else
+            {
+                for (std::size_t bi = 0; bi < baseTaskCount; ++bi)
+                    runBaselineTask(workers[bi], bi);
+            }
+            // Merge parallel baseline caches in deterministic order so site probes and planBuilds inherit warm master caches.
+            UnifiedProductionInternalAccess::mergeWorkerReadCachesIntoMaster(
+                *this, std::span<UnifiedProductionModel>(workers.data(), baseTaskCount));
+        }
+        else
+        {
+            for (std::size_t bi = 0; bi < baseTaskCount; ++bi)
+                runBaselineTask(*this, bi);
+        }
         if (parentSurplusWork != nullptr)
-            *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - futSurplusUsed);
-        std::int64_t growthSurplusUsed = 0;
-        const std::int64_t growthShare = currentAvailPool();
-        const MilliFunds baselineGrowth = growthBudget > steadyBudget
-            ? ((!hasExplicitPool || growthShare > 0)
-                   ? UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
-                         *this, ownSites, growthBudget, rolloutWaves, futureCoverage, futureClaimed, growthShare,
-                         &growthSurplusUsed)
-                   : 0)
-            : baselineFuture;
-        if (parentSurplusWork != nullptr)
-            *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - growthSurplusUsed);
+        {
+            for (std::size_t bi = 0; bi < baseTaskCount; ++bi)
+                *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - baseUsed[bi]);
+        }
+        const MilliFunds baselineLive = baseResults[0];
+        const MilliFunds baselineFuture = baseResults[1];
+        const MilliFunds baselineGrowth = needGrowthBaseline ? baseResults[2] : baselineFuture;
 
         std::vector<int> activeSites;
         activeSites.reserve(siteCount);
@@ -6960,31 +7004,36 @@ namespace Coordinator
             computedSurplus, computedOneTime, computedOwnLoss, computedOwnOneTime,
         };
 
-        const int poolThreads = resolvedUnifiedThreadCount();
         const std::size_t activeCount = activeSites.size();
-        if (!fast.isParallelWorker && activeCount > 1 && poolThreads > 1 && !detail::threadLocalInUnifiedPool())
+        // Dispatch heavier non-own augmented site probes before lighter own-site leave-one-out probes (LPT).
+        std::vector<int> siteDispatchOrder;
+        siteDispatchOrder.reserve(activeCount);
+        for (const int si : activeSites)
         {
-            const std::size_t workerCount = std::min<std::size_t>(static_cast<std::size_t>(poolThreads), activeCount);
-            std::vector<UnifiedProductionModel> workers;
-            workers.reserve(workerCount);
-            for (std::size_t wi = 0; wi < workerCount; ++wi)
-            {
-                workers.push_back(cloneForParallelWorker());
-                UnifiedProductionInternalAccess::bindWorkerMasterReadCaches(workers.back(), *this);
-            }
+            if (m_input.sites[static_cast<std::size_t>(si)].owner != OwnerSign::Ours)
+                siteDispatchOrder.push_back(si);
+        }
+        for (const int si : activeSites)
+        {
+            if (m_input.sites[static_cast<std::size_t>(si)].owner == OwnerSign::Ours)
+                siteDispatchOrder.push_back(si);
+        }
+
+        if (canParallelSurplus && activeCount > 1)
+        {
+            const int siteWorkers = std::min<int>(poolThreads, static_cast<int>(activeCount));
             UnifiedThreadPool::instance().parallelFor(
-                static_cast<int>(activeCount), poolThreads, [&](int wi, int idx) {
+                static_cast<int>(activeCount), siteWorkers, [&](int wi, int dIdx) {
+                    const int si = siteDispatchOrder[static_cast<std::size_t>(dIdx)];
                     auto & w = workers[static_cast<std::size_t>(wi)];
                     UnifiedProductionInternalAccess::resetWorkerSearchCaches(w);
-                    UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(
-                        w, activeSites[static_cast<std::size_t>(idx)], surplusCtx);
+                    UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(w, si, surplusCtx);
                 });
         }
         else if (!fast.isParallelWorker && activeCount > 1)
         {
-            UnifiedProductionModel seqWorker = cloneForParallelWorker();
-            UnifiedProductionInternalAccess::bindWorkerMasterReadCaches(seqWorker, *this);
-            for (const int si : activeSites)
+            auto & seqWorker = workers[0];
+            for (const int si : siteDispatchOrder)
             {
                 if (!detail::threadLocalInUnifiedPool())
                     pumpUiEventsIfDue();
@@ -6994,7 +7043,7 @@ namespace Coordinator
         }
         else
         {
-            for (const int si : activeSites)
+            for (const int si : siteDispatchOrder)
             {
                 if (!detail::threadLocalInUnifiedPool())
                     pumpUiEventsIfDue();
