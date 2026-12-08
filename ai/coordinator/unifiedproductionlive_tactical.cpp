@@ -1337,6 +1337,7 @@ namespace Coordinator::ProdLiveInternal
         });
         for (std::size_t ti = 0; ti < tCount && ti < templateProbes.size(); ++ti)
         {
+            pumpUiEventsIfDue();
             auto & tmpl = dstInput.templates[ti];
             tmpl.baseDamageVsEnemy.assign(eCount, UNIFIED_PROD_UNCOMPUTED_DAMAGE);
             tmpl.returnDamageFromEnemy.assign(eCount, 0.0);

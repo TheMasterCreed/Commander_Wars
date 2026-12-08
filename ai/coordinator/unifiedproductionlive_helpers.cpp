@@ -1473,6 +1473,7 @@ namespace Coordinator::ProdLiveInternal
         const int viewerId = roster.viewer.getPlayerID();
         for (const auto & prop : ctx.properties)
         {
+            pumpUiEventsIfDue();
             if (!prop.canProduce || !ctx.map.onMap(prop.x, prop.y))
                 continue;
             Player * pPropOwner = (prop.ownerId >= 0 && prop.ownerId < ctx.map.getPlayerCount())
@@ -1694,6 +1695,7 @@ namespace Coordinator::ProdLiveInternal
         const int viewerId = roster.viewer.getPlayerID();
         for (int ki = 0; ki < static_cast<int>(ctx.knowledge.units().size()); ++ki)
         {
+            pumpUiEventsIfDue();
             const auto & known = ctx.knowledge.units()[static_cast<std::size_t>(ki)];
             if (known.carrier != KnownUnit::NO_CARRIER || known.hpRounded <= 0 || !ctx.map.onMap(known.x, known.y))
                 continue;
@@ -1792,6 +1794,7 @@ namespace Coordinator::ProdLiveInternal
         roster.kiToPassengerIdx.assign(ctx.knowledge.units().size(), -1);
         for (int ki = 0; ki < static_cast<int>(ctx.knowledge.units().size()); ++ki)
         {
+            pumpUiEventsIfDue();
             const auto & known = ctx.knowledge.units()[static_cast<std::size_t>(ki)];
             if (known.carrier != KnownUnit::NO_CARRIER || known.hpRounded <= 0 || !ctx.map.onMap(known.x, known.y))
                 continue;

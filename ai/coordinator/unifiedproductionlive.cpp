@@ -1245,10 +1245,12 @@ namespace Coordinator
         input.nextTurnRepairBill = std::min(input.currentFunds + input.nextTurnIncome, ownRoster.repairWave1);
         input.wave2RepairBill = std::min(input.nextTurnIncome, ownRoster.repairWave2);
         plS1 += timer.lapMs();
+        pumpUiEventsIfDue();
 
         collectHostileUnitsForSide(ctx, ownRoster, rememberedStealthEnemies);
         const std::size_t baseLiveHostileCnt = ownRoster.hostileLiveUnits.size();
         plS2 += timer.lapMs();
+        pumpUiEventsIfDue();
 
         std::size_t ownProdSiteCnt = 0;
         const MilliFunds ownSiteMaxCapSum = computeSiteMaxCapSum(input.sites, input.templates, OwnerSign::Ours, ownProdSiteCnt);
@@ -1321,15 +1323,18 @@ namespace Coordinator
             samplePos = QPoint(ownRoster.homeTargets.front().x, ownRoster.homeTargets.front().y);
         fillTemplateDamageMatrix(ctx, input, player, ownRoster.templateProbes, ownRoster.hostileLiveUnits, samplePos);
         plS45 += timer.lapMs();
+        pumpUiEventsIfDue();
 
         if (computeEnemyBlockDenial)
             populateEnemySiteCountersAndBlockDenial(ctx, ownRoster, enemyBlockDenialByTile);
         plS6 += timer.lapMs();
+        pumpUiEventsIfDue();
 
         input.futureCombatCapByTurn = ownFutureCombatCap;
         input.enemyFutureCombatCapByTurn = totalEnemyFutureCombatCap;
         collectVictoryAndPropertiesForSide(ctx, ownRoster, ownFutureCombatCap, totalEnemyFutureCombatCap);
         plS7 += timer.lapMs();
+        pumpUiEventsIfDue();
 
         reserveEnemyConnectedGroundSites(ctx, ownRoster);
         computeEnemyPerTurnThreats(ctx, ownRoster, ownRoster.hostileLiveUnits);

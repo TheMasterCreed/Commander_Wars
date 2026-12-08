@@ -9,6 +9,7 @@
 #include <tuple>
 #include <utility>
 
+#include <QCoreApplication>
 #include <QDataStream>
 #include <QDebug>
 #include <QFile>
@@ -55,21 +56,15 @@
 namespace
 {
 constexpr std::chrono::milliseconds COORDINATED_UI_PUMP_INTERVAL{8};
-constexpr std::uint32_t PUMP_CHECK_MASK = 7;
 constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
 constexpr qint32 CO_BONUS_PCT_DENOM = 100;
 std::atomic<QThread *> g_uiPumpMainThread{nullptr};
 
-// Keeps Qt/Oxygine responsive while CoordinatedAi thinks in-process, matching NormalAi.
+// Keeps Qt/Oxygine cursor and repaint live while CoordinatedAi runs JS extraction on the UI thread.
 void pumpCoordinatedUiEvents()
 {
     QThread * const uiThread = g_uiPumpMainThread.load(std::memory_order_relaxed);
-    if (uiThread == nullptr || QThread::currentThread() != uiThread)
-    {
-        return;
-    }
-    static std::uint32_t pumpCheckCalls = 0;
-    if ((++pumpCheckCalls & PUMP_CHECK_MASK) != 0)
+    if (uiThread == nullptr || QThread::currentThread() != uiThread || QCoreApplication::closingDown())
     {
         return;
     }

@@ -3104,6 +3104,14 @@ void GameMenue::setIsReplay(bool isReplay)
 
 void GameMenue::showLoadSaveGame()
 {
+    // Defer loading a new save while an AI turn is actively pumping UI events on the call stack.
+    if (m_pMap.get() != nullptr &&
+        m_pMap->getCurrentPlayer() != nullptr &&
+        m_pMap->getCurrentPlayer()->getBaseGameInput() != nullptr &&
+        m_pMap->getCurrentPlayer()->getBaseGameInput()->getProcessing())
+    {
+        return;
+    }
     QStringList wildcards;
     wildcards.append("*.sav");
     QString path = Settings::getInstance()->getUserPath() + "savegames";
@@ -3119,6 +3127,14 @@ void GameMenue::showLoadSaveGame()
 
 void GameMenue::loadSaveGame(const QString savefile)
 {
+    if (m_pMap.get() != nullptr &&
+        m_pMap->getCurrentPlayer() != nullptr &&
+        m_pMap->getCurrentPlayer()->getBaseGameInput() != nullptr &&
+        m_pMap->getCurrentPlayer()->getBaseGameInput()->getProcessing())
+    {
+        setFocused(true);
+        return;
+    }
     if (QFile::exists(savefile))
     {
         Mainapp* pApp = Mainapp::getInstance();

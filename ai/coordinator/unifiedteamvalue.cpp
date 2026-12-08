@@ -2113,6 +2113,7 @@ namespace Coordinator
             tables->envWeaponByAttackerTerrain.assign(m_unitCount * tables->breakableTerrainCount, 0.0);
             for (int ki = 0; ki < static_cast<int>(m_unitCount); ++ki)
             {
+                pumpUiEventsIfDue();
                 for (std::size_t ti = 0; ti < tables->breakableTerrainCount; ++ti)
                 {
                     const std::size_t slot = static_cast<std::size_t>(ki) * tables->breakableTerrainCount + ti;
@@ -2132,6 +2133,7 @@ namespace Coordinator
                 tables->flatDefense.resize(m_unitCount * m_cellCount);
                 for (std::size_t u = 0; u < m_unitCount; ++u)
                 {
+                    pumpUiEventsIfDue();
                     for (int y = 0; y < m_local.height; ++y)
                     {
                         for (int x = 0; x < m_local.width; ++x)
@@ -2169,6 +2171,7 @@ namespace Coordinator
                 tables->canRepairByUnitProp.assign(m_unitCount * tables->propCount, 0);
                 for (std::size_t u = 0; u < m_unitCount; ++u)
                 {
+                    pumpUiEventsIfDue();
                     for (std::size_t p = 0; p < m_properties.size(); ++p)
                     {
                         const auto & prop = m_properties[p];
@@ -2183,6 +2186,7 @@ namespace Coordinator
                 tables->repairStepsByUnitProp.assign(m_unitCount * tables->propCount, 0);
                 for (std::size_t u = 0; u < m_unitCount; ++u)
                 {
+                    pumpUiEventsIfDue();
                     for (std::size_t p = 0; p < m_properties.size(); ++p)
                     {
                         const auto & prop = m_properties[p];
@@ -2247,6 +2251,7 @@ namespace Coordinator
             };
             for (std::size_t a = 0; a < m_unitCount; ++a)
             {
+                pumpUiEventsIfDue();
                 if (!unitHasLiveHandle(a))
                     continue;
                 const auto & pa = m_local.units[a];

@@ -430,10 +430,10 @@ namespace
                 session.callDoneCv.notify_one();
                 continue;
             }
-            // Exclude user input so UI clicks cannot mutate GameMap while the worker reads pure-C++ copies.
+            // Pump AllEvents (matching Interpreter::threadProcessEvents) so mouse cursor, hover, and repaint stay live.
             if (!QCoreApplication::closingDown())
             {
-                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, UI_PUMP_MAX_EVENT_SLICE_MS);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, UI_PUMP_MAX_EVENT_SLICE_MS);
             }
         }
         worker.join();

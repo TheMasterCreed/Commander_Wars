@@ -673,6 +673,7 @@ namespace Coordinator
         std::vector<Unit *> liveUnits(knowledge.units().size(), nullptr);
         for (std::size_t ki = 0; ki < knowledge.units().size(); ++ki)
         {
+            pumpUiEventsIfDue();
             const KnownUnit & unit = knowledge.units()[ki];
             CombatPawn pawn{{unit.x, unit.y},
                             unit.carrier == KnownUnit::NO_CARRIER && unit.hpRounded > 0,
@@ -836,6 +837,7 @@ namespace Coordinator
                 bool anyUnloadBlocked = false;
                 for (int y = 0; y < terrain->height; ++y)
                 {
+                    pumpUiEventsIfDue();
                     for (int x = 0; x < terrain->width; ++x)
                     {
                         Terrain * pT = map.getTerrain(x, y);
@@ -990,6 +992,7 @@ namespace Coordinator
             std::map<std::pair<qint32, QString>, int> starTableByProfile;
             for (int i = 0; i < static_cast<int>(terrain->units.size()); ++i)
             {
+                pumpUiEventsIfDue();
                 if (defenseGrid->unitUsesDefense[static_cast<std::size_t>(i)] == 0)
                     continue;
                 Unit * u = resolveLiveUnit(map, knowledge, liveUnits, i);
