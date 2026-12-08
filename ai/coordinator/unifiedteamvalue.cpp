@@ -925,7 +925,7 @@ namespace Coordinator
                 return std::nullopt;
             MilliFunds total = *realized;
             checkedSubtract(total, vacate.totalLoss);
-            if (deterredShooters.empty())
+            if (f1Res.deterredShooters.empty())
             {
                 checkedAdd(total, f1Res.minimaxTotal);
                 return total;
@@ -1324,7 +1324,7 @@ namespace Coordinator
             profile.next(Profile::Phase::Forward);
             F1RetaliationResult filteredF1;
             const F1RetaliationResult * fwdF1 = &f1Res;
-            if (!deterredShooters.empty())
+            if (!f1Res.deterredShooters.empty())
             {
                 // Preserve executed F1 retaliations for all non-deterred shooters (including partial-deterrence branches).
                 filteredF1.enemyAfterF1 = f1Res.enemyAfterF1;
