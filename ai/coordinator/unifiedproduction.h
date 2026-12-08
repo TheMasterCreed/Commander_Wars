@@ -264,6 +264,14 @@ namespace Coordinator
         friend bool operator==(const ProductionFriendlyPassenger &, const ProductionFriendlyPassenger &) = default;
     };
 
+    struct ProductionLoadedCapperProfile
+    {
+        int gridId{-1};
+        std::int32_t movementPoints{0};
+        std::int32_t captureRate{0};
+        friend bool operator==(const ProductionLoadedCapperProfile &, const ProductionLoadedCapperProfile &) = default;
+    };
+
     struct ProductionFriendlyTransport
     {
         TilePoint tile{INVALID_TILE};
@@ -274,6 +282,7 @@ namespace Coordinator
         int loadedCapperGridId{-1};
         std::int32_t loadedCapperMove{0};
         std::int32_t loadedCapperRate{0};
+        std::vector<ProductionLoadedCapperProfile> loadedCappers;
 
         friend bool operator==(const ProductionFriendlyTransport &, const ProductionFriendlyTransport &) = default;
     };
@@ -883,7 +892,7 @@ namespace Coordinator
                                                    std::vector<std::int32_t> * commitClaimsOut) const;
 
         // Traces one newly built capper sequentially over remaining horizon and optionally updates claimedTurns.
-        MilliFunds evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,
+        MilliFunds evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                       std::int32_t friendlyCapperCount,
                                       std::vector<std::int32_t> & claims,
                                       std::span<const double> coverage = {},

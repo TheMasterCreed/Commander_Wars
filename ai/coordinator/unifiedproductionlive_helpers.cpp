@@ -1888,6 +1888,7 @@ namespace Coordinator::ProdLiveInternal
                     int loadedCapGrid = -1;
                     std::int32_t loadedCapMove = 0;
                     std::int32_t loadedCapRate = 0;
+                    std::vector<ProductionLoadedCapperProfile> loadedCapProfiles;
                     for (qint32 ci = 0; ci < loadedCnt; ++ci)
                     {
                         Unit * pCargo = pUnit->getLoadedUnit(ci);
@@ -1897,13 +1898,15 @@ namespace Coordinator::ProdLiveInternal
                         const QPoint cPos(known.x, known.y);
                         const std::int32_t cMv = std::max<std::int32_t>(0, pCargo->getMovementpoints(cPos));
                         const std::int32_t cRate = std::max<std::int32_t>(1, pCargo->getCaptureRate(cPos));
+                        const QString cId = pCargo->getUnitID();
+                        const int cTmpl = roster.templateById.contains(cId) ? roster.templateById[cId] : -1;
+                        const int cGrid = cTmpl >= 0
+                            ? roster.input.templates[static_cast<std::size_t>(cTmpl)].gridId
+                            : ctx.ensureInputGrid(roster.viewer, cId, roster.input, roster.canonToLocal, roster.localToCanon);
+                        loadedCapProfiles.push_back({cGrid, cMv, cRate});
                         if (loadedCapGrid < 0 || cMv > loadedCapMove)
                         {
-                            const QString cId = pCargo->getUnitID();
-                            const int cTmpl = roster.templateById.contains(cId) ? roster.templateById[cId] : -1;
-                            loadedCapGrid = cTmpl >= 0
-                                ? roster.input.templates[static_cast<std::size_t>(cTmpl)].gridId
-                                : ctx.ensureInputGrid(roster.viewer, cId, roster.input, roster.canonToLocal, roster.localToCanon);
+                            loadedCapGrid = cGrid;
                             loadedCapMove = cMv;
                             loadedCapRate = cRate;
                         }
@@ -1917,6 +1920,7 @@ namespace Coordinator::ProdLiveInternal
                         .loadedCapperGridId = loadedCapGrid,
                         .loadedCapperMove = loadedCapMove,
                         .loadedCapperRate = loadedCapRate,
+                        .loadedCappers = std::move(loadedCapProfiles),
                     });
                 }
                 else if (known.movementPoints > 0 && (known.canCapture || known.hasWeapons))
@@ -2408,42 +2412,65 @@ namespace Coordinator::ProdLiveInternal
             const bool isNaval = (t.unitType & GameEnums::UnitType_Naval) != 0;
             return !t.ignoresCollision && (navalDomain ? isNaval : !isNaval);
         };
-        const MobilityCostGrid * pChokeGrid = nullptr;
+        // Collect all distinct movement grids in this domain so multi-modal corridors (treads/tires/boots/hover) are preserved.
+        std::vector<int> domainGridIds;
+        const auto addDomainGrid = [&](int gid) {
+            if (gid >= 0 && gid < static_cast<int>(dstInp.grids.size()) &&
+                std::ranges::find(domainGridIds, gid) == domainGridIds.end())
+            {
+                domainGridIds.push_back(gid);
+            }
+        };
         for (const auto & tmpl : dstInp.templates)
         {
-            if (tmpl.hasWeapons && tmpl.canMoveAndFire && !tmpl.canCapture && tmplMatches(tmpl) &&
-                tmpl.gridId >= 0 && tmpl.gridId < static_cast<int>(dstInp.grids.size()))
-            {
-                pChokeGrid = &dstInp.grids[static_cast<std::size_t>(tmpl.gridId)];
-                break;
-            }
+            if (tmpl.hasWeapons && tmpl.canMoveAndFire && !tmpl.canCapture && tmplMatches(tmpl))
+                addDomainGrid(tmpl.gridId);
         }
-        if (pChokeGrid == nullptr)
+        if (domainGridIds.empty())
         {
             for (const auto & tmpl : dstInp.templates)
             {
-                if (tmplMatches(tmpl) && tmpl.gridId >= 0 && tmpl.gridId < static_cast<int>(dstInp.grids.size()))
-                {
-                    pChokeGrid = &dstInp.grids[static_cast<std::size_t>(tmpl.gridId)];
-                    break;
-                }
+                if (tmplMatches(tmpl))
+                    addDomainGrid(tmpl.gridId);
             }
         }
-        if (pChokeGrid == nullptr)
+        if (domainGridIds.empty())
         {
             for (const auto & eu : dstInp.enemies)
             {
                 const bool isNaval = (eu.unitType & GameEnums::UnitType_Naval) != 0;
-                if (eu.hp > 0.0 && !eu.ignoresCollision && (navalDomain ? isNaval : !isNaval) &&
-                    eu.gridId >= 0 && eu.gridId < static_cast<int>(dstInp.grids.size()))
-                {
-                    pChokeGrid = &dstInp.grids[static_cast<std::size_t>(eu.gridId)];
-                    break;
-                }
+                if (eu.hp > 0.0 && !eu.ignoresCollision && (navalDomain ? isNaval : !isNaval))
+                    addDomainGrid(eu.gridId);
             }
         }
-        if (pChokeGrid == nullptr)
+        if (domainGridIds.empty())
             return 0;
+        MobilityCostGrid unionGrid;
+        const MobilityCostGrid * pChokeGrid = &dstInp.grids[static_cast<std::size_t>(domainGridIds.front())];
+        if (domainGridIds.size() >= 2)
+        {
+            const std::int32_t w = pChokeGrid->width();
+            const std::int32_t h = pChokeGrid->height();
+            unionGrid = MobilityCostGrid(w, h);
+            for (std::int32_t y = 0; y < h; ++y)
+            {
+                for (std::int32_t x = 0; x < w; ++x)
+                {
+                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                    {
+                        std::int32_t bestEdge = IMPASSABLE_COST;
+                        for (const int gid : domainGridIds)
+                        {
+                            const std::int32_t c = dstInp.grids[static_cast<std::size_t>(gid)].cost(x, y, dir);
+                            if (c != IMPASSABLE_COST && (bestEdge == IMPASSABLE_COST || c < bestEdge))
+                                bestEdge = c;
+                        }
+                        unionGrid.setCost(x, y, dir, bestEdge);
+                    }
+                }
+            }
+            pChokeGrid = &unionGrid;
+        }
         const auto isDomainSite = [&](const UnifiedProductionSite & s) {
             return std::ranges::any_of(s.buildableTemplateIndices, [&](int ti) {
                 return ti >= 0 && ti < static_cast<int>(dstInp.templates.size()) &&

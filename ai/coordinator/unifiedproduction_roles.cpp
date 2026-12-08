@@ -477,14 +477,14 @@ namespace Coordinator
             const ProductionUnitTemplate & tmpl,
             std::int32_t startTurn, std::int32_t capTurns, std::int32_t horizon,
             const CapperWalkDomain & walkDomain,
-            bool hasCombatPresence, std::span<const std::int32_t> claims, std::span<const double> coverage,
+            std::span<const std::int32_t> claims, std::span<const double> coverage,
             std::span<const CapperDoomThreat> deadlyEnemies,
             std::vector<CapPropMeta> & metas, bool & anySingleTurnProp)
         {
             const auto & input = Access::input(model);
             const auto * fastPtr = Access::fastPtr(model);
             const auto & prop = input.properties[static_cast<std::size_t>(p)];
-            if (prop.blocked || !(prop.owner == OwnerSign::Neutral || (hasCombatPresence && prop.owner == OwnerSign::Enemy)))
+            if (prop.blocked || prop.owner == OwnerSign::Ours)
                 return;
             const std::int32_t bc = claims[static_cast<std::size_t>(p)];
             const std::int32_t pCapT = prop.singleTurnStepActivate ? 1 : capTurns;
@@ -2875,7 +2875,6 @@ namespace Coordinator
             bool isNavalTmpl{false};
             MilliFunds perCombatUnitCap{0};
             std::int32_t queueRank{0};
-            std::int32_t screenDenom{1};
             bool hasPrecomputedMoveTurns{false};
             std::size_t siteTmplBase{0};
             std::size_t threatMode{0};
@@ -2954,7 +2953,10 @@ namespace Coordinator
                     ? std::max<std::int32_t>(1, (mt * eTurns + mt + eTurns - 1) / (mt + eTurns))
                     : mt;
             }
-            const std::int32_t arriveTurn = ctx.startActiveTurn + travelTurns + ctx.queueRank;
+            const std::int32_t rawArriveTurn = ctx.startActiveTurn + travelTurns + ctx.queueRank;
+            const std::int32_t arriveTurn = enemy.isProjected
+                ? std::max(rawArriveTurn, enemy.spawnDelayTurns + 1)
+                : rawArriveTurn;
             if (arriveTurn >= ctx.horizon)
                 return;
 
@@ -3009,13 +3011,16 @@ namespace Coordinator
                 (eStrikeMe * effEnemyShare * Access::modelUnitDefenseFactor(ctx.model, ctx.tmpl, 0, UNIFIED_PROD_FULL_HP)) /
                     UNIFIED_PROD_HP_PERCENT_PER_STEP);
             const MilliFunds screenUnitCost = Access::templateCostFor(ctx.model, ctx.siteIdx, ctx.tmplIdx, ctx.spawnTurn);
-            const MilliFunds screenBodyCost = static_cast<MilliFunds>(std::llround(
-                (static_cast<double>(screenUnitCost) * dealtMe) / UNIFIED_PROD_FULL_HP));
+            const double screenBodyCost = (static_cast<double>(screenUnitCost) * dealtMe) / UNIFIED_PROD_FULL_HP;
             const double remFrac = static_cast<double>(ctx.horizon - arriveTurn) / static_cast<double>(ctx.horizon);
-            const MilliFunds marginalBenefit = static_cast<MilliFunds>(std::llround(
-                ((static_cast<double>(protectedThreat) * effEnemyShare) / static_cast<double>(ctx.screenDenom)) * remFrac));
-            if (marginalBenefit > screenBodyCost)
-                surpluses.push_back(marginalBenefit - screenBodyCost);
+            // Discount both prevented threat and screen HP loss symmetrically at the same arriveTurn.
+            const double netScreen = (static_cast<double>(protectedThreat) * effEnemyShare) - screenBodyCost;
+            if (netScreen > 0.0)
+            {
+                const MilliFunds scaledSurplus = static_cast<MilliFunds>(std::llround(netScreen * remFrac));
+                if (scaledSurplus > 0)
+                    surpluses.push_back(scaledSurplus);
+            }
         }
 
         struct TransportFerryEvalCtx
@@ -3335,7 +3340,7 @@ namespace Coordinator
         CapperComponentOut computeCapperScoreComponent(
             const UnifiedProductionModel & model, int siteIdx, int tmplIdx, std::int32_t spawnTurn,
             const ProductionSearchState & state,
-            bool hasCombatPresence, bool needLocalClaims,
+            bool needLocalClaims,
             const ProductionFerryBoarding * requiredBoarding = nullptr,
             std::optional<MilliFunds> enumeratedCaptureGain = std::nullopt)
         {
@@ -3374,7 +3379,7 @@ namespace Coordinator
             {
                 out.localClaims.assign(state.claimedTurns.begin(), state.claimedTurns.end());
                 out.gain = Access::evaluateCapperGain(
-                    model, siteIdx, tmplIdx, spawnTurn, hasCombatPresence, state.capperCount, out.localClaims,
+                    model, siteIdx, tmplIdx, spawnTurn, state.capperCount, out.localClaims,
                     state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
                     &out.usedFerrySeat, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn,
                     state.ferryBoardings, &out.ferryBoarding, requiredBoarding, state.ferryWork, state.allowPaidFerry);
@@ -3518,7 +3523,7 @@ namespace Coordinator
             }
             const DynamicBitMaskView ferrySeatKey = checkWaitingTr ? ferrySeatState.view() : emptySeatState.view();
             const ProdInternal::CapperCacheKeyView cView{
-                siteIdx, tmplIdx, spawnTurn, hasCombatPresence, waitingTrMode,
+                siteIdx, tmplIdx, spawnTurn, waitingTrMode,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 ferrySeatKey, guardUncovMask.view(), activeClaims,
                 checkBoughtTr ? state.ferryBoardings : std::span<const ProductionFerryBoarding>{}};
@@ -3551,7 +3556,7 @@ namespace Coordinator
                 ++fast->prof.capMiss;
             std::vector<std::int32_t> computedClaims(state.claimedTurns.begin(), state.claimedTurns.end());
             out.gain = Access::evaluateCapperGain(
-                model, siteIdx, tmplIdx, spawnTurn, hasCombatPresence, state.capperCount, computedClaims,
+                model, siteIdx, tmplIdx, spawnTurn, state.capperCount, computedClaims,
                 state.coverage, state.boughtCapperTransportSlots, ferrySeatState,
                 &out.usedFerrySeat, &out.usedBoughtTr, &out.lastTile, &out.lastDoneTurn,
                 state.ferryBoardings, &out.ferryBoarding, nullptr, work, state.allowPaidFerry);
@@ -3575,7 +3580,7 @@ namespace Coordinator
                 fast->capperClaimsArena.clear();
             }
             ProdInternal::CapperCacheKey cKey{
-                siteIdx, tmplIdx, spawnTurn, hasCombatPresence, waitingTrMode,
+                siteIdx, tmplIdx, spawnTurn, waitingTrMode,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 DynamicBitMask::fromView(ferrySeatKey),
                 std::move(guardUncovMask),
@@ -4088,7 +4093,7 @@ namespace Coordinator
         if (!m_input.templates[static_cast<std::size_t>(ti)].canCapture || state.boughtCapperTransportSlots <= 0)
             return;
         auto claims = state.claims;
-        evaluateCapperGain(site, ti, 0, false, state.capperCount, claims, state.coverage,
+        evaluateCapperGain(site, ti, 0, state.capperCount, claims, state.coverage,
             state.boughtCapperTransportSlots, state.capperFerrySeatState, nullptr, nullptr, nullptr, nullptr,
             state.ferryBoardings, nullptr, nullptr, &enumerate);
     }
@@ -4211,7 +4216,7 @@ namespace Coordinator
         return exactUb;
     }
 
-    MilliFunds UnifiedProductionModel::evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn, bool hasCombatPresence,
+    MilliFunds UnifiedProductionModel::evaluateCapperGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                               std::int32_t friendlyCapperCount,
                               std::vector<std::int32_t> & claims,
                               std::span<const double> coverage,
@@ -4310,7 +4315,7 @@ namespace Coordinator
                 for (const int p : m_fast->activeCapperProps)
                 {
                     appendCapPropMeta(
-                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence,
+                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }
@@ -4320,7 +4325,7 @@ namespace Coordinator
                 for (int p = 0; p < static_cast<int>(m_input.properties.size()); ++p)
                 {
                     appendCapPropMeta(
-                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain, hasCombatPresence,
+                        *this, p, tmpl, startTurn, capTurns, horizon, walkDomain,
                         claims, coverage, deadlyEnemies, metas, anySingleTurnProp);
                 }
             }
@@ -4523,7 +4528,7 @@ namespace Coordinator
         const MilliFunds incomingAnchor = incomingArmor ? minDirectVehicleCost : MilliFunds{0};
         const MilliFunds directAnchor = friendlyDirectCapital > 0 ? friendlyDirectCapital : incomingAnchor;
         const MilliFunds effProtectedCapital = std::max(directAnchor, effIndirectCapital);
-        if (effProtectedCapital <= 0 || tmpl.cost * 2 > effProtectedCapital)
+        if (effProtectedCapital <= 0)
             return 0;
 
         std::int32_t groundEnemyStrikers =
@@ -4535,7 +4540,7 @@ namespace Coordinator
             {
                 if (enemy.hp > 0.0 && enemy.canMoveAndFire && !enemy.ignoresCollision &&
                     !(ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen) && enemy.gridId < 0) &&
-                    !(enemy.canCapture && enemy.replacementCost <= tmpl.cost) && enemy.spawnDelayTurns <= 0)
+                    !(enemy.canCapture && enemy.replacementCost <= tmpl.cost) && enemy.spawnDelayTurns < horizon)
                 {
                     ++groundEnemyStrikers;
                 }
@@ -4558,11 +4563,7 @@ namespace Coordinator
             : rawNeeded;
         if (neededScreens <= 0)
             return 0;
-        if (friendlyScreenBodies >= neededScreens && tmpl.cost * 2 > perCombatUnitCap)
-            return 0;
         const std::int32_t queueRank = friendlyScreenBodies / neededScreens;
-        const std::int32_t screenDenom = friendlyScreenBodies < neededScreens
-            ? 1 : (2 + (friendlyScreenBodies - neededScreens));
         const bool hasDirectArmor = friendlyDirectVehicles > 0;
         ScreenCacheKeyView screenView;
         if (m_fast)
@@ -4638,7 +4639,7 @@ namespace Coordinator
         const ScreenEvalCtx scrCtx{
             *this, m_input, m_fast.get(), scrSnap, tmpl, siteIdx, tmplIdx, spawnTurn, originTile,
             startActiveTurn, isResidual, horizon, incomingArmor, hasProtectedIndirect, domainFrontSlots,
-            isNavalTmpl, perCombatUnitCap, queueRank, screenDenom, hasPrecomputedMoveTurns, siteTmplBase,
+            isNavalTmpl, perCombatUnitCap, queueRank, hasPrecomputedMoveTurns, siteTmplBase,
             threatMode, resFwdPtr, resTsPtr, resOriginEnterable, resMinR, resMaxR, resHasSpatialRange,
             resScanMaxR, coverage};
         if (m_fast)
@@ -4654,7 +4655,7 @@ namespace Coordinator
                 const auto & enemy = m_input.enemies[ei];
                 if (enemy.hp <= 0.0 || !enemy.canMoveAndFire || enemy.ignoresCollision ||
                     (ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen) && enemy.gridId < 0) ||
-                    enemy.spawnDelayTurns > 0)
+                    enemy.spawnDelayTurns >= horizon)
                 {
                     continue;
                 }
@@ -4926,11 +4927,11 @@ namespace Coordinator
 
         if (totalGain > 0 && tsd.maxInterceptLoss > 0)
         {
-            const double surviveFrac = transportCost > 0
-                ? std::clamp(1.0 - static_cast<double>(tsd.maxInterceptLoss) / static_cast<double>(transportCost), 0.0, 1.0)
-                : 1.0;
-            totalGain = std::max<MilliFunds>(
-                0, static_cast<MilliFunds>(std::llround(static_cast<double>(totalGain) * surviveFrac)) - tsd.maxInterceptLoss);
+            // A surviving transport still moves at full speed and delivers cargo; only lethal hits cancel delivery.
+            if (transportCost > 0 && tsd.maxInterceptLoss >= transportCost)
+                totalGain = 0;
+            else
+                totalGain = std::max<MilliFunds>(0, totalGain - tsd.maxInterceptLoss);
         }
         (void)hasCombatOrIslandUnlock;
         if (totalGain > 0)
@@ -5083,11 +5084,9 @@ namespace Coordinator
             return out;
         if (spawnTurn > 0 && isSiteOverrunAt(siteIdx, spawnTurn, state.coverage, state.frontBoughtCap))
             return out;
-        const bool hasCombatPresence =
-            state.directCapital > 0 || state.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0;
         out.survivingCapital = unitCost;
         CapperComponentOut capComp = computeCapperScoreComponent(
-            *this, siteIdx, tmplIdx, spawnTurn, state, hasCombatPresence, commitClaimsOut != nullptr,
+            *this, siteIdx, tmplIdx, spawnTurn, state, commitClaimsOut != nullptr,
             requiredBoarding, enumeratedCaptureGain);
         if ((requiredBoarding != nullptr && !capComp.ferryBoarding) ||
             (state.ferryWork != nullptr && state.ferryWork->exhausted))
@@ -5989,10 +5988,8 @@ namespace Coordinator
         const bool scrWasDirty = (slot.validMask & CachedTemplateScore::VALID_SCR) == 0;
         if (capWasDirty)
         {
-            const bool hasCombatPresence =
-                state.directCapital > 0 || state.combatCount > 0 || m_input.totalFriendlyCombatCapital > 0;
             const CapperComponentOut capComp = computeCapperScoreComponent(
-                *this, siteIdx, tmplIdx, spawnTurn, evalState, hasCombatPresence, false);
+                *this, siteIdx, tmplIdx, spawnTurn, evalState, false);
             if (ferryWork != nullptr && ferryWork->exhausted)
                 return {};
             slot.rawCapper = capComp.gain;

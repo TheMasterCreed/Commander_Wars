@@ -74,7 +74,6 @@ namespace Coordinator
         constexpr int PROD_PARALLEL_EXACT_MIN_BRANCHES = 3;
         constexpr std::size_t PROD_COMBAT_CLAIMED_ARENA_MAX_ELEMS = 4'194'304;
         constexpr std::size_t PROD_HASH_TAG_SHIFT = 32;
-        constexpr std::int32_t COVER_HARD_COUNTER_RADIUS_TURNS = 1;
         constexpr std::int32_t MAX_DIAL_MP = 128;
 
         inline bool isNavalUnitType(std::int32_t unitType) noexcept
@@ -164,7 +163,6 @@ namespace Coordinator
             int siteIdx{0};
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
-            bool hasCombatPresence{false};
             std::uint8_t waitingTransportMode{0};
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
@@ -178,7 +176,6 @@ namespace Coordinator
             int siteIdx{0};
             int tmplIdx{0};
             std::int32_t spawnTurn{0};
-            bool hasCombatPresence{false};
             std::uint8_t waitingTransportMode{0};
             std::int32_t boughtCapperTransportSlots{0};
             std::int32_t boughtTotalCapperTransportSlots{0};
@@ -206,7 +203,6 @@ namespace Coordinator
                 std::size_t h = static_cast<std::size_t>(k.siteIdx) * PROD_HASH_MIX;
                 prodHashCombine(h, static_cast<std::size_t>(k.tmplIdx));
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
-                prodHashCombine(h, static_cast<std::size_t>(k.hasCombatPresence));
                 prodHashCombine(h, static_cast<std::size_t>(k.waitingTransportMode));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtCapperTransportSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtTotalCapperTransportSlots));
@@ -235,7 +231,6 @@ namespace Coordinator
             bool operator()(const A & a, const B & b) const noexcept
             {
                 return a.siteIdx == b.siteIdx && a.tmplIdx == b.tmplIdx && a.spawnTurn == b.spawnTurn &&
-                    a.hasCombatPresence == b.hasCombatPresence &&
                     a.waitingTransportMode == b.waitingTransportMode &&
                     a.boughtCapperTransportSlots == b.boughtCapperTransportSlots &&
                     a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
@@ -1302,12 +1297,22 @@ namespace Coordinator
 
         struct IndirectZoneEntry
         {
-            double fullHorizonStake{0.0};
+            TilePoint targetTile{INVALID_TILE};
+            MilliFunds ownLoss{0};
             MilliFunds neutralIncome{0};
+            std::int32_t capTurns{1};
             std::int32_t bestTurnsScreened{UNIFIED_PROD_UNREACHABLE_TURNS};
             std::int32_t bestTurnsUnscreened{UNIFIED_PROD_UNREACHABLE_TURNS};
             std::vector<std::size_t> occupyingEnemies;
             std::int32_t propIdx{-1};
+        };
+
+        struct HardCounterAtSqEntry
+        {
+            int ej{0};
+            double rawHit{0.0};
+            std::int32_t attackTurns{0};
+            bool isDirect{true};
         };
 
         struct ScreenThreatStep
@@ -1761,7 +1766,7 @@ namespace Coordinator
             std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> tileForwardCost;
             std::unordered_map<TurnSteppedKey, std::vector<std::int32_t>, TurnSteppedKeyHash> turnSteppedTurns;
             std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> target2MoveCache;
-            std::unordered_map<HardCounterSqKey, std::vector<std::pair<int, double>>, HardCounterSqKeyHash> hardCounterAtSqCache;
+            std::unordered_map<HardCounterSqKey, std::vector<HardCounterAtSqEntry>, HardCounterSqKeyHash> hardCounterAtSqCache;
             std::vector<std::vector<std::vector<std::pair<TilePoint, std::int32_t>>>> propDropsByTrTmpl;
             std::vector<int> bestCapTiByTrTmpl;
         };
@@ -2080,7 +2085,7 @@ namespace Coordinator
         using PaidFerryPassengerLoadKey = std::tuple<int, int, std::size_t, std::int32_t>;
         std::map<PaidFerryPassengerLoadKey, PaidFerryPassengerLoadPrefix> paidFerryPassengerLoadCache;
         std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> workerTarget2MoveCache;
-        std::unordered_map<HardCounterSqKey, std::vector<std::pair<int, double>>, HardCounterSqKeyHash> workerHardCounterAtSqCache;
+        std::unordered_map<HardCounterSqKey, std::vector<HardCounterAtSqEntry>, HardCounterSqKeyHash> workerHardCounterAtSqCache;
         std::unordered_map<std::size_t, E0Spawn0Result> workerSiteTmplE0Spawn0;
 
         static std::uint32_t makeCombatHashTag(std::size_t h) noexcept
@@ -2388,7 +2393,7 @@ namespace Coordinator
                 siteIdx, tmplIdx, spawnTurn, firstFireTurn, claimed, coverage, baseClaims, commitClaimsOut);
         }
         static MilliFunds evaluateCapperGain(const UnifiedProductionModel & m, int siteIdx, int tmplIdx,
-                                             std::int32_t spawnTurn, bool hasCombatPresence,
+                                             std::int32_t spawnTurn,
                                              std::int32_t friendlyCapperCount, std::vector<std::int32_t> & claims,
                                              std::span<const double> coverage,
                                              std::int32_t boughtCapperTransportSlots,
@@ -2401,7 +2406,7 @@ namespace Coordinator
                                              const ProductionFerryWork * ferryWork = nullptr, bool allowPaidFerry = true)
         {
             return m.evaluateCapperGain(
-                siteIdx, tmplIdx, spawnTurn, hasCombatPresence, friendlyCapperCount, claims,
+                siteIdx, tmplIdx, spawnTurn, friendlyCapperCount, claims,
                 coverage, boughtCapperTransportSlots, capperFerrySeatState,
                 usedFerrySeatOut, usedBoughtTrOut, lastCapTileOut, lastCapDoneTurnOut, ferryBoardings, ferryBoardingOut,
                 requiredBoarding, nullptr, ferryWork, allowPaidFerry);

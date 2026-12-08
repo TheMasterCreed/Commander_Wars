@@ -58,7 +58,6 @@ namespace Coordinator::ProdLiveInternal
     inline constexpr const char * VICTORYRULE_ELIMINATION = "VICTORYRULE_ELIMINATION";
     inline constexpr const char * VICTORYRULE_NOUNITS = "VICTORYRULE_NOUNITS";
     inline constexpr const char * VICTORYRULE_UNITSDOMINATION = "VICTORYRULE_UNITSDOMINATION";
-    inline constexpr const char * VICTORYRULE_EXCLUDED_UNIT_ID = "WATERMINE";
 
     struct LiveFwdKey
     {
@@ -115,6 +114,7 @@ namespace Coordinator::ProdLiveInternal
         std::int32_t delayTurns{0};
         std::int32_t movePts{1};
         int canonGridId{-1};
+        std::int32_t capTurns{2};
     };
 
     struct ActiveLiveCapper
@@ -267,6 +267,8 @@ namespace Coordinator::ProdLiveInternal
         std::size_t ei{0};
         double trade{0.0};
         double liveCap{0.0};
+        double atkScaled{0.0};
+        double retDmg{0.0};
     };
 
     struct LiveFriendlyPlan
@@ -406,13 +408,15 @@ namespace Coordinator::ProdLiveInternal
         const ProductionModelInput & modelInp,
         std::vector<ActiveLiveCapper> & cappers,
         std::vector<ProductionCapturableProperty> & props,
-        const std::vector<std::uint8_t> * threatMask, bool hasCombat,
+        const std::vector<std::uint8_t> * threatMask,
         const std::vector<std::int32_t> * propEnemyStrikeTurn,
         const std::vector<std::int32_t> * propEnemyCapperTurn,
         std::vector<std::uint8_t> * claimedAnyOut,
         std::span<const int> canonToLocal = {},
         bool allowSiteSurplusModel = true,
-        bool forEnemy = false);
+        bool forEnemy = false,
+        MilliFunds selfIncome = -1,
+        MilliFunds oppIncome = -1);
 
     void runThreatAndTerritoryPassForSide(
         LiveBoardFactCache & ctx, SideUnitRoster & roster,

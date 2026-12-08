@@ -3430,6 +3430,14 @@ namespace Coordinator
         if (fwdPtr == nullptr || fwdPtr->empty())
             return INVALID_TILE;
         const auto & fwd = *fwdPtr;
+        TilePoint originTile = fromTile;
+        if (fromSite && siteIdx >= 0 && static_cast<std::size_t>(siteIdx) < m_input.sites.size())
+            originTile = m_input.sites[static_cast<std::size_t>(siteIdx)].tile;
+        const auto & grid = m_input.grids[static_cast<std::size_t>(effGrid)];
+        const std::vector<std::int32_t> * tsPtr = nullptr;
+        if (grid.maxEdgeCost() > 1 && originTile != INVALID_TILE && tmpl.movementPoints > 0)
+            tsPtr = getTurnSteppedTurns(effGrid, originTile, tmpl.movementPoints);
+        const std::int32_t effMp = std::max<std::int32_t>(1, tmpl.movementPoints);
         const std::int32_t minR = std::max<std::int32_t>(1, tmpl.minRange);
         const std::int32_t maxR = std::max<std::int32_t>(minR, tmpl.maxRange);
         const bool hasSpatialRange = !tmpl.tileMaxRange.empty();
@@ -3438,6 +3446,7 @@ namespace Coordinator
         const int x1 = std::min(m_input.width - 1, enemyTile.x + scanMaxR);
         const int y0 = std::max(0, enemyTile.y - scanMaxR);
         const int y1 = std::min(m_input.height - 1, enemyTile.y + scanMaxR);
+        std::int32_t bestTurns = UNIFIED_PROD_UNREACHABLE_TURNS;
         std::int32_t bestCost = std::numeric_limits<std::int32_t>::max();
         TilePoint bestTile = INVALID_TILE;
         for (int y = y0; y <= y1; ++y)
@@ -3451,9 +3460,18 @@ namespace Coordinator
                 const std::size_t idx =
                     static_cast<std::size_t>(y) * static_cast<std::size_t>(m_input.width) +
                     static_cast<std::size_t>(x);
-                if (idx < fwd.size() && fwd[idx] < bestCost)
+                if (idx >= fwd.size() || fwd[idx] >= std::numeric_limits<std::int32_t>::max())
+                    continue;
+                const std::int32_t c = fwd[idx];
+                std::int32_t turns = c == 0 ? 0 : (c + effMp - 1) / effMp;
+                if (tsPtr != nullptr && idx < tsPtr->size())
+                    turns = (*tsPtr)[idx];
+                if (turns >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                    continue;
+                if (turns < bestTurns || (turns == bestTurns && c < bestCost))
                 {
-                    bestCost = fwd[idx];
+                    bestTurns = turns;
+                    bestCost = c;
                     bestTile = {x, y};
                 }
             }
