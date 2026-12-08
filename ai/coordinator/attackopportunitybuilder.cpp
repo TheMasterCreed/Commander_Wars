@@ -25,8 +25,14 @@ namespace Coordinator
             {
                 continue;
             }
+            const Relation rel = knowledge.relation(unit.ownerId);
+            // Unmoved friendly units can vacate during F0; CombatReplyPosition resolves post-F0 occupancy.
+            if (rel == Relation::Own && !unit.hasMoved)
+            {
+                continue;
+            }
             occupiedTiles.push_back(TilePoint{unit.x, unit.y});
-            if (knowledge.relation(unit.ownerId) != Relation::Enemy)
+            if (rel != Relation::Enemy)
             {
                 nonEnemyBlockers.push_back(TilePoint{unit.x, unit.y});
             }
