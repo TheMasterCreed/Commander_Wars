@@ -517,27 +517,22 @@ namespace Coordinator
             return false;
         }
 
-        static bool dropBlockedByOpponent(
+        static bool tileOccupiedByOpponent(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
-            const UnifiedTeamEvaluator::FerryDropOption & drop,
+            TilePoint tile,
             bool forEnemy,
             const InterceptionEvalCache * evalCache = nullptr)
         {
-            if (drop.dropTile == INVALID_TILE || drop.unloadTile == INVALID_TILE)
-                return true;
+            if (tile == INVALID_TILE)
+                return false;
             if (evalCache != nullptr && !evalCache->oppOccCell.empty() && self.m_local.width > 0 && self.m_local.height > 0)
             {
-                const auto w = static_cast<std::size_t>(self.m_local.width);
-                const auto inBounds = [&](TilePoint t) {
-                    return t.x >= 0 && t.x < self.m_local.width && t.y >= 0 && t.y < self.m_local.height;
-                };
-                if (inBounds(drop.dropTile) &&
-                    evalCache->oppOccCell[static_cast<std::size_t>(drop.dropTile.y) * w + static_cast<std::size_t>(drop.dropTile.x)] != 0)
-                    return true;
-                if (inBounds(drop.unloadTile) &&
-                    evalCache->oppOccCell[static_cast<std::size_t>(drop.unloadTile.y) * w + static_cast<std::size_t>(drop.unloadTile.x)] != 0)
-                    return true;
+                if (tile.x >= 0 && tile.x < self.m_local.width && tile.y >= 0 && tile.y < self.m_local.height)
+                {
+                    const auto w = static_cast<std::size_t>(self.m_local.width);
+                    return evalCache->oppOccCell[static_cast<std::size_t>(tile.y) * w + static_cast<std::size_t>(tile.x)] != 0;
+                }
                 return false;
             }
             for (std::size_t u = 0; u < self.m_local.units.size(); ++u)
@@ -547,11 +542,23 @@ namespace Coordinator
                     continue;
                 if (!up.enemy && state.isLoadBundled[u] != 0)
                     continue;
-                const TilePoint p = state.posAfterReply[u];
-                if (up.enemy != forEnemy && (p == drop.dropTile || p == drop.unloadTile))
+                if (up.enemy != forEnemy && state.posAfterReply[u] == tile)
                     return true;
             }
             return false;
+        }
+
+        static bool dropBlockedByOpponent(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            const UnifiedTeamEvaluator::FerryDropOption & drop,
+            bool forEnemy,
+            const InterceptionEvalCache * evalCache = nullptr)
+        {
+            if (drop.dropTile == INVALID_TILE || drop.unloadTile == INVALID_TILE)
+                return true;
+            return tileOccupiedByOpponent(self, state, drop.dropTile, forEnemy, evalCache) ||
+                tileOccupiedByOpponent(self, state, drop.unloadTile, forEnemy, evalCache);
         }
 
         static void collectNestedCargoRec(
@@ -2298,9 +2305,13 @@ namespace Coordinator
             {
                 const std::size_t di = rd.dropIdx;
                 const auto & drop = info.drops[di];
-                if (dropBlockedByOpponent(self, state, drop, forEnemy, evalCache))
+                if (drop.dropTile == INVALID_TILE || drop.unloadTile == INVALID_TILE)
                     continue;
-                const int bestActTurn = rd.actTurn;
+                // Turn-0 opponent occupancy delays future drop/unload by +1 turn instead of erasing E1+ risk.
+                const int blockDelay = dropBlockedByOpponent(self, state, drop, forEnemy, evalCache) ? 1 : 0;
+                const int bestActTurn = rd.actTurn + blockDelay;
+                if (bestActTurn >= horizon)
+                    continue;
                 const int bestTLoad = rd.tLoad;
                 const int bestSailDist = rd.sailDist;
                 const int bestTrDist = rd.trDist;
@@ -2733,12 +2744,11 @@ namespace Coordinator
                 {
                     if (!fundFerryChoice(self))
                         return std::nullopt;
-                    if (drop.passengerGridId != pGrid || drop.forCapper != pIsCapper)
-                        continue;
-                    if (dropBlockedByOpponent(self, state, drop, forEnemy, &interceptCache))
+                    if (drop.passengerGridId != pGrid || drop.forCapper != pIsCapper ||
+                        drop.dropTile == INVALID_TILE || drop.unloadTile == INVALID_TILE)
                         continue;
                     int deliveryTurn = curDeliveryTurn;
-                    const bool sameDockSameTurn = (drop.dropTile == curDropTile);
+                    bool sameDockSameTurn = (drop.dropTile == curDropTile);
                     if (sameDockSameTurn)
                     {
                         if (std::ranges::find(usedUnloadTilesAtCurDrop, drop.unloadTile) != usedUnloadTilesAtCurDrop.end())
@@ -2752,6 +2762,14 @@ namespace Coordinator
                             continue;
                         const int sailT = TeamValueDetail::turnSteppedTurns(trDistVec[curDropCell], info.trMove);
                         deliveryTurn = curDeliveryTurn + std::max(1, sailT);
+                    }
+                    const bool blockedNow = sameDockSameTurn
+                        ? tileOccupiedByOpponent(self, state, drop.unloadTile, forEnemy, &interceptCache)
+                        : dropBlockedByOpponent(self, state, drop, forEnemy, &interceptCache);
+                    if (blockedNow)
+                    {
+                        ++deliveryTurn;
+                        sameDockSameTurn = false;
                     }
                     const int actTurn = deliveryTurn + unloadDelay;
                     if (actTurn >= horizon)
@@ -3427,13 +3445,12 @@ namespace Coordinator
                             {
                                 if (!fundFerryChoice(self))
                                     return std::nullopt;
-                                if (drop.passengerGridId != cGrid || drop.forCapper != cIsCapper)
-                                    continue;
-                                if (dropBlockedByOpponent(self, state, drop, forEnemy, &interceptCache))
+                                if (drop.passengerGridId != cGrid || drop.forCapper != cIsCapper ||
+                                    drop.dropTile == INVALID_TILE || drop.unloadTile == INVALID_TILE)
                                     continue;
                                 int sailT = 0;
                                 int unloadTurn = 1;
-                                const bool sameDockSameTurn = hasPrevCargoDrop && drop.dropTile == prevCargoDropTile;
+                                bool sameDockSameTurn = hasPrevCargoDrop && drop.dropTile == prevCargoDropTile;
                                 if (sameDockSameTurn)
                                 {
                                     if (std::ranges::find(usedUnloadTilesAtCurDrop, drop.unloadTile) != usedUnloadTilesAtCurDrop.end())
@@ -3456,6 +3473,14 @@ namespace Coordinator
                                         // Cargo still aboard at end of turn 0 can unload no earlier than turn 1.
                                         unloadTurn = std::max(1, sailT);
                                     }
+                                }
+                                const bool blockedNow = sameDockSameTurn
+                                    ? tileOccupiedByOpponent(self, state, drop.unloadTile, forEnemy, &interceptCache)
+                                    : dropBlockedByOpponent(self, state, drop, forEnemy, &interceptCache);
+                                if (blockedNow)
+                                {
+                                    ++unloadTurn;
+                                    sameDockSameTurn = false;
                                 }
                                 const int actTurn = unloadTurn + unloadDelay;
                                 if (actTurn >= horizon)
