@@ -1306,7 +1306,8 @@ namespace Coordinator
         };
         std::unordered_map<DirectRegimeKey, std::pair<VacateRankKey, int>, DirectRegimeKeyHash> bestDirectByKey;
         std::unordered_map<int, std::pair<VacateRankKey, int>> bestPushPerOcc;
-        std::vector<int> directSpecialOpts;
+        std::vector<std::pair<VacateRankKey, int>> directSpecialOpts;
+        std::vector<std::tuple<TilePoint, int, std::size_t>> directSpecialWaitPos;
         int bestSwapOpt = NO_CANDIDATE;
         VacateRankKey bestSwapKey{};
 
@@ -1363,7 +1364,29 @@ namespace Coordinator
                     isMissileLaunchBundle(cB.source.bundle) ||
                     tileInVec(friendlyRepairSites, cB.destination))
                 {
-                    directSpecialOpts.push_back(optB);
+                    if (cB.source.bundle.components.empty() && cB.targetUnitId == NO_UNIT && !cB.capture.has_value())
+                    {
+                        const int fuelB = cB.source.movementFuelCost >= 0
+                            ? cB.source.movementFuelCost : std::max(0, cB.source.movementCost);
+                        auto itW = std::ranges::find_if(directSpecialWaitPos, [&](const auto & e) {
+                            return std::get<0>(e) == cB.destination && std::get<1>(e) == fuelB;
+                        });
+                        if (itW == directSpecialWaitPos.end())
+                        {
+                            directSpecialWaitPos.emplace_back(cB.destination, fuelB, directSpecialOpts.size());
+                            directSpecialOpts.emplace_back(key, optB);
+                        }
+                        else
+                        {
+                            auto & slotEntry = directSpecialOpts[std::get<2>(*itW)];
+                            if (key > slotEntry.first || (key == slotEntry.first && optB < slotEntry.second))
+                                slotEntry = {key, optB};
+                        }
+                    }
+                    else
+                    {
+                        directSpecialOpts.emplace_back(key, optB);
+                    }
                 }
                 else if (swapsWithA)
                 {
@@ -1429,12 +1452,9 @@ namespace Coordinator
         };
         std::vector<RankedDirectOpt> orderedDirect;
         orderedDirect.reserve(directSpecialOpts.size() + bestDirectByKey.size() + 1);
-        for (const int optB : directSpecialOpts)
+        for (const auto & [specialKey, optB] : directSpecialOpts)
         {
-            orderedDirect.push_back({
-                rankVacateCandidate(slotB, optB),
-                RANK_DIRECT_SPECIAL_TIER,
-                optB});
+            orderedDirect.push_back({specialKey, RANK_DIRECT_SPECIAL_TIER, optB});
         }
         if (bestSwapOpt != NO_CANDIDATE)
         {
@@ -1635,11 +1655,11 @@ namespace Coordinator
         std::unordered_set<std::vector<int>, TeamVectorHash> seenPassLosing;
         std::uint64_t seenPassVersion = bestTeamVersion;
         if (slotVacateCleanVersion.size() != problem.actors().size() ||
-            slotVacateCleanEpoch != evaluator.committedStateEpoch() ||
+            slotVacateCleanEpoch != evaluator.primaryStateEpoch() ||
             slotVacateCleanFireOrders != out.bestFireOrders)
         {
             slotVacateCleanVersion.assign(problem.actors().size(), 0);
-            slotVacateCleanEpoch = evaluator.committedStateEpoch();
+            slotVacateCleanEpoch = evaluator.primaryStateEpoch();
             slotVacateCleanFireOrders = out.bestFireOrders;
         }
         for (const int slotA : order)
@@ -1650,7 +1670,7 @@ namespace Coordinator
                 break;
             }
             const std::uint64_t slotStartVersion = bestTeamVersion;
-            const std::uint64_t slotStartEpoch = evaluator.committedStateEpoch();
+            const std::uint64_t slotStartEpoch = evaluator.primaryStateEpoch();
             if (slotVacateCleanEpoch != slotStartEpoch || slotVacateCleanFireOrders != out.bestFireOrders)
             {
                 slotVacateCleanVersion.assign(problem.actors().size(), 0);
@@ -1868,7 +1888,8 @@ namespace Coordinator
                         !seenPassLosing.contains(multiTeam))
                     {
                         ReplyPassEvaluation econEval;
-                        const std::uint64_t multiEpoch = evaluator.committedStateEpoch();
+                        const std::uint64_t multiPrimaryEpoch = evaluator.primaryStateEpoch();
+                        const std::uint64_t multiTieBreakEpoch = evaluator.tieBreakStateEpoch();
                         const auto score = evaluator.evaluate(multiTeam, &out.bestScore, &econEval);
                         if (score.strictlyBetterThan(out.bestScore))
                         {
@@ -1886,7 +1907,7 @@ namespace Coordinator
                         }
                         else
                         {
-                            recordLosingTeam(multiTeam, multiEpoch);
+                            recordLosingTeam(multiTeam, multiPrimaryEpoch, multiTieBreakEpoch, score, out.bestScore);
                             seenPassLosing.insert(multiTeam);
                         }
                     }
@@ -1949,7 +1970,7 @@ namespace Coordinator
             }
             flushUnblockedVacateTrials(*this, unblockedTrials, seenPassVersion, seenPassLosing);
             if (!hitBudgetStop && bestTeamVersion == slotStartVersion &&
-                evaluator.committedStateEpoch() == slotStartEpoch &&
+                evaluator.primaryStateEpoch() == slotStartEpoch &&
                 slotVacateCleanFireOrders == out.bestFireOrders &&
                 evaluator.evalCount() < maxEvals && work >= replayTariff)
             {
@@ -1957,7 +1978,7 @@ namespace Coordinator
             }
         }
         bool allSlotsCleanAtHead = !hitBudgetStop &&
-            slotVacateCleanEpoch == evaluator.committedStateEpoch() &&
+            slotVacateCleanEpoch == evaluator.primaryStateEpoch() &&
             slotVacateCleanFireOrders == out.bestFireOrders;
         if (allSlotsCleanAtHead && !disableDirtyDescent)
         {

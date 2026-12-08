@@ -1069,6 +1069,125 @@ namespace Coordinator
             return true;
         }
 
+        struct EconGateTrace
+        {
+            bool hasBounds{false};
+            bool prunedAtGate{false};
+            std::int64_t gate1WorkDelta{0};
+            std::int64_t gate2WorkDelta{0};
+            MilliFunds gate1UpperBound{0};
+            MilliFunds gate2UpperBound{0};
+        };
+
+        static bool computeLiveRestUpperBound(
+            const UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            bool preF1Stage,
+            MilliFunds & outBound)
+        {
+            if (!self.m_static || !self.m_static->econBoundsExact)
+                return false;
+            MilliFunds ub = self.m_static->staticStockUpperBound;
+            bool anySupportAction = false;
+            for (const auto & actor : eval.actors)
+            {
+                const auto & member = self.m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                for (const auto & comp : cand.source.bundle.components)
+                {
+                    if (comp.kind == ComponentKind::Service &&
+                        (comp.service.serviceKind == ServiceActionKind::SupportAll ||
+                         comp.service.serviceKind == ServiceActionKind::SupportSingle))
+                    {
+                        if (comp.service.serviceKind == ServiceActionKind::SupportSingle &&
+                            comp.service.repairHealSteps > 0)
+                        {
+                            return false;
+                        }
+                        anySupportAction = true;
+                        break;
+                    }
+                }
+                if (anySupportAction)
+                    break;
+            }
+            for (std::size_t ki = 0; ki < self.m_local.units.size(); ++ki)
+            {
+                const auto & up = self.m_local.units[ki];
+                if (!up.present)
+                    continue;
+                const MilliFunds cost = std::max<MilliFunds>(0, up.replacementCost);
+                const MilliFunds cargo = std::max<MilliFunds>(0, up.loadedCargoCost);
+                if (!up.enemy)
+                {
+                    if (state.aliveAfterReply[ki] == 0)
+                        continue;
+                    const bool damaged = preF1Stage || state.hpAfterReply[ki] < UNIFIED_HP_STEPS_DOUBLE;
+                    const bool hasDailyBurn = up.maxFuel > 0 && up.dailyFuelCost.value_or(0) > 0;
+                    if (damaged && (!checkedAdd(ub, cost) || !checkedAdd(ub, cost)))
+                        return false;
+                    if ((anySupportAction || hasDailyBurn) && !checkedAdd(ub, cost + cargo))
+                        return false;
+                }
+                else
+                {
+                    double hpStartReal = UNIFIED_HP_STEPS_DOUBLE;
+                    if (up.realHp >= 0.0)
+                        hpStartReal = up.realHp;
+                    else if (ki < self.m_knowledge.units().size())
+                        hpStartReal = static_cast<double>(self.m_knowledge.units()[ki].hpRounded);
+                    const bool preAlive = ki < state.preF1AliveAfterReply.size()
+                        ? (state.preF1AliveAfterReply[ki] != 0)
+                        : (state.aliveAfterReply[ki] != 0);
+                    const double preHp = ki < state.preF1HpAfterReply.size()
+                        ? state.preF1HpAfterReply[ki]
+                        : state.hpAfterReply[ki];
+                    const double clampedAfter = !preAlive ? 0.0 : std::max(0.0, preHp);
+                    if (preF1Stage)
+                    {
+                        if (!checkedAdd(ub, cost))
+                            return false;
+                    }
+                    else if (clampedAfter < hpStartReal)
+                    {
+                        const MilliFunds embBound = combatCapitalLoss(cost, hpStartReal, clampedAfter);
+                        if (embBound > 0 && !checkedAdd(ub, embBound))
+                            return false;
+                    }
+                    if (state.aliveAfterReply[ki] != 0 && up.maxFuel > 0 && up.dailyFuelCost.value_or(0) > 0)
+                    {
+                        const MilliFunds doomBound = combatCapitalLoss(cost, state.hpAfterReply[ki], 0.0) + cargo;
+                        if (doomBound > 0 && !checkedAdd(ub, doomBound))
+                            return false;
+                    }
+                }
+            }
+            outBound = ub;
+            return true;
+        }
+
+        static bool computeLiveForwardUpperBound(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            MilliFunds & outBound)
+        {
+            MilliFunds fwdUb = 0;
+            for (std::size_t ki = 0; ki < self.m_local.units.size(); ++ki)
+            {
+                const auto & up = self.m_local.units[ki];
+                if (!up.present || !up.enemy || state.aliveAfterReply[ki] == 0)
+                    continue;
+                // Bound by full replacementCost + cargo because multi-attacker F1 on a repair pad can exceed pre-heal HP.
+                const MilliFunds eCap = std::max<MilliFunds>(0, up.replacementCost) +
+                    std::max<MilliFunds>(0, up.loadedCargoCost);
+                if (eCap > 0 && !checkedAdd(fwdUb, eCap))
+                    return false;
+            }
+            outBound = fwdUb;
+            return true;
+        }
+
         template <typename PhaseTimer>
         static UnifiedTeamScore evaluateOutcomeWithTiming(
             PhaseTimer & profile,
@@ -1080,7 +1199,9 @@ namespace Coordinator
             std::span<const int> deterredShooters,
             std::int32_t abandonedCapPts,
             std::int64_t geoProgress,
-            const UnifiedTeamScore * pruneFloor)
+            const UnifiedTeamScore * pruneFloor,
+            std::int64_t policyWorkStart,
+            EconGateTrace * gateTraceOut)
         {
             UnifiedTeamScore score;
             score.valid = true;
@@ -1145,10 +1266,11 @@ namespace Coordinator
                     std::get<1>(score.worstHqRank) = mate.paceRank;
                 }
             }
+            const int scorePace = terminal == TerminalClass::Unresolved ? 0 : std::get<1>(score.worstHqRank);
+            bool terminalMatchesFloor = false;
             // Terminal-first cutoff: worse terminal class or mate pace loses regardless of economic value.
             if (pruneFloor != nullptr && pruneFloor->valid)
             {
-                const int scorePace = terminal == TerminalClass::Unresolved ? 0 : std::get<1>(score.worstHqRank);
                 const TerminalClass floorTc = std::get<0>(pruneFloor->worstHqRank);
                 const int floorPace = floorTc == TerminalClass::Unresolved ? 0 : std::get<1>(pruneFloor->worstHqRank);
                 if (std::tuple{terminal, scorePace} < std::tuple{floorTc, floorPace})
@@ -1156,6 +1278,47 @@ namespace Coordinator
                     profile.finish();
                     return score;
                 }
+                terminalMatchesFloor = std::tuple{terminal, scorePace} == std::tuple{floorTc, floorPace};
+            }
+
+            // Economic B&B Gate 1: skip Forward..Stealth when conservative exact upper bound already trails pruneFloor.
+            MilliFunds gate1Ub = std::numeric_limits<MilliFunds>::max();
+            bool hasGate1Ub = false;
+            if (self.m_static && self.m_static->econBoundsExact &&
+                (terminalMatchesFloor || gateTraceOut != nullptr))
+            {
+                MilliFunds fwdUb = 0;
+                MilliFunds restUb1 = 0;
+                MilliFunds sumUb = *realizedOpt;
+                if (computeLiveForwardUpperBound(self, state, fwdUb) &&
+                    computeLiveRestUpperBound(self, eval, state, true, restUb1) &&
+                    checkedAdd(sumUb, fwdUb) && checkedAdd(sumUb, restUb1))
+                {
+                    gate1Ub = sumUb;
+                    hasGate1Ub = true;
+                }
+            }
+            const std::int64_t gate1Work = std::max<std::int64_t>(0, policyWorkStart - self.m_work);
+            if (gateTraceOut != nullptr && hasGate1Ub)
+            {
+                gateTraceOut->hasBounds = true;
+                gateTraceOut->gate1WorkDelta = gate1Work;
+                gateTraceOut->gate1UpperBound = gate1Ub;
+                gateTraceOut->gate2UpperBound = std::numeric_limits<MilliFunds>::max();
+            }
+            if (terminalMatchesFloor && hasGate1Ub && gate1Ub < pruneFloor->worstEconomicValue)
+            {
+                score.worstEconomicValue = gate1Ub;
+                score.abandonedCapturePoints = abandonedCapPts;
+                score.realizedMaterial = *realizedOpt;
+                if (gateTraceOut != nullptr)
+                {
+                    gateTraceOut->prunedAtGate = true;
+                    gateTraceOut->gate2WorkDelta = gate1Work;
+                    gateTraceOut->gate2UpperBound = gate1Ub;
+                }
+                profile.finish();
+                return score;
             }
 
             profile.next(Profile::Phase::Forward);
@@ -1197,6 +1360,46 @@ namespace Coordinator
             UnifiedTeamEvaluator::PostReplyBoardState localPostF1;
             auto & postF1State = self.m_fast != nullptr ? self.m_fast->postF1StateScratch : localPostF1;
             self.reconcilePostF1BoardStateInto(state, fwdF1, f1FwdOut, postF1State);
+
+            // Economic B&B Gate 2: skip Stock..Stealth when realized + exact fwdCov + restUb trails pruneFloor.
+            MilliFunds gate2Ub = std::numeric_limits<MilliFunds>::max();
+            bool hasGate2Ub = false;
+            if (self.m_static && self.m_static->econBoundsExact &&
+                (terminalMatchesFloor || gateTraceOut != nullptr))
+            {
+                MilliFunds restUb2 = 0;
+                MilliFunds sumUb = *realizedOpt;
+                if (computeLiveRestUpperBound(self, eval, postF1State, false, restUb2) &&
+                    checkedAdd(sumUb, fwdCov) && checkedAdd(sumUb, restUb2))
+                {
+                    gate2Ub = sumUb;
+                    hasGate2Ub = true;
+                }
+            }
+            const std::int64_t gate2Work = std::max<std::int64_t>(0, policyWorkStart - self.m_work);
+            if (gateTraceOut != nullptr)
+            {
+                if (hasGate1Ub && hasGate2Ub)
+                {
+                    gateTraceOut->gate2WorkDelta = gate2Work;
+                    gateTraceOut->gate2UpperBound = gate2Ub;
+                }
+                else
+                {
+                    gateTraceOut->hasBounds = false;
+                }
+            }
+            if (terminalMatchesFloor && hasGate2Ub && gate2Ub < pruneFloor->worstEconomicValue)
+            {
+                score.worstEconomicValue = gate2Ub;
+                score.abandonedCapturePoints = abandonedCapPts;
+                score.realizedMaterial = *realizedOpt;
+                score.forwardCoverage = fwdCov;
+                if (gateTraceOut != nullptr)
+                    gateTraceOut->prunedAtGate = true;
+                profile.finish();
+                return score;
+            }
 
             profile.next(Profile::Phase::Stock);
             self.m_strategicTravelBudgetExhausted = false;
@@ -1271,18 +1474,22 @@ namespace Coordinator
             std::span<const int> deterredShooters,
             std::int32_t abandonedCapPts,
             std::int64_t geoProgress,
-            const UnifiedTeamScore * pruneFloor = nullptr)
+            const UnifiedTeamScore * pruneFloor = nullptr,
+            std::int64_t policyWorkStart = 0,
+            EconGateTrace * gateTraceOut = nullptr)
         {
             using Profile = UnifiedTeamEvaluator::EvaluationProfile;
             if (self.m_evaluationProfile != nullptr)
             {
                 Profile::Timer profile(self.m_evaluationProfile.get(), Profile::Phase::Realized);
                 return evaluateOutcomeWithTiming(profile, self, eval, vacateKills, vacate, f1Res,
-                                                 deterredShooters, abandonedCapPts, geoProgress, pruneFloor);
+                                                 deterredShooters, abandonedCapPts, geoProgress, pruneFloor,
+                                                 policyWorkStart, gateTraceOut);
             }
             Profile::UnprofiledTimer profile;
             return evaluateOutcomeWithTiming(profile, self, eval, vacateKills, vacate, f1Res,
-                                             deterredShooters, abandonedCapPts, geoProgress, pruneFloor);
+                                             deterredShooters, abandonedCapPts, geoProgress, pruneFloor,
+                                             policyWorkStart, gateTraceOut);
         }
 
         static VacateRetaliationResult evaluateVacate(
@@ -1864,6 +2071,7 @@ namespace Coordinator
             const auto tuned = m_stockContext.tune(initCapKey, UNIFIED_STOCK_TUNE_ROUNDS);
             m_stockTuned = true;
             ++m_stockBaselineVersion;
+            ++m_primaryEpoch;
             ++m_committedStateEpoch;
             if (tuned.status == ReplyStockStatus::Valid && tuned.floor.status == ReplyStockStatus::Valid)
                 m_baselineFloor = tuned.floor;
@@ -1894,6 +2102,70 @@ namespace Coordinator
         precomputeSideDailyFuel(cache, true);
         precomputeTransportFerry(cache, initCapKey);
         precomputeContestedNeutrals(cache);
+
+        // Precompute conservative exact upper bounds for economic B&B Gates 1 and 2 when all non-stock terms vanish.
+        const bool useProdSurplus =
+            m_productionModel != nullptr && m_productionModel->valid() && !m_productionModel->input().templates.empty();
+        const bool zeroOwnFactories =
+            m_productionModel == nullptr || !m_productionModel->valid() || cache.friendlyFactories.empty();
+        const bool zeroBreakables = cache.breakableProfilesFriendly.empty() &&
+            cache.breakableProfilesEnemy.empty() && !cache.hasActiveBreakableHazard;
+        if (m_local.rememberedStealthEnemies.empty() && zeroBreakables &&
+            cache.friendlyTransports.empty() && zeroOwnFactories &&
+            (useProdSurplus || cache.unownedFactories.empty()))
+        {
+            MilliFunds stockUb = std::max<MilliFunds>(0, cache.ownedStrategicBaseline);
+            bool ok = true;
+            for (std::size_t colIdx = 0; colIdx < m_stockField.columnCount(); ++colIdx)
+            {
+                const auto & col = m_stockField.ourColumn(static_cast<std::int32_t>(colIdx));
+                const MilliFunds colSwing = std::max<MilliFunds>(0, col.income.oursPerTurn) +
+                    std::max<MilliFunds>(0, col.income.enemyPerTurn);
+                if (colSwing > 0 && !checkedAdd(stockUb, scalePaybackToRelevanceHorizon(colSwing * baseHorizon, baseHorizon)))
+                    ok = false;
+            }
+            for (const auto & prop : m_properties)
+            {
+                const Relation propRel = m_knowledge.relation(prop.ownerId);
+                if (!prop.capturable || propRel == Relation::Own)
+                    continue;
+                const MilliFunds rawInc = std::max<MilliFunds>(
+                    0, std::max({prop.incomePerTurn, prop.rawIncomePerTurn, prop.baseIncome}));
+                const MilliFunds swing2x = rawInc * MILLI_FUNDS_PER_FUND * 2 * baseHorizon;
+                if (swing2x > 0 && !checkedAdd(stockUb, scalePaybackToRelevanceHorizon(swing2x, baseHorizon)))
+                    ok = false;
+                if (m_productionModel != nullptr && m_productionModel->valid())
+                {
+                    const TilePoint pt{prop.x, prop.y};
+                    const MilliFunds facSurplus = std::max<MilliFunds>(
+                        0, m_productionModel->siteCaptureProductionSurplus(pt, 0, baseHorizon, TeamSide::Own));
+                    const MilliFunds comBonus = std::max<MilliFunds>(
+                        0, m_productionModel->combatBonusCaptureValue(pt, 0, baseHorizon, false, true));
+                    const MilliFunds enemyLoss = propRel == Relation::Enemy
+                        ? std::max<MilliFunds>(0, m_productionModel->enemySiteProductionLoss(pt, 0, baseHorizon))
+                        : 0;
+                    if ((facSurplus > 0 && !checkedAdd(stockUb, facSurplus)) ||
+                        (comBonus > 0 && !checkedAdd(stockUb, comBonus)) ||
+                        (enemyLoss > 0 && !checkedAdd(stockUb, enemyLoss)))
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            for (const auto & esp : cache.evalStrategicProps)
+            {
+                if ((esp.hqStrategicBonus > 0 && !checkedAdd(stockUb, esp.hqStrategicBonus)) ||
+                    (esp.siloBonus > 0 && !checkedAdd(stockUb, esp.siloBonus)))
+                {
+                    ok = false;
+                }
+            }
+            if (ok)
+            {
+                cache.staticStockUpperBound = stockUb;
+                cache.econBoundsExact = true;
+            }
+        }
     }
 
     bool UnifiedTeamEvaluator::PrewarmedCombatTables::tryDefense(
@@ -2664,7 +2936,8 @@ namespace Coordinator
         UnifiedTeamScore & outScore,
         std::int64_t & outWorkUsed,
         int & outEvalsUsed,
-        int & outPrunedUsed) const
+        int & outPrunedUsed,
+        bool tieBreakEpochChanged) const
     {
         outScore = UnifiedTeamScore{};
         outWorkUsed = 0;
@@ -2672,16 +2945,16 @@ namespace Coordinator
         outPrunedUsed = 0;
         if (res.needsMainThreadEval)
             return false;
-        const bool floorUnchanged =
-            (currentFloor == nullptr && batchFloor == nullptr) ||
-            (currentFloor != nullptr && batchFloor != nullptr &&
-             currentFloor->valid == batchFloor->valid &&
-             currentFloor->worstHqRank == batchFloor->worstHqRank &&
-             currentFloor->worstEconomicValue == batchFloor->worstEconomicValue &&
-             currentFloor->abandonedCapturePoints == batchFloor->abandonedCapturePoints &&
-             currentFloor->geodesicProgress == batchFloor->geodesicProgress &&
-             currentFloor->bindingPolicy == batchFloor->bindingPolicy &&
-             currentFloor->bindingTargetUnit == batchFloor->bindingTargetUnit);
+        const bool floorUnchanged = !tieBreakEpochChanged &&
+            ((currentFloor == nullptr && batchFloor == nullptr) ||
+             (currentFloor != nullptr && batchFloor != nullptr &&
+              currentFloor->valid == batchFloor->valid &&
+              currentFloor->worstHqRank == batchFloor->worstHqRank &&
+              currentFloor->worstEconomicValue == batchFloor->worstEconomicValue &&
+              currentFloor->abandonedCapturePoints == batchFloor->abandonedCapturePoints &&
+              currentFloor->geodesicProgress == batchFloor->geodesicProgress &&
+              currentFloor->bindingPolicy == batchFloor->bindingPolicy &&
+              currentFloor->bindingTargetUnit == batchFloor->bindingTargetUnit));
         if (floorUnchanged)
         {
             outScore = res.score;
@@ -2704,6 +2977,8 @@ namespace Coordinator
         const TerminalClass batFloorTc = std::get<0>(batchFloor->worstHqRank);
         const int batFloorPace = batFloorTc == TerminalClass::Unresolved ? 0 : std::get<1>(batchFloor->worstHqRank);
         const bool terminalFloorChanged = std::tuple{curFloorTc, curFloorPace} != std::tuple{batFloorTc, batFloorPace};
+        const bool econFloorTightened = !terminalFloorChanged &&
+            currentFloor->worstEconomicValue > batchFloor->worstEconomicValue;
         UnifiedTeamScore summary;
         bool hasAny = false;
         std::int64_t accWork = 0;
@@ -2712,24 +2987,60 @@ namespace Coordinator
         const auto floorPrefix = currentFloor->primaryRankingKey();
         for (const auto & step : res.policyTrace)
         {
-            accWork += step.workDelta;
-            ++accEvals;
             const auto & pt = step.score;
             if (!pt.valid)
             {
+                accWork += step.workDelta;
+                ++accEvals;
                 outScore = UnifiedTeamScore{};
                 outWorkUsed = accWork;
                 outEvalsUsed = accEvals;
                 outPrunedUsed = 0;
                 return true;
             }
+            const TerminalClass ptTc = std::get<0>(pt.worstHqRank);
+            const int ptPace = ptTc == TerminalClass::Unresolved ? 0 : std::get<1>(pt.worstHqRank);
             if (terminalFloorChanged)
             {
-                const TerminalClass ptTc = std::get<0>(pt.worstHqRank);
-                const int ptPace = ptTc == TerminalClass::Unresolved ? 0 : std::get<1>(pt.worstHqRank);
                 if (std::tuple{ptTc, ptPace} < std::tuple{curFloorTc, curFloorPace})
                     return false;
             }
+            if (std::tuple{ptTc, ptPace} == std::tuple{curFloorTc, curFloorPace})
+            {
+                if (step.hasEconGateBounds)
+                {
+                    if (step.gate1UpperBound < currentFloor->worstEconomicValue)
+                    {
+                        accWork += step.gate1WorkDelta;
+                        ++accEvals;
+                        outScore = UnifiedTeamScore{};
+                        outWorkUsed = accWork;
+                        outEvalsUsed = accEvals;
+                        outPrunedUsed = 1;
+                        return true;
+                    }
+                    if (step.gate2UpperBound < currentFloor->worstEconomicValue)
+                    {
+                        accWork += step.gate2WorkDelta;
+                        ++accEvals;
+                        outScore = UnifiedTeamScore{};
+                        outWorkUsed = accWork;
+                        outEvalsUsed = accEvals;
+                        outPrunedUsed = 1;
+                        return true;
+                    }
+                }
+                else if ((econFloorTightened || terminalFloorChanged) && m_static && m_static->econBoundsExact)
+                {
+                    return false;
+                }
+            }
+            if (step.prunedAtEconGate)
+            {
+                return false;
+            }
+            accWork += step.workDelta;
+            ++accEvals;
             const auto pointPrefix = pt.primaryRankingKey();
             if (pointPrefix < floorPrefix || (pointPrefix == floorPrefix &&
                 currentFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress))
@@ -2742,7 +3053,7 @@ namespace Coordinator
             }
             if (pointPrefix == floorPrefix)
             {
-                if (!res.hasGeodesicProgress)
+                if (tieBreakEpochChanged || !res.hasGeodesicProgress)
                     return false;
                 if (!chargedGeometry)
                 {
@@ -2766,6 +3077,8 @@ namespace Coordinator
                 hasAny = true;
             }
         }
+        if (tieBreakEpochChanged)
+            return false;
         if (hasAny && res.score.valid)
         {
             summary.geodesicProgress = res.score.geodesicProgress;
@@ -2810,6 +3123,7 @@ namespace Coordinator
             m_committedTrWinTargets = res.transportWinTargets;
             m_committedConcededMask = res.econConcededMask;
             m_hasCommittedConcededMask = nextHasConceded;
+            ++m_tieBreakEpoch;
             ++m_committedStateEpoch;
         }
     }
@@ -2824,6 +3138,7 @@ namespace Coordinator
             m_committedTrWinTargets = m_lastEconTrWinEntries;
             m_committedConcededMask = m_lastEconConcededMask;
             m_hasCommittedConcededMask = nextHasConceded;
+            ++m_tieBreakEpoch;
             ++m_committedStateEpoch;
         }
     }
@@ -2831,6 +3146,22 @@ namespace Coordinator
     std::uint64_t UnifiedTeamEvaluator::committedStateEpoch() const noexcept
     {
         return m_committedStateEpoch;
+    }
+
+    std::uint64_t UnifiedTeamEvaluator::primaryStateEpoch() const noexcept
+    {
+        return m_primaryEpoch;
+    }
+
+    std::uint64_t UnifiedTeamEvaluator::tieBreakStateEpoch() const noexcept
+    {
+        return m_tieBreakEpoch;
+    }
+
+    bool UnifiedTeamEvaluator::hasProductionFactories() const noexcept
+    {
+        return m_productionModel != nullptr && m_productionModel->valid() && m_static != nullptr &&
+            (!m_static->friendlyFactories.empty() || !m_static->enemyFactories.empty());
     }
 
     void UnifiedTeamEvaluator::mergeWorkerMemoDeltas(const WorkerEvalResult & res)
@@ -2881,6 +3212,7 @@ namespace Coordinator
             return;
         // Tuning can install prices before floor verification fails.
         ++m_stockBaselineVersion;
+        ++m_primaryEpoch;
         ++m_committedStateEpoch;
         if (m_fast && m_fast->stockMemo)
             clearStockMemoState(m_fast->stockMemo.get());
@@ -3297,8 +3629,10 @@ namespace Coordinator
             profile.finish();
 
             // Evaluate Execute outcome under unified single-owner ledger.
+            EvalCoreHelper::EconGateTrace gateTrace;
             UnifiedTeamScore polScore = EvalCoreHelper::evaluateOutcome(
-                *this, eval, vacRes.kills, vacRes, f1Res, {}, abandonedCapPts, 0, pruneFloor);
+                *this, eval, vacRes.kills, vacRes, f1Res, {}, abandonedCapPts, 0, pruneFloor,
+                workBefore, policyTraceOut != nullptr ? &gateTrace : nullptr);
             if (!polScore.valid || m_workerNeedsMainThread)
                 return worstScore;
             // Deterred counterfactuals only take min(polScore, detScore), so an Execute loss to pruneFloor is already proved.
@@ -3314,11 +3648,14 @@ namespace Coordinator
             const bool prunedBeforeDeter = losesToFloorBeforeDeter(polScore);
 
             // P0-4: if any enemy E0 shooter is deterred, re-evaluate full deterred counterfactual preserving HQ safety & all caches.
+            bool ranDeterredEval = false;
             if (!prunedBeforeDeter && !f1Res.deterredShooters.empty())
             {
+                ranDeterredEval = true;
                 const VacateRetaliationResult detVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredShooters);
                 const UnifiedTeamScore detScore = EvalCoreHelper::evaluateOutcome(
-                    *this, eval, detVac.kills, detVac, f1Res, f1Res.deterredShooters, abandonedCapPts, 0, pruneFloor);
+                    *this, eval, detVac.kills, detVac, f1Res, f1Res.deterredShooters, abandonedCapPts, 0, pruneFloor,
+                    workBefore, nullptr);
                 if (m_workerNeedsMainThread)
                     return worstScore;
                 if (!detScore.valid || polScore.strictlyBetterThan(detScore))
@@ -3328,9 +3665,11 @@ namespace Coordinator
                 !f1Res.deterredCapShooters.empty() &&
                 f1Res.deterredCapShooters.size() < f1Res.deterredShooters.size())
             {
+                ranDeterredEval = true;
                 const VacateRetaliationResult detCapVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredCapShooters);
                 const UnifiedTeamScore detCapScore = EvalCoreHelper::evaluateOutcome(
-                    *this, eval, detCapVac.kills, detCapVac, f1Res, f1Res.deterredCapShooters, abandonedCapPts, 0, pruneFloor);
+                    *this, eval, detCapVac.kills, detCapVac, f1Res, f1Res.deterredCapShooters, abandonedCapPts, 0, pruneFloor,
+                    workBefore, nullptr);
                 if (m_workerNeedsMainThread)
                     return worstScore;
                 if (!detCapScore.valid || polScore.strictlyBetterThan(detCapScore))
@@ -3357,8 +3696,12 @@ namespace Coordinator
 
             if (policyTraceOut != nullptr)
             {
+                const bool recordGate = gateTrace.hasBounds && !ranDeterredEval;
                 policyTraceOut->push_back({
                     pol, tgt, std::max<std::int64_t>(0, workBefore - m_work), polScore,
+                    recordGate, gateTrace.prunedAtGate,
+                    gateTrace.gate1WorkDelta, gateTrace.gate2WorkDelta,
+                    gateTrace.gate1UpperBound, gateTrace.gate2UpperBound,
                 });
             }
             if (pruneFloor != nullptr && pruneFloor->valid)

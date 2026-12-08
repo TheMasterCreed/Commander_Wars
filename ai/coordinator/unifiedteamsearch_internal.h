@@ -22,8 +22,9 @@
 
 namespace Coordinator
 {
-    inline constexpr std::size_t UNIFIED_PARALLEL_CHUNK_SIZE = 16U;
-    inline constexpr std::size_t UNIFIED_MIN_PARALLEL_BATCH = 4U;
+    inline constexpr std::size_t UNIFIED_PARALLEL_CHUNK_SIZE = 8U;
+    inline constexpr std::size_t UNIFIED_MIN_PARALLEL_BATCH = 2U;
+    inline constexpr std::int64_t UNIFIED_PREWARM_OPEN_SITE_MIN_WORK = 10000;
     inline constexpr std::uint64_t TEAM_HASH_OFFSET_BASIS = 14695981039346656037ULL;
     inline constexpr std::uint64_t TEAM_HASH_PRIME = 1099511628211ULL;
     inline constexpr std::uint64_t NOOP_MEMO_TILE_BITS = 16U;
@@ -340,10 +341,16 @@ namespace Coordinator
         std::int64_t workBeforeSeeds{0};
         std::int64_t sweepWorkFloor{0};
         int maxEvals{std::numeric_limits<int>::max()};
+        struct LosingTeamEntry
+        {
+            std::uint64_t tieBreakEpoch{0};
+            UnifiedTeamScore::PrimaryRankingKey primaryUpperBound{};
+        };
         std::vector<UnifiedTeamEvaluator::WorkerEvalScratch> workerScratches;
         std::vector<std::vector<int>> workerTrialBufs;
+        std::vector<std::vector<int>> batchPrewarmTrialsBuf;
         std::vector<UnifiedTeamEvaluator::WorkerEvalResult> batchResults;
-        std::unordered_set<std::vector<int>, TeamVectorHash> evaluatedLosingTeams;
+        std::unordered_map<std::vector<int>, LosingTeamEntry, TeamVectorHash> evaluatedLosingTeams;
         std::uint64_t losingTeamsEpoch{0};
         bool trackLosingTeams{false};
         std::vector<int> trialBuf;
@@ -540,7 +547,7 @@ namespace Coordinator
         int ensureWorkerBuffers(std::size_t itemCount);
         void evaluateBatchOnPool(std::size_t itemCount,
                                  const UnifiedTeamScore * batchFloor,
-                                 std::int64_t batchStartWork,
+                                 std::int64_t & batchStartWork,
                                  const std::function<void(std::vector<int> &, std::size_t)> & buildTrialAt);
         UnifiedTeamScore resolveBatchItem(UnifiedTeamEvaluator::WorkerEvalResult & res,
                                           std::span<const int> trial,
@@ -548,7 +555,8 @@ namespace Coordinator
                                           const UnifiedTeamScore * batchFloor,
                                           std::int64_t batchStartWork,
                                           ReplyPassEvaluation & econOut,
-                                          bool * usedWorkerOut = nullptr) const;
+                                          bool * usedWorkerOut = nullptr,
+                                          bool tieBreakEpochChanged = false) const;
         void runParallelCandidates(
             std::size_t itemCount,
             UnifiedTeamScore & floorScore,
@@ -651,8 +659,10 @@ namespace Coordinator
         void propagateDirtyVacateChains();
         void markVacateDeltaDirty(const std::vector<int> & prevTeam, const UnifiedTeamScore & prevScore);
         void syncLosingTeamsCache();
-        bool isKnownLosingTeam(const std::vector<int> & team);
-        void recordLosingTeam(const std::vector<int> & team, std::uint64_t evalEpoch);
+        bool isKnownLosingTeam(const std::vector<int> & team, bool * tieBreakDependentOut = nullptr);
+        void recordLosingTeam(const std::vector<int> & team, std::uint64_t primaryEpoch,
+                              std::uint64_t tieBreakEpoch, const UnifiedTeamScore & triedScore,
+                              const UnifiedTeamScore & floorScore);
         void syncDirtyVacateSlots();
         void runCoordinateDescent(bool enforceSweepCap = false);
 

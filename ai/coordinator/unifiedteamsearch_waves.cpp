@@ -2603,7 +2603,8 @@ namespace Coordinator
                     }
                     const std::vector<CombatFireOrder> trialOrders = evaluator.buildDefaultFireOrders(resolvedTeam);
                     ReplyPassEvaluation econEval;
-                    const std::uint64_t evalEpoch = evaluator.committedStateEpoch();
+                    const std::uint64_t evalPrimaryEpoch = evaluator.primaryStateEpoch();
+                    const std::uint64_t evalTieBreakEpoch = evaluator.tieBreakStateEpoch();
                     const auto score = evaluator.evaluate(resolvedTeam, &out.bestScore, &econEval, trialOrders);
                     if (score.strictlyBetterThan(out.bestScore))
                     {
@@ -2617,7 +2618,7 @@ namespace Coordinator
                         swappedF = true;
                         break;
                     }
-                    recordLosingTeam(resolvedTeam, evalEpoch);
+                    recordLosingTeam(resolvedTeam, evalPrimaryEpoch, evalTieBreakEpoch, score, out.bestScore);
                 }
             }
         }

@@ -80,7 +80,8 @@ namespace Coordinator
         int bindingTargetUnit{NO_UNIT};
         TeamEconomicLedger ledger{};
 
-        std::tuple<TerminalClass, int, MilliFunds, std::int32_t> primaryRankingKey() const;
+        using PrimaryRankingKey = std::tuple<TerminalClass, int, MilliFunds, std::int32_t>;
+        PrimaryRankingKey primaryRankingKey() const;
         std::tuple<TerminalClass, int, MilliFunds, std::int32_t, std::int64_t> rankingKey() const;
         bool strictlyBetterThan(const UnifiedTeamScore & other) const;
         bool notBetterThan(const UnifiedTeamScore & floor) const;
@@ -378,6 +379,12 @@ namespace Coordinator
                 int targetId{NO_UNIT};
                 std::int64_t workDelta{0};
                 UnifiedTeamScore score;
+                bool hasEconGateBounds{false};
+                bool prunedAtEconGate{false};
+                std::int64_t gate1WorkDelta{0};
+                std::int64_t gate2WorkDelta{0};
+                MilliFunds gate1UpperBound{0};
+                MilliFunds gate2UpperBound{0};
             };
 
             struct TransportWinEntry
@@ -438,7 +445,8 @@ namespace Coordinator
                                             UnifiedTeamScore & outScore,
                                             std::int64_t & outWorkUsed,
                                             int & outEvalsUsed,
-                                            int & outPrunedUsed) const;
+                                            int & outPrunedUsed,
+                                            bool tieBreakEpochChanged = false) const;
         void commitWorkerMetrics(std::int64_t workUsed, int evalsUsed, int prunedUsed);
         void commitWorkerTransportTargets(const WorkerEvalResult & res);
         void commitLastEvalTransportTargets();
@@ -450,6 +458,9 @@ namespace Coordinator
         void prewarmSeedOpenSiteValues(std::span<const std::vector<int>> seedTeams, int maxThreads);
 
         std::uint64_t committedStateEpoch() const noexcept;
+        std::uint64_t primaryStateEpoch() const noexcept;
+        std::uint64_t tieBreakStateEpoch() const noexcept;
+        bool hasProductionFactories() const noexcept;
         std::int64_t remainingWork() const;
         std::uint64_t strategicTravelCacheHits() const noexcept;
         std::uint64_t strategicTravelCacheMisses() const noexcept;
@@ -893,6 +904,8 @@ namespace Coordinator
             int minDefenseStars{0};
             std::vector<TerrainDefenseRule> flatDefenseTable;
             std::vector<int> unitProdTmplIdx;
+            bool econBoundsExact{false};
+            MilliFunds staticStockUpperBound{0};
             std::vector<std::vector<std::int32_t>> enemyPropPathDistByGrid;
             std::vector<std::vector<std::int32_t>> openPropPathDistByGrid;
             std::vector<std::vector<std::int32_t>> unownedFactoryPathDistByGrid;
@@ -1388,6 +1401,8 @@ namespace Coordinator
             std::vector<std::uint32_t> coverSqGenFull;
             std::vector<MilliFunds> coverSqValFull;
             std::vector<std::pair<MilliFunds, std::size_t>> wingmanThreatsScratch;
+            struct ForwardCombatScratch;
+            std::shared_ptr<ForwardCombatScratch> fwdScratch;
             std::shared_ptr<CoverEvalScratch> coverScratch;
             std::uint32_t curTrSeenCapperGen{0};
             std::vector<std::uint32_t> trSeenCapperGen;
@@ -1501,6 +1516,8 @@ namespace Coordinator
         bool m_combatTablesPrewarmed{false};
         bool m_disableF1Pruning{false};
         std::uint64_t m_stockBaselineVersion{0};
+        std::uint64_t m_primaryEpoch{1};
+        std::uint64_t m_tieBreakEpoch{1};
         std::uint64_t m_committedStateEpoch{1};
 
         // Shared helpers across physical TU shards.

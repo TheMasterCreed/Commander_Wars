@@ -236,6 +236,66 @@ namespace Coordinator
             friend bool operator==(const FwdUnitEntry &, const FwdUnitEntry &) = default;
         };
 
+        constexpr std::size_t FLOW_COMP_CACHE_MAX_ENTRIES = 4096U;
+        constexpr std::size_t E0_FLEE_CACHE_MAX_ENTRIES = 4096U;
+
+        struct ArcReachTiming
+        {
+            bool reachable{false};
+            bool usedFromTileT1{false};
+            bool stationary{false};
+            bool rawFtAtLeastTwo{false};
+            std::int32_t ft{0};
+            int mc{0};
+            std::uint8_t adjMask{0};
+            int meleeSlots{static_cast<int>(ENTRY_DIRECTIONS.size())};
+        };
+
+        struct F1ReusableTimings
+        {
+            std::size_t sCount{0};
+            std::size_t dCount{0};
+            std::uint32_t curGen{0};
+            std::vector<std::uint32_t> stamp;
+            std::vector<ArcReachTiming> timings;
+
+            void reset(std::size_t sc, std::size_t dc)
+            {
+                sCount = sc;
+                dCount = dc;
+                const std::size_t total = sc * dc;
+                if (stamp.size() < total)
+                {
+                    stamp.assign(total, 0);
+                    timings.resize(total);
+                }
+                ++curGen;
+                if (curGen == 0)
+                {
+                    std::fill(stamp.begin(), stamp.end(), 0);
+                    curGen = 1;
+                }
+            }
+
+            void store(std::size_t si, std::size_t di, const ArcReachTiming & t)
+            {
+                const std::size_t idx = si * dCount + di;
+                if (idx < stamp.size())
+                {
+                    stamp[idx] = curGen;
+                    timings[idx] = t;
+                }
+            }
+
+            const ArcReachTiming * lookup(std::size_t si, std::size_t di) const noexcept
+            {
+                if (si >= sCount || di >= dCount)
+                    return nullptr;
+                const std::size_t idx = si * dCount + di;
+                return (idx < stamp.size() && stamp[idx] == curGen) ? &timings[idx] : nullptr;
+            }
+        };
+
         struct ForwardArcCandidate
         {
             std::size_t shooterIdx{0};
@@ -623,18 +683,122 @@ namespace Coordinator
             return k;
         }
 
+        struct FlowCompKey
+        {
+            std::size_t leftCount{0};
+            std::size_t rightCount{0};
+            std::vector<TeamValueDetail::BipartiteFlowArc> arcs;
+            std::size_t hash{0};
+
+            bool operator==(const FlowCompKey & o) const noexcept
+            {
+                return hash == o.hash && leftCount == o.leftCount && rightCount == o.rightCount && arcs == o.arcs;
+            }
+        };
+
+        struct FlowCompKeyHash
+        {
+            std::size_t operator()(const FlowCompKey & k) const noexcept { return k.hash; }
+        };
+
+        struct FlowCompVal
+        {
+            MilliFunds totalProfit{0};
+            std::vector<MilliFunds> leftProfit;
+            std::vector<MilliFunds> rightProfit;
+            std::vector<std::int64_t> rightUsedFlow;
+            std::vector<int> leftPrimaryRight;
+        };
+
+        struct E0FleeKey
+        {
+            int horizon{0};
+            UnitKey enemy;
+            std::uint8_t enemyExtraFlags{0};
+            std::vector<UnitKey> damagingOurs;
+            std::vector<std::uint64_t> occBox;
+            std::size_t hash{0};
+
+            bool operator==(const E0FleeKey & o) const noexcept
+            {
+                return hash == o.hash && horizon == o.horizon && enemyExtraFlags == o.enemyExtraFlags &&
+                    enemy == o.enemy && damagingOurs == o.damagingOurs && occBox == o.occBox;
+            }
+        };
+
+        struct E0FleeKeyHash
+        {
+            std::size_t operator()(const E0FleeKey & k) const noexcept { return k.hash; }
+        };
+
+        struct E0FleeVal
+        {
+            TilePoint bestQ{INVALID_TILE};
+            bool fleeingE0{false};
+        };
+
         std::unordered_map<WholeKey, WholeVal, WholeKeyHash> wholeCache;
         std::unordered_map<F1GroupKey, F1GroupVal, F1GroupKeyHash> f1GroupCache;
+        std::unordered_map<FlowCompKey, FlowCompVal, FlowCompKeyHash> flowCompCache;
+        std::unordered_map<E0FleeKey, E0FleeVal, E0FleeKeyHash> e0FleeCache;
         std::vector<std::pair<WholeKey, WholeVal>> deltaWhole;
         std::vector<std::pair<F1GroupKey, F1GroupVal>> deltaF1Group;
+        std::vector<std::pair<FlowCompKey, FlowCompVal>> deltaFlowComp;
+        std::vector<std::pair<E0FleeKey, E0FleeVal>> deltaE0Flee;
 
         void clear()
         {
             wholeCache.clear();
             f1GroupCache.clear();
+            flowCompCache.clear();
+            e0FleeCache.clear();
             deltaWhole.clear();
             deltaF1Group.clear();
+            deltaFlowComp.clear();
+            deltaE0Flee.clear();
         }
+    };
+
+    struct UnifiedTeamEvaluator::FastCache::ForwardCombatScratch
+    {
+        std::vector<std::int32_t> bestOurF1TurnOnOpp;
+        std::vector<std::int32_t> bestOppF1TurnOnOur;
+        std::vector<FwdUnitEntry> oursPostF1;
+        std::vector<FwdUnitEntry> oppsPostF1;
+        std::vector<MilliFunds> ourRightProfit;
+        std::vector<std::int64_t> ourRightUsed;
+        std::vector<MilliFunds> ourLeftProfit;
+        std::vector<std::int32_t> bestOurTurnOnOpp;
+        std::vector<std::int32_t> ourPrimaryTurn;
+        std::vector<int> ourPrimaryTarget;
+        std::vector<double> t1HitOnOpp;
+        std::vector<std::int32_t> oppCausalTurn;
+        std::vector<double> oppCausalPostHp;
+        std::vector<MilliFunds> oppRightProfit;
+        std::vector<std::int64_t> oppRightUsed;
+        std::vector<MilliFunds> oppLeftProfit;
+        std::vector<std::int32_t> bestOppTurnOnOur;
+        std::vector<std::int32_t> oppPrimaryTurn;
+        std::vector<int> oppPrimaryTarget;
+        std::vector<double> t1HitOnOur;
+        std::vector<std::int32_t> ourCausalTurn;
+        std::vector<double> ourCausalPostHp;
+        std::vector<ForwardArcCandidate> candidates;
+        std::vector<ForwardArcCandidate> indirectArcs;
+        std::vector<std::uint8_t> defVisible;
+        std::vector<std::uint8_t> allyMatchedWingman;
+        std::vector<std::size_t> arcContribs;
+        std::vector<TeamValueDetail::BipartiteFlowArc> flowArcs;
+        std::vector<std::size_t> extraOwner;
+        std::vector<std::uint8_t> committedCoverClaimed;
+        std::vector<std::uint8_t> shooterClaimedCover;
+        std::vector<double> chosenShotHit;
+        std::vector<TilePoint> fleeEscapeTiles;
+        std::vector<const FwdUnitEntry *> fleeDamagingOurs;
+        std::vector<std::pair<const FwdUnitEntry *, int>> fleeF1Reachers;
+        TeamValueDetail::BipartiteFlowScratch subFlowScratch;
+        F1ReusableTimings ourF1Timings;
+        F1ReusableTimings oppF1Timings;
     };
 
     std::shared_ptr<UnifiedTeamEvaluator::ForwardCombatMemoState> UnifiedTeamEvaluator::createForwardMemoState()
@@ -652,23 +816,32 @@ namespace Coordinator
     {
         if (state == nullptr)
             return;
-        // Keep exact-work wholeCache and f1GroupCache warm across worker batch candidates; only reset per-candidate deltas.
+        // Keep exact-work wholeCache, f1GroupCache, flowCompCache, and e0FleeCache warm across worker batch candidates.
         state->deltaWhole.clear();
         state->deltaF1Group.clear();
+        state->deltaFlowComp.clear();
+        state->deltaE0Flee.clear();
     }
 
     std::shared_ptr<UnifiedTeamEvaluator::ForwardCombatMemoState> UnifiedTeamEvaluator::extractWorkerForwardDelta(
         ForwardCombatMemoState * state)
     {
-        if (state == nullptr || (state->deltaWhole.empty() && state->deltaF1Group.empty()))
+        if (state == nullptr || (state->deltaWhole.empty() && state->deltaF1Group.empty() &&
+                                 state->deltaFlowComp.empty() && state->deltaE0Flee.empty()))
             return nullptr;
         auto delta = std::make_shared<ForwardCombatMemoState>();
         for (auto & [k, v] : state->deltaWhole)
             delta->wholeCache.emplace(std::move(k), std::move(v));
         for (auto & [k, v] : state->deltaF1Group)
             delta->f1GroupCache.emplace(std::move(k), std::move(v));
+        for (auto & [k, v] : state->deltaFlowComp)
+            delta->flowCompCache.emplace(std::move(k), std::move(v));
+        for (auto & [k, v] : state->deltaE0Flee)
+            delta->e0FleeCache.emplace(std::move(k), std::move(v));
         state->deltaWhole.clear();
         state->deltaF1Group.clear();
+        state->deltaFlowComp.clear();
+        state->deltaE0Flee.clear();
         return delta;
     }
 
@@ -680,6 +853,10 @@ namespace Coordinator
             dst->wholeCache.try_emplace(k, v);
         for (const auto & [k, v] : delta->f1GroupCache)
             dst->f1GroupCache.try_emplace(k, v);
+        for (const auto & [k, v] : delta->flowCompCache)
+            dst->flowCompCache.try_emplace(k, v);
+        for (const auto & [k, v] : delta->e0FleeCache)
+            dst->e0FleeCache.try_emplace(k, v);
     }
 
     struct ForwardCombatHelper
@@ -2765,9 +2942,23 @@ namespace Coordinator
             return totalProfit;
         }
 
+        static UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & getFwdScratch(
+            const UnifiedTeamEvaluator & self,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & local)
+        {
+            if (self.m_fast == nullptr)
+                return local;
+            if (!self.m_fast->fwdScratch)
+                self.m_fast->fwdScratch = std::make_shared<UnifiedTeamEvaluator::FastCache::ForwardCombatScratch>();
+            return *self.m_fast->fwdScratch;
+        }
+
         static MilliFunds solveSideFlow(
+            const UnifiedTeamEvaluator & self,
             std::size_t leftCount, std::size_t rightCount, std::vector<TeamValueDetail::BipartiteFlowArc> arcs,
-            TeamValueDetail::BipartiteFlowScratch & scratch, UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo)
+            TeamValueDetail::BipartiteFlowScratch & scratch,
+            UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
+            TeamValueDetail::BipartiteFlowScratch & subScratch)
         {
             if (memo != nullptr && memo->total.has_value() && scratch.leftProfit.size() == leftCount &&
                 scratch.rightProfit.size() == rightCount && memo->arcs == arcs)
@@ -2776,7 +2967,170 @@ namespace Coordinator
             }
             if (memo != nullptr)
                 memo->total.reset();
-            const MilliFunds total = solveSingleShotAssignment(leftCount, rightCount, arcs, scratch);
+            if (arcs.empty())
+            {
+                scratch.leftProfit.assign(leftCount, 0);
+                scratch.rightProfit.assign(rightCount, 0);
+                scratch.rightUsedFlow.assign(rightCount, 0);
+                scratch.leftPrimaryRight.assign(leftCount, -1);
+                if (memo != nullptr)
+                {
+                    memo->arcs = std::move(arcs);
+                    memo->total = 0;
+                }
+                return 0;
+            }
+            using FwdMemo = UnifiedTeamEvaluator::ForwardCombatMemoState;
+            const FwdMemo * masterFwd =
+                (self.m_isWorkerClone && self.m_masterOwner != nullptr && self.m_masterOwner->m_fast)
+                    ? self.m_masterOwner->m_fast->forwardMemo.get()
+                    : nullptr;
+            FwdMemo * localFwd = self.m_fast ? self.m_fast->forwardMemo.get() : nullptr;
+
+            // Partition bipartite flow into independent Union-Find components and memoize each component losslessly.
+            DisjointSet dsu(leftCount + rightCount);
+            std::vector<std::uint8_t> leftActive(leftCount, 0);
+            std::vector<std::uint8_t> rightActive(rightCount, 0);
+            for (const auto & a : arcs)
+            {
+                if (a.left < leftCount && a.right < rightCount)
+                {
+                    leftActive[a.left] = 1;
+                    rightActive[a.right] = 1;
+                    dsu.unite(a.left, leftCount + a.right);
+                }
+            }
+            std::vector<int> rootToComp(leftCount + rightCount, -1);
+            struct FlowCompBuild
+            {
+                std::vector<std::size_t> lefts;
+                std::vector<std::size_t> rights;
+                std::vector<TeamValueDetail::BipartiteFlowArc> compArcs;
+            };
+            std::vector<FlowCompBuild> comps;
+            std::vector<std::size_t> localLeftIdx(leftCount, 0);
+            std::vector<std::size_t> localRightIdx(rightCount, 0);
+            for (std::size_t l = 0; l < leftCount; ++l)
+            {
+                if (leftActive[l] == 0)
+                    continue;
+                const std::size_t r = dsu.find(l);
+                if (rootToComp[r] < 0)
+                {
+                    rootToComp[r] = static_cast<int>(comps.size());
+                    comps.emplace_back();
+                }
+                auto & cb = comps[static_cast<std::size_t>(rootToComp[r])];
+                localLeftIdx[l] = cb.lefts.size();
+                cb.lefts.push_back(l);
+            }
+            for (std::size_t ri = 0; ri < rightCount; ++ri)
+            {
+                if (rightActive[ri] == 0)
+                    continue;
+                const std::size_t r = dsu.find(leftCount + ri);
+                if (rootToComp[r] < 0)
+                    continue;
+                auto & cb = comps[static_cast<std::size_t>(rootToComp[r])];
+                localRightIdx[ri] = cb.rights.size();
+                cb.rights.push_back(ri);
+            }
+            for (const auto & a : arcs)
+            {
+                if (a.left >= leftCount || a.right >= rightCount)
+                    continue;
+                const int cid = rootToComp[dsu.find(a.left)];
+                if (cid < 0)
+                    continue;
+                TeamValueDetail::BipartiteFlowArc rel = a;
+                rel.left = localLeftIdx[a.left];
+                rel.right = localRightIdx[a.right];
+                comps[static_cast<std::size_t>(cid)].compArcs.push_back(rel);
+            }
+            scratch.leftProfit.assign(leftCount, 0);
+            scratch.rightProfit.assign(rightCount, 0);
+            scratch.rightUsedFlow.assign(rightCount, 0);
+            scratch.leftPrimaryRight.assign(leftCount, -1);
+            MilliFunds total = 0;
+            for (auto & cb : comps)
+            {
+                if (cb.compArcs.empty())
+                    continue;
+                const std::size_t cL = cb.lefts.size();
+                const std::size_t cR = cb.rights.size();
+                FwdMemo::FlowCompKey key;
+                key.leftCount = cL;
+                key.rightCount = cR;
+                std::size_t h = hashCombine(cL, cR);
+                for (const auto & a : cb.compArcs)
+                {
+                    h = hashCombine(h, a.left);
+                    h = hashCombine(h, a.right);
+                    h = hashCombine(h, static_cast<std::size_t>(a.cap));
+                    h = hashCombine(h, static_cast<std::size_t>(a.unitProfitFull));
+                    h = hashCombine(h, a.consumesMeleeSlot ? 1U : 0U);
+                    h = hashCombine(h, static_cast<std::size_t>(a.maxMeleeSlots));
+                }
+                key.hash = h;
+                key.arcs = std::move(cb.compArcs);
+                const FwdMemo::FlowCompVal * hit = nullptr;
+                if (masterFwd != nullptr)
+                {
+                    if (const auto it = masterFwd->flowCompCache.find(key); it != masterFwd->flowCompCache.end())
+                        hit = &it->second;
+                }
+                if (hit == nullptr && localFwd != nullptr)
+                {
+                    if (const auto it = localFwd->flowCompCache.find(key); it != localFwd->flowCompCache.end())
+                        hit = &it->second;
+                }
+                if (hit != nullptr)
+                {
+                    total += hit->totalProfit;
+                    for (std::size_t ll = 0; ll < cL; ++ll)
+                    {
+                        const std::size_t gl = cb.lefts[ll];
+                        scratch.leftProfit[gl] = hit->leftProfit[ll];
+                        const int lr = hit->leftPrimaryRight[ll];
+                        scratch.leftPrimaryRight[gl] =
+                            (lr >= 0 && static_cast<std::size_t>(lr) < cR) ? static_cast<int>(cb.rights[static_cast<std::size_t>(lr)]) : -1;
+                    }
+                    for (std::size_t lr = 0; lr < cR; ++lr)
+                    {
+                        const std::size_t gr = cb.rights[lr];
+                        scratch.rightProfit[gr] = hit->rightProfit[lr];
+                        scratch.rightUsedFlow[gr] = hit->rightUsedFlow[lr];
+                    }
+                    continue;
+                }
+                const MilliFunds cProf = solveSingleShotAssignment(cL, cR, key.arcs, subScratch);
+                total += cProf;
+                for (std::size_t ll = 0; ll < cL; ++ll)
+                {
+                    const std::size_t gl = cb.lefts[ll];
+                    scratch.leftProfit[gl] = subScratch.leftProfit[ll];
+                    const int lr = subScratch.leftPrimaryRight[ll];
+                    scratch.leftPrimaryRight[gl] =
+                        (lr >= 0 && static_cast<std::size_t>(lr) < cR) ? static_cast<int>(cb.rights[static_cast<std::size_t>(lr)]) : -1;
+                }
+                for (std::size_t lr = 0; lr < cR; ++lr)
+                {
+                    const std::size_t gr = cb.rights[lr];
+                    scratch.rightProfit[gr] = subScratch.rightProfit[lr];
+                    scratch.rightUsedFlow[gr] = subScratch.rightUsedFlow[lr];
+                }
+                if (localFwd != nullptr)
+                {
+                    if (self.m_isWorkerClone && localFwd->flowCompCache.size() >= FLOW_COMP_CACHE_MAX_ENTRIES)
+                        localFwd->flowCompCache.clear();
+                    FwdMemo::FlowCompVal val{
+                        cProf, subScratch.leftProfit, subScratch.rightProfit,
+                        subScratch.rightUsedFlow, subScratch.leftPrimaryRight};
+                    if (self.m_isWorkerClone)
+                        localFwd->deltaFlowComp.emplace_back(key, val);
+                    localFwd->flowCompCache.try_emplace(std::move(key), std::move(val));
+                }
+            }
             if (memo != nullptr)
             {
                 memo->arcs = std::move(arcs);
@@ -2784,17 +3138,6 @@ namespace Coordinator
             }
             return total;
         }
-
-        struct ArcReachTiming
-        {
-            bool reachable{false};
-            bool usedFromTileT1{false};
-            bool stationary{false};
-            std::int32_t ft{0};
-            int mc{0};
-            std::uint8_t adjMask{0};
-            int meleeSlots{static_cast<int>(ENTRY_DIRECTIONS.size())};
-        };
 
         struct ArcTradeOutcome
         {
@@ -2893,6 +3236,7 @@ namespace Coordinator
                         ft = s.readyTurn + std::max(1, mt);
                 }
             }
+            const bool rawFtAtLeastTwo = (ft >= 2);
             bool usedFromTileT1 = false;
             if (ft < minAllowedTurn)
                 ft = minAllowedTurn;
@@ -2944,6 +3288,7 @@ namespace Coordinator
             out.reachable = true;
             out.usedFromTileT1 = usedFromTileT1;
             out.stationary = usedFromTileT1 || (mc == 0 && !s.mustVacateProp);
+            out.rawFtAtLeastTwo = rawFtAtLeastTwo;
             out.ft = ft;
             out.mc = mc;
             out.adjMask = adjMask;
@@ -3180,7 +3525,12 @@ namespace Coordinator
             std::vector<int> & primaryTargetOut,
             std::vector<double> & t1StrikeDmgOut,
             std::vector<std::int32_t> & defCausalStrikeTurnOut,
-            std::vector<double> & defPostStrikeHpOut)
+            std::vector<double> & defPostStrikeHpOut,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            const F1ReusableTimings * reusableTimings = nullptr,
+            std::span<const FwdUnitEntry> preF1Shooters = {},
+            std::span<const FwdUnitEntry> preF1Defenders = {},
+            bool defOccUnchanged = false)
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
@@ -3199,11 +3549,14 @@ namespace Coordinator
                 leftProfitOut.assign(sCount, 0);
                 return 0;
             }
-            std::vector<ForwardArcCandidate> candidates;
-            std::vector<ForwardArcCandidate> indirectArcs;
+            auto & candidates = fwdScratch.candidates;
+            auto & indirectArcs = fwdScratch.indirectArcs;
+            candidates.clear();
+            indirectArcs.clear();
             candidates.reserve(sCount * dCount);
 
-            std::vector<std::uint8_t> defVisible(dCount, 1);
+            auto & defVisible = fwdScratch.defVisible;
+            defVisible.assign(dCount, 1);
             for (std::size_t di = 0; di < dCount; ++di)
             {
                 const int dKi = defenders[di].ki;
@@ -3216,9 +3569,12 @@ namespace Coordinator
             UnifiedTeamEvaluator::CoverEvalScratch localCoverScratch;
             auto & coverScratch = getCoverScratch(self, localCoverScratch);
             coverScratch.resetForSide(sCount, dCount);
-            std::vector<std::uint8_t> allyMatchedWingman(sCount, 0);
+            auto & allyMatchedWingman = fwdScratch.allyMatchedWingman;
+            allyMatchedWingman.assign(sCount, 0);
             std::vector<PendingPass2FlowArc> pendingArcs;
             pendingArcs.reserve(sCount * dCount);
+            const bool canReuseF1Timing = reusableTimings != nullptr && defOccUnchanged &&
+                preF1Shooters.size() == sCount && preF1Defenders.size() == dCount;
 
             for (std::size_t si = 0; si < sCount; ++si)
             {
@@ -3226,6 +3582,11 @@ namespace Coordinator
                 if (!s.hasWeapons || s.readyTurn >= horizon || s.hp <= 0.0 ||
                     (s.f1ShotsUsed > 0 && s.f1ShotsUsed >= s.maxAmmo))
                     continue;
+                const bool sUnchanged = canReuseF1Timing &&
+                    s.pos == preF1Shooters[si].pos && s.readyTurn == preF1Shooters[si].readyTurn &&
+                    s.mustVacateProp == preF1Shooters[si].mustVacateProp &&
+                    s.move == preF1Shooters[si].move && s.minR == preF1Shooters[si].minR &&
+                    s.maxR == preF1Shooters[si].maxR;
                 for (std::size_t di = 0; di < dCount; ++di)
                 {
                     if (defVisible[di] == 0)
@@ -3236,8 +3597,23 @@ namespace Coordinator
                     const double baseDmg = self.maxWeaponBaseDamage(s.ki, d.ki, s.minR);
                     if (baseDmg <= 0.0)
                         continue;
-                    const ArcReachTiming timing = computeArcReachTiming(
-                        self, horizon, minAllowedTurn, s, d, defOccGen, defOccGrid, defKiGrid, false);
+                    ArcReachTiming timing;
+                    const ArcReachTiming * reusedTiming = nullptr;
+                    if (sUnchanged && d.pos == preF1Defenders[di].pos &&
+                        d.readyTurn == preF1Defenders[di].readyTurn &&
+                        d.fleeingE0 == preF1Defenders[di].fleeingE0)
+                    {
+                        reusedTiming = reusableTimings->lookup(si, di);
+                    }
+                    if (reusedTiming != nullptr)
+                    {
+                        timing = *reusedTiming;
+                    }
+                    else
+                    {
+                        timing = computeArcReachTiming(
+                            self, horizon, minAllowedTurn, s, d, defOccGen, defOccGrid, defKiGrid, false);
+                    }
                     if (!timing.reachable)
                         continue;
                     const ArcTradeOutcome trade = computeArcTrade(
@@ -3251,7 +3627,7 @@ namespace Coordinator
             }
             PullbackEscCache pullbackEscCache;
             pullbackEscCache.init(self, dCount);
-            std::vector<std::size_t> arcContribs;
+            auto & arcContribs = fwdScratch.arcContribs;
             // Evaluate pullback cover with zero premature claims so deterred or unpicked arcs never drain cover defenders.
             for (auto & pa : pendingArcs)
             {
@@ -3281,20 +3657,25 @@ namespace Coordinator
                 return 0;
             }
 
-            std::vector<TeamValueDetail::BipartiteFlowArc> flowArcs;
+            auto & flowArcs = fwdScratch.flowArcs;
+            flowArcs.clear();
             std::size_t totalLeft = sCount;
-            std::vector<std::size_t> extraOwner;
+            auto & extraOwner = fwdScratch.extraOwner;
+            extraOwner.clear();
             buildPass2FlowArcs(
                 self, horizon, shooters, defenders, defOccGen, defOccGrid,
                 candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
 
             TeamValueDetail::BipartiteFlowScratch localScratch;
             auto & scratch = memo != nullptr ? memo->scratch : localScratch;
-            MilliFunds flowTotal = solveSideFlow(totalLeft, dCount, std::move(flowArcs), scratch, memo);
+            MilliFunds flowTotal = solveSideFlow(
+                self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
 
             // Reserve cover defenders strictly on committed pullback strikes and re-evaluate non-claiming shooters once.
-            std::vector<std::uint8_t> committedCoverClaimed(dCount, 0);
-            std::vector<std::uint8_t> shooterClaimedCover(sCount, 0);
+            auto & committedCoverClaimed = fwdScratch.committedCoverClaimed;
+            committedCoverClaimed.assign(dCount, 0);
+            auto & shooterClaimedCover = fwdScratch.shooterClaimedCover;
+            shooterClaimedCover.assign(sCount, 0);
             bool anyCommittedCover = false;
             for (const auto & pa : pendingArcs)
             {
@@ -3353,7 +3734,8 @@ namespace Coordinator
                     buildPass2FlowArcs(
                         self, horizon, shooters, defenders, defOccGen, defOccGrid,
                         candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
-                    flowTotal = solveSideFlow(totalLeft, dCount, std::move(flowArcs), scratch, memo);
+                    flowTotal = solveSideFlow(
+                        self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
                 }
             }
             rightProfitOut = scratch.rightProfit;
@@ -3365,7 +3747,8 @@ namespace Coordinator
                 if (ownerSi < sCount && sCount + k < scratch.leftProfit.size())
                     checkedAdd(leftProfitOut[ownerSi], scratch.leftProfit[sCount + k]);
             }
-            std::vector<double> chosenShotHit(sCount, 0.0);
+            auto & chosenShotHit = fwdScratch.chosenShotHit;
+            chosenShotHit.assign(sCount, 0.0);
             for (std::size_t si = 0; si < sCount; ++si)
             {
                 if (si < scratch.leftPrimaryRight.size() && scratch.leftPrimaryRight[si] >= 0)
@@ -3694,11 +4077,18 @@ namespace Coordinator
             std::vector<FwdUnitEntry> & opps,
             std::uint32_t occOurGen, const std::vector<std::uint32_t> & occOurGenGrid,
             std::uint32_t occOppGen, std::vector<std::uint32_t> & occOppGenGrid,
-            std::vector<int> & occOppKiGrid)
+            std::vector<int> & occOppKiGrid,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
         {
-            std::vector<TilePoint> escapeTiles;
-            std::vector<const FwdUnitEntry *> damagingOurs;
-            std::vector<std::pair<const FwdUnitEntry *, int>> f1Reachers;
+            using FwdMemo = UnifiedTeamEvaluator::ForwardCombatMemoState;
+            const FwdMemo * masterFwd =
+                (self.m_isWorkerClone && self.m_masterOwner != nullptr && self.m_masterOwner->m_fast)
+                    ? self.m_masterOwner->m_fast->forwardMemo.get()
+                    : nullptr;
+            FwdMemo * localFwd = self.m_fast ? self.m_fast->forwardMemo.get() : nullptr;
+            auto & escapeTiles = fwdScratch.fleeEscapeTiles;
+            auto & damagingOurs = fwdScratch.fleeDamagingOurs;
+            auto & f1Reachers = fwdScratch.fleeF1Reachers;
             for (auto & le : opps)
             {
                 if (le.firedInE0 || le.usedInF1Ret || le.move <= 0 || le.grid < 0)
@@ -3708,6 +4098,97 @@ namespace Coordinator
                 if (le.ki >= 0 && static_cast<std::size_t>(le.ki) < self.m_knowledge.units().size() &&
                     self.m_knowledge.units()[static_cast<std::size_t>(le.ki)].capturePoints > 0)
                     continue;
+                const auto & leGrid = self.m_local.grids[static_cast<std::size_t>(le.grid)];
+                bool canMemoFlee = (masterFwd != nullptr || localFwd != nullptr) && !leGrid.hasZeroCost();
+                FwdMemo::E0FleeKey fleeKey;
+                if (canMemoFlee)
+                {
+                    fleeKey.horizon = horizon;
+                    fleeKey.enemy = FwdMemo::makeUnitKey(le);
+                    fleeKey.enemyExtraFlags = static_cast<std::uint8_t>(
+                        static_cast<unsigned>(le.firedInE0) | (static_cast<unsigned>(le.usedInF1Ret) << 1U));
+                    std::size_t fh = hashCombine(static_cast<std::size_t>(horizon), static_cast<std::size_t>(fleeKey.enemyExtraFlags));
+                    fh = FwdMemo::hashUnitKey(fh, fleeKey.enemy);
+                    int maxDamagingOurMove = 0;
+                    for (const auto & u : ours)
+                    {
+                        if (!u.hasWeapons)
+                            continue;
+                        if (self.maxWeaponBaseDamage(u.ki, le.ki, u.minR) > 0.0 ||
+                            manhattanDistance(u.pos, le.pos) <= u.move + u.maxR)
+                        {
+                            if (u.grid >= 0 && static_cast<std::size_t>(u.grid) < self.m_local.grids.size() &&
+                                self.m_local.grids[static_cast<std::size_t>(u.grid)].hasZeroCost())
+                            {
+                                canMemoFlee = false;
+                                break;
+                            }
+                            maxDamagingOurMove = std::max(maxDamagingOurMove, u.move);
+                            fleeKey.damagingOurs.push_back(FwdMemo::makeUnitKey(u));
+                            fh = FwdMemo::hashUnitKey(fh, fleeKey.damagingOurs.back());
+                        }
+                    }
+                    if (canMemoFlee)
+                    {
+                        const int ourBoxR = le.move + 1;
+                        const int oppBoxR = std::max(le.move, maxDamagingOurMove) + 1;
+                        const auto packOcc = [](TilePoint p, std::uint64_t sideBit) noexcept {
+                            constexpr unsigned COORD_SHIFT = 16U;
+                            constexpr std::uint64_t COORD_MASK = 0xFFFFULL;
+                            return (sideBit << (COORD_SHIFT * 2U)) |
+                                ((static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.y)) & COORD_MASK) << COORD_SHIFT) |
+                                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.x)) & COORD_MASK);
+                        };
+                        for (const auto & u : ours)
+                        {
+                            if (manhattanDistance(u.pos, le.pos) <= ourBoxR)
+                                fleeKey.occBox.push_back(packOcc(u.pos, 0ULL));
+                        }
+                        for (const auto & o : opps)
+                        {
+                            if (o.ki != le.ki && manhattanDistance(o.pos, le.pos) <= oppBoxR)
+                                fleeKey.occBox.push_back(packOcc(o.pos, 1ULL));
+                        }
+                        std::sort(fleeKey.occBox.begin(), fleeKey.occBox.end());
+                        for (const std::uint64_t v : fleeKey.occBox)
+                            fh = hashCombine(fh, static_cast<std::size_t>(v));
+                        fleeKey.hash = fh;
+                        const FwdMemo::E0FleeVal * hit = nullptr;
+                        if (masterFwd != nullptr)
+                        {
+                            if (const auto it = masterFwd->e0FleeCache.find(fleeKey); it != masterFwd->e0FleeCache.end())
+                                hit = &it->second;
+                        }
+                        if (hit == nullptr && localFwd != nullptr)
+                        {
+                            if (const auto it = localFwd->e0FleeCache.find(fleeKey); it != localFwd->e0FleeCache.end())
+                                hit = &it->second;
+                        }
+                        if (hit != nullptr)
+                        {
+                            if (hit->bestQ != le.pos)
+                            {
+                                if (le.pos.x >= 0 && le.pos.x < self.m_local.width && le.pos.y >= 0 && le.pos.y < self.m_local.height)
+                                {
+                                    const std::size_t oldIdx = static_cast<std::size_t>(le.pos.y) * static_cast<std::size_t>(self.m_local.width) +
+                                        static_cast<std::size_t>(le.pos.x);
+                                    if (occOppKiGrid[oldIdx] == le.ki)
+                                        occOppGenGrid[oldIdx] = 0;
+                                }
+                                le.pos = hit->bestQ;
+                                le.fleeingE0 = hit->fleeingE0;
+                                if (hit->bestQ.x >= 0 && hit->bestQ.x < self.m_local.width && hit->bestQ.y >= 0 && hit->bestQ.y < self.m_local.height)
+                                {
+                                    const std::size_t newIdx = static_cast<std::size_t>(hit->bestQ.y) * static_cast<std::size_t>(self.m_local.width) +
+                                        static_cast<std::size_t>(hit->bestQ.x);
+                                    occOppGenGrid[newIdx] = occOppGen;
+                                    occOppKiGrid[newIdx] = le.ki;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 const TerrainDefenseRule initEDef = fastDefenseAt(self, le.ki, le.pos);
                 const FwdUnitEntry * threateningU = nullptr;
                 f1Reachers.clear();
@@ -3733,35 +4214,48 @@ namespace Coordinator
                 {
                     threateningU = f1Reachers.front().first;
                 }
-                if (threateningU == nullptr)
-                    continue;
-                collectDialReachableUnoccupied(
-                    self, self.m_local.grids[static_cast<std::size_t>(le.grid)],
-                    le.pos, le.move, le.ignoresCollision,
-                    occOurGen, occOurGenGrid, occOppGen, occOppGenGrid,
-                    self.gridMaxFiniteCost(le.grid), escapeTiles);
-                if (escapeTiles.empty())
-                    continue;
-                damagingOurs.clear();
-                damagingOurs.push_back(threateningU);
-                for (const auto & u : ours)
-                {
-                    if (&u != threateningU && u.hasWeapons && self.maxWeaponBaseDamage(u.ki, le.ki, u.minR) > 0.0)
-                        damagingOurs.push_back(&u);
-                }
                 TilePoint bestQ = le.pos;
-                bool dummyPruned = false;
-                const E0EscapeKey minKey{0, 0, std::numeric_limits<MilliFunds>::min(), std::numeric_limits<int>::min(), 0};
-                E0EscapeKey bestSc = e0FleeScoreTile(self, horizon, le, damagingOurs, le.pos, minKey, dummyPruned);
-                for (const TilePoint q : escapeTiles)
+                bool bestFleeing = false;
+                if (threateningU != nullptr)
                 {
-                    bool pruned = false;
-                    const E0EscapeKey sc = e0FleeScoreTile(self, horizon, le, damagingOurs, q, bestSc, pruned);
-                    if (!pruned && sc > bestSc)
+                    collectDialReachableUnoccupied(
+                        self, leGrid,
+                        le.pos, le.move, le.ignoresCollision,
+                        occOurGen, occOurGenGrid, occOppGen, occOppGenGrid,
+                        self.gridMaxFiniteCost(le.grid), escapeTiles);
+                    if (!escapeTiles.empty())
                     {
-                        bestSc = sc;
-                        bestQ = q;
+                        damagingOurs.clear();
+                        damagingOurs.push_back(threateningU);
+                        for (const auto & u : ours)
+                        {
+                            if (&u != threateningU && u.hasWeapons && self.maxWeaponBaseDamage(u.ki, le.ki, u.minR) > 0.0)
+                                damagingOurs.push_back(&u);
+                        }
+                        bool dummyPruned = false;
+                        const E0EscapeKey minKey{0, 0, std::numeric_limits<MilliFunds>::min(), std::numeric_limits<int>::min(), 0};
+                        E0EscapeKey bestSc = e0FleeScoreTile(self, horizon, le, damagingOurs, le.pos, minKey, dummyPruned);
+                        for (const TilePoint q : escapeTiles)
+                        {
+                            bool pruned = false;
+                            const E0EscapeKey sc = e0FleeScoreTile(self, horizon, le, damagingOurs, q, bestSc, pruned);
+                            if (!pruned && sc > bestSc)
+                            {
+                                bestSc = sc;
+                                bestQ = q;
+                            }
+                        }
+                        bestFleeing = (bestQ != le.pos) && (std::get<0>(bestSc) != 0);
                     }
+                }
+                if (canMemoFlee && localFwd != nullptr)
+                {
+                    if (self.m_isWorkerClone && localFwd->e0FleeCache.size() >= E0_FLEE_CACHE_MAX_ENTRIES)
+                        localFwd->e0FleeCache.clear();
+                    const FwdMemo::E0FleeVal fVal{bestQ, bestFleeing};
+                    if (self.m_isWorkerClone)
+                        localFwd->deltaE0Flee.emplace_back(fleeKey, fVal);
+                    localFwd->e0FleeCache.try_emplace(std::move(fleeKey), fVal);
                 }
                 if (bestQ != le.pos)
                 {
@@ -3773,7 +4267,7 @@ namespace Coordinator
                             occOppGenGrid[oldIdx] = 0;
                     }
                     le.pos = bestQ;
-                    le.fleeingE0 = (std::get<0>(bestSc) != 0);
+                    le.fleeingE0 = bestFleeing;
                     if (bestQ.x >= 0 && bestQ.x < self.m_local.width && bestQ.y >= 0 && bestQ.y < self.m_local.height)
                     {
                         const std::size_t newIdx = static_cast<std::size_t>(bestQ.y) * static_cast<std::size_t>(self.m_local.width) +
@@ -4627,10 +5121,13 @@ namespace Coordinator
             const std::vector<int> & defKiGrid,
             std::vector<F1ArcCandidate> & f1ArcsOut,
             std::vector<MilliFunds> & laterFloorByShooterOut,
-            std::vector<std::int32_t> & bestTurnOut)
+            std::vector<std::int32_t> & bestTurnOut,
+            F1ReusableTimings * reusableTimingsOut = nullptr)
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
+            if (reusableTimingsOut != nullptr)
+                reusableTimingsOut->reset(sCount, dCount);
             std::vector<std::uint8_t> defVisible(dCount, 1);
             for (std::size_t di = 0; di < dCount; ++di)
             {
@@ -4716,6 +5213,8 @@ namespace Coordinator
                         self, horizon, 0, s, d, defOccGen, defOccGrid, defKiGrid, true);
                     if (!timing.reachable)
                         continue;
+                    if (timing.rawFtAtLeastTwo && timing.ft >= 2 && reusableTimingsOut != nullptr)
+                        reusableTimingsOut->store(si, di, timing);
                     if (timing.ft > 1 && s.f1ShotsUsed + 1 < s.maxAmmo)
                         continue;
                     if (timing.ft >= 2)
@@ -5179,7 +5678,8 @@ namespace Coordinator
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
             const std::vector<int> & defKiGrid,
-            std::vector<std::int32_t> & bestTurnOut)
+            std::vector<std::int32_t> & bestTurnOut,
+            F1ReusableTimings * reusableTimingsOut = nullptr)
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
@@ -5196,13 +5696,17 @@ namespace Coordinator
                 result.shooterPostHp[si] = shooters[si].hp;
             bestTurnOut.assign(dCount, horizon);
             if (sCount == 0 || dCount == 0 || horizon <= 1)
+            {
+                if (reusableTimingsOut != nullptr)
+                    reusableTimingsOut->reset(0, 0);
                 return result;
+            }
 
             std::vector<F1ArcCandidate> f1Arcs;
             std::vector<MilliFunds> laterFloorByShooter;
             buildF1ArcsAndFloors(
                 self, horizon, shooters, defenders, defOccGen, defOccGrid, defKiGrid,
-                f1Arcs, laterFloorByShooter, bestTurnOut);
+                f1Arcs, laterFloorByShooter, bestTurnOut, reusableTimingsOut);
             if (f1Arcs.empty())
                 return result;
 
@@ -5421,28 +5925,45 @@ namespace Coordinator
         ForwardCombatHelper::markStealthF0Visibility(*this, ours, opps);
         ForwardCombatHelper::markStealthF0Visibility(*this, opps, ours);
 
+        FastCache::ForwardCombatScratch localFwdScratch;
+        auto & fwdScratch = ForwardCombatHelper::getFwdScratch(*this, localFwdScratch);
         if (!forEnemy && !eval.actors.empty())
         {
             ForwardCombatHelper::applyEnemyE0Flee(
-                *this, horizon, ours, opps, occOurGen, occOurGenGrid, occOppGen, occOppGenGrid, occOppKiGrid);
+                *this, horizon, ours, opps, occOurGen, occOurGenGrid, occOppGen, occOppGenGrid, occOppKiGrid, fwdScratch);
         }
 
         // Simultaneous integral F1 (ft == 1) across independent Union-Find battle groups.
-        std::vector<std::int32_t> bestOurF1TurnOnOpp;
-        std::vector<std::int32_t> bestOppF1TurnOnOur;
+        auto & bestOurF1TurnOnOpp = fwdScratch.bestOurF1TurnOnOpp;
+        auto & bestOppF1TurnOnOur = fwdScratch.bestOppF1TurnOnOur;
         const auto ourF1 = ForwardCombatHelper::solveSideF1(
-            *this, horizon, ours, opps, occOppGen, occOppGenGrid, occOppKiGrid, bestOurF1TurnOnOpp);
+            *this, horizon, ours, opps, occOppGen, occOppGenGrid, occOppKiGrid, bestOurF1TurnOnOpp, &fwdScratch.ourF1Timings);
         const auto oppF1 = ForwardCombatHelper::solveSideF1(
-            *this, horizon, opps, ours, occOurGen, occOurGenGrid, occOurKiGrid, bestOppF1TurnOnOur);
+            *this, horizon, opps, ours, occOurGen, occOurGenGrid, occOurKiGrid, bestOppF1TurnOnOur, &fwdScratch.oppF1Timings);
 
-        std::vector<FwdUnitEntry> oursPostF1 = ours;
-        std::vector<FwdUnitEntry> oppsPostF1 = opps;
+        auto & oursPostF1 = fwdScratch.oursPostF1;
+        auto & oppsPostF1 = fwdScratch.oppsPostF1;
+        oursPostF1 = ours;
+        oppsPostF1 = opps;
         const std::uint32_t occOurF1Gen = forEnemy ? nextOccEnemyGen() : nextOccFriendlyGen();
         const std::uint32_t occOppF1Gen = forEnemy ? nextOccFriendlyGen() : nextOccEnemyGen();
         ForwardCombatHelper::applyF1SideOutcomeToEntries(
             *this, ourF1, oppF1, oursPostF1, occOurF1Gen, occOurGenGrid, occOurKiGrid);
         ForwardCombatHelper::applyF1SideOutcomeToEntries(
             *this, oppF1, ourF1, oppsPostF1, occOppF1Gen, occOppGenGrid, occOppKiGrid);
+
+        bool oursOccUnchanged = oursPostF1.size() == ours.size();
+        for (std::size_t i = 0; oursOccUnchanged && i < ours.size(); ++i)
+        {
+            if (oursPostF1[i].pos != ours[i].pos || (oursPostF1[i].hp > 0.0) != (ours[i].hp > 0.0))
+                oursOccUnchanged = false;
+        }
+        bool oppsOccUnchanged = oppsPostF1.size() == opps.size();
+        for (std::size_t i = 0; oppsOccUnchanged && i < opps.size(); ++i)
+        {
+            if (oppsPostF1[i].pos != opps[i].pos || (oppsPostF1[i].hp > 0.0) != (opps[i].hp > 0.0))
+                oppsOccUnchanged = false;
+        }
 
         if (activeF1Out != nullptr)
         {
@@ -5481,35 +6002,37 @@ namespace Coordinator
         }
 
         // Pass-2 (ft >= 2) stays simultaneous without speculative multi-turn preemption cliffs; Turn-1 F1 already updates PostF1 HP.
-        std::vector<MilliFunds> ourRightProfit;
-        std::vector<std::int64_t> ourRightUsed;
-        std::vector<MilliFunds> ourLeftProfit;
-        std::vector<std::int32_t> bestOurTurnOnOpp;
-        std::vector<std::int32_t> ourPrimaryTurn;
-        std::vector<int> ourPrimaryTarget;
-        std::vector<double> t1HitOnOpp;
-        std::vector<std::int32_t> oppCausalTurn;
-        std::vector<double> oppCausalPostHp;
+        auto & ourRightProfit = fwdScratch.ourRightProfit;
+        auto & ourRightUsed = fwdScratch.ourRightUsed;
+        auto & ourLeftProfit = fwdScratch.ourLeftProfit;
+        auto & bestOurTurnOnOpp = fwdScratch.bestOurTurnOnOpp;
+        auto & ourPrimaryTurn = fwdScratch.ourPrimaryTurn;
+        auto & ourPrimaryTarget = fwdScratch.ourPrimaryTarget;
+        auto & t1HitOnOpp = fwdScratch.t1HitOnOpp;
+        auto & oppCausalTurn = fwdScratch.oppCausalTurn;
+        auto & oppCausalPostHp = fwdScratch.oppCausalPostHp;
         const MilliFunds dOurs2 = ForwardCombatHelper::buildSideFlow(
             *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2, oursPostF1, oppsPostF1,
             occOppF1Gen, occOppGenGrid, occOppKiGrid,
             ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
-            t1HitOnOpp, oppCausalTurn, oppCausalPostHp);
+            t1HitOnOpp, oppCausalTurn, oppCausalPostHp,
+            fwdScratch, &fwdScratch.ourF1Timings, ours, opps, oppsOccUnchanged);
 
-        std::vector<MilliFunds> oppRightProfit;
-        std::vector<std::int64_t> oppRightUsed;
-        std::vector<MilliFunds> oppLeftProfit;
-        std::vector<std::int32_t> bestOppTurnOnOur;
-        std::vector<std::int32_t> oppPrimaryTurn;
-        std::vector<int> oppPrimaryTarget;
-        std::vector<double> t1HitOnOur;
-        std::vector<std::int32_t> ourCausalTurn;
-        std::vector<double> ourCausalPostHp;
+        auto & oppRightProfit = fwdScratch.oppRightProfit;
+        auto & oppRightUsed = fwdScratch.oppRightUsed;
+        auto & oppLeftProfit = fwdScratch.oppLeftProfit;
+        auto & bestOppTurnOnOur = fwdScratch.bestOppTurnOnOur;
+        auto & oppPrimaryTurn = fwdScratch.oppPrimaryTurn;
+        auto & oppPrimaryTarget = fwdScratch.oppPrimaryTarget;
+        auto & t1HitOnOur = fwdScratch.t1HitOnOur;
+        auto & ourCausalTurn = fwdScratch.ourCausalTurn;
+        auto & ourCausalPostHp = fwdScratch.ourCausalPostHp;
         const MilliFunds dOpps2 = ForwardCombatHelper::buildSideFlow(
             *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2, oppsPostF1, oursPostF1,
             occOurF1Gen, occOurGenGrid, occOurKiGrid,
             oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
-            t1HitOnOur, ourCausalTurn, ourCausalPostHp);
+            t1HitOnOur, ourCausalTurn, ourCausalPostHp,
+            fwdScratch, &fwdScratch.oppF1Timings, opps, ours, oursOccUnchanged);
 
         const std::vector<std::int32_t> & finalOppCausalTurn = oppCausalTurn;
         const std::vector<double> & finalOppCausalPostHp = oppCausalPostHp;
@@ -5948,6 +6471,7 @@ namespace Coordinator
         if (m_disableF1Pruning != disable)
         {
             m_disableF1Pruning = disable;
+            ++m_primaryEpoch;
             ++m_committedStateEpoch;
         }
     }

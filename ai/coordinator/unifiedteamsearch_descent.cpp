@@ -1558,9 +1558,15 @@ namespace Coordinator
                 UnifiedTeamScore batchFloor;
                 const UnifiedTeamScore * batchFloorPtr = nullptr;
                 std::int64_t batchStartWork = 0;
-                std::uint64_t batchEpoch = evaluator.committedStateEpoch();
-                const std::uint64_t prefilterEpoch = batchEpoch;
+                std::uint64_t batchPrimaryEpoch = evaluator.primaryStateEpoch();
+                std::uint64_t batchTieBreakEpoch = evaluator.tieBreakStateEpoch();
+                const std::uint64_t prefilterPrimaryEpoch = batchPrimaryEpoch;
+                const std::uint64_t prefilterTieBreakEpoch = batchTieBreakEpoch;
+                const bool hasPrefilterPrimary = out.bestScore.valid;
+                const auto prefilterPrimaryKey = hasPrefilterPrimary
+                    ? out.bestScore.primaryRankingKey() : UnifiedTeamScore::PrimaryRankingKey{};
                 bool skippedByLosingCache = false;
+                bool skippedTieBreakDependent = false;
                 bool ranParallel = false;
                 std::size_t curChunkStart = 0;
                 std::size_t curChunkEnd = 0;
@@ -1572,11 +1578,13 @@ namespace Coordinator
                     {
                         const int candOpt = candidates[ci];
                         trialBuf[static_cast<std::size_t>(slot)] = candOpt;
+                        bool tbDep = false;
                         // Fire candidates may still win via reversed fire orders or partner-drop retries.
                         if (member.candidates[static_cast<std::size_t>(candOpt)].targetUnitId == NO_UNIT &&
-                            isKnownLosingTeam(trialBuf))
+                            isKnownLosingTeam(trialBuf, &tbDep))
                         {
                             skippedByLosingCache = true;
+                            skippedTieBreakDependent = skippedTieBreakDependent || tbDep;
                             continue;
                         }
                         if (allowedByPrior(trialBuf))
@@ -1593,6 +1601,15 @@ namespace Coordinator
                         curChunkEnd = 0;
                     }
                 }
+                const auto descentPrefilterInvalidated = [&]() {
+                    if (!skippedByLosingCache)
+                        return false;
+                    if (evaluator.primaryStateEpoch() != prefilterPrimaryEpoch)
+                        return true;
+                    return skippedTieBreakDependent && evaluator.tieBreakStateEpoch() != prefilterTieBreakEpoch &&
+                        (!hasPrefilterPrimary || !out.bestScore.valid ||
+                         out.bestScore.primaryRankingKey() == prefilterPrimaryKey);
+                };
                 bool baseMutatedByDrop = false;
                 bool brokeCandidateLoop = false;
                 for (std::size_t ci = 0; ci < candidates.size(); ++ci)
@@ -1616,7 +1633,8 @@ namespace Coordinator
                     UnifiedTeamScore score;
                     bool usedWorker = false;
                     int winnerBatchIdx = -1;
-                    std::uint64_t itemEpoch = evaluator.committedStateEpoch();
+                    std::uint64_t itemPrimaryEpoch = evaluator.primaryStateEpoch();
+                    std::uint64_t itemTieBreakEpoch = evaluator.tieBreakStateEpoch();
                     if (ranParallel && !baseMutatedByDrop)
                     {
                         const int bIdx = candBatchIdx[ci];
@@ -1636,7 +1654,8 @@ namespace Coordinator
                                 batchFloor = out.bestScore;
                                 batchFloorPtr = batchFloor.valid ? &batchFloor : nullptr;
                                 batchStartWork = work;
-                                batchEpoch = evaluator.committedStateEpoch();
+                                batchPrimaryEpoch = evaluator.primaryStateEpoch();
+                                batchTieBreakEpoch = evaluator.tieBreakStateEpoch();
                                 evaluateBatchOnPool(chunkLen, batchFloorPtr, batchStartWork,
                                                     [&](std::vector<int> & wTrial, std::size_t chunkOffset) {
                                                         wTrial.assign(out.bestTeam.begin(), out.bestTeam.end());
@@ -1652,12 +1671,14 @@ namespace Coordinator
                         if (ranParallel)
                         {
                             winnerBatchIdx = static_cast<int>(bIdxSz - curChunkStart);
-                            itemEpoch = evaluator.committedStateEpoch();
-                            if (itemEpoch == batchEpoch)
+                            itemPrimaryEpoch = evaluator.primaryStateEpoch();
+                            itemTieBreakEpoch = evaluator.tieBreakStateEpoch();
+                            if (itemPrimaryEpoch == batchPrimaryEpoch)
                             {
                                 score = resolveBatchItem(
                                     batchResults[static_cast<std::size_t>(winnerBatchIdx)], trialBuf,
-                                    &out.bestScore, batchFloorPtr, batchStartWork, econEval, &usedWorker);
+                                    &out.bestScore, batchFloorPtr, batchStartWork, econEval, &usedWorker,
+                                    itemTieBreakEpoch != batchTieBreakEpoch);
                             }
                             else
                             {
@@ -1666,7 +1687,8 @@ namespace Coordinator
                         }
                         else
                         {
-                            itemEpoch = evaluator.committedStateEpoch();
+                            itemPrimaryEpoch = evaluator.primaryStateEpoch();
+                            itemTieBreakEpoch = evaluator.tieBreakStateEpoch();
                             score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
                         }
                     }
@@ -1681,7 +1703,8 @@ namespace Coordinator
                         {
                             continue;
                         }
-                        itemEpoch = evaluator.committedStateEpoch();
+                        itemPrimaryEpoch = evaluator.primaryStateEpoch();
+                        itemTieBreakEpoch = evaluator.tieBreakStateEpoch();
                         score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
                     }
                     if (score.strictlyBetterThan(out.bestScore))
@@ -1696,7 +1719,7 @@ namespace Coordinator
                             evaluator.commitLastEvalTransportTargets();
                         }
                         syncLosingTeamsCache();
-                        if (skippedByLosingCache && evaluator.committedStateEpoch() != prefilterEpoch)
+                        if (descentPrefilterInvalidated())
                         {
                             ranParallel = false;
                         }
@@ -1706,7 +1729,11 @@ namespace Coordinator
                         setBestEconEval(std::move(econEval));
                         continue;
                     }
-                    recordLosingTeam(trialBuf, usedWorker ? batchEpoch : itemEpoch);
+                    recordLosingTeam(
+                        trialBuf,
+                        usedWorker ? batchPrimaryEpoch : itemPrimaryEpoch,
+                        usedWorker ? batchTieBreakEpoch : itemTieBreakEpoch,
+                        score, out.bestScore);
                     const auto & triedCand = member.candidates[static_cast<std::size_t>(opt)];
                     if (score.valid && triedCand.targetUnitId != NO_UNIT && work >= replayTariff)
                     {
@@ -1728,7 +1755,7 @@ namespace Coordinator
                             {
                                 evaluator.commitLastEvalTransportTargets();
                                 syncLosingTeamsCache();
-                                if (skippedByLosingCache && evaluator.committedStateEpoch() != prefilterEpoch)
+                                if (descentPrefilterInvalidated())
                                 {
                                     ranParallel = false;
                                 }
