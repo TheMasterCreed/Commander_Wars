@@ -5196,16 +5196,12 @@ namespace Coordinator
             else
             {
                 const auto & site = m_input.sites[static_cast<std::size_t>(siteIdx)];
-                std::int32_t ownSiteCount = 0;
-                for (const auto & s : m_input.sites)
-                    if (s.owner == OwnerSign::Ours) ++ownSiteCount;
-                const MilliFunds incomeHold = ownSiteCount > 0 ? m_input.nextTurnIncome / ownSiteCount : 0;
                 const MilliFunds strategicHold = m_input.horizonTurns > 1
                     ? std::max<MilliFunds>(
                           0, ownStrategicCaptureLoss(site.tile, 0, m_input.horizonTurns) -
                               ownStrategicCaptureLoss(site.tile, 1, m_input.horizonTurns))
                     : 0;
-                oneTurnSiteHoldValue = std::max(incomeHold, strategicHold);
+                oneTurnSiteHoldValue = site.overrunHoldValue > 0 ? site.overrunHoldValue : strategicHold;
             }
             out.absorbedE0StrikerMask = e0.absorbedKillerMask;
             out.survivingCapital = unitCost - e0.ourSpawnLoss;
@@ -5409,7 +5405,6 @@ namespace Coordinator
                 if (maxGroundBefore <= totalFrontDirectSlots && maxGroundAfter <= totalFrontDirectSlots)
                     d.directChokeChanged = false;
             }
-            d.aaChanged = (after.antiAirCapital != before.antiAirCapital);
             d.navalChanged = !(after.naval == before.naval);
             d.combatTransportSlotsChanged = (after.combatTransportSlots != before.combatTransportSlots ||
                                              after.boughtCombatTransportSlots != before.boughtCombatTransportSlots ||
@@ -5495,9 +5490,6 @@ namespace Coordinator
                         if (c.frac > 0.0 && c.enemyIdx < m_input.enemies.size() && c.enemyIdx < after.coverage.size() &&
                             after.coverage[c.enemyIdx] >= 1.0)
                         {
-                            const auto & enemy = m_input.enemies[c.enemyIdx];
-                            d.liveAirCoverageChanged |= !enemy.isProjected && enemy.hp > 0.0 &&
-                                ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen);
                             if (m_fast && m_fast->neutralContestEnemyMask.test(c.enemyIdx))
                                 d.neutralContestCoverageChanged = true;
                         }
@@ -5531,9 +5523,6 @@ namespace Coordinator
                 d.covOrStopChangedMask.set(ei);
             if (covDiff && ei < m_input.enemies.size() && (before.coverage[ei] < 1.0) != (after.coverage[ei] < 1.0))
             {
-                const auto & enemy = m_input.enemies[ei];
-                d.liveAirCoverageChanged |= !enemy.isProjected && enemy.hp > 0.0 &&
-                    ProdInternal::isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen);
                 if (m_fast && m_fast->neutralContestEnemyMask.test(ei))
                     d.neutralContestCoverageChanged = true;
             }
@@ -5638,7 +5627,7 @@ namespace Coordinator
                  !snap.waitingTransportCombatBySiteTmpl[stKey].empty()) ||
                 (stKey < snap.boughtTransportCombatBySiteTmpl.size() &&
                  !snap.boughtTransportCombatBySiteTmpl[stKey].empty());
-            if (dirty.liveAirCoverageChanged || stKey >= sc.siteTmplCombatMeta.size() || sc.siteTmplPrecomputed[stKey] == 0 ||
+            if (stKey >= sc.siteTmplCombatMeta.size() || sc.siteTmplPrecomputed[stKey] == 0 ||
                 stKey >= snap.dynSiteTmplCombat.size() || !snap.dynSiteTmplCombat[stKey].ready ||
                 (hasBoardLegs && (dirty.combatTransportSlotsChanged ||
                  (combatBoardMask.any() && (dirty.claimsChanged || dirty.covOrStopChangedMask.any())))))
@@ -5647,7 +5636,6 @@ namespace Coordinator
             }
             else
             {
-                const auto & meta = sc.siteTmplCombatMeta[stKey];
                 const auto & dyn = snap.dynSiteTmplCombat[stKey];
                 const std::size_t turnBkt = static_cast<std::size_t>(
                     std::clamp<std::int32_t>(spawnTurn, 0, static_cast<std::int32_t>(PROD_WAVE_BUCKETS - 1)));
@@ -5655,13 +5643,6 @@ namespace Coordinator
                 const bool isIndirect = !tmpl.canMoveAndFire && tmpl.maxRange > 1;
                 const bool isGroundDirect = tmpl.canMoveAndFire && tmpl.minRange == 1 && !isNaval &&
                     ProdInternal::isGroundDomainUnit(tmpl.unitType, tmpl.bypassesGroundDefense);
-                const bool aaHit = dirty.aaChanged && m_input.enemyAirCapital > 0 &&
-                    !ProdInternal::isAirUnitType(tmpl.unitType, tmpl.bypassesGroundDefense) &&
-                    (meta.hasAirAaFactoryCounter || (hasBoardLegs && combatBoardMask.any()));
-                const bool antiSubHit = dirty.navalChanged && meta.hasSubAntiSubFactoryCounter &&
-                    m_input.enemySubCapital > 0;
-                const bool groundAntiFlakHit = dirty.directCapChanged && meta.hasGroundAntiFlakFactoryCounter &&
-                    ProdInternal::isAirUnitType(tmpl.unitType, tmpl.bypassesGroundDefense);
                 const bool guardUnlockClaimsDirty = (dirty.claimsChanged && !snap.guardedFerryEnemyList.empty() &&
                     (isIndirect ? dyn.activeCovMaskUnion[turnBkt] : dyn.activeCovMask[turnBkt][0])
                         .intersects(snap.guardedFerryEnemyMask)) ||
@@ -5677,7 +5658,7 @@ namespace Coordinator
                     if (dirty.covOrStopChangedMask.intersects(dyn.activeCovMaskUnion[turnBkt]) ||
                         dirty.directCapChanged || dirty.directVehChanged ||
                         dirty.screensChanged || dirty.indirectChanged ||
-                        (isNaval && dirty.navalChanged) || aaHit || antiSubHit ||
+                        (isNaval && dirty.navalChanged) ||
                         guardUnlockClaimsDirty || zoneClaimsDirty || overmatchFrontHit)
                     {
                         dirtyMask |= CachedTemplateScore::VALID_CBT;
@@ -5687,7 +5668,7 @@ namespace Coordinator
                 {
                     if (dirty.covOrStopChangedMask.intersects(dyn.activeCovMask[turnBkt][0]) ||
                         (isGroundDirect && dirty.directChokeChanged) ||
-                        (isNaval && dirty.navalChanged) || aaHit || antiSubHit || groundAntiFlakHit ||
+                        (isNaval && dirty.navalChanged) ||
                         guardUnlockClaimsDirty || overmatchFrontHit)
                     {
                         dirtyMask |= CachedTemplateScore::VALID_CBT;

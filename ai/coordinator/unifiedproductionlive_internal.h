@@ -45,7 +45,6 @@ namespace Coordinator::ProdLiveInternal
     inline constexpr std::int32_t WAVE0_PROJECTED_SPAWN_MOVE_TURN = 2;
     inline constexpr std::int32_t MAX_CO_ZONE_STATES = 4;
     inline constexpr std::int32_t UNIT_COST_MOD_SHIFT = 2;
-    inline constexpr double HALF_DAMAGE_THRESHOLD_FACTOR = 2.0;
     inline constexpr double MIN_THREAT_HP_NORM = 1e-9;
 
     inline constexpr const char * VICTORYRULE_TURNLIMIT_MAX = "VICTORYRULE_TURNLIMIT";

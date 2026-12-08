@@ -1411,6 +1411,14 @@ namespace Coordinator::ProdLiveInternal
             const QPoint uPt(bestTile.x, bestTile.y);
             ProductionEnemyUnit ceu;
             ceu.knowledgeUnitIndex = NO_UNIT;
+            for (std::size_t ti = 0; ti < dstInput.templates.size(); ++ti)
+            {
+                if (dstInput.templates[ti].unitId == cId)
+                {
+                    ceu.templateIndex = static_cast<int>(ti);
+                    break;
+                }
+            }
             ceu.tile = bestTile;
             ceu.replacementCost = ctx.queryPlayerUnitCost(cOwner, cId, uPt, *pCargo);
             ceu.hp = isUnitHpHiddenFor(*pCargo, viewer)
@@ -1587,6 +1595,7 @@ namespace Coordinator::ProdLiveInternal
         const QPoint uPt(tile.x, tile.y);
         ProductionEnemyUnit eu;
         eu.knowledgeUnitIndex = ki;
+        eu.templateIndex = roster.templateById.contains(uId) ? roster.templateById[uId] : -1;
         eu.tile = tile;
         if (ki >= 0 && static_cast<std::size_t>(ki) < ctx.liveUnitCostByKi.size() &&
             ctx.liveUnitCostByKi[static_cast<std::size_t>(ki)] >= 0)
@@ -1751,6 +1760,7 @@ namespace Coordinator::ProdLiveInternal
             const QPoint pos(rs.lastSeenTile.x, rs.lastSeenTile.y);
             ProductionEnemyUnit eu;
             eu.knowledgeUnitIndex = NO_UNIT;
+            eu.templateIndex = roster.templateById.contains(rs.unitId) ? roster.templateById[rs.unitId] : -1;
             eu.tile = rs.lastSeenTile;
             eu.replacementCost = rs.replacementCost;
             eu.hp = std::clamp(rs.lastSeenHp, 0.0, UNIFIED_PROD_FULL_HP);

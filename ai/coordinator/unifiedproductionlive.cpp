@@ -119,6 +119,8 @@ namespace Coordinator
             const QPoint pos(spawnTile.x, spawnTile.y);
             ProductionEnemyUnit eu;
             eu.knowledgeUnitIndex = NO_UNIT;
+            eu.templateIndex = ownRoster.templateById.contains(tmpl.unitId)
+                ? ownRoster.templateById[tmpl.unitId] : -1;
             eu.tile = spawnTile;
             eu.replacementCost = cost;
             eu.hp = UNIFIED_PROD_FULL_HP * static_cast<double>(survivingCapital) / static_cast<double>(cost);

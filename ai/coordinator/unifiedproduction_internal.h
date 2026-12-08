@@ -426,17 +426,13 @@ namespace Coordinator
             std::int32_t startActiveTurn{-1};
             bool indirectScreened{false};
             bool hasDirectParity{false};
-            bool hasUncoveredLiveAir{false};
             DynamicBitMask combatBoardMask;
             std::int32_t effSacrificialBodies{0};
             std::int32_t effScreenWallBodies{0};
             std::int32_t effDirectVehicles{0};
             std::int32_t effIndirectCap{0};
             std::int32_t effIndirectCount{0};
-            std::int32_t effAntiSubRank{0};
-            std::int32_t effGroundAntiFlakRank{0};
             MilliFunds effFrontBoughtCap{0};
-            MilliFunds effAntiAirState{0};
             std::int32_t effDomainFrontSlots{0};
             UnifiedProductionModel::NavalState effNavalState;
             ArenaSpan covSpan;
@@ -451,17 +447,13 @@ namespace Coordinator
             std::int32_t startActiveTurn{-1};
             bool indirectScreened{false};
             bool hasDirectParity{false};
-            bool hasUncoveredLiveAir{false};
             DynamicBitMaskView combatBoardMask;
             std::int32_t effSacrificialBodies{0};
             std::int32_t effScreenWallBodies{0};
             std::int32_t effDirectVehicles{0};
             std::int32_t effIndirectCap{0};
             std::int32_t effIndirectCount{0};
-            std::int32_t effAntiSubRank{0};
-            std::int32_t effGroundAntiFlakRank{0};
             MilliFunds effFrontBoughtCap{0};
-            MilliFunds effAntiAirState{0};
             std::int32_t effDomainFrontSlots{0};
             UnifiedProductionModel::NavalState effNavalState;
             std::span<const std::uint64_t> coverageBits;
@@ -500,22 +492,17 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.startActiveTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectScreened));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasDirectParity));
-                prodHashCombine(h, static_cast<std::size_t>(k.hasUncoveredLiveAir));
                 prodHashCombine(h, bitMaskHash(k.combatBoardMask));
                 prodHashCombine(h, static_cast<std::size_t>(k.effSacrificialBodies));
                 prodHashCombine(h, static_cast<std::size_t>(k.effScreenWallBodies));
                 prodHashCombine(h, static_cast<std::size_t>(k.effDirectVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCap));
                 prodHashCombine(h, static_cast<std::size_t>(k.effIndirectCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.effAntiSubRank));
-                prodHashCombine(h, static_cast<std::size_t>(k.effGroundAntiFlakRank));
                 prodHashCombine(h, static_cast<std::size_t>(k.effFrontBoughtCap));
-                prodHashCombine(h, static_cast<std::size_t>(k.effAntiAirState));
                 prodHashCombine(h, static_cast<std::size_t>(k.effDomainFrontSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.effNavalState.directCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.effNavalState.directCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.effNavalState.indirectCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.effNavalState.antiSubCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.effNavalState.stealthCapital));
                 for (const std::uint64_t b : covOf(k))
                     prodHashCombine(h, static_cast<std::size_t>(b));
@@ -553,17 +540,13 @@ namespace Coordinator
                     a.originTile == b.originTile && a.startActiveTurn == b.startActiveTurn &&
                     a.indirectScreened == b.indirectScreened &&
                     a.hasDirectParity == b.hasDirectParity &&
-                    a.hasUncoveredLiveAir == b.hasUncoveredLiveAir &&
                     bitMaskEqual(a.combatBoardMask, b.combatBoardMask) &&
                     a.effSacrificialBodies == b.effSacrificialBodies &&
                     a.effScreenWallBodies == b.effScreenWallBodies &&
                     a.effDirectVehicles == b.effDirectVehicles &&
                     a.effIndirectCap == b.effIndirectCap &&
                     a.effIndirectCount == b.effIndirectCount &&
-                    a.effAntiSubRank == b.effAntiSubRank &&
-                    a.effGroundAntiFlakRank == b.effGroundAntiFlakRank &&
                     a.effFrontBoughtCap == b.effFrontBoughtCap &&
-                    a.effAntiAirState == b.effAntiAirState &&
                     a.effDomainFrontSlots == b.effDomainFrontSlots &&
                     a.effNavalState == b.effNavalState &&
                     spanEqual<std::uint64_t>(covOf(a), covOf(b)) &&
@@ -694,7 +677,6 @@ namespace Coordinator
             std::int32_t spawnTurn{0};
             std::int32_t effDirectVehicles{0};
             bool hasCombatBoard{false};
-            bool hasUncoveredLiveAir{false};
             friend bool operator==(const BaseT1Key &, const BaseT1Key &) = default;
         };
         struct BaseT1KeyHash
@@ -705,7 +687,6 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.spawnTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.effDirectVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasCombatBoard));
-                prodHashCombine(h, static_cast<std::size_t>(k.hasUncoveredLiveAir));
                 return h;
             }
         };
@@ -967,7 +948,6 @@ namespace Coordinator
             std::int32_t screenVehicles{0};
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             NavalState naval;
             bool projectedClaims{true};
             std::int32_t combatTransportSlots{0};
@@ -996,7 +976,6 @@ namespace Coordinator
             std::int32_t screenVehicles{0};
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             NavalState naval;
             bool projectedClaims{true};
             std::int32_t combatTransportSlots{0};
@@ -1046,11 +1025,9 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.screenVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.capperCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.antiAirCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.directCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.directCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.indirectCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.naval.antiSubCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.stealthCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.projectedClaims));
                 prodHashCombine(h, static_cast<std::size_t>(k.combatTransportSlots));
@@ -1097,7 +1074,7 @@ namespace Coordinator
                     a.directCapital == b.directCapital && a.directVehicles == b.directVehicles &&
                     a.combatCount == b.combatCount && a.screenBodies == b.screenBodies &&
                     a.screenVehicles == b.screenVehicles && a.indirectCount == b.indirectCount &&
-                    a.capperCount == b.capperCount && a.antiAirCapital == b.antiAirCapital &&
+                    a.capperCount == b.capperCount &&
                     a.naval == b.naval && a.projectedClaims == b.projectedClaims &&
                     a.combatTransportSlots == b.combatTransportSlots &&
                     a.boughtCombatTransportSlots == b.boughtCombatTransportSlots &&
@@ -1125,7 +1102,6 @@ namespace Coordinator
             std::int32_t screenVehicles{0};
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             NavalState naval;
             bool projectedClaims{true};
             std::int32_t combatTransportSlots{0};
@@ -1153,7 +1129,6 @@ namespace Coordinator
             std::int32_t screenVehicles{0};
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             NavalState naval;
             bool projectedClaims{true};
             std::int32_t combatTransportSlots{0};
@@ -1202,11 +1177,9 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.screenVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.capperCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.antiAirCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.directCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.directCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.indirectCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.naval.antiSubCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.stealthCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.projectedClaims));
                 prodHashCombine(h, static_cast<std::size_t>(k.combatTransportSlots));
@@ -1253,7 +1226,7 @@ namespace Coordinator
                     a.directCapital == b.directCapital && a.directVehicles == b.directVehicles &&
                     a.combatCount == b.combatCount && a.screenBodies == b.screenBodies &&
                     a.screenVehicles == b.screenVehicles && a.indirectCount == b.indirectCount &&
-                    a.capperCount == b.capperCount && a.antiAirCapital == b.antiAirCapital &&
+                    a.capperCount == b.capperCount &&
                     a.naval == b.naval && a.projectedClaims == b.projectedClaims &&
                     a.combatTransportSlots == b.combatTransportSlots &&
                     a.boughtCombatTransportSlots == b.boughtCombatTransportSlots &&
@@ -1319,16 +1292,12 @@ namespace Coordinator
         struct FactoryCounterEntry
         {
             std::int32_t sReachTurns{0};
-            MilliFunds airAaThreshold{-1};
-            MilliFunds subAntiSubThreshold{-1};
             bool skippedWhenScreened{false};
             double rawExcess{0.0};
             std::int32_t counterArriveTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
             double strikeHitHp{0.0};
             int enemySiteIdx{-1};
             int counterTmplIdx{-1};
-            MilliFunds groundDeterThreshold{-1};
-            bool isGroundCounterVsAir{false};
         };
 
         struct IndirectZoneEntry
@@ -1437,7 +1406,6 @@ namespace Coordinator
             double counterDmg{0.0};
             bool openFieldMobile{false};
             bool fasterFleeingEnemy{false};
-            bool speculativeUnbuiltAir{false};
             bool indirectNeedsSetup{false};
             bool firstTargetIndirectRetaliates{false};
             bool destHasFriendlyScreen{false};
@@ -1505,7 +1473,6 @@ namespace Coordinator
             bool fasterFleeingFlank{false};
             bool openFieldMobile{false};
             bool fasterFleeingEnemy{false};
-            bool speculativeUnbuiltAir{false};
             bool firstTargetIndirectRetaliates{false};
             bool escapableOffshoreNaval{false};
         };
@@ -1519,10 +1486,6 @@ namespace Coordinator
             std::vector<std::size_t> stopRelevantEnemies;
             DynamicBitMask covRelevantMask;
             std::int32_t maxFrontSlots{1};
-            std::vector<MilliFunds> factoryAntiAirThresholds;
-            bool hasAirAaFactoryCounter{false};
-            bool hasSubAntiSubFactoryCounter{false};
-            bool hasGroundAntiFlakFactoryCounter{false};
             bool maroonedGroundLandmass{false};
         };
 
@@ -1594,7 +1557,6 @@ namespace Coordinator
             std::int32_t screenVehicles{0};
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             NavalState naval;
             std::int32_t combatTransportSlots{0};
             std::int32_t boughtCombatTransportSlots{0};
@@ -1626,7 +1588,6 @@ namespace Coordinator
             std::int32_t screenVehicles{0};
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             NavalState naval;
             std::int32_t combatTransportSlots{0};
             std::int32_t boughtCombatTransportSlots{0};
@@ -1681,11 +1642,9 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.screenVehicles));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.capperCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.antiAirCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.directCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.directCount));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.indirectCount));
-                prodHashCombine(h, static_cast<std::size_t>(k.naval.antiSubCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.naval.stealthCapital));
                 prodHashCombine(h, static_cast<std::size_t>(k.combatTransportSlots));
                 prodHashCombine(h, static_cast<std::size_t>(k.boughtCombatTransportSlots));
@@ -1733,7 +1692,7 @@ namespace Coordinator
                     a.directCapital == b.directCapital && a.directVehicles == b.directVehicles &&
                     a.combatFlag == b.combatFlag && a.screenBodies == b.screenBodies &&
                     a.screenVehicles == b.screenVehicles && a.indirectCount == b.indirectCount &&
-                    a.capperCount == b.capperCount && a.antiAirCapital == b.antiAirCapital &&
+                    a.capperCount == b.capperCount &&
                     a.naval == b.naval && a.combatTransportSlots == b.combatTransportSlots &&
                     a.boughtCombatTransportSlots == b.boughtCombatTransportSlots &&
                     a.boughtCapperTransportSlots == b.boughtCapperTransportSlots &&
@@ -1799,8 +1758,6 @@ namespace Coordinator
             std::vector<std::size_t> ownStopRelevantEnemies;
             MilliFunds minOwnBuildableCost{std::numeric_limits<MilliFunds>::max()};
             MilliFunds maxOwnMinDirectVehicleCost{0};
-            MilliFunds maxOwnAirAaThreshold{0};
-            MilliFunds maxOwnSubAntiSubThreshold{0};
             std::unordered_map<ProdTileKey, std::vector<std::int32_t>, ProdTileKeyHash> tileForwardCost;
             std::unordered_map<TurnSteppedKey, std::vector<std::int32_t>, TurnSteppedKeyHash> turnSteppedTurns;
             std::unordered_map<Target2MoveKey, std::vector<std::pair<std::int32_t, TilePoint>>, Target2MoveKeyHash> target2MoveCache;
@@ -1903,8 +1860,6 @@ namespace Coordinator
         std::size_t tmplCount{0};
         std::size_t enemyCount{0};
         std::int32_t ownSiteCount{0};
-        bool hasLiveAirEnemy{false};
-        bool hasLiveSubEnemy{false};
         bool hasOwnNavalSite{false};
         bool hasAnyStealthTemplate{false};
         bool anyTransportTemplate{false};
@@ -1942,8 +1897,6 @@ namespace Coordinator
         std::vector<std::vector<std::size_t>> siteE1Cappers;
         std::vector<std::uint8_t> siteBuildsOnlyAir;
         std::vector<std::int32_t> siteMinArrival;
-        std::vector<std::uint8_t> tmplAntiAirCapable;
-        std::vector<std::uint8_t> tmplAntiSubCapable;
         std::vector<MilliFunds> sortedDirectEnemyCaps;
         std::vector<MilliFunds> sortedNavalDirectEnemyCaps;
         std::vector<std::int32_t> groundEnemyStrikersByTmpl;
@@ -2638,14 +2591,6 @@ namespace Coordinator
         static std::int32_t siteMinCaptureArrival(const UnifiedProductionModel & m, int siteIdx)
         {
             return m.siteMinCaptureArrival(siteIdx);
-        }
-        static bool templateAntiAirCapable(const UnifiedProductionModel & m, int tmplIdx)
-        {
-            return m.templateAntiAirCapable(tmplIdx);
-        }
-        static bool templateAntiSubCapable(const UnifiedProductionModel & m, int tmplIdx)
-        {
-            return m.templateAntiSubCapable(tmplIdx);
         }
         static bool isSiteOverrunAt(const UnifiedProductionModel & m, int siteIdx, std::int32_t turn,
                                     std::span<const double> coverage, MilliFunds frontBoughtCap)

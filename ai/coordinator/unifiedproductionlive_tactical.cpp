@@ -940,38 +940,6 @@ namespace Coordinator::ProdLiveInternal
         std::vector<std::vector<PositiveEnemyTrade>> & outTrades,
         std::vector<std::size_t> & outDeferredCapperPlans)
     {
-        std::vector<Unit *> airProbeCheck;
-        std::vector<Unit *> stealthProbeCheck;
-        for (std::size_t ei = 0; ei < roster.input.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
-        {
-            if (roster.input.enemies[ei].hp <= 0.0 || roster.hostileLiveUnits[ei] == nullptr)
-                continue;
-            const auto & eu = roster.input.enemies[ei];
-            if ((eu.unitType & GameEnums::UnitType_Air) != 0)
-                airProbeCheck.push_back(roster.hostileLiveUnits[ei]);
-            if (eu.isStealthCapable)
-                stealthProbeCheck.push_back(roster.hostileLiveUnits[ei]);
-        }
-        if (airProbeCheck.empty())
-        {
-            for (std::size_t ti = 0; ti < roster.input.templates.size() && ti < roster.templateProbes.size(); ++ti)
-            {
-                if ((roster.input.templates[ti].unitType & GameEnums::UnitType_Air) != 0 &&
-                    roster.templateProbes[ti] != nullptr)
-                {
-                    airProbeCheck.push_back(roster.templateProbes[ti]);
-                }
-            }
-        }
-        if (stealthProbeCheck.empty())
-        {
-            for (std::size_t ti = 0; ti < roster.input.templates.size() && ti < roster.templateProbes.size(); ++ti)
-            {
-                if (roster.input.templates[ti].isStealthCapable && roster.templateProbes[ti] != nullptr)
-                    stealthProbeCheck.push_back(roster.templateProbes[ti]);
-            }
-        }
-
         outOrder.clear();
         outOrder.reserve(roster.ownLiveUnits.size());
         outTrades.assign(roster.ownLiveUnits.size(), {});
@@ -995,30 +963,6 @@ namespace Coordinator::ProdLiveInternal
                                           ctx.liveUnitCostByKi[static_cast<std::size_t>(ki)] >= 0)
                     ? ctx.liveUnitCostByKi[static_cast<std::size_t>(ki)]
                     : ctx.queryPlayerUnitCost(fOwner, known.unitId, fPt, *pFriendly);
-                const MilliFunds fLiveCap = static_cast<MilliFunds>(std::llround(
-                    static_cast<double>(fCost) * (fHp / UNIFIED_PROD_FULL_HP)));
-                const bool countersAir = std::ranges::any_of(airProbeCheck, [&](Unit * pAir) {
-                    const double d = ctx.oracle.baseDamageWithAmmo(*pFriendly, *pAir, minR, minR, maxR);
-                    return d * ctx.queryAttackOffenseScale(
-                                   fOwner, *pFriendly, fPt, pAir->getOwner(), pAir, fPt, false, false, false) *
-                        HALF_DAMAGE_THRESHOLD_FACTOR / UNIFIED_PROD_HP_PERCENT_PER_STEP >= UNIFIED_PROD_FULL_HP;
-                });
-                if (countersAir)
-                    roster.input.friendlyAntiAirCapital += fLiveCap;
-                if (!stealthProbeCheck.empty())
-                {
-                    const bool countersStealth = std::ranges::any_of(stealthProbeCheck, [&](Unit * pSt) {
-                        Player & stOwner = pSt->getOwner() != nullptr ? *pSt->getOwner() : fOwner;
-                        if (!ctx.queryStealthCanHit(fOwner, known.unitId, stOwner, pSt->getUnitID()))
-                            return false;
-                        const double d = ctx.oracle.baseDamageWithAmmo(*pFriendly, *pSt, minR, minR, maxR);
-                        return d * ctx.queryAttackOffenseScale(
-                                       fOwner, *pFriendly, fPt, &stOwner, pSt, fPt, false, false, false) *
-                            HALF_DAMAGE_THRESHOLD_FACTOR / UNIFIED_PROD_HP_PERCENT_PER_STEP >= UNIFIED_PROD_FULL_HP;
-                    });
-                    if (countersStealth)
-                        roster.input.friendlyAntiSubCapital += fLiveCap;
-                }
                 ProductionUnitTemplate fTmpl;
                 fTmpl.cost = fCost;
                 fTmpl.canMoveAndFire = known.canMoveAndFire;

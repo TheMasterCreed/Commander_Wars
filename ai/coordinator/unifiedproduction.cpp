@@ -322,7 +322,6 @@ namespace Coordinator
         s.directCapital = m_input.friendlyNavalDirectCapital;
         s.directCount = m_input.friendlyNavalDirectCount;
         s.indirectCount = m_input.friendlyNavalIndirectCount;
-        s.antiSubCapital = m_input.friendlyAntiSubCapital;
         s.stealthCapital = m_input.friendlyStealthCapital;
         return s;
     }
@@ -354,7 +353,6 @@ namespace Coordinator
         out.screens = s.screens;
         out.indirectCount = s.indirectCount;
         out.capperCount = s.capperCount;
-        out.antiAirCapital = s.antiAirCapital;
         out.naval = s.naval;
         out.combatTransportSlots = s.combatTransportSlots;
         out.supportReservationMask = s.supportReservationMask;
@@ -592,17 +590,13 @@ namespace Coordinator
         ent.key.startActiveTurn = view.startActiveTurn;
         ent.key.indirectScreened = view.indirectScreened;
         ent.key.hasDirectParity = view.hasDirectParity;
-        ent.key.hasUncoveredLiveAir = view.hasUncoveredLiveAir;
         ent.key.combatBoardMask = DynamicBitMask::fromView(view.combatBoardMask);
         ent.key.effSacrificialBodies = view.effSacrificialBodies;
         ent.key.effScreenWallBodies = view.effScreenWallBodies;
         ent.key.effDirectVehicles = view.effDirectVehicles;
         ent.key.effIndirectCap = view.effIndirectCap;
         ent.key.effIndirectCount = view.effIndirectCount;
-        ent.key.effAntiSubRank = view.effAntiSubRank;
-        ent.key.effGroundAntiFlakRank = view.effGroundAntiFlakRank;
         ent.key.effFrontBoughtCap = view.effFrontBoughtCap;
-        ent.key.effAntiAirState = view.effAntiAirState;
         ent.key.effDomainFrontSlots = view.effDomainFrontSlots;
         ent.key.effNavalState = view.effNavalState;
         ent.key.covSpan = appendToArena(combatCovArena, view.coverageBits);
@@ -718,8 +712,6 @@ namespace Coordinator
         fast->tmplCount = m_fast->tmplCount;
         fast->enemyCount = m_fast->enemyCount;
         fast->ownSiteCount = m_fast->ownSiteCount;
-        fast->hasLiveAirEnemy = m_fast->hasLiveAirEnemy;
-        fast->hasLiveSubEnemy = m_fast->hasLiveSubEnemy;
         fast->hasOwnNavalSite = m_fast->hasOwnNavalSite;
         fast->hasAnyStealthTemplate = m_fast->hasAnyStealthTemplate;
         fast->anyTransportTemplate = m_fast->anyTransportTemplate;
@@ -755,8 +747,6 @@ namespace Coordinator
         fast->siteE1Cappers = m_fast->siteE1Cappers;
         fast->siteBuildsOnlyAir = m_fast->siteBuildsOnlyAir;
         fast->siteMinArrival = m_fast->siteMinArrival;
-        fast->tmplAntiAirCapable = m_fast->tmplAntiAirCapable;
-        fast->tmplAntiSubCapable = m_fast->tmplAntiSubCapable;
         fast->sortedDirectEnemyCaps = m_fast->sortedDirectEnemyCaps;
         fast->sortedNavalDirectEnemyCaps = m_fast->sortedNavalDirectEnemyCaps;
         fast->groundEnemyStrikersByTmpl = m_fast->groundEnemyStrikersByTmpl;
@@ -812,8 +802,6 @@ namespace Coordinator
         fast->tmplCount = m_fast->tmplCount;
         fast->enemyCount = m_fast->enemyCount;
         fast->ownSiteCount = m_fast->ownSiteCount;
-        fast->hasLiveAirEnemy = m_fast->hasLiveAirEnemy;
-        fast->hasLiveSubEnemy = m_fast->hasLiveSubEnemy;
         fast->hasOwnNavalSite = m_fast->hasOwnNavalSite;
         fast->hasAnyStealthTemplate = m_fast->hasAnyStealthTemplate;
         fast->anyTransportTemplate = m_fast->anyTransportTemplate;
@@ -848,8 +836,6 @@ namespace Coordinator
         fast->siteE1Cappers = m_fast->siteE1Cappers;
         fast->siteBuildsOnlyAir = m_fast->siteBuildsOnlyAir;
         fast->siteMinArrival = m_fast->siteMinArrival;
-        fast->tmplAntiAirCapable = m_fast->tmplAntiAirCapable;
-        fast->tmplAntiSubCapable = m_fast->tmplAntiSubCapable;
         fast->sortedDirectEnemyCaps = m_fast->sortedDirectEnemyCaps;
         fast->sortedNavalDirectEnemyCaps = m_fast->sortedNavalDirectEnemyCaps;
         fast->groundEnemyStrikersByTmpl = m_fast->groundEnemyStrikersByTmpl;
@@ -1068,7 +1054,8 @@ namespace Coordinator
 
         ProductionModelInput buildMirroredEnemyProductionInput(
             const ProductionModelInput & src, std::int64_t * workLeft = nullptr,
-            std::optional<std::int32_t> onlyEnemyOwnerId = std::nullopt)
+            std::optional<std::int32_t> onlyEnemyOwnerId = std::nullopt,
+            bool allowFallbackProjected = true)
         {
             ProductionModelInput mirror;
             mirror.width = src.width;
@@ -1126,6 +1113,10 @@ namespace Coordinator
                 if (s.owner == OwnerSign::Ours)
                 {
                     ms.owner = OwnerSign::Enemy;
+                    ms.ownerAvailableFunds = src.currentFunds;
+                    ms.ownerLiquidFunds = src.currentFunds;
+                    ms.ownerIncome = src.nextTurnIncome;
+                    ms.ownerNetPerTurnIncome = std::max<MilliFunds>(0, src.nextTurnIncome - src.nextTurnRepairBill);
                     ms.ownerDawnFinance = ProductionDawnFinance{
                         src.currentFunds, src.nextTurnIncome, src.nextTurnRepairBill, src.wave2RepairBill};
                 }
@@ -1223,10 +1214,11 @@ namespace Coordinator
                 eu.bypassesGroundScreen = fu.bypassesGroundDefense;
                 eu.ignoresCollision = fu.ignoresCollision;
                 eu.unitType = fu.unitType;
+                eu.templateIndex = fu.templateIndex;
                 mirror.enemies.push_back(eu);
                 enemyTmplIndices.push_back(fu.templateIndex);
             }
-            if (mirror.enemies.empty())
+            if (mirror.enemies.empty() && (allowFallbackProjected || src.totalFriendlyCombatCapital > 0))
             {
                 const bool hasExplicitDirectRoster = src.friendlyDirectVehicleCount > 0 && src.friendlyDirectCapital > 0;
                 MilliFunds remDirectCap = std::max<MilliFunds>(0, src.friendlyDirectCapital);
@@ -1282,6 +1274,7 @@ namespace Coordinator
                         eu.bypassesGroundScreen = t.bypassesGroundDefense;
                         eu.ignoresCollision = t.ignoresCollision;
                         eu.unitType = t.unitType;
+                        eu.templateIndex = bestTi;
                         if (!hasExplicitDirectRoster && src.totalFriendlyCombatCapital <= 0)
                             eu.isProjected = true;
                         mirror.enemies.push_back(eu);
@@ -1342,6 +1335,33 @@ namespace Coordinator
                 fu.replacementCost = e.replacementCost;
                 fu.liveCapital = static_cast<MilliFunds>(std::llround(
                     (static_cast<double>(e.replacementCost) * e.hp) / UNIFIED_PROD_FULL_HP));
+                if (e.templateIndex >= 0 && static_cast<std::size_t>(e.templateIndex) < src.templates.size())
+                {
+                    fu.templateIndex = e.templateIndex;
+                }
+                else
+                {
+                    // Fallback stat match avoids cost equality so asymmetric CO cost modifiers still resolve 1:1.
+                    int fallbackTi = -1;
+                    for (std::size_t ti = 0; ti < src.templates.size(); ++ti)
+                    {
+                        const auto & t = src.templates[ti];
+                        if (t.movementPoints == e.movementPoints &&
+                            t.minRange == e.minRange && t.maxRange == e.maxRange &&
+                            t.canMoveAndFire == e.canMoveAndFire && t.canCapture == e.canCapture &&
+                            t.unitType == e.unitType && t.isStealthCapable == e.isStealthCapable)
+                        {
+                            if (t.cost == e.replacementCost)
+                            {
+                                fallbackTi = static_cast<int>(ti);
+                                break;
+                            }
+                            if (fallbackTi < 0)
+                                fallbackTi = static_cast<int>(ti);
+                        }
+                    }
+                    fu.templateIndex = fallbackTi;
+                }
                 mirror.friendlyCombatUnits.push_back(fu);
                 ++mirror.friendlyCombatUnitCount;
                 if (e.canCapture)
@@ -1532,6 +1552,13 @@ namespace Coordinator
                     }
                 }
                 auto built = std::make_shared<UnifiedProductionInternalAccess::FastCache::EnemySurplusTable>();
+                const bool srcHasProjectedEnemies = std::ranges::any_of(
+                    input.enemies, [](const ProductionEnemyUnit & e) { return e.hp > 0.0 && e.isProjected; });
+                auto prepareSymmetricMirror = [&](ProductionModelInput mInp) -> ProductionModelInput {
+                    if (srcHasProjectedEnemies)
+                        mInp.enemyRolloutPreprojected = false;
+                    return mInp;
+                };
                 if (distinctOwners.size() >= 2)
                 {
                     std::ranges::sort(distinctOwners);
@@ -1541,14 +1568,16 @@ namespace Coordinator
                     {
                         perOwner.emplace_back(
                             oid, std::make_shared<UnifiedProductionModel>(
-                                     buildMirroredEnemyProductionInput(input, initWork, oid)));
+                                     prepareSymmetricMirror(buildMirroredEnemyProductionInput(
+                                         input, initWork, oid, !srcHasProjectedEnemies))));
                     }
                     populateEnemySurplusTableFromModels(input, perOwner, initWork, *built);
                 }
                 else
                 {
                     auto enemyMdl = std::make_shared<UnifiedProductionModel>(
-                        buildMirroredEnemyProductionInput(input, initWork));
+                        prepareSymmetricMirror(buildMirroredEnemyProductionInput(
+                            input, initWork, std::nullopt, !srcHasProjectedEnemies)));
                     enemyMdl->prewarmForParallelEval(false, initWork);
                     enemyMdl->clearStoredWorkPointer();
                     if (const auto * eFast = UnifiedProductionInternalAccess::fastPtr(*enemyMdl); eFast != nullptr)
@@ -2332,78 +2361,6 @@ namespace Coordinator
         return inc;
     }
 
-    bool UnifiedProductionModel::templateAntiAirCapable(int tmplIdx) const
-    {
-        if (tmplIdx < 0 || tmplIdx >= static_cast<int>(m_input.templates.size()))
-            return false;
-        if (m_fast && static_cast<std::size_t>(tmplIdx) < m_fast->tmplAntiAirCapable.size())
-            return m_fast->tmplAntiAirCapable[static_cast<std::size_t>(tmplIdx)] != 0;
-        const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
-        if (!tmpl.hasWeapons || tmpl.cost <= 0)
-            return false;
-        for (std::size_t j = 0; j < m_input.templates.size() && j < tmpl.baseDamageVsTemplate.size(); ++j)
-        {
-            if (isAirUnitType(m_input.templates[j].unitType, m_input.templates[j].bypassesGroundDefense) &&
-                tmpl.baseDamageVsTemplate[j] > 0.0)
-            {
-                return true;
-            }
-        }
-        for (std::size_t ei = 0; ei < m_input.enemies.size() && ei < tmpl.baseDamageVsEnemy.size(); ++ei)
-        {
-            if (isAirUnitType(m_input.enemies[ei].unitType, m_input.enemies[ei].bypassesGroundScreen) &&
-                tmpl.baseDamageVsEnemy[ei] > 0.0)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool UnifiedProductionModel::templateAntiSubCapable(int tmplIdx) const
-    {
-        if (m_fast && static_cast<std::size_t>(tmplIdx) < m_fast->tmplAntiSubCapable.size())
-            return m_fast->tmplAntiSubCapable[static_cast<std::size_t>(tmplIdx)] != 0;
-        const auto & tmpl = m_input.templates[static_cast<std::size_t>(tmplIdx)];
-        if (!tmpl.hasWeapons || tmpl.cost <= 0)
-            return false;
-        bool anyLiveStealthEnemy = false;
-        for (const auto & enemy : m_input.enemies)
-        {
-            if (enemy.hp > 0.0 && enemy.isStealthCapable && enemy.replacementCost > 0)
-            {
-                anyLiveStealthEnemy = true;
-                break;
-            }
-        }
-        if (anyLiveStealthEnemy)
-        {
-            for (std::size_t ei = 0; ei < m_input.enemies.size() && ei < tmpl.baseDamageVsEnemy.size(); ++ei)
-            {
-                if (!m_input.enemies[ei].isStealthCapable || m_input.enemies[ei].hp <= 0.0 ||
-                    tmpl.baseDamageVsEnemy[ei] <= 0.0)
-                {
-                    continue;
-                }
-                const bool canHitStealth = ei < tmpl.canAttackStealthedEnemy.size()
-                    ? (tmpl.canAttackStealthedEnemy[ei] != 0) : tmpl.canMoveAndFire;
-                if (canHitStealth)
-                    return true;
-            }
-            return false;
-        }
-        for (std::size_t j = 0; j < m_input.templates.size() && j < tmpl.baseDamageVsTemplate.size(); ++j)
-        {
-            if (!m_input.templates[j].isStealthCapable || tmpl.baseDamageVsTemplate[j] <= 0.0)
-                continue;
-            const bool canHitStealth = j < tmpl.canAttackStealthedTemplate.size()
-                ? (tmpl.canAttackStealthedTemplate[j] != 0) : tmpl.canMoveAndFire;
-            if (canHitStealth)
-                return true;
-        }
-        return false;
-    }
-
     UnifiedProductionModel::ProductionSearchState UnifiedProductionModel::searchStateFromOutcome(
         const GreedyTurnOutcome & s, int siteIdx, const ProductionFerryWork * ferryWork) const
     {
@@ -2417,7 +2374,6 @@ namespace Coordinator
         out.screens = s.screens;
         out.indirectCount = s.indirectCount;
         out.capperCount = s.capperCount;
-        out.antiAirCapital = s.antiAirCapital;
         out.threatStopTurns = s.threatStopTurns;
         out.coveredRelief = s.coveredRelief;
         out.navalState = &s.naval;

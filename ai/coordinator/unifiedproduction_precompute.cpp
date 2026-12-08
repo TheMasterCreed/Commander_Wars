@@ -354,6 +354,7 @@ namespace Coordinator
             }
             const auto & et = mirrorInp.templates[static_cast<std::size_t>(ord.templateIndex)];
             ProductionEnemyUnit eu;
+            eu.templateIndex = ord.templateIndex;
             eu.tile = ord.tile;
             eu.gridId = et.gridId;
             eu.replacementCost = et.cost;
@@ -1103,14 +1104,6 @@ namespace Coordinator
             }
         }
 
-        for (const auto & enemy : m_input.enemies)
-        {
-            if (enemy.hp > 0.0 && !enemy.isProjected && isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen) &&
-                enemy.replacementCost > 0)
-            {
-                fast->hasLiveAirEnemy = true;
-            }
-        }
         sc.siteTmplPrecomputed.assign(siteCount * tmplCount, 0);
         sc.siteToEnemyMoveTurns.assign(siteCount * tmplCount * m_input.enemies.size(), UNIFIED_PROD_UNREACHABLE_TURNS);
         sc.siteToEnemyBestSq.assign(siteCount * tmplCount * m_input.enemies.size(), INVALID_TILE);
@@ -1320,8 +1313,6 @@ namespace Coordinator
         sc.siteE1CapperMask.assign(siteCount, {});
         sc.minOwnBuildableCost = std::numeric_limits<MilliFunds>::max();
         sc.maxOwnMinDirectVehicleCost = 0;
-        sc.maxOwnAirAaThreshold = 0;
-        sc.maxOwnSubAntiSubThreshold = 0;
         fast->hasOwnNavalSite = false;
         fast->hasAnyStealthTemplate = false;
         for (const auto & t : m_input.templates)
@@ -1367,16 +1358,6 @@ namespace Coordinator
                             ownCovMark[ei] = 1;
                         for (const std::size_t ei : sc.siteTmplCombatMeta[stKey].stopRelevantEnemies)
                             ownStopMark[ei] = 1;
-                    }
-                    if (stKey < sc.factoryCounters.size())
-                    {
-                        for (const auto & fc : sc.factoryCounters[stKey])
-                        {
-                            if (fc.airAaThreshold > sc.maxOwnAirAaThreshold)
-                                sc.maxOwnAirAaThreshold = fc.airAaThreshold;
-                            if (fc.subAntiSubThreshold > sc.maxOwnSubAntiSubThreshold)
-                                sc.maxOwnSubAntiSubThreshold = fc.subAntiSubThreshold;
-                        }
                     }
                 }
                 if (t.hasWeapons && t.canMoveAndFire && !t.canCapture &&
@@ -1430,76 +1411,8 @@ namespace Coordinator
         sc.siteTmplE0Spawn0.assign(siteCount * tmplCount, {});
         sc.siteTmplE0Spawn0Ready.assign(siteCount * tmplCount, 0);
 
-        bool anyLiveStealthEnemy = false;
         for (const auto & enemy : m_input.enemies)
         {
-            if (enemy.hp > 0.0 && enemy.isStealthCapable && enemy.replacementCost > 0)
-            {
-                anyLiveStealthEnemy = true;
-                break;
-            }
-        }
-        fast->tmplAntiAirCapable.assign(tmplCount, 0);
-        fast->tmplAntiSubCapable.assign(tmplCount, 0);
-        for (std::size_t ti = 0; ti < tmplCount; ++ti)
-        {
-            const auto & tmpl = m_input.templates[ti];
-            if (!tmpl.hasWeapons || tmpl.cost <= 0) continue;
-            bool aa = false;
-            for (std::size_t j = 0; j < tmplCount && j < tmpl.baseDamageVsTemplate.size() && !aa; ++j)
-            {
-                const auto & jt = m_input.templates[j];
-                if (isAirUnitType(jt.unitType, jt.bypassesGroundDefense) && tmpl.baseDamageVsTemplate[j] > 0.0)
-                    aa = true;
-            }
-            for (std::size_t ei = 0; ei < m_input.enemies.size() && ei < tmpl.baseDamageVsEnemy.size() && !aa; ++ei)
-            {
-                const auto & ee = m_input.enemies[ei];
-                if (isAirUnitType(ee.unitType, ee.bypassesGroundScreen) && tmpl.baseDamageVsEnemy[ei] > 0.0)
-                    aa = true;
-            }
-            fast->tmplAntiAirCapable[ti] = aa ? 1 : 0;
-
-            bool antiStealth = false;
-            if (anyLiveStealthEnemy)
-            {
-                for (std::size_t ei = 0; ei < m_input.enemies.size() && ei < tmpl.baseDamageVsEnemy.size() && !antiStealth; ++ei)
-                {
-                    if (!m_input.enemies[ei].isStealthCapable || m_input.enemies[ei].hp <= 0.0 ||
-                        tmpl.baseDamageVsEnemy[ei] <= 0.0)
-                    {
-                        continue;
-                    }
-                    const bool canHitStealth = ei < tmpl.canAttackStealthedEnemy.size()
-                        ? (tmpl.canAttackStealthedEnemy[ei] != 0) : tmpl.canMoveAndFire;
-                    if (canHitStealth)
-                        antiStealth = true;
-                }
-            }
-            else
-            {
-                for (std::size_t j = 0; j < tmplCount && j < tmpl.baseDamageVsTemplate.size() && !antiStealth; ++j)
-                {
-                    if (!m_input.templates[j].isStealthCapable || tmpl.baseDamageVsTemplate[j] <= 0.0)
-                        continue;
-                    const bool canHitStealth = j < tmpl.canAttackStealthedTemplate.size()
-                        ? (tmpl.canAttackStealthedTemplate[j] != 0) : tmpl.canMoveAndFire;
-                    if (canHitStealth)
-                        antiStealth = true;
-                }
-            }
-            fast->tmplAntiSubCapable[ti] = antiStealth ? 1 : 0;
-        }
-
-        for (const auto & enemy : m_input.enemies)
-        {
-            if (enemy.hp > 0.0 && !enemy.isProjected &&
-                isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen) && enemy.replacementCost > 0)
-            {
-                fast->hasLiveAirEnemy = true;
-            }
-            if (enemy.hp > 0.0 && !enemy.isProjected && enemy.isStealthCapable && enemy.replacementCost > 0)
-                fast->hasLiveSubEnemy = true;
             if (enemy.hp > 0.0 && enemy.canMoveAndFire &&
                 !isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen) &&
                 !enemy.canCapture && !enemy.isProjected)
@@ -2807,8 +2720,6 @@ namespace Coordinator
         for (std::size_t ei = 0; ei < enemyCount; ++ei)
         {
             const auto & enemy = m_input.enemies[ei];
-            const bool speculativeAir =
-                enemy.isProjected && enemy.bypassesGroundScreen && m_input.enemyAirCapital <= 0;
             std::int32_t reachTurn = std::max<std::int32_t>(1, enemy.spawnDelayTurns);
             if (!threatTargetTiles.empty() && enemy.tile != INVALID_TILE && enemy.hp > 0.0)
             {
@@ -2844,7 +2755,7 @@ namespace Coordinator
                     best = threatSum / threatCount;
             }
             // Direct combat replacement is already conserved in enemyCapLoss; m_enemyThreatFromTurn tracks only non-overlapping indirect siege/capture denial.
-            if (enemy.hp > 0.0 && !speculativeAir && !enemy.canMoveAndFire && enemy.maxRange >= 2 &&
+            if (enemy.hp > 0.0 && !enemy.canMoveAndFire && enemy.maxRange >= 2 &&
                 enemy.perTurnThreat > 0 && reachTurn < H && enemy.replacementCost > 0)
             {
                 const MilliFunds liveEnemyCap = static_cast<MilliFunds>(std::llround(
@@ -3558,7 +3469,6 @@ namespace Coordinator
         };
 
             // Own-site multi-turn overrun turn and local overmatch flags.
-            const MilliFunds incomeHoldPerSite = fast.ownSiteCount > 0 ? m_input.nextTurnIncome / fast.ownSiteCount : 0;
             for (std::size_t si = 0; si < siteCount; ++si)
             {
                 const auto & site = m_input.sites[si];
@@ -3643,52 +3553,7 @@ namespace Coordinator
                           0, ownStrategicCaptureLoss(site.tile, 0, m_input.horizonTurns) -
                               ownStrategicCaptureLoss(site.tile, 1, m_input.horizonTurns))
                     : 0;
-                MilliFunds holdVal = std::max(incomeHoldPerSite, strategicHold);
-                if (site.overrunHoldValue > 0)
-                {
-                    holdVal = site.overrunHoldValue;
-                }
-                else if (ovTurn <= 1 && hasSpatialFriendlies && dyn.siteLocalFriendlyCap[si] == 0)
-                {
-                    bool hqAdjacent = false;
-                    for (const auto & op : m_input.ownProperties)
-                    {
-                        if (!op.isHq || op.tile == INVALID_TILE)
-                            continue;
-                        if (manhattanDistance(op.tile, site.tile) <= 1)
-                        {
-                            hqAdjacent = true;
-                            break;
-                        }
-                        if (mapCells > 0 && op.tile.x >= 0 && op.tile.x < m_input.width &&
-                            op.tile.y >= 0 && op.tile.y < m_input.height)
-                        {
-                            const std::size_t hqCell = cellOf(op.tile);
-                            for (const int ti : site.buildableTemplateIndices)
-                            {
-                                if (ti < 0 || ti >= static_cast<int>(tmplCount))
-                                    continue;
-                                const auto & bt = m_input.templates[static_cast<std::size_t>(ti)];
-                                if (!bt.hasWeapons || bt.movementPoints <= 0 ||
-                                    !isGroundDomainUnit(bt.unitType, bt.bypassesGroundDefense))
-                                {
-                                    continue;
-                                }
-                                const auto * sf = getSiteForward(bt.gridId, static_cast<int>(si));
-                                if (exactMoveTurns(bt.gridId, site.tile, hqCell, bt.movementPoints, sf) <= 1)
-                                {
-                                    hqAdjacent = true;
-                                    break;
-                                }
-                            }
-                            if (hqAdjacent)
-                                break;
-                        }
-                    }
-                    if (!hqAdjacent)
-                        holdVal = std::min(holdVal, std::max<MilliFunds>(0, site.ownerIncome));
-                }
-                dyn.siteOneTurnHoldValue[si] = holdVal;
+                dyn.siteOneTurnHoldValue[si] = site.overrunHoldValue > 0 ? site.overrunHoldValue : strategicHold;
             }
             for (std::size_t si = 0; si < siteCount; ++si)
             {
@@ -4097,7 +3962,7 @@ namespace Coordinator
                             continue;
                         const double rawHit = gEi < capTmpl.enemyFirstStrikeVsMe.size() ? capTmpl.enemyFirstStrikeVsMe[gEi] : 0.0;
                         const double scaledHit = (rawHit * (m_input.enemies[gEi].hp / UNIFIED_PROD_FULL_HP));
-                        if (scaledHit >= UNIFIED_PROD_HP_PERCENT_PER_STEP)
+                        if (scaledHit >= UNIFIED_PROD_PERCENT_SCALE)
                             continue;
                         std::ranges::sort(bySingleGuard[gEi], [](const auto & a, const auto & b) {
                             return std::tie(a.first, a.second) < std::tie(b.first, b.second);
@@ -4406,16 +4271,13 @@ namespace Coordinator
         const bool openFieldMobile = !cTmpl.canMoveAndFire && enemy.movementPoints > 0 &&
             enemy.directAttackSlots > 1;
         const bool fasterFleeingEnemy = enemy.movementPoints > cTmpl.movementPoints && retDmg <= 0.0;
-        const bool speculativeUnbuiltAir =
-            isAirUnitType(enemy.unitType, enemy.bypassesGroundScreen) &&
-            enemy.isProjected && !m_fast->hasLiveAirEnemy;
         const bool firstTargetIndirectRetaliates = !cTmpl.canMoveAndFire && enemy.canMoveAndFire &&
             bestFireSq != INVALID_TILE &&
             (enemyAttackTurnsToTile(ei, bestFireSq) - enemy.spawnDelayTurns) <= 1;
         const bool destHasFriendlyScreen = destHasFriendlyCombatScreen(cTmpl, unloadTile);
         list.push_back(FastCache::WaitingTransportCombatLeg{
             ei, boardMoveTurns, unloadTile, bestFireSq, baseDmg, retDmg, eStrike, counterDmg,
-            openFieldMobile, fasterFleeingEnemy, speculativeUnbuiltAir, indirectNeedsSetup,
+            openFieldMobile, fasterFleeingEnemy, indirectNeedsSetup,
             firstTargetIndirectRetaliates, destHasFriendlyScreen, sourceSiteIdx});
     }
 
@@ -7065,12 +6927,13 @@ namespace Coordinator
             for (const int osi : ownSites)
             {
                 const auto & s = m_input.sites[static_cast<std::size_t>(osi)];
-                if (s.overrunHoldValue > 0 || dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] <= 0)
+                if (s.overrunHoldValue > 0)
                     continue;
-                const MilliFunds oneTurnStrat = std::max<MilliFunds>(
-                    0, ownStrategicCaptureLoss(s.tile, 0, H) - ownStrategicCaptureLoss(s.tile, 1, H));
-                dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] =
-                    std::max(dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)], oneTurnStrat);
+                const MilliFunds oneTurnStrat = H > 1
+                    ? std::max<MilliFunds>(
+                          0, ownStrategicCaptureLoss(s.tile, 0, H) - ownStrategicCaptureLoss(s.tile, 1, H))
+                    : 0;
+                dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] = oneTurnStrat;
             }
             for (const auto & [bIdx, oi, bestInterruptTurn] : threatenedOwnPropEnemies)
             {

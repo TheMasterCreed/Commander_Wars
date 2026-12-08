@@ -167,13 +167,6 @@ namespace Coordinator
             {
                 return false;
             }
-            if ((Access::templateAntiAirCapable(mdl, b.templateIndex) &&
-                 !Access::templateAntiAirCapable(mdl, a.templateIndex)) ||
-                (Access::templateAntiSubCapable(mdl, b.templateIndex) &&
-                 !Access::templateAntiSubCapable(mdl, a.templateIndex)))
-            {
-                return false;
-            }
             const bool aNaval = ProdInternal::isNavalUnitType(tA.unitType);
             const bool bNaval = ProdInternal::isNavalUnitType(tB.unitType);
             if (bNaval && !aNaval)
@@ -191,8 +184,6 @@ namespace Coordinator
             const bool survMatters = tB.hasWeapons || aDirectVeh || snap.frontHasOvermatchMask.any() ||
                 (static_cast<std::size_t>(siteIdx) < snap.siteHasOvermatchFront.size() &&
                  snap.siteHasOvermatchFront[static_cast<std::size_t>(siteIdx)] != 0) ||
-                Access::templateAntiAirCapable(mdl, b.templateIndex) ||
-                Access::templateAntiSubCapable(mdl, b.templateIndex) ||
                 bNaval || tB.isStealthCapable;
             if (survMatters && a.survivingCapital < b.survivingCapital)
                 return false;
@@ -311,7 +302,7 @@ namespace Coordinator
                 return std::tie(
                     k.startWave, k.tomorrowFunds, k.directCapital, k.directVehicles,
                     k.combatCount, k.screenBodies, k.screenVehicles, k.indirectCount,
-                    k.capperCount, k.antiAirCapital, k.naval, k.projectedClaims,
+                    k.capperCount, k.naval, k.projectedClaims,
                     k.combatTransportSlots, k.boughtCombatTransportSlots,
                     k.boughtCapperTransportSlots, k.boughtTotalCapperTransportSlots,
                     k.boughtCombatTrSiteMask.lo, k.boughtCombatTrSiteMask.hi,
@@ -392,7 +383,7 @@ namespace Coordinator
                     wKey.startWave, wKey.tomorrowFunds,
                     wKey.directCapital, wKey.directVehicles, wKey.combatCount,
                     wKey.screenBodies, wKey.screenVehicles, wKey.indirectCount, wKey.capperCount,
-                    wKey.antiAirCapital, wKey.naval, wKey.projectedClaims,
+                    wKey.naval, wKey.projectedClaims,
                     wKey.combatTransportSlots, wKey.boughtCombatTransportSlots,
                     wKey.boughtCapperTransportSlots, wKey.boughtTotalCapperTransportSlots,
                     wKey.boughtCombatTrSiteMask.view(), wKey.supportReservationMask.view(),
@@ -440,28 +431,12 @@ namespace Coordinator
             }
         }
 
-        MilliFunds normalizeCacheAntiAir(
-            const ProductionModelInput & input, const FastCache * fast, MilliFunds aa) noexcept
-        {
-            if (fast == nullptr)
-                return aa;
-            const auto & scRef = *fast->sc;
-            return (input.enemyAirCapital > 0 && scRef.maxOwnAirAaThreshold > 0)
-                ? std::min(aa, scRef.maxOwnAirAaThreshold) : 0;
-        }
-
-        NavalState normalizeCacheNaval(
-            const ProductionModelInput & input, const FastCache * fast, NavalState naval) noexcept
+        NavalState normalizeCacheNaval(const FastCache * fast, NavalState naval) noexcept
         {
             if (fast == nullptr)
                 return naval;
-            const auto & scRef = *fast->sc;
             NavalState eff = fast->hasOwnNavalSite ? naval : NavalState{};
             eff.stealthCapital = fast->hasAnyStealthTemplate ? naval.stealthCapital : 0;
-            if (input.enemySubCapital <= 0 || scRef.maxOwnSubAntiSubThreshold <= 0)
-                eff.antiSubCapital = 0;
-            else
-                eff.antiSubCapital = std::min(eff.antiSubCapital, scRef.maxOwnSubAntiSubThreshold);
             return eff;
         }
 
@@ -495,7 +470,7 @@ namespace Coordinator
                 return std::tie(
                     k.nextWave, k.directCapital, k.directVehicles, k.combatCount,
                     k.screenBodies, k.screenVehicles, k.indirectCount, k.capperCount,
-                    k.antiAirCapital, k.naval, k.projectedClaims,
+                    k.naval, k.projectedClaims,
                     k.combatTransportSlots, k.boughtCombatTransportSlots,
                     k.boughtCapperTransportSlots, k.boughtTotalCapperTransportSlots,
                     k.boughtCombatTrSiteMask.lo, k.boughtCombatTrSiteMask.hi,
@@ -564,7 +539,7 @@ namespace Coordinator
                 const FastCache::CarryoverLpKeyView wView{
                     wKey.nextWave, wKey.directCapital, wKey.directVehicles, wKey.combatCount,
                     wKey.screenBodies, wKey.screenVehicles, wKey.indirectCount, wKey.capperCount,
-                    wKey.antiAirCapital, wKey.naval, wKey.projectedClaims,
+                    wKey.naval, wKey.projectedClaims,
                     wKey.combatTransportSlots, wKey.boughtCombatTransportSlots,
                     wKey.boughtCapperTransportSlots, wKey.boughtTotalCapperTransportSlots,
                     wKey.boughtCombatTrSiteMask.view(), wKey.supportReservationMask.view(),
@@ -688,10 +663,6 @@ namespace Coordinator
             appendCoveredReliefKey(stopBuf, st.coveredRelief);
             NavalState effNaval = fast.hasOwnNavalSite ? st.naval : NavalState{};
             effNaval.stealthCapital = fast.hasAnyStealthTemplate ? st.naval.stealthCapital : 0;
-            if (input.enemySubCapital <= 0 || scRef.maxOwnSubAntiSubThreshold <= 0)
-                effNaval.antiSubCapital = 0;
-            else
-                effNaval.antiSubCapital = std::min(effNaval.antiSubCapital, scRef.maxOwnSubAntiSubThreshold);
             const std::span<const MilliFunds> frontCapSpan =
                 h.hasFrontOvermatch ? std::span<const MilliFunds>(st.frontBoughtCap) : std::span<const MilliFunds>{};
             static const DynamicBitMask emptyMask;
@@ -709,8 +680,6 @@ namespace Coordinator
                 st.screens.assignedVehicles,
                 st.indirectCount,
                 (fast.anyTransportTemplate || snap.totalWaitingLiveTransportSlots > 0) ? st.capperCount : 0,
-                (input.enemyAirCapital > 0 && scRef.maxOwnAirAaThreshold > 0)
-                    ? std::min(st.antiAirCapital, scRef.maxOwnAirAaThreshold) : 0,
                 effNaval,
                 fast.anyCombatTransportTemplate ? st.combatTransportSlots : 0,
                 fast.anyCombatTransportTemplate ? st.boughtCombatTransportSlots : 0,
@@ -746,7 +715,6 @@ namespace Coordinator
             k.screenVehicles = v.screenVehicles;
             k.indirectCount = v.indirectCount;
             k.capperCount = v.capperCount;
-            k.antiAirCapital = v.antiAirCapital;
             k.naval = v.naval;
             k.combatTransportSlots = v.combatTransportSlots;
             k.boughtCombatTransportSlots = v.boughtCombatTransportSlots;
@@ -1801,9 +1769,7 @@ namespace Coordinator
             s.remainingFunds = maxSpend;
             s.directCapital += maxSpend;
             s.combatCount += kSites;
-            s.antiAirCapital += maxSpend;
             s.naval.directCapital += maxSpend;
-            s.naval.antiSubCapital += maxSpend;
             s.combatTransportSlots += maxSlots;
             s.boughtCombatTransportSlots += maxSlots;
             s.boughtCombatTrSiteMask = allTrSiteMask;
@@ -2978,14 +2944,13 @@ namespace Coordinator
                     ? keepLiveFerrySeats(postWave.capperFerrySeatState, fast->snap().totalWaitingLiveTransportSlots)
                     : postWave.capperFerrySeatState;
                 static const DynamicBitMask emptyCarryMask;
-                const MilliFunds normAa = normalizeCacheAntiAir(input, fast, postWave.antiAirCapital);
-                const NavalState normNaval = normalizeCacheNaval(input, fast, postWave.naval);
+                const NavalState normNaval = normalizeCacheNaval(fast, postWave.naval);
                 const DynamicBitMaskView normAbsorbedE0 =
                     wave > 0 ? emptyCarryMask.view() : postWave.absorbedE0StrikerMask.view();
                 const FastCache::CarryoverLpKeyView view{
                     wave, postWave.directCapital, postWave.directVehicles, normCombatCnt,
                     postWave.screens.additionalBodies, postWave.screens.assignedVehicles,
-                    postWave.indirectCount, normCapperCnt, normAa, normNaval, false,
+                    postWave.indirectCount, normCapperCnt, normNaval, false,
                     postWave.combatTransportSlots, postWave.boughtCombatTransportSlots,
                     waveBoughtCapperSlots, postWave.boughtTotalCapperTransportSlots,
                     postWave.boughtCombatTrSiteMask.view(), postWave.supportReservationMask.view(),
@@ -3031,7 +2996,6 @@ namespace Coordinator
                         key.screenVehicles = view.screenVehicles;
                         key.indirectCount = view.indirectCount;
                         key.capperCount = view.capperCount;
-                        key.antiAirCapital = view.antiAirCapital;
                         key.naval = view.naval;
                         key.projectedClaims = view.projectedClaims;
                         key.combatTransportSlots = view.combatTransportSlots;
@@ -5341,14 +5305,13 @@ namespace Coordinator
                 claimsOut.assign(state.claims.begin(), state.claims.end());
             }
             static const DynamicBitMask emptySubMask;
-            const MilliFunds normAa = normalizeCacheAntiAir(input, fast, state.antiAirCapital);
-            const NavalState normNaval = normalizeCacheNaval(input, fast, state.naval);
+            const NavalState normNaval = normalizeCacheNaval(fast, state.naval);
             const DynamicBitMaskView normAbsorbedE0 =
                 w0ReadSites.empty() ? emptySubMask.view() : state.absorbedE0StrikerMask.view();
             viewOut = FastCache::TomorrowCacheKeyView{
                 cacheWave, state.remainingFunds, state.directCapital, state.directVehicles,
                 normCombatCnt, state.screens.additionalBodies, state.screens.assignedVehicles,
-                state.indirectCount, normCapperCnt, normAa, normNaval, projectActiveClaims,
+                state.indirectCount, normCapperCnt, normNaval, projectActiveClaims,
                 state.combatTransportSlots, state.boughtCombatTransportSlots,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 state.boughtCombatTrSiteMask.view(), state.supportReservationMask.view(),
@@ -6346,7 +6309,6 @@ namespace Coordinator
             key.screenVehicles = view.screenVehicles;
             key.indirectCount = view.indirectCount;
             key.capperCount = view.capperCount;
-            key.antiAirCapital = view.antiAirCapital;
             key.naval = view.naval;
             key.projectedClaims = view.projectedClaims;
             key.combatTransportSlots = view.combatTransportSlots;
@@ -6446,14 +6408,13 @@ namespace Coordinator
             stopKey.assign(state.threatStopTurns.begin(), state.threatStopTurns.end());
             appendCoveredReliefKey(stopKey, state.coveredRelief);
             static const DynamicBitMask emptyCarryTmrwMask;
-            const MilliFunds normAa = normalizeCacheAntiAir(input, fast, state.antiAirCapital);
-            const NavalState normNaval = normalizeCacheNaval(input, fast, state.naval);
+            const NavalState normNaval = normalizeCacheNaval(fast, state.naval);
             const DynamicBitMaskView normAbsorbedE0 =
                 cacheWave > 0 ? emptyCarryTmrwMask.view() : state.absorbedE0StrikerMask.view();
             view = FastCache::TomorrowCacheKeyView{
                 cacheWave, state.remainingFunds, state.directCapital, state.directVehicles,
                 normCombatCnt, state.screens.additionalBodies, state.screens.assignedVehicles,
-                state.indirectCount, normCapperCnt, normAa, normNaval, false,
+                state.indirectCount, normCapperCnt, normNaval, false,
                 state.combatTransportSlots, state.boughtCombatTransportSlots,
                 state.boughtCapperTransportSlots, state.boughtTotalCapperTransportSlots,
                 state.boughtCombatTrSiteMask.view(), state.supportReservationMask.view(),
@@ -7434,6 +7395,7 @@ namespace Coordinator
                         .unitType = boughtTmpl.unitType,
                         .liveCapital = capital,
                         .replacementCost = boughtTmpl.cost,
+                        .templateIndex = static_cast<int>(order.templateIndex),
                     });
                 }
                 if (!boughtTmpl.canMoveAndFire && boughtTmpl.maxRange > 1 &&
@@ -7450,11 +7412,9 @@ namespace Coordinator
         next.friendlyVehicleScreens = state.screens.assignedVehicles;
         next.friendlyIndirectCount = state.indirectCount;
         next.friendlyCapperCount = state.capperCount;
-        next.friendlyAntiAirCapital = state.antiAirCapital;
         next.friendlyNavalDirectCapital = state.naval.directCapital;
         next.friendlyNavalDirectCount = state.naval.directCount;
         next.friendlyNavalIndirectCount = state.naval.indirectCount;
-        next.friendlyAntiSubCapital = state.naval.antiSubCapital;
         next.friendlyStealthCapital = state.naval.stealthCapital;
         for (std::size_t i = 0; i < state.coverage.size() && i < next.enemies.size(); ++i)
         {
@@ -7701,10 +7661,6 @@ namespace Coordinator
         if (tmpl.hasWeapons)
         {
             ++state.combatCount;
-            if (templateAntiAirCapable(sc.templateIndex))
-                state.antiAirCapital += sc.survivingCapital;
-            if (templateAntiSubCapable(sc.templateIndex))
-                state.naval.antiSubCapital += sc.survivingCapital;
             if (tmpl.isStealthCapable)
                 state.naval.stealthCapital += sc.survivingCapital;
             if (isNavalTmpl)
@@ -7763,8 +7719,6 @@ namespace Coordinator
         std::vector<std::int32_t> threatStopTurns(initState.threatStopTurns.begin(), initState.threatStopTurns.end());
         if (threatStopTurns.size() != enemyCount)
             threatStopTurns.assign(enemyCount, m_input.horizonTurns);
-        const MilliFunds initAntiAir =
-            initState.antiAirCapital >= 0 ? initState.antiAirCapital : m_input.friendlyAntiAirCapital;
         const NavalState initNaval = initState.navalState != nullptr ? *initState.navalState : initialNavalState();
         const DynamicBitMask emptyBitMask;
         const DynamicBitMask initSeatsRaw = initState.capperFerrySeatState ? *initState.capperFerrySeatState : emptyBitMask;
@@ -7776,7 +7730,7 @@ namespace Coordinator
             std::vector<double>(initState.coverage.begin(), initState.coverage.end()),
             std::vector<std::int32_t>(initState.claimedTurns.begin(), initState.claimedTurns.end()),
             initState.directCapital, initState.directVehicles, initState.combatCount,
-            initState.screens, initState.indirectCount, initState.capperCount, initAntiAir,
+            initState.screens, initState.indirectCount, initState.capperCount,
             std::move(threatStopTurns), initNaval, initState.combatTransportSlots,
             initState.supportReservationMask ? *initState.supportReservationMask : emptyBitMask,
             {}, spawnTurn > 0 ? 0 : initState.boughtCapperTransportSlots,
@@ -8447,8 +8401,6 @@ namespace Coordinator
             fallbackStops.assign(enemyCount, m_input.horizonTurns);
         const std::span<const std::int32_t> initStopTurns = hasValidStops
             ? state.threatStopTurns : std::span<const std::int32_t>(fallbackStops);
-        const MilliFunds initAntiAir =
-            state.antiAirCapital >= 0 ? state.antiAirCapital : m_input.friendlyAntiAirCapital;
         const NavalState initNaval = state.navalState != nullptr ? *state.navalState : initialNavalState();
         const DynamicBitMask emptyTmrwMask;
         const auto & boughtCombatSiteMask = state.boughtCombatTrSiteMask ? *state.boughtCombatTrSiteMask : emptyTmrwMask;
@@ -8475,12 +8427,11 @@ namespace Coordinator
             const std::int32_t normCapperCnt =
                 (m_fast->anyTransportTemplate || m_fast->snap().totalWaitingLiveTransportSlots > 0)
                     ? state.capperCount : 0;
-            const MilliFunds normAa = normalizeCacheAntiAir(m_input, m_fast.get(), initAntiAir);
-            const NavalState normNaval = normalizeCacheNaval(m_input, m_fast.get(), initNaval);
+            const NavalState normNaval = normalizeCacheNaval(m_fast.get(), initNaval);
             view = FastCache::TomorrowCacheKeyView{
                 startWave, reuseCashRange ? 0 : waveFunds, state.directCapital, state.directVehicles, normCombatCnt,
                 state.screens.additionalBodies, state.screens.assignedVehicles, state.indirectCount,
-                normCapperCnt, normAa, normNaval, projectActiveClaims, state.combatTransportSlots,
+                normCapperCnt, normNaval, projectActiveClaims, state.combatTransportSlots,
                 state.boughtCombatTransportSlots, 0, state.boughtTotalCapperTransportSlots,
                 boughtCombatSiteMask.view(), supportReservationMask.view(), liveDawnSeats.view(), {},
                 allOwnSites, coverageBits, state.claimedTurns, stopKey, {}};
@@ -8533,7 +8484,7 @@ namespace Coordinator
                 std::vector<double>(state.coverage.begin(), state.coverage.end()),
                 std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
                 state.directCapital, state.directVehicles, state.combatCount, state.screens,
-                state.indirectCount, state.capperCount, initAntiAir,
+                state.indirectCount, state.capperCount,
                 std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
                 initNaval, state.combatTransportSlots, supportReservationMask, {}, 0,
                 emptyTmrwMask, state.boughtTotalCapperTransportSlots, state.boughtCombatTransportSlots,
@@ -8617,7 +8568,7 @@ namespace Coordinator
                                     std::vector<double>(state.coverage.begin(), state.coverage.end()),
                                     std::vector<std::int32_t>(state.claimedTurns.begin(), state.claimedTurns.end()),
                                     state.directCapital, state.directVehicles, state.combatCount, state.screens,
-                                    state.indirectCount, state.capperCount, initAntiAir,
+                                    state.indirectCount, state.capperCount,
                                     std::vector<std::int32_t>(initStopTurns.begin(), initStopTurns.end()),
                                     initNaval, state.combatTransportSlots, supportReservationMask,
                                     {}, startWave > 0 ? 0 : state.boughtCapperTransportSlots, emptyTmrwMask,
@@ -8719,7 +8670,7 @@ namespace Coordinator
         const std::int32_t liveSlots = m_fast ? m_fast->snap().totalWaitingLiveCombatTransportSlots : 0;
         return {0, funds, coverage, claims, m_input.friendlyDirectCapital, effectiveDirectVehicles(),
                 m_input.friendlyCombatUnitCount, initialScreens(), m_input.friendlyIndirectCount,
-                m_input.friendlyCapperCount, m_input.friendlyAntiAirCapital,
+                m_input.friendlyCapperCount,
                 std::move(initStops),
                 initialNavalState(),
                 liveSlots,

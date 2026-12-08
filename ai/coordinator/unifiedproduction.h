@@ -136,6 +136,7 @@ namespace Coordinator
     struct ProductionEnemyUnit
     {
         int knowledgeUnitIndex{NO_UNIT};
+        int templateIndex{-1};
         TilePoint tile{INVALID_TILE};
         int gridId{-1};
         MilliFunds replacementCost{0};
@@ -679,7 +680,6 @@ namespace Coordinator
             MilliFunds directCapital{0};
             std::int32_t directCount{0};
             std::int32_t indirectCount{0};
-            MilliFunds antiSubCapital{0};
             MilliFunds stealthCapital{0};
             friend bool operator==(const NavalState &, const NavalState &) = default;
             auto operator<=>(const NavalState &) const = default;
@@ -939,10 +939,6 @@ namespace Coordinator
 
         MilliFunds scheduledIncomeForWave(std::int32_t wave, std::span<const std::int32_t> claims) const;
 
-        bool templateAntiAirCapable(int tmplIdx) const;
-
-        bool templateAntiSubCapable(int tmplIdx) const;
-
         NavalState initialNavalState() const;
 
         static DynamicBitMask makeCombatBoardMask(std::int32_t totalSlots, std::int32_t boughtSlots,
@@ -958,7 +954,6 @@ namespace Coordinator
             ScreenInventory screens{};
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{-1};
             std::span<const std::int32_t> threatStopTurns;
             const NavalState * navalState{nullptr};
             std::int32_t combatTransportSlots{0};
@@ -1017,7 +1012,6 @@ namespace Coordinator
             ScreenInventory screens;
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             std::vector<std::int32_t> threatStopTurns;
             NavalState naval;
             std::int32_t combatTransportSlots{0};
@@ -1043,7 +1037,6 @@ namespace Coordinator
             ScreenInventory screens;
             std::int32_t indirectCount{0};
             std::int32_t capperCount{0};
-            MilliFunds antiAirCapital{0};
             NavalState naval;
             std::int32_t combatTransportSlots{0};
             DynamicBitMask supportReservationMask;
@@ -1088,8 +1081,6 @@ namespace Coordinator
             bool combatPresenceChanged{false};
             bool screensChanged{false};
             bool indirectChanged{false};
-            bool aaChanged{false};
-            bool liveAirCoverageChanged{false};
             bool neutralContestCoverageChanged{false};
             bool navalChanged{false};
             bool combatTransportSlotsChanged{false};
