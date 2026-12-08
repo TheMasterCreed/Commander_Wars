@@ -1497,12 +1497,22 @@ namespace Coordinator::ProdLiveInternal
             site.defenseStars = std::max<qint32>(0, ctx.map.getTerrain(prop.x, prop.y)->getBaseDefense());
             if (isHostile && pPropOwner != nullptr)
             {
-                const MilliFunds eFunds = ctx.ownerFunds(*pPropOwner);
-                const MilliFunds eInc = ctx.ownerIncome(*pPropOwner);
-                site.ownerAvailableFunds = eFunds + eInc;
-                site.ownerLiquidFunds = eFunds + eInc;
-                site.ownerIncome = eInc;
-                site.ownerNetPerTurnIncome = eInc;
+                if (optMirrorOwnInput != nullptr && prop.ownerId == ctx.mainPlayer.getPlayerID())
+                {
+                    site.ownerAvailableFunds = optMirrorOwnInput->currentFunds;
+                    site.ownerLiquidFunds = optMirrorOwnInput->currentFunds + optMirrorOwnInput->nextTurnIncome;
+                    site.ownerIncome = optMirrorOwnInput->nextTurnIncome;
+                    site.ownerNetPerTurnIncome = optMirrorOwnInput->nextTurnIncome;
+                }
+                else
+                {
+                    const MilliFunds eFunds = ctx.ownerFunds(*pPropOwner);
+                    const MilliFunds eInc = ctx.ownerIncome(*pPropOwner);
+                    site.ownerAvailableFunds = eFunds + eInc;
+                    site.ownerLiquidFunds = eFunds + eInc;
+                    site.ownerIncome = eInc;
+                    site.ownerNetPerTurnIncome = eInc;
+                }
             }
             const QStringList & ownerAllowed = isHostile && pPropOwner != nullptr
                 ? ctx.ownerBuildList(*pPropOwner) : viewerAllowed;
@@ -1558,34 +1568,6 @@ namespace Coordinator::ProdLiveInternal
                     roster.openWave0Tiles.push_back(site.tile);
             }
             roster.input.sites.push_back(std::move(site));
-        }
-
-        if (optMirrorOwnInput != nullptr)
-        {
-            const auto & mainIn = *optMirrorOwnInput;
-            for (const auto & ourSite : mainIn.sites)
-            {
-                if (ourSite.owner != OwnerSign::Ours)
-                    continue;
-                UnifiedProductionSite mirrorSite;
-                mirrorSite.tile = ourSite.tile;
-                mirrorSite.owner = OwnerSign::Enemy;
-                mirrorSite.buildingId = ourSite.buildingId;
-                mirrorSite.ownerAvailableFunds = mainIn.currentFunds;
-                mirrorSite.ownerLiquidFunds = mainIn.currentFunds + mainIn.nextTurnIncome;
-                mirrorSite.ownerIncome = mainIn.nextTurnIncome;
-                mirrorSite.ownerNetPerTurnIncome = mainIn.nextTurnIncome;
-                for (const int ti : ourSite.buildableTemplateIndices)
-                {
-                    if (ti >= 0 && static_cast<std::size_t>(ti) < mainIn.templates.size())
-                    {
-                        mirrorSite.buildableTemplateIndices.push_back(
-                            ensureTemplateForSide(ctx, roster, mainIn.templates[static_cast<std::size_t>(ti)].unitId, ourSite.tile));
-                    }
-                }
-                roster.siteEnemyOwnerId.push_back(ctx.mainPlayer.getPlayerID());
-                roster.input.sites.push_back(std::move(mirrorSite));
-            }
         }
         for (const auto & prop : ctx.properties)
         {
