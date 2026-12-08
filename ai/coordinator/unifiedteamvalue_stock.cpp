@@ -437,17 +437,44 @@ namespace Coordinator
             }
         };
 
+        struct EnemyStratRiskKey
+        {
+            std::vector<std::uint64_t> words;
+            std::size_t hash{0};
+
+            friend bool operator==(const EnemyStratRiskKey & a, const EnemyStratRiskKey & b)
+            {
+                return a.hash == b.hash && a.words == b.words;
+            }
+        };
+
+        struct EnemyStratRiskKeyHash
+        {
+            std::size_t operator()(const EnemyStratRiskKey & k) const noexcept { return k.hash; }
+        };
+
+        struct EnemyStratRiskVal
+        {
+            MilliFunds risk{0};
+            std::int64_t chargedWork{0};
+        };
+
+        static constexpr std::size_t WORKER_RISK_CACHE_MAX_ENTRIES = 512;
+
         std::unordered_map<SeqStockCacheKey, SeqStockCacheEntry, SeqStockCacheKeyHash> seqStockCache;
         std::unordered_map<ConservedEnemyEtaKey, std::vector<int>, ConservedEnemyEtaKeyHash> conservedEnemyEtaCache;
         std::unordered_map<EnemyRepairFuelKey, MilliFunds, EnemyRepairFuelKeyHash> enemyRepairCache;
         std::unordered_map<FactorySpawnCacheKey, std::vector<CapThreatDef>, FactorySpawnCacheKeyHash> factorySpawnCache;
         std::unordered_map<RevTurnSteppedKey, std::vector<std::int32_t>, RevTurnSteppedKeyHash> revTurnSteppedCache;
+        std::unordered_map<EnemyStratRiskKey, EnemyStratRiskVal, EnemyStratRiskKeyHash> enemyStratRiskCache;
+        std::vector<std::pair<EnemyStratRiskKey, EnemyStratRiskVal>> deltaEnemyStratRisk;
 
         void init()
         {
             seqStockCache.reserve(STOCK_MEMO_INITIAL_BUCKETS);
             conservedEnemyEtaCache.reserve(ETA_CACHE_INITIAL_BUCKETS);
             factorySpawnCache.reserve(FACTORY_SPAWN_CACHE_INITIAL_BUCKETS);
+            enemyStratRiskCache.reserve(STOCK_MEMO_INITIAL_BUCKETS);
         }
 
         void clear()
@@ -457,6 +484,8 @@ namespace Coordinator
             enemyRepairCache.clear();
             factorySpawnCache.clear();
             revTurnSteppedCache.clear();
+            enemyStratRiskCache.clear();
+            deltaEnemyStratRisk.clear();
             for (auto & records : strategicTravel)
                 records.clear();
             for (auto & rings : overflowTravel)
@@ -3055,7 +3084,7 @@ namespace Coordinator
                 rawTrT = 0;
             }
             else if (trField != nullptr && dockCell < trField->size() &&
-                     (*trField)[dockCell] < std::numeric_limits<std::int32_t>::max())
+                     (*trField)[dockCell] < UNIFIED_UNREACHABLE_COST)
             {
                 rawTrT = TeamValueDetail::turnSteppedTurns((*trField)[dockCell], trMove);
             }
@@ -4115,7 +4144,7 @@ namespace Coordinator
                             if (dTile == trPos)
                                 sailTLoaded = 1;
                             else if (trFieldFromPos != nullptr && dCell < trFieldFromPos->size() &&
-                                     (*trFieldFromPos)[dCell] < std::numeric_limits<std::int32_t>::max())
+                                     (*trFieldFromPos)[dCell] < UNIFIED_UNREACHABLE_COST)
                                 sailTLoaded = std::max(1, TeamValueDetail::turnSteppedTurns((*trFieldFromPos)[dCell], trMove));
                             if (sailTLoaded > responseTurns)
                                 continue;
@@ -4184,7 +4213,7 @@ namespace Coordinator
                         if (eTile == trPos)
                             trToEmbT = 0;
                         else if (trFieldFromPos != nullptr && eCell < trFieldFromPos->size() &&
-                                 (*trFieldFromPos)[eCell] < std::numeric_limits<std::int32_t>::max())
+                                 (*trFieldFromPos)[eCell] < UNIFIED_UNREACHABLE_COST)
                             trToEmbT = TeamValueDetail::turnSteppedTurns((*trFieldFromPos)[eCell], trMove);
                         if (trToEmbT >= UNIFIED_UNREACHABLE_COST)
                             continue;
@@ -4192,7 +4221,7 @@ namespace Coordinator
                         if (eTile == cand.pPos)
                             pToEmbT = 0;
                         else if (cMove > 0 && pField != nullptr && eCell < pField->size() &&
-                                 (*pField)[eCell] < std::numeric_limits<std::int32_t>::max())
+                                 (*pField)[eCell] < UNIFIED_UNREACHABLE_COST)
                             pToEmbT = TeamValueDetail::turnSteppedTurns((*pField)[eCell], cMove);
                         if (pToEmbT >= UNIFIED_UNREACHABLE_COST)
                             continue;
@@ -4702,12 +4731,14 @@ namespace Coordinator
         }
         state->workerTravelDeltaSlots.clear();
         state->enemyRepairCache.clear();
+        state->deltaEnemyStratRisk.clear();
     }
 
     std::shared_ptr<UnifiedTeamEvaluator::StockMemoState> UnifiedTeamEvaluator::extractWorkerStockDelta(
         StockMemoState * state)
     {
-        if (state == nullptr || (state->workerTravelDeltaSlots.empty() && state->enemyRepairCache.empty()))
+        if (state == nullptr ||
+            (state->workerTravelDeltaSlots.empty() && state->enemyRepairCache.empty() && state->deltaEnemyStratRisk.empty()))
             return nullptr;
         auto delta = std::make_shared<StockMemoState>();
         delta->workerTravelDeltaSlots = state->workerTravelDeltaSlots;
@@ -4721,6 +4752,7 @@ namespace Coordinator
             dstRecs[uIdx] = state->strategicTravel[ctxIdx][uIdx];
         }
         delta->enemyRepairCache = std::move(state->enemyRepairCache);
+        delta->deltaEnemyStratRisk = std::move(state->deltaEnemyStratRisk);
         return delta;
     }
 
@@ -4747,6 +4779,8 @@ namespace Coordinator
         }
         for (const auto & [k, v] : delta->enemyRepairCache)
             dst->enemyRepairCache.try_emplace(k, v);
+        for (const auto & [k, v] : delta->deltaEnemyStratRisk)
+            dst->enemyStratRiskCache.try_emplace(k, v);
     }
 
     std::optional<double> UnifiedTeamEvaluator::isOnlyHitByDeterred(
@@ -4865,7 +4899,16 @@ namespace Coordinator
         if (m_local.width <= 0 || m_local.height <= 0 || !m_static)
             return blocked;
 
-        const PostReplyBoardState state = resolvePostReplyState(eval, vacateKills, deterredShooters, stateOverride);
+        const PostReplyBoardState * cachedState = stateOverride;
+        if (cachedState == nullptr && m_fast && m_fast->postReplyState.sourceEval == &eval &&
+            vacateKills.empty() && deterredShooters.empty())
+        {
+            cachedState = &m_fast->postReplyState;
+        }
+        PostReplyBoardState localState;
+        const PostReplyBoardState & state = cachedState != nullptr
+            ? *cachedState
+            : (localState = buildPostReplyBoardState(eval, vacateKills, deterredShooters));
 
         const int capPts = m_stockField.capturePointsToCapture() > 0
             ? m_stockField.capturePointsToCapture() : DEFAULT_CAP_PTS;
@@ -5477,7 +5520,16 @@ namespace Coordinator
             m_lastStockWitnessTurnByNode.clear();
             return 0;
         }
-        const PostReplyBoardState state = resolvePostReplyState(eval, vacateKills, deterredShooters, stateOverride);
+        const PostReplyBoardState * cachedState = stateOverride;
+        if (cachedState == nullptr && m_fast && m_fast->postReplyState.sourceEval == &eval &&
+            vacateKills.empty() && deterredShooters.empty())
+        {
+            cachedState = &m_fast->postReplyState;
+        }
+        PostReplyBoardState localState;
+        const PostReplyBoardState & state = cachedState != nullptr
+            ? *cachedState
+            : (localState = buildPostReplyBoardState(eval, vacateKills, deterredShooters));
 
         if (!m_stockContext.valid() || m_stockContext.nodeCount() == 0)
         {
@@ -5931,7 +5983,16 @@ namespace Coordinator
             ? m_stockField.capturePointsToCapture() : DEFAULT_CAP_PTS;
         const int baseHorizon = m_stockField.horizonTurns() > 0
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-        const PostReplyBoardState state = resolvePostReplyState(eval, vacateKills, deterredShooters, stateOverride);
+        const PostReplyBoardState * cachedState = stateOverride;
+        if (cachedState == nullptr && m_fast && m_fast->postReplyState.sourceEval == &eval &&
+            vacateKills.empty() && deterredShooters.empty())
+        {
+            cachedState = &m_fast->postReplyState;
+        }
+        PostReplyBoardState localState;
+        const PostReplyBoardState & state = cachedState != nullptr
+            ? *cachedState
+            : (localState = buildPostReplyBoardState(eval, vacateKills, deterredShooters));
 
         const auto enemyDefs = StockHelper::buildSideDefenders(*this, state, true);
         const auto friendlyDefs = StockHelper::buildSideDefenders(*this, state, false);
@@ -6770,9 +6831,114 @@ namespace Coordinator
             else
                 riskTargets.push_back({ownProp.tile, OwnerSign::Ours, ownProp.isHq, false, NO_UNIT, oneTurn, baseHorizon});
         }
+        StockMemoState * localStock = m_fast ? m_fast->stockMemo.get() : nullptr;
+        const StockMemoState * masterStock =
+            (m_isWorkerClone && m_masterOwner != nullptr && m_masterOwner->m_fast)
+                ? m_masterOwner->m_fast->stockMemo.get()
+                : nullptr;
+        StockMemoState::EnemyStratRiskKey riskKey;
+        const bool canMemoRisk = (masterStock != nullptr || localStock != nullptr) && !m_strategicTravelBudgetExhausted;
+        if (canMemoRisk)
+        {
+            constexpr std::size_t RISK_KEY_HEADER_WORDS = 4;
+            constexpr std::size_t RISK_KEY_WORDS_PER_FDEF = 8;
+            constexpr std::size_t RISK_KEY_WORDS_PER_EDEF = 2;
+            constexpr std::size_t RISK_KEY_WORDS_PER_CAP = 7;
+            riskKey.words.reserve(
+                RISK_KEY_HEADER_WORDS +
+                friendlyDefs.size() * RISK_KEY_WORDS_PER_FDEF +
+                enemyDefs.size() * RISK_KEY_WORDS_PER_EDEF +
+                enemyCappers.size() * RISK_KEY_WORDS_PER_CAP +
+                riskTargets.size());
+            auto pushW = [&](std::uint64_t w) {
+                riskKey.words.push_back(w);
+                riskKey.hash = hashCombine(riskKey.hash, static_cast<std::size_t>(w));
+            };
+            const auto pairW = [](std::int32_t a, std::int32_t b) {
+                return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << HALF_WORD_BITS) |
+                    static_cast<std::uint32_t>(b);
+            };
+            pushW(pairW(baseHorizon, capPts));
+            pushW(pairW(hasConcededMask ? 1 : 0, static_cast<std::int32_t>(friendlyDefs.size())));
+            pushW(pairW(static_cast<std::int32_t>(enemyDefs.size()), static_cast<std::int32_t>(enemyCappers.size())));
+            pushW(static_cast<std::uint64_t>(riskTargets.size()));
+            for (const auto & fd : friendlyDefs)
+            {
+                pushW(pairW(fd.ki, fd.moveBudget));
+                pushW(pairW(fd.pos.x, fd.pos.y));
+                pushW(std::bit_cast<std::uint64_t>(fd.hp == 0.0 ? 0.0 : fd.hp));
+                if (hasConcededMask && fd.ki >= 0 &&
+                    static_cast<std::size_t>(fd.ki) < m_fast->overmatch.friendlyConcededMask.size() &&
+                    m_fast->overmatch.friendlyConcededMask[static_cast<std::size_t>(fd.ki)] != 0)
+                {
+                    const auto idx = static_cast<std::size_t>(fd.ki);
+                    const auto & ov = m_fast->overmatch;
+                    const int ovT = idx < ov.friendlyOvermatchTurn.size() ? ov.friendlyOvermatchTurn[idx] : 0;
+                    const int cT = idx < ov.friendlyCausalTurn.size() ? ov.friendlyCausalTurn[idx] : 0;
+                    const MilliFunds oL = idx < ov.friendlyOvermatchLoss.size() ? ov.friendlyOvermatchLoss[idx] : 0;
+                    const double f1H = idx < ov.friendlyPostF1Hp.size() ? ov.friendlyPostF1Hp[idx] : 0.0;
+                    const double cH = idx < ov.friendlyCausalPostHp.size() ? ov.friendlyCausalPostHp[idx] : 0.0;
+                    pushW(pairW(1, ovT));
+                    pushW(static_cast<std::uint64_t>(oL));
+                    pushW(std::bit_cast<std::uint64_t>(f1H == 0.0 ? 0.0 : f1H));
+                    pushW(std::bit_cast<std::uint64_t>(cH == 0.0 ? 0.0 : cH));
+                    pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(cT)));
+                }
+                else
+                {
+                    pushW(0);
+                }
+            }
+            for (const auto & ed : enemyDefs)
+            {
+                pushW(pairW(ed.ki, ed.pos.x));
+                pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(ed.pos.y)));
+            }
+            for (const auto & ec : enemyCappers)
+            {
+                pushW(pairW(ec.ki, ec.cargoKi));
+                pushW(pairW(ec.pos.x, ec.pos.y));
+                pushW(pairW(ec.activeCapTile.x, ec.activeCapTile.y));
+                pushW(std::bit_cast<std::uint64_t>(ec.hp == 0.0 ? 0.0 : ec.hp));
+                pushW(pairW(ec.steps, ec.carried));
+                const std::int32_t flags = (ec.fromLoadedTransport ? 1 : 0) | (ec.firedInE0 ? 2 : 0);
+                pushW(pairW(ec.baseDelay, flags));
+                pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(ec.capTurns)));
+            }
+            for (const auto & rt : riskTargets)
+                pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(rt.neutralOurBestTurn)));
+            const StockMemoState::EnemyStratRiskVal * riskHit = nullptr;
+            if (masterStock != nullptr)
+            {
+                if (const auto it = masterStock->enemyStratRiskCache.find(riskKey);
+                    it != masterStock->enemyStratRiskCache.end())
+                    riskHit = &it->second;
+            }
+            if (riskHit == nullptr && localStock != nullptr)
+            {
+                if (const auto it = localStock->enemyStratRiskCache.find(riskKey);
+                    it != localStock->enemyStratRiskCache.end())
+                    riskHit = &it->second;
+            }
+            if (riskHit != nullptr && m_work > riskHit->chargedWork)
+            {
+                m_work -= riskHit->chargedWork;
+                return {hqSafe, riskHit->risk};
+            }
+        }
+        const auto riskStartWork = m_work;
         const MilliFunds totalRisk = StockHelper::solveConservedEnemyStrategicRisk(
             *this, friendlyDefs, enemyCappers, travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
             capPts, baseHorizon, riskTargets);
+        if (canMemoRisk && localStock != nullptr && !m_strategicTravelBudgetExhausted && !m_workerNeedsMainThread)
+        {
+            if (m_isWorkerClone && localStock->enemyStratRiskCache.size() >= StockMemoState::WORKER_RISK_CACHE_MAX_ENTRIES)
+                localStock->enemyStratRiskCache.clear();
+            const StockMemoState::EnemyStratRiskVal val{totalRisk, riskStartWork - m_work};
+            if (m_isWorkerClone)
+                localStock->deltaEnemyStratRisk.emplace_back(riskKey, val);
+            localStock->enemyStratRiskCache.emplace(std::move(riskKey), val);
+        }
         return {hqSafe, totalRisk};
     }
 
@@ -7455,10 +7621,12 @@ namespace Coordinator
         std::span<const int> vacateKills,
         std::span<const int> deterredShooters) const
     {
-        const PostReplyBoardState state =
-            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
+        const bool useCached = m_fast && m_fast->postReplyState.sourceEval == &eval &&
+            vacateKills.empty() && deterredShooters.empty();
+        PostReplyBoardState localState;
+        const PostReplyBoardState & state = useCached
             ? m_fast->postReplyState
-            : buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+            : (localState = buildPostReplyBoardState(eval, vacateKills, deterredShooters));
         return computeSideRepairAndFuelValue(eval, state, false) -
             computeSideRepairAndFuelValue(eval, state, true);
     }
@@ -7468,10 +7636,12 @@ namespace Coordinator
         std::span<const int> vacateKills,
         std::span<const int> deterredShooters) const
     {
-        const PostReplyBoardState state =
-            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && deterredShooters.empty())
+        const bool useCached = m_fast && m_fast->postReplyState.sourceEval == &eval &&
+            vacateKills.empty() && deterredShooters.empty();
+        PostReplyBoardState localState;
+        const PostReplyBoardState & state = useCached
             ? m_fast->postReplyState
-            : buildPostReplyBoardState(eval, vacateKills, deterredShooters);
+            : (localState = buildPostReplyBoardState(eval, vacateKills, deterredShooters));
         std::vector<SurvivingStealthFriendly> out;
         out.reserve(m_unitCount);
         for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
@@ -7763,7 +7933,7 @@ namespace Coordinator
                 capDef = m_local.defense(capKi, propTile);
             capCountersMelee = unitCanCounterAtDistance(capKi, 1);
             if (hasValidProd)
-                capTmplIdx = StockHelper::resolveProdTemplateIdxByUnitId(m_productionModel->input(), known.unitId);
+                capTmplIdx = StockHelper::cachedProdTemplateIdxForUnit(*this, capKi);
         }
         else
         {
@@ -8031,8 +8201,7 @@ namespace Coordinator
                      static_cast<std::size_t>(ld.lu.ki) < m_knowledge.units().size())
             {
                 const auto & prodIn = m_productionModel->input();
-                const int defTmplIdx = StockHelper::resolveProdTemplateIdxByUnitId(
-                    prodIn, m_knowledge.units()[static_cast<std::size_t>(ld.lu.ki)].unitId);
+                const int defTmplIdx = StockHelper::cachedProdTemplateIdxForUnit(*this, ld.lu.ki);
                 if (defTmplIdx >= 0 && static_cast<std::size_t>(capTmplIdx) < prodIn.templates[static_cast<std::size_t>(defTmplIdx)].baseDamageVsTemplate.size())
                     bD = prodIn.templates[static_cast<std::size_t>(defTmplIdx)].baseDamageVsTemplate[static_cast<std::size_t>(capTmplIdx)];
                 else if (fallbackCapKi >= 0)

@@ -98,6 +98,11 @@ namespace Coordinator
         std::size_t m_actorCount{0};
         std::vector<BaseCostEntry> m_baseCosts;
         std::size_t m_baseCostCount{0};
+        std::vector<std::int16_t> m_tileBaseDefense;
+        bool m_hasRulesCache{false};
+        std::int32_t m_ruleDefensePerStar{0};
+        bool m_ruleHpScaled{false};
+        CaptureDamageFormula m_ruleFormula{CaptureDamageFormula::AdvanceWars4};
         bool m_hasCombatModifiers{false};
         bool m_profileTimings{false};
         ReplyFactsStats m_stats;

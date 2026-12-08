@@ -1066,15 +1066,24 @@ namespace
             for (const std::int32_t targetIndex : targets)
             {
                 const Coordinator::KnownUnit & victim = units[static_cast<std::size_t>(targetIndex)];
-                if (victim.hpRounded > 0)
+                if (victim.hpRounded <= 0)
+                    continue;
+                const std::int32_t dist =
+                    Coordinator::manhattanDistance(option.destination, TilePoint{victim.x, victim.y});
+                if (dist < minBound || dist > maxBound)
+                    continue;
+                if (std::ranges::find(option.requiredKilledKnowledgeIndices, targetIndex) !=
+                    option.requiredKilledKnowledgeIndices.end())
+                    continue;
+                Unit * pTarget = liveUnit(targetIndex);
+                if (pTarget == option.clearingUnit)
+                    continue;
+                // Skip ACTION_FIRE spGameAction + JS when no in-range target takes positive base damage.
+                if (pTarget == nullptr ||
+                    m_context.oracle.baseDamageAgainst(*actor.pUnit, *pTarget, dist, minBound, maxBound) > 0.0)
                 {
-                    const std::int32_t dist =
-                        Coordinator::manhattanDistance(option.destination, TilePoint{victim.x, victim.y});
-                    if (dist >= minBound && dist <= maxBound)
-                    {
-                        anyInRange = true;
-                        break;
-                    }
+                    anyInRange = true;
+                    break;
                 }
             }
             if (!anyInRange)

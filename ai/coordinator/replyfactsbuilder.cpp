@@ -195,9 +195,18 @@ namespace Coordinator
           m_height(knowledge.height()),
           m_tiles(static_cast<std::size_t>(std::max<std::int32_t>(0, knowledge.width())) *
                   static_cast<std::size_t>(std::max<std::int32_t>(0, knowledge.height()))),
+          m_tileBaseDefense(static_cast<std::size_t>(std::max<std::int32_t>(0, knowledge.width())) *
+                            static_cast<std::size_t>(std::max<std::int32_t>(0, knowledge.height())), -1),
           m_hasCombatModifiers(mapHasCombatModifiers(map)),
           m_profileTimings(std::getenv("COW_UNIFIED_PROFILE") != nullptr)
     {
+        if (GameRules * pRules = m_map.getGameRules(); pRules != nullptr)
+        {
+            m_hasRulesCache = true;
+            m_ruleDefensePerStar = pRules->getTerrainDefense();
+            m_ruleHpScaled = pRules->getHpDefenseReduction();
+            m_ruleFormula = damageFormula(pRules->getDamageFormula());
+        }
     }
 
     const KnownUnit & ReplyFactsBuilder::known(std::int32_t knowledgeIndex) const
@@ -453,7 +462,35 @@ namespace Coordinator
         const auto started = m_profileTimings ? Clock::now() : Clock::time_point{};
         auto facts = std::make_shared<ReplyFacts>();
         facts->tile = cachedTileFacts(destination);
-        facts->terrain = projectedTerrainRule(m_map,actor, destination);
+        if (!m_hasCombatModifiers && m_hasRulesCache &&
+            destination.x >= 0 && destination.y >= 0 && destination.x < m_width && destination.y < m_height)
+        {
+            // Without COs, Terrain::getDefense equals max(0, getBaseDefense()) when actor uses terrain defense.
+            TerrainDefenseRule rule;
+            rule.luck = REPLY_TERRAIN_LUCK;
+            rule.defensePerStar = m_ruleDefensePerStar;
+            rule.hpScaled = m_ruleHpScaled;
+            rule.formula = m_ruleFormula;
+            if (actor.useTerrainDefense())
+            {
+                const std::size_t slot = static_cast<std::size_t>(destination.y) * static_cast<std::size_t>(m_width) +
+                    static_cast<std::size_t>(destination.x);
+                std::int16_t & cachedStars = m_tileBaseDefense[slot];
+                if (cachedStars < 0)
+                {
+                    Terrain * pTerrain = m_map.getTerrain(destination.x, destination.y);
+                    cachedStars = pTerrain != nullptr
+                        ? static_cast<std::int16_t>(std::max<qint32>(0, pTerrain->getBaseDefense()))
+                        : std::int16_t{0};
+                }
+                rule.stars = cachedStars;
+            }
+            facts->terrain = rule;
+        }
+        else
+        {
+            facts->terrain = projectedTerrainRule(m_map, actor, destination);
+        }
         facts->actorRealHp = actor.getHp();
         const KnownUnit & actorUnit = known(actorIndex);
         const bool applyCoScale = m_hasCombatModifiers;
