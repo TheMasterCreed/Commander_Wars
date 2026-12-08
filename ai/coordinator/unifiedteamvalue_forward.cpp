@@ -864,6 +864,143 @@ namespace Coordinator
             return safeEnd;
         }
 
+        struct WingmanMatchResult
+        {
+            std::size_t allyIdx{0};
+            int allyFt{0};
+            double allyHit{0.0};
+        };
+
+        static MilliFunds computeCoverRetaliationNet(
+            const UnifiedTeamEvaluator & self,
+            const FwdUnitEntry & w,
+            double wHp,
+            const TerrainDefenseRule & wDef,
+            int wDist,
+            const FwdUnitEntry & s,
+            double sHp,
+            const TerrainDefenseRule & sDef)
+        {
+            if (wHp <= 0.0 || sHp <= 0.0)
+                return 0;
+            const double wBase = self.maxWeaponBaseDamage(w.ki, s.ki, wDist);
+            if (wBase <= 0.0)
+                return 0;
+            const double rawW = terrainReducedDamage(sDef, wBase, wHp, ceilHpSteps(sHp));
+            const double wHit = engineShotDamage(rawW);
+            if (wHit <= 0.0)
+                return 0;
+            const double sAfterW = engineHpAfterReply(sHp, wHit);
+            const MilliFunds sLossW = combatCapitalLoss(s.cost, sHp, sAfterW);
+            MilliFunds wCtrLoss = 0;
+            if (sAfterW > 0.0 && self.unitCanCounterAtDistance(s.ki, wDist))
+            {
+                const double sCtrW = self.maxWeaponBaseDamage(s.ki, w.ki, wDist);
+                if (sCtrW > 0.0)
+                {
+                    const double rawWC = sameActionCounterDamage(wDef, sCtrW, sHp, rawW, ceilHpSteps(wHp));
+                    wCtrLoss = combatCapitalLoss(w.cost, wHp, engineHpAfterReply(wHp, engineShotDamage(rawWC)));
+                }
+            }
+            return std::max<MilliFunds>(0, sLossW - wCtrLoss);
+        }
+
+        static WingmanMatchResult findBestAttackerWingmanMatch(
+            const UnifiedTeamEvaluator & self,
+            int horizon,
+            std::span<const FwdUnitEntry> shooters,
+            std::size_t si,
+            const FwdUnitEntry & w,
+            std::span<const std::uint8_t> allyMatchedWingman)
+        {
+            WingmanMatchResult best{shooters.size(), horizon, 0.0};
+            for (std::size_t ai = 0; ai < shooters.size(); ++ai)
+            {
+                if (ai == si || (!allyMatchedWingman.empty() && allyMatchedWingman[ai] != 0))
+                    continue;
+                const auto & ally = shooters[ai];
+                if (!ally.hasWeapons || ally.usedInF1Ret || ally.readyTurn >= horizon)
+                    continue;
+                const double aBase = self.maxWeaponBaseDamage(ally.ki, w.ki, ally.minR);
+                if (aBase <= 0.0)
+                    continue;
+                const int aMc = self.attackRingPathCost(ally.ki, ally.pos, w.pos, ally.minR, ally.maxR);
+                int aFt = horizon;
+                if (ally.canMoveAndFire)
+                {
+                    if (aMc == 0)
+                        aFt = ally.readyTurn;
+                    else if (ally.move > 0)
+                    {
+                        const int mt = aMc <= ally.move ? 1
+                            : self.unitAttackRingTurnSteppedTurns(ally.ki, ally.pos, w.pos, ally.move, ally.minR, ally.maxR);
+                        if (mt < UNIFIED_UNREACHABLE_COST)
+                            aFt = std::max(ally.readyTurn, ally.readyTurn - 1 + mt);
+                    }
+                }
+                else if (aMc == 0 && !ally.mustVacateProp)
+                {
+                    aFt = ally.readyTurn;
+                }
+                if (aFt >= horizon)
+                    continue;
+                const double aRaw = terrainReducedDamage(TerrainDefenseRule{}, aBase, ally.hp, ceilHpSteps(w.hp));
+                const double aHit = engineShotDamage(aRaw);
+                if (aHit <= 0.0)
+                    continue;
+                const double wAfterA = engineHpAfterReply(w.hp, aHit);
+                const MilliFunds wLossA = combatCapitalLoss(w.cost, w.hp, wAfterA);
+                MilliFunds aCtr = 0;
+                const int aDist = aMc == 0 ? std::clamp(manhattanDistance(ally.pos, w.pos), ally.minR, ally.maxR) : ally.maxR;
+                if (wAfterA > 0.0 && self.unitCanCounterAtDistance(w.ki, aDist))
+                {
+                    const double wRetA = self.maxWeaponBaseDamage(w.ki, ally.ki, aDist);
+                    if (wRetA > 0.0)
+                    {
+                        const double rawAC = sameActionCounterDamage(
+                            TerrainDefenseRule{}, wRetA, w.hp, aRaw, ceilHpSteps(ally.hp));
+                        aCtr = combatCapitalLoss(ally.cost, ally.hp, engineHpAfterReply(ally.hp, engineShotDamage(rawAC)));
+                    }
+                }
+                if (wLossA > aCtr && (aFt < best.allyFt || (aFt == best.allyFt && aHit > best.allyHit)))
+                {
+                    best.allyIdx = ai;
+                    best.allyFt = aFt;
+                    best.allyHit = aHit;
+                }
+            }
+            return best;
+        }
+
+        static MilliFunds coverRetaliationNetAtSquare(
+            const UnifiedTeamEvaluator & self,
+            const FwdUnitEntry & c,
+            double cHp,
+            int cMove,
+            int cMaxReach,
+            const FwdUnitEntry & att,
+            double attPostHp,
+            TilePoint checkSq)
+        {
+            const int md = manhattanDistance(c.pos, checkSq);
+            bool reaches = false;
+            if (cMove == 0)
+                reaches = (md >= c.minR && md <= c.maxR);
+            else if (cMaxReach < 0 || md <= cMaxReach)
+                reaches = self.unitThreatensInOneTurn(c.ki, c.pos, checkSq, cMove, c.minR, c.maxR);
+            if (!reaches)
+                return 0;
+            const int cDist = (cMove == 0) ? std::clamp(md, c.minR, c.maxR) : c.minR;
+            const TerrainDefenseRule checkDef = self.m_local.defense
+                ? self.m_local.defense(att.ki, checkSq) : TerrainDefenseRule{};
+            TerrainDefenseRule cDef{};
+            if (cMove == 0 && self.m_local.defense)
+                cDef = self.m_local.defense(c.ki, c.pos);
+            else if (cMove > 0 && cDist == 1)
+                cDef = self.bestMeleeFiringDefense(c.ki, c.pos, checkSq, cMove, std::max(1, cMove));
+            return computeCoverRetaliationNet(self, c, cHp, cDef, cDist, att, attPostHp, checkDef);
+        }
+
         static bool canPullbackToCover(
             const UnifiedTeamEvaluator & self,
             std::span<const FwdUnitEntry> defenders,
@@ -872,10 +1009,15 @@ namespace Coordinator
             std::span<const std::uint8_t> coverClaimed,
             const FwdUnitEntry & att,
             const FwdUnitEntry & tgt,
+            bool attStationary,
+            double attPostHp,
+            std::int32_t attFt,
             MilliFunds arcNetLoss,
             std::size_t & coverIdxOut)
         {
             coverIdxOut = defenders.size();
+            if (arcNetLoss <= 0 || attPostHp <= 0.0 || (att.maxR > 1 && !attStationary))
+                return false;
             if (tgt.grid < 0 || static_cast<std::size_t>(tgt.grid) >= self.m_local.grids.size() || tgt.move <= 0)
                 return false;
             const auto & grid = self.m_local.grids[static_cast<std::size_t>(tgt.grid)];
@@ -907,9 +1049,9 @@ namespace Coordinator
             }
             if (survEscTiles.empty())
                 return false;
-            const TerrainDefenseRule attDef = self.m_local.defense
-                ? self.m_local.defense(att.ki, att.pos) : TerrainDefenseRule{};
-            const int attSteps = ceilHpSteps(att.hp);
+            const int attEffGrid = self.effectiveGridId(att.grid);
+            const auto * attGrid = (attEffGrid >= 0 && static_cast<std::size_t>(attEffGrid) < self.m_local.grids.size())
+                ? &self.m_local.grids[static_cast<std::size_t>(attEffGrid)] : &grid;
             const int tgtMinStep = self.gridMinStepCost(tgt.grid);
             const int tgtMaxSteps = tgtMinStep >= 1 ? (tgt.move / tgtMinStep) : -1;
             for (std::size_t ci = 0; ci < defenders.size(); ++ci)
@@ -917,55 +1059,51 @@ namespace Coordinator
                 if (coverClaimed[ci] != 0)
                     continue;
                 const auto & c = defenders[ci];
-                if (c.ki == tgt.ki || !c.hasWeapons || c.hp <= 0.0 || c.usedInF1Ret || c.readyTurn > 1)
+                if (c.ki == tgt.ki || !c.hasWeapons || c.hp <= 0.0 || c.usedInF1Ret || c.readyTurn > attFt ||
+                    (c.f1ShotsUsed > 0 && c.f1ShotsUsed >= c.maxAmmo))
+                {
+                    continue;
+                }
+                if (self.maxWeaponBaseDamage(c.ki, att.ki, c.minR) <= 0.0)
                     continue;
                 const int cMove = c.canMoveAndFire ? c.move : 0;
                 const int cEffGrid = self.effectiveGridId(c.grid);
                 const int cMinStep = cEffGrid >= 0 ? self.gridMinStepCost(cEffGrid) : 0;
+                const int cMaxReach = (cMove > 0 && cMinStep >= 1) ? (cMove / cMinStep + c.maxR) : -1;
+                if (att.maxR > 1)
+                {
+                    // Stationary indirect attacker fires from att.pos, never from tgt's fallback tile q.
+                    if (coverRetaliationNetAtSquare(self, c, c.hp, cMove, cMaxReach, att, attPostHp, att.pos) >= arcNetLoss)
+                    {
+                        coverIdxOut = ci;
+                        return true;
+                    }
+                    continue;
+                }
                 if (tgtMaxSteps >= 0 && (cMove == 0 || cMinStep >= 1))
                 {
                     const int cMaxSteps = (cMove > 0 && cMinStep >= 1) ? (cMove / cMinStep) : 0;
                     if (manhattanDistance(c.pos, tgt.pos) > tgtMaxSteps + cMaxSteps + c.maxR + 1)
                         continue;
                 }
-                const double cBase = self.maxWeaponBaseDamage(c.ki, att.ki, c.minR);
-                if (cBase <= 0.0)
-                    continue;
-                const double rawRet = terrainReducedDamage(attDef, cBase, c.hp, attSteps);
-                const double retHit = engineShotDamage(rawRet);
-                const MilliFunds attRetLoss = combatCapitalLoss(att.cost, att.hp, engineHpAfterReply(att.hp, retHit));
-                if (attRetLoss < arcNetLoss && engineHpAfterReply(att.hp, retHit) > 0.0)
-                    continue;
-                const int cMaxReach = (cMove > 0 && cMinStep >= 1) ? (cMove / cMinStep + c.maxR) : -1;
                 for (const TilePoint q : survEscTiles)
                 {
+                    bool anyEnterableFireSq = false;
                     bool sqCovered = true;
                     for (const EntryDirection dir : ENTRY_DIRECTIONS)
                     {
                         const StepVector sv = entryStep(dir);
                         const TilePoint fireSq{q.x + sv.dx, q.y + sv.dy};
-                        if (att.maxR == 1 && !grid.onGrid(fireSq.x, fireSq.y))
+                        if (!attGrid->onGrid(fireSq.x, fireSq.y) || !UnifiedTeamEvaluator::tileEnterable(*attGrid, fireSq))
                             continue;
-                        const TilePoint checkSq = (att.maxR > 1) ? q : fireSq;
-                        const int md = manhattanDistance(c.pos, checkSq);
-                        bool reaches = false;
-                        if (cMove == 0)
-                        {
-                            reaches = (md >= c.minR && md <= c.maxR);
-                        }
-                        else if (cMaxReach < 0 || md <= cMaxReach)
-                        {
-                            reaches = self.unitThreatensInOneTurn(c.ki, c.pos, checkSq, cMove, c.minR, c.maxR);
-                        }
-                        if (!reaches)
+                        anyEnterableFireSq = true;
+                        if (coverRetaliationNetAtSquare(self, c, c.hp, cMove, cMaxReach, att, attPostHp, fireSq) < arcNetLoss)
                         {
                             sqCovered = false;
                             break;
                         }
-                        if (att.maxR > 1)
-                            break;
                     }
-                    if (sqCovered)
+                    if (sqCovered && anyEnterableFireSq)
                     {
                         coverIdxOut = ci;
                         return true;
@@ -1062,8 +1200,6 @@ namespace Coordinator
                 return 0;
             const auto & s = shooters[si];
             const auto & d = defenders[di];
-            if (!s.canMoveAndFire && mc > 0)
-                return 0;
             const TilePoint targetPos = (s.minR > 1 || mc == 0) ? s.pos : d.pos;
             const TerrainDefenseRule sWingmanDef = ((s.minR > 1 || mc == 0) && self.m_local.defense)
                 ? self.m_local.defense(s.ki, s.pos) : TerrainDefenseRule{};
@@ -1097,25 +1233,8 @@ namespace Coordinator
                 // Turn-1 reachability has no turn-boundary quantization so canUnitReachAttack matches turnSteppedTurns <= 1.
                 if (!self.canUnitReachAttack(w.ki, w.pos, targetPos, wMove, w.minR, w.maxR))
                     continue;
-                const double rawW = terrainReducedDamage(sWingmanDef, wBase, w.hp, ceilHpSteps(sAfterSame));
-                const double wHit = engineShotDamage(rawW);
-                if (wHit <= 0.0)
-                    continue;
-                const double sAfterW = engineHpAfterReply(sAfterSame, wHit);
-                const MilliFunds sLossW = combatCapitalLoss(s.cost, sAfterSame, sAfterW);
-                MilliFunds wCtrLoss = 0;
-                if (sAfterW > 0.0 && self.unitCanCounterAtDistance(s.ki, w.minR))
-                {
-                    const double sCtrW = self.maxWeaponBaseDamage(s.ki, w.ki, w.minR);
-                    if (sCtrW > 0.0)
-                    {
-                        const double rawWC = sameActionCounterDamage(
-                            TerrainDefenseRule{}, sCtrW, sAfterSame, rawW, ceilHpSteps(w.hp));
-                        wCtrLoss = combatCapitalLoss(
-                            w.cost, w.hp, engineHpAfterReply(w.hp, engineShotDamage(rawWC)));
-                    }
-                }
-                const MilliFunds wNet = sLossW - wCtrLoss;
+                const MilliFunds wNet = computeCoverRetaliationNet(
+                    self, w, w.hp, TerrainDefenseRule{}, w.minR, s, sAfterSame, sWingmanDef);
                 if (wNet > 0)
                     wingmanThreats.emplace_back(wNet, wi);
             }
@@ -1129,94 +1248,19 @@ namespace Coordinator
             for (const auto & [wNet, wi] : wingmanThreats)
             {
                 const auto & w = defenders[wi];
-                std::size_t bestAi = shooters.size();
-                int bestAFt = horizon;
-                double bestAHit = 0.0;
-                for (std::size_t ai = 0; ai < shooters.size(); ++ai)
+                const auto wm = findBestAttackerWingmanMatch(self, horizon, shooters, si, w, allyMatchedWingman);
+                if (wm.allyIdx < shooters.size())
                 {
-                    if (ai == si || allyMatchedWingman[ai] != 0)
-                        continue;
-                    const auto & ally = shooters[ai];
-                    if (!ally.hasWeapons || ally.usedInF1Ret || ally.readyTurn >= horizon)
-                        continue;
-                    const double aBase = self.maxWeaponBaseDamage(ally.ki, w.ki, ally.minR);
-                    if (aBase <= 0.0)
-                        continue;
-                    const int aMc = self.attackRingPathCost(ally.ki, ally.pos, w.pos, ally.minR, ally.maxR);
-                    int aFt = horizon;
-                    if (ally.canMoveAndFire)
+                    allyMatchedWingman[wm.allyIdx] = 1;
+                    effFt = std::max(effFt, wm.allyFt);
+                    const double wRemHp = engineHpAfterReply(w.hp, wm.allyHit);
+                    const MilliFunds remWNet = computeCoverRetaliationNet(
+                        self, w, wRemHp, TerrainDefenseRule{}, w.minR, s, sAfterSame, sWingmanDef);
+                    if (remWNet > 0)
                     {
-                        if (aMc == 0)
-                            aFt = ally.readyTurn;
-                        else if (ally.move > 0)
-                        {
-                            const int mt = aMc <= ally.move ? 1
-                                : self.unitAttackRingTurnSteppedTurns(ally.ki, ally.pos, w.pos, ally.move, ally.minR, ally.maxR);
-                            if (mt < UNIFIED_UNREACHABLE_COST)
-                                aFt = std::max(ally.readyTurn, ally.readyTurn - 1 + mt);
-                        }
-                    }
-                    else if (aMc == 0 && !ally.mustVacateProp)
-                    {
-                        aFt = ally.readyTurn;
-                    }
-                    if (aFt >= horizon)
-                        continue;
-                    const double aRaw = terrainReducedDamage(TerrainDefenseRule{}, aBase, ally.hp, ceilHpSteps(w.hp));
-                    const double aHit = engineShotDamage(aRaw);
-                    if (aHit <= 0.0)
-                        continue;
-                    const double wAfterA = engineHpAfterReply(w.hp, aHit);
-                    const MilliFunds wLossA = combatCapitalLoss(w.cost, w.hp, wAfterA);
-                    MilliFunds aCtr = 0;
-                    const int aDist = aMc == 0 ? std::clamp(manhattanDistance(ally.pos, w.pos), ally.minR, ally.maxR) : ally.maxR;
-                    if (wAfterA > 0.0 && self.unitCanCounterAtDistance(w.ki, aDist))
-                    {
-                        const double wRetA = self.maxWeaponBaseDamage(w.ki, ally.ki, aDist);
-                        if (wRetA > 0.0)
-                        {
-                            const double rawAC = sameActionCounterDamage(
-                                TerrainDefenseRule{}, wRetA, w.hp, aRaw, ceilHpSteps(ally.hp));
-                            aCtr = combatCapitalLoss(ally.cost, ally.hp, engineHpAfterReply(ally.hp, engineShotDamage(rawAC)));
-                        }
-                    }
-                    if (wLossA > aCtr && (aFt < bestAFt || (aFt == bestAFt && aHit > bestAHit)))
-                    {
-                        bestAi = ai;
-                        bestAFt = aFt;
-                        bestAHit = aHit;
-                    }
-                }
-                if (bestAi < shooters.size())
-                {
-                    allyMatchedWingman[bestAi] = 1;
-                    effFt = std::max(effFt, bestAFt);
-                    const double wRemHp = engineHpAfterReply(w.hp, bestAHit);
-                    if (wRemHp > 0.0)
-                    {
-                        const double wBase = self.maxWeaponBaseDamage(w.ki, s.ki, w.minR);
-                        const double rawWR = terrainReducedDamage(sWingmanDef, wBase, wRemHp, ceilHpSteps(sAfterSame));
-                        const double wHitR = engineShotDamage(rawWR);
-                        const double sAfterWR = engineHpAfterReply(sAfterSame, wHitR);
-                        const MilliFunds sLossWR = combatCapitalLoss(s.cost, sAfterSame, sAfterWR);
-                        MilliFunds wCtrR = 0;
-                        if (sAfterWR > 0.0 && self.unitCanCounterAtDistance(s.ki, w.minR))
-                        {
-                            const double sCtrW = self.maxWeaponBaseDamage(s.ki, w.ki, w.minR);
-                            if (sCtrW > 0.0)
-                            {
-                                const double rawWCR = sameActionCounterDamage(
-                                    TerrainDefenseRule{}, sCtrW, sAfterSame, rawWR, ceilHpSteps(wRemHp));
-                                wCtrR = combatCapitalLoss(w.cost, wRemHp, engineHpAfterReply(wRemHp, engineShotDamage(rawWCR)));
-                            }
-                        }
-                        const MilliFunds remWNet = std::max<MilliFunds>(0, sLossWR - wCtrR);
-                        if (remWNet > 0)
-                        {
-                            checkedAdd(uncoveredNet, remWNet);
-                            if (uncoveredNet >= arcNet)
-                                return arcNet;
-                        }
+                        checkedAdd(uncoveredNet, remWNet);
+                        if (uncoveredNet >= arcNet)
+                            return arcNet;
                     }
                 }
                 else
@@ -1472,7 +1516,10 @@ namespace Coordinator
             out.baseNet = out.dLoss - out.sCtr;
             if (out.baseNet <= 0)
                 return out;
-            if (!timing.usedFromTileT1 && (s.canMoveAndFire || out.ft > 1))
+            // Static Turn-0 wingman cover applies to 1-turn contact, stationary arcs, or slower targets unable to use pullback cover.
+            const bool applyStaticWingman = (s.canMoveAndFire && (timing.mc <= s.move || d.move < s.move)) ||
+                (timing.mc == 0 && out.ft > 1);
+            if (!timing.usedFromTileT1 && applyStaticWingman)
             {
                 out.wingmanPenalty = computeUncoveredWingmanPenalty(
                     self, horizon, shooters, defenders, si, di, timing.mc, out.sAfterSame, out.baseNet,
@@ -1485,50 +1532,12 @@ namespace Coordinator
             return out;
         }
 
-        struct CachedSidePairTiming
-        {
-            double baseDmg{0.0};
-            ArcReachTiming timing;
-            ArcTradeOutcome trade;
-            bool active{false};
-            bool hasTrade{false};
-        };
-
-        static bool anyReachableShooterAffectedByCausalPreStrike(
-            std::span<const CachedSidePairTiming> cachedTimings,
-            std::span<const FwdUnitEntry> shooters,
-            std::size_t dCount,
-            std::span<const std::int32_t> attMinStrikeTurn,
-            std::span<const double> attPostStrikeHp)
-        {
-            const std::size_t sCount = shooters.size();
-            if (dCount == 0 || cachedTimings.size() < sCount * dCount ||
-                attMinStrikeTurn.size() < sCount || attPostStrikeHp.size() < sCount)
-                return true;
-            for (std::size_t si = 0; si < sCount; ++si)
-            {
-                const std::int32_t strikeT = attMinStrikeTurn[si];
-                if (attPostStrikeHp[si] == shooters[si].hp)
-                    continue;
-                const std::size_t rowBase = si * dCount;
-                for (std::size_t di = 0; di < dCount; ++di)
-                {
-                    const auto & entry = cachedTimings[rowBase + di];
-                    if (entry.active && entry.timing.ft > strikeT)
-                        return true;
-                }
-            }
-            return false;
-        }
-
         static MilliFunds buildSideFlow(
             const UnifiedTeamEvaluator & self,
             UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo, int horizon,
             int minAllowedTurn,
             std::span<const FwdUnitEntry> shooters,
             std::span<const FwdUnitEntry> defenders,
-            std::span<const std::int32_t> attMinStrikeTurn,
-            std::span<const double> attPostStrikeHp,
             std::uint32_t defOccGen, const std::vector<std::uint32_t> & defOccGrid,
             const std::vector<int> & defKiGrid,
             std::vector<MilliFunds> & rightProfitOut,
@@ -1539,9 +1548,7 @@ namespace Coordinator
             std::vector<int> & primaryTargetOut,
             std::vector<double> & t1StrikeDmgOut,
             std::vector<std::int32_t> & defCausalStrikeTurnOut,
-            std::vector<double> & defPostStrikeHpOut,
-            std::vector<CachedSidePairTiming> * timingCacheOut = nullptr,
-            const std::vector<CachedSidePairTiming> * timingCacheIn = nullptr)
+            std::vector<double> & defPostStrikeHpOut)
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
@@ -1553,8 +1560,6 @@ namespace Coordinator
             defPostStrikeHpOut.resize(dCount);
             for (std::size_t di = 0; di < dCount; ++di)
                 defPostStrikeHpOut[di] = defenders[di].hp;
-            if (timingCacheOut != nullptr)
-                timingCacheOut->assign(sCount * dCount, CachedSidePairTiming{});
             if (sCount == 0 || dCount == 0)
             {
                 rightProfitOut.assign(dCount, 0);
@@ -1562,7 +1567,6 @@ namespace Coordinator
                 leftProfitOut.assign(sCount, 0);
                 return 0;
             }
-            const bool useCachedTiming = timingCacheIn != nullptr && timingCacheIn->size() == sCount * dCount;
             std::vector<ForwardArcCandidate> candidates;
             std::vector<ForwardArcCandidate> indirectArcs;
             candidates.reserve(sCount * dCount);
@@ -1579,6 +1583,15 @@ namespace Coordinator
             }
             std::vector<std::uint8_t> pullbackCoverClaimed(dCount, 0);
             std::vector<std::uint8_t> allyMatchedWingman(sCount, 0);
+            struct PendingFlowArc
+            {
+                std::size_t si{0};
+                std::size_t di{0};
+                ArcReachTiming timing;
+                ArcTradeOutcome trade;
+            };
+            std::vector<PendingFlowArc> pendingArcs;
+            pendingArcs.reserve(sCount * dCount);
 
             for (std::size_t si = 0; si < sCount; ++si)
             {
@@ -1586,88 +1599,68 @@ namespace Coordinator
                 if (!s.hasWeapons || s.usedInF1Ret || s.readyTurn >= horizon || s.hp <= 0.0 ||
                     (s.f1ShotsUsed > 0 && s.f1ShotsUsed >= s.maxAmmo))
                     continue;
-                const std::size_t rowBase = si * dCount;
                 for (std::size_t di = 0; di < dCount; ++di)
                 {
                     if (defVisible[di] == 0)
                         continue;
                     const auto & d = defenders[di];
-                    const double dBaseHp = d.hp;
-                    if (dBaseHp <= 0.0 || d.cost <= 0)
+                    if (d.hp <= 0.0 || d.cost <= 0)
                         continue;
-                    double baseDmg = 0.0;
-                    ArcReachTiming timing;
-                    if (useCachedTiming)
-                    {
-                        const auto & cached = (*timingCacheIn)[rowBase + di];
-                        if (!cached.active)
-                            continue;
-                        baseDmg = cached.baseDmg;
-                        timing = cached.timing;
-                    }
-                    else
-                    {
-                        baseDmg = self.maxWeaponBaseDamage(s.ki, d.ki, s.minR);
-                        if (baseDmg <= 0.0)
-                            continue;
-                        timing = computeArcReachTiming(
-                            self, horizon, minAllowedTurn, s, d, defOccGen, defOccGrid, defKiGrid, false);
-                        if (!timing.reachable)
-                            continue;
-                        if (timingCacheOut != nullptr)
-                            (*timingCacheOut)[rowBase + di] = CachedSidePairTiming{.baseDmg = baseDmg, .timing = timing, .active = true};
-                    }
-                    // Apply strictly-earlier causal pre-strike damage only (never preempt equal-turn shots).
-                    double sEffHp = s.hp;
-                    if (!attMinStrikeTurn.empty() && timing.ft > attMinStrikeTurn[si])
-                        sEffHp = attPostStrikeHp[si];
-                    if (sEffHp <= 0.0)
+                    const double baseDmg = self.maxWeaponBaseDamage(s.ki, d.ki, s.minR);
+                    if (baseDmg <= 0.0)
                         continue;
-                    ArcTradeOutcome trade;
-                    if (useCachedTiming && sEffHp == s.hp && (*timingCacheIn)[rowBase + di].hasTrade)
-                    {
-                        trade = (*timingCacheIn)[rowBase + di].trade;
-                    }
-                    else
-                    {
-                        trade = computeArcTrade(
-                            self, horizon, shooters, defenders, si, di, sEffHp, baseDmg, timing, allyMatchedWingman);
-                        if (timingCacheOut != nullptr && sEffHp == s.hp)
-                        {
-                            (*timingCacheOut)[rowBase + di].trade = trade;
-                            (*timingCacheOut)[rowBase + di].hasTrade = true;
-                        }
-                    }
+                    const ArcReachTiming timing = computeArcReachTiming(
+                        self, horizon, minAllowedTurn, s, d, defOccGen, defOccGrid, defKiGrid, false);
+                    if (!timing.reachable)
+                        continue;
+                    const ArcTradeOutcome trade = computeArcTrade(
+                        self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing, allyMatchedWingman);
                     if (!trade.valid)
                         continue;
-                    if (trade.ft >= 2 && d.move >= s.move)
-                    {
-                        std::size_t covIdx = dCount;
-                        if (canPullbackToCover(
-                                self, defenders, defOccGen, defOccGrid, pullbackCoverClaimed, s, d, trade.net, covIdx))
-                        {
-                            if (covIdx < dCount)
-                                pullbackCoverClaimed[covIdx] = 1;
-                            continue;
-                        }
-                    }
-                    const MilliFunds dLiveCap = combatCapitalLoss(d.cost, dBaseHp, 0.0);
-                    if (dLiveCap <= 0)
-                        continue;
-                    const double share = std::min(1.0, static_cast<double>(trade.net) / static_cast<double>(dLiveCap));
-                    const std::int64_t cap = std::clamp<std::int64_t>(
-                        std::llround(share * static_cast<double>(TeamValueDetail::BIPARTITE_FLOW_SCALE)),
-                        std::int64_t{1}, TeamValueDetail::BIPARTITE_FLOW_SCALE);
-                    bestTurnOut[di] = std::min(bestTurnOut[di], trade.ft);
-                    ForwardArcCandidate arc{
-                        si, di, trade.ft, horizon, cap, dLiveCap, trade.net,
-                        s.minR == 1 && timing.mc > 0, timing.meleeSlots, trade.hit};
-                    candidates.push_back(arc);
-                    if (s.minR > 1)
-                        indirectArcs.push_back(arc);
-                    if (trade.ft == 1)
-                        t1StrikeDmgOut[di] = std::max(t1StrikeDmgOut[di], trade.hit);
+                    pendingArcs.push_back(PendingFlowArc{si, di, timing, trade});
                 }
+            }
+            // Resolve pullback cover chronologically (earliest ft, weakest net first) so stronger attackers keep clean strikes.
+            std::stable_sort(pendingArcs.begin(), pendingArcs.end(), [](const PendingFlowArc & a, const PendingFlowArc & b) {
+                return std::tuple{a.trade.ft, a.trade.net, a.si, a.di} <
+                    std::tuple{b.trade.ft, b.trade.net, b.si, b.di};
+            });
+            for (const auto & pa : pendingArcs)
+            {
+                const std::size_t si = pa.si;
+                const std::size_t di = pa.di;
+                const auto & s = shooters[si];
+                const auto & d = defenders[di];
+                const auto & timing = pa.timing;
+                const auto & trade = pa.trade;
+                if (trade.ft >= 2 && d.move >= s.move)
+                {
+                    std::size_t covIdx = dCount;
+                    if (canPullbackToCover(
+                            self, defenders, defOccGen, defOccGrid, pullbackCoverClaimed,
+                            s, d, timing.stationary, trade.sAfterSame, trade.ft, trade.net, covIdx))
+                    {
+                        if (covIdx < dCount)
+                            pullbackCoverClaimed[covIdx] = 1;
+                        continue;
+                    }
+                }
+                const MilliFunds dLiveCap = combatCapitalLoss(d.cost, d.hp, 0.0);
+                if (dLiveCap <= 0)
+                    continue;
+                const double share = std::min(1.0, static_cast<double>(trade.net) / static_cast<double>(dLiveCap));
+                const std::int64_t cap = std::clamp<std::int64_t>(
+                    std::llround(share * static_cast<double>(TeamValueDetail::BIPARTITE_FLOW_SCALE)),
+                    std::int64_t{1}, TeamValueDetail::BIPARTITE_FLOW_SCALE);
+                bestTurnOut[di] = std::min(bestTurnOut[di], trade.ft);
+                ForwardArcCandidate arc{
+                    si, di, trade.ft, horizon, cap, dLiveCap, trade.net,
+                    s.minR == 1 && timing.mc > 0, timing.meleeSlots, trade.hit};
+                candidates.push_back(arc);
+                if (s.minR > 1)
+                    indirectArcs.push_back(arc);
+                if (trade.ft == 1)
+                    t1StrikeDmgOut[di] = std::max(t1StrikeDmgOut[di], trade.hit);
             }
             if (candidates.empty())
             {
@@ -1708,6 +1701,7 @@ namespace Coordinator
                     indMinTurn[ia.shooterIdx] = std::min(indMinTurn[ia.shooterIdx], ia.firstTurn);
                 std::vector<std::pair<std::int32_t, double>> localThreats;
                 auto & threatsScratch = self.m_fast ? self.m_fast->safeEndThreatsScratch : localThreats;
+                std::vector<std::int32_t> indArcSafeEnd(indirectArcs.size(), 0);
                 for (std::size_t si = 0; si < sCount; ++si)
                 {
                     const std::int32_t firstT = indMinTurn[si];
@@ -1717,16 +1711,32 @@ namespace Coordinator
                     const int maxShots = std::max(0, s.maxAmmo - s.f1ShotsUsed);
                     if (maxShots <= 1)
                         continue;
-                    const std::int32_t safeEnd = computeSafeEndAt(self, defenders, horizon, s, s.pos, threatsScratch);
+                    const std::int32_t safeEndPos = computeSafeEndAt(self, defenders, horizon, s, s.pos, threatsScratch);
+                    // Moving indirects leave s.pos to fire from the target ring, so clamp safeEnd by forward firing-ring threat.
+                    std::int32_t safeEnd = 0;
+                    for (std::size_t iai = 0; iai < indirectArcs.size(); ++iai)
+                    {
+                        const auto & ia = indirectArcs[iai];
+                        if (ia.shooterIdx != si)
+                            continue;
+                        const int md = manhattanDistance(s.pos, defenders[ia.targetIdx].pos);
+                        const bool isStationaryArc = !s.mustVacateProp && md >= s.minR && md <= s.maxR;
+                        const std::int32_t arcSafeEnd = isStationaryArc
+                            ? safeEndPos
+                            : std::min(safeEndPos, computeSafeEndAt(self, defenders, horizon, s, defenders[ia.targetIdx].pos, threatsScratch));
+                        indArcSafeEnd[iai] = arcSafeEnd;
+                        safeEnd = std::max(safeEnd, arcSafeEnd);
+                    }
                     const int extraCap = std::min<int>(maxShots - 1, safeEnd - firstT - 1);
                     for (int step = 1; step <= extraCap; ++step)
                     {
                         const std::int32_t t = firstT + step;
                         const std::size_t vLeft = totalLeft++;
                         extraOwner.push_back(si);
-                        for (const auto & ia : indirectArcs)
+                        for (std::size_t iai = 0; iai < indirectArcs.size(); ++iai)
                         {
-                            if (ia.shooterIdx != si || ia.firstTurn > t || t >= safeEnd)
+                            const auto & ia = indirectArcs[iai];
+                            if (ia.shooterIdx != si || ia.firstTurn > t || t >= indArcSafeEnd[iai])
                                 continue;
                             const MilliFunds profT = (ia.targetCap * (horizon - t)) / horizon;
                             if (profT > 0)
@@ -2911,6 +2921,14 @@ namespace Coordinator
             std::vector<std::uint8_t> targetHasF1Attacker(dCount, 0);
             std::vector<std::uint8_t> allyMatchedWingman(sCount, 0);
             std::vector<std::uint8_t> pullbackCoverClaimed(dCount, 0);
+            struct PendingF1FloorArc
+            {
+                std::size_t si{0};
+                std::size_t di{0};
+                ArcReachTiming timing;
+                ArcTradeOutcome trade;
+            };
+            std::vector<PendingF1FloorArc> pendingFloorArcs;
 
             for (std::size_t si = 0; si < sCount; ++si)
             {
@@ -2938,27 +2956,16 @@ namespace Coordinator
                         self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing, allyMatchedWingman);
                     if (!trade.valid || (trade.ft > 1 && s.minR > 1))
                         continue;
-                    if (trade.ft >= 2 && d.move >= s.move)
+                    if (trade.ft >= 2)
                     {
-                        std::size_t covIdx = dCount;
-                        if (canPullbackToCover(
-                                self, defenders, defOccGen, defOccGrid, pullbackCoverClaimed, s, d, trade.net, covIdx))
-                        {
-                            if (covIdx < dCount)
-                                pullbackCoverClaimed[covIdx] = 1;
-                            continue;
-                        }
+                        pendingFloorArcs.push_back(PendingF1FloorArc{si, di, timing, trade});
+                        continue;
                     }
                     const MilliFunds dLiveCap = combatCapitalLoss(d.cost, dBaseHp, 0.0);
                     const MilliFunds effNet = std::min(trade.net, dLiveCap);
                     const MilliFunds profit = (effNet * (horizon - trade.ft)) / horizon;
                     if (profit <= 0)
                         continue;
-                    if (trade.ft >= 2)
-                    {
-                        laterDirectProfits.emplace_back(si, di, profit);
-                        continue;
-                    }
                     targetHasF1Attacker[di] = 1;
                     bestTurnOut[di] = std::min(bestTurnOut[di], 1);
                     f1ArcsOut.push_back(F1ArcCandidate{
@@ -2966,6 +2973,33 @@ namespace Coordinator
                         trade.fireDist, baseDmg, trade.dDef, trade.dDefHp, trade.sDef, trade.wingmanPenalty,
                         effNet, profit, trade.hit, trade.sAfterSame});
                 }
+            }
+            std::stable_sort(pendingFloorArcs.begin(), pendingFloorArcs.end(),
+                             [](const PendingF1FloorArc & a, const PendingF1FloorArc & b) {
+                                 return std::tuple{a.trade.ft, a.trade.net, a.si, a.di} <
+                                     std::tuple{b.trade.ft, b.trade.net, b.si, b.di};
+                             });
+            for (const auto & pa : pendingFloorArcs)
+            {
+                const auto & s = shooters[pa.si];
+                const auto & d = defenders[pa.di];
+                if (d.move >= s.move)
+                {
+                    std::size_t covIdx = dCount;
+                    if (canPullbackToCover(
+                            self, defenders, defOccGen, defOccGrid, pullbackCoverClaimed,
+                            s, d, pa.timing.stationary, pa.trade.sAfterSame, pa.trade.ft, pa.trade.net, covIdx))
+                    {
+                        if (covIdx < dCount)
+                            pullbackCoverClaimed[covIdx] = 1;
+                        continue;
+                    }
+                }
+                const MilliFunds dLiveCap = combatCapitalLoss(d.cost, d.hp, 0.0);
+                const MilliFunds effNet = std::min(pa.trade.net, dLiveCap);
+                const MilliFunds profit = (effNet * (horizon - pa.trade.ft)) / horizon;
+                if (profit > 0)
+                    laterDirectProfits.emplace_back(pa.si, pa.di, profit);
             }
             laterFloorByShooterOut.assign(sCount, 0);
             for (const auto & [si, di, prof] : laterDirectProfits)
@@ -3645,7 +3679,7 @@ namespace Coordinator
             }
         }
 
-        // Turn 2+ integral matching with zero equal-turn preemption and symmetric strictly-earlier causality.
+        // Pass-2 (ft >= 2) stays simultaneous without speculative multi-turn preemption cliffs; Turn-1 F1 already updates PostF1 HP.
         std::vector<MilliFunds> ourRightProfit;
         std::vector<std::int64_t> ourRightUsed;
         std::vector<MilliFunds> ourLeftProfit;
@@ -3655,12 +3689,11 @@ namespace Coordinator
         std::vector<double> t1HitOnOpp;
         std::vector<std::int32_t> oppCausalTurn;
         std::vector<double> oppCausalPostHp;
-        std::vector<ForwardCombatHelper::CachedSidePairTiming> ourTimings;
-        MilliFunds dOurs2 = ForwardCombatHelper::buildSideFlow(
-            *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2, oursPostF1, oppsPostF1, {}, {},
+        const MilliFunds dOurs2 = ForwardCombatHelper::buildSideFlow(
+            *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2, oursPostF1, oppsPostF1,
             occOppF1Gen, occOppGenGrid, occOppKiGrid,
             ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
-            t1HitOnOpp, oppCausalTurn, oppCausalPostHp, &ourTimings, nullptr);
+            t1HitOnOpp, oppCausalTurn, oppCausalPostHp);
 
         std::vector<MilliFunds> oppRightProfit;
         std::vector<std::int64_t> oppRightUsed;
@@ -3671,39 +3704,16 @@ namespace Coordinator
         std::vector<double> t1HitOnOur;
         std::vector<std::int32_t> ourCausalTurn;
         std::vector<double> ourCausalPostHp;
-        std::vector<ForwardCombatHelper::CachedSidePairTiming> oppTimings;
-        MilliFunds dOpps2 = ForwardCombatHelper::buildSideFlow(
-            *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2, oppsPostF1, oursPostF1, {}, {},
+        const MilliFunds dOpps2 = ForwardCombatHelper::buildSideFlow(
+            *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2, oppsPostF1, oursPostF1,
             occOurF1Gen, occOurGenGrid, occOurKiGrid,
             oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
-            t1HitOnOur, ourCausalTurn, ourCausalPostHp, &oppTimings, nullptr);
+            t1HitOnOur, ourCausalTurn, ourCausalPostHp);
 
-        const bool anyOppPreStrike = ForwardCombatHelper::anyReachableShooterAffectedByCausalPreStrike(
-            ourTimings, oursPostF1, oppsPostF1.size(), ourCausalTurn, ourCausalPostHp);
-        const bool anyOurPreStrike = ForwardCombatHelper::anyReachableShooterAffectedByCausalPreStrike(
-            oppTimings, oppsPostF1, oursPostF1.size(), oppCausalTurn, oppCausalPostHp);
-        std::vector<std::int32_t> finalOppCausalTurn = oppCausalTurn;
-        std::vector<double> finalOppCausalPostHp = oppCausalPostHp;
-        std::vector<std::int32_t> finalOurCausalTurn = ourCausalTurn;
-        std::vector<double> finalOurCausalPostHp = ourCausalPostHp;
-        if (anyOppPreStrike)
-        {
-            dOurs2 = ForwardCombatHelper::buildSideFlow(
-                *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2,
-                oursPostF1, oppsPostF1, ourCausalTurn, ourCausalPostHp,
-                occOppF1Gen, occOppGenGrid, occOppKiGrid,
-                ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
-                t1HitOnOpp, finalOppCausalTurn, finalOppCausalPostHp, nullptr, &ourTimings);
-        }
-        if (anyOurPreStrike)
-        {
-            dOpps2 = ForwardCombatHelper::buildSideFlow(
-                *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2,
-                oppsPostF1, oursPostF1, oppCausalTurn, oppCausalPostHp,
-                occOurF1Gen, occOurGenGrid, occOurKiGrid,
-                oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
-                t1HitOnOur, finalOurCausalTurn, finalOurCausalPostHp, nullptr, &oppTimings);
-        }
+        const std::vector<std::int32_t> & finalOppCausalTurn = oppCausalTurn;
+        const std::vector<double> & finalOppCausalPostHp = oppCausalPostHp;
+        const std::vector<std::int32_t> & finalOurCausalTurn = ourCausalTurn;
+        const std::vector<double> & finalOurCausalPostHp = ourCausalPostHp;
 
         const MilliFunds dOurs = ourF1.totalProfit + dOurs2;
         const MilliFunds dOpps = oppF1.totalProfit + dOpps2;
