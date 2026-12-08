@@ -3682,27 +3682,27 @@ namespace Coordinator
             ourTimings, oursPostF1, oppsPostF1.size(), ourCausalTurn, ourCausalPostHp);
         const bool anyOurPreStrike = ForwardCombatHelper::anyReachableShooterAffectedByCausalPreStrike(
             oppTimings, oppsPostF1, oursPostF1.size(), oppCausalTurn, oppCausalPostHp);
+        std::vector<std::int32_t> finalOppCausalTurn = oppCausalTurn;
+        std::vector<double> finalOppCausalPostHp = oppCausalPostHp;
+        std::vector<std::int32_t> finalOurCausalTurn = ourCausalTurn;
+        std::vector<double> finalOurCausalPostHp = ourCausalPostHp;
         if (anyOppPreStrike)
         {
-            std::vector<std::int32_t> dummyT;
-            std::vector<double> dummyHp;
             dOurs2 = ForwardCombatHelper::buildSideFlow(
                 *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2,
                 oursPostF1, oppsPostF1, ourCausalTurn, ourCausalPostHp,
                 occOppF1Gen, occOppGenGrid, occOppKiGrid,
                 ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
-                t1HitOnOpp, dummyT, dummyHp, nullptr, &ourTimings);
+                t1HitOnOpp, finalOppCausalTurn, finalOppCausalPostHp, nullptr, &ourTimings);
         }
         if (anyOurPreStrike)
         {
-            std::vector<std::int32_t> dummyT;
-            std::vector<double> dummyHp;
             dOpps2 = ForwardCombatHelper::buildSideFlow(
                 *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2,
                 oppsPostF1, oursPostF1, oppCausalTurn, oppCausalPostHp,
                 occOurF1Gen, occOurGenGrid, occOurKiGrid,
                 oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
-                t1HitOnOur, dummyT, dummyHp, nullptr, &oppTimings);
+                t1HitOnOur, finalOurCausalTurn, finalOurCausalPostHp, nullptr, &oppTimings);
         }
 
         const MilliFunds dOurs = ourF1.totalProfit + dOurs2;
@@ -3713,10 +3713,16 @@ namespace Coordinator
             auto & ov = m_fast->overmatch;
             ov.friendlyOvermatchLoss.assign(m_unitCount, 0);
             ov.friendlyOvermatchTurn.assign(m_unitCount, horizon);
+            ov.friendlyPostF1Hp.assign(m_unitCount, UNIFIED_HP_STEPS_DOUBLE);
+            ov.friendlyCausalPostHp.assign(m_unitCount, UNIFIED_HP_STEPS_DOUBLE);
+            ov.friendlyCausalTurn.assign(m_unitCount, horizon);
             ov.friendlyConcededMask.assign(m_unitCount, 0);
             ov.friendlyUncommittedMask.assign(m_unitCount, 1);
             ov.enemyOvermatchLoss.assign(m_unitCount, 0);
             ov.enemyOvermatchTurn.assign(m_unitCount, horizon);
+            ov.enemyPostF1Hp.assign(m_unitCount, UNIFIED_HP_STEPS_DOUBLE);
+            ov.enemyCausalPostHp.assign(m_unitCount, UNIFIED_HP_STEPS_DOUBLE);
+            ov.enemyCausalTurn.assign(m_unitCount, horizon);
             ov.enemyConcededMask.assign(m_unitCount, 0);
             ov.enemyUncommittedMask.assign(m_unitCount, 1);
             for (std::size_t fi = 0; fi < ours.size(); ++fi)
@@ -3727,12 +3733,18 @@ namespace Coordinator
                 const MilliFunds fLoss = oppF1.rightProfit[fi] + oppRightProfit[fi];
                 const MilliFunds fEarned = ourF1.leftProfit[fi] + ourLeftProfit[fi];
                 const std::int32_t fTurn = std::min(bestOppF1TurnOnOur[fi], bestOppTurnOnOur[fi]);
-                ov.friendlyOvermatchLoss[static_cast<std::size_t>(ki)] = fLoss;
-                ov.friendlyOvermatchTurn[static_cast<std::size_t>(ki)] = fTurn;
+                const std::size_t u = static_cast<std::size_t>(ki);
+                ov.friendlyOvermatchLoss[u] = fLoss;
+                ov.friendlyOvermatchTurn[u] = fTurn;
+                ov.friendlyPostF1Hp[u] = oursPostF1[fi].hp;
+                if (fi < finalOurCausalPostHp.size())
+                    ov.friendlyCausalPostHp[u] = finalOurCausalPostHp[fi];
+                if (fi < finalOurCausalTurn.size())
+                    ov.friendlyCausalTurn[u] = finalOurCausalTurn[fi];
                 if (fEarned > 0)
-                    ov.friendlyUncommittedMask[static_cast<std::size_t>(ki)] = 0;
+                    ov.friendlyUncommittedMask[u] = 0;
                 if (fLoss > 0 && fLoss > fEarned)
-                    ov.friendlyConcededMask[static_cast<std::size_t>(ki)] = 1;
+                    ov.friendlyConcededMask[u] = 1;
             }
             for (std::size_t ei = 0; ei < opps.size(); ++ei)
             {
@@ -3742,12 +3754,18 @@ namespace Coordinator
                 const MilliFunds eLoss = ourF1.rightProfit[ei] + ourRightProfit[ei];
                 const MilliFunds eEarned = oppF1.leftProfit[ei] + oppLeftProfit[ei];
                 const std::int32_t eTurn = std::min(bestOurF1TurnOnOpp[ei], bestOurTurnOnOpp[ei]);
-                ov.enemyOvermatchLoss[static_cast<std::size_t>(ki)] = eLoss;
-                ov.enemyOvermatchTurn[static_cast<std::size_t>(ki)] = eTurn;
+                const std::size_t u = static_cast<std::size_t>(ki);
+                ov.enemyOvermatchLoss[u] = eLoss;
+                ov.enemyOvermatchTurn[u] = eTurn;
+                ov.enemyPostF1Hp[u] = oppsPostF1[ei].hp;
+                if (ei < finalOppCausalPostHp.size())
+                    ov.enemyCausalPostHp[u] = finalOppCausalPostHp[ei];
+                if (ei < finalOppCausalTurn.size())
+                    ov.enemyCausalTurn[u] = finalOppCausalTurn[ei];
                 if (eEarned > 0)
-                    ov.enemyUncommittedMask[static_cast<std::size_t>(ki)] = 0;
+                    ov.enemyUncommittedMask[u] = 0;
                 if (eLoss > 0 && eLoss > eEarned)
-                    ov.enemyConcededMask[static_cast<std::size_t>(ki)] = 1;
+                    ov.enemyConcededMask[u] = 1;
             }
         }
         const MilliFunds netVal = dOurs - dOpps;

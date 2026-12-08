@@ -259,6 +259,22 @@ namespace Coordinator
                              UnifiedHqRankWorkerFactory hqRankWorkerFactory = {});
         ~UnifiedTeamEvaluator();
 
+        struct DropLiveUnitView
+        {
+            int ki{NO_UNIT};
+            TilePoint pos{INVALID_TILE};
+            double hp{0.0};
+            MilliFunds cost{0};
+            int move{0};
+            int minR{1};
+            int maxR{1};
+            int grid{0};
+            qint32 ownerId{NO_OWNER};
+            bool enemy{false};
+            bool hasWeapon{false};
+            bool firedE0{false};
+        };
+
         static int pawnTravelGrid(const CombatPawn & pawn);
 
         bool repairReplacementBudgetExhausted() const;
@@ -1032,6 +1048,24 @@ namespace Coordinator
             const PostReplyBoardState & state,
             bool forEnemy) const;
         MilliFunds computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
+        double postOvermatchSurvivalHpForUnit(int ki, bool forEnemy, double baseHp, MilliFunds cost, int checkTurn) const;
+        int simulateTransportDropCapperFinishTurn(
+            TilePoint propTile,
+            int arrT,
+            int capPts,
+            int minFinish,
+            int capKi,
+            double capHp,
+            int virtualTemplateIdx,
+            int virtualCapTurns,
+            bool isSilo,
+            bool forEnemy,
+            qint32 transportOwnerId,
+            std::span<const int> convoyGuardAttackers,
+            std::span<const DropLiveUnitView> liveUnits,
+            std::span<const std::uint8_t> friendlyOccCell,
+            std::span<const std::uint8_t> enemyOccCell) const;
+
         std::optional<MilliFunds> computeTransportContinuationValue(const ReplyPassEvaluation & eval,
                                                      std::span<const int> vacateKills = {},
                                                      std::span<const int> deterredShooters = {},
@@ -1370,10 +1404,16 @@ namespace Coordinator
             {
                 std::vector<MilliFunds> friendlyOvermatchLoss;
                 std::vector<int> friendlyOvermatchTurn;
+                std::vector<double> friendlyPostF1Hp;
+                std::vector<double> friendlyCausalPostHp;
+                std::vector<int> friendlyCausalTurn;
                 std::vector<std::uint8_t> friendlyConcededMask;
                 std::vector<std::uint8_t> friendlyUncommittedMask;
                 std::vector<MilliFunds> enemyOvermatchLoss;
                 std::vector<int> enemyOvermatchTurn;
+                std::vector<double> enemyPostF1Hp;
+                std::vector<double> enemyCausalPostHp;
+                std::vector<int> enemyCausalTurn;
                 std::vector<std::uint8_t> enemyConcededMask;
                 std::vector<std::uint8_t> enemyUncommittedMask;
             };

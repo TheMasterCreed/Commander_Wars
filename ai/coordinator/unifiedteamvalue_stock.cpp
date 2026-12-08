@@ -533,20 +533,32 @@ namespace Coordinator
             const auto & cMask = forEnemy ? ov.enemyConcededMask : ov.friendlyConcededMask;
             const auto & oTurn = forEnemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
             const auto & oLoss = forEnemy ? ov.enemyOvermatchLoss : ov.friendlyOvermatchLoss;
+            const auto & f1Hp = forEnemy ? ov.enemyPostF1Hp : ov.friendlyPostF1Hp;
+            const auto & cTurn = forEnemy ? ov.enemyCausalTurn : ov.friendlyCausalTurn;
+            const auto & cHp = forEnemy ? ov.enemyCausalPostHp : ov.friendlyCausalPostHp;
             const std::size_t idx = static_cast<std::size_t>(ki);
             if (idx >= cMask.size() || cMask[idx] == 0)
                 return baseHp;
             if (idx < oTurn.size() && oTurn[idx] > checkTurn)
                 return baseHp;
+            // Combine undiscounted forward causal survival HP with continuous loss ratio so lethal kills reach 0 HP.
+            double survHp = baseHp;
+            if (checkTurn >= 1 && idx < f1Hp.size())
+                survHp = std::min(survHp, f1Hp[idx]);
+            if (idx < cTurn.size() && cTurn[idx] <= checkTurn && idx < cHp.size())
+                survHp = std::min(survHp, cHp[idx]);
+            if (survHp <= 0.0)
+                return 0.0;
             const MilliFunds ovLoss = (idx < oLoss.size()) ? oLoss[idx] : 0;
             if (ovLoss <= 0)
-                return baseHp;
+                return survHp;
             if (cost <= 0)
                 return 0.0;
             const MilliFunds liveCap = combatCapitalLoss(cost, baseHp, 0.0);
             if (liveCap <= 0 || ovLoss >= liveCap)
                 return 0.0;
-            return baseHp * std::max(0.0, 1.0 - static_cast<double>(ovLoss) / static_cast<double>(liveCap));
+            const double ratioHp = baseHp * std::max(0.0, 1.0 - static_cast<double>(ovLoss) / static_cast<double>(liveCap));
+            return std::min(survHp, ratioHp);
         }
 
         static void resolveOvermatchSurplusOverruns(
@@ -1463,160 +1475,6 @@ namespace Coordinator
             return val;
         }
 
-        static int minZeroFactoryRelayCapFinish(
-            const UnifiedTeamEvaluator & self,
-            const ReplyPassEvaluation & eval,
-            const UnifiedTeamEvaluator::PostReplyBoardState & state,
-            const PropertyFacts & prop,
-            bool forEnemy,
-            int capPts,
-            int horizon)
-        {
-            const TilePoint pt{prop.x, prop.y};
-            int bestFin = horizon;
-            for (std::size_t ki = 0; ki < self.m_local.units.size(); ++ki)
-            {
-                const auto & up = self.m_local.units[ki];
-                if (!up.present || up.enemy != forEnemy || !up.capper ||
-                    state.aliveAfterReply[ki] == 0 || state.isLoadBundled[ki] != 0)
-                    continue;
-                const TilePoint uPos = state.posAfterReply[ki];
-                if (uPos == INVALID_TILE)
-                    continue;
-                const double hp = state.hpAfterReply[ki];
-                if (hp <= 0.0)
-                    continue;
-                const int slot = state.actorSlotForKi[ki];
-                if (!forEnemy && slot != NO_UNIT)
-                {
-                    const auto & act = eval.actors[static_cast<std::size_t>(slot)];
-                    const auto & mem = self.m_problem.actors()[static_cast<std::size_t>(act.actorSlot)];
-                    const auto & cand = mem.candidates[static_cast<std::size_t>(act.candidateIndex)];
-                    if (cand.destination == pt && cand.capture.has_value())
-                    {
-                        bestFin = std::min(bestFin, std::max(0, cand.capture->turnsUntilOwned));
-                        continue;
-                    }
-                }
-                const int origHp = (ki < self.m_knowledge.units().size() && self.m_knowledge.units()[ki].hpRounded > 0)
-                    ? self.m_knowledge.units()[ki].hpRounded : UNIT_HP_STEPS;
-                const int origRate = (ki < self.m_knowledge.units().size() && self.m_knowledge.units()[ki].captureRate > 0)
-                    ? self.m_knowledge.units()[ki].captureRate : origHp;
-                const int effRate = std::max(1, replyCaptureRate(
-                    origRate, std::max(0, origHp - ceilHpSteps(hp)), false, origHp));
-                const int f1Delay = (ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 1 : 0;
-                if (uPos == pt && ki < self.m_knowledge.units().size() && self.m_knowledge.units()[ki].capturePoints > 0)
-                {
-                    const int remT = f1Delay + roundUpCapTurns(std::max(0, capPts - self.m_knowledge.units()[ki].capturePoints), effRate);
-                    bestFin = std::min(bestFin, remT);
-                }
-                else
-                {
-                    const int mt = self.unitTurnSteppedTurns(static_cast<int>(ki), uPos, pt, std::max(1, up.movement), false);
-                    if (mt < UNIFIED_UNREACHABLE_COST)
-                    {
-                        const int capT = roundUpCapTurns(capPts, effRate);
-                        bestFin = std::min(bestFin, f1Delay + std::max(1, mt) + capT - 1);
-                    }
-                }
-            }
-            return bestFin;
-        }
-
-        static MilliFunds evalSideZeroFactoryRelay(
-            const UnifiedTeamEvaluator & self,
-            const ReplyPassEvaluation & eval,
-            const UnifiedTeamEvaluator::PostReplyBoardState & state,
-            bool forEnemy,
-            int capPts,
-            int horizon)
-        {
-            struct PadSite
-            {
-                TilePoint tile{INVALID_TILE};
-                int readyTurn{0};
-                qint32 repairMask{0};
-            };
-            std::vector<PadSite> pads;
-            for (const auto & prop : self.m_properties)
-            {
-                const Relation rel = self.m_knowledge.relation(prop.ownerId);
-                const bool ownSite = forEnemy ? (rel == Relation::Enemy) : (rel == Relation::Own || rel == Relation::Allied);
-                if (ownSite)
-                {
-                    pads.push_back({{prop.x, prop.y}, 0, prop.repairTypeMask});
-                    continue;
-                }
-                const int ourFin = minZeroFactoryRelayCapFinish(self, eval, state, prop, forEnemy, capPts, horizon);
-                if (ourFin < horizon)
-                {
-                    const int oppFin = minZeroFactoryRelayCapFinish(self, eval, state, prop, !forEnemy, capPts, horizon);
-                    if (ourFin <= oppFin)
-                        pads.push_back({{prop.x, prop.y}, ourFin, prop.repairTypeMask});
-                }
-            }
-            if (pads.empty())
-                return 0;
-            MilliFunds sideScore = 0;
-            for (std::size_t ki = 0; ki < self.m_local.units.size(); ++ki)
-            {
-                const auto & up = self.m_local.units[ki];
-                if (!up.present || up.enemy != forEnemy || state.aliveAfterReply[ki] == 0 ||
-                    state.isLoadBundled[ki] != 0 || up.replacementCost <= 0)
-                    continue;
-                const TilePoint uPos = state.posAfterReply[ki];
-                if (uPos == INVALID_TILE)
-                    continue;
-                const MilliFunds liveCap = combatCapitalLoss(up.replacementCost, state.hpAfterReply[ki], 0.0);
-                bool lowAmmo = false;
-                for (std::size_t w = 0; w < up.maxAmmoByWeapon.size() && w < up.ammoByWeapon.size(); ++w)
-                {
-                    if (up.maxAmmoByWeapon[w] > 0 && up.ammoByWeapon[w] >= 0 && up.ammoByWeapon[w] * 2 <= up.maxAmmoByWeapon[w])
-                        lowAmmo = true;
-                }
-                int bestMetric = horizon;
-                for (const auto & pd : pads)
-                {
-                    const bool ok = self.m_local.canRepairOnTerrain
-                        ? self.m_local.canRepairOnTerrain(static_cast<int>(ki), pd.tile)
-                        : (pd.repairMask == 0 || up.unitType == 0 || repairsUnitType(pd.repairMask, up.unitType));
-                    if (!ok)
-                        continue;
-                    const int distT = self.unitTurnSteppedTurns(static_cast<int>(ki), uPos, pd.tile, std::max(1, up.movement), false);
-                    if (distT >= UNIFIED_UNREACHABLE_COST)
-                        continue;
-                    const int f1Delay = (ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 1 : 0;
-                    const int effT = std::max(pd.readyTurn, distT + f1Delay);
-                    if (effT < bestMetric)
-                        bestMetric = effT;
-                }
-                if (bestMetric < horizon)
-                {
-                    const int weightTurns = horizon - bestMetric;
-                    const MilliFunds basePull = (liveCap * weightTurns) / (horizon * UNIT_HP_STEPS);
-                    const MilliFunds resupplyPull = lowAmmo ? ((liveCap * weightTurns) / horizon) : 0;
-                    checkedAdd(sideScore, std::max(basePull, resupplyPull));
-                }
-            }
-            return sideScore;
-        }
-
-        static MilliFunds zeroFactoryRelayDelta(
-            const UnifiedTeamEvaluator & self,
-            const ReplyPassEvaluation & eval,
-            const UnifiedTeamEvaluator::PostReplyBoardState & state)
-        {
-            if (!self.m_static || !self.m_static->friendlyFactories.empty() ||
-                !self.m_static->enemyFactories.empty() || self.m_properties.empty())
-                return 0;
-            const int h = self.m_stockField.horizonTurns() > 0
-                ? self.m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-            const int capPts = self.m_stockField.capturePointsToCapture() > 0
-                ? self.m_stockField.capturePointsToCapture() : DEFAULT_CAP_PTS;
-            return evalSideZeroFactoryRelay(self, eval, state, false, capPts, h) -
-                evalSideZeroFactoryRelay(self, eval, state, true, capPts, h);
-        }
-
         static bool claimLowestDirBit(std::uint8_t freeMask, std::uint8_t & usedMask)
         {
             if (freeMask == 0)
@@ -2409,42 +2267,48 @@ namespace Coordinator
             double counterBase{0.0};
         };
 
-        static void appendFactorySpawnDefenders(
+        struct FactoryOccView
+        {
+            std::uint32_t attGen{0};
+            std::span<const std::uint32_t> attGrid{};
+            std::span<const std::uint8_t> attMask{};
+            std::uint32_t defGen{0};
+            std::span<const std::uint32_t> defGrid{};
+            std::span<const std::uint8_t> defMask{};
+        };
+
+        static int resolveProdTemplateIdxByUnitId(const ProductionModelInput & prodIn, const QString & unitId)
+        {
+            if (unitId.isEmpty())
+                return NO_UNIT;
+            for (std::size_t ti = 0; ti < prodIn.templates.size(); ++ti)
+            {
+                if (prodIn.templates[ti].unitId.compare(unitId, Qt::CaseInsensitive) == 0)
+                    return static_cast<int>(ti);
+            }
+            return NO_UNIT;
+        }
+
+        static void appendFactorySpawnDefendersCore(
             const UnifiedTeamEvaluator & self,
             bool defenderIsEnemy,
-            int capKi,
+            int capTmplIdx,
+            qint32 excludedOwnerId,
             TilePoint tile,
             int firstStrikeTurn,
             int minFinish,
-            std::uint32_t occAttGen,
-            const std::vector<std::uint32_t> & occAttGrid,
-            std::uint32_t occDefGen,
-            const std::vector<std::uint32_t> & occDefGrid,
+            const FactoryOccView & occ,
             bool capperCountersMelee,
             std::vector<CapThreatDef> & simDefs)
         {
-            if (self.m_productionModel == nullptr || !self.m_productionModel->valid() ||
-                capKi < 0 || static_cast<std::size_t>(capKi) >= self.m_knowledge.units().size())
-            {
-                return;
-            }
-            const QString & capUnitId = self.m_knowledge.units()[static_cast<std::size_t>(capKi)].unitId;
-            if (capUnitId.isEmpty())
+            if (self.m_productionModel == nullptr || !self.m_productionModel->valid() || capTmplIdx == NO_UNIT)
                 return;
             const auto & prodIn = self.m_productionModel->input();
-            if (prodIn.sites.empty() || prodIn.templates.empty())
-                return;
-            int capTmplIdx = NO_UNIT;
-            for (std::size_t ti = 0; ti < prodIn.templates.size(); ++ti)
+            if (prodIn.sites.empty() || prodIn.templates.empty() ||
+                capTmplIdx < 0 || static_cast<std::size_t>(capTmplIdx) >= prodIn.templates.size())
             {
-                if (prodIn.templates[ti].unitId.compare(capUnitId, Qt::CaseInsensitive) == 0)
-                {
-                    capTmplIdx = static_cast<int>(ti);
-                    break;
-                }
-            }
-            if (capTmplIdx == NO_UNIT)
                 return;
+            }
             const auto & capTmpl = prodIn.templates[static_cast<std::size_t>(capTmplIdx)];
             const OwnerSign defOwner = defenderIsEnemy ? OwnerSign::Enemy : OwnerSign::Ours;
             struct SiteSpawnOption
@@ -2463,8 +2327,24 @@ namespace Coordinator
             for (std::size_t si = 0; si < prodIn.sites.size(); ++si)
             {
                 const auto & site = prodIn.sites[si];
-                if (site.owner != defOwner || site.tile == INVALID_TILE)
+                if (site.tile == INVALID_TILE || site.owner == OwnerSign::Neutral)
                     continue;
+                if (excludedOwnerId == NO_OWNER)
+                {
+                    if (site.owner != defOwner)
+                        continue;
+                }
+                else if (defenderIsEnemy)
+                {
+                    if (site.owner != OwnerSign::Enemy)
+                        continue;
+                }
+                else if (site.owner == OwnerSign::Enemy &&
+                         (!site.ownerDawnFinance.has_value() || site.ownerDawnFinance->ownerId == excludedOwnerId))
+                {
+                    continue;
+                }
+                const bool siteIsEnemy = (site.owner == OwnerSign::Enemy);
                 int minSpawnTurn = 0;
                 if (site.tile.x >= 0 && site.tile.x < self.m_local.width &&
                     site.tile.y >= 0 && site.tile.y < self.m_local.height)
@@ -2472,16 +2352,20 @@ namespace Coordinator
                     const std::size_t sCell =
                         static_cast<std::size_t>(site.tile.y) * static_cast<std::size_t>(self.m_local.width) +
                         static_cast<std::size_t>(site.tile.x);
-                    if (sCell < occAttGrid.size() && occAttGrid[sCell] == occAttGen)
+                    const bool attOcc = (sCell < occ.attMask.size() && occ.attMask[sCell] != 0) ||
+                        (sCell < occ.attGrid.size() && occ.attGrid[sCell] == occ.attGen);
+                    if (attOcc)
                         continue;
                     // Post-F0 own unit parked on our factory blocks F0 spawn; enemy units can still vacate on E0.
-                    if (!defenderIsEnemy && sCell < occDefGrid.size() && occDefGrid[sCell] == occDefGen)
+                    const bool defOcc = (sCell < occ.defMask.size() && occ.defMask[sCell] != 0) ||
+                        (sCell < occ.defGrid.size() && occ.defGrid[sCell] == occ.defGen);
+                    if (!siteIsEnemy && defOcc)
                         minSpawnTurn = 1;
                 }
                 MilliFunds openFunds = 0;
                 MilliFunds perTurnInc = 0;
                 std::int32_t ownerId = NO_UNIT;
-                if (defenderIsEnemy)
+                if (siteIsEnemy)
                 {
                     if (site.ownerDawnFinance.has_value())
                     {
@@ -2531,10 +2415,29 @@ namespace Coordinator
                     const int localGrid = self.mapProdGridToLocalGrid(tmpl.gridId);
                     if (localGrid < 0 || static_cast<std::size_t>(localGrid) >= self.m_local.grids.size())
                         continue;
-                    const int mb = tmpl.canMoveAndFire ? std::max(0, tmpl.movementPoints) : 0;
                     const int minR = std::max(1, tmpl.minRange);
                     const int maxR = std::max(minR, tmpl.maxRange);
-                    const int rawMove = self.gridAttackRingTurnSteppedTurns(localGrid, site.tile, tile, mb, minR, maxR);
+                    int rawMove = UNIFIED_UNREACHABLE_COST;
+                    if (tmpl.canMoveAndFire)
+                    {
+                        rawMove = self.gridAttackRingTurnSteppedTurns(
+                            localGrid, site.tile, tile, std::max(0, tmpl.movementPoints), minR, maxR);
+                    }
+                    else
+                    {
+                        const int md = manhattanDistance(site.tile, tile);
+                        if (md >= minR && md <= maxR)
+                        {
+                            rawMove = 0;
+                        }
+                        else if (tmpl.movementPoints > 0)
+                        {
+                            const int moveTurns = self.gridAttackRingTurnSteppedTurns(
+                                localGrid, site.tile, tile, tmpl.movementPoints, minR, maxR);
+                            if (moveTurns < UNIFIED_UNREACHABLE_COST)
+                                rawMove = std::max(1, moveTurns) + 1;
+                        }
+                    }
                     if (rawMove >= UNIFIED_UNREACHABLE_COST)
                         continue;
                     const int at = sTurn + 1 + std::max(1, rawMove);
@@ -2588,6 +2491,88 @@ namespace Coordinator
             }
         }
 
+        static void appendFactorySpawnDefenders(
+            const UnifiedTeamEvaluator & self,
+            bool defenderIsEnemy,
+            int capKi,
+            TilePoint tile,
+            int firstStrikeTurn,
+            int minFinish,
+            std::uint32_t occAttGen,
+            const std::vector<std::uint32_t> & occAttGrid,
+            std::uint32_t occDefGen,
+            const std::vector<std::uint32_t> & occDefGrid,
+            bool capperCountersMelee,
+            std::vector<CapThreatDef> & simDefs)
+        {
+            if (self.m_productionModel == nullptr || !self.m_productionModel->valid() ||
+                capKi < 0 || static_cast<std::size_t>(capKi) >= self.m_knowledge.units().size())
+            {
+                return;
+            }
+            const int capTmplIdx = resolveProdTemplateIdxByUnitId(
+                self.m_productionModel->input(), self.m_knowledge.units()[static_cast<std::size_t>(capKi)].unitId);
+            const FactoryOccView occ{occAttGen, occAttGrid, {}, occDefGen, occDefGrid, {}};
+            appendFactorySpawnDefendersCore(
+                self, defenderIsEnemy, capTmplIdx, NO_OWNER, tile, firstStrikeTurn, minFinish,
+                occ, capperCountersMelee, simDefs);
+        }
+
+        static int runCapperDefenseSimLoop(
+            std::vector<CapThreatDef> & simDefs,
+            double simHp,
+            int simCarried,
+            int origHp,
+            int origRate,
+            int capPts,
+            int firstStrikeTurn,
+            int minFinish,
+            const TerrainDefenseRule & capDef)
+        {
+            std::stable_sort(simDefs.begin(), simDefs.end(), [](const CapThreatDef & a, const CapThreatDef & b) {
+                const double sa = a.baseDmg * a.hp;
+                const double sb = b.baseDmg * b.hp;
+                if (sa != sb)
+                    return sa > sb;
+                return a.sortKey < b.sortKey;
+            });
+            int simSteps = ceilHpSteps(simHp);
+            for (int t = firstStrikeTurn; t < minFinish; ++t)
+            {
+                int meleeHits = 0;
+                for (auto & sd : simDefs)
+                {
+                    if (sd.hp <= 0.0 || sd.attackT > t)
+                        continue;
+                    if (sd.maxR == 1)
+                    {
+                        if (meleeHits >= ADJACENT_DIRECTION_COUNT)
+                            continue;
+                        ++meleeHits;
+                    }
+                    const double hpBefore = simHp;
+                    const double rawDmg = terrainReducedDamage(capDef, sd.baseDmg, sd.hp, simSteps);
+                    const double hit = engineShotDamage(rawDmg);
+                    if (hit <= 0.0)
+                        continue;
+                    simHp = engineHpAfterReply(simHp, hit);
+                    simSteps = ceilHpSteps(simHp);
+                    if (sd.maxR == 1 && simHp > 0.0 && sd.counterBase > 0.0)
+                    {
+                        const double rawCtr = sameActionCounterDamage(
+                            sd.counterDef, sd.counterBase, hpBefore, rawDmg, ceilHpSteps(sd.hp));
+                        sd.hp = engineHpAfterReply(sd.hp, engineShotDamage(rawCtr));
+                    }
+                    if (simSteps <= 0)
+                        return minFinish;
+                }
+                simCarried += replyCaptureRate(origRate, std::max(0, origHp - simSteps), false, origHp);
+                if (simCarried >= capPts)
+                    return t;
+            }
+            return minFinish;
+        }
+
         static int simulateCapperFinishTurn(
             const UnifiedTeamEvaluator & self,
             std::span<const StockDefUnitPair> defenders,
@@ -2605,8 +2590,8 @@ namespace Coordinator
             std::uint32_t occDefGen,
             const std::vector<std::uint32_t> & occDefGrid)
         {
-            double simHp = cap.hp;
-            int simSteps = ceilHpSteps(simHp);
+            const double simHp = cap.hp;
+            const int simSteps = ceilHpSteps(simHp);
             int simCarried = isActive ? cap.carried : 0;
             if (simSteps <= 0)
                 return minFinish;
@@ -2654,48 +2639,8 @@ namespace Coordinator
             appendFactorySpawnDefenders(
                 self, defenderIsEnemy, capKi, tile, firstStrikeTurn, minFinish,
                 occAttGen, occAttGrid, occDefGen, occDefGrid, capCountersMelee, simDefs);
-            std::stable_sort(simDefs.begin(), simDefs.end(), [](const CapThreatDef & a, const CapThreatDef & b) {
-                const double sa = a.baseDmg * a.hp;
-                const double sb = b.baseDmg * b.hp;
-                if (sa != sb)
-                    return sa > sb;
-                return a.sortKey < b.sortKey;
-            });
-
-            for (int t = firstStrikeTurn; t < minFinish; ++t)
-            {
-                int meleeHits = 0;
-                for (auto & sd : simDefs)
-                {
-                    if (sd.hp <= 0.0 || sd.attackT > t)
-                        continue;
-                    if (sd.maxR == 1)
-                    {
-                        if (meleeHits >= ADJACENT_DIRECTION_COUNT)
-                            continue;
-                        ++meleeHits;
-                    }
-                    const double hpBefore = simHp;
-                    const double rawDmg = terrainReducedDamage(capDef, sd.baseDmg, sd.hp, simSteps);
-                    const double hit = engineShotDamage(rawDmg);
-                    if (hit <= 0.0)
-                        continue;
-                    simHp = engineHpAfterReply(simHp, hit);
-                    simSteps = ceilHpSteps(simHp);
-                    if (sd.maxR == 1 && simHp > 0.0 && sd.counterBase > 0.0)
-                    {
-                        const double rawCtr = sameActionCounterDamage(
-                            sd.counterDef, sd.counterBase, hpBefore, rawDmg, ceilHpSteps(sd.hp));
-                        sd.hp = engineHpAfterReply(sd.hp, engineShotDamage(rawCtr));
-                    }
-                    if (simSteps <= 0)
-                        return minFinish;
-                }
-                simCarried += replyCaptureRate(cap.origRate, std::max(0, cap.origHp - simSteps), false, cap.origHp);
-                if (simCarried >= capPts)
-                    return t;
-            }
-            return minFinish;
+            return runCapperDefenseSimLoop(
+                simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts, firstStrikeTurn, minFinish, capDef);
         }
 
         struct EnemyRiskTarget
@@ -3865,7 +3810,6 @@ namespace Coordinator
                         checkedAdd(noCtxVal, scalePaybackToRelevanceHorizon(inc * hDelay, hDelay));
                 }
             }
-            checkedAdd(noCtxVal, StockHelper::zeroFactoryRelayDelta(*this, eval, state));
             return noCtxVal;
         }
         const std::int32_t hDelay = m_stockField.horizonTurns() > 0
@@ -4224,7 +4168,6 @@ namespace Coordinator
         const MilliFunds expansionGain = (!useProdSurplus && entry.spawnGain > 0)
             ? std::max(entry.spawnGain, strategicBonus) : strategicBonus;
         checkedAdd(val, expansionGain);
-        checkedAdd(val, StockHelper::zeroFactoryRelayDelta(*this, eval, state));
         if (m_fast && entry.hasValidFloor && !m_fast->lastNodePokeExtraTurns.empty())
         {
             std::vector<std::size_t> order(witTurns.size());
@@ -5812,5 +5755,403 @@ namespace Coordinator
             checkedAdd(totalUncertaintyPhi, expectedVal);
         }
         return totalUncertaintyPhi;
+    }
+
+    double UnifiedTeamEvaluator::postOvermatchSurvivalHpForUnit(
+        int ki, bool forEnemy, double baseHp, MilliFunds cost, int checkTurn) const
+    {
+        return StockHelper::postOvermatchSurvivalHp(*this, ki, forEnemy, baseHp, cost, checkTurn);
+    }
+
+    int UnifiedTeamEvaluator::simulateTransportDropCapperFinishTurn(
+        TilePoint propTile,
+        int arrT,
+        int capPts,
+        int minFinish,
+        int capKi,
+        double capHp,
+        int virtualTemplateIdx,
+        int virtualCapTurns,
+        bool isSilo,
+        bool forEnemy,
+        qint32 transportOwnerId,
+        std::span<const int> convoyGuardAttackers,
+        std::span<const DropLiveUnitView> liveUnits,
+        std::span<const std::uint8_t> friendlyOccCell,
+        std::span<const std::uint8_t> enemyOccCell) const
+    {
+        if (propTile == INVALID_TILE || arrT >= minFinish)
+            return minFinish;
+        const bool hasValidProd = (m_productionModel != nullptr && m_productionModel->valid());
+        int origHp = UNIT_HP_STEPS;
+        int origRate = UNIT_HP_STEPS;
+        double simHp = UNIFIED_HP_STEPS_DOUBLE;
+        TerrainDefenseRule capDef{};
+        bool capCountersMelee = false;
+        int capTmplIdx = NO_UNIT;
+        if (capKi >= 0 && static_cast<std::size_t>(capKi) < m_knowledge.units().size())
+        {
+            const auto & known = m_knowledge.units()[static_cast<std::size_t>(capKi)];
+            origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
+            origRate = known.captureRate > 0 ? known.captureRate : origHp;
+            simHp = capHp;
+            if (m_local.defense)
+                capDef = m_local.defense(capKi, propTile);
+            capCountersMelee = unitCanCounterAtDistance(capKi, 1);
+            if (hasValidProd)
+                capTmplIdx = StockHelper::resolveProdTemplateIdxByUnitId(m_productionModel->input(), known.unitId);
+        }
+        else
+        {
+            capTmplIdx = virtualTemplateIdx;
+            if (hasValidProd && capTmplIdx >= 0 &&
+                static_cast<std::size_t>(capTmplIdx) < m_productionModel->input().templates.size())
+            {
+                const auto & capTmpl = m_productionModel->input().templates[static_cast<std::size_t>(capTmplIdx)];
+                origRate = capTmpl.captureRate > 0
+                    ? capTmpl.captureRate : std::max(1, (capPts + std::max(1, virtualCapTurns) - 1) / std::max(1, virtualCapTurns));
+                capCountersMelee = capTmpl.hasWeapons && capTmpl.minRange <= 1;
+            }
+            else
+            {
+                origRate = std::max(1, (capPts + std::max(1, virtualCapTurns) - 1) / std::max(1, virtualCapTurns));
+            }
+        }
+        const int simSteps = ceilHpSteps(simHp);
+        if (simSteps <= 0)
+            return minFinish;
+
+        struct SurvivingDropDef
+        {
+            DropLiveUnitView lu;
+            double defHp{0.0};
+        };
+        std::vector<SurvivingDropDef> liveDefs;
+        liveDefs.reserve(liveUnits.size());
+        for (const auto & lu : liveUnits)
+        {
+            const bool sameTeam = (transportOwnerId != NO_OWNER && lu.ownerId != NO_OWNER)
+                ? (lu.ownerId == transportOwnerId || (!forEnemy && !lu.enemy))
+                : (lu.enemy == forEnemy);
+            if (sameTeam || lu.ki == capKi || lu.hp <= 0.0 || lu.pos == INVALID_TILE)
+                continue;
+            const double defHp = StockHelper::postOvermatchSurvivalHp(*this, lu.ki, lu.enemy, lu.hp, lu.cost, arrT);
+            if (defHp <= 0.0)
+                continue;
+            liveDefs.push_back({lu, defHp});
+        }
+
+        // Apply loaded convoy combat escorts continuously (live units are already modeled by postOvermatchSurvivalHp).
+        if (!convoyGuardAttackers.empty() && !liveDefs.empty())
+        {
+            for (const int cKi : convoyGuardAttackers)
+            {
+                if (cKi < 0 || static_cast<std::size_t>(cKi) >= m_local.units.size())
+                    continue;
+                const auto & cp = m_local.units[static_cast<std::size_t>(cKi)];
+                if ((!cp.present && cp.carrierKnowledgeIndex == NO_UNIT) || !unitHasNativeWeapon(cKi))
+                    continue;
+                const double cHp = cp.realHp > 0.0 ? cp.realHp : UNIFIED_HP_STEPS_DOUBLE;
+                if (cHp <= 0.0)
+                    continue;
+                const int cMinR = unitAttackRange(cKi).first;
+                const TerrainDefenseRule cDef = m_local.defense ? m_local.defense(cKi, propTile) : TerrainDefenseRule{};
+                std::size_t bestIdx = liveDefs.size();
+                MilliFunds bestNet = -1;
+                double bestAfterHp = 0.0;
+                for (std::size_t di = 0; di < liveDefs.size(); ++di)
+                {
+                    const auto & ld = liveDefs[di];
+                    if (ld.defHp <= 0.0)
+                        continue;
+                    const double baseDmg = maxWeaponBaseDamage(cKi, ld.lu.ki, cMinR);
+                    if (baseDmg <= 0.0)
+                        continue;
+                    const TerrainDefenseRule gDef = m_local.defense ? m_local.defense(ld.lu.ki, ld.lu.pos) : TerrainDefenseRule{};
+                    const double rawDmg = terrainReducedDamage(gDef, baseDmg, cHp, ceilHpSteps(ld.defHp));
+                    const double hit = engineShotDamage(rawDmg);
+                    if (hit <= 0.0)
+                        continue;
+                    const double gAfter = engineHpAfterReply(ld.defHp, hit);
+                    const MilliFunds gLoss = combatCapitalLoss(ld.lu.cost, ld.defHp, gAfter);
+                    MilliFunds cLoss = 0;
+                    const bool gCtr = ld.lu.hasWeapon && (cMinR == 1
+                        ? unitCanCounterAtDistance(ld.lu.ki, 1)
+                        : (unitCanCounterOnRangeAttacks(ld.lu.ki) && unitCanCounterAtDistance(ld.lu.ki, cMinR)));
+                    if (gCtr && gAfter > 0.0)
+                    {
+                        const double cBase = maxWeaponBaseDamage(ld.lu.ki, cKi, cMinR);
+                        if (cBase > 0.0)
+                        {
+                            const double rawC = sameActionCounterDamage(cDef, cBase, ld.defHp, rawDmg, ceilHpSteps(cHp));
+                            cLoss = combatCapitalLoss(cp.replacementCost, cHp, engineHpAfterReply(cHp, engineShotDamage(rawC)));
+                        }
+                    }
+                    if (gAfter > 0.0 && gLoss < cLoss)
+                        continue;
+                    const MilliFunds net = gLoss - cLoss;
+                    if (net > bestNet)
+                    {
+                        bestNet = net;
+                        bestIdx = di;
+                        bestAfterHp = gAfter;
+                    }
+                }
+                if (bestIdx < liveDefs.size())
+                    liveDefs[bestIdx].defHp = bestAfterHp;
+            }
+        }
+
+        // Allow each same-team armed unit to clear at most one physically occupying defender via full lethal kill.
+        int effectiveArrT = arrT;
+        std::vector<std::uint8_t> coverUsed(liveUnits.size(), 0);
+        for (auto & ld : liveDefs)
+        {
+            if (ld.defHp <= 0.0 || ld.lu.pos != propTile)
+                continue;
+            const int maxClearTurn = minFinish - 1;
+            if (maxClearTurn < 1)
+                return minFinish;
+            std::size_t bestFi = liveUnits.size();
+            int bestClearTurn = minFinish;
+            for (std::size_t fi = 0; fi < liveUnits.size(); ++fi)
+            {
+                if (coverUsed[fi] != 0)
+                    continue;
+                const auto & fu = liveUnits[fi];
+                const bool fuSameTeam = (transportOwnerId != NO_OWNER && fu.ownerId != NO_OWNER)
+                    ? (fu.ownerId == transportOwnerId || (!forEnemy && !fu.enemy))
+                    : (fu.enemy == forEnemy);
+                if (!fuSameTeam || fu.ki == capKi || !fu.hasWeapon || fu.hp <= 0.0 || fu.pos == INVALID_TILE)
+                    continue;
+                int fireDist = fu.minR;
+                double baseDmg = maxWeaponBaseDamage(fu.ki, ld.lu.ki, fu.minR);
+                if (fu.maxR > fu.minR)
+                {
+                    const double maxRDmg = maxWeaponBaseDamage(fu.ki, ld.lu.ki, fu.maxR);
+                    if (maxRDmg > baseDmg)
+                    {
+                        baseDmg = maxRDmg;
+                        fireDist = fu.maxR;
+                    }
+                }
+                if (baseDmg <= 0.0)
+                    continue;
+                int fuArr = UNIFIED_UNREACHABLE_COST;
+                const int rawFuMove = (fu.ki >= 0 && static_cast<std::size_t>(fu.ki) < m_local.units.size())
+                    ? std::max(0, m_local.units[static_cast<std::size_t>(fu.ki)].movement) : fu.move;
+                const bool fuMoveFire = unitCanMoveAndFire(fu.ki);
+                const int md = manhattanDistance(fu.pos, ld.lu.pos);
+                if (md >= fu.minR && md <= fu.maxR)
+                {
+                    fuArr = 1;
+                }
+                else if (rawFuMove > 0)
+                {
+                    const int rawFu = unitAttackRingTurnSteppedTurns(fu.ki, fu.pos, ld.lu.pos, rawFuMove, fu.minR, fu.maxR);
+                    if (rawFu < UNIFIED_UNREACHABLE_COST)
+                        fuArr = fuMoveFire ? std::max(1, rawFu) : (rawFu + 1);
+                }
+                if (fuArr < UNIFIED_UNREACHABLE_COST && fu.firedE0)
+                    ++fuArr;
+                if (fuArr > maxClearTurn || fuArr >= bestClearTurn)
+                    continue;
+                const double fuHp = StockHelper::postOvermatchSurvivalHp(*this, fu.ki, fu.enemy, fu.hp, fu.cost, fuArr);
+                if (fuHp <= 0.0)
+                    continue;
+                const TerrainDefenseRule gDef = m_local.defense ? m_local.defense(ld.lu.ki, ld.lu.pos) : TerrainDefenseRule{};
+                const TerrainDefenseRule fDef = m_local.defense ? m_local.defense(fu.ki, fu.pos) : TerrainDefenseRule{};
+                const bool gCtr = ld.lu.hasWeapon && (fireDist == 1
+                    ? unitCanCounterAtDistance(ld.lu.ki, 1)
+                    : (unitCanCounterOnRangeAttacks(ld.lu.ki) && unitCanCounterAtDistance(ld.lu.ki, fireDist)));
+                const double cBase = gCtr ? maxWeaponBaseDamage(ld.lu.ki, fu.ki, fireDist) : 0.0;
+                double simG = ld.defHp;
+                double simF = fuHp;
+                int shotsTaken = 0;
+                const int maxShots = std::max(1, std::min(maxClearTurn, bestClearTurn - 1) - fuArr + 1);
+                for (int shot = 0; shot < maxShots && simG > 0.0 && simF > 0.0; ++shot)
+                {
+                    const double sRaw = terrainReducedDamage(gDef, baseDmg, simF, ceilHpSteps(simG));
+                    const double sHit = engineShotDamage(sRaw);
+                    if (sHit <= 0.0)
+                        break;
+                    const double nextG = engineHpAfterReply(simG, sHit);
+                    if (nextG > 0.0 && cBase > 0.0)
+                    {
+                        const double sCtr = sameActionCounterDamage(fDef, cBase, simG, sRaw, ceilHpSteps(simF));
+                        simF = engineHpAfterReply(simF, engineShotDamage(sCtr));
+                    }
+                    simG = nextG;
+                    ++shotsTaken;
+                }
+                if (simG <= 0.0)
+                {
+                    const int clearTurn = fuArr + shotsTaken - 1;
+                    if (clearTurn < bestClearTurn &&
+                        StockHelper::postOvermatchSurvivalHp(*this, fu.ki, fu.enemy, fu.hp, fu.cost, clearTurn) > 0.0 &&
+                        combatCapitalLoss(ld.lu.cost, ld.defHp, 0.0) >= combatCapitalLoss(fu.cost, fuHp, simF))
+                    {
+                        bestClearTurn = clearTurn;
+                        bestFi = fi;
+                    }
+                }
+            }
+            if (bestFi < liveUnits.size())
+            {
+                coverUsed[bestFi] = 1;
+                ld.defHp = 0.0;
+                effectiveArrT = std::max(effectiveArrT, bestClearTurn);
+            }
+            else
+            {
+                return minFinish;
+            }
+        }
+        if (effectiveArrT >= minFinish)
+            return minFinish;
+        if (isSilo)
+            return effectiveArrT;
+
+        const int simCarried = replyCaptureRate(origRate, std::max(0, origHp - simSteps), false, origHp);
+        if (simCarried >= capPts)
+            return effectiveArrT;
+
+        const int firstStrikeTurn = effectiveArrT + 1;
+        std::vector<StockHelper::CapThreatDef> simDefs;
+        simDefs.reserve(liveDefs.size());
+        int fallbackCapKi = capKi;
+        if (fallbackCapKi < 0)
+        {
+            for (std::size_t u = 0; u < m_local.units.size(); ++u)
+            {
+                if (m_local.units[u].enemy == forEnemy && m_local.units[u].capper)
+                {
+                    fallbackCapKi = static_cast<int>(u);
+                    break;
+                }
+            }
+        }
+        const double fallbackVirtualDmg = UNIFIED_HP_STEPS_DOUBLE * static_cast<double>(UNIT_HP_STEPS);
+        for (const auto & ld : liveDefs)
+        {
+            if (ld.defHp <= 0.0 || !ld.lu.hasWeapon)
+                continue;
+            const auto maxDefDmg = [&](int targetKi) {
+                double dmg = maxWeaponBaseDamage(ld.lu.ki, targetKi, ld.lu.minR);
+                if (ld.lu.maxR > ld.lu.minR)
+                    dmg = std::max(dmg, maxWeaponBaseDamage(ld.lu.ki, targetKi, ld.lu.maxR));
+                return dmg;
+            };
+            double bD = 0.0;
+            if (capKi >= 0)
+            {
+                bD = maxDefDmg(capKi);
+            }
+            else if (hasValidProd && capTmplIdx >= 0 &&
+                     static_cast<std::size_t>(ld.lu.ki) < m_knowledge.units().size())
+            {
+                const auto & prodIn = m_productionModel->input();
+                const int defTmplIdx = StockHelper::resolveProdTemplateIdxByUnitId(
+                    prodIn, m_knowledge.units()[static_cast<std::size_t>(ld.lu.ki)].unitId);
+                if (defTmplIdx >= 0 && static_cast<std::size_t>(capTmplIdx) < prodIn.templates[static_cast<std::size_t>(defTmplIdx)].baseDamageVsTemplate.size())
+                    bD = prodIn.templates[static_cast<std::size_t>(defTmplIdx)].baseDamageVsTemplate[static_cast<std::size_t>(capTmplIdx)];
+                else if (fallbackCapKi >= 0)
+                    bD = maxDefDmg(fallbackCapKi);
+                else
+                    bD = fallbackVirtualDmg;
+            }
+            else if (fallbackCapKi >= 0)
+            {
+                bD = maxDefDmg(fallbackCapKi);
+            }
+            else
+            {
+                bD = fallbackVirtualDmg;
+            }
+            if (bD <= 0.0)
+                continue;
+            int rawAt = UNIFIED_UNREACHABLE_COST;
+            if (ld.lu.move == 0)
+            {
+                const int md = manhattanDistance(ld.lu.pos, propTile);
+                if (md >= ld.lu.minR && md <= ld.lu.maxR)
+                {
+                    rawAt = 0;
+                }
+                else if (ld.lu.ki >= 0 && static_cast<std::size_t>(ld.lu.ki) < m_local.units.size())
+                {
+                    // Mobile indirects cannot move-and-fire in one turn; model moveTurns + 1 fire turn.
+                    const int rawDefMove = std::max(0, m_local.units[static_cast<std::size_t>(ld.lu.ki)].movement);
+                    if (rawDefMove > 0)
+                    {
+                        const int effGrid = effectiveGridId(ld.lu.grid);
+                        const int minStep = effGrid >= 0 ? gridMinStepCost(effGrid) : 0;
+                        const int ringDelta = std::max(0, std::max(md - ld.lu.maxR, ld.lu.minR - md));
+                        const int maxStepReach = minStep >= 1 ? (rawDefMove / minStep) : 0;
+                        const bool fastReject = (minStep >= 1 &&
+                            static_cast<std::int64_t>(ringDelta) >
+                            static_cast<std::int64_t>(std::max(0, minFinish - 2)) * static_cast<std::int64_t>(maxStepReach));
+                        if (!fastReject)
+                        {
+                            const int moveTurns = unitAttackRingTurnSteppedTurns(
+                                ld.lu.ki, ld.lu.pos, propTile, rawDefMove, ld.lu.minR, ld.lu.maxR);
+                            if (moveTurns < UNIFIED_UNREACHABLE_COST)
+                                rawAt = std::max(1, moveTurns) + 1;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const int effGrid = effectiveGridId(ld.lu.grid);
+                const int minStep = effGrid >= 0 ? gridMinStepCost(effGrid) : 0;
+                const int md = manhattanDistance(ld.lu.pos, propTile);
+                const int ringDelta = std::max(0, std::max(md - ld.lu.maxR, ld.lu.minR - md));
+                const int maxStepReach = minStep >= 1 ? (ld.lu.move / minStep) : 0;
+                const bool fastReject = (minStep >= 1 &&
+                    static_cast<std::int64_t>(ringDelta) > static_cast<std::int64_t>(minFinish - 1) * static_cast<std::int64_t>(maxStepReach));
+                if (!fastReject)
+                    rawAt = unitAttackRingTurnSteppedTurns(ld.lu.ki, ld.lu.pos, propTile, ld.lu.move, ld.lu.minR, ld.lu.maxR);
+            }
+            if (rawAt >= minFinish)
+                continue;
+            const int at = std::max(1, rawAt) + ((!ld.lu.enemy || ld.lu.firedE0) ? 1 : 0);
+            if (at >= minFinish)
+                continue;
+            TerrainDefenseRule cDef{};
+            double cBase = 0.0;
+            if (ld.lu.maxR == 1 && capCountersMelee)
+            {
+                if (capKi >= 0)
+                {
+                    cBase = maxWeaponBaseDamage(capKi, ld.lu.ki, 1);
+                    if (cBase > 0.0)
+                        cDef = bestMeleeFiringDefense(ld.lu.ki, ld.lu.pos, propTile, ld.lu.move, std::max(1, ld.lu.move));
+                }
+                else if (hasValidProd && capTmplIdx >= 0 &&
+                         static_cast<std::size_t>(ld.lu.ki) < m_knowledge.units().size())
+                {
+                    const auto & prodIn = m_productionModel->input();
+                    const int defTmplIdx = StockHelper::resolveProdTemplateIdxByUnitId(
+                        prodIn, m_knowledge.units()[static_cast<std::size_t>(ld.lu.ki)].unitId);
+                    if (defTmplIdx >= 0 &&
+                        static_cast<std::size_t>(defTmplIdx) < prodIn.templates[static_cast<std::size_t>(capTmplIdx)].baseDamageVsTemplate.size())
+                    {
+                        cBase = std::max(0.0, prodIn.templates[static_cast<std::size_t>(capTmplIdx)].baseDamageVsTemplate[static_cast<std::size_t>(defTmplIdx)]);
+                    }
+                }
+            }
+            simDefs.push_back({ld.lu.ki, ld.lu.maxR, ld.defHp, bD, at, cDef, cBase});
+        }
+
+        const StockHelper::FactoryOccView occ{
+            0, {}, forEnemy ? enemyOccCell : friendlyOccCell,
+            0, {}, forEnemy ? friendlyOccCell : enemyOccCell};
+        StockHelper::appendFactorySpawnDefendersCore(
+            *this, !forEnemy, capTmplIdx, transportOwnerId, propTile, firstStrikeTurn, minFinish,
+            occ, capCountersMelee, simDefs);
+
+        return StockHelper::runCapperDefenseSimLoop(
+            simDefs, simHp, simCarried, origHp, origRate, capPts, firstStrikeTurn, minFinish, capDef);
     }
 } // namespace Coordinator
