@@ -318,6 +318,12 @@ namespace Coordinator
         local->containShooter = NO_UNIT;
         const auto hq = buildHeadquartersWatch(map, knowledge, *local);
         local->guardedHQ = hq.home;
+        local->hqVictoryRuleActive = hq.hasHqVictoryRule;
+        local->firstHqVictoryRule = hq.hasFirstHqRule;
+        const auto fogMode = map.getGameRules() != nullptr ? map.getGameRules()->getFogMode() : GameEnums::Fog_Off;
+        local->fogOfWarActive = (fogMode != GameEnums::Fog_Off && fogMode != GameEnums::Fog_OfMist);
+        local->winningEnemyHqs = hq.winningEnemyHqs;
+        local->losingOwnHqs = hq.ownHqs;
         local->workLeft = &unifiedWork;
         if (replyFacts != nullptr)
         {

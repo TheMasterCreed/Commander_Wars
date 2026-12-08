@@ -3278,7 +3278,8 @@ namespace Coordinator
         if (prop.owner == OwnerSign::Neutral && prop.enemyCapperTurn < m_input.horizonTurns &&
             ownTurn <= prop.enemyCapperTurn)
         {
-            total += combatBonusCaptureValue(prop.tile, prop.enemyCapperTurn, m_input.horizonTurns, true, false);
+            total += combatBonusCaptureValue(
+                prop.tile, prop.enemyCapperTurn, m_input.horizonTurns, true, !prop.singleTurnStepActivate);
         }
         total += siteCaptureProductionSurplus(prop.tile, ownTurn, m_input.horizonTurns);
         return total;

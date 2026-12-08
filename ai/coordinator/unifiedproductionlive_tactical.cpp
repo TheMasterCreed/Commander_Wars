@@ -35,6 +35,290 @@ namespace Coordinator::ProdLiveInternal
             return static_cast<MilliFunds>(std::llround(static_cast<double>(capAtT) * dmgFrac * clusterShare));
         }
 
+        MilliFunds saturatingStakeAdd(MilliFunds base, MilliFunds bonus) noexcept
+        {
+            if (bonus <= 0)
+                return base;
+            static constexpr MilliFunds STAKE_HEADROOM_DIVISOR = 4;
+            static constexpr MilliFunds MAX_SAFE_STAKE =
+                std::numeric_limits<MilliFunds>::max() / STAKE_HEADROOM_DIVISOR;
+            if (base >= MAX_SAFE_STAKE || bonus >= MAX_SAFE_STAKE - base)
+                return MAX_SAFE_STAKE;
+            return base + bonus;
+        }
+
+        void addFriendlyUnitStake(SideUnitRoster & roster, std::size_t fi, MilliFunds bonus)
+        {
+            if (bonus <= 0 || fi >= roster.input.friendlyCombatUnits.size() ||
+                fi >= roster.friendlyCombatLiveUnits.size())
+            {
+                return;
+            }
+            Unit * pFu = roster.friendlyCombatLiveUnits[fi];
+            auto & fu = roster.input.friendlyCombatUnits[fi];
+            const double hpFrac = pFu != nullptr
+                ? std::clamp(static_cast<double>(pFu->getHp()) / UNIFIED_PROD_FULL_HP, 0.0, 1.0)
+                : 1.0;
+            fu.replacementCost = saturatingStakeAdd(fu.replacementCost, bonus);
+            const MilliFunds liveBonus = static_cast<MilliFunds>(std::llround(static_cast<double>(bonus) * hpFrac));
+            fu.liveCapital = saturatingStakeAdd(fu.liveCapital, liveBonus);
+        }
+
+        bool isCountableVictoryUnit(Unit * pUnit, bool noWatermines)
+        {
+            if (pUnit == nullptr)
+                return false;
+            return !noWatermines || pUnit->getUnitID() != QLatin1String(VICTORYRULE_EXCLUDED_UNIT_ID);
+        }
+
+        qint32 countPlayerVictoryUnits(Player & player, bool noWatermines)
+        {
+            qint32 count = player.getUnitCount();
+            if (noWatermines)
+                count -= player.getUnitCount(QLatin1String(VICTORYRULE_EXCLUDED_UNIT_ID));
+            return std::max<qint32>(0, count);
+        }
+
+        bool isUnitsDomRuleQualified(VictoryRule & rule, Player & player, qint32 curCount, qint32 threshold)
+        {
+            if (threshold <= 0)
+                return false;
+            if (auto * vars = rule.getVariables(); vars != nullptr)
+            {
+                if (auto * var = vars->getVariable(QStringLiteral("Active") + QString::number(player.getPlayerID()));
+                    var != nullptr)
+                {
+                    return var->readDataInt32() >= threshold;
+                }
+            }
+            return curCount >= threshold;
+        }
+
+        bool hasOpenAffordableProduction(
+            LiveBoardFactCache & ctx, const SideUnitRoster & roster, Player & player)
+        {
+            const qint32 pid = player.getPlayerID();
+            if (pid < 0 || static_cast<std::size_t>(pid) >= ctx.prodSitesByOwner.size())
+                return false;
+            const auto & ownerSites = ctx.prodSitesByOwner[static_cast<std::size_t>(pid)];
+            if (ownerSites.empty())
+                return false;
+            const MilliFunds availFunds = saturatingStakeAdd(
+                toMilliFunds(std::max<qint32>(0, player.getFunds())), ctx.ownerIncome(player));
+            for (const PropertyFacts * pProp : ownerSites)
+            {
+                if (pProp == nullptr || !ctx.map.onMap(pProp->x, pProp->y))
+                    continue;
+                Terrain * pT = ctx.map.getTerrain(pProp->x, pProp->y);
+                Unit * pOcc = pT != nullptr ? pT->getUnit() : nullptr;
+                if (pOcc != nullptr && pOcc->getOwner() != nullptr && player.isEnemy(pOcc->getOwner()))
+                    continue;
+                const TilePoint siteTile{pProp->x, pProp->y};
+                bool matchedSite = false;
+                for (const auto & site : roster.input.sites)
+                {
+                    if (site.tile != siteTile)
+                        continue;
+                    matchedSite = true;
+                    for (std::size_t bi = 0; bi < site.buildableTemplateIndices.size(); ++bi)
+                    {
+                        const int ti = site.buildableTemplateIndices[bi];
+                        if (ti < 0 || static_cast<std::size_t>(ti) >= roster.input.templates.size())
+                            continue;
+                        const MilliFunds cost =
+                            (bi < site.buildableTemplateCosts.size() && site.buildableTemplateCosts[bi] > 0)
+                            ? site.buildableTemplateCosts[bi]
+                            : roster.input.templates[static_cast<std::size_t>(ti)].cost;
+                        if (cost > 0 && cost <= availFunds)
+                            return true;
+                    }
+                    break;
+                }
+                if (!matchedSite && availFunds > 0)
+                    return true;
+            }
+            return false;
+        }
+
+        void applyUnitVictoryStakes(
+            LiveBoardFactCache & ctx, SideUnitRoster & roster,
+            std::span<const MilliFunds> capByPlayer,
+            MilliFunds ownElimStake, MilliFunds ownTeamElimStake,
+            MilliFunds hostileElimStake, std::int32_t horizon)
+        {
+            if (ctx.pRules == nullptr)
+                return;
+            const qint32 pCount = ctx.map.getPlayerCount();
+            if (VictoryRule * pElim = ctx.pRules->getVictoryRule(QString::fromLatin1(VICTORYRULE_ELIMINATION)))
+            {
+                const qint32 killLim = pElim->getRuleValue(0);
+                if (killLim > 0)
+                {
+                    const bool teamMode = pElim->getRuleValue(1) == 1;
+                    const qint32 ownKills = std::max<qint32>(0, pElim->getRuleProgress(0, &roster.viewer));
+                    const qint32 ownRem = std::max<qint32>(1, killLim - ownKills);
+                    const MilliFunds elimEnemyBonus = hostileElimStake / ownRem;
+                    for (std::size_t ei = 0; ei < roster.input.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
+                    {
+                        if (roster.hostileLiveUnits[ei] != nullptr)
+                            roster.input.enemies[ei].replacementCost =
+                                saturatingStakeAdd(roster.input.enemies[ei].replacementCost, elimEnemyBonus);
+                    }
+                    qint32 maxEnemyKills = 0;
+                    for (qint32 pi = 0; pi < pCount; ++pi)
+                    {
+                        Player * pEn = ctx.map.getPlayer(pi);
+                        if (pEn != nullptr && !pEn->getIsDefeated() && roster.viewer.isEnemy(pEn))
+                            maxEnemyKills = std::max(maxEnemyKills, std::max<qint32>(0, pElim->getRuleProgress(0, pEn)));
+                    }
+                    const qint32 enRem = std::max<qint32>(1, killLim - maxEnemyKills);
+                    const MilliFunds ownRuleStake = teamMode ? ownTeamElimStake : ownElimStake;
+                    const MilliFunds elimOwnBonus = ownRuleStake / enRem;
+                    for (std::size_t fi = 0;
+                         fi < roster.input.friendlyCombatUnits.size() && fi < roster.friendlyCombatLiveUnits.size(); ++fi)
+                    {
+                        Unit * pFu = roster.friendlyCombatLiveUnits[fi];
+                        if (pFu != nullptr && (teamMode || pFu->getOwner() == &roster.viewer))
+                            addFriendlyUnitStake(roster, fi, elimOwnBonus);
+                    }
+                }
+            }
+            if (VictoryRule * pCo = ctx.pRules->getVictoryRule(QString::fromLatin1(VICTORYRULE_COUNITLOST)))
+            {
+                const qint32 coLim = pCo->getRuleValue(0);
+                if (coLim > 0)
+                {
+                    for (std::size_t ei = 0; ei < roster.input.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
+                    {
+                        Unit * pEu = roster.hostileLiveUnits[ei];
+                        if (pEu == nullptr || pEu->getOwner() == nullptr)
+                            continue;
+                        if (pEu->getUnitRank() == GameEnums::UnitRank_CO0 ||
+                            pEu->getUnitRank() == GameEnums::UnitRank_CO1)
+                        {
+                            Player * pE = pEu->getOwner();
+                            const int eid = pE->getPlayerID();
+                            const MilliFunds targetCap = (eid >= 0 && static_cast<std::size_t>(eid) < capByPlayer.size())
+                                ? capByPlayer[static_cast<std::size_t>(eid)] : hostileElimStake;
+                            const MilliFunds targetElim = saturatingStakeAdd(
+                                targetCap, scalePaybackToRelevanceHorizon(ctx.ownerIncome(*pE) * horizon, horizon));
+                            const qint32 remCo = std::max<qint32>(1, coLim - pCo->getRuleProgress(0, pE));
+                            roster.input.enemies[ei].replacementCost =
+                                saturatingStakeAdd(roster.input.enemies[ei].replacementCost, targetElim / remCo);
+                        }
+                    }
+                    for (std::size_t fi = 0;
+                         fi < roster.input.friendlyCombatUnits.size() && fi < roster.friendlyCombatLiveUnits.size(); ++fi)
+                    {
+                        Unit * pFu = roster.friendlyCombatLiveUnits[fi];
+                        if (pFu == nullptr || pFu->getOwner() == nullptr)
+                            continue;
+                        if (pFu->getUnitRank() == GameEnums::UnitRank_CO0 ||
+                            pFu->getUnitRank() == GameEnums::UnitRank_CO1)
+                        {
+                            Player * pF = pFu->getOwner();
+                            const int fid = pF->getPlayerID();
+                            const MilliFunds fCap = (fid >= 0 && static_cast<std::size_t>(fid) < capByPlayer.size())
+                                ? capByPlayer[static_cast<std::size_t>(fid)] : ownElimStake;
+                            const MilliFunds fElim = saturatingStakeAdd(
+                                fCap, scalePaybackToRelevanceHorizon(ctx.ownerIncome(*pF) * horizon, horizon));
+                            const qint32 remCo = std::max<qint32>(1, coLim - pCo->getRuleProgress(0, pF));
+                            addFriendlyUnitStake(roster, fi, fElim / remCo);
+                        }
+                    }
+                }
+            }
+            if (VictoryRule * pNoUnits = ctx.pRules->getVictoryRule(QString::fromLatin1(VICTORYRULE_NOUNITS)))
+            {
+                const bool noWatermines = pNoUnits->getRuleValue(1) != 0;
+                std::vector<MilliFunds> bonusByPlayer(static_cast<std::size_t>(std::max<qint32>(1, pCount)), 0);
+                for (qint32 pi = 0; pi < pCount; ++pi)
+                {
+                    Player * pPl = ctx.map.getPlayer(pi);
+                    if (pPl == nullptr || pPl->getIsDefeated() || hasOpenAffordableProduction(ctx, roster, *pPl))
+                        continue;
+                    const qint32 nAlive = countPlayerVictoryUnits(*pPl, noWatermines);
+                    if (nAlive <= 0)
+                        continue;
+                    const MilliFunds incHorizon =
+                        scalePaybackToRelevanceHorizon(ctx.ownerIncome(*pPl) * horizon, horizon);
+                    if (incHorizon > 0)
+                        bonusByPlayer[static_cast<std::size_t>(pi)] = incHorizon / nAlive;
+                }
+                for (std::size_t ei = 0; ei < roster.input.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
+                {
+                    Unit * pEu = roster.hostileLiveUnits[ei];
+                    if (!isCountableVictoryUnit(pEu, noWatermines) || pEu->getOwner() == nullptr)
+                        continue;
+                    const int eid = pEu->getOwner()->getPlayerID();
+                    if (eid >= 0 && static_cast<std::size_t>(eid) < bonusByPlayer.size())
+                    {
+                        roster.input.enemies[ei].replacementCost = saturatingStakeAdd(
+                            roster.input.enemies[ei].replacementCost, bonusByPlayer[static_cast<std::size_t>(eid)]);
+                    }
+                }
+                for (std::size_t fi = 0;
+                     fi < roster.input.friendlyCombatUnits.size() && fi < roster.friendlyCombatLiveUnits.size(); ++fi)
+                {
+                    Unit * pFu = roster.friendlyCombatLiveUnits[fi];
+                    if (!isCountableVictoryUnit(pFu, noWatermines) || pFu->getOwner() == nullptr)
+                        continue;
+                    const int fid = pFu->getOwner()->getPlayerID();
+                    if (fid >= 0 && static_cast<std::size_t>(fid) < bonusByPlayer.size())
+                        addFriendlyUnitStake(roster, fi, bonusByPlayer[static_cast<std::size_t>(fid)]);
+                }
+            }
+            if (VictoryRule * pDom = ctx.pRules->getVictoryRule(QString::fromLatin1(VICTORYRULE_UNITSDOMINATION)))
+            {
+                const qint32 threshold = pDom->getRuleValue(0);
+                const bool noWatermines = pDom->getRuleValue(1) != 0;
+                if (threshold > 0)
+                {
+                    std::vector<MilliFunds> bonusByPlayer(static_cast<std::size_t>(std::max<qint32>(1, pCount)), 0);
+                    for (qint32 pi = 0; pi < pCount; ++pi)
+                    {
+                        Player * pPl = ctx.map.getPlayer(pi);
+                        if (pPl == nullptr || pPl->getIsDefeated())
+                            continue;
+                        const qint32 curUnits = countPlayerVictoryUnits(*pPl, noWatermines);
+                        if (!isUnitsDomRuleQualified(*pDom, *pPl, curUnits, threshold))
+                            continue;
+                        const qint32 margin = curUnits - threshold + 1;
+                        if (margin <= 0)
+                            continue;
+                        const MilliFunds pCap = static_cast<std::size_t>(pi) < capByPlayer.size()
+                            ? capByPlayer[static_cast<std::size_t>(pi)] : 0;
+                        const MilliFunds pElim = saturatingStakeAdd(
+                            pCap, scalePaybackToRelevanceHorizon(ctx.ownerIncome(*pPl) * horizon, horizon));
+                        if (pElim > 0)
+                            bonusByPlayer[static_cast<std::size_t>(pi)] = pElim / margin;
+                    }
+                    for (std::size_t ei = 0; ei < roster.input.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
+                    {
+                        Unit * pEu = roster.hostileLiveUnits[ei];
+                        if (!isCountableVictoryUnit(pEu, noWatermines) || pEu->getOwner() == nullptr)
+                            continue;
+                        const int eid = pEu->getOwner()->getPlayerID();
+                        if (eid >= 0 && static_cast<std::size_t>(eid) < bonusByPlayer.size())
+                        {
+                            roster.input.enemies[ei].replacementCost = saturatingStakeAdd(
+                                roster.input.enemies[ei].replacementCost, bonusByPlayer[static_cast<std::size_t>(eid)]);
+                        }
+                    }
+                    for (std::size_t fi = 0;
+                         fi < roster.input.friendlyCombatUnits.size() && fi < roster.friendlyCombatLiveUnits.size(); ++fi)
+                    {
+                        Unit * pFu = roster.friendlyCombatLiveUnits[fi];
+                        if (!isCountableVictoryUnit(pFu, noWatermines) || pFu->getOwner() == nullptr)
+                            continue;
+                        const int fid = pFu->getOwner()->getPlayerID();
+                        if (fid >= 0 && static_cast<std::size_t>(fid) < bonusByPlayer.size())
+                            addFriendlyUnitStake(roster, fi, bonusByPlayer[static_cast<std::size_t>(fid)]);
+                    }
+                }
+            }
+        }
+
         MilliFunds computeProjectedSiloSwing(
             const std::vector<MilliFunds> & ownCurve, const std::vector<MilliFunds> & enemyCurve,
             std::size_t ownLiveCnt, std::size_t enemyLiveCnt,
@@ -1157,37 +1441,57 @@ namespace Coordinator::ProdLiveInternal
     {
         const std::int32_t horizon = std::max<std::int32_t>(1, roster.input.horizonTurns);
         const int viewerId = roster.viewer.getPlayerID();
-        const MilliFunds ownElimStake = roster.input.totalFriendlyCombatCapital +
-            scalePaybackToRelevanceHorizon(roster.input.nextTurnIncome * horizon, horizon);
-
-        MilliFunds hostileTotalIncome = 0;
         const qint32 pCount = ctx.map.getPlayerCount();
-        std::vector<MilliFunds> hostileCapByPlayer(static_cast<std::size_t>(std::max<qint32>(1, pCount)), 0);
+        std::vector<MilliFunds> capByPlayer(static_cast<std::size_t>(std::max<qint32>(1, pCount)), 0);
         for (std::size_t ei = 0; ei < roster.input.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
         {
             Unit * pEu = roster.hostileLiveUnits[ei];
             if (pEu == nullptr || pEu->getOwner() == nullptr)
                 continue;
             const int eid = pEu->getOwner()->getPlayerID();
-            if (eid >= 0 && static_cast<std::size_t>(eid) < hostileCapByPlayer.size())
+            if (eid >= 0 && static_cast<std::size_t>(eid) < capByPlayer.size())
             {
-                hostileCapByPlayer[static_cast<std::size_t>(eid)] += static_cast<MilliFunds>(std::llround(
+                capByPlayer[static_cast<std::size_t>(eid)] += static_cast<MilliFunds>(std::llround(
                     static_cast<double>(roster.input.enemies[ei].replacementCost) *
                     (roster.input.enemies[ei].hp / UNIFIED_PROD_FULL_HP)));
             }
         }
+        for (std::size_t fi = 0;
+             fi < roster.input.friendlyCombatUnits.size() && fi < roster.friendlyCombatLiveUnits.size(); ++fi)
+        {
+            Unit * pFu = roster.friendlyCombatLiveUnits[fi];
+            if (pFu == nullptr || pFu->getOwner() == nullptr)
+                continue;
+            const int fid = pFu->getOwner()->getPlayerID();
+            if (fid >= 0 && static_cast<std::size_t>(fid) < capByPlayer.size())
+                capByPlayer[static_cast<std::size_t>(fid)] += roster.input.friendlyCombatUnits[fi].liveCapital;
+        }
+        MilliFunds hostileTotalIncome = 0;
+        MilliFunds ownTeamIncome = 0;
         for (qint32 pi = 0; pi < pCount; ++pi)
         {
-            Player * pH = ctx.map.getPlayer(pi);
-            if (pH != nullptr && !pH->getIsDefeated() && roster.viewer.isEnemy(pH))
-                hostileTotalIncome += ctx.ownerIncome(*pH);
+            Player * pPl = ctx.map.getPlayer(pi);
+            if (pPl == nullptr || pPl->getIsDefeated())
+                continue;
+            if (roster.viewer.isEnemy(pPl))
+                hostileTotalIncome += ctx.ownerIncome(*pPl);
+            else
+                ownTeamIncome += ctx.ownerIncome(*pPl);
         }
+        const MilliFunds ownViewerCap =
+            (viewerId >= 0 && static_cast<std::size_t>(viewerId) < capByPlayer.size())
+            ? capByPlayer[static_cast<std::size_t>(viewerId)] : roster.input.totalFriendlyCombatCapital;
+        const MilliFunds ownElimStake = ownViewerCap +
+            scalePaybackToRelevanceHorizon(roster.input.nextTurnIncome * horizon, horizon);
+        const MilliFunds ownTeamElimStake = roster.input.totalFriendlyCombatCapital +
+            scalePaybackToRelevanceHorizon(ownTeamIncome * horizon, horizon);
         // Use actual hostile capital and income rather than viewer's own income for enemy elimination stakes.
         const MilliFunds hostileElimStake = roster.input.totalEnemyCombatCapital +
             scalePaybackToRelevanceHorizon(hostileTotalIncome * horizon, horizon);
 
         MilliFunds bldLimitWinPerProp = 0;
         MilliFunds bldLimitLossPerProp = 0;
+        bool bldLimitUsesTeam = false;
         if (ctx.pRules != nullptr)
         {
             if (VictoryRule * pBld = ctx.pRules->getVictoryRule(QString::fromLatin1(VICTORYRULE_BUILDINGLIMIT)))
@@ -1195,8 +1499,11 @@ namespace Coordinator::ProdLiveInternal
                 const qint32 lim = pBld->getRuleValue(0);
                 if (lim > 0)
                 {
+                    const bool teamMode = pBld->getRuleValue(1) == 1;
+                    bldLimitUsesTeam = bldLimitUsesTeam || teamMode;
+                    const MilliFunds ownRuleStake = teamMode ? ownTeamElimStake : ownElimStake;
                     const qint32 ownRem = lim - pBld->getRuleProgress(0, &roster.viewer);
-                    if (ownRem > 0 && ownRem <= horizon)
+                    if (ownRem > 0)
                         bldLimitWinPerProp = std::max(bldLimitWinPerProp, hostileElimStake / ownRem);
                     for (qint32 pi = 0; pi < pCount; ++pi)
                     {
@@ -1204,8 +1511,8 @@ namespace Coordinator::ProdLiveInternal
                         if (pEn != nullptr && !pEn->getIsDefeated() && roster.viewer.isEnemy(pEn))
                         {
                             const qint32 enRem = lim - pBld->getRuleProgress(0, pEn);
-                            if (enRem > 0 && enRem <= horizon)
-                                bldLimitLossPerProp = std::max(bldLimitLossPerProp, ownElimStake / enRem);
+                            if (enRem > 0)
+                                bldLimitLossPerProp = std::max(bldLimitLossPerProp, ownRuleStake / enRem);
                         }
                     }
                 }
@@ -1215,6 +1522,9 @@ namespace Coordinator::ProdLiveInternal
                 const qint32 lim = pCapRace->getRuleValue(0);
                 if (lim > 0 && (lim - ctx.map.getCurrentDay() + 1) <= horizon)
                 {
+                    const bool teamMode = pCapRace->getRuleValue(1) == 1;
+                    bldLimitUsesTeam = bldLimitUsesTeam || teamMode;
+                    const MilliFunds ownRuleStake = teamMode ? ownTeamElimStake : ownElimStake;
                     const qint32 ownBld = pCapRace->getRuleProgress(0, &roster.viewer);
                     qint32 maxEnBld = 0;
                     for (qint32 pi = 0; pi < pCount; ++pi)
@@ -1225,34 +1535,11 @@ namespace Coordinator::ProdLiveInternal
                     }
                     const qint32 gap = std::max<qint32>(1, std::abs(maxEnBld - ownBld) + 1);
                     bldLimitWinPerProp = std::max(bldLimitWinPerProp, hostileElimStake / gap);
-                    bldLimitLossPerProp = std::max(bldLimitLossPerProp, ownElimStake / gap);
+                    bldLimitLossPerProp = std::max(bldLimitLossPerProp, ownRuleStake / gap);
                 }
             }
-            if (VictoryRule * pCo = ctx.pRules->getVictoryRule(QString::fromLatin1(VICTORYRULE_COUNITLOST)))
-            {
-                const qint32 coLim = pCo->getRuleValue(0);
-                if (coLim > 0)
-                {
-                    for (std::size_t ei = 0; ei < roster.input.enemies.size() && ei < roster.hostileLiveUnits.size(); ++ei)
-                    {
-                        Unit * pEu = roster.hostileLiveUnits[ei];
-                        if (pEu == nullptr || pEu->getOwner() == nullptr)
-                            continue;
-                        if (pEu->getUnitRank() == GameEnums::UnitRank_CO0 ||
-                            pEu->getUnitRank() == GameEnums::UnitRank_CO1)
-                        {
-                            Player * pE = pEu->getOwner();
-                            const int eid = pE->getPlayerID();
-                            const MilliFunds targetCap = (eid >= 0 && static_cast<std::size_t>(eid) < hostileCapByPlayer.size())
-                                ? hostileCapByPlayer[static_cast<std::size_t>(eid)] : hostileElimStake;
-                            const MilliFunds targetElim = targetCap +
-                                scalePaybackToRelevanceHorizon(ctx.ownerIncome(*pE) * horizon, horizon);
-                            const qint32 remCo = std::max<qint32>(1, coLim - pCo->getRuleProgress(0, pE));
-                            roster.input.enemies[ei].replacementCost += targetElim / remCo;
-                        }
-                    }
-                }
-            }
+            applyUnitVictoryStakes(
+                ctx, roster, capByPlayer, ownElimStake, ownTeamElimStake, hostileElimStake, horizon);
         }
 
         const bool viewerHasCo = roster.viewer.getCO(0) != nullptr || roster.viewer.getCO(1) != nullptr;
@@ -1266,7 +1553,9 @@ namespace Coordinator::ProdLiveInternal
             const bool isAllied = !isOwn && pPropOwner != nullptr && !roster.viewer.isEnemy(pPropOwner);
             if (isOwn || isAllied)
             {
-                MilliFunds ownLoss = bldLimitLossPerProp;
+                MilliFunds ownLoss = (isOwn || bldLimitUsesTeam)
+                    ? saturatingStakeAdd(bldLimitWinPerProp, bldLimitLossPerProp)
+                    : bldLimitLossPerProp;
                 std::int32_t bonusPct = 0;
                 if (ctx.map.onMap(prop.x, prop.y))
                 {
@@ -1289,7 +1578,7 @@ namespace Coordinator::ProdLiveInternal
                                 ownLoss += allyInc / std::max(1, allySame);
                         }
                         if (ctx.hasHqVictoryRule && prop.objective == ObjectiveKind::Headquarters)
-                            ownLoss += ownElimStake;
+                            ownLoss = std::max(ownLoss, ownElimStake);
                     }
                 }
                 if (ownLoss > 0)
@@ -1317,12 +1606,15 @@ namespace Coordinator::ProdLiveInternal
             cp.owner = isHostile ? OwnerSign::Enemy : OwnerSign::Neutral;
             cp.claimedTurn = horizon;
             cp.blocked = false;
-            cp.hqEliminationValue = bldLimitWinPerProp;
+            cp.hqEliminationValue = isHostile
+                ? saturatingStakeAdd(bldLimitWinPerProp, bldLimitLossPerProp)
+                : bldLimitWinPerProp;
+            cp.enemyCaptureLossValue = isHostile ? 0 : bldLimitLossPerProp;
             if (ctx.hasHqVictoryRule && prop.objective == ObjectiveKind::Headquarters && isHostile && pPropOwner != nullptr)
             {
                 const int pid = prop.ownerId;
-                const MilliFunds ownerCap = (pid >= 0 && static_cast<std::size_t>(pid) < hostileCapByPlayer.size())
-                    ? hostileCapByPlayer[static_cast<std::size_t>(pid)] : 0;
+                const MilliFunds ownerCap = (pid >= 0 && static_cast<std::size_t>(pid) < capByPlayer.size())
+                    ? capByPlayer[static_cast<std::size_t>(pid)] : 0;
                 const MilliFunds ownerInc = ctx.ownerIncome(*pPropOwner);
                 MilliFunds hqOwnInc = 0;
                 if (ctx.map.onMap(prop.x, prop.y))

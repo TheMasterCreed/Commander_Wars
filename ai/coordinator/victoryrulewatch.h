@@ -31,7 +31,11 @@ namespace Coordinator
         std::vector<TilePoint> sites;
         int standing{NO_UNIT};
         HeadquartersTerrainTurn standingTerrain;
+        std::vector<TilePoint> ownHqs;
+        std::map<std::pair<int, int>, HeadquartersTerrainTurn> standingTerrainByHq;
         std::vector<TilePoint> winningEnemyHqs;
+        bool hasHqVictoryRule{false};
+        bool hasFirstHqRule{false};
         bool hasNoUnitsRule{false};
         bool noUnitsIgnoreWatermines{false};
         int unitsDominationThreshold{0};

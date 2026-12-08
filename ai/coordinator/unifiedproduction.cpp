@@ -1183,6 +1183,8 @@ namespace Coordinator
                     mp.owner = OwnerSign::Enemy;
                 else if (p.owner == OwnerSign::Enemy)
                     mp.owner = OwnerSign::Ours;
+                mp.hqEliminationValue = p.enemyCaptureLossValue;
+                mp.enemyCaptureLossValue = p.hqEliminationValue;
                 mp.blocked = p.hasEnemyBlocked ? p.enemyBlocked : false;
                 mp.enemyBlocked = p.blocked;
                 mp.hasEnemyBlocked = true;
@@ -1850,9 +1852,10 @@ namespace Coordinator
         const auto & prop = m_input.properties[static_cast<std::size_t>(propIdx)];
         const std::int32_t remTurns = std::max<std::int32_t>(0, horizon - ownTurn);
         const std::int32_t denomH = std::max<std::int32_t>(1, horizon);
+        const MilliFunds propStake = forEnemy ? prop.enemyCaptureLossValue : prop.hqEliminationValue;
         MilliFunds hqGain = 0;
-        if (includeOneShotAndHq && prop.hqEliminationValue > 0)
-            hqGain = (prop.hqEliminationValue * remTurns) / denomH;
+        if (includeOneShotAndHq && propStake > 0)
+            hqGain = (propStake * remTurns) / denomH;
         MilliFunds oneShotGain = 0;
         if (includeOneShotAndHq && prop.oneShotStrategicSwing > 0)
             oneShotGain = (prop.oneShotStrategicSwing * remTurns) / denomH;
@@ -1890,8 +1893,8 @@ namespace Coordinator
         std::vector<std::pair<TilePoint, OwnerSign>> out;
         for (const auto & prop : m_input.properties)
         {
-            const bool hasCombatBonus = prop.hqEliminationValue > 0 || prop.oneShotStrategicSwing > 0 ||
-                prop.offensiveBonus > 0 || prop.defensiveBonus > 0;
+            const bool hasCombatBonus = prop.hqEliminationValue > 0 || prop.enemyCaptureLossValue > 0 ||
+                prop.oneShotStrategicSwing > 0 || prop.offensiveBonus > 0 || prop.defensiveBonus > 0;
             const bool hasProdSurplus = siteCaptureProductionSurplus(prop.tile, 0, m_input.horizonTurns) > 0;
             if (hasCombatBonus || hasProdSurplus)
                 out.emplace_back(prop.tile, prop.owner);
@@ -2148,12 +2151,15 @@ namespace Coordinator
             {
                 MilliFunds total = scalePaybackToRelevanceHorizon(
                     swingPerTurn * static_cast<MilliFunds>(horizonTurns - t), horizonTurns);
-                if (prop.hqEliminationValue > 0 || prop.oneShotStrategicSwing > 0 ||
-                    prop.offensiveBonus > 0 || prop.defensiveBonus > 0)
+                if (prop.hqEliminationValue > 0 || prop.enemyCaptureLossValue > 0 ||
+                    prop.oneShotStrategicSwing > 0 || prop.offensiveBonus > 0 || prop.defensiveBonus > 0)
                 {
                     total += combatBonusCaptureValue(prop.tile, t, horizonTurns);
                     if (prop.owner == OwnerSign::Neutral && prop.enemyCapperTurn < horizonTurns && t <= prop.enemyCapperTurn)
-                        total += combatBonusCaptureValue(prop.tile, prop.enemyCapperTurn, horizonTurns, true, false);
+                    {
+                        total += combatBonusCaptureValue(
+                            prop.tile, prop.enemyCapperTurn, horizonTurns, true, !prop.singleTurnStepActivate);
+                    }
                 }
                 total += siteCaptureProductionSurplus(prop.tile, t, horizonTurns);
                 snap.propStreamByTurn[pi * static_cast<std::size_t>(horizonTurns) + static_cast<std::size_t>(t)] = total;

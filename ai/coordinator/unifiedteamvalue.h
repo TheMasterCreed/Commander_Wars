@@ -80,8 +80,8 @@ namespace Coordinator
         int bindingTargetUnit{NO_UNIT};
         TeamEconomicLedger ledger{};
 
-        std::tuple<TerminalClass, MilliFunds, std::int32_t> primaryRankingKey() const;
-        std::tuple<TerminalClass, MilliFunds, std::int32_t, std::int64_t> rankingKey() const;
+        std::tuple<TerminalClass, int, MilliFunds, std::int32_t> primaryRankingKey() const;
+        std::tuple<TerminalClass, int, MilliFunds, std::int32_t, std::int64_t> rankingKey() const;
         bool strictlyBetterThan(const UnifiedTeamScore & other) const;
         bool notBetterThan(const UnifiedTeamScore & floor) const;
     };
@@ -1019,12 +1019,21 @@ namespace Coordinator
             std::span<const int> vacateKills,
             MilliFunds * enemyDenialTelemetryOut = nullptr,
             std::optional<bool> precomputedHqSafe = std::nullopt) const;
+        struct UnstoppableHqMate
+        {
+            TerminalClass terminal{TerminalClass::Unresolved};
+            int paceRank{0};
+        };
+
         bool proveHqCaptureTerminal(
             const ReplyPassEvaluation & eval,
             const PostReplyBoardState & state,
             std::span<const int> vacateKills,
             std::span<const int> deterredShooters,
             bool forEnemy) const;
+        UnstoppableHqMate proveUnstoppableHqMate(
+            const ReplyPassEvaluation & eval,
+            const PostReplyBoardState & state) const;
 
         // Module 5: Open-site production Phi (symmetric by forEnemy).
         std::optional<MilliFunds> computeSideOpenSiteValue(

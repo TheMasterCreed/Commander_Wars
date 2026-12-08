@@ -220,6 +220,7 @@ namespace Coordinator
         std::int32_t defensiveBonus{0};
         std::int32_t powerChargeBonus{0};
         MilliFunds hqEliminationValue{0};
+        MilliFunds enemyCaptureLossValue{0};
         MilliFunds oneShotStrategicSwing{0};
         bool singleTurnStepActivate{false};
         std::int32_t enemyCapperTurn{UNIFIED_PROD_UNREACHABLE_TURNS};

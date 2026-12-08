@@ -1974,6 +1974,7 @@ namespace Coordinator::ProdLiveInternal
                         .replacementCost = fullUnitCost,
                         .templateIndex = roster.templateById.contains(known.unitId) ? roster.templateById[known.unitId] : -1,
                     });
+                    roster.friendlyCombatLiveUnits.push_back(pUnit);
                 }
                 if (isOwn)
                 {

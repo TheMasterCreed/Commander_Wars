@@ -109,14 +109,18 @@ namespace Coordinator
         return sum;
     }
 
-    std::tuple<TerminalClass, MilliFunds, std::int32_t> UnifiedTeamScore::primaryRankingKey() const
+    std::tuple<TerminalClass, int, MilliFunds, std::int32_t> UnifiedTeamScore::primaryRankingKey() const
     {
-        return {std::get<0>(worstHqRank), worstEconomicValue, -abandonedCapturePoints};
+        const TerminalClass tc = std::get<0>(worstHqRank);
+        const int pace = tc == TerminalClass::Unresolved ? 0 : std::get<1>(worstHqRank);
+        return {tc, pace, worstEconomicValue, -abandonedCapturePoints};
     }
 
-    std::tuple<TerminalClass, MilliFunds, std::int32_t, std::int64_t> UnifiedTeamScore::rankingKey() const
+    std::tuple<TerminalClass, int, MilliFunds, std::int32_t, std::int64_t> UnifiedTeamScore::rankingKey() const
     {
-        return {std::get<0>(worstHqRank), worstEconomicValue, -abandonedCapturePoints, geodesicProgress};
+        const TerminalClass tc = std::get<0>(worstHqRank);
+        const int pace = tc == TerminalClass::Unresolved ? 0 : std::get<1>(worstHqRank);
+        return {tc, pace, worstEconomicValue, -abandonedCapturePoints, geodesicProgress};
     }
 
     bool UnifiedTeamScore::strictlyBetterThan(const UnifiedTeamScore & other) const
@@ -1119,16 +1123,36 @@ namespace Coordinator
             if (self.m_workerNeedsMainThread)
                 return UnifiedTeamScore{};
             auto & terminal = std::get<0>(score.worstHqRank);
+            const bool hqRankWasForcedLoss = (terminal == TerminalClass::ForcedLoss);
             if (!hqSafe && terminal != TerminalClass::ForcedWin)
                 terminal = TerminalClass::ForcedLoss;
             else if (terminal != TerminalClass::ForcedLoss && terminal != TerminalClass::ForcedWin)
                 terminal = TerminalClass::Unresolved;
-            // Terminal-first cutoff: ForcedLoss/Unresolved below floor terminal loses regardless of economic value.
-            if (pruneFloor != nullptr && pruneFloor->valid &&
-                terminal < std::get<0>(pruneFloor->worstHqRank))
+            if (self.m_local.hqVictoryRuleActive && terminal != TerminalClass::ForcedWin && !hqRankWasForcedLoss)
             {
-                profile.finish();
-                return score;
+                const auto mate = self.proveUnstoppableHqMate(eval, state);
+                if (self.m_strategicTravelBudgetExhausted)
+                    return {};
+                // An unstoppable F0/F1 win (paceRank >= -1) strictly precedes any non-E0 enemy HQ finish (E1+).
+                const bool winsBeforeE1 = mate.terminal == TerminalClass::ForcedWin && mate.paceRank >= -1;
+                if ((terminal == TerminalClass::Unresolved && mate.terminal != TerminalClass::Unresolved) ||
+                    winsBeforeE1)
+                {
+                    terminal = mate.terminal;
+                    std::get<1>(score.worstHqRank) = mate.paceRank;
+                }
+            }
+            // Terminal-first cutoff: worse terminal class or mate pace loses regardless of economic value.
+            if (pruneFloor != nullptr && pruneFloor->valid)
+            {
+                const int scorePace = terminal == TerminalClass::Unresolved ? 0 : std::get<1>(score.worstHqRank);
+                const TerminalClass floorTc = std::get<0>(pruneFloor->worstHqRank);
+                const int floorPace = floorTc == TerminalClass::Unresolved ? 0 : std::get<1>(pruneFloor->worstHqRank);
+                if (std::tuple{terminal, scorePace} < std::tuple{floorTc, floorPace})
+                {
+                    profile.finish();
+                    return score;
+                }
             }
 
             profile.next(Profile::Phase::Forward);
@@ -1651,11 +1675,12 @@ namespace Coordinator
                 if (prop.canProduce)
                     cache.unownedFactories.push_back(pt);
             }
+            const bool nonHqNonSilo = prop.objective != ObjectiveKind::Headquarters && !isSilo;
             const bool hasProdStrategic = m_productionModel != nullptr && m_productionModel->valid() &&
                 (prop.canProduce ||
                  (isOwn ? m_productionModel->ownStrategicCaptureLoss(pt, 0, baseHorizon) > 0
-                        : (m_productionModel->combatBonusCaptureValue(pt, 0, baseHorizon, false, false) > 0 ||
-                           m_productionModel->combatBonusCaptureValue(pt, 0, baseHorizon, true, false) > 0)));
+                        : (m_productionModel->combatBonusCaptureValue(pt, 0, baseHorizon, false, nonHqNonSilo) > 0 ||
+                           m_productionModel->combatBonusCaptureValue(pt, 0, baseHorizon, true, nonHqNonSilo) > 0)));
             if (prop.objective == ObjectiveKind::Headquarters || isSilo || prop.canProduce || hasProdStrategic)
             {
                 EvalStrategicProperty esp;
@@ -2569,7 +2594,11 @@ namespace Coordinator
              currentFloor->bindingTargetUnit != batchFloor->bindingTargetUnit);
         if (bindingChanged)
             return false;
-        const bool terminalFloorChanged = std::get<0>(currentFloor->worstHqRank) != std::get<0>(batchFloor->worstHqRank);
+        const TerminalClass curFloorTc = std::get<0>(currentFloor->worstHqRank);
+        const int curFloorPace = curFloorTc == TerminalClass::Unresolved ? 0 : std::get<1>(currentFloor->worstHqRank);
+        const TerminalClass batFloorTc = std::get<0>(batchFloor->worstHqRank);
+        const int batFloorPace = batFloorTc == TerminalClass::Unresolved ? 0 : std::get<1>(batchFloor->worstHqRank);
+        const bool terminalFloorChanged = std::tuple{curFloorTc, curFloorPace} != std::tuple{batFloorTc, batFloorPace};
         UnifiedTeamScore summary;
         bool hasAny = false;
         std::int64_t accWork = 0;
@@ -2589,8 +2618,13 @@ namespace Coordinator
                 outPrunedUsed = 0;
                 return true;
             }
-            if (terminalFloorChanged && std::get<0>(pt.worstHqRank) < std::get<0>(currentFloor->worstHqRank))
-                return false;
+            if (terminalFloorChanged)
+            {
+                const TerminalClass ptTc = std::get<0>(pt.worstHqRank);
+                const int ptPace = ptTc == TerminalClass::Unresolved ? 0 : std::get<1>(pt.worstHqRank);
+                if (std::tuple{ptTc, ptPace} < std::tuple{curFloorTc, curFloorPace})
+                    return false;
+            }
             const auto pointPrefix = pt.primaryRankingKey();
             if (pointPrefix < floorPrefix || (pointPrefix == floorPrefix &&
                 currentFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress))

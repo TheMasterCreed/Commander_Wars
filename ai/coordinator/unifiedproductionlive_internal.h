@@ -56,6 +56,10 @@ namespace Coordinator::ProdLiveInternal
     inline constexpr const char * VICTORYRULE_1NOHQ_TOWN_REPLACE = "VICTORYRULE_1NOHQ_TOWN_REPLACE";
     inline constexpr const char * VICTORYRULE_BUILDINGLIMIT = "VICTORYRULE_BUILDINGLIMIT";
     inline constexpr const char * VICTORYRULE_COUNITLOST = "VICTORYRULE_COUNITLOST";
+    inline constexpr const char * VICTORYRULE_ELIMINATION = "VICTORYRULE_ELIMINATION";
+    inline constexpr const char * VICTORYRULE_NOUNITS = "VICTORYRULE_NOUNITS";
+    inline constexpr const char * VICTORYRULE_UNITSDOMINATION = "VICTORYRULE_UNITSDOMINATION";
+    inline constexpr const char * VICTORYRULE_EXCLUDED_UNIT_ID = "WATERMINE";
 
     struct LiveFwdKey
     {
@@ -136,6 +140,7 @@ namespace Coordinator::ProdLiveInternal
         std::vector<Unit *> templateProbes;
         std::vector<Unit *> ownLiveUnits;
         std::vector<int> ownLiveUnitKis;
+        std::vector<Unit *> friendlyCombatLiveUnits;
         std::vector<Unit *> hostileLiveUnits;
         std::vector<int> hostileLiveUnitKis;
         std::vector<int> siteEnemyOwnerId;

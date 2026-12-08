@@ -213,6 +213,11 @@ namespace Coordinator
         std::int32_t height{0};
         std::int64_t *workLeft{};
         TilePoint guardedHQ{INVALID_TILE};
+        bool hqVictoryRuleActive{false};
+        bool firstHqVictoryRule{false};
+        bool fogOfWarActive{false};
+        std::vector<TilePoint> winningEnemyHqs;
+        std::vector<TilePoint> losingOwnHqs;
         // A proposed F0 purchase is present before the opponent chooses its E0 movement.
         std::set<std::pair<int,int>> friendlyBirthSites;
         std::function<double(int, int, int)> weapon;
