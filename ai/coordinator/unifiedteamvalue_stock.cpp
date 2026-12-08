@@ -656,18 +656,13 @@ namespace Coordinator
             if (baseHp <= 0.0 || !self.m_fast || ki < 0)
                 return baseHp;
             const auto & ov = self.m_fast->overmatch;
-            const auto & cMask = forEnemy ? ov.enemyConcededMask : ov.friendlyConcededMask;
             const auto & oTurn = forEnemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
             const auto & oLoss = forEnemy ? ov.enemyOvermatchLoss : ov.friendlyOvermatchLoss;
             const auto & f1Hp = forEnemy ? ov.enemyPostF1Hp : ov.friendlyPostF1Hp;
             const auto & cTurn = forEnemy ? ov.enemyCausalTurn : ov.friendlyCausalTurn;
             const auto & cHp = forEnemy ? ov.enemyCausalPostHp : ov.friendlyCausalPostHp;
             const std::size_t idx = static_cast<std::size_t>(ki);
-            if (idx >= cMask.size() || cMask[idx] == 0)
-                return baseHp;
-            if (idx < oTurn.size() && oTurn[idx] > checkTurn)
-                return baseHp;
-            // Combine undiscounted forward causal survival HP with continuous loss ratio so lethal kills reach 0 HP.
+            // Derive survival continuously from causal HP and undiscounted overmatch loss without binary concededMask cliffs.
             double survHp = baseHp;
             if (checkTurn >= 1 && idx < f1Hp.size())
                 survHp = std::min(survHp, f1Hp[idx]);
@@ -675,15 +670,25 @@ namespace Coordinator
                 survHp = std::min(survHp, cHp[idx]);
             if (survHp <= 0.0)
                 return 0.0;
+            if (idx >= oTurn.size() || oTurn[idx] > checkTurn)
+                return survHp;
             const MilliFunds ovLoss = (idx < oLoss.size()) ? oLoss[idx] : 0;
             if (ovLoss <= 0)
                 return survHp;
             if (cost <= 0)
                 return 0.0;
             const MilliFunds liveCap = combatCapitalLoss(cost, baseHp, 0.0);
-            if (liveCap <= 0 || ovLoss >= liveCap)
+            if (liveCap <= 0)
                 return 0.0;
-            const double ratioHp = baseHp * std::max(0.0, 1.0 - static_cast<double>(ovLoss) / static_cast<double>(liveCap));
+            const int horizon = self.m_stockField.horizonTurns() > 0
+                ? self.m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+            const int ovT = std::clamp(oTurn[idx], 0, std::max(0, horizon - 1));
+            const int remH = std::max(1, horizon - ovT);
+            const MilliFunds undiscountedLoss = static_cast<MilliFunds>(
+                (static_cast<__int128>(ovLoss) * static_cast<__int128>(horizon)) / static_cast<__int128>(remH));
+            if (undiscountedLoss >= liveCap)
+                return 0.0;
+            const double ratioHp = baseHp * std::max(0.0, 1.0 - static_cast<double>(undiscountedLoss) / static_cast<double>(liveCap));
             return std::min(survHp, ratioHp);
         }
 
@@ -1646,7 +1651,8 @@ namespace Coordinator
             const UnifiedTeamEvaluator::EvalStrategicProperty & ep,
             bool forEnemy, int arrivalTurn, int baseHorizon,
             std::span<const std::pair<TilePoint, int>> liveEnemySilos,
-            MilliFunds liveSiloValue)
+            MilliFunds liveSiloValue,
+            const UnifiedTeamEvaluator::PostReplyBoardState * state = nullptr)
         {
             if (arrivalTurn >= baseHorizon || baseHorizon <= 0)
                 return 0;
@@ -1655,7 +1661,13 @@ namespace Coordinator
             if (!forEnemy)
             {
                 if (ep.hqStrategicBonus > 0)
-                    checkedAdd(val, (ep.hqStrategicBonus * (h - arrivalTurn)) / h);
+                {
+                    const MilliFunds hqCap = (ep.isHq && state != nullptr)
+                        ? self.survivingHqCascadeValue(ep.tile, arrivalTurn, h, *state)
+                        : ep.hqStrategicBonus;
+                    if (hqCap > 0)
+                        checkedAdd(val, (hqCap * (h - arrivalTurn)) / h);
+                }
                 if (ep.isSilo && !ep.isFromProductionModel && liveSiloValue > 0)
                 {
                     if (ep.owner == OwnerSign::Neutral)
@@ -1694,7 +1706,13 @@ namespace Coordinator
             else
             {
                 if (ep.enemyHqStrategicBonus > 0)
-                    checkedAdd(val, (ep.enemyHqStrategicBonus * (h - arrivalTurn)) / h);
+                {
+                    const MilliFunds hqCap = (ep.isHq && state != nullptr)
+                        ? self.survivingHqCascadeValue(ep.tile, arrivalTurn, h, *state)
+                        : ep.enemyHqStrategicBonus;
+                    if (hqCap > 0)
+                        checkedAdd(val, (hqCap * (h - arrivalTurn)) / h);
+                }
                 if (ep.isSilo && !ep.isFromProductionModel)
                 {
                     const MilliFunds siloVal = liveSiloValue > 0 ? liveSiloValue : ep.enemySiloBonus;
@@ -3464,6 +3482,7 @@ namespace Coordinator
 
         static EnemyRiskQuote quoteEnemyRiskCapture(
             const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
             std::span<const StockDefUnitPair> friendlyDefs,
             TargetRiskDefCache & targetCache,
             const EnemyRiskFactoryMask & factoryMask,
@@ -3561,7 +3580,7 @@ namespace Coordinator
                 const std::vector<std::pair<TilePoint, int>> emptySilos;
                 checkedAdd(value, strategicPropNetAtTurn(
                     self, self.m_static->evalStrategicProps[static_cast<std::size_t>(target.epIndex)],
-                    true, simFin, baseHorizon, emptySilos, self.m_static->siloLaunchValueEnemy));
+                    true, simFin, baseHorizon, emptySilos, self.m_static->siloLaunchValueEnemy, &state));
             }
             if (target.plainOneTurn > 0)
             {
@@ -3573,6 +3592,7 @@ namespace Coordinator
 
         static MilliFunds solveConservedEnemyStrategicRisk(
             const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
             std::span<const StockDefUnitPair> friendlyDefs,
             std::span<const StratCapper> enemyCappers,
             StrategicTravelFields & travelFields,
@@ -3597,7 +3617,7 @@ namespace Coordinator
                 for (std::size_t ei = 0; ei < enemyCappers.size(); ++ei)
                 {
                     const EnemyRiskQuote quote = quoteEnemyRiskCapture(
-                        self, friendlyDefs, targetCaches[ti], factoryMask, simDefsScratch,
+                        self, state, friendlyDefs, targetCaches[ti], factoryMask, simDefsScratch,
                         travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
                         capPts, baseHorizon, includesSilo, enemyCappers[ei], tgt, {});
                     if (self.m_strategicTravelBudgetExhausted)
@@ -3632,7 +3652,7 @@ namespace Coordinator
                 const EnemyRiskQuote quote = routeEnd.tile == INVALID_TILE
                     ? arc.quote
                     : quoteEnemyRiskCapture(
-                          self, friendlyDefs, targetCaches[arc.target], factoryMask, simDefsScratch,
+                          self, state, friendlyDefs, targetCaches[arc.target], factoryMask, simDefsScratch,
                           travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
                           capPts, baseHorizon, includesSilo, enemyCappers[arc.capper], tgt, routeEnd);
                 if (self.m_strategicTravelBudgetExhausted)
@@ -6136,7 +6156,7 @@ namespace Coordinator
                 if (matchedOwnTurnOut != nullptr)
                     matchedOwnTurnOut->emplace_back(ep.tile, 0);
                 const MilliFunds val = StockHelper::strategicPropNetAtTurn(
-                    *this, ep, false, 0, baseHorizon, liveEnemySilos, liveSiloValue);
+                    *this, ep, false, 0, baseHorizon, liveEnemySilos, liveSiloValue, &state);
                 if (val > 0)
                     checkedAdd(finishNowStratBonus, val);
             }
@@ -6224,7 +6244,7 @@ namespace Coordinator
             }
 
             MilliFunds value = StockHelper::strategicPropNetAtTurn(
-                *this, ep, false, finishTurn, baseHorizon, liveEnemySilos, liveSiloValue);
+                *this, ep, false, finishTurn, baseHorizon, liveEnemySilos, liveSiloValue, &state);
             if (node >= 0 && static_cast<std::size_t>(node) < cachedWitnessTurnByNode.size())
             {
                 const auto index = static_cast<std::size_t>(node);
@@ -6234,7 +6254,7 @@ namespace Coordinator
                 if (witnessTurn < finishTurn && witnessRow != fc.row)
                 {
                     const MilliFunds witnessValue = StockHelper::strategicPropNetAtTurn(
-                        *this, ep, false, witnessTurn, baseHorizon, liveEnemySilos, liveSiloValue);
+                        *this, ep, false, witnessTurn, baseHorizon, liveEnemySilos, liveSiloValue, &state);
                     value = std::max<MilliFunds>(0, value - witnessValue);
                 }
             }
@@ -6786,10 +6806,10 @@ namespace Coordinator
                         if (stratProp.tile == ep.tile && stratProp.owner == OwnerSign::Ours)
                         {
                             const MilliFunds vBefore = StockHelper::strategicPropNetAtTurn(
-                                *this, stratProp, true, baseFin, baseHorizon, noSilos, 0);
+                                *this, stratProp, true, baseFin, baseHorizon, noSilos, 0, &state);
                             const MilliFunds vAfter = postFin < baseHorizon
                                 ? StockHelper::strategicPropNetAtTurn(
-                                      *this, stratProp, true, postFin, baseHorizon, noSilos, 0)
+                                      *this, stratProp, true, postFin, baseHorizon, noSilos, 0, &state)
                                 : 0;
                             checkedAdd(denialSum, std::max<MilliFunds>(0, vBefore - vAfter));
                         }
@@ -6891,22 +6911,28 @@ namespace Coordinator
                 pushW(pairW(fd.ki, fd.moveBudget));
                 pushW(pairW(fd.pos.x, fd.pos.y));
                 pushW(std::bit_cast<std::uint64_t>(fd.hp == 0.0 ? 0.0 : fd.hp));
-                if (hasConcededMask && fd.ki >= 0 &&
-                    static_cast<std::size_t>(fd.ki) < m_fast->overmatch.friendlyConcededMask.size() &&
-                    m_fast->overmatch.friendlyConcededMask[static_cast<std::size_t>(fd.ki)] != 0)
+                if (hasConcededMask && fd.ki >= 0)
                 {
                     const auto idx = static_cast<std::size_t>(fd.ki);
                     const auto & ov = m_fast->overmatch;
-                    const int ovT = idx < ov.friendlyOvermatchTurn.size() ? ov.friendlyOvermatchTurn[idx] : 0;
-                    const int cT = idx < ov.friendlyCausalTurn.size() ? ov.friendlyCausalTurn[idx] : 0;
+                    const int ovT = idx < ov.friendlyOvermatchTurn.size() ? ov.friendlyOvermatchTurn[idx] : baseHorizon;
+                    const int cT = idx < ov.friendlyCausalTurn.size() ? ov.friendlyCausalTurn[idx] : baseHorizon;
                     const MilliFunds oL = idx < ov.friendlyOvermatchLoss.size() ? ov.friendlyOvermatchLoss[idx] : 0;
-                    const double f1H = idx < ov.friendlyPostF1Hp.size() ? ov.friendlyPostF1Hp[idx] : 0.0;
-                    const double cH = idx < ov.friendlyCausalPostHp.size() ? ov.friendlyCausalPostHp[idx] : 0.0;
-                    pushW(pairW(1, ovT));
-                    pushW(static_cast<std::uint64_t>(oL));
-                    pushW(std::bit_cast<std::uint64_t>(f1H == 0.0 ? 0.0 : f1H));
-                    pushW(std::bit_cast<std::uint64_t>(cH == 0.0 ? 0.0 : cH));
-                    pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(cT)));
+                    const double f1H = idx < ov.friendlyPostF1Hp.size() ? ov.friendlyPostF1Hp[idx] : fd.hp;
+                    const double cH = idx < ov.friendlyCausalPostHp.size() ? ov.friendlyCausalPostHp[idx] : fd.hp;
+                    const bool ovActive = (oL > 0 || f1H < fd.hp || cH < fd.hp);
+                    if (ovActive)
+                    {
+                        pushW(pairW(1, ovT));
+                        pushW(static_cast<std::uint64_t>(oL));
+                        pushW(std::bit_cast<std::uint64_t>(f1H == 0.0 ? 0.0 : f1H));
+                        pushW(std::bit_cast<std::uint64_t>(cH == 0.0 ? 0.0 : cH));
+                        pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(cT)));
+                    }
+                    else
+                    {
+                        pushW(0);
+                    }
                 }
                 else
                 {
@@ -6930,7 +6956,15 @@ namespace Coordinator
                 pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(ec.capTurns)));
             }
             for (const auto & rt : riskTargets)
+            {
                 pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(rt.neutralOurBestTurn)));
+                // Hash surviving HQ cascade per turn so cold==warm holds as unit losses/overmatch change HQ value.
+                if (rt.isHq)
+                {
+                    for (int t = 0; t < baseHorizon; ++t)
+                        pushW(static_cast<std::uint64_t>(survivingHqCascadeValue(rt.tile, t, baseHorizon, state)));
+                }
+            }
             const StockMemoState::EnemyStratRiskVal * riskHit = nullptr;
             if (masterStock != nullptr)
             {
@@ -6952,7 +6986,7 @@ namespace Coordinator
         }
         const auto riskStartWork = m_work;
         const MilliFunds totalRisk = StockHelper::solveConservedEnemyStrategicRisk(
-            *this, friendlyDefs, enemyCappers, travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
+            *this, state, friendlyDefs, enemyCappers, travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
             capPts, baseHorizon, riskTargets);
         if (canMemoRisk && localStock != nullptr && !m_strategicTravelBudgetExhausted && !m_workerNeedsMainThread)
         {

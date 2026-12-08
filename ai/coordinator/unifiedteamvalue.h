@@ -586,6 +586,7 @@ namespace Coordinator
             int secondBestWalkTurn{UNIFIED_UNREACHABLE_COST};
             bool isNeutral{false};
             bool isSilo{false};
+            bool isHq{false};
             MilliFunds rawIncomePerTurn{0};
             bool canProduce{false};
             bool isOwnProp{false};
@@ -1097,6 +1098,7 @@ namespace Coordinator
             bool forEnemy) const;
         MilliFunds computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
         double postOvermatchSurvivalHpForUnit(int ki, bool forEnemy, double baseHp, MilliFunds cost, int checkTurn) const;
+        MilliFunds survivingHqCascadeValue(TilePoint hqTile, int ownTurn, int horizon, const PostReplyBoardState & state) const;
         int simulateTransportDropCapperFinishTurn(
             TilePoint propTile,
             int arrT,

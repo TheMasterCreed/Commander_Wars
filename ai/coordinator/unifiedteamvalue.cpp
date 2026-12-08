@@ -3773,6 +3773,68 @@ namespace Coordinator
         return m_work;
     }
 
+    MilliFunds UnifiedTeamEvaluator::survivingHqCascadeValue(
+        TilePoint hqTile, int ownTurn, int horizon, const PostReplyBoardState & state) const
+    {
+        if (hqTile == INVALID_TILE || ownTurn >= horizon || horizon <= 0)
+            return 0;
+        const PropertyFacts * hqProp = nullptr;
+        for (const auto & p : m_properties)
+        {
+            if (p.x == hqTile.x && p.y == hqTile.y && p.objective == ObjectiveKind::Headquarters)
+            {
+                hqProp = &p;
+                break;
+            }
+        }
+        if (hqProp == nullptr || hqProp->ownerId == NO_OWNER)
+            return 0;
+        const Relation rel = m_knowledge.relation(hqProp->ownerId);
+        if (rel == Relation::Neutral)
+            return 0;
+        int ownerHqs = 0;
+        MilliFunds ownerPropIncome = 0;
+        for (const auto & p : m_properties)
+        {
+            if (p.ownerId != hqProp->ownerId)
+                continue;
+            if (p.objective == ObjectiveKind::Headquarters)
+                ++ownerHqs;
+            if (p.x == hqProp->x && p.y == hqProp->y)
+                continue;
+            checkedAdd(ownerPropIncome, std::max<MilliFunds>(0, toMilliFunds(p.rawIncomePerTurn)));
+        }
+        if (ownerHqs != 1)
+            return 0;
+        const bool enemyOwner = (rel == Relation::Enemy);
+        const auto & knownUnits = m_knowledge.units();
+        MilliFunds unitCap = 0;
+        for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
+        {
+            const auto & u = m_local.units[ki];
+            if (!u.present || u.replacementCost <= 0)
+                continue;
+            const bool sameOwner = (ki < knownUnits.size() && knownUnits[ki].ownerId != NO_OWNER)
+                ? (knownUnits[ki].ownerId == hqProp->ownerId)
+                : (u.enemy == enemyOwner);
+            if (!sameOwner)
+                continue;
+            if (ki >= state.aliveAfterReply.size() || state.aliveAfterReply[ki] == 0)
+                continue;
+            const double postReplyHp = ki < state.hpAfterReply.size() ? state.hpAfterReply[ki] : 0.0;
+            if (postReplyHp <= 0.0)
+                continue;
+            // Exclude capital already lost in F0/E0 or overmatched in forwardCombat by ownTurn.
+            const double survHp = postOvermatchSurvivalHpForUnit(
+                static_cast<int>(ki), enemyOwner, postReplyHp, u.replacementCost, ownTurn);
+            if (survHp <= 0.0)
+                continue;
+            checkedAdd(unitCap, combatCapitalLoss(u.replacementCost, survHp, 0.0) + u.loadedCargoCost);
+        }
+        const MilliFunds scaledPropCascade = scalePaybackToRelevanceHorizon(ownerPropIncome * horizon, horizon);
+        return unitCap + scaledPropCascade;
+    }
+
     std::uint64_t UnifiedTeamEvaluator::strategicTravelCacheHits() const noexcept
     {
         return m_fast ? m_fast->strategicTravelHits : 0;

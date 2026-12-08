@@ -467,21 +467,25 @@ namespace Coordinator
         static MilliFunds propValueAtTurn(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::StaticCache & st,
-            std::size_t pi, int ownTurn, int horizon)
+            std::size_t pi, int ownTurn, int horizon,
+            const UnifiedTeamEvaluator::PostReplyBoardState * state = nullptr)
         {
             if (pi >= st.ferryProperties.size() || ownTurn >= horizon || horizon <= 0)
                 return 0;
-            if (ownTurn >= 0 && horizon == st.ferryHorizon && !st.ferryPropValueTable.empty())
+            const auto & fp = st.ferryProperties[pi];
+            if ((!fp.isHq || state == nullptr) && ownTurn >= 0 && horizon == st.ferryHorizon && !st.ferryPropValueTable.empty())
             {
                 const std::size_t idx = pi * static_cast<std::size_t>(horizon) + static_cast<std::size_t>(ownTurn);
                 if (idx < st.ferryPropValueTable.size())
                     return st.ferryPropValueTable[idx];
             }
-            const auto & fp = st.ferryProperties[pi];
             const MilliFunds rawStream = fp.oneTurnSwing * static_cast<MilliFunds>(std::max(0, horizon - ownTurn));
             const MilliFunds scaledStream = scalePaybackToRelevanceHorizon(rawStream, horizon);
+            const MilliFunds linearStrat = (fp.isHq && state != nullptr)
+                ? self.survivingHqCascadeValue(fp.tile, ownTurn, horizon, *state)
+                : fp.strategicBonus;
             const MilliFunds scaledStrat = self.ferryStrategicBonusAtTurn(
-                fp.tile, fp.canProduce, fp.strategicBonus, ownTurn, horizon, fp.isOwnProp,
+                fp.tile, fp.canProduce, linearStrat, ownTurn, horizon, fp.isOwnProp,
                 pi >= st.friendlyFerryPropEnd);
             return scaledStream + scaledStrat;
         }
@@ -489,7 +493,8 @@ namespace Coordinator
         static MilliFunds propMarginalAtTurn(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::StaticCache & st,
-            std::size_t pi, int ownTurn, int horizon, bool useSecondBest)
+            std::size_t pi, int ownTurn, int horizon, bool useSecondBest,
+            const UnifiedTeamEvaluator::PostReplyBoardState * state = nullptr)
         {
             if (pi >= st.ferryProperties.size() || ownTurn >= horizon)
                 return 0;
@@ -497,7 +502,7 @@ namespace Coordinator
             const int oldT = useSecondBest ? fp.secondBestWalkTurn : fp.walkClaimTurn;
             if (ownTurn >= oldT)
                 return 0;
-            return std::max<MilliFunds>(0, propValueAtTurn(self, st, pi, ownTurn, horizon) - propValueAtTurn(self, st, pi, oldT, horizon));
+            return std::max<MilliFunds>(0, propValueAtTurn(self, st, pi, ownTurn, horizon, state) - propValueAtTurn(self, st, pi, oldT, horizon, state));
         }
 
         static bool canAnyCargoUseDrop(
@@ -1309,8 +1314,8 @@ namespace Coordinator
                     const int ownTurn = finish + std::max(0, simFinish - finish);
                     if (ownTurn >= withoutFerry || ownTurn >= spec.horizon)
                         continue;
-                    const MilliFunds gain = propValueAtTurn(self, *self.m_static, pi, ownTurn, spec.horizon) -
-                        propValueAtTurn(self, *self.m_static, pi, withoutFerry, spec.horizon);
+                    const MilliFunds gain = propValueAtTurn(self, *self.m_static, pi, ownTurn, spec.horizon, &state) -
+                        propValueAtTurn(self, *self.m_static, pi, withoutFerry, spec.horizon, &state);
                     if (gain <= 0)
                         continue;
                     const int span = std::max(1, ownTurn - curTurn + 1);
@@ -1478,6 +1483,39 @@ namespace Coordinator
             });
         }
 
+        static void appendUnitOvermatchSig(
+            std::vector<std::uint64_t> & sigOut,
+            const UnifiedTeamEvaluator::FastCache::OvermatchState & ov,
+            std::size_t idx,
+            bool isEnemy,
+            double curHp,
+            int horizon)
+        {
+            constexpr int SIG_HALF_BITS = 32;
+            const auto & oTurn = isEnemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
+            const auto & oLoss = isEnemy ? ov.enemyOvermatchLoss : ov.friendlyOvermatchLoss;
+            const auto & f1Hp = isEnemy ? ov.enemyPostF1Hp : ov.friendlyPostF1Hp;
+            const auto & cHp = isEnemy ? ov.enemyCausalPostHp : ov.friendlyCausalPostHp;
+            const auto & cTurn = isEnemy ? ov.enemyCausalTurn : ov.friendlyCausalTurn;
+            const int ovT = idx < oTurn.size() ? oTurn[idx] : horizon;
+            const MilliFunds oL = idx < oLoss.size() ? oLoss[idx] : 0;
+            const double f1H = idx < f1Hp.size() ? f1Hp[idx] : curHp;
+            const double cH = idx < cHp.size() ? cHp[idx] : curHp;
+            const int cT = idx < cTurn.size() ? cTurn[idx] : horizon;
+            if (oL > 0 || f1H < curHp || cH < curHp)
+            {
+                sigOut.push_back((static_cast<std::uint64_t>(1U) << SIG_HALF_BITS) | static_cast<std::uint32_t>(ovT));
+                sigOut.push_back(static_cast<std::uint64_t>(oL));
+                sigOut.push_back(packHpBits(f1H));
+                sigOut.push_back(packHpBits(cH));
+                sigOut.push_back(static_cast<std::uint64_t>(static_cast<std::uint32_t>(cT)));
+            }
+            else
+            {
+                sigOut.push_back(0);
+            }
+        }
+
         static void populateInterceptionEvalCache(
             const UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
@@ -1491,6 +1529,8 @@ namespace Coordinator
                 return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << SIG_HALF_BITS) |
                     static_cast<std::uint32_t>(b);
             };
+            const int ovHorizon = self.m_stockField.horizonTurns() > 0
+                ? self.m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
             ++cache.curEvalStamp;
             cache.attackers.clear();
             cache.liveUnits.clear();
@@ -1575,27 +1615,7 @@ namespace Coordinator
                 liveSig.push_back(pairSig(aPos.x, aPos.y));
                 liveSig.push_back(packHpBits(aHp));
                 if (self.m_fast != nullptr)
-                {
-                    const auto & ov = self.m_fast->overmatch;
-                    const auto & cMask = ap.enemy ? ov.enemyConcededMask : ov.friendlyConcededMask;
-                    if (a < cMask.size() && cMask[a] != 0)
-                    {
-                        const auto & oTurn = ap.enemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
-                        const auto & oLoss = ap.enemy ? ov.enemyOvermatchLoss : ov.friendlyOvermatchLoss;
-                        const auto & f1Hp = ap.enemy ? ov.enemyPostF1Hp : ov.friendlyPostF1Hp;
-                        const auto & cHp = ap.enemy ? ov.enemyCausalPostHp : ov.friendlyCausalPostHp;
-                        const auto & cTurn = ap.enemy ? ov.enemyCausalTurn : ov.friendlyCausalTurn;
-                        liveSig.push_back(pairSig(1, a < oTurn.size() ? oTurn[a] : 0));
-                        liveSig.push_back(static_cast<std::uint64_t>(a < oLoss.size() ? oLoss[a] : 0));
-                        liveSig.push_back(packHpBits(a < f1Hp.size() ? f1Hp[a] : 0.0));
-                        liveSig.push_back(packHpBits(a < cHp.size() ? cHp[a] : 0.0));
-                        liveSig.push_back(static_cast<std::uint64_t>(static_cast<std::uint32_t>(a < cTurn.size() ? cTurn[a] : 0)));
-                    }
-                    else
-                    {
-                        liveSig.push_back(0);
-                    }
-                }
+                    appendUnitOvermatchSig(liveSig, self.m_fast->overmatch, a, ap.enemy, aHp, ovHorizon);
                 if (ap.enemy != forEnemy && aHasWeapon)
                 {
                     cache.attackers.push_back(InterceptAttacker{
@@ -1624,28 +1644,7 @@ namespace Coordinator
                 liveSig.push_back(pairSig(att.pos.x, att.pos.y));
                 liveSig.push_back(packHpBits(att.hp));
                 if (self.m_fast != nullptr)
-                {
-                    const auto a = static_cast<std::size_t>(att.ki);
-                    const auto & ov = self.m_fast->overmatch;
-                    const auto & cMask = att.enemy ? ov.enemyConcededMask : ov.friendlyConcededMask;
-                    if (a < cMask.size() && cMask[a] != 0)
-                    {
-                        const auto & oTurn = att.enemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
-                        const auto & oLoss = att.enemy ? ov.enemyOvermatchLoss : ov.friendlyOvermatchLoss;
-                        const auto & f1Hp = att.enemy ? ov.enemyPostF1Hp : ov.friendlyPostF1Hp;
-                        const auto & cHp = att.enemy ? ov.enemyCausalPostHp : ov.friendlyCausalPostHp;
-                        const auto & cTurn = att.enemy ? ov.enemyCausalTurn : ov.friendlyCausalTurn;
-                        liveSig.push_back(pairSig(1, a < oTurn.size() ? oTurn[a] : 0));
-                        liveSig.push_back(static_cast<std::uint64_t>(a < oLoss.size() ? oLoss[a] : 0));
-                        liveSig.push_back(packHpBits(a < f1Hp.size() ? f1Hp[a] : 0.0));
-                        liveSig.push_back(packHpBits(a < cHp.size() ? cHp[a] : 0.0));
-                        liveSig.push_back(static_cast<std::uint64_t>(static_cast<std::uint32_t>(a < cTurn.size() ? cTurn[a] : 0)));
-                    }
-                    else
-                    {
-                        liveSig.push_back(0);
-                    }
-                }
+                    appendUnitOvermatchSig(liveSig, self.m_fast->overmatch, static_cast<std::size_t>(att.ki), att.enemy, att.hp, ovHorizon);
             }
             if (liveSig != cache.lastAttackersSig)
             {
@@ -2336,7 +2335,7 @@ namespace Coordinator
                     }
                     if (available == propEnd)
                         continue;
-                    estVal = propMarginalAtTurn(self, *self.m_static, available, earliestClaim, horizon, false);
+                    estVal = propMarginalAtTurn(self, *self.m_static, available, earliestClaim, horizon, false, &state);
                 }
                 else
                 {
@@ -2428,6 +2427,7 @@ namespace Coordinator
 
         static MilliFunds capperDropZeroInterceptUpperBound(
             const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
             const UnifiedTeamEvaluator::FerryDropOption & drop,
             int pKi, int actTurn, int minCapTurns, int horizon,
             bool forEnemy, bool passengerRemovedFromStock,
@@ -2450,8 +2450,8 @@ namespace Coordinator
                 const int withoutFerry = std::min(claimedProps[pi], walkClaim);
                 if (ownTurn >= withoutFerry || ownTurn >= horizon)
                     continue;
-                const MilliFunds g = propValueAtTurn(self, *self.m_static, pi, ownTurn, horizon) -
-                    propValueAtTurn(self, *self.m_static, pi, withoutFerry, horizon);
+                const MilliFunds g = propValueAtTurn(self, *self.m_static, pi, ownTurn, horizon, &state) -
+                    propValueAtTurn(self, *self.m_static, pi, withoutFerry, horizon, &state);
                 if (g > 0)
                     checkedAdd(ub, g);
             }
@@ -2526,7 +2526,7 @@ namespace Coordinator
                     if (canPruneCapperUb && drop.forCapper && bid.gain > 0)
                     {
                         const MilliFunds ub = capperDropZeroInterceptUpperBound(
-                            self, drop, pKi, cand.actTurn, minPassCapTurns, horizon,
+                            self, state, drop, pKi, cand.actTurn, minPassCapTurns, horizon,
                             forEnemy, passRemovedFromStock, claimedProps) + candEvacSave;
                         if (ub < bid.gain)
                             continue;
@@ -3697,6 +3697,7 @@ namespace Coordinator
                 entry.secondBestWalkTurn = secondWalk;
                 entry.isNeutral = (rel == Relation::Neutral);
                 entry.isSilo = isSiloProp;
+                entry.isHq = (prop.objective == ObjectiveKind::Headquarters);
                 entry.rawIncomePerTurn = toMilliFunds(prop.rawIncomePerTurn);
                 entry.canProduce = prop.canProduce;
                 entry.isOwnProp = isOwnProp;
@@ -4251,6 +4252,7 @@ namespace Coordinator
             constexpr std::size_t TR_KEY_WORDS_PER_UNIT = 4;
             constexpr int TR_FLAG_CONCEDED_BIT = 3;
             constexpr int TR_FLAG_FIRED_E0_BIT = 4;
+            constexpr int TR_FLAG_OV_ACTIVE_BIT = 5;
             TransportContinueKey key;
             key.words.reserve(relUnits.size() * TR_KEY_WORDS_PER_UNIT + unloadDrops.size() * 2 + loadActions.size() * 2 + 2);
             std::int32_t dropCnt = 0;
@@ -4264,19 +4266,24 @@ namespace Coordinator
             {
                 const auto ki = static_cast<std::size_t>(kiInt);
                 const bool alive = state.aliveAfterReply[ki] != 0;
-                const auto [conceded, overmatchTurn] = ferryPassengerOvermatch(self, ki, horizon);
+                const double curHp = alive ? state.hpAfterReply[ki] : 0.0;
+                const auto [conceded, concededTurn] = ferryPassengerOvermatch(self, ki, horizon);
+                int overmatchTurn = concededTurn;
                 MilliFunds overmatchLoss = 0;
-                double ovF1Hp = UNIFIED_HP_STEPS_DOUBLE;
-                double ovCausalHp = UNIFIED_HP_STEPS_DOUBLE;
+                double ovF1Hp = curHp;
+                double ovCausalHp = curHp;
                 int ovCausalTurn = horizon;
-                if (conceded && self.m_fast != nullptr)
+                if (self.m_fast != nullptr)
                 {
                     const auto & ov = self.m_fast->overmatch;
                     const bool isEnemy = self.m_local.units[ki].enemy;
+                    const auto & oTurn = isEnemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
                     const auto & oLoss = isEnemy ? ov.enemyOvermatchLoss : ov.friendlyOvermatchLoss;
                     const auto & f1Hp = isEnemy ? ov.enemyPostF1Hp : ov.friendlyPostF1Hp;
                     const auto & cHp = isEnemy ? ov.enemyCausalPostHp : ov.friendlyCausalPostHp;
                     const auto & cTurn = isEnemy ? ov.enemyCausalTurn : ov.friendlyCausalTurn;
+                    if (ki < oTurn.size())
+                        overmatchTurn = oTurn[ki];
                     if (ki < oLoss.size())
                         overmatchLoss = oLoss[ki];
                     if (ki < f1Hp.size())
@@ -4286,7 +4293,8 @@ namespace Coordinator
                     if (ki < cTurn.size())
                         ovCausalTurn = cTurn[ki];
                 }
-                key.words.push_back(packHpBits(alive ? state.hpAfterReply[ki] : 0.0));
+                const bool ovActive = (conceded || overmatchLoss > 0 || ovF1Hp < curHp || ovCausalHp < curHp);
+                key.words.push_back(packHpBits(curHp));
                 const auto pos = state.posAfterReply[ki];
                 key.words.push_back(pairWord(pos.x, pos.y));
                 const bool firedE0 = self.m_local.units[ki].enemy &&
@@ -4295,14 +4303,30 @@ namespace Coordinator
                     (static_cast<int>(state.isLoadBundled[ki] != 0) << 1) |
                     (static_cast<int>(spentFerryAttack(self, eval, state, ki)) << 2) |
                     (static_cast<int>(conceded) << TR_FLAG_CONCEDED_BIT) |
-                    (static_cast<int>(firedE0) << TR_FLAG_FIRED_E0_BIT);
-                key.words.push_back(pairWord(flags, overmatchTurn));
-                key.words.push_back(static_cast<std::uint64_t>(overmatchLoss));
-                if (conceded)
+                    (static_cast<int>(firedE0) << TR_FLAG_FIRED_E0_BIT) |
+                    (static_cast<int>(ovActive) << TR_FLAG_OV_ACTIVE_BIT);
+                key.words.push_back(pairWord(flags, ovActive ? overmatchTurn : horizon));
+                key.words.push_back(static_cast<std::uint64_t>(ovActive ? overmatchLoss : 0));
+                if (ovActive)
                 {
                     key.words.push_back(packHpBits(ovF1Hp));
                     key.words.push_back(packHpBits(ovCausalHp));
                     key.words.push_back(static_cast<std::uint64_t>(static_cast<std::uint32_t>(ovCausalTurn)));
+                }
+            }
+            if (self.m_static != nullptr)
+            {
+                const std::size_t propBeg = (sideFilter && *sideFilter) ? self.m_static->friendlyFerryPropEnd : 0;
+                const std::size_t propEnd = (sideFilter && !*sideFilter)
+                    ? self.m_static->friendlyFerryPropEnd : self.m_static->ferryProperties.size();
+                // Hash surviving HQ cascade per turn so transportMemo stays cold==warm across unit losses/overmatch.
+                for (std::size_t pi = propBeg; pi < propEnd; ++pi)
+                {
+                    const auto & fp = self.m_static->ferryProperties[pi];
+                    if (!fp.isHq)
+                        continue;
+                    for (int t = 0; t < horizon; ++t)
+                        key.words.push_back(static_cast<std::uint64_t>(self.survivingHqCascadeValue(fp.tile, t, horizon, state)));
                 }
             }
             for (const auto & drop : unloadDrops)
