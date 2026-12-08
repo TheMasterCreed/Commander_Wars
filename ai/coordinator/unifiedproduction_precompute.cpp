@@ -3089,7 +3089,22 @@ namespace Coordinator
         if (!m_input.ownProperties.empty() && enemyCount > 0)
         {
             const std::vector<ProductionFriendlyCombatUnit> ownDefenders = collectSpatialFriendlyCombatUnits();
-            std::vector<std::uint8_t> defenderUsed(ownDefenders.size(), 0);
+            std::vector<std::int32_t> defenderLastActionTurn(ownDefenders.size(), 0);
+            std::vector<TilePoint> defenderPos(ownDefenders.size(), INVALID_TILE);
+            std::vector<double> defenderRemHp(ownDefenders.size(), 0.0);
+            for (std::size_t di = 0; di < ownDefenders.size(); ++di)
+            {
+                const auto & fu = ownDefenders[di];
+                defenderPos[di] = fu.tile;
+                if (fu.liveCapital > 0)
+                {
+                    defenderRemHp[di] = fu.replacementCost > 0
+                        ? std::clamp((UNIFIED_PROD_FULL_HP * static_cast<double>(fu.liveCapital)) /
+                                         static_cast<double>(fu.replacementCost),
+                                     UNIFIED_NONLETHAL_MIN_REAL_HP, UNIFIED_PROD_FULL_HP)
+                        : UNIFIED_PROD_FULL_HP;
+                }
+            }
             std::vector<std::size_t> opOrder(m_input.ownProperties.size());
             for (std::size_t oi = 0; oi < opOrder.size(); ++oi)
                 opOrder[oi] = oi;
@@ -3105,6 +3120,7 @@ namespace Coordinator
                 {
                     std::size_t ei{0};
                     std::int32_t distTurns{UNIFIED_PROD_UNREACHABLE_TURNS};
+                    std::int32_t capTurns{1};
                     std::int32_t lastInterruptTurn{0};
                     double hp{0.0};
                 };
@@ -3143,7 +3159,7 @@ namespace Coordinator
                         e.spawnDelayTurns + std::max<std::int32_t>(1, distTurns) + capTurns - 2;
                     if (lastInterruptTurn < 1 || lastInterruptTurn >= H)
                         continue;
-                    cands.push_back({ei, distTurns, lastInterruptTurn, e.hp});
+                    cands.push_back({ei, distTurns, capTurns, lastInterruptTurn, e.hp});
                 }
                 if (cands.empty())
                     continue;
@@ -3156,42 +3172,161 @@ namespace Coordinator
                 });
                 const bool opOnBoard = op.tile.x >= 0 && op.tile.x < m_input.width &&
                     op.tile.y >= 0 && op.tile.y < m_input.height;
+                std::int32_t nextTileFreeTurn = 0;
                 for (const auto & cand : cands)
                 {
                     const auto & capEnemy = m_input.enemies[cand.ei];
+                    const std::int32_t rawCapStart =
+                        capEnemy.spawnDelayTurns + std::max<std::int32_t>(1, cand.distTurns) - 1;
+                    // Only one capper can occupy op.tile at a time, so subsequent unstarted cappers serialize behind it.
+                    const std::int32_t effCapStart = cand.distTurns > 0
+                        ? std::max(rawCapStart, nextTileFreeTurn)
+                        : rawCapStart;
+                    const std::int32_t effLastInt = std::max(cand.lastInterruptTurn, effCapStart + cand.capTurns - 1);
+                    if (effLastInt >= H)
+                        continue;
                     bool liveDefenderInTime = false;
                     if (opOnBoard)
                     {
+                        const std::int32_t capPts = m_input.capturePointsToCapture;
+                        const auto capperStopped = [&](double curHp) noexcept {
+                            if (curHp <= 0.0)
+                                return true;
+                            const double propRate = (curHp * static_cast<double>(capEnemy.captureRate)) /
+                                std::max(UNIFIED_NONLETHAL_MIN_REAL_HP, capEnemy.hp);
+                            const std::int32_t newRate = std::max<std::int32_t>(
+                                1, static_cast<std::int32_t>(std::ceil(propRate)));
+                            const std::int32_t newCapT = std::max<std::int32_t>(1, (capPts + newRate - 1) / newRate);
+                            return effCapStart + newCapT >= H;
+                        };
                         const MilliFunds capEnemyLiveCap = static_cast<MilliFunds>(std::llround(
                             (static_cast<double>(capEnemy.replacementCost) * capEnemy.hp) / UNIFIED_PROD_FULL_HP));
+                        double remCapHp = capEnemy.hp;
+                        struct AssignedOwnDefender
+                        {
+                            std::size_t di{0};
+                            std::int32_t hitTurn{0};
+                            double afterHp{0.0};
+                            TilePoint nextPos{INVALID_TILE};
+                        };
+                        std::vector<AssignedOwnDefender> assignedDefs;
                         for (std::size_t di = 0; di < ownDefenders.size(); ++di)
                         {
-                            if (defenderUsed[di] != 0)
+                            if (defenderRemHp[di] <= 0.0)
                                 continue;
-                            const auto & fu = ownDefenders[di];
+                            const std::int32_t earliestReady = defenderLastActionTurn[di] > 0
+                                ? (defenderLastActionTurn[di] + 1)
+                                : 1;
+                            if (earliestReady > effLastInt)
+                                continue;
+                            ProductionFriendlyCombatUnit fu = ownDefenders[di];
+                            fu.tile = defenderPos[di];
                             if (fu.liveCapital <= 0 || fu.tile == INVALID_TILE)
                                 continue;
-                            if (fu.canCapture && fu.liveCapital < capEnemyLiveCap)
+                            const MilliFunds curDefLiveCap = fu.replacementCost > 0
+                                ? static_cast<MilliFunds>(std::llround(
+                                      (static_cast<double>(fu.replacementCost) * defenderRemHp[di]) /
+                                          UNIFIED_PROD_FULL_HP))
+                                : fu.liveCapital;
+                            if (curDefLiveCap <= 0)
                                 continue;
+                            if (fu.canCapture && curDefLiveCap < capEnemyLiveCap)
+                                continue;
+                            const ProductionUnitTemplate * ftPtr = nullptr;
                             if (fu.templateIndex >= 0 && static_cast<std::size_t>(fu.templateIndex) < m_input.templates.size())
                             {
-                                const auto & ft = m_input.templates[static_cast<std::size_t>(fu.templateIndex)];
-                                if (cand.ei < ft.baseDamageVsEnemy.size() && ft.baseDamageVsEnemy[cand.ei] <= 0.0)
+                                ftPtr = &m_input.templates[static_cast<std::size_t>(fu.templateIndex)];
+                                if (cand.ei < ftPtr->baseDamageVsEnemy.size() && ftPtr->baseDamageVsEnemy[cand.ei] <= 0.0)
                                     continue;
                             }
-                            if (friendlyUnitAttackTurnsToTile(fu, op.tile) <= cand.lastInterruptTurn ||
-                                friendlyUnitAttackTurnsToTile(fu, capEnemy.tile) <= cand.lastInterruptTurn)
+                            const std::int32_t strikeOp = friendlyUnitAttackTurnsToTile(fu, op.tile);
+                            const std::int32_t strikeCap = friendlyUnitAttackTurnsToTile(fu, capEnemy.tile);
+                            // Striking on op.tile cannot happen before F(effCapStart + 1), when the capper occupies op.tile.
+                            std::int32_t hitTurnOp = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            if (strikeOp < UNIFIED_PROD_UNREACHABLE_TURNS)
                             {
-                                defenderUsed[di] = 1;
-                                liveDefenderInTime = true;
-                                break;
+                                const std::int32_t rawOp = defenderLastActionTurn[di] > 0
+                                    ? (defenderLastActionTurn[di] + strikeOp)
+                                    : strikeOp;
+                                hitTurnOp = std::max(rawOp, effCapStart + 1);
                             }
+                            std::int32_t hitTurnCap = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            if (strikeCap < UNIFIED_PROD_UNREACHABLE_TURNS)
+                            {
+                                hitTurnCap = defenderLastActionTurn[di] > 0
+                                    ? (defenderLastActionTurn[di] + strikeCap)
+                                    : strikeCap;
+                            }
+                            const bool useOpTile = hitTurnOp <= hitTurnCap;
+                            const std::int32_t hitTurn = useOpTile ? hitTurnOp : hitTurnCap;
+                            if (hitTurn >= UNIFIED_PROD_UNREACHABLE_TURNS || hitTurn > effLastInt)
+                                continue;
+                            const double defHp = defenderRemHp[di];
+                            double afterDefHp = defHp;
+                            if (ftPtr != nullptr && cand.ei < ftPtr->baseDamageVsEnemy.size())
+                            {
+                                const double capDefFactor = defenderTerrainFactor(
+                                    capEnemy, remCapHp, m_input.useAdvanceWars4DamageFormula,
+                                    m_input.terrainDefensePerStarPct, m_input.hpDefenseReduction);
+                                const double hitHp = std::min(
+                                    remCapHp,
+                                    (ftPtr->baseDamageVsEnemy[cand.ei] * (defHp / UNIFIED_PROD_FULL_HP) * capDefFactor) /
+                                        UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                                if (hitHp <= 0.0)
+                                    continue;
+                                const double afterCapHp = std::max(0.0, remCapHp - hitHp);
+                                const std::int32_t fireDist = std::max<std::int32_t>(1, fu.minRange);
+                                const double retDmg = cand.ei < ftPtr->returnDamageFromEnemy.size()
+                                    ? ftPtr->returnDamageFromEnemy[cand.ei]
+                                    : 0.0;
+                                if (afterCapHp > 0.0 && retDmg > 0.0 &&
+                                    canDefenderCounter(fireDist, capEnemy.minRange, capEnemy.maxRange,
+                                                       capEnemy.canCounterOnRangeAttacks))
+                                {
+                                    const double defFactor = combatDefenseFactor(
+                                        ftPtr->defenseBonusPct, 0, defHp, fu.bypassesGroundDefense,
+                                        m_input.useAdvanceWars4DamageFormula, m_input.terrainDefensePerStarPct,
+                                        m_input.hpDefenseReduction);
+                                    const double retDefHp = std::min(
+                                        defHp,
+                                        (retDmg * (afterCapHp / UNIFIED_PROD_FULL_HP) * defFactor) /
+                                            UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                                    afterDefHp = std::max(0.0, defHp - retDefHp);
+                                }
+                                remCapHp = afterCapHp;
+                            }
+                            else
+                            {
+                                remCapHp = 0.0;
+                            }
+                            const TilePoint hitTile = useOpTile ? op.tile : capEnemy.tile;
+                            const std::int32_t fMinR = std::max<std::int32_t>(1, fu.minRange);
+                            const std::int32_t fMaxR = std::max(fMinR, fu.maxRange);
+                            const TilePoint nextDefPos = (fu.canMoveAndFire && fMinR == 1 && manhattanDistance(fu.tile, hitTile) > fMaxR)
+                                ? hitTile : fu.tile;
+                            assignedDefs.push_back({di, hitTurn, afterDefHp, nextDefPos});
+                            if (capperStopped(remCapHp))
+                                break;
+                        }
+                        if (capperStopped(remCapHp))
+                        {
+                            std::int32_t stopTurn = 0;
+                            for (const auto & step : assignedDefs)
+                            {
+                                stopTurn = std::max(stopTurn, step.hitTurn);
+                                defenderLastActionTurn[step.di] = std::max(defenderLastActionTurn[step.di], step.hitTurn);
+                                defenderRemHp[step.di] = step.afterHp;
+                                defenderPos[step.di] = step.nextPos;
+                            }
+                            if (stopTurn > effCapStart)
+                                nextTileFreeTurn = std::max(nextTileFreeTurn, stopTurn);
+                            liveDefenderInTime = true;
                         }
                     }
                     if (liveDefenderInTime)
                         continue;
-                    threatenedOwnPropEnemies.emplace_back(cand.ei, oi, cand.lastInterruptTurn);
-                    const std::int32_t finishTurn = std::min<std::int32_t>(H, cand.lastInterruptTurn + 1);
+                    threatenedOwnPropEnemies.emplace_back(cand.ei, oi, effLastInt);
+                    const std::int32_t finishTurn = std::min<std::int32_t>(H, effLastInt + 1);
                     const MilliFunds stratLoss = ownStrategicCaptureLoss(op.tile, finishTurn, H);
                     const MilliFunds incLoss = op.income > 0
                         ? scalePaybackToRelevanceHorizon(
@@ -3199,10 +3334,10 @@ namespace Coordinator
                         : 0;
                     const MilliFunds stake = (stratLoss > 0 || incLoss > 0)
                         ? (stratLoss + incLoss)
-                        : ((op.captureLoss * static_cast<MilliFunds>(H - cand.lastInterruptTurn)) / H);
+                        : ((op.captureLoss * static_cast<MilliFunds>(H - effLastInt)) / H);
                     if (stake <= 0)
                         continue;
-                    for (std::int32_t ft = 1; ft <= cand.lastInterruptTurn && ft < H; ++ft)
+                    for (std::int32_t ft = 1; ft <= effLastInt && ft < H; ++ft)
                     {
                         m_enemyThreatFromTurn[cand.ei][static_cast<std::size_t>(ft)] = std::max(
                             m_enemyThreatFromTurn[cand.ei][static_cast<std::size_t>(ft)], stake);

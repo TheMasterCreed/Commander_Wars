@@ -945,7 +945,18 @@ namespace Coordinator::ProdLiveInternal
             std::ranges::stable_sort(opOrder, [&](std::size_t a, std::size_t b) {
                 return inp.ownProperties[a].captureLoss > inp.ownProperties[b].captureLoss;
             });
-            std::vector<std::uint8_t> defenderUsed(defenders.size(), 0);
+            std::vector<std::int32_t> defenderLastActionTurn(defenders.size(), 0);
+            std::vector<TilePoint> defenderPos(defenders.size(), INVALID_TILE);
+            std::vector<const std::vector<std::int32_t> *> defenderFwd(defenders.size(), nullptr);
+            std::vector<double> defenderRemHp(defenders.size(), 0.0);
+            for (std::size_t di = 0; di < defenders.size(); ++di)
+            {
+                const auto & [pDef, dKnown, dCanon, dFwd] = defenders[di];
+                (void)dCanon;
+                defenderPos[di] = {dKnown.x, dKnown.y};
+                defenderFwd[di] = dFwd;
+                defenderRemHp[di] = pDef != nullptr ? std::max(0.0, static_cast<double>(pDef->getHp())) : 0.0;
+            }
             std::vector<std::uint8_t> keepMask(inp.ownProperties.size(), 0);
             for (const std::size_t oi : opOrder)
             {
@@ -954,6 +965,7 @@ namespace Coordinator::ProdLiveInternal
                 {
                     std::size_t ei{0};
                     std::int32_t distT{UNIFIED_PROD_UNREACHABLE_TURNS};
+                    std::int32_t capT{1};
                     std::int32_t lastInt{0};
                 };
                 std::vector<ThreatCapCand> cands;
@@ -989,31 +1001,52 @@ namespace Coordinator::ProdLiveInternal
                         eu.spawnDelayTurns + std::max<std::int32_t>(1, distT) + capT - 2;
                     if (lastInt < 1 || lastInt >= horizon)
                         continue;
-                    cands.push_back({ei, distT, lastInt});
+                    cands.push_back({ei, distT, capT, lastInt});
                 }
                 if (cands.empty())
                     continue;
                 std::ranges::stable_sort(cands, [](const ThreatCapCand & a, const ThreatCapCand & b) {
                     return std::tie(a.lastInt, a.distT, a.ei) < std::tie(b.lastInt, b.distT, b.ei);
                 });
+                std::int32_t nextTileFreeTurn = 0;
                 bool anyUndefended = false;
                 for (const auto & cand : cands)
                 {
                     const auto & eu = inp.enemies[cand.ei];
                     Unit * pCap = cand.ei < hostileUnits.size() ? hostileUnits[cand.ei] : nullptr;
-                    const std::int32_t capStartTurn = eu.spawnDelayTurns + std::max<std::int32_t>(1, cand.distT) - 1;
+                    const std::int32_t rawCapStart = eu.spawnDelayTurns + std::max<std::int32_t>(1, cand.distT) - 1;
+                    // Only one capper can occupy op.tile at a time, so subsequent unstarted cappers serialize behind it.
+                    const std::int32_t effCapStart = cand.distT > 0
+                        ? std::max(rawCapStart, nextTileFreeTurn)
+                        : rawCapStart;
+                    const std::int32_t effLastInt = std::max(cand.lastInt, effCapStart + cand.capT - 1);
+                    if (effLastInt >= horizon)
+                        continue;
                     double remCapHp = eu.hp;
-                    std::vector<std::size_t> assignedDefs;
+                    struct AssignedDefenderStep
+                    {
+                        std::size_t di{0};
+                        std::int32_t hitTurn{0};
+                        double afterHp{0.0};
+                        TilePoint nextPos{INVALID_TILE};
+                    };
+                    std::vector<AssignedDefenderStep> assignedDefs;
                     for (std::size_t di = 0; di < defenders.size(); ++di)
                     {
-                        if (defenderUsed[di] != 0)
+                        if (defenderRemHp[di] <= 0.0)
                             continue;
-                        const auto & [pDef, dKnown, dCanon, dFwd] = defenders[di];
-                        (void)dCanon;
+                        const auto & [pDef, dKnown, dCanon, dInitFwd] = defenders[di];
+                        (void)dInitFwd;
                         if (pDef == nullptr || pDef->getOwner() == nullptr)
                             continue;
                         const std::int32_t fMinR = std::max<std::int32_t>(1, dKnown.minRange);
                         const std::int32_t fMaxR = std::max(fMinR, dKnown.maxRange);
+                        const std::int32_t movedDelay = dKnown.hasMoved ? 1 : 0;
+                        const std::int32_t earliestReady = defenderLastActionTurn[di] > 0
+                            ? (defenderLastActionTurn[di] + 1)
+                            : (1 + movedDelay);
+                        if (earliestReady > effLastInt)
+                            continue;
                         double rawDmg = 0.0;
                         if (pCap != nullptr)
                         {
@@ -1027,17 +1060,41 @@ namespace Coordinator::ProdLiveInternal
                         }
                         if (rawDmg <= 0.0)
                             continue;
-                        const std::int32_t movedDelay = dKnown.hasMoved ? 1 : 0;
-                        const std::int32_t strikeOp = ctx.minTurnsToStrikeTile(
-                            dFwd, {dKnown.x, dKnown.y}, dKnown.movementPoints, dKnown.canMoveAndFire, fMinR, fMaxR, op.tile);
-                        const std::int32_t strikeCap = ctx.minTurnsToStrikeTile(
-                            dFwd, {dKnown.x, dKnown.y}, dKnown.movementPoints, dKnown.canMoveAndFire, fMinR, fMaxR, eu.tile);
-                        const std::int32_t bestStrike = std::min(strikeOp, strikeCap);
-                        if (bestStrike >= UNIFIED_PROD_UNREACHABLE_TURNS || bestStrike + movedDelay > cand.lastInt)
+                        const TilePoint curDefPos = defenderPos[di];
+                        const std::vector<std::int32_t> * curFwd = defenderFwd[di];
+                        if (curFwd == nullptr && dCanon >= 0 && dKnown.movementPoints > 0)
+                            curFwd = &ctx.getLiveFwd(dCanon, curDefPos);
+                        const std::int32_t strikeOp = (curDefPos == op.tile && dKnown.canMoveAndFire && fMinR == 1)
+                            ? 1
+                            : ctx.minTurnsToStrikeTile(
+                                  curFwd, curDefPos, dKnown.movementPoints, dKnown.canMoveAndFire, fMinR, fMaxR, op.tile);
+                        const std::int32_t strikeCap = (curDefPos == eu.tile && dKnown.canMoveAndFire && fMinR == 1)
+                            ? 1
+                            : ctx.minTurnsToStrikeTile(
+                                  curFwd, curDefPos, dKnown.movementPoints, dKnown.canMoveAndFire, fMinR, fMaxR, eu.tile);
+                        // Striking on op.tile cannot happen before F(effCapStart + 1), when the capper occupies op.tile.
+                        std::int32_t hitTurnOp = UNIFIED_PROD_UNREACHABLE_TURNS;
+                        if (strikeOp < UNIFIED_PROD_UNREACHABLE_TURNS)
+                        {
+                            const std::int32_t rawOp = defenderLastActionTurn[di] > 0
+                                ? (defenderLastActionTurn[di] + strikeOp)
+                                : (strikeOp + movedDelay);
+                            hitTurnOp = std::max(rawOp, effCapStart + 1);
+                        }
+                        std::int32_t hitTurnCap = UNIFIED_PROD_UNREACHABLE_TURNS;
+                        if (strikeCap < UNIFIED_PROD_UNREACHABLE_TURNS)
+                        {
+                            hitTurnCap = defenderLastActionTurn[di] > 0
+                                ? (defenderLastActionTurn[di] + strikeCap)
+                                : (strikeCap + movedDelay);
+                        }
+                        const bool useOpTile = hitTurnOp <= hitTurnCap;
+                        const std::int32_t hitTurn = useOpTile ? hitTurnOp : hitTurnCap;
+                        if (hitTurn >= UNIFIED_PROD_UNREACHABLE_TURNS || hitTurn > effLastInt)
                             continue;
-                        const double defHp = std::max(0.0, static_cast<double>(pDef->getHp()));
-                        const TilePoint hitTile = strikeOp <= strikeCap ? op.tile : eu.tile;
-                        const QPoint defPt(dKnown.x, dKnown.y);
+                        const double defHp = defenderRemHp[di];
+                        const TilePoint hitTile = useOpTile ? op.tile : eu.tile;
+                        const QPoint defPt(curDefPos.x, curDefPos.y);
                         const QPoint hitPt(hitTile.x, hitTile.y);
                         Player * pCapOwner = pCap != nullptr ? pCap->getOwner() : nullptr;
                         const double offScale = ctx.queryAttackOffenseScale(
@@ -1066,17 +1123,55 @@ namespace Coordinator::ProdLiveInternal
                                 UNIFIED_PROD_HP_PERCENT_PER_STEP);
                         if (hitHp <= 0.0)
                             continue;
-                        remCapHp = std::max(0.0, remCapHp - hitHp);
-                        assignedDefs.push_back(di);
-                        if (isCapperStoppedPastHorizon(remCapHp, eu.hp, eu.captureRate, capPts, capStartTurn, horizon))
+                        const double afterCapHp = std::max(0.0, remCapHp - hitHp);
+                        double retDefHp = 0.0;
+                        if (afterCapHp > 0.0 && pCap != nullptr && pCap->hasWeapons() && pCapOwner != nullptr &&
+                            canCounterAtDist(fMinR, eu.minRange, eu.maxRange, eu.canCounterOnRangeAttacks))
+                        {
+                            const double rawRet = std::max(
+                                0.0, ctx.oracle.baseDamageWithAmmo(*pCap, *pDef, fMinR, eu.minRange, eu.maxRange));
+                            if (rawRet > 0.0)
+                            {
+                                const double retScale = ctx.queryAttackOffenseScale(
+                                    *pCapOwner, *pCap, hitPt, pDef->getOwner(), pDef, defPt, true, false, false);
+                                const double defBonusPct = ctx.effectiveUnitDefenseBonusNoTerrain(
+                                    *pDef, defPt, inp.terrainDefensePerStarPct, inp.hpDefenseReduction);
+                                const double attDefFactor = UnifiedProductionModel::combatDefenseFactor(
+                                    defBonusPct, 0, defHp, !pDef->useTerrainDefense(),
+                                    inp.useAdvanceWars4DamageFormula, inp.terrainDefensePerStarPct, inp.hpDefenseReduction);
+                                retDefHp = std::min(
+                                    defHp,
+                                    (rawRet * retScale * (afterCapHp / UNIFIED_PROD_FULL_HP) * attDefFactor) /
+                                        UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                            }
+                        }
+                        const int curMd = manhattanDistance(curDefPos, hitTile);
+                        const bool movesToEngage = dKnown.canMoveAndFire && fMinR == 1 && curMd > fMaxR;
+                        const TilePoint nextDefPos = movesToEngage ? hitTile : curDefPos;
+                        remCapHp = afterCapHp;
+                        assignedDefs.push_back({di, hitTurn, std::max(0.0, defHp - retDefHp), nextDefPos});
+                        if (isCapperStoppedPastHorizon(remCapHp, eu.hp, eu.captureRate, capPts, effCapStart, horizon))
                             break;
                     }
                     const bool stopped = isCapperStoppedPastHorizon(
-                        remCapHp, eu.hp, eu.captureRate, capPts, capStartTurn, horizon);
+                        remCapHp, eu.hp, eu.captureRate, capPts, effCapStart, horizon);
                     if (stopped)
                     {
-                        for (const std::size_t di : assignedDefs)
-                            defenderUsed[di] = 1;
+                        std::int32_t stopTurn = 0;
+                        for (const auto & step : assignedDefs)
+                            stopTurn = std::max(stopTurn, step.hitTurn);
+                        for (const auto & step : assignedDefs)
+                        {
+                            defenderLastActionTurn[step.di] = std::max(defenderLastActionTurn[step.di], step.hitTurn);
+                            defenderRemHp[step.di] = step.afterHp;
+                            if (defenderPos[step.di] != step.nextPos)
+                            {
+                                defenderPos[step.di] = step.nextPos;
+                                defenderFwd[step.di] = nullptr;
+                            }
+                        }
+                        if (stopTurn > effCapStart)
+                            nextTileFreeTurn = std::max(nextTileFreeTurn, stopTurn);
                     }
                     else
                     {
