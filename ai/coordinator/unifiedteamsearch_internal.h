@@ -344,6 +344,7 @@ namespace Coordinator
         std::vector<std::vector<int>> workerTrialBufs;
         std::vector<UnifiedTeamEvaluator::WorkerEvalResult> batchResults;
         std::unordered_set<std::vector<int>, TeamVectorHash> evaluatedLosingTeams;
+        std::uint64_t losingTeamsEpoch{0};
         bool trackLosingTeams{false};
         std::vector<int> trialBuf;
 
@@ -470,6 +471,9 @@ namespace Coordinator
         UnifiedTeamScore lastCoupledScore;
         bool hasLastCoupledState{false};
         std::vector<std::uint8_t> dirtyVacateSlots;
+        std::vector<std::uint64_t> slotVacateCleanVersion;
+        std::uint64_t slotVacateCleanEpoch{0};
+        std::vector<CombatFireOrder> slotVacateCleanFireOrders;
         std::vector<int> lastVacateTeam;
         std::vector<CombatFireOrder> lastVacateFireOrders;
         UnifiedTeamScore lastVacateScore;
@@ -646,6 +650,9 @@ namespace Coordinator
         void syncDirtyCoupledSlots();
         void propagateDirtyVacateChains();
         void markVacateDeltaDirty(const std::vector<int> & prevTeam, const UnifiedTeamScore & prevScore);
+        void syncLosingTeamsCache();
+        bool isKnownLosingTeam(const std::vector<int> & team);
+        void recordLosingTeam(const std::vector<int> & team, std::uint64_t evalEpoch);
         void syncDirtyVacateSlots();
         void runCoordinateDescent(bool enforceSweepCap = false);
 

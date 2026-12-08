@@ -430,6 +430,7 @@ namespace Coordinator
         void setBatchFrozen(bool frozen) const;
         void prewarmSeedOpenSiteValues(std::span<const std::vector<int>> seedTeams, int maxThreads);
 
+        std::uint64_t committedStateEpoch() const noexcept;
         std::int64_t remainingWork() const;
         std::uint64_t strategicTravelCacheHits() const noexcept;
         std::uint64_t strategicTravelCacheMisses() const noexcept;
@@ -1466,6 +1467,7 @@ namespace Coordinator
         bool m_combatTablesPrewarmed{false};
         bool m_disableF1Pruning{false};
         std::uint64_t m_stockBaselineVersion{0};
+        std::uint64_t m_committedStateEpoch{1};
 
         // Shared helpers across physical TU shards.
         friend struct PathsHelper;

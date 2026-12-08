@@ -1558,6 +1558,9 @@ namespace Coordinator
                 UnifiedTeamScore batchFloor;
                 const UnifiedTeamScore * batchFloorPtr = nullptr;
                 std::int64_t batchStartWork = 0;
+                std::uint64_t batchEpoch = evaluator.committedStateEpoch();
+                const std::uint64_t prefilterEpoch = batchEpoch;
+                bool skippedByLosingCache = false;
                 bool ranParallel = false;
                 std::size_t curChunkStart = 0;
                 std::size_t curChunkEnd = 0;
@@ -1567,15 +1570,19 @@ namespace Coordinator
                     candBatchIdx.assign(candidates.size(), -1);
                     for (std::size_t ci = 0; ci < candidates.size(); ++ci)
                     {
-                        trialBuf[static_cast<std::size_t>(slot)] = candidates[ci];
-                        if (trackLosingTeams && evaluatedLosingTeams.contains(trialBuf))
+                        const int candOpt = candidates[ci];
+                        trialBuf[static_cast<std::size_t>(slot)] = candOpt;
+                        // Fire candidates may still win via reversed fire orders or partner-drop retries.
+                        if (member.candidates[static_cast<std::size_t>(candOpt)].targetUnitId == NO_UNIT &&
+                            isKnownLosingTeam(trialBuf))
                         {
+                            skippedByLosingCache = true;
                             continue;
                         }
                         if (allowedByPrior(trialBuf))
                         {
                             candBatchIdx[ci] = static_cast<int>(validOpts.size());
-                            validOpts.push_back(candidates[ci]);
+                            validOpts.push_back(candOpt);
                         }
                     }
                     trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
@@ -1609,6 +1616,7 @@ namespace Coordinator
                     UnifiedTeamScore score;
                     bool usedWorker = false;
                     int winnerBatchIdx = -1;
+                    std::uint64_t itemEpoch = evaluator.committedStateEpoch();
                     if (ranParallel && !baseMutatedByDrop)
                     {
                         const int bIdx = candBatchIdx[ci];
@@ -1628,6 +1636,7 @@ namespace Coordinator
                                 batchFloor = out.bestScore;
                                 batchFloorPtr = batchFloor.valid ? &batchFloor : nullptr;
                                 batchStartWork = work;
+                                batchEpoch = evaluator.committedStateEpoch();
                                 evaluateBatchOnPool(chunkLen, batchFloorPtr, batchStartWork,
                                                     [&](std::vector<int> & wTrial, std::size_t chunkOffset) {
                                                         wTrial.assign(out.bestTeam.begin(), out.bestTeam.end());
@@ -1643,18 +1652,28 @@ namespace Coordinator
                         if (ranParallel)
                         {
                             winnerBatchIdx = static_cast<int>(bIdxSz - curChunkStart);
-                            score = resolveBatchItem(
-                                batchResults[static_cast<std::size_t>(winnerBatchIdx)], trialBuf,
-                                &out.bestScore, batchFloorPtr, batchStartWork, econEval, &usedWorker);
+                            itemEpoch = evaluator.committedStateEpoch();
+                            if (itemEpoch == batchEpoch)
+                            {
+                                score = resolveBatchItem(
+                                    batchResults[static_cast<std::size_t>(winnerBatchIdx)], trialBuf,
+                                    &out.bestScore, batchFloorPtr, batchStartWork, econEval, &usedWorker);
+                            }
+                            else
+                            {
+                                score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
+                            }
                         }
                         else
                         {
+                            itemEpoch = evaluator.committedStateEpoch();
                             score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
                         }
                     }
                     else
                     {
-                        if (trackLosingTeams && evaluatedLosingTeams.contains(trialBuf))
+                        if (member.candidates[static_cast<std::size_t>(opt)].targetUnitId == NO_UNIT &&
+                            isKnownLosingTeam(trialBuf))
                         {
                             continue;
                         }
@@ -1662,6 +1681,7 @@ namespace Coordinator
                         {
                             continue;
                         }
+                        itemEpoch = evaluator.committedStateEpoch();
                         score = evaluator.evaluate(trialBuf, &out.bestScore, &econEval);
                     }
                     if (score.strictlyBetterThan(out.bestScore))
@@ -1675,16 +1695,18 @@ namespace Coordinator
                         {
                             evaluator.commitLastEvalTransportTargets();
                         }
+                        syncLosingTeamsCache();
+                        if (skippedByLosingCache && evaluator.committedStateEpoch() != prefilterEpoch)
+                        {
+                            ranParallel = false;
+                        }
                         out.bestScore = score;
                         chosenOpt = opt;
                         out.bestFireOrders.clear();
                         setBestEconEval(std::move(econEval));
                         continue;
                     }
-                    if (trackLosingTeams)
-                    {
-                        evaluatedLosingTeams.insert(trialBuf);
-                    }
+                    recordLosingTeam(trialBuf, usedWorker ? batchEpoch : itemEpoch);
                     const auto & triedCand = member.candidates[static_cast<std::size_t>(opt)];
                     if (score.valid && triedCand.targetUnitId != NO_UNIT && work >= replayTariff)
                     {
@@ -1705,6 +1727,11 @@ namespace Coordinator
                             if (revScore.strictlyBetterThan(out.bestScore))
                             {
                                 evaluator.commitLastEvalTransportTargets();
+                                syncLosingTeamsCache();
+                                if (skippedByLosingCache && evaluator.committedStateEpoch() != prefilterEpoch)
+                                {
+                                    ranParallel = false;
+                                }
                                 out.bestScore = revScore;
                                 chosenOpt = opt;
                                 setBestEconEval(std::move(revEval));
@@ -1779,6 +1806,7 @@ namespace Coordinator
                             if (dropScore.strictlyBetterThan(out.bestScore))
                             {
                                 evaluator.commitLastEvalTransportTargets();
+                                syncLosingTeamsCache();
                                 setBestTeam(dropTrial);
                                 out.bestScore = dropScore;
                                 out.bestFireOrders.clear();
@@ -1806,6 +1834,7 @@ namespace Coordinator
                                 if (dropScore.strictlyBetterThan(out.bestScore))
                                 {
                                     evaluator.commitLastEvalTransportTargets();
+                                    syncLosingTeamsCache();
                                     setBestTeam(multiDropTrial);
                                     out.bestScore = dropScore;
                                     out.bestFireOrders.clear();

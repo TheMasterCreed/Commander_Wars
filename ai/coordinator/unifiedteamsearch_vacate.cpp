@@ -576,7 +576,7 @@ namespace Coordinator
             if (pos == subIndices.size())
             {
                 if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, locks.lockedMoves, locks.resolvedTeamBuf) &&
-                    (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(locks.resolvedTeamBuf)) &&
+                    !ctx.isKnownLosingTeam(locks.resolvedTeamBuf) &&
                     seenComp.insert(locks.resolvedTeamBuf).second)
                 {
                     batchTrials.push_back(locks.resolvedTeamBuf);
@@ -1295,7 +1295,7 @@ namespace Coordinator
             actorA.candidates[static_cast<std::size_t>(out.bestTeam[static_cast<std::size_t>(slotA)])].destination;
         std::unordered_set<std::vector<int>, TeamVectorHash> seenLocal;
         const auto addTrial = [&](std::vector<int> && trial) {
-            if (trackLosingTeams && evaluatedLosingTeams.contains(trial))
+            if (isKnownLosingTeam(trial))
             {
                 return;
             }
@@ -1631,15 +1631,36 @@ namespace Coordinator
         bool hitBudgetStop = false;
         std::vector<std::vector<int>> vacateTrials;
         std::vector<std::vector<int>> unblockedTrials;
-        // Deduplicate symmetric swaps/cycles within the same bestTeamVersion where floor and committed masks are frozen.
+        // Deduplicate symmetric swaps/cycles within the same bestTeamVersion when persistent losing cache is disabled.
         std::unordered_set<std::vector<int>, TeamVectorHash> seenPassLosing;
         std::uint64_t seenPassVersion = bestTeamVersion;
+        if (slotVacateCleanVersion.size() != problem.actors().size() ||
+            slotVacateCleanEpoch != evaluator.committedStateEpoch() ||
+            slotVacateCleanFireOrders != out.bestFireOrders)
+        {
+            slotVacateCleanVersion.assign(problem.actors().size(), 0);
+            slotVacateCleanEpoch = evaluator.committedStateEpoch();
+            slotVacateCleanFireOrders = out.bestFireOrders;
+        }
         for (const int slotA : order)
         {
             if (evaluator.evalCount() >= maxEvals || work < replayTariff)
             {
                 hitBudgetStop = true;
                 break;
+            }
+            const std::uint64_t slotStartVersion = bestTeamVersion;
+            const std::uint64_t slotStartEpoch = evaluator.committedStateEpoch();
+            if (slotVacateCleanEpoch != slotStartEpoch || slotVacateCleanFireOrders != out.bestFireOrders)
+            {
+                slotVacateCleanVersion.assign(problem.actors().size(), 0);
+                slotVacateCleanEpoch = slotStartEpoch;
+                slotVacateCleanFireOrders = out.bestFireOrders;
+            }
+            if (!disableDirtyDescent &&
+                slotVacateCleanVersion[static_cast<std::size_t>(slotA)] == slotStartVersion)
+            {
+                continue;
             }
             if (dirtyVacateSlots[static_cast<std::size_t>(slotA)] == 0)
             {
@@ -1819,7 +1840,7 @@ namespace Coordinator
                         syncSeenVacatePass(bestTeamVersion, seenPassVersion, seenPassLosing);
                         trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
                         trialBuf[static_cast<std::size_t>(slotA)] = optA;
-                        if ((!trackLosingTeams || !evaluatedLosingTeams.contains(trialBuf)) &&
+                        if (!isKnownLosingTeam(trialBuf) &&
                             !seenPassLosing.contains(trialBuf) && allowedByPrior(trialBuf))
                         {
                             unblockedTrials.push_back(trialBuf);
@@ -1843,16 +1864,18 @@ namespace Coordinator
                     const std::array<std::pair<int, int>, 1> lockedA{{{slotA, optA}}};
                     std::vector<int> multiTeam;
                     if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedA, multiTeam) &&
-                        (!trackLosingTeams || !evaluatedLosingTeams.contains(multiTeam)) &&
+                        !isKnownLosingTeam(multiTeam) &&
                         !seenPassLosing.contains(multiTeam))
                     {
                         ReplyPassEvaluation econEval;
+                        const std::uint64_t multiEpoch = evaluator.committedStateEpoch();
                         const auto score = evaluator.evaluate(multiTeam, &out.bestScore, &econEval);
                         if (score.strictlyBetterThan(out.bestScore))
                         {
                             const std::vector<int> prevTeam = out.bestTeam;
                             const UnifiedTeamScore prevScore = out.bestScore;
                             evaluator.commitLastEvalTransportTargets();
+                            syncLosingTeamsCache();
                             setBestTeam(multiTeam);
                             out.bestScore = score;
                             out.bestFireOrders.clear();
@@ -1863,8 +1886,7 @@ namespace Coordinator
                         }
                         else
                         {
-                            if (trackLosingTeams)
-                                evaluatedLosingTeams.insert(multiTeam);
+                            recordLosingTeam(multiTeam, multiEpoch);
                             seenPassLosing.insert(multiTeam);
                         }
                     }
@@ -1926,8 +1948,33 @@ namespace Coordinator
                 }
             }
             flushUnblockedVacateTrials(*this, unblockedTrials, seenPassVersion, seenPassLosing);
+            if (!hitBudgetStop && bestTeamVersion == slotStartVersion &&
+                evaluator.committedStateEpoch() == slotStartEpoch &&
+                slotVacateCleanFireOrders == out.bestFireOrders &&
+                evaluator.evalCount() < maxEvals && work >= replayTariff)
+            {
+                slotVacateCleanVersion[static_cast<std::size_t>(slotA)] = slotStartVersion;
+            }
         }
-        if (out.pairImprovements == beforeImp && !hitBudgetStop)
+        bool allSlotsCleanAtHead = !hitBudgetStop &&
+            slotVacateCleanEpoch == evaluator.committedStateEpoch() &&
+            slotVacateCleanFireOrders == out.bestFireOrders;
+        if (allSlotsCleanAtHead && !disableDirtyDescent)
+        {
+            for (const int s : order)
+            {
+                if (slotVacateCleanVersion[static_cast<std::size_t>(s)] != bestTeamVersion)
+                {
+                    allSlotsCleanAtHead = false;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            allSlotsCleanAtHead = false;
+        }
+        if ((out.pairImprovements == beforeImp || allSlotsCleanAtHead) && !hitBudgetStop)
         {
             lastVacateVersion = bestTeamVersion;
             lastVacateTeam = out.bestTeam;
@@ -2088,7 +2135,7 @@ namespace Coordinator
                         lockedAll.emplace_back(holderSlot, optH);
                         std::vector<int> resolvedTeam;
                         if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedAll, resolvedTeam) &&
-                            (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                            !isKnownLosingTeam(resolvedTeam) &&
                             seenHandoffs.insert(resolvedTeam).second)
                         {
                             handoffTrials.push_back(std::move(resolvedTeam));
@@ -2360,7 +2407,7 @@ namespace Coordinator
                         const std::array<std::pair<int, int>, 2> lockedPair{{{slotA, optA}, {slotB, optB}}};
                         std::vector<int> resolvedTeam;
                         if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedPair, resolvedTeam) &&
-                            (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                            !isKnownLosingTeam(resolvedTeam) &&
                             seenRetreat.insert(resolvedTeam).second)
                         {
                             retreatTrials.push_back(std::move(resolvedTeam));
@@ -2428,7 +2475,7 @@ namespace Coordinator
                             const std::array<std::pair<int, int>, 2> lockedPlug{{{slotA, optA}, {slotB, optB}}};
                             std::vector<int> resolvedTeam;
                             if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedPlug, resolvedTeam) &&
-                                (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                                !isKnownLosingTeam(resolvedTeam) &&
                                 seenPlug.insert(resolvedTeam).second)
                             {
                                 plugTrials.push_back(std::move(resolvedTeam));
@@ -2768,7 +2815,7 @@ namespace Coordinator
                         std::vector<int> trial = out.bestTeam;
                         trial[static_cast<std::size_t>(slotA)] = optA;
                         trial[static_cast<std::size_t>(slotB)] = optB;
-                        if (trackLosingTeams && evaluatedLosingTeams.contains(trial))
+                        if (isKnownLosingTeam(trial))
                         {
                             continue;
                         }

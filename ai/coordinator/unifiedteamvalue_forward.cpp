@@ -4134,7 +4134,11 @@ namespace Coordinator
 
     void UnifiedTeamEvaluator::setTestDisableF1Pruning(bool disable)
     {
-        m_disableF1Pruning = disable;
+        if (m_disableF1Pruning != disable)
+        {
+            m_disableF1Pruning = disable;
+            ++m_committedStateEpoch;
+        }
     }
 
     MilliFunds UnifiedTeamEvaluator::computeProductionOpenSiteValue(

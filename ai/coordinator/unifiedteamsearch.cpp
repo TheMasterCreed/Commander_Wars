@@ -1108,6 +1108,8 @@ namespace Coordinator
           dirtyDescentSlots(prob.actors().size(), 1),
           disableDirtyDescent(disableDirtyParam || qEnvironmentVariableIsSet("COW_DISABLE_DIRTY_DESCENT"))
     {
+        trackLosingTeams = !disableDirtyDescent;
+        losingTeamsEpoch = evaluator.committedStateEpoch();
         initializeSearchGeometry();
     }
 
@@ -2102,21 +2104,33 @@ namespace Coordinator
         {
             return;
         }
+        const bool useLosingCache = trackLosingTeams &&
+            (&floorScore == &out.bestScore || !out.bestScore.strictlyBetterThan(floorScore));
+        if (useLosingCache)
+        {
+            syncLosingTeamsCache();
+        }
+        const std::vector<int> baseSnapshot = out.bestTeam;
+        std::size_t startSeqIdx = 0;
         if (canParallelBatch(itemCount))
         {
+            const std::uint64_t prefilterEpoch = evaluator.committedStateEpoch();
+            bool skippedByLosingCache = false;
             std::vector<std::size_t> validIndices;
             validIndices.reserve(itemCount);
             std::unordered_set<std::vector<int>, TeamVectorHash> batchSeen;
             for (std::size_t i = 0; i < itemCount; ++i)
             {
-                trialBuf.assign(out.bestTeam.begin(), out.bestTeam.end());
+                trialBuf.assign(baseSnapshot.begin(), baseSnapshot.end());
                 applyItem(trialBuf, i);
-                if (trackLosingTeams && evaluatedLosingTeams.contains(trialBuf))
+                if (useLosingCache && isKnownLosingTeam(trialBuf))
                 {
+                    skippedByLosingCache = true;
                     continue;
                 }
-                if (trackLosingTeams && !batchSeen.insert(trialBuf).second)
+                if (useLosingCache && !batchSeen.insert(trialBuf).second)
                 {
+                    skippedByLosingCache = true;
                     continue;
                 }
                 if (allowedByPrior(trialBuf))
@@ -2126,7 +2140,6 @@ namespace Coordinator
             }
             if (canParallelBatch(validIndices.size()))
             {
-                const std::vector<int> baseSnapshot = out.bestTeam;
                 bool stopEarly = false;
                 for (std::size_t chunkStart = 0; chunkStart < validIndices.size() && !stopEarly;
                      chunkStart += UNIFIED_PARALLEL_CHUNK_SIZE)
@@ -2141,6 +2154,7 @@ namespace Coordinator
                         const UnifiedTeamScore batchFloor = floorScore;
                         const UnifiedTeamScore * batchFloorPtr = batchFloor.valid ? &batchFloor : nullptr;
                         const std::int64_t batchStartWork = work;
+                        const std::uint64_t batchEpoch = evaluator.committedStateEpoch();
                         evaluateBatchOnPool(chunkLen, batchFloorPtr, batchStartWork,
                                             [&](std::vector<int> & wTrial, std::size_t ci) {
                                                 wTrial.assign(baseSnapshot.begin(), baseSnapshot.end());
@@ -2159,8 +2173,11 @@ namespace Coordinator
                             ReplyPassEvaluation econEval;
                             bool usedWorker = false;
                             const UnifiedTeamScore * curFloor = floorScore.valid ? &floorScore : nullptr;
-                            const auto score = resolveBatchItem(
-                                batchResults[ci], trialBuf, curFloor, batchFloorPtr, batchStartWork, econEval, &usedWorker);
+                            const std::uint64_t itemEpoch = evaluator.committedStateEpoch();
+                            const auto score = (itemEpoch == batchEpoch)
+                                ? resolveBatchItem(
+                                      batchResults[ci], trialBuf, curFloor, batchFloorPtr, batchStartWork, econEval, &usedWorker)
+                                : evaluator.evaluate(trialBuf, curFloor, &econEval);
                             if (score.strictlyBetterThan(floorScore))
                             {
                                 if (usedWorker)
@@ -2171,15 +2188,22 @@ namespace Coordinator
                                 {
                                     evaluator.commitLastEvalTransportTargets();
                                 }
+                                syncLosingTeamsCache();
                                 if (!onBetter(origIdx, trialBuf, score, std::move(econEval)))
                                 {
                                     stopEarly = true;
                                     break;
                                 }
+                                if (skippedByLosingCache && evaluator.committedStateEpoch() != prefilterEpoch)
+                                {
+                                    startSeqIdx = origIdx + 1;
+                                    stopEarly = true;
+                                    break;
+                                }
                             }
-                            else if (trackLosingTeams)
+                            else if (useLosingCache)
                             {
-                                evaluatedLosingTeams.insert(trialBuf);
+                                recordLosingTeam(trialBuf, usedWorker ? batchEpoch : itemEpoch);
                             }
                         }
                     }
@@ -2197,42 +2221,59 @@ namespace Coordinator
                             applyItem(trialBuf, origIdx);
                             ReplyPassEvaluation econEval;
                             const UnifiedTeamScore * curFloor = floorScore.valid ? &floorScore : nullptr;
+                            const std::uint64_t itemEpoch = evaluator.committedStateEpoch();
                             const auto score = evaluator.evaluate(trialBuf, curFloor, &econEval);
                             if (score.strictlyBetterThan(floorScore))
                             {
                                 evaluator.commitLastEvalTransportTargets();
+                                syncLosingTeamsCache();
                                 if (!onBetter(origIdx, trialBuf, score, std::move(econEval)))
                                 {
                                     stopEarly = true;
                                     break;
                                 }
+                                if (skippedByLosingCache && evaluator.committedStateEpoch() != prefilterEpoch)
+                                {
+                                    startSeqIdx = origIdx + 1;
+                                    stopEarly = true;
+                                    break;
+                                }
                             }
-                            else if (trackLosingTeams)
+                            else if (useLosingCache)
                             {
-                                evaluatedLosingTeams.insert(trialBuf);
+                                recordLosingTeam(trialBuf, itemEpoch);
                             }
                         }
                     }
                 }
-                return;
+                if (startSeqIdx == 0)
+                {
+                    return;
+                }
             }
         }
 
-        const std::vector<int> baseSnapshot = out.bestTeam;
         std::unordered_set<std::vector<int>, TeamVectorHash> batchSeen;
-        for (std::size_t i = 0; i < itemCount; ++i)
+        std::uint64_t batchSeenEpoch = evaluator.committedStateEpoch();
+        for (std::size_t i = startSeqIdx; i < itemCount; ++i)
         {
             if (!checkBudget())
             {
                 break;
             }
+            const std::uint64_t curEpoch = evaluator.committedStateEpoch();
+            if (batchSeenEpoch != curEpoch)
+            {
+                batchSeen.clear();
+                batchSeenEpoch = curEpoch;
+            }
             trialBuf.assign(baseSnapshot.begin(), baseSnapshot.end());
             applyItem(trialBuf, i);
-            if (trackLosingTeams && evaluatedLosingTeams.contains(trialBuf))
+            if (useLosingCache && isKnownLosingTeam(trialBuf))
             {
                 continue;
             }
-            if (trackLosingTeams && !batchSeen.insert(trialBuf).second)
+            if (useLosingCache && !batchSeen.insert(trialBuf).second)
             {
                 continue;
             }
@@ -2242,18 +2283,20 @@ namespace Coordinator
             }
             ReplyPassEvaluation econEval;
             const UnifiedTeamScore * curFloor = floorScore.valid ? &floorScore : nullptr;
+            const std::uint64_t itemEpoch = evaluator.committedStateEpoch();
             const auto score = evaluator.evaluate(trialBuf, curFloor, &econEval);
             if (score.strictlyBetterThan(floorScore))
             {
                 evaluator.commitLastEvalTransportTargets();
+                syncLosingTeamsCache();
                 if (!onBetter(i, trialBuf, score, std::move(econEval)))
                 {
                     break;
                 }
             }
-            else if (trackLosingTeams)
+            else if (useLosingCache)
             {
-                evaluatedLosingTeams.insert(trialBuf);
+                recordLosingTeam(trialBuf, itemEpoch);
             }
         }
     }
@@ -2950,6 +2993,39 @@ namespace Coordinator
             }
         }
         propagateDirtyVacateChains();
+    }
+
+    void UnifiedSearchContext::syncLosingTeamsCache()
+    {
+        const std::uint64_t curEpoch = evaluator.committedStateEpoch();
+        if (losingTeamsEpoch != curEpoch)
+        {
+            evaluatedLosingTeams.clear();
+            losingTeamsEpoch = curEpoch;
+        }
+    }
+
+    bool UnifiedSearchContext::isKnownLosingTeam(const std::vector<int> & team)
+    {
+        if (!trackLosingTeams)
+        {
+            return false;
+        }
+        syncLosingTeamsCache();
+        return evaluatedLosingTeams.contains(team);
+    }
+
+    void UnifiedSearchContext::recordLosingTeam(const std::vector<int> & team, std::uint64_t evalEpoch)
+    {
+        if (!trackLosingTeams || work < replayTariff || evaluator.evalCount() >= maxEvals)
+        {
+            return;
+        }
+        syncLosingTeamsCache();
+        if (losingTeamsEpoch == evalEpoch)
+        {
+            evaluatedLosingTeams.insert(team);
+        }
     }
 
     void UnifiedSearchContext::syncDirtyVacateSlots()

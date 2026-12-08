@@ -1765,6 +1765,7 @@ namespace Coordinator
             const auto tuned = m_stockContext.tune(initCapKey, UNIFIED_STOCK_TUNE_ROUNDS);
             m_stockTuned = true;
             ++m_stockBaselineVersion;
+            ++m_committedStateEpoch;
             if (tuned.status == ReplyStockStatus::Valid && tuned.floor.status == ReplyStockStatus::Valid)
                 m_baselineFloor = tuned.floor;
             if (m_stockContext.priceVersion() == 0)
@@ -2681,18 +2682,51 @@ namespace Coordinator
         m_pruned += prunedUsed;
     }
 
+    static bool transportWinTargetsEqual(
+        const std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & a,
+        const std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & b) noexcept
+    {
+        if (a.size() != b.size())
+            return false;
+        for (std::size_t i = 0; i < a.size(); ++i)
+        {
+            if (a[i].trKi != b[i].trKi || a[i].target != b[i].target || a[i].loaded != b[i].loaded)
+                return false;
+        }
+        return true;
+    }
+
     void UnifiedTeamEvaluator::commitWorkerTransportTargets(const WorkerEvalResult & res)
     {
-        m_committedTrWinTargets = res.transportWinTargets;
-        m_committedConcededMask = res.econConcededMask;
-        m_hasCommittedConcededMask = !res.econConcededMask.empty();
+        const bool nextHasConceded = !res.econConcededMask.empty();
+        if (!transportWinTargetsEqual(m_committedTrWinTargets, res.transportWinTargets) ||
+            m_committedConcededMask != res.econConcededMask ||
+            m_hasCommittedConcededMask != nextHasConceded)
+        {
+            m_committedTrWinTargets = res.transportWinTargets;
+            m_committedConcededMask = res.econConcededMask;
+            m_hasCommittedConcededMask = nextHasConceded;
+            ++m_committedStateEpoch;
+        }
     }
 
     void UnifiedTeamEvaluator::commitLastEvalTransportTargets()
     {
-        m_committedTrWinTargets = m_lastEconTrWinEntries;
-        m_committedConcededMask = m_lastEconConcededMask;
-        m_hasCommittedConcededMask = !m_lastEconConcededMask.empty();
+        const bool nextHasConceded = !m_lastEconConcededMask.empty();
+        if (!transportWinTargetsEqual(m_committedTrWinTargets, m_lastEconTrWinEntries) ||
+            m_committedConcededMask != m_lastEconConcededMask ||
+            m_hasCommittedConcededMask != nextHasConceded)
+        {
+            m_committedTrWinTargets = m_lastEconTrWinEntries;
+            m_committedConcededMask = m_lastEconConcededMask;
+            m_hasCommittedConcededMask = nextHasConceded;
+            ++m_committedStateEpoch;
+        }
+    }
+
+    std::uint64_t UnifiedTeamEvaluator::committedStateEpoch() const noexcept
+    {
+        return m_committedStateEpoch;
     }
 
     void UnifiedTeamEvaluator::mergeWorkerMemoDeltas(const WorkerEvalResult & res)
@@ -2743,6 +2777,7 @@ namespace Coordinator
             return;
         // Tuning can install prices before floor verification fails.
         ++m_stockBaselineVersion;
+        ++m_committedStateEpoch;
         if (m_fast && m_fast->stockMemo)
             clearStockMemoState(m_fast->stockMemo.get());
         if (m_fast && m_fast->forwardMemo)

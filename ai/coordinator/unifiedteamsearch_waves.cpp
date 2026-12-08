@@ -292,7 +292,7 @@ namespace Coordinator
                     lockedMoves.emplace_back(slotTr, rec.opt);
                     std::vector<int> resolvedTeam;
                     if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, lockedMoves, resolvedTeam) &&
-                        (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(resolvedTeam)) &&
+                        !ctx.isKnownLosingTeam(resolvedTeam) &&
                         seenCond.insert(resolvedTeam).second)
                     {
                         condTrials.push_back(std::move(resolvedTeam));
@@ -417,7 +417,7 @@ namespace Coordinator
                     lockedMoves.emplace_back(slotTr, optTr);
                     std::vector<int> resolvedTeam;
                     if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, lockedMoves, resolvedTeam) &&
-                        (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(resolvedTeam)) &&
+                        !ctx.isKnownLosingTeam(resolvedTeam) &&
                         seenSail.insert(resolvedTeam).second)
                     {
                         sailTrials.push_back(std::move(resolvedTeam));
@@ -628,7 +628,7 @@ namespace Coordinator
                     std::vector<std::pair<int, int>> lockedMoves{{rec.slotTr, rec.trWaitOpt}, {rec.slotP, rec.loadOpt}};
                     std::vector<int> resolvedTeam;
                     if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedMoves, resolvedTeam) &&
-                        (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                        !isKnownLosingTeam(resolvedTeam) &&
                         seenFwd.insert(resolvedTeam).second)
                     {
                         fwdTrials.push_back(std::move(resolvedTeam));
@@ -675,7 +675,7 @@ namespace Coordinator
                         {
                             std::vector<int> resolvedTeam;
                             if (resolveDisplacementsForLockedTeam(out.bestTeam, multiLocked, resolvedTeam) &&
-                                (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                                !isKnownLosingTeam(resolvedTeam) &&
                                 seenFwd.insert(resolvedTeam).second)
                             {
                                 fwdTrials.push_back(std::move(resolvedTeam));
@@ -859,7 +859,7 @@ namespace Coordinator
                 const std::array<std::pair<int, int>, 2> lockedMoves{{{slotTr, dockOpt}, {slotBlocker, optB}}};
                 std::vector<int> resolvedTeam;
                 if (resolveDisplacementsForLockedTeam(out.bestTeam, lockedMoves, resolvedTeam) &&
-                    (!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                    !isKnownLosingTeam(resolvedTeam) &&
                     seenEmbark.insert(resolvedTeam).second)
                 {
                     vacateTrials.push_back(std::move(resolvedTeam));
@@ -992,7 +992,7 @@ namespace Coordinator
             std::vector<std::vector<int>> & waveTrials,
             std::vector<int> && trial)
         {
-            if ((!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(trial)) &&
+            if (!ctx.isKnownLosingTeam(trial) &&
                 seenWaveTrials.insert(trial).second)
             {
                 waveTrials.push_back(std::move(trial));
@@ -2021,7 +2021,7 @@ namespace Coordinator
                 std::vector<int> resolvedTeam;
                 if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, lockedMoves, resolvedTeam) &&
                     teamKillsAllBlockers(ctx, resolvedTeam, bm.slot, blockerSet, reqHps) &&
-                    (!ctx.trackLosingTeams || !ctx.evaluatedLosingTeams.contains(resolvedTeam)) &&
+                    !ctx.isKnownLosingTeam(resolvedTeam) &&
                     seenWallbreak.insert(resolvedTeam).second)
                 {
                     pendingBatch.push_back(std::move(resolvedTeam));
@@ -2179,7 +2179,7 @@ namespace Coordinator
                 {
                     continue;
                 }
-                if ((!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                if (!isKnownLosingTeam(resolvedTeam) &&
                     seenReady.insert(resolvedTeam).second)
                 {
                     readyTrials.push_back(std::move(resolvedTeam));
@@ -2597,16 +2597,18 @@ namespace Coordinator
                     {
                         continue;
                     }
-                    if (trackLosingTeams && evaluatedLosingTeams.contains(resolvedTeam))
+                    if (isKnownLosingTeam(resolvedTeam))
                     {
                         continue;
                     }
                     const std::vector<CombatFireOrder> trialOrders = evaluator.buildDefaultFireOrders(resolvedTeam);
                     ReplyPassEvaluation econEval;
+                    const std::uint64_t evalEpoch = evaluator.committedStateEpoch();
                     const auto score = evaluator.evaluate(resolvedTeam, &out.bestScore, &econEval, trialOrders);
                     if (score.strictlyBetterThan(out.bestScore))
                     {
                         evaluator.commitLastEvalTransportTargets();
+                        syncLosingTeamsCache();
                         setBestTeam(resolvedTeam);
                         out.bestScore = score;
                         out.bestFireOrders = trialOrders;
@@ -2615,10 +2617,7 @@ namespace Coordinator
                         swappedF = true;
                         break;
                     }
-                    if (trackLosingTeams)
-                    {
-                        evaluatedLosingTeams.insert(resolvedTeam);
-                    }
+                    recordLosingTeam(resolvedTeam, evalEpoch);
                 }
             }
         }
@@ -3066,7 +3065,7 @@ namespace Coordinator
                 {
                     continue;
                 }
-                if ((!trackLosingTeams || !evaluatedLosingTeams.contains(resolvedTeam)) &&
+                if (!isKnownLosingTeam(resolvedTeam) &&
                     seenRelay.insert(resolvedTeam).second)
                 {
                     relayTrials.push_back(std::move(resolvedTeam));
