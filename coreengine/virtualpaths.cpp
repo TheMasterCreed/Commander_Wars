@@ -30,39 +30,57 @@ void VirtualPaths::setSearchPath(const QString& userPath, const QStringList& mod
     m_searchPath.clear();
 
     m_searchPath.append({ userPath });
+    const QString normUser = normalizedPath(QFileInfo(userPath));
+#ifdef DEPLOY_RESOURCES_AS_FOLDER
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString normApp = normalizedPath(QFileInfo(appDir));
+#endif
+#ifndef USEAPPCONFIGPATH
+    const QString normCwd = normalizedPath(QFileInfo("."));
+#endif
+
+    // Mount all mods ahead of base "." and appDir so mod scripts always override base resources.
+    for (const auto & mod : std::as_const(mods))
+    {
+        QSet<QString> seenModRoots;
+        const auto addModRoot = [&](const QString& candidate) {
+            const QString norm = normalizedPath(QFileInfo(candidate));
+            if (!seenModRoots.contains(norm))
+            {
+                seenModRoots.insert(norm);
+                m_searchPath.append({ candidate, true });
+            }
+        };
+        addModRoot(userPath + mod);
+#ifdef DEPLOY_RESOURCES_AS_FOLDER
+        addModRoot(appDir + "/" + mod);
+#ifdef __linux__
+        addModRoot(appDir + "/../share/commander_wars/" + mod);
+#endif
+#endif
+#ifndef USEAPPCONFIGPATH
+        addModRoot("./" + mod);
+#endif
+        m_searchPath.append({ oxygine::Resource::RCC_PREFIX_PATH + mod, true });
+    }
 
 #ifndef USEAPPCONFIGPATH
-    // USEAPPCONFIGPATH is primarily set on Linux, where the "current directory" of programs launched from the start
-    // menu is normally the user's home directory. This is very unexpected behavior, and this should not be checked.
-    QFileInfo currentPath(".");
-    if (normalizedPath(currentPath) != normalizedPath(QFileInfo(userPath)))
+    // Mount cwd after mods so base resources never shadow mod overrides when --userPath != cwd.
+    if (normCwd != normUser
+#ifdef DEPLOY_RESOURCES_AS_FOLDER
+        && normCwd != normApp
+#endif
+    )
     {
         m_searchPath.append({ "." });
     }
 #endif
 
-    for (const auto & mod : std::as_const(mods))
-    {
-        m_searchPath.append({ userPath + mod, true });
 #ifdef DEPLOY_RESOURCES_AS_FOLDER
-        // Also mount mods installed beside the executable when launched with an isolated --userPath.
-        const QString appModPath = QCoreApplication::applicationDirPath() + "/" + mod;
-        if (normalizedPath(QFileInfo(appModPath)) != normalizedPath(QFileInfo(userPath + mod)))
-        {
-            m_searchPath.append({ appModPath, true });
-        }
-#ifdef __linux__
-        m_searchPath.append({ QCoreApplication::applicationDirPath() + "/../share/commander_wars/" + mod, true });
-#endif
-#endif
-        m_searchPath.append({ oxygine::Resource::RCC_PREFIX_PATH + mod, true });
-    }
-
-#ifdef DEPLOY_RESOURCES_AS_FOLDER
-    m_searchPath.append({ QCoreApplication::applicationDirPath() });
+    m_searchPath.append({ appDir });
 
 #ifdef __linux__
-    m_searchPath.append({ QCoreApplication::applicationDirPath() + "/../share/commander_wars" });
+    m_searchPath.append({ appDir + "/../share/commander_wars" });
 #endif
 #endif
 
