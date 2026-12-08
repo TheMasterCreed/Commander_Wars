@@ -313,7 +313,8 @@ namespace Coordinator
                     {
                         const auto & cp = terrain.units[static_cast<std::size_t>(cKi)];
                         const auto & cGrid = terrain.grids[static_cast<std::size_t>(cp.grid)];
-                        if (!cGrid.onGrid(uTile.x, uTile.y) || !cGrid.tileEnterable(uTile.x, uTile.y))
+                        if (!cGrid.onGrid(dTile.x, dTile.y) || !cGrid.tileEnterable(dTile.x, dTile.y) ||
+                            !cGrid.onGrid(uTile.x, uTile.y) || !cGrid.tileEnterable(uTile.x, uTile.y))
                             continue;
                         if (uTile == hqTile)
                             return true;

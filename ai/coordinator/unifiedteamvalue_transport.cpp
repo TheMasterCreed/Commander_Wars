@@ -4662,8 +4662,9 @@ namespace Coordinator
                             continue;
                         if (!maskAllowsCell(m_local.transportUnloadTerrainMask, trKi, dTile))
                             continue;
-                        // Check transport terrain on dock dTile only; passenger terrain applies strictly on adjacent uTile.
-                        if (!trCostGrid.onGrid(dTile.x, dTile.y) || !tileEnterable(trCostGrid, dTile))
+                        // ACTION_UNLOAD.js requires both transport and passenger grids to enter dock dTile (e.g. Shoal/Beach).
+                        if (!trCostGrid.onGrid(dTile.x, dTile.y) || !tileEnterable(trCostGrid, dTile) ||
+                            !pGrid.onGrid(dTile.x, dTile.y) || !tileEnterable(pGrid, dTile))
                             continue;
                         const int trSailT = TeamValueDetail::turnSteppedTurns(trOriginFwd[dIdx], trMove) + unloadDelay;
                         if (trSailT >= baseHorizon)

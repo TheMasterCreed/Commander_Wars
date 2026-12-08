@@ -1010,11 +1010,13 @@ namespace Coordinator
             const auto * pCostGrid = capGridId >= 0 ? &self.m_local.grids[static_cast<std::size_t>(capGridId)] : nullptr;
             if (pCostGrid != nullptr && (!pCostGrid->onGrid(goal.x, goal.y) || !UnifiedTeamEvaluator::tileEnterable(*pCostGrid, goal)))
                 return false;
-            // Transports always unload onto an orthogonally adjacent landing tile, never onto their own dock tile.
+            // Transports always unload onto an orthogonally adjacent landing tile from a dock both units can enter.
             for (const EntryDirection dir : ENTRY_DIRECTIONS)
             {
                 const StepVector step = entryStep(dir);
                 const TilePoint drop{goal.x + step.dx, goal.y + step.dy};
+                if (pCostGrid != nullptr && (!pCostGrid->onGrid(drop.x, drop.y) || !UnifiedTeamEvaluator::tileEnterable(*pCostGrid, drop)))
+                    continue;
                 if (trCanDropAt(self, cap, trCostGrid, occOppGen, turnWindow, drop))
                     return true;
             }
@@ -3063,7 +3065,8 @@ namespace Coordinator
             std::vector<std::int32_t> & cargoRevTurnsFallback,
             int & bestArr)
         {
-            if (!trCostGrid.onGrid(dock.x, dock.y) || !UnifiedTeamEvaluator::tileEnterable(trCostGrid, dock))
+            if (!trCostGrid.onGrid(dock.x, dock.y) || !UnifiedTeamEvaluator::tileEnterable(trCostGrid, dock) ||
+                !cargoCostGrid.onGrid(dock.x, dock.y) || !UnifiedTeamEvaluator::tileEnterable(cargoCostGrid, dock))
                 return;
             const int width = self.m_local.width;
             const std::size_t dockCell = static_cast<std::size_t>(dock.y) * static_cast<std::size_t>(width) +
@@ -3983,6 +3986,8 @@ namespace Coordinator
                 if (trGrid < 0 || static_cast<std::size_t>(trGrid) >= self.m_local.grids.size())
                     return false;
                 const auto & trCostGrid = self.m_local.grids[static_cast<std::size_t>(trGrid)];
+                const MobilityCostGrid * cargoCostGrid = (cap.grid >= 0 && static_cast<std::size_t>(cap.grid) < self.m_local.grids.size())
+                    ? &self.m_local.grids[static_cast<std::size_t>(cap.grid)] : nullptr;
                 const auto uIt = self.m_local.transportUnloadTerrainMask.find(cap.ki);
                 const std::vector<std::uint8_t> * unloadMask =
                     (uIt != self.m_local.transportUnloadTerrainMask.end()) ? &uIt->second : nullptr;
@@ -3994,6 +3999,9 @@ namespace Coordinator
                     const StepVector sv = entryStep(dir);
                     const TilePoint dock{hqTile.x + sv.dx, hqTile.y + sv.dy};
                     if (!trCostGrid.onGrid(dock.x, dock.y) || !UnifiedTeamEvaluator::tileEnterable(trCostGrid, dock))
+                        continue;
+                    if (cargoCostGrid != nullptr &&
+                        (!cargoCostGrid->onGrid(dock.x, dock.y) || !UnifiedTeamEvaluator::tileEnterable(*cargoCostGrid, dock)))
                         continue;
                     const std::size_t dCell = static_cast<std::size_t>(dock.y) * static_cast<std::size_t>(w) +
                         static_cast<std::size_t>(dock.x);
@@ -4132,7 +4140,8 @@ namespace Coordinator
                     for (int x = 0; x < width; ++x)
                     {
                         const TilePoint dTile{x, y};
-                        if (!trCostGrid.onGrid(x, y) || !UnifiedTeamEvaluator::tileEnterable(trCostGrid, dTile))
+                        if (!trCostGrid.onGrid(x, y) || !UnifiedTeamEvaluator::tileEnterable(trCostGrid, dTile) ||
+                            !cg.onGrid(x, y) || !UnifiedTeamEvaluator::tileEnterable(cg, dTile))
                             continue;
                         const std::size_t dCell = static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
                             static_cast<std::size_t>(x);
