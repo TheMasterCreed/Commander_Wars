@@ -2171,6 +2171,15 @@ namespace Coordinator
         std::unordered_map<ExactSubsetSupersetBucketKey, std::vector<ExactSubsetPlanKey>, ExactSubsetSupersetBucketKeyHash>
             exactSubsetSupersetBuckets;
         bool isParallelWorker{false};
+        bool surplusSkipUnthreatenedOwnSites{false};
+        bool surplusSkipAllOwnSites{false};
+        std::vector<std::uint8_t> surplusNonOwnSiteMask;
+        struct ReusableEnemyWorkerClone
+        {
+            const UnifiedProductionModel * srcModel{nullptr};
+            std::unique_ptr<UnifiedProductionModel> workerClone;
+        };
+        mutable std::vector<ReusableEnemyWorkerClone> reusableEnemyWorkerClones;
         // Imported distances and shared next-wave rows lack current terrain provenance.
         bool hasFreshCapperTerrain{false};
         const FastCache * masterTomorrowReadCache{nullptr};
@@ -2759,6 +2768,28 @@ namespace Coordinator
                                                      const SiteCaptureSurplusContext & ctx);
         static void mergeWorkerReadCachesIntoMaster(UnifiedProductionModel & master,
                                                     std::span<UnifiedProductionModel> workers);
+        struct SurplusPrecomputeOptions
+        {
+            bool skipUnthreatenedOwnSites{false};
+            bool skipAllOwnSites{false};
+            std::span<const std::uint8_t> nonOwnSiteMask{};
+        };
+
+        static UnifiedProductionModel buildModelWithSurplusOptions(
+            ProductionModelInput input,
+            std::vector<UnifiedProductionModel::PrecomputedForwardGrid> precomputedForward,
+            SurplusPrecomputeOptions opts);
+        static UnifiedProductionModel cloneForNextWaveWithSurplusOptions(
+            const UnifiedProductionModel & src, ProductionModelInput next,
+            SurplusPrecomputeOptions opts);
+        static bool tryLookupCachedExactPlan(
+            const UnifiedProductionModel & m, std::span<const TilePoint> openFriendlySites,
+            MilliFunds spendableFunds, std::int64_t * liveWorkLeft, ProductionPlan & outPlan);
+        static bool tryLookupCachedMarginalOpenSites(
+            const UnifiedProductionModel & m, std::span<const TilePoint> openFriendlySites,
+            MilliFunds spendableFunds, std::span<const std::int32_t> claimedTurnOverride,
+            std::int64_t * liveWorkLeft, bool * budgetExhausted,
+            MilliFunds & outMarginal);
         static bool tryLookupCertifiedLeaveOneOut(
             const UnifiedProductionModel & m, std::span<const TilePoint> fullOpenSites,
             TilePoint excludedTile, MilliFunds spendableFunds, MilliFunds & outVal);

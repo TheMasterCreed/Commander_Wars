@@ -7080,6 +7080,58 @@ namespace Coordinator
             return bestFloor;
         }
 
+        bool tryFindCachedCertifiedLeaveOneOutMarginal(
+            const FastCache & cache, MilliFunds funds, bool projectActiveClaims,
+            std::span<const int> sites, const std::vector<std::int32_t> & claims,
+            MilliFunds & outMarginal)
+        {
+            const ExactSubsetSupersetBucketKey bucketKey{funds, projectActiveClaims, claims};
+            const auto bIt = cache.exactSubsetSupersetBuckets.find(bucketKey);
+            if (bIt == cache.exactSubsetSupersetBuckets.end() || bIt->second.empty())
+                return false;
+            std::vector<int> sortedQuery(sites.begin(), sites.end());
+            std::ranges::sort(sortedQuery);
+            for (const auto & candKey : bIt->second)
+            {
+                const auto it = cache.exactSubsetPlanCache.find(candKey);
+                if (it == cache.exactSubsetPlanCache.end() || !it->second.ready || it->second.plan.budgetExhausted)
+                    continue;
+                if (it->second.sortedOpenSites.size() != sortedQuery.size() + 1 ||
+                    !std::ranges::includes(it->second.sortedOpenSites, sortedQuery))
+                {
+                    continue;
+                }
+                int excluded = -1;
+                for (const int s : it->second.sortedOpenSites)
+                {
+                    if (!std::ranges::binary_search(sortedQuery, s))
+                    {
+                        excluded = s;
+                        break;
+                    }
+                }
+                if (excluded < 0)
+                    continue;
+                for (const auto & lo : it->second.leaveOneOut)
+                {
+                    if (lo.siteIdx == excluded && lo.bestWithout >= lo.maxPrunedUb)
+                    {
+                        outMarginal = std::max<MilliFunds>(0, lo.bestWithout - it->second.plan.saveOnlyValue);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        void deductCachedProdLookupWork(const ProductionModelInput & input, std::int64_t * liveWorkLeft) noexcept
+        {
+            if (liveWorkLeft != nullptr)
+                *liveWorkLeft = std::max<std::int64_t>(0, *liveWorkLeft - 1);
+            else if (input.workLeft != nullptr && !detail::threadLocalInUnifiedPool())
+                *input.workLeft = std::max<std::int64_t>(0, *input.workLeft - 1);
+        }
+
     } // namespace
 
     std::vector<int> UnifiedProductionInternalAccess::collectSortedActiveOpenSites(
@@ -7212,6 +7264,96 @@ namespace Coordinator
             }
             return openSiteIndices;
         }
+
+    bool UnifiedProductionInternalAccess::tryLookupCachedExactPlan(
+        const UnifiedProductionModel & m, std::span<const TilePoint> openFriendlySites,
+        MilliFunds spendableFunds, std::int64_t * liveWorkLeft, ProductionPlan & outPlan)
+    {
+        if (!m.valid() || m.m_fast == nullptr || m.m_input.templates.empty() || m.m_input.horizonTurns <= 1 ||
+            openFriendlySites.empty() || spendableFunds <= 0)
+        {
+            return false;
+        }
+        bool missingBudget = false;
+        const std::int64_t effWorkBudget = resolveCallerProdWorkBudget(m.m_input, liveWorkLeft, 0, missingBudget);
+        if (missingBudget || effWorkBudget <= 0)
+            return false;
+        const std::vector<int> openSiteIndices = collectSortedActiveOpenSites(m, openFriendlySites, spendableFunds);
+        if (openSiteIndices.empty())
+            return false;
+        const std::vector<std::int32_t> baseClaimed = m.buildClaimedTurns({});
+        const ExactSubsetPlanKey key = makeExactPlanKey(spendableFunds, true, openSiteIndices, baseClaimed);
+        std::shared_lock<std::shared_mutex> readLock;
+        if (m.m_marginalCacheMutex)
+            readLock = std::shared_lock<std::shared_mutex>(*m.m_marginalCacheMutex);
+        if (tryFindCachedExactOrSupersetPlan(*m.m_fast, key, openSiteIndices, outPlan) ||
+            (m.m_fast->masterExactPlanReadCache != nullptr &&
+             tryFindCachedExactOrSupersetPlan(*m.m_fast->masterExactPlanReadCache, key, openSiteIndices, outPlan)))
+        {
+            outPlan.workUsed = 1;
+            deductCachedProdLookupWork(m.m_input, liveWorkLeft);
+            return true;
+        }
+        return false;
+    }
+
+    bool UnifiedProductionInternalAccess::tryLookupCachedMarginalOpenSites(
+        const UnifiedProductionModel & m, std::span<const TilePoint> openFriendlySites,
+        MilliFunds spendableFunds, std::span<const std::int32_t> claimedTurnOverride,
+        std::int64_t * liveWorkLeft, bool * budgetExhausted, MilliFunds & outMarginal)
+    {
+        if (!m.valid() || m.m_fast == nullptr || m.m_input.templates.empty() || m.m_input.horizonTurns <= 1 ||
+            openFriendlySites.empty() || spendableFunds <= 0)
+        {
+            return false;
+        }
+        bool missingBudget = false;
+        const std::int64_t effWorkBudget = resolveCallerProdWorkBudget(m.m_input, liveWorkLeft, 0, missingBudget);
+        if (missingBudget)
+        {
+            if (budgetExhausted != nullptr)
+                *budgetExhausted = true;
+            outMarginal = 0;
+            return true;
+        }
+        if (effWorkBudget <= 0)
+            return false;
+        const std::vector<int> openSiteIndices = collectSortedActiveOpenSites(m, openFriendlySites, spendableFunds);
+        if (openSiteIndices.empty())
+            return false;
+        const std::vector<std::int32_t> baseClaimed = m.buildClaimedTurns(claimedTurnOverride);
+        const bool projectClaimsFlag = claimedTurnOverride.empty();
+        const ExactSubsetPlanKey key =
+            makeExactPlanKey(spendableFunds, projectClaimsFlag, openSiteIndices, baseClaimed);
+        std::shared_lock<std::shared_mutex> readLock;
+        if (m.m_marginalCacheMutex)
+            readLock = std::shared_lock<std::shared_mutex>(*m.m_marginalCacheMutex);
+        ProductionPlan hitPlan;
+        if (tryFindCachedExactOrSupersetPlan(*m.m_fast, key, openSiteIndices, hitPlan) ||
+            (m.m_fast->masterExactPlanReadCache != nullptr &&
+             tryFindCachedExactOrSupersetPlan(*m.m_fast->masterExactPlanReadCache, key, openSiteIndices, hitPlan)))
+        {
+            deductCachedProdLookupWork(m.m_input, liveWorkLeft);
+            if (budgetExhausted != nullptr)
+                *budgetExhausted = hitPlan.budgetExhausted;
+            outMarginal = std::max<MilliFunds>(0, hitPlan.totalValue - hitPlan.saveOnlyValue);
+            return true;
+        }
+        if (!m.m_input.disableSearchBounds &&
+            (tryFindCachedCertifiedLeaveOneOutMarginal(
+                 *m.m_fast, spendableFunds, projectClaimsFlag, openSiteIndices, baseClaimed, outMarginal) ||
+             (m.m_fast->masterExactPlanReadCache != nullptr &&
+              tryFindCachedCertifiedLeaveOneOutMarginal(
+                  *m.m_fast->masterExactPlanReadCache, spendableFunds, projectClaimsFlag,
+                  openSiteIndices, baseClaimed, outMarginal))))
+        {
+            deductCachedProdLookupWork(m.m_input, liveWorkLeft);
+            if (budgetExhausted != nullptr)
+                *budgetExhausted = false;
+            return true;
+        }
+        return false;
+    }
 
     bool UnifiedProductionInternalAccess::tryLookupCertifiedLeaveOneOut(
         const UnifiedProductionModel & m, std::span<const TilePoint> fullOpenSites,
@@ -7586,6 +7728,13 @@ namespace Coordinator
             *budgetExhausted = false;
         if (openFriendlySites.empty() || spendableFunds <= 0 || !valid())
             return 0;
+        MilliFunds cachedMarginal = 0;
+        if (Access::tryLookupCachedMarginalOpenSites(
+                *this, openFriendlySites, spendableFunds, claimedTurnOverride,
+                liveWorkLeft, budgetExhausted, cachedMarginal))
+        {
+            return cachedMarginal;
+        }
         const ProductionPlan plan = planBuilds(openFriendlySites, spendableFunds, claimedTurnOverride, liveWorkLeft);
         if (budgetExhausted != nullptr)
             *budgetExhausted = plan.budgetExhausted;

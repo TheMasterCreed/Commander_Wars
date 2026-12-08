@@ -557,6 +557,33 @@ namespace Coordinator
             Player & enemyPlayer, const ProductionModelInput & eInp,
             const ProductionPlan & wavePlan, std::int32_t delayWave, bool enemyHasActivePower);
 
+        UnifiedProductionModel buildOrReuseProductionModel(
+            const std::optional<UnifiedProductionModel> & reusableStatic,
+            const ProductionModelInput & input,
+            std::vector<UnifiedProductionModel::PrecomputedForwardGrid> fwd,
+            const UnifiedProductionInternalAccess::SurplusPrecomputeOptions & opts)
+        {
+            if (reusableStatic.has_value() && reusableStatic->input().grids.size() == input.grids.size())
+            {
+                return UnifiedProductionInternalAccess::cloneForNextWaveWithSurplusOptions(
+                    *reusableStatic, input, opts);
+            }
+            return UnifiedProductionInternalAccess::buildModelWithSurplusOptions(input, std::move(fwd), opts);
+        }
+
+        void installAndPrewarmEnemyModels(
+            UnifiedProductionModel & builtModel,
+            std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> & reusedEnemyModels,
+            bool computeEnemySiteSurpluses, std::int64_t * workLeft)
+        {
+            if (reusedEnemyModels.size() == 1)
+                builtModel.installPrecomputedEnemyModel(std::move(reusedEnemyModels.front().second), workLeft);
+            else if (reusedEnemyModels.size() >= 2)
+                builtModel.installPrecomputedEnemyModels(std::move(reusedEnemyModels), workLeft);
+            if (computeEnemySiteSurpluses)
+                builtModel.prewarmForParallelEval(true, workLeft);
+        }
+
         void rolloutSingleEnemyAndProject(
             LiveBoardFactCache & ctx, SideUnitRoster & ownRoster, Player & enemyPlayer,
             bool computeEnemyBlockDenial, const std::vector<MilliFunds> & ownFutureCombatCap,
@@ -598,7 +625,7 @@ namespace Coordinator
             eInp.enemyRolloutPreprojected = true;
             collectImmobileFerryOccupancy(eInp, ctx.map, ctx.knowledge, enemyPlayer);
             eInp.computeEnemySiteSurpluses = false;
-            eInp.computeOwnSiteSurpluses = reusedEnemyModelOut != nullptr;
+            eInp.computeOwnSiteSurpluses = true;
             eInp.workLeft = ownRoster.input.workLeft;
             eInp.planWorkBudget = ownRoster.input.planWorkBudget;
 
@@ -643,10 +670,11 @@ namespace Coordinator
             computeEnemyPerTurnThreats(ctx, enemyRoster, enemyRoster.hostileLiveUnits);
             std::vector<std::uint8_t> eThreatMask;
             computeImmediateThreatMaskForSide(ctx, eInp, enemyPlayer, enemyRoster.hostileLiveUnits, enemyRoster.ownLiveUnits, enemyRoster.ownLiveUnitKis, eThreatMask);
+            std::optional<UnifiedProductionModel> reusableEnemyStatic;
             runThreatAndTerritoryPassForSide(
                 ctx, enemyRoster, eThreatMask, eOwnProdSiteCnt, ownProdSiteCnt,
                 eInp.futureCombatCapByTurn, ownFutureCombatCap,
-                liveSiloSwingEnemy, liveSiloSwingOwn, eOrder, eTrades);
+                liveSiloSwingEnemy, liveSiloSwingOwn, eOrder, eTrades, &reusableEnemyStatic);
             plS3Prep += timer.lapMs();
 
             std::int64_t * const sideWork = ownRoster.input.workLeft;
@@ -720,10 +748,17 @@ namespace Coordinator
             }
 
             const std::int64_t workBeforePre = hasSideWork ? std::max<std::int64_t>(0, *sideWork) : 0;
-            auto eFwd0 = ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false);
+            const bool canReuseEnemyStatic = reusableEnemyStatic.has_value() &&
+                reusableEnemyStatic->input().grids.size() == eInp.grids.size();
+            auto eFwd0 = canReuseEnemyStatic
+                ? std::vector<UnifiedProductionModel::PrecomputedForwardGrid>{}
+                : ctx.collectPrecomputedForward(enemyRoster.canonToLocal, false);
+            const UnifiedProductionInternalAccess::SurplusPrecomputeOptions enemySurplusOpts{
+                .skipUnthreatenedOwnSites = !computeEnemyBlockDenial};
             std::shared_ptr<UnifiedProductionModel> eModel0Ptr;
             runOffMainThreadWithUiPump([&]() {
-                eModel0Ptr = std::make_shared<UnifiedProductionModel>(eInp, std::move(eFwd0));
+                eModel0Ptr = std::make_shared<UnifiedProductionModel>(
+                    buildOrReuseProductionModel(reusableEnemyStatic, eInp, std::move(eFwd0), enemySurplusOpts));
                 eModel0Ptr->clearStoredWorkPointer();
             });
             UnifiedProductionModel & eModel0 = *eModel0Ptr;
@@ -1243,6 +1278,33 @@ namespace Coordinator
 
         SideUnitRoster ownRoster{.viewer = player, .input = input};
         collectSitesForSide(ctx, ownRoster);
+        if (input.sites.empty() && input.templates.empty() && ctx.unfiredSiloTiles.empty())
+        {
+            if (!computeEnemyBlockDenial)
+            {
+                plS1 += timer.lapMs();
+                UnifiedProductionModel emptyModel(std::move(input), {});
+                emptyModel.clearStoredWorkPointer();
+                writeProfileTiming(profilePath, plS1, plS2, plS3Prep, plS3Em0, plS3Em1, plS3Blk, plS45, plS6, plS7, plS8, plPre);
+                return emptyModel;
+            }
+            collectOwnUnitsForSide(ctx, ownRoster);
+            input.nextTurnRepairBill = std::min(input.currentFunds + input.nextTurnIncome, ownRoster.repairWave1);
+            input.wave2RepairBill = std::min(input.nextTurnIncome, ownRoster.repairWave2);
+            plS1 += timer.lapMs();
+            collectHostileUnitsForSide(ctx, ownRoster, rememberedStealthEnemies);
+            plS2 += timer.lapMs();
+            const std::size_t hSz = static_cast<std::size_t>(std::max<std::int32_t>(1, input.horizonTurns));
+            input.futureCombatCapByTurn.assign(hSz, std::max<MilliFunds>(0, input.totalFriendlyCombatCapital));
+            input.enemyFutureCombatCapByTurn.assign(hSz, std::max<MilliFunds>(0, input.totalEnemyCombatCapital));
+            collectVictoryAndPropertiesForSide(ctx, ownRoster, input.futureCombatCapByTurn, input.enemyFutureCombatCapByTurn);
+            plS7 += timer.lapMs();
+            UnifiedProductionModel builtModel(std::move(input), {});
+            builtModel.clearStoredWorkPointer();
+            plPre += timer.lapMs();
+            writeProfileTiming(profilePath, plS1, plS2, plS3Prep, plS3Em0, plS3Em1, plS3Blk, plS45, plS6, plS7, plS8, plPre);
+            return builtModel;
+        }
         collectOwnUnitsForSide(ctx, ownRoster);
         input.nextTurnRepairBill = std::min(input.currentFunds + input.nextTurnIncome, ownRoster.repairWave1);
         input.wave2RepairBill = std::min(input.nextTurnIncome, ownRoster.repairWave2);
@@ -1277,7 +1339,7 @@ namespace Coordinator
         std::size_t totalEnemyProdSiteCnt = 0;
         std::map<std::pair<int, int>, MilliFunds> enemyBlockDenialByTile;
         std::vector<std::pair<std::int32_t, std::shared_ptr<UnifiedProductionModel>>> reusedEnemyModels;
-        const bool canReuseEnemyModels = !enemyOwnerIds.empty() && input.computeEnemySiteSurpluses;
+        const bool canReuseEnemyModels = computeEnemyBlockDenial && !enemyOwnerIds.empty() && input.computeEnemySiteSurpluses;
         // Partition half of *workLeft deterministically across enemies so own prewarm/plan0 are never starved.
         const std::int64_t enemyPool = std::max<std::int64_t>(0, *workLeft) / 2;
         const std::size_t enemyCount = enemyOwnerIds.size();
@@ -1343,26 +1405,30 @@ namespace Coordinator
         std::vector<std::uint8_t> enemyThreatMask;
         computeImmediateThreatMaskForSide(
             ctx, input, player, ownRoster.hostileLiveUnits, ownRoster.ownLiveUnits, ownRoster.ownLiveUnitKis, enemyThreatMask);
+        std::optional<UnifiedProductionModel> reusableOwnStatic;
         runThreatAndTerritoryPassForSide(
             ctx, ownRoster, enemyThreatMask, ownProdSiteCnt, totalEnemyProdSiteCnt,
             ownFutureCombatCap, totalEnemyFutureCombatCap, liveSiloSwingOwn, liveSiloSwingEnemy,
-            friendlyOrder, friendlyPositiveTrades);
+            friendlyOrder, friendlyPositiveTrades, &reusableOwnStatic);
         plS8 += timer.lapMs();
 
-        auto ownFwd = ctx.collectPrecomputedForward(ownRoster.canonToLocal, true);
+        const bool canReuseOwnStatic = reusableOwnStatic.has_value() &&
+            reusableOwnStatic->input().grids.size() == input.grids.size();
+        auto ownFwd = canReuseOwnStatic
+            ? std::vector<UnifiedProductionModel::PrecomputedForwardGrid>{}
+            : ctx.collectPrecomputedForward(ownRoster.canonToLocal, true);
+        const UnifiedProductionInternalAccess::SurplusPrecomputeOptions ownSurplusOpts{
+            .skipUnthreatenedOwnSites = !computeEnemyBlockDenial};
         const qint32 ownUnitLimit = ctx.pRules != nullptr ? ctx.pRules->getUnitLimit() : 0;
         const bool wantOwnPlan0 = computeEnemyBlockDenial && !ownRoster.ownSiteTiles.empty() &&
             (ownUnitLimit <= 0 || ctx.ownerUnitCount(player) < ownUnitLimit);
         std::optional<UnifiedProductionModel> builtModelOpt;
         ProductionPlan ownPlan0;
         runOffMainThreadWithUiPump([&]() {
-            builtModelOpt.emplace(input, std::move(ownFwd));
-            if (reusedEnemyModels.size() == 1)
-                builtModelOpt->installPrecomputedEnemyModel(std::move(reusedEnemyModels.front().second), workLeft);
-            else if (reusedEnemyModels.size() >= 2)
-                builtModelOpt->installPrecomputedEnemyModels(std::move(reusedEnemyModels), workLeft);
-            if (input.computeEnemySiteSurpluses)
-                builtModelOpt->prewarmForParallelEval(true, workLeft);
+            builtModelOpt.emplace(buildOrReuseProductionModel(
+                reusableOwnStatic, input, std::move(ownFwd), ownSurplusOpts));
+            if (computeEnemyBlockDenial)
+                installAndPrewarmEnemyModels(*builtModelOpt, reusedEnemyModels, input.computeEnemySiteSurpluses, workLeft);
             builtModelOpt->clearStoredWorkPointer();
             if (wantOwnPlan0)
                 ownPlan0 = builtModelOpt->planBuilds(ownRoster.ownSiteTiles, builtModelOpt->currentFunds(), {}, workLeft);

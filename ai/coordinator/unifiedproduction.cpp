@@ -682,98 +682,111 @@ namespace Coordinator
         return projected;
     }
 
-    UnifiedProductionModel UnifiedProductionModel::cloneForNextWave(ProductionModelInput next) const
+    UnifiedProductionModel UnifiedProductionInternalAccess::cloneForNextWaveWithSurplusOptions(
+        const UnifiedProductionModel & src, ProductionModelInput next, SurplusPrecomputeOptions opts)
     {
         std::unique_lock<std::shared_mutex> cacheLock;
-        if (m_marginalCacheMutex)
-            cacheLock = std::unique_lock<std::shared_mutex>(*m_marginalCacheMutex);
-        if (!valid() || !m_fast || next.horizonTurns > m_input.horizonTurns ||
-            next.enemies.size() != m_fast->enemyCount ||
-            next.properties.size() != m_input.properties.size() ||
-            next.sites.size() != m_fast->siteCount ||
-            next.templates.size() != m_fast->tmplCount)
+        if (src.m_marginalCacheMutex)
+            cacheLock = std::unique_lock<std::shared_mutex>(*src.m_marginalCacheMutex);
+        if (!src.valid() || !src.m_fast || next.horizonTurns > src.m_input.horizonTurns ||
+            next.grids.size() != src.m_input.grids.size() ||
+            next.enemies.size() != src.m_fast->enemyCount ||
+            next.properties.size() != src.m_input.properties.size() ||
+            next.sites.size() != src.m_fast->siteCount ||
+            next.templates.size() != src.m_fast->tmplCount)
         {
-            return UnifiedProductionModel(std::move(next));
+            cacheLock.unlock();
+            return buildModelWithSurplusOptions(std::move(next), {}, opts);
         }
         UnifiedProductionModel out;
         out.m_input = std::move(next);
         if (!out.valid())
             return out;
-        out.m_combatMoveTurns = m_combatMoveTurns;
-        out.m_enemyForwardCost = m_enemyForwardCost;
-        out.m_totalFrontDirectSlots = m_totalFrontDirectSlots;
-        out.m_navalFrontDirectSlots = m_navalFrontDirectSlots;
-        out.m_liveGroundEnemyCount = m_liveGroundEnemyCount;
-        out.m_liveNavalEnemyCount = m_liveNavalEnemyCount;
+        out.m_combatMoveTurns = src.m_combatMoveTurns;
+        out.m_enemyForwardCost = src.m_enemyForwardCost;
+        out.m_totalFrontDirectSlots = src.m_totalFrontDirectSlots;
+        out.m_navalFrontDirectSlots = src.m_navalFrontDirectSlots;
+        out.m_liveGroundEnemyCount = src.m_liveGroundEnemyCount;
+        out.m_liveNavalEnemyCount = src.m_liveNavalEnemyCount;
 
         auto fast = std::make_shared<FastCache>();
+        fast->surplusSkipUnthreatenedOwnSites = opts.skipUnthreatenedOwnSites;
+        fast->surplusSkipAllOwnSites = opts.skipAllOwnSites;
+        if (!opts.nonOwnSiteMask.empty())
+            fast->surplusNonOwnSiteMask.assign(opts.nonOwnSiteMask.begin(), opts.nonOwnSiteMask.end());
         fast->sitePrices = FastCache::buildSitePriceIndex(out.m_input);
-        fast->sc = m_fast->sc;
-        fast->siteCount = m_fast->siteCount;
-        fast->tmplCount = m_fast->tmplCount;
-        fast->enemyCount = m_fast->enemyCount;
-        fast->ownSiteCount = m_fast->ownSiteCount;
-        fast->hasOwnNavalSite = m_fast->hasOwnNavalSite;
-        fast->hasAnyStealthTemplate = m_fast->hasAnyStealthTemplate;
-        fast->anyTransportTemplate = m_fast->anyTransportTemplate;
-        fast->anyCombatTransportTemplate = m_fast->anyCombatTransportTemplate;
-        fast->anyOwnCapperFactory = m_fast->anyOwnCapperFactory;
-        fast->bestOwnCapperRate = m_fast->bestOwnCapperRate;
-        fast->tmplCarriesCombat = m_fast->tmplCarriesCombat;
-        fast->maxOwnBuildableCost = m_fast->maxOwnBuildableCost;
-        fast->liveDirectEnemyCap = m_fast->liveDirectEnemyCap;
-        fast->minGroundScreenCost = m_fast->minGroundScreenCost;
-        fast->minGroundIndirectCost = m_fast->minGroundIndirectCost;
-        fast->liveNavalDirectEnemyCap = m_fast->liveNavalDirectEnemyCap;
-        fast->minNavalScreenCost = m_fast->minNavalScreenCost;
-        fast->minNavalIndirectCost = m_fast->minNavalIndirectCost;
-        fast->groundDirectEnemyCount = m_fast->groundDirectEnemyCount;
-        fast->groundSimulEnemyDirectCap = m_fast->groundSimulEnemyDirectCap;
-        fast->navalDirectEnemyCount = m_fast->navalDirectEnemyCount;
-        fast->navalSimulEnemyDirectCap = m_fast->navalSimulEnemyDirectCap;
-        fast->enemyDefendsProp = m_fast->enemyDefendsProp;
-        fast->enemyContestingNeutralPropEnemies = m_fast->enemyContestingNeutralPropEnemies;
-        fast->neutralContestEnemyList = m_fast->neutralContestEnemyList;
-        fast->neutralContestEnemyMask = m_fast->neutralContestEnemyMask;
-        fast->activeCapperProps = m_fast->activeCapperProps;
-        fast->indirectZoneMinMoveByProp = m_fast->indirectZoneMinMoveByProp;
+        fast->sc = src.m_fast->sc;
+        fast->siteCount = src.m_fast->siteCount;
+        fast->tmplCount = src.m_fast->tmplCount;
+        fast->enemyCount = src.m_fast->enemyCount;
+        fast->ownSiteCount = src.m_fast->ownSiteCount;
+        fast->hasOwnNavalSite = src.m_fast->hasOwnNavalSite;
+        fast->hasAnyStealthTemplate = src.m_fast->hasAnyStealthTemplate;
+        fast->anyTransportTemplate = src.m_fast->anyTransportTemplate;
+        fast->anyCombatTransportTemplate = src.m_fast->anyCombatTransportTemplate;
+        fast->anyOwnCapperFactory = src.m_fast->anyOwnCapperFactory;
+        fast->bestOwnCapperRate = src.m_fast->bestOwnCapperRate;
+        fast->tmplCarriesCombat = src.m_fast->tmplCarriesCombat;
+        fast->maxOwnBuildableCost = src.m_fast->maxOwnBuildableCost;
+        fast->liveDirectEnemyCap = src.m_fast->liveDirectEnemyCap;
+        fast->minGroundScreenCost = src.m_fast->minGroundScreenCost;
+        fast->minGroundIndirectCost = src.m_fast->minGroundIndirectCost;
+        fast->liveNavalDirectEnemyCap = src.m_fast->liveNavalDirectEnemyCap;
+        fast->minNavalScreenCost = src.m_fast->minNavalScreenCost;
+        fast->minNavalIndirectCost = src.m_fast->minNavalIndirectCost;
+        fast->groundDirectEnemyCount = src.m_fast->groundDirectEnemyCount;
+        fast->groundSimulEnemyDirectCap = src.m_fast->groundSimulEnemyDirectCap;
+        fast->navalDirectEnemyCount = src.m_fast->navalDirectEnemyCount;
+        fast->navalSimulEnemyDirectCap = src.m_fast->navalSimulEnemyDirectCap;
+        fast->enemyDefendsProp = src.m_fast->enemyDefendsProp;
+        fast->enemyContestingNeutralPropEnemies = src.m_fast->enemyContestingNeutralPropEnemies;
+        fast->neutralContestEnemyList = src.m_fast->neutralContestEnemyList;
+        fast->neutralContestEnemyMask = src.m_fast->neutralContestEnemyMask;
+        fast->activeCapperProps = src.m_fast->activeCapperProps;
+        fast->indirectZoneMinMoveByProp = src.m_fast->indirectZoneMinMoveByProp;
         fast->futureMemoClaimProps = FastCache::buildFutureMemoClaimProps(
             fast->activeCapperProps, out.m_input.properties, fast->indirectZoneMinMoveByProp);
-        fast->siteMinDirectVehicleCost = m_fast->siteMinDirectVehicleCost;
-        fast->siteMinBuildableCost = m_fast->siteMinBuildableCost;
-        fast->siteMaxBuildableCost = m_fast->siteMaxBuildableCost;
-        fast->siteHasE0PadEvent = m_fast->siteHasE0PadEvent;
-        fast->siteE0Strikers = m_fast->siteE0Strikers;
-        fast->siteE0Cappers = m_fast->siteE0Cappers;
-        fast->siteE1Cappers = m_fast->siteE1Cappers;
-        fast->siteBuildsOnlyAir = m_fast->siteBuildsOnlyAir;
-        fast->siteMinArrival = m_fast->siteMinArrival;
-        fast->sortedDirectEnemyCaps = m_fast->sortedDirectEnemyCaps;
-        fast->sortedNavalDirectEnemyCaps = m_fast->sortedNavalDirectEnemyCaps;
-        fast->groundEnemyStrikersByTmpl = m_fast->groundEnemyStrikersByTmpl;
-        fast->liveGroundMobileEnemies = m_fast->liveGroundMobileEnemies;
-        fast->liveGroundMobileMask = m_fast->liveGroundMobileMask;
-        fast->enemyCorridorWidthByEnemy = m_fast->enemyCorridorWidthByEnemy;
-        fast->baseIndirectZoneTargets = m_fast->baseIndirectZoneTargets;
-        fast->baseTransportBySiteTmpl = m_fast->baseTransportBySiteTmpl;
-        fast->liveCapperWalkFloor = m_fast->liveCapperWalkFloor;
-        fast->ownSiteCapperWalkFloorBase = m_fast->ownSiteCapperWalkFloorBase;
-        fast->tileToProp = m_fast->tileToProp;
-        fast->tileToNonOwnSite = m_fast->tileToNonOwnSite;
-        fast->tileToOwnSite = m_fast->tileToOwnSite;
+        fast->siteMinDirectVehicleCost = src.m_fast->siteMinDirectVehicleCost;
+        fast->siteMinBuildableCost = src.m_fast->siteMinBuildableCost;
+        fast->siteMaxBuildableCost = src.m_fast->siteMaxBuildableCost;
+        fast->siteHasE0PadEvent = src.m_fast->siteHasE0PadEvent;
+        fast->siteE0Strikers = src.m_fast->siteE0Strikers;
+        fast->siteE0Cappers = src.m_fast->siteE0Cappers;
+        fast->siteE1Cappers = src.m_fast->siteE1Cappers;
+        fast->siteBuildsOnlyAir = src.m_fast->siteBuildsOnlyAir;
+        fast->siteMinArrival = src.m_fast->siteMinArrival;
+        fast->sortedDirectEnemyCaps = src.m_fast->sortedDirectEnemyCaps;
+        fast->sortedNavalDirectEnemyCaps = src.m_fast->sortedNavalDirectEnemyCaps;
+        fast->groundEnemyStrikersByTmpl = src.m_fast->groundEnemyStrikersByTmpl;
+        fast->liveGroundMobileEnemies = src.m_fast->liveGroundMobileEnemies;
+        fast->liveGroundMobileMask = src.m_fast->liveGroundMobileMask;
+        fast->enemyCorridorWidthByEnemy = src.m_fast->enemyCorridorWidthByEnemy;
+        fast->baseIndirectZoneTargets = src.m_fast->baseIndirectZoneTargets;
+        fast->baseTransportBySiteTmpl = src.m_fast->baseTransportBySiteTmpl;
+        fast->liveCapperWalkFloor = src.m_fast->liveCapperWalkFloor;
+        fast->ownSiteCapperWalkFloorBase = src.m_fast->ownSiteCapperWalkFloorBase;
+        fast->tileToProp = src.m_fast->tileToProp;
+        fast->tileToNonOwnSite = src.m_fast->tileToNonOwnSite;
+        fast->tileToOwnSite = src.m_fast->tileToOwnSite;
         out.m_fast = std::move(fast);
-        out.m_marginalCacheMutex = m_marginalCacheMutex;
+        out.m_marginalCacheMutex = std::make_shared<std::shared_mutex>();
         if (!out.m_input.computeOwnSiteSurpluses && out.m_fast->mutableDynSnap)
         {
-            const auto & srcSnap = m_fast->snap();
+            const auto & srcSnap = src.m_fast->snap();
             auto & dstDyn = out.m_fast->editSnap();
             dstDyn.siteCaptureSurplusByIdx = srcSnap.siteCaptureSurplusByIdx;
             dstDyn.siteCaptureOneTimeSurplusByIdx = srcSnap.siteCaptureOneTimeSurplusByIdx;
             dstDyn.ownSiteLossSurplusByIdx = srcSnap.ownSiteLossSurplusByIdx;
             dstDyn.ownSiteLossOneTimeSurplusByIdx = srcSnap.ownSiteLossOneTimeSurplusByIdx;
         }
+        cacheLock.unlock();
         out.recomputeDynamicTables();
         return out;
+    }
+
+    UnifiedProductionModel UnifiedProductionModel::cloneForNextWave(ProductionModelInput next) const
+    {
+        return UnifiedProductionInternalAccess::cloneForNextWaveWithSurplusOptions(*this, std::move(next), {});
     }
 
     UnifiedProductionModel UnifiedProductionModel::cloneForParallelWorker(bool bindMasterReadCaches) const
@@ -1595,6 +1608,57 @@ namespace Coordinator
             }
             return snap.enemySurplusSnap;
         }
+        UnifiedProductionModel & acquireReusableEnemyWorkerClone(
+            const UnifiedProductionInternalAccess::FastCache & workerFast,
+            const UnifiedProductionModel & srcModel)
+        {
+            for (auto & entry : workerFast.reusableEnemyWorkerClones)
+            {
+                if (entry.srcModel == &srcModel && entry.workerClone != nullptr)
+                {
+                    UnifiedProductionInternalAccess::resetWorkerSearchCaches(*entry.workerClone);
+                    return *entry.workerClone;
+                }
+            }
+            auto cloned = std::make_unique<UnifiedProductionModel>(srcModel.cloneForParallelWorker(true));
+            UnifiedProductionModel & ref = *cloned;
+            workerFast.reusableEnemyWorkerClones.push_back({&srcModel, std::move(cloned)});
+            return ref;
+        }
+
+        ProductionPlan evalEnemyPlanViaWorker(
+            const UnifiedProductionInternalAccess::FastCache & hostFast,
+            const UnifiedProductionModel & mdl, std::span<const TilePoint> sites,
+            MilliFunds funds, std::int64_t * liveWorkLeft)
+        {
+            if (hostFast.isParallelWorker)
+            {
+                ProductionPlan cached;
+                if (UnifiedProductionInternalAccess::tryLookupCachedExactPlan(mdl, sites, funds, liveWorkLeft, cached))
+                    return cached;
+                return acquireReusableEnemyWorkerClone(hostFast, mdl).planBuilds(sites, funds, {}, liveWorkLeft);
+            }
+            return mdl.planBuilds(sites, funds, {}, liveWorkLeft);
+        }
+
+        MilliFunds evalEnemyMarginalViaWorker(
+            const UnifiedProductionInternalAccess::FastCache & hostFast,
+            const UnifiedProductionModel & mdl, std::span<const TilePoint> sites,
+            MilliFunds funds, std::int64_t * liveWorkLeft, bool * exh)
+        {
+            if (hostFast.isParallelWorker)
+            {
+                MilliFunds cached = 0;
+                if (UnifiedProductionInternalAccess::tryLookupCachedMarginalOpenSites(
+                        mdl, sites, funds, {}, liveWorkLeft, exh, cached))
+                {
+                    return cached;
+                }
+                return acquireReusableEnemyWorkerClone(hostFast, mdl).marginalOpenSitesValue(
+                    sites, funds, {}, liveWorkLeft, exh);
+            }
+            return mdl.marginalOpenSitesValue(sites, funds, {}, liveWorkLeft, exh);
+        }
     } // namespace
 
     void UnifiedProductionModel::prewarmForParallelEval(bool includeMirroredEnemy,
@@ -1657,12 +1721,6 @@ namespace Coordinator
             });
         if (hasEnemyBuildable && m_fast)
         {
-            const auto evalEnemyPlan = [&](const UnifiedProductionModel & mdl, std::span<const TilePoint> sites,
-                                           MilliFunds funds) {
-                if (m_fast->isParallelWorker)
-                    return mdl.cloneForParallelWorker(true).planBuilds(sites, funds, {}, liveWorkLeft);
-                return mdl.planBuilds(sites, funds, {}, liveWorkLeft);
-            };
             const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft);
             if (tbl && tbl->enemyModelsByOwner.size() >= 2)
             {
@@ -1685,7 +1743,7 @@ namespace Coordinator
                         if (oid == *commonOwner && mdl && mdl->valid())
                         {
                             const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : mdl->currentFunds();
-                            return evalEnemyPlan(*mdl, openEnemySites, effFunds);
+                            return evalEnemyPlanViaWorker(*m_fast, *mdl, openEnemySites, effFunds, liveWorkLeft);
                         }
                     }
                 }
@@ -1693,7 +1751,7 @@ namespace Coordinator
             if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
             {
                 const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
-                return evalEnemyPlan(*tbl->mirroredModel, openEnemySites, effFunds);
+                return evalEnemyPlanViaWorker(*m_fast, *tbl->mirroredModel, openEnemySites, effFunds, liveWorkLeft);
             }
         }
         return empty;
@@ -1713,12 +1771,6 @@ namespace Coordinator
             });
         if (hasEnemyBuildable && m_fast)
         {
-            const auto evalEnemyMarginal = [&](const UnifiedProductionModel & mdl, std::span<const TilePoint> sites,
-                                               MilliFunds funds, bool * exh) {
-                if (m_fast->isParallelWorker)
-                    return mdl.cloneForParallelWorker(true).marginalOpenSitesValue(sites, funds, {}, liveWorkLeft, exh);
-                return mdl.marginalOpenSitesValue(sites, funds, {}, liveWorkLeft, exh);
-            };
             const auto tbl = ensureEnemySurplusTable(m_input, m_fast->snap(), liveWorkLeft);
             if (tbl && tbl->enemyModelsByOwner.size() >= 2)
             {
@@ -1742,7 +1794,8 @@ namespace Coordinator
                     if (ownerSites.empty())
                         continue;
                     bool ownerExh = false;
-                    checkedAdd(sum, evalEnemyMarginal(*mdl, ownerSites, mdl->currentFunds(), &ownerExh));
+                    checkedAdd(sum, evalEnemyMarginalViaWorker(
+                        *m_fast, *mdl, ownerSites, mdl->currentFunds(), liveWorkLeft, &ownerExh));
                     if (ownerExh && budgetExhausted != nullptr)
                         *budgetExhausted = true;
                 }
@@ -1760,7 +1813,8 @@ namespace Coordinator
             if (tbl && tbl->mirroredModel && tbl->mirroredModel->valid())
             {
                 const MilliFunds effFunds = spendableFunds >= 0 ? spendableFunds : tbl->mirroredModel->currentFunds();
-                return evalEnemyMarginal(*tbl->mirroredModel, openEnemySites, effFunds, budgetExhausted);
+                return evalEnemyMarginalViaWorker(
+                    *m_fast, *tbl->mirroredModel, openEnemySites, effFunds, liveWorkLeft, budgetExhausted);
             }
         }
         MilliFunds sum = 0;

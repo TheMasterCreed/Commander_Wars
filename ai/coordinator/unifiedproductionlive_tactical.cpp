@@ -1,4 +1,5 @@
 #include "ai/coordinator/unifiedproductionlive_internal.h"
+#include "ai/coordinator/unifiedproduction_internal.h"
 #include "ai/coordinator/unifiedspecialactions.h"
 #include "game/building.h"
 #include "game/gamemap.h"
@@ -2417,56 +2418,49 @@ namespace Coordinator::ProdLiveInternal
         bool allowSiteSurplusModel,
         bool forEnemy,
         MilliFunds selfIncome,
-        MilliFunds oppIncome)
+        MilliFunds oppIncome,
+        std::optional<UnifiedProductionModel> * reusableStaticModelOut)
     {
         const MilliFunds selfFallbackFlow = selfIncome >= 0 ? selfIncome : modelInp.nextTurnIncome;
         const MilliFunds oppFallbackFlow = oppIncome >= 0 ? oppIncome : modelInp.nextTurnIncome;
+        std::vector<std::uint8_t> reachableNonOwnSiteMask(modelInp.sites.size(), 0);
         bool hasCapturableSite = false;
-        std::vector<std::uint8_t> reachableCapturableSiteMask;
-        if (allowSiteSurplusModel && !cappers.empty())
+        if (allowSiteSurplusModel && !cappers.empty() && horizon > 1)
         {
-            reachableCapturableSiteMask.assign(modelInp.sites.size(), 0);
             for (std::size_t si = 0; si < modelInp.sites.size(); ++si)
             {
                 const auto & s = modelInp.sites[si];
                 if (s.owner == OwnerSign::Ours || s.buildableTemplateIndices.empty())
-                {
                     continue;
-                }
-                const ProductionCapturableProperty * matchedProp = nullptr;
+                const ProductionCapturableProperty * siteProp = nullptr;
                 for (const auto & cp : props)
                 {
-                    if (!cp.blocked && cp.claimedTurn >= horizon && cp.tile == s.tile &&
-                        cp.owner != OwnerSign::Ours)
+                    if (!cp.blocked && cp.claimedTurn >= horizon && cp.owner != OwnerSign::Ours && cp.tile == s.tile)
                     {
-                        matchedProp = &cp;
+                        siteProp = &cp;
                         break;
                     }
                 }
-                if (matchedProp == nullptr)
+                if (siteProp == nullptr)
                     continue;
-                const std::size_t cell = ctx.maskIdxOf(matchedProp->tile);
-                const bool contested = threatMask != nullptr && cell < threatMask->size() && (*threatMask)[cell] != 0;
-                const std::int32_t clearTurns = (matchedProp->owner == OwnerSign::Enemy || contested) ? 1 : 0;
-                // Direct reachability lower-bounds chained capture arrival by shortest-path triangle inequality.
                 for (auto & c : cappers)
                 {
                     if (c.canonGridId < 0 || c.curTurn >= horizon - 1)
                         continue;
                     if (c.fwd == nullptr)
                         c.fwd = &ctx.getLiveFwd(c.canonGridId, c.curTile);
-                    if (ctx.lookupGridCost(*c.fwd, matchedProp->tile) == std::numeric_limits<std::int32_t>::max())
+                    if (ctx.lookupGridCost(*c.fwd, siteProp->tile) == std::numeric_limits<std::int32_t>::max())
                         continue;
-                    const std::int32_t moveTurns = matchedProp->tile == c.curTile
-                        ? 1
-                        : ctx.liveMoveTurnsBetween(c.canonGridId, c.curTile, c.move, matchedProp->tile, c.fwd);
+                    const std::int32_t moveTurns =
+                        ctx.liveMoveTurnsBetween(c.canonGridId, c.curTile, c.move, siteProp->tile, c.fwd);
                     if (moveTurns >= UNIFIED_PROD_UNREACHABLE_TURNS)
                         continue;
-                    const std::int32_t arrivalTurn = c.curTurn + std::max<std::int32_t>(1, moveTurns) - 1 + clearTurns;
-                    const std::int32_t ownTurn = matchedProp->singleTurnStepActivate ? arrivalTurn : (arrivalTurn + c.capTurns);
-                    if (ownTurn < horizon - 1)
+                    const std::int32_t minArrival = c.curTurn + std::max<std::int32_t>(1, moveTurns) - 1;
+                    const std::int32_t minOwnTurn =
+                        siteProp->singleTurnStepActivate ? minArrival : (minArrival + c.capTurns);
+                    if (minOwnTurn < horizon - 1)
                     {
-                        reachableCapturableSiteMask[si] = 1;
+                        reachableNonOwnSiteMask[si] = 1;
                         hasCapturableSite = true;
                         break;
                     }
@@ -2481,11 +2475,16 @@ namespace Coordinator::ProdLiveInternal
             probeInp.computeEnemySiteSurpluses = false;
             probeInp.enemyRolloutPreprojected = true;
             probeInp.computeOwnSiteSurpluses = true;
-            probeInp.siteSurplusMask = std::move(reachableCapturableSiteMask);
-            siteSurplusModel.emplace(
-                std::move(probeInp),
-                canonToLocal.empty() ? std::vector<UnifiedProductionModel::PrecomputedForwardGrid>{}
-                                     : ctx.collectPrecomputedForward(canonToLocal, false));
+            auto probeFwd = canonToLocal.empty()
+                ? std::vector<UnifiedProductionModel::PrecomputedForwardGrid>{}
+                : ctx.collectPrecomputedForward(canonToLocal, false);
+            siteSurplusModel.emplace(UnifiedProductionInternalAccess::buildModelWithSurplusOptions(
+                std::move(probeInp), std::move(probeFwd),
+                UnifiedProductionInternalAccess::SurplusPrecomputeOptions{
+                    .skipUnthreatenedOwnSites = false,
+                    .skipAllOwnSites = true,
+                    .nonOwnSiteMask = reachableNonOwnSiteMask}));
+            siteSurplusModel->clearStoredWorkPointer();
         }
 
         std::vector<std::uint8_t> localClaimed(cappers.size(), 0);
@@ -2577,6 +2576,8 @@ namespace Coordinator::ProdLiveInternal
                 localBusy[static_cast<std::size_t>(bestCap)] = 1;
             localClaimed[static_cast<std::size_t>(bestCap)] = 1;
         }
+        if (reusableStaticModelOut != nullptr && siteSurplusModel.has_value())
+            *reusableStaticModelOut = std::move(siteSurplusModel);
         if (claimedAnyOut != nullptr)
             *claimedAnyOut = std::move(localClaimed);
         return static_cast<std::int32_t>(std::count(localBusy.begin(), localBusy.end(), std::uint8_t{1}));
@@ -2590,7 +2591,8 @@ namespace Coordinator::ProdLiveInternal
         const std::vector<MilliFunds> & totalEnemyFutureCombatCap,
         MilliFunds liveSiloSwingOwn, MilliFunds liveSiloSwingEnemy,
         std::span<const LiveFriendlyPlan> friendlyOrder,
-        std::span<const std::vector<PositiveEnemyTrade>> friendlyPositiveTrades)
+        std::span<const std::vector<PositiveEnemyTrade>> friendlyPositiveTrades,
+        std::optional<UnifiedProductionModel> * reusableStaticModelOut)
     {
         auto & inp = roster.input;
         const std::int32_t horizon = inp.horizonTurns;
@@ -3340,7 +3342,7 @@ namespace Coordinator::ProdLiveInternal
         const std::int32_t busyOwnCappers = claimLiveCappersSimultaneously(
             ctx, horizon, inp, ownLiveCappers, inp.properties, nullptr,
             &propEnemyStrikeTurn, &propEnemyCapperTurn, &ownClaimedOnFoot, roster.canonToLocal,
-            true, false, inp.nextTurnIncome, totalHostileIncome);
+            true, false, inp.nextTurnIncome, totalHostileIncome, reusableStaticModelOut);
 
         // Conserved 1:1 sequential enemy capper claims so mirrored production never treats 2 cappers as claiming 30 cities.
         {

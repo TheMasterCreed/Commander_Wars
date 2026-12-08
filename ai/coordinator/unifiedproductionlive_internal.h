@@ -416,7 +416,8 @@ namespace Coordinator::ProdLiveInternal
         bool allowSiteSurplusModel = true,
         bool forEnemy = false,
         MilliFunds selfIncome = -1,
-        MilliFunds oppIncome = -1);
+        MilliFunds oppIncome = -1,
+        std::optional<UnifiedProductionModel> * reusableStaticModelOut = nullptr);
 
     void runThreatAndTerritoryPassForSide(
         LiveBoardFactCache & ctx, SideUnitRoster & roster,
@@ -426,7 +427,8 @@ namespace Coordinator::ProdLiveInternal
         const std::vector<MilliFunds> & totalEnemyFutureCombatCap,
         MilliFunds liveSiloSwingOwn, MilliFunds liveSiloSwingEnemy,
         std::span<const LiveFriendlyPlan> friendlyOrder,
-        std::span<const std::vector<PositiveEnemyTrade>> friendlyPositiveTrades);
+        std::span<const std::vector<PositiveEnemyTrade>> friendlyPositiveTrades,
+        std::optional<UnifiedProductionModel> * reusableStaticModelOut = nullptr);
 
     std::vector<ProjectedProductionSpawn> buildProjectedSpawnsForOrders(
         LiveBoardFactCache & ctx, Player & ownerPlayer,
