@@ -39,13 +39,6 @@ namespace Coordinator
             const std::vector<std::int32_t> * turnField{nullptr};
         };
 
-        struct FastSafeEndThreat
-        {
-            const void * def{nullptr};
-            double baseDmg{0.0};
-            const std::vector<std::int32_t> * meleeField{nullptr};
-        };
-
         struct ShooterCoverBase
         {
             std::size_t idx{0};
@@ -70,7 +63,6 @@ namespace Coordinator
         std::vector<CoverContributor> bestSqContributors;
         std::vector<CoverContributor> allContributors;
         std::vector<TilePoint> ringSquares;
-        std::vector<FastSafeEndThreat> threatDefs;
         std::vector<std::vector<WingmanArcInfo>> wingmenByDef;
         std::vector<std::uint8_t> wingmenReady;
         std::vector<TerrainDefenseRule> defTileRule;
@@ -1176,64 +1168,6 @@ namespace Coordinator
             return minTurns;
         }
 
-        static std::int32_t computeSafeEndAt(
-            const UnifiedTeamEvaluator & self,
-            std::span<const FwdUnitEntry> defenders,
-            int horizon,
-            const FwdUnitEntry & u,
-            TilePoint firePos,
-            std::vector<std::pair<std::int32_t, double>> & threats)
-        {
-            threats.clear();
-            const TerrainDefenseRule uDef = self.m_local.defense ? self.m_local.defense(u.ki, firePos) : TerrainDefenseRule{};
-            for (const auto & d : defenders)
-            {
-                if (!d.hasWeapons || d.hp <= 0.0)
-                    continue;
-                const double oBase = self.maxWeaponBaseDamage(d.ki, u.ki, d.minR);
-                if (oBase <= 0.0)
-                    continue;
-                const double oHit = engineShotDamage(terrainReducedDamage(uDef, oBase, d.hp, ceilHpSteps(u.hp)));
-                if (oHit <= 0.0)
-                    continue;
-                std::int32_t cT = horizon;
-                if (d.canMoveAndFire && self.unitThreatensInOneTurn(d.ki, d.pos, firePos, d.move, d.minR, d.maxR))
-                {
-                    cT = 1;
-                }
-                else
-                {
-                    const int mt = self.unitAttackRingTurnSteppedTurns(d.ki, d.pos, firePos, d.move, d.minR, d.maxR);
-                    if (mt >= UNIFIED_UNREACHABLE_COST)
-                        continue;
-                    if (d.canMoveAndFire)
-                        cT = std::max<std::int32_t>(1, mt);
-                    else if (mt == 0)
-                        cT = 1;
-                    else if (d.move > 0)
-                        cT = 1 + std::max<std::int32_t>(1, mt);
-                }
-                if (cT < horizon)
-                    threats.emplace_back(cT, oHit);
-            }
-            std::int32_t safeEnd = horizon;
-            double simRem = u.hp;
-            for (std::int32_t t = 1; t < horizon; ++t)
-            {
-                for (const auto & [cT, hitVal] : threats)
-                {
-                    if (cT <= t)
-                        simRem = engineHpAfterReply(simRem, hitVal);
-                }
-                if (simRem <= NO_WALL_HP_REDUCTION_THRESHOLD)
-                {
-                    safeEnd = t;
-                    break;
-                }
-            }
-            return safeEnd;
-        }
-
         static void collectReachableIndirectRingSquares(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & s,
@@ -1316,129 +1250,6 @@ namespace Coordinator
             if (!self.m_fast->coverScratch)
                 self.m_fast->coverScratch = std::make_shared<UnifiedTeamEvaluator::CoverEvalScratch>();
             return *self.m_fast->coverScratch;
-        }
-
-        static std::int32_t bestMovingIndirectSafeEnd(
-            const UnifiedTeamEvaluator & self,
-            std::span<const FwdUnitEntry> defenders,
-            int horizon,
-            const FwdUnitEntry & s,
-            const FwdUnitEntry & d,
-            std::int32_t firstTurn,
-            std::uint32_t defOccGen,
-            const std::vector<std::uint32_t> & defOccGrid,
-            std::vector<std::pair<std::int32_t, double>> & threats,
-            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
-        {
-            const int maxMoveTurns = std::max<int>(1, firstTurn - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
-            auto & ringSquares = coverScratch.ringSquares;
-            collectReachableIndirectRingSquares(self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares);
-            if (ringSquares.empty())
-                return 0;
-
-            auto & threatDefs = coverScratch.threatDefs;
-            threatDefs.clear();
-            for (const auto & def : defenders)
-            {
-                if (!def.hasWeapons || def.hp <= 0.0)
-                    continue;
-                const double oBase = self.maxWeaponBaseDamage(def.ki, s.ki, def.minR);
-                if (oBase <= 0.0)
-                    continue;
-                const std::vector<std::int32_t> * mField = nullptr;
-                if (def.canMoveAndFire && def.minR == 1 && def.maxR == 1 && def.move > 0)
-                {
-                    const int dEffGrid = self.effectiveGridId(def.grid);
-                    if (dEffGrid >= 0)
-                        mField = self.forwardTurnSteppedField(dEffGrid, def.pos, def.move);
-                }
-                threatDefs.push_back(UnifiedTeamEvaluator::CoverEvalScratch::FastSafeEndThreat{&def, oBase, mField});
-            }
-            if (threatDefs.empty())
-                return horizon;
-
-            const int w = self.m_local.width;
-            const int h = self.m_local.height;
-            const int sSteps = ceilHpSteps(s.hp);
-            std::int32_t bestSafeEnd = 0;
-            for (const TilePoint sq : ringSquares)
-            {
-                threats.clear();
-                const TerrainDefenseRule uDef = fastDefenseAt(self, s.ki, sq);
-                for (const auto & td : threatDefs)
-                {
-                    const auto & def = *static_cast<const FwdUnitEntry *>(td.def);
-                    const double oHit = engineShotDamage(terrainReducedDamage(uDef, td.baseDmg, def.hp, sSteps));
-                    if (oHit <= 0.0)
-                        continue;
-                    std::int32_t cT = horizon;
-                    if (td.meleeField != nullptr)
-                    {
-                        if (manhattanDistance(def.pos, sq) <= 1)
-                        {
-                            cT = 1;
-                        }
-                        else
-                        {
-                            std::int32_t bestSt = UNIFIED_UNREACHABLE_COST;
-                            for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                            {
-                                const StepVector sv = entryStep(dir);
-                                const int ax = sq.x + sv.dx;
-                                const int ay = sq.y + sv.dy;
-                                if (ax < 0 || ax >= w || ay < 0 || ay >= h)
-                                    continue;
-                                const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
-                                    static_cast<std::size_t>(ax);
-                                if (aCell < td.meleeField->size() && (*td.meleeField)[aCell] < bestSt)
-                                    bestSt = (*td.meleeField)[aCell];
-                            }
-                            if (bestSt < UNIFIED_UNREACHABLE_COST)
-                                cT = std::max<std::int32_t>(1, TeamValueDetail::turnSteppedTurns(bestSt, def.move));
-                        }
-                    }
-                    else if (def.canMoveAndFire && self.unitThreatensInOneTurn(def.ki, def.pos, sq, def.move, def.minR, def.maxR))
-                    {
-                        cT = 1;
-                    }
-                    else
-                    {
-                        const int mt = self.unitAttackRingTurnSteppedTurns(def.ki, def.pos, sq, def.move, def.minR, def.maxR);
-                        if (mt >= UNIFIED_UNREACHABLE_COST)
-                            continue;
-                        if (def.canMoveAndFire)
-                            cT = std::max<std::int32_t>(1, mt);
-                        else if (mt == 0)
-                            cT = 1;
-                        else if (def.move > 0)
-                            cT = 1 + std::max<std::int32_t>(1, mt);
-                    }
-                    if (cT < horizon)
-                        threats.emplace_back(cT, oHit);
-                }
-                std::int32_t sqSafeEnd = horizon;
-                double simRem = s.hp;
-                for (std::int32_t t = 1; t < horizon; ++t)
-                {
-                    for (const auto & [cT, hitVal] : threats)
-                    {
-                        if (cT <= t)
-                            simRem = engineHpAfterReply(simRem, hitVal);
-                    }
-                    if (simRem <= NO_WALL_HP_REDUCTION_THRESHOLD)
-                    {
-                        sqSafeEnd = t;
-                        break;
-                    }
-                }
-                if (sqSafeEnd > bestSafeEnd)
-                {
-                    bestSafeEnd = sqSafeEnd;
-                    if (bestSafeEnd >= horizon)
-                        return horizon;
-                }
-            }
-            return bestSafeEnd;
         }
 
         struct WingmanMatchResult
@@ -3582,9 +3393,16 @@ namespace Coordinator
             std::size_t & totalLeftOut,
             std::vector<std::size_t> & extraOwnerOut)
         {
+            (void)self;
+            (void)defenders;
+            (void)defOccGen;
+            (void)defOccGrid;
+            (void)indirectArcs;
+            (void)coverScratch;
             const std::size_t sCount = shooters.size();
             flowArcsOut.clear();
-            flowArcsOut.reserve(candidates.size() * 2);
+            flowArcsOut.reserve(candidates.size());
+            // Keep symmetric 1 forward shot per shooter for directs and indirects (no corner-retreat extraCap farming).
             for (const auto & c : candidates)
             {
                 const MilliFunds profit = (c.targetCap * (horizon - c.firstTurn)) / horizon;
@@ -3593,57 +3411,6 @@ namespace Coordinator
             }
             totalLeftOut = sCount;
             extraOwnerOut.clear();
-            if (indirectArcs.empty())
-                return;
-            std::vector<std::int32_t> indMinTurn(sCount, horizon);
-            for (const auto & ia : indirectArcs)
-                indMinTurn[ia.shooterIdx] = std::min(indMinTurn[ia.shooterIdx], ia.firstTurn);
-            std::vector<std::pair<std::int32_t, double>> localThreats;
-            auto & threatsScratch = self.m_fast ? self.m_fast->safeEndThreatsScratch : localThreats;
-            std::vector<std::int32_t> indArcSafeEnd(indirectArcs.size(), 0);
-            for (std::size_t si = 0; si < sCount; ++si)
-            {
-                const std::int32_t firstT = indMinTurn[si];
-                if (firstT >= horizon - 1)
-                    continue;
-                const auto & s = shooters[si];
-                const int maxShots = std::max(0, s.maxAmmo - s.f1ShotsUsed);
-                if (maxShots <= 1)
-                    continue;
-                const std::int32_t safeEndPos = computeSafeEndAt(self, defenders, horizon, s, s.pos, threatsScratch);
-                std::int32_t safeEnd = 0;
-                for (std::size_t iai = 0; iai < indirectArcs.size(); ++iai)
-                {
-                    const auto & ia = indirectArcs[iai];
-                    if (ia.shooterIdx != si)
-                        continue;
-                    const int md = manhattanDistance(s.pos, defenders[ia.targetIdx].pos);
-                    const bool isStationaryArc = !s.mustVacateProp && md >= s.minR && md <= s.maxR;
-                    const std::int32_t arcSafeEnd = isStationaryArc
-                        ? safeEndPos
-                        : bestMovingIndirectSafeEnd(
-                              self, defenders, horizon, s, defenders[ia.targetIdx], ia.firstTurn,
-                              defOccGen, defOccGrid, threatsScratch, coverScratch);
-                    indArcSafeEnd[iai] = arcSafeEnd;
-                    safeEnd = std::max(safeEnd, arcSafeEnd);
-                }
-                const int extraCap = std::min<int>(maxShots - 1, safeEnd - firstT - 1);
-                for (int step = 1; step <= extraCap; ++step)
-                {
-                    const std::int32_t t = firstT + step;
-                    const std::size_t vLeft = totalLeftOut++;
-                    extraOwnerOut.push_back(si);
-                    for (std::size_t iai = 0; iai < indirectArcs.size(); ++iai)
-                    {
-                        const auto & ia = indirectArcs[iai];
-                        if (ia.shooterIdx != si || ia.firstTurn > t || t >= indArcSafeEnd[iai])
-                            continue;
-                        const MilliFunds profT = (ia.targetCap * (horizon - t)) / horizon;
-                        if (profT > 0)
-                            flowArcsOut.push_back({vLeft, ia.targetIdx, ia.cap, profT, false, 0});
-                    }
-                }
-            }
         }
 
         static void dinicReset(CoverDinicScratch & d, int nodeCount)
