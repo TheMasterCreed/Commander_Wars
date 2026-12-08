@@ -67,13 +67,19 @@ namespace Coordinator
 
     std::int32_t deliveredTurnAfterReply(const CaptureWalkInput & input, double hpAfterReply)
     {
+        const double clampedAfter = std::max(hpAfterReply, 0.0);
+        const double firstTurnLoss = std::max(0.0, std::max(input.hp, 0.0) - clampedAfter);
         bool replied = false;
         return CaptureDangerDetail::walkPoints(input, [&](double & hp, CaptureReply &)
         {
             if (!replied)
             {
-                hp = std::max(hpAfterReply, 0.0);
+                hp = clampedAfter;
                 replied = true;
+            }
+            else if (firstTurnLoss > 0.0)
+            {
+                hp = std::max(0.0, hp - firstTurnLoss);
             }
         }).deliveredTurn;
     }

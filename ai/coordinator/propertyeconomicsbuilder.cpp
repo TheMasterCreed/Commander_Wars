@@ -131,12 +131,23 @@ namespace Coordinator
         Player* pObserver = knowledge.observerId() >= 0 && knowledge.observerId() < map.getPlayerCount()
             ? map.getPlayer(knowledge.observerId())
             : nullptr;
-        QSet<QString> observerBuildSet;
-        if (pObserver != nullptr)
+        QSet<QString> neutralBuildSet;
+        for (qint32 pi = 0; pi < map.getPlayerCount(); ++pi)
+        {
+            Player* pPlayer = map.getPlayer(pi);
+            if (pPlayer != nullptr && !pPlayer->getIsDefeated())
+            {
+                for (const QString & unitId : pPlayer->getBuildList())
+                {
+                    neutralBuildSet.insert(unitId);
+                }
+            }
+        }
+        if (neutralBuildSet.isEmpty() && pObserver != nullptr)
         {
             for (const QString & unitId : pObserver->getBuildList())
             {
-                observerBuildSet.insert(unitId);
+                neutralBuildSet.insert(unitId);
             }
         }
         for (std::size_t i = 0; i < buildings.size(); ++i)
@@ -182,7 +193,7 @@ namespace Coordinator
                     if (cachedProd == neutralProdListCache.constEnd())
                     {
                         cachedProd = neutralProdListCache.insert(
-                            known.buildingId, neutralProductionList(observerBuildSet, *pBuilding));
+                            known.buildingId, neutralProductionList(neutralBuildSet, *pBuilding));
                     }
                     facts.productionList = cachedProd.value();
                 }
@@ -211,7 +222,7 @@ namespace Coordinator
             addCaptureProgress(facts, knowledge);
             properties.push_back(std::move(facts));
         }
-        // On zero-production pre-deployed maps without property/score victory rules, unspendable cash cannot deploy units.
+        // On zero-production pre-deployed maps without property/score victory rules, unspendable cash has zero capital value.
         const bool anyProductionOnMap = std::ranges::any_of(properties, [](const PropertyFacts & prop) {
             return prop.canProduce;
         });

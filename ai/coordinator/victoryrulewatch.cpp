@@ -98,12 +98,54 @@ namespace Coordinator
                 spentEnemyActions[static_cast<std::size_t>(eval.enemyWaiting)] = 1;
         }
 
+        bool friendlySurvivesReply(const MasterAssignmentProblem & problem, const ReplyPassEvaluation & eval, int ki)
+        {
+            for (const auto & actor : eval.actors)
+            {
+                if (actor.actorSlot >= 0 && static_cast<std::size_t>(actor.actorSlot) < problem.actors().size() &&
+                    problem.actors()[static_cast<std::size_t>(actor.actorSlot)].knowledgeUnitIndex == ki)
+                {
+                    return actor.stepsAfterReply > 0;
+                }
+            }
+            if (const auto itReal = eval.realAfterReply.find(ki); itReal != eval.realAfterReply.end())
+                return itReal->second > 0.0;
+            for (const auto & shot : eval.shots)
+            {
+                if (shot.targetKnowledge == ki && shot.hpStepsAfter <= 0)
+                    return false;
+            }
+            return true;
+        }
+
+        bool tryMatchHqThreat(std::size_t hqIdx, const std::vector<std::vector<int>> & adj,
+                              std::vector<int> & matchThreat,
+                              std::vector<std::uint8_t> & seenHq)
+        {
+            if (seenHq[hqIdx] != 0)
+                return false;
+            seenHq[hqIdx] = 1;
+            for (const int threatKi : adj[hqIdx])
+            {
+                if (threatKi < 0 || static_cast<std::size_t>(threatKi) >= matchThreat.size())
+                    continue;
+                const int prevHq = matchThreat[static_cast<std::size_t>(threatKi)];
+                if (prevHq < 0 || tryMatchHqThreat(static_cast<std::size_t>(prevHq), adj, matchThreat, seenHq))
+                {
+                    matchThreat[static_cast<std::size_t>(threatKi)] = static_cast<int>(hqIdx);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         OpeningHeadquartersCapture openingHeadquartersCapture(const HeadquartersWatch & watch,
                                                               const MasterAssignmentProblem & problem,
                                                               const PropertyStockField & field,
                                                               const ReplyPassEvaluation & plan)
         {
             OpeningHeadquartersCapture result;
+            std::vector<TilePoint> capturedWinningHqs;
             for (const auto & actor : plan.actors)
             {
                 const auto & c = problem.actors()[actor.actorSlot].candidates[actor.candidateIndex];
@@ -113,13 +155,29 @@ namespace Coordinator
                     field.actionCompletesCapture({actor.stockRow, c.destination, true}))
                 {
                     result.gained = true;
-                    if (c.destination == watch.away ||
-                        std::find(watch.winningEnemyHqs.begin(), watch.winningEnemyHqs.end(), c.destination) !=
-                            watch.winningEnemyHqs.end())
+                    if (c.destination == watch.away)
                     {
                         result.won = true;
                     }
+                    else if (std::find(watch.winningEnemyHqs.begin(), watch.winningEnemyHqs.end(), c.destination) !=
+                             watch.winningEnemyHqs.end())
+                    {
+                        if (watch.hasFirstHqRule || watch.winningEnemyHqs.size() <= 1)
+                        {
+                            result.won = true;
+                        }
+                        else if (std::find(capturedWinningHqs.begin(), capturedWinningHqs.end(), c.destination) ==
+                                 capturedWinningHqs.end())
+                        {
+                            capturedWinningHqs.push_back(c.destination);
+                        }
+                    }
                 }
+            }
+            if (!result.won && !watch.hasFirstHqRule && !watch.winningEnemyHqs.empty() &&
+                capturedWinningHqs.size() >= watch.winningEnemyHqs.size())
+            {
+                result.won = true;
             }
             return result;
         }
@@ -165,6 +223,117 @@ namespace Coordinator
                     beforeCache.push_back(terrain.units[static_cast<std::size_t>(k)].tile);
                 }
             }
+        }
+
+        bool loadedTransportThreatensHqInOneTurn(
+            const CombatTerrain & terrain, const BattlefieldKnowledge & knowledge,
+            const PropertyStockField & field, const CombatPawn & trPawn, int trKi,
+            TilePoint hqTile, bool gainedHQ, const std::vector<TilePoint> & hqBlockers,
+            std::int64_t * workLeftOverride, bool & budgetExhausted)
+        {
+            if (trPawn.grid < 0 || static_cast<std::size_t>(trPawn.grid) >= terrain.grids.size())
+                return false;
+            std::vector<int> capCargos;
+            int maxCargoMove = 0;
+            bool anyCargoZeroCost = false;
+            for (const int cKi : trPawn.loadedCargoKis)
+            {
+                if (cKi < 0 || static_cast<std::size_t>(cKi) >= knowledge.units().size() ||
+                    static_cast<std::size_t>(cKi) >= terrain.units.size())
+                    continue;
+                const auto & cu = knowledge.units()[static_cast<std::size_t>(cKi)];
+                const auto & cp = terrain.units[static_cast<std::size_t>(cKi)];
+                if (!cu.canCapture || cu.hpRounded <= 0 || cp.grid < 0 ||
+                    static_cast<std::size_t>(cp.grid) >= terrain.grids.size())
+                    continue;
+                if (openingHqFinish(cu.hpRounded, cu.captureRate, 0, field.capturePointsToCapture(),
+                                    gainedHQ, {}, false) != OpeningHqFinish::Unverified)
+                    continue;
+                capCargos.push_back(cKi);
+                maxCargoMove = std::max(maxCargoMove, std::max(0, cp.movement));
+                if (terrain.grids[static_cast<std::size_t>(cp.grid)].hasZeroCost())
+                    anyCargoZeroCost = true;
+            }
+            if (capCargos.empty())
+                return false;
+            const auto & trGrid = terrain.grids[static_cast<std::size_t>(trPawn.grid)];
+            const auto maskIt = terrain.transportUnloadTerrainMask.find(trKi);
+            const auto * unloadMask = (maskIt != terrain.transportUnloadTerrainMask.end())
+                ? &maskIt->second : nullptr;
+            const bool unbounded = trGrid.hasZeroCost() || anyCargoZeroCost;
+            const int dockSpan = maxCargoMove + 1;
+            const int trMove = std::max(0, trPawn.movement);
+            std::vector<TilePoint> candDocks;
+            for (int y = 0; y < terrain.height; ++y)
+            {
+                for (int x = 0; x < terrain.width; ++x)
+                {
+                    const TilePoint dTile{x, y};
+                    if (!unbounded &&
+                        (std::abs(dTile.x - hqTile.x) + std::abs(dTile.y - hqTile.y) > dockSpan ||
+                         std::abs(dTile.x - trPawn.tile.x) + std::abs(dTile.y - trPawn.tile.y) > trMove))
+                        continue;
+                    if (!trGrid.onGrid(x, y) || !trGrid.tileEnterable(x, y))
+                        continue;
+                    const std::size_t dCell = static_cast<std::size_t>(y) * static_cast<std::size_t>(terrain.width) +
+                        static_cast<std::size_t>(x);
+                    if (unloadMask != nullptr && (dCell >= unloadMask->size() || (*unloadMask)[dCell] == 0))
+                        continue;
+                    if (dTile != trPawn.tile && std::ranges::find(hqBlockers, dTile) != hqBlockers.end())
+                        continue;
+                    candDocks.push_back(dTile);
+                }
+            }
+            if (candDocks.empty())
+                return false;
+            if (!payHqWork(terrain, workLeftOverride, 2LL * terrain.width * terrain.height))
+            {
+                budgetExhausted = true;
+                return false;
+            }
+            ActivationField trReach;
+            trReach.build(trPawn.ignoresCollision ? trGrid : trGrid.withBlockedTiles(hqBlockers),
+                          trPawn.tile, trPawn.movement, 1, candDocks);
+            ActivationField cargoReach;
+            const std::vector<TilePoint> hqGoal{hqTile};
+            for (const TilePoint dTile : candDocks)
+            {
+                const int trAct = trReach.activations(dTile.x, dTile.y);
+                if (trAct < 0 || trAct > 1)
+                    continue;
+                for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                {
+                    const StepVector sv = entryStep(dir);
+                    const TilePoint uTile{dTile.x + sv.dx, dTile.y + sv.dy};
+                    if (uTile.x < 0 || uTile.x >= terrain.width || uTile.y < 0 || uTile.y >= terrain.height)
+                        continue;
+                    if (uTile != hqTile && std::ranges::find(hqBlockers, uTile) != hqBlockers.end())
+                        continue;
+                    for (const int cKi : capCargos)
+                    {
+                        const auto & cp = terrain.units[static_cast<std::size_t>(cKi)];
+                        const auto & cGrid = terrain.grids[static_cast<std::size_t>(cp.grid)];
+                        if (!cGrid.onGrid(uTile.x, uTile.y) || !cGrid.tileEnterable(uTile.x, uTile.y))
+                            continue;
+                        if (uTile == hqTile)
+                            return true;
+                        if (!cGrid.hasZeroCost() &&
+                            std::abs(uTile.x - hqTile.x) + std::abs(uTile.y - hqTile.y) > std::max(0, cp.movement))
+                            continue;
+                        if (!payHqWork(terrain, workLeftOverride, 2LL * terrain.width * terrain.height))
+                        {
+                            budgetExhausted = true;
+                            return false;
+                        }
+                        cargoReach.build(cp.ignoresCollision ? cGrid : cGrid.withBlockedTiles(hqBlockers),
+                                         uTile, cp.movement, 1, hqGoal);
+                        const int cAct = cargoReach.activations(hqTile.x, hqTile.y);
+                        if (cAct >= 0 && cAct <= 1)
+                            return true;
+                    }
+                }
+            }
+            return false;
         }
     }
 
@@ -436,25 +605,45 @@ namespace Coordinator
         if (undefeatedEnemyPlayers == 1 && soleEnemyPlayerId >= 0)
         {
             const auto itSole = enemyHqsByOwner.find(soleEnemyPlayerId);
-            if (itSole != enemyHqsByOwner.end() && (hasFirstHqRule || itSole->second.size() == 1))
+            if (itSole != enemyHqsByOwner.end() && !itSole->second.empty())
                 watch.winningEnemyHqs = itSole->second;
         }
         if (watch.winningEnemyHqs.size() == 1)
             watch.away = watch.winningEnemyHqs.front();
-        if (own.empty() || (!hasFirstHqRule && own.size() != 1))
+        if (own.empty())
             return watch;
         watch.ownHqs = own;
         watch.home = own.front();
         for (int i = 0; i < static_cast<int>(terrain.units.size()); ++i)
         {
             const auto & pawn = terrain.units[static_cast<std::size_t>(i)];
-            if (!pawn.present || !pawn.enemy || !knowledge.units()[static_cast<std::size_t>(i)].canCapture || pawn.grid < 0)
+            if (!pawn.present || !pawn.enemy || pawn.grid < 0)
+                continue;
+            const bool isDirectCapper = static_cast<std::size_t>(i) < knowledge.units().size() &&
+                knowledge.units()[static_cast<std::size_t>(i)].canCapture;
+            int maxCargoMove = 0;
+            bool isLoadedCapperTransport = false;
+            if (!isDirectCapper && pawn.transportCapacity && !pawn.loadedCargoKis.empty())
+            {
+                for (const int cKi : pawn.loadedCargoKis)
+                {
+                    if (cKi >= 0 && static_cast<std::size_t>(cKi) < terrain.units.size() &&
+                        static_cast<std::size_t>(cKi) < knowledge.units().size() &&
+                        knowledge.units()[static_cast<std::size_t>(cKi)].canCapture)
+                    {
+                        isLoadedCapperTransport = true;
+                        maxCargoMove = std::max(maxCargoMove, std::max(0, terrain.units[static_cast<std::size_t>(cKi)].movement));
+                    }
+                }
+            }
+            if (!isDirectCapper && !isLoadedCapperTransport)
                 continue;
             const auto & grid = terrain.grids[static_cast<std::size_t>(pawn.grid)];
+            const int approachSpan = isDirectCapper ? (2 * pawn.movement) : (pawn.movement + maxCargoMove + 1);
             bool nearAnyOwnHq = false;
             for (const TilePoint hqTile : watch.ownHqs)
             {
-                if (pawn.tile == hqTile)
+                if (isDirectCapper && pawn.tile == hqTile)
                 {
                     if (hqTile == watch.home)
                         watch.standing = i;
@@ -472,7 +661,7 @@ namespace Coordinator
                     nearAnyOwnHq = true;
                 }
                 else if (grid.hasZeroCost() ||
-                         std::abs(pawn.tile.x - hqTile.x) + std::abs(pawn.tile.y - hqTile.y) <= 2 * pawn.movement)
+                         std::abs(pawn.tile.x - hqTile.x) + std::abs(pawn.tile.y - hqTile.y) <= approachSpan)
                 {
                     nearAnyOwnHq = true;
                 }
@@ -511,13 +700,17 @@ namespace Coordinator
             std::vector<TilePoint> & beforeCache =
                 reachMemo != nullptr ? reachMemo->beforeCacheBuf : ownedBeforeCache;
             ActivationField localReach;
-            for (const TilePoint hqTile : ownHqTargets)
+            const bool anyHqLossFatal = watch.hasFirstHqRule || ownHqTargets.size() <= 1;
+            std::vector<std::vector<int>> hqThreats(ownHqTargets.size());
+            for (std::size_t hqIdx = 0; hqIdx < ownHqTargets.size(); ++hqIdx)
             {
+                const TilePoint hqTile = ownHqTargets[hqIdx];
                 guard = NO_UNIT;
                 for (int i = 0; i < static_cast<int>(eval.combatLocations.size()); ++i)
                 {
                     const auto tileAt = eval.combatLocations[static_cast<std::size_t>(i)];
-                    if (tileAt != INVALID_TILE && !terrain.units[static_cast<std::size_t>(i)].enemy && tileAt == hqTile)
+                    if (tileAt != INVALID_TILE && !terrain.units[static_cast<std::size_t>(i)].enemy &&
+                        tileAt == hqTile && friendlySurvivesReply(problem, eval, i))
                     {
                         guard = i;
                         break;
@@ -538,25 +731,42 @@ namespace Coordinator
                     const int hp = it == eval.enemyAfterOwn.end() ? unit.hpRounded : it->second;
                     if (hp <= 0)
                         continue;
-                    const bool standing = pawn.tile == hqTile;
-                    const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false, unit.hpRounded);
-                    if (standing &&
-                        openingHqFinish(hp, rate, unit.capturePoints, field.capturePointsToCapture(),
-                                        gainedHQ, hqStandingTerrain, false) == OpeningHqFinish::Unverified)
+                    if (unit.canCapture)
                     {
-                        return CombatRank{TerminalClass::ForcedLoss, 0, 0, 0};
-                    }
-                    if (!standing && guard == NO_UNIT &&
-                        openingHqFinish(hp, rate, 0, field.capturePointsToCapture(), gainedHQ, {}, false) ==
-                            OpeningHqFinish::Unverified)
-                    {
-                        if (!beforeCacheBuilt)
+                        const bool standing = pawn.tile == hqTile;
+                        const int rate = replyCaptureRate(unit.captureRate, unit.hpRounded - hp, false, unit.hpRounded);
+                        if (standing &&
+                            openingHqFinish(hp, rate, unit.capturePoints, field.capturePointsToCapture(),
+                                            gainedHQ, hqStandingTerrain, false) == OpeningHqFinish::Unverified)
                         {
-                            beforeCacheBuilt = true;
-                            buildBeforeBlockers(terrain, problem, eval, reachMemo, beforeCache);
+                            if (anyHqLossFatal)
+                                return CombatRank{TerminalClass::ForcedLoss, 0, 0, 0};
+                            hqThreats[hqIdx].push_back(i);
+                            continue;
                         }
-                        if (std::ranges::find(beforeCache, hqTile) == beforeCache.end())
+                        if (!standing && guard == NO_UNIT &&
+                            openingHqFinish(hp, rate, 0, field.capturePointsToCapture(), gainedHQ, {}, false) ==
+                                OpeningHqFinish::Unverified)
                         {
+                            if (!beforeCacheBuilt)
+                            {
+                                beforeCacheBuilt = true;
+                                buildBeforeBlockers(terrain, problem, eval, reachMemo, beforeCache);
+                            }
+                            // Exclude an E0-killed guard at hqTile from blockers so friendlySurvivesReply takes effect.
+                            const bool hqWasBlocked = std::ranges::find(beforeCache, hqTile) != beforeCache.end();
+                            std::vector<TilePoint> hqBlockersStorage;
+                            const std::vector<TilePoint> * pBlockers = &beforeCache;
+                            if (hqWasBlocked)
+                            {
+                                hqBlockersStorage.reserve(beforeCache.size());
+                                for (const TilePoint bt : beforeCache)
+                                {
+                                    if (bt != hqTile)
+                                        hqBlockersStorage.push_back(bt);
+                                }
+                                pBlockers = &hqBlockersStorage;
+                            }
                             if (!payHqWork(terrain, workLeftOverride, 2LL * terrain.width * terrain.height))
                                 return {};
                             const auto & grid = terrain.grids[static_cast<std::size_t>(pawn.grid)];
@@ -564,19 +774,71 @@ namespace Coordinator
                             if (reachMemo != nullptr && hqTile == watch.home)
                             {
                                 beforeArrival = reachMemo->arrivalWithBlockers(
-                                    pawn.grid, grid, pawn.tile, pawn.movement, 1, pawn.ignoresCollision, beforeCache);
+                                    pawn.grid, grid, pawn.tile, pawn.movement, 1, pawn.ignoresCollision, *pBlockers);
                             }
                             else
                             {
-                                localReach.build(pawn.ignoresCollision ? grid : grid.withBlockedTiles(beforeCache),
+                                localReach.build(pawn.ignoresCollision ? grid : grid.withBlockedTiles(*pBlockers),
                                                  pawn.tile, pawn.movement, 1, localHqTargets);
                                 beforeArrival = localReach.activations(hqTile.x, hqTile.y);
                             }
                             if (beforeArrival == 1)
+                            {
+                                if (anyHqLossFatal)
+                                    return CombatRank{TerminalClass::ForcedLoss, 0, 0, 0};
+                                hqThreats[hqIdx].push_back(i);
+                            }
+                        }
+                    }
+                    else if (pawn.transportCapacity && !pawn.loadedCargoKis.empty() &&
+                             terrain.transporterRefresh && guard == NO_UNIT && pawn.grid >= 0)
+                    {
+                        if (!beforeCacheBuilt)
+                        {
+                            beforeCacheBuilt = true;
+                            buildBeforeBlockers(terrain, problem, eval, reachMemo, beforeCache);
+                        }
+                        const bool hqWasBlocked = std::ranges::find(beforeCache, hqTile) != beforeCache.end();
+                        std::vector<TilePoint> hqBlockersStorage;
+                        const std::vector<TilePoint> * pBlockers = &beforeCache;
+                        if (hqWasBlocked)
+                        {
+                            hqBlockersStorage.reserve(beforeCache.size());
+                            for (const TilePoint bt : beforeCache)
+                            {
+                                if (bt != hqTile)
+                                    hqBlockersStorage.push_back(bt);
+                            }
+                            pBlockers = &hqBlockersStorage;
+                        }
+                        bool budgetExhausted = false;
+                        const bool canDropNow = loadedTransportThreatensHqInOneTurn(
+                            terrain, knowledge, field, pawn, i, hqTile, gainedHQ, *pBlockers,
+                            workLeftOverride, budgetExhausted);
+                        if (budgetExhausted)
+                            return {};
+                        if (canDropNow)
+                        {
+                            if (anyHqLossFatal)
                                 return CombatRank{TerminalClass::ForcedLoss, 0, 0, 0};
+                            hqThreats[hqIdx].push_back(i);
                         }
                     }
                 }
+            }
+            if (!anyHqLossFatal && !ownHqTargets.empty())
+            {
+                std::vector<int> matchThreat(terrain.units.size(), -1);
+                std::size_t matchedHqs = 0;
+                std::vector<std::uint8_t> seenHq(ownHqTargets.size(), 0);
+                for (std::size_t hqIdx = 0; hqIdx < ownHqTargets.size(); ++hqIdx)
+                {
+                    std::fill(seenHq.begin(), seenHq.end(), std::uint8_t{0});
+                    if (tryMatchHqThreat(hqIdx, hqThreats, matchThreat, seenHq))
+                        ++matchedHqs;
+                }
+                if (matchedHqs >= ownHqTargets.size())
+                    return CombatRank{TerminalClass::ForcedLoss, 0, 0, 0};
             }
         }
 
@@ -762,12 +1024,17 @@ namespace Coordinator
                         }
                     }
                 }
+                std::vector<TilePoint> claimedEnemyCapTiles;
+                std::vector<TilePoint> capBlockers;
+                std::vector<TilePoint> survivingEnemyTiles;
+                bool capBlockersBuilt = false;
+                ActivationField capReach;
                 for (int ki = 0; ki < static_cast<int>(terrain.units.size()) &&
                      ki < static_cast<int>(knowledge.units().size()); ++ki)
                 {
                     const auto & p = terrain.units[static_cast<std::size_t>(ki)];
                     const auto & ku = knowledge.units()[static_cast<std::size_t>(ki)];
-                    if (!p.present || !p.enemy || !ku.canCapture || ku.capturePoints <= 0)
+                    if (!p.present || !p.enemy || !ku.canCapture)
                         continue;
                     if (spentEnemyActions[static_cast<std::size_t>(ki)] != 0)
                         continue;
@@ -776,29 +1043,104 @@ namespace Coordinator
                         remSteps = itR->second;
                     else if (const auto itO = eval.enemyAfterOwn.find(ki); itO != eval.enemyAfterOwn.end())
                         remSteps = itO->second;
-                    const int effEnemyCapRate = remSteps > 0
-                        ? replyCaptureRate(ku.captureRate, std::max(0, ku.hpRounded - remSteps), false, ku.hpRounded)
-                        : 0;
-                    if (remSteps > 0 && ku.capturePoints + effEnemyCapRate >= field.capturePointsToCapture())
+                    if (remSteps <= 0)
+                        continue;
+                    const int effEnemyCapRate =
+                        replyCaptureRate(ku.captureRate, std::max(0, ku.hpRounded - remSteps), false, ku.hpRounded);
+                    if (ku.capturePoints + effEnemyCapRate < field.capturePointsToCapture())
+                        continue;
+                    TilePoint capTile = INVALID_TILE;
+                    int prevOwner = NO_OWNER;
+                    if (ku.capturePoints > 0)
                     {
                         const auto ownerIt = watch.buildingOwnerByTile.find({ku.x, ku.y});
-                        if (ownerIt == watch.buildingOwnerByTile.end())
-                            continue;
-                        ++enemyCapDeltaBldByKey[seatKeyFor(watch, ku.ownerId, watch.buildingLimitTeamVictory)];
-                        ++enemyCapDeltaRaceByKey[seatKeyFor(watch, ku.ownerId, watch.captureRaceTeamVictory)];
-                        const int prevOwner = ownerIt->second;
-                        if (prevOwner >= 0)
+                        if (ownerIt != watch.buildingOwnerByTile.end() &&
+                            std::ranges::find(claimedEnemyCapTiles, TilePoint{ku.x, ku.y}) == claimedEnemyCapTiles.end())
                         {
-                            if (prevOwner == knowledge.observerId() ||
-                                (watch.captureRaceTeamVictory && seatKeyFor(watch, prevOwner, true) == watch.observerTeam))
+                            capTile = {ku.x, ku.y};
+                            prevOwner = ownerIt->second;
+                        }
+                    }
+                    else if (effEnemyCapRate >= field.capturePointsToCapture() && p.grid >= 0 &&
+                             static_cast<std::size_t>(p.grid) < terrain.grids.size())
+                    {
+                        if (!capBlockersBuilt)
+                        {
+                            capBlockersBuilt = true;
+                            buildBeforeBlockers(terrain, problem, eval, reachMemo, capBlockers);
+                            for (int ek = 0; ek < static_cast<int>(terrain.units.size()) &&
+                                 ek < static_cast<int>(knowledge.units().size()); ++ek)
                             {
-                                ++ownLostToEnemyCaps;
+                                const auto & ep = terrain.units[static_cast<std::size_t>(ek)];
+                                if (!ep.present || !ep.enemy)
+                                    continue;
+                                int eHp = knowledge.units()[static_cast<std::size_t>(ek)].hpRounded;
+                                if (const auto itR = eval.enemyReplyHp.find(ek); itR != eval.enemyReplyHp.end())
+                                    eHp = itR->second;
+                                else if (const auto itO = eval.enemyAfterOwn.find(ek); itO != eval.enemyAfterOwn.end())
+                                    eHp = itO->second;
+                                if (eHp > 0 && ep.tile != INVALID_TILE)
+                                    survivingEnemyTiles.push_back(ep.tile);
                             }
-                            else if (knowledge.relation(prevOwner) == Relation::Enemy && prevOwner != ku.ownerId)
+                        }
+                        const auto & grid = terrain.grids[static_cast<std::size_t>(p.grid)];
+                        const int capperTeam = seatKeyFor(watch, ku.ownerId, true);
+                        std::vector<TilePoint> targets;
+                        for (const auto & [bPos, bOwner] : watch.buildingOwnerByTile)
+                        {
+                            const TilePoint bt{bPos.first, bPos.second};
+                            if (bOwner != NO_OWNER &&
+                                (bOwner == ku.ownerId || seatKeyFor(watch, bOwner, true) == capperTeam))
+                                continue;
+                            if (std::ranges::find(claimedEnemyCapTiles, bt) != claimedEnemyCapTiles.end() ||
+                                std::ranges::find(capBlockers, bt) != capBlockers.end() ||
+                                (bt != p.tile && std::ranges::find(survivingEnemyTiles, bt) != survivingEnemyTiles.end()))
+                                continue;
+                            if (bt == p.tile || grid.hasZeroCost() ||
+                                std::abs(bt.x - p.tile.x) + std::abs(bt.y - p.tile.y) <= std::max(0, p.movement))
+                                targets.push_back(bt);
+                        }
+                        if (!targets.empty())
+                        {
+                            capReach.build(p.ignoresCollision ? grid : grid.withBlockedTiles(capBlockers),
+                                           p.tile, p.movement, 1, targets);
+                            bool pickedOwnTarget = false;
+                            for (const TilePoint bt : targets)
                             {
-                                --enemyCapDeltaBldByKey[seatKeyFor(watch, prevOwner, watch.buildingLimitTeamVictory)];
-                                --enemyCapDeltaRaceByKey[seatKeyFor(watch, prevOwner, watch.captureRaceTeamVictory)];
+                                const int act = capReach.activations(bt.x, bt.y);
+                                if (act < 0 || act > 1)
+                                    continue;
+                                const int candOwner = watch.buildingOwnerByTile.at({bt.x, bt.y});
+                                const bool isOwnLoss = candOwner >= 0 &&
+                                    (candOwner == knowledge.observerId() ||
+                                     (watch.captureRaceTeamVictory && seatKeyFor(watch, candOwner, true) == watch.observerTeam));
+                                if (capTile == INVALID_TILE || (isOwnLoss && !pickedOwnTarget))
+                                {
+                                    capTile = bt;
+                                    prevOwner = candOwner;
+                                    pickedOwnTarget = isOwnLoss;
+                                    if (pickedOwnTarget)
+                                        break;
+                                }
                             }
+                        }
+                    }
+                    if (capTile == INVALID_TILE)
+                        continue;
+                    claimedEnemyCapTiles.push_back(capTile);
+                    ++enemyCapDeltaBldByKey[seatKeyFor(watch, ku.ownerId, watch.buildingLimitTeamVictory)];
+                    ++enemyCapDeltaRaceByKey[seatKeyFor(watch, ku.ownerId, watch.captureRaceTeamVictory)];
+                    if (prevOwner >= 0)
+                    {
+                        if (prevOwner == knowledge.observerId() ||
+                            (watch.captureRaceTeamVictory && seatKeyFor(watch, prevOwner, true) == watch.observerTeam))
+                        {
+                            ++ownLostToEnemyCaps;
+                        }
+                        else if (knowledge.relation(prevOwner) == Relation::Enemy && prevOwner != ku.ownerId)
+                        {
+                            --enemyCapDeltaBldByKey[seatKeyFor(watch, prevOwner, watch.buildingLimitTeamVictory)];
+                            --enemyCapDeltaRaceByKey[seatKeyFor(watch, prevOwner, watch.captureRaceTeamVictory)];
                         }
                     }
                 }

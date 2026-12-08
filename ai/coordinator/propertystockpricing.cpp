@@ -2870,8 +2870,9 @@ namespace Coordinator
             if (node != NO_SEQUENTIAL_NODE)
             {
                 const auto n = static_cast<std::size_t>(node);
-                if ((m_base->nodeColumns[n].ownerBefore == OwnerSign::Neutral && !isBlocked(n)) ||
-                    m_base->nodeColumns[n].ownerBefore == OwnerSign::Enemy)
+                if (!isBlocked(n) &&
+                    (m_base->nodeColumns[n].ownerBefore == OwnerSign::Neutral ||
+                     m_base->nodeColumns[n].ownerBefore == OwnerSign::Enemy))
                 {
                     capturableFactories.push_back(node);
                 }
@@ -2897,6 +2898,7 @@ namespace Coordinator
         {
             rowPtrs[static_cast<std::size_t>(action.row())] = &m_actions.at(action).row;
         }
+        // Pick full-rate capper class so wounded slow cappers never poison freshly spawned factory cappers.
         std::int32_t baseClass = NO_SEQUENTIAL_CLASS;
         for (std::size_t c = 0; c < m_classKeys.size(); ++c)
         {
@@ -2904,10 +2906,15 @@ namespace Coordinator
             {
                 continue;
             }
-            if (baseClass == NO_SEQUENTIAL_CLASS ||
-                m_classKeys[c].movementPoints < m_classKeys[static_cast<std::size_t>(baseClass)].movementPoints ||
-                (m_classKeys[c].movementPoints == m_classKeys[static_cast<std::size_t>(baseClass)].movementPoints &&
-                 m_classKeys[c].ratePerTurn > m_classKeys[static_cast<std::size_t>(baseClass)].ratePerTurn))
+            if (baseClass == NO_SEQUENTIAL_CLASS)
+            {
+                baseClass = static_cast<std::int32_t>(c);
+                continue;
+            }
+            const auto & curBest = m_classKeys[static_cast<std::size_t>(baseClass)];
+            if (m_classKeys[c].ratePerTurn > curBest.ratePerTurn ||
+                (m_classKeys[c].ratePerTurn == curBest.ratePerTurn &&
+                 m_classKeys[c].movementPoints < curBest.movementPoints))
             {
                 baseClass = static_cast<std::int32_t>(c);
             }
@@ -2921,7 +2928,8 @@ namespace Coordinator
         std::vector<std::int32_t> claimedTurn(nodeCount, horizon);
         for (std::size_t n = 0; n < nodeCount; ++n)
         {
-            if (capturedNodes[n])
+            // Blocked nodes are marked in capturedNodes by claimKey; never treat them as Turn-0 captured.
+            if (capturedNodes[n] && !isBlocked(n))
             {
                 claimedTurn[n] = 0;
             }
