@@ -21,6 +21,8 @@ namespace Coordinator
         constexpr std::size_t ETA_CACHE_INITIAL_BUCKETS = 64;
         constexpr std::int32_t DEFAULT_CAP_PTS = UNIT_HP_STEPS * 2;
         constexpr std::int64_t STRATEGIC_TRAVEL_HIT_WORK = 1;
+        constexpr std::uint8_t BLOCKED_COMBAT_BIT = 1;
+        constexpr std::uint8_t BLOCKED_NONCOMBAT_BIT = 2;
 
         struct SeqStockCacheKey
         {
@@ -676,7 +678,7 @@ namespace Coordinator
                             hc.baseHp, hc.baseSteps, hc.capOrigRate, hc.capOrigHp,
                             hc.carriedBeforeE1, hc.defRule, hc.defHits))
                     {
-                        blocked[hc.n] = 1;
+                        blocked[hc.n] |= BLOCKED_NONCOMBAT_BIT;
                         for (std::size_t si = 0; si <= ci; ++si)
                             spentSingleHazard[coveringHazards[si]] = 1;
                         break;
@@ -1013,7 +1015,7 @@ namespace Coordinator
                 }
                 if (simHp <= 0.0 || carried < capPts)
                 {
-                    blocked[candNode.n] = 1;
+                    blocked[candNode.n] |= BLOCKED_NONCOMBAT_BIT;
                     for (const auto & hr : hittingRaiders)
                     {
                         if (hr.fired)
@@ -1911,7 +1913,7 @@ namespace Coordinator
                 (baseTurnOffset + simExtraTurns) < horizon;
             if (!completedInHorizon)
             {
-                blocked[n] = 1;
+                blocked[n] |= (tileHazardDmg > 0 ? BLOCKED_NONCOMBAT_BIT : BLOCKED_COMBAT_BIT);
                 for (std::size_t ui = 0; ui < uncovered.size(); ++ui)
                 {
                     if (defenderFired[ui] == 0)
@@ -5080,6 +5082,8 @@ namespace Coordinator
         computeBlockedStockNodesInto(
             eval, vacateKills, deterredShooters, blocked, unstartedPokedStepsOut,
             stateOverride, enemyBlockedColsOut, finishingNowOut);
+        for (auto & b : blocked)
+            b = static_cast<std::uint8_t>(b != 0 ? 1 : 0);
         return blocked;
     }
 
@@ -5423,7 +5427,7 @@ namespace Coordinator
                 }
                 if (minArrive >= UNIFIED_UNREACHABLE_COST)
                 {
-                    blocked[n] = 1;
+                    blocked[n] |= BLOCKED_COMBAT_BIT;
                     continue;
                 }
                 capKi = bestCapKi;
@@ -5433,7 +5437,7 @@ namespace Coordinator
                     (nearUnblockedEnemyFac ||
                      (enemyNeutralTurn < std::numeric_limits<std::int32_t>::max() && enemyNeutralTurn < ourLiveOwnTurn)))
                 {
-                    blocked[n] = 1;
+                    blocked[n] |= BLOCKED_NONCOMBAT_BIT;
                     continue;
                 }
                 if (owner == OwnerSign::Neutral && tileHazardDmg > 0 &&
@@ -5441,7 +5445,7 @@ namespace Coordinator
                         tileHazardDmg, horizon, capPts, hazardMinHp, true, baseHp, baseSteps,
                         capOrigRate, capOrigHp, 0, TerrainDefenseRule{}, {}))
                 {
-                    blocked[n] = 1;
+                    blocked[n] |= BLOCKED_NONCOMBAT_BIT;
                     continue;
                 }
             }
@@ -6456,8 +6460,9 @@ namespace Coordinator
                 : m_cellCount;
             const std::int32_t node = cell < m_static->nodeIndexByCell.size()
                 ? m_static->nodeIndexByCell[cell] : -1;
+            // Combat defense on strategic properties is simulated per-capper via simulateCapperFinishTurn below.
             if (node >= 0 && static_cast<std::size_t>(node) < blocked.size() &&
-                blocked[static_cast<std::size_t>(node)] != 0)
+                (blocked[static_cast<std::size_t>(node)] & BLOCKED_NONCOMBAT_BIT) != 0)
                 return {};
 
             int finishTurn = UNIFIED_UNREACHABLE_COST;
