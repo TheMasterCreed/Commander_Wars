@@ -387,8 +387,12 @@ namespace Coordinator
             std::uint8_t alive{0};
             std::uint8_t preAlive{0};
             std::uint8_t usedInF1{0};
-            std::uint8_t conceded{0};
+            std::uint8_t ovActive{0};
             std::int32_t ovTurn{0};
+            MilliFunds ovLoss{0};
+            std::uint64_t f1HpBits{0};
+            std::uint64_t cHpBits{0};
+            std::int32_t cTurn{0};
 
             friend bool operator==(const EnemyRepairUnitSig &, const EnemyRepairUnitSig &) = default;
         };
@@ -691,6 +695,37 @@ namespace Coordinator
                 return 0.0;
             const double ratioHp = baseHp * std::max(0.0, 1.0 - static_cast<double>(undiscountedLoss) / static_cast<double>(liveCap));
             return std::min(survHp, ratioHp);
+        }
+
+        static int lethalOvermatchRepairHorizon(
+            const UnifiedTeamEvaluator & self,
+            int ki,
+            bool forEnemy,
+            double baseHp,
+            MilliFunds cost,
+            int checkTurn,
+            int horizon)
+        {
+            if (postOvermatchSurvivalHp(self, ki, forEnemy, baseHp, cost, checkTurn) <= 0.0)
+                return 0;
+            if (!self.m_fast || ki < 0)
+                return horizon;
+            const auto & ov = self.m_fast->overmatch;
+            const auto & oTurn = forEnemy ? ov.enemyOvermatchTurn : ov.friendlyOvermatchTurn;
+            const auto & cTurn = forEnemy ? ov.enemyCausalTurn : ov.friendlyCausalTurn;
+            const auto idx = static_cast<std::size_t>(ki);
+            int effH = horizon;
+            if (idx < cTurn.size() && cTurn[idx] > checkTurn && cTurn[idx] < effH &&
+                postOvermatchSurvivalHp(self, ki, forEnemy, baseHp, cost, cTurn[idx]) <= 0.0)
+            {
+                effH = cTurn[idx];
+            }
+            if (idx < oTurn.size() && oTurn[idx] > checkTurn && oTurn[idx] < effH &&
+                postOvermatchSurvivalHp(self, ki, forEnemy, baseHp, cost, oTurn[idx]) <= 0.0)
+            {
+                effH = oTurn[idx];
+            }
+            return effH;
         }
 
         static void resolveOvermatchSurplusOverruns(
@@ -7454,20 +7489,40 @@ namespace Coordinator
                 const double hp = alive != 0 ? state.hpAfterReply[ki] : 0.0;
                 const TilePoint pos = alive != 0 ? state.posAfterReply[ki] : INVALID_TILE;
                 const std::uint8_t usedF1 = (alive != 0 && ki < state.usedInF1.size() && state.usedInF1[ki] != 0) ? 1U : 0U;
-                const std::uint8_t conc = (ov != nullptr && ki < ov->enemyConcededMask.size() && ov->enemyConcededMask[ki] != 0)
-                    ? 1U : 0U;
-                const std::int32_t ovT = (conc != 0 && ki < ov->enemyOvermatchTurn.size()) ? ov->enemyOvermatchTurn[ki] : 0;
+                const std::int32_t rawOvT = (ov != nullptr && ki < ov->enemyOvermatchTurn.size()) ? ov->enemyOvermatchTurn[ki] : horizon;
+                const std::int32_t rawCT = (ov != nullptr && ki < ov->enemyCausalTurn.size()) ? ov->enemyCausalTurn[ki] : horizon;
+                const MilliFunds rawOvL = (ov != nullptr && ki < ov->enemyOvermatchLoss.size()) ? ov->enemyOvermatchLoss[ki] : 0;
+                const double rawF1Hp = (ov != nullptr && ki < ov->enemyPostF1Hp.size()) ? ov->enemyPostF1Hp[ki] : hp;
+                const double rawCHp = (ov != nullptr && ki < ov->enemyCausalPostHp.size()) ? ov->enemyCausalPostHp[ki] : hp;
+                const std::uint8_t ovActive = (ov != nullptr && alive != 0 &&
+                    (rawOvL > 0 || rawF1Hp < hp || rawCHp < hp)) ? 1U : 0U;
+                const std::int32_t ovT = ovActive != 0 ? rawOvT : 0;
+                const MilliFunds ovL = ovActive != 0 ? rawOvL : 0;
+                const double normF1Hp = rawF1Hp == 0.0 ? 0.0 : rawF1Hp;
+                const double normCHp = rawCHp == 0.0 ? 0.0 : rawCHp;
+                const std::uint64_t f1HpB = ovActive != 0 ? std::bit_cast<std::uint64_t>(normF1Hp) : 0ULL;
+                const std::uint64_t cHpB = ovActive != 0 ? std::bit_cast<std::uint64_t>(normCHp) : 0ULL;
+                const std::int32_t cT = ovActive != 0 ? rawCT : 0;
                 const std::uint64_t hpB = std::bit_cast<std::uint64_t>(hp == 0.0 ? 0.0 : hp);
                 const std::uint64_t preHpB = std::bit_cast<std::uint64_t>(preHp == 0.0 ? 0.0 : preHp);
-                enemyRepKey.units.push_back({static_cast<int>(ki), pos, hpB, preHpB, alive, preAlive, usedF1, conc, ovT});
+                enemyRepKey.units.push_back({
+                    static_cast<int>(ki), pos, hpB, preHpB, alive, preAlive, usedF1,
+                    ovActive, ovT, ovL, f1HpB, cHpB, cT});
                 eh = hashCombine(eh, ki);
                 eh = hashCombine(eh, static_cast<std::size_t>(pos.x));
                 eh = hashCombine(eh, static_cast<std::size_t>(pos.y));
                 eh = hashCombine(eh, static_cast<std::size_t>(hpB));
                 eh = hashCombine(eh, static_cast<std::size_t>(preHpB));
                 eh = hashCombine(eh, static_cast<std::size_t>(alive) | (static_cast<std::size_t>(preAlive) << 1));
-                eh = hashCombine(eh, static_cast<std::size_t>(usedF1) | (static_cast<std::size_t>(conc) << 1));
-                eh = hashCombine(eh, static_cast<std::size_t>(ovT));
+                eh = hashCombine(eh, static_cast<std::size_t>(usedF1) | (static_cast<std::size_t>(ovActive) << 1));
+                if (ovActive != 0)
+                {
+                    eh = hashCombine(eh, static_cast<std::size_t>(ovT));
+                    eh = hashCombine(eh, static_cast<std::size_t>(ovL));
+                    eh = hashCombine(eh, static_cast<std::size_t>(f1HpB));
+                    eh = hashCombine(eh, static_cast<std::size_t>(cHpB));
+                    eh = hashCombine(eh, static_cast<std::size_t>(cT));
+                }
             }
             const std::uint64_t horizonAndProdWord =
                 (static_cast<std::uint64_t>(static_cast<std::uint32_t>(horizon)) << 1) |
@@ -7738,15 +7793,11 @@ namespace Coordinator
             int effH = horizon;
             if (overmatch != nullptr)
             {
-                const auto & cMask = forEnemy ? overmatch->enemyConcededMask : overmatch->friendlyConcededMask;
-                const auto & oTurn = forEnemy ? overmatch->enemyOvermatchTurn : overmatch->friendlyOvermatchTurn;
-                if (ki < cMask.size() && cMask[ki] != 0)
-                {
-                    const int ovT = oTurn[ki];
-                    if (ovT <= std::max(1, turnsToRepair))
-                        continue;
-                    effH = std::min(horizon, ovT);
-                }
+                // Gate dawn repair on continuous lethal survival so non-lethal chip never erases free dawn healing.
+                effH = StockHelper::lethalOvermatchRepairHorizon(
+                    *this, static_cast<int>(ki), forEnemy, hpAfter, cost, std::max(1, turnsToRepair), horizon);
+                if (effH <= 0)
+                    continue;
             }
             const int hpRounded = std::clamp(static_cast<int>(std::ceil(hpAfter)), 1, UNIT_HP_STEPS);
             const int maxSteps = std::min(static_cast<int>(chosenSteps), UNIT_HP_STEPS - hpRounded);
@@ -7785,20 +7836,15 @@ namespace Coordinator
             const auto & ap = m_local.units[static_cast<std::size_t>(allyKi)];
             if (!ap.present || ap.enemy != forEnemy || state.aliveAfterReply[static_cast<std::size_t>(allyKi)] == 0)
                 continue;
+            const double hpAfter = state.hpAfterReply[static_cast<std::size_t>(allyKi)];
             int allyEffH = horizon;
             if (overmatch != nullptr)
             {
-                const auto & cMask = forEnemy ? overmatch->enemyConcededMask : overmatch->friendlyConcededMask;
-                const auto & oTurn = forEnemy ? overmatch->enemyOvermatchTurn : overmatch->friendlyOvermatchTurn;
-                const auto aIdx = static_cast<std::size_t>(allyKi);
-                if (aIdx < cMask.size() && cMask[aIdx] != 0)
-                {
-                    if (oTurn[aIdx] <= 1)
-                        continue;
-                    allyEffH = std::min(horizon, oTurn[aIdx]);
-                }
+                allyEffH = StockHelper::lethalOvermatchRepairHorizon(
+                    *this, allyKi, forEnemy, hpAfter, ap.replacementCost, 1, horizon);
+                if (allyEffH <= 0)
+                    continue;
             }
-            const double hpAfter = state.hpAfterReply[static_cast<std::size_t>(allyKi)];
             const double actualSteps = std::min(static_cast<double>(sa.healSteps), UNIFIED_HP_STEPS_DOUBLE - hpAfter);
             if (actualSteps > 0.0 && ap.replacementCost > 0)
             {
