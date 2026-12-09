@@ -1991,8 +1991,8 @@ namespace Coordinator
             if (ft <= 1 || d.move <= 0 || d.readyTurn > ft || s.move >= d.move || d.grid < 0 ||
                 static_cast<std::size_t>(d.grid) >= self.m_local.grids.size())
                 return false;
-            // Unarmed faster targets evade slower pursuers at ft >= 2 regardless of E0 flee state.
-            if (s.maxR <= 1 && !s.capper && d.hasWeapons)
+            // Unarmed faster targets evade slower pursuers; immobile (move==0) shooters cannot pursue mobile units at ft >= 2.
+            if (s.move > 0 && d.hasWeapons)
                 return false;
             const auto & dGrid = self.m_local.grids[static_cast<std::size_t>(d.grid)];
             for (const EntryDirection dir : ENTRY_DIRECTIONS)
