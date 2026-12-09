@@ -264,6 +264,10 @@ namespace Coordinator
             int attackT{UNIFIED_UNREACHABLE_COST};
             TerrainDefenseRule counterDef{};
             double counterBase{0.0};
+            int ovKi{NO_UNIT};
+            bool ovIsEnemy{false};
+            double ovOrigHp{0.0};
+            MilliFunds ovCost{0};
         };
 
         struct FactorySpawnCacheKey
@@ -2990,6 +2994,7 @@ namespace Coordinator
         }
 
         static int runCapperDefenseSimLoop(
+            const UnifiedTeamEvaluator & self,
             std::vector<CapThreatDef> & simDefs,
             double simHp,
             int simCarried,
@@ -3013,6 +3018,8 @@ namespace Coordinator
                 int meleeHits = 0;
                 for (auto & sd : simDefs)
                 {
+                    if (sd.ovKi != NO_UNIT)
+                        sd.hp = std::min(sd.hp, postOvermatchSurvivalHp(self, sd.ovKi, sd.ovIsEnemy, sd.ovOrigHp, sd.ovCost, t));
                     if (sd.hp <= 0.0 || sd.attackT > t)
                         continue;
                     if (sd.maxR == 1)
@@ -3083,11 +3090,8 @@ namespace Coordinator
             {
                 if (def.ki == capKi)
                     continue;
-                // Continuous post-overmatch survival HP prevents non-lethal forward chips from erasing defenders.
-                const double defHp = hasConcededMask
-                    ? postOvermatchSurvivalHp(self, def.ki, defenderIsEnemy, def.hp, def.cost, arrT)
-                    : def.hp;
-                if (defHp <= 0.0)
+                if (hasConcededMask &&
+                    postOvermatchSurvivalHp(self, def.ki, defenderIsEnemy, def.hp, def.cost, firstStrikeTurn) <= 0.0)
                     continue;
                 const double bD = self.maxWeaponBaseDamage(def.ki, capKi, def.minR);
                 if (bD <= 0.0)
@@ -3098,6 +3102,12 @@ namespace Coordinator
                 const int at = std::max(1, rawAt) + ((!defenderIsEnemy || def.firedE0) ? 1 : 0);
                 if (at >= minFinish)
                     continue;
+                const int defFirstT = std::max(firstStrikeTurn, at);
+                const double defHp = hasConcededMask
+                    ? postOvermatchSurvivalHp(self, def.ki, defenderIsEnemy, def.hp, def.cost, defFirstT)
+                    : def.hp;
+                if (defHp <= 0.0)
+                    continue;
                 TerrainDefenseRule cDef{};
                 double cBase = 0.0;
                 if (def.maxR == 1 && capCountersMelee)
@@ -3106,7 +3116,8 @@ namespace Coordinator
                     if (cBase > 0.0)
                         cDef = self.bestMeleeFiringDefense(def.ki, def.pos, tile, def.moveBudget, std::max(1, def.moveBudget));
                 }
-                simDefs.push_back({def.ki, def.maxR, defHp, bD, at, cDef, cBase});
+                simDefs.push_back({def.ki, def.maxR, defHp, bD, at, cDef, cBase,
+                    hasConcededMask ? def.ki : NO_UNIT, defenderIsEnemy, def.hp, def.cost});
             }
             if (includeFactorySpawns)
             {
@@ -3115,7 +3126,7 @@ namespace Coordinator
                     occAttGen, occAttGrid, occDefGen, occDefGrid, capCountersMelee, simDefs);
             }
             return runCapperDefenseSimLoop(
-                simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts, firstStrikeTurn, minFinish, capDef);
+                self, simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts, firstStrikeTurn, minFinish, capDef);
         }
 
         using EnemyRiskTarget = Coordinator::EnemyRiskTarget;
@@ -3473,8 +3484,9 @@ namespace Coordinator
                 const auto & def = friendlyDefs[entry.defIdx];
                 if (def.ki == capKi)
                     continue;
+                const int defFirstT = std::max(firstStrikeTurn, entry.at);
                 const double defHp = hasConcededMask
-                    ? postOvermatchSurvivalHp(self, def.ki, false, def.hp, def.cost, arrT)
+                    ? postOvermatchSurvivalHp(self, def.ki, false, def.hp, def.cost, defFirstT)
                     : def.hp;
                 if (defHp <= 0.0)
                     continue;
@@ -3497,7 +3509,8 @@ namespace Coordinator
                         cDef = entry.meleeDef;
                     }
                 }
-                simDefs.push_back({def.ki, def.maxR, defHp, bD, entry.at, cDef, cBase});
+                simDefs.push_back({def.ki, def.maxR, defHp, bD, entry.at, cDef, cBase,
+                    hasConcededMask ? def.ki : NO_UNIT, false, def.hp, def.cost});
             }
 
             if (self.m_productionModel != nullptr && self.m_productionModel->valid())
@@ -3546,7 +3559,7 @@ namespace Coordinator
                             {
                                 simDefs.insert(simDefs.end(), computed.begin(), computed.end());
                                 return runCapperDefenseSimLoop(
-                                    simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts,
+                                    self, simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts,
                                     firstStrikeTurn, baseHorizon, capDef);
                             }
                         }
@@ -3578,7 +3591,7 @@ namespace Coordinator
                 }
             }
             return runCapperDefenseSimLoop(
-                simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts, firstStrikeTurn, baseHorizon, capDef);
+                self, simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts, firstStrikeTurn, baseHorizon, capDef);
         }
 
         static EnemyRiskQuote quoteEnemyRiskCapture(
@@ -8824,6 +8837,12 @@ namespace Coordinator
             const int at = std::max(1, rawAt) + ((!ld.lu.enemy || ld.lu.firedE0) ? 1 : 0);
             if (at >= minFinish)
                 continue;
+            const int defFirstT = std::max(firstStrikeTurn, at);
+            const double initDefHp = std::min(
+                ld.defHp,
+                StockHelper::postOvermatchSurvivalHp(*this, ld.lu.ki, ld.lu.enemy, ld.lu.hp, ld.lu.cost, defFirstT));
+            if (initDefHp <= 0.0)
+                continue;
             TerrainDefenseRule cDef{};
             double cBase = 0.0;
             if (ld.lu.maxR == 1 && capCountersMelee)
@@ -8847,7 +8866,8 @@ namespace Coordinator
                     }
                 }
             }
-            simDefs.push_back({ld.lu.ki, ld.lu.maxR, ld.defHp, bD, at, cDef, cBase});
+            simDefs.push_back({ld.lu.ki, ld.lu.maxR, initDefHp, bD, at, cDef, cBase,
+                ld.lu.ki, ld.lu.enemy, ld.lu.hp, ld.lu.cost});
         }
 
         const StockHelper::FactoryOccView occ{
@@ -8858,6 +8878,6 @@ namespace Coordinator
             occ, capCountersMelee, simDefs);
 
         return StockHelper::runCapperDefenseSimLoop(
-            simDefs, simHp, simCarried, origHp, origRate, capPts, firstStrikeTurn, minFinish, capDef);
+            *this, simDefs, simHp, simCarried, origHp, origRate, capPts, firstStrikeTurn, minFinish, capDef);
     }
 } // namespace Coordinator
