@@ -1420,6 +1420,80 @@ namespace Coordinator
             TilePoint ignoredTile{INVALID_TILE};
         };
 
+        static bool ringReachableInTurnField(
+            const std::vector<std::int32_t> & field,
+            int w,
+            int h,
+            TilePoint checkSq,
+            int minR,
+            int maxR,
+            int cMove,
+            int cMaxMoves)
+        {
+            const int effMin = std::max(1, minR);
+            const int effMax = std::max(effMin, maxR);
+            const std::int64_t rawLimit = static_cast<std::int64_t>(cMaxMoves) * static_cast<std::int64_t>(std::max(1, cMove));
+            const std::int32_t maxAllowedState = rawLimit >= static_cast<std::int64_t>(UNIFIED_UNREACHABLE_COST)
+                ? (UNIFIED_UNREACHABLE_COST - 1)
+                : static_cast<std::int32_t>(rawLimit);
+            if (effMin == 1 && effMax == 1)
+            {
+                for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                {
+                    const StepVector sv = entryStep(dir);
+                    const int ax = checkSq.x + sv.dx;
+                    const int ay = checkSq.y + sv.dy;
+                    if (ax < 0 || ax >= w || ay < 0 || ay >= h)
+                        continue;
+                    const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
+                        static_cast<std::size_t>(ax);
+                    if (aCell < field.size() && field[aCell] <= maxAllowedState)
+                        return true;
+                }
+                return false;
+            }
+            const int y0 = std::max(0, checkSq.y - effMax);
+            const int y1 = std::min(h - 1, checkSq.y + effMax);
+            for (int ay = y0; ay <= y1; ++ay)
+            {
+                const int ady = std::abs(ay - checkSq.y);
+                const int dxMax = effMax - ady;
+                const int dxMin = std::max(0, effMin - ady);
+                const std::size_t rowOff = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w);
+                if (dxMin == 0)
+                {
+                    const int lx0 = std::max(0, checkSq.x - dxMax);
+                    const int lx1 = std::min(w - 1, checkSq.x + dxMax);
+                    for (int ax = lx0; ax <= lx1; ++ax)
+                    {
+                        const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
+                        if (aCell < field.size() && field[aCell] <= maxAllowedState)
+                            return true;
+                    }
+                }
+                else
+                {
+                    const int lx0 = std::max(0, checkSq.x - dxMax);
+                    const int lx1 = std::min(w - 1, checkSq.x - dxMin);
+                    for (int ax = lx0; ax <= lx1; ++ax)
+                    {
+                        const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
+                        if (aCell < field.size() && field[aCell] <= maxAllowedState)
+                            return true;
+                    }
+                    const int rx0 = std::max(0, checkSq.x + dxMin);
+                    const int rx1 = std::min(w - 1, checkSq.x + dxMax);
+                    for (int ax = rx0; ax <= rx1; ++ax)
+                    {
+                        const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
+                        if (aCell < field.size() && field[aCell] <= maxAllowedState)
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         static MilliFunds coverRetaliationNetAtSquare(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & c,
@@ -1446,34 +1520,24 @@ namespace Coordinator
             }
             else if (cMove > 0 && cMaxMoves >= 1 && (cMaxReach < 0 || md <= cMaxReach))
             {
-                if (cMaxMoves == 1)
+                const int effMin = std::max(1, c.minR);
+                const int effMax = std::max(effMin, c.maxR);
+                if (md >= effMin && md <= effMax)
                 {
-                    if (cTurnField != nullptr)
+                    reaches = true;
+                }
+                else if (cMaxMoves == 1)
+                {
+                    const bool useThreatBitset = (effMin != 1 || effMax != 1) &&
+                        self.m_static != nullptr && c.ki >= 0 &&
+                        static_cast<std::size_t>(c.ki) < self.m_local.units.size() &&
+                        self.m_static->unitThreat1TValid[static_cast<std::size_t>(c.ki)] != 0 &&
+                        c.pos == self.m_local.units[static_cast<std::size_t>(c.ki)].tile &&
+                        cMove == self.m_static->unitThreat1TMove[static_cast<std::size_t>(c.ki)];
+                    if (cTurnField != nullptr && !useThreatBitset)
                     {
-                        if (md <= 1)
-                        {
-                            reaches = true;
-                        }
-                        else
-                        {
-                            const int w = self.m_local.width;
-                            const int h = self.m_local.height;
-                            for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                            {
-                                const StepVector sv = entryStep(dir);
-                                const int ax = checkSq.x + sv.dx;
-                                const int ay = checkSq.y + sv.dy;
-                                if (ax < 0 || ax >= w || ay < 0 || ay >= h)
-                                    continue;
-                                const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
-                                    static_cast<std::size_t>(ax);
-                                if (aCell < cTurnField->size() && (*cTurnField)[aCell] <= cMove)
-                                {
-                                    reaches = true;
-                                    break;
-                                }
-                            }
-                        }
+                        reaches = ringReachableInTurnField(
+                            *cTurnField, self.m_local.width, self.m_local.height, checkSq, c.minR, c.maxR, cMove, 1);
                     }
                     else
                     {
@@ -1482,27 +1546,8 @@ namespace Coordinator
                 }
                 else if (cTurnField != nullptr)
                 {
-                    const int w = self.m_local.width;
-                    const int h = self.m_local.height;
-                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                    {
-                        const StepVector sv = entryStep(dir);
-                        const int ax = checkSq.x + sv.dx;
-                        const int ay = checkSq.y + sv.dy;
-                        if (ax < 0 || ax >= w || ay < 0 || ay >= h)
-                            continue;
-                        const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
-                            static_cast<std::size_t>(ax);
-                        if (aCell < cTurnField->size())
-                        {
-                            const std::int32_t st = (*cTurnField)[aCell];
-                            if (st < UNIFIED_UNREACHABLE_COST && TeamValueDetail::turnSteppedTurns(st, cMove) <= cMaxMoves)
-                            {
-                                reaches = true;
-                                break;
-                            }
-                        }
-                    }
+                    reaches = ringReachableInTurnField(
+                        *cTurnField, self.m_local.width, self.m_local.height, checkSq, c.minR, c.maxR, cMove, cMaxMoves);
                 }
                 else
                 {
@@ -1585,7 +1630,7 @@ namespace Coordinator
                 const int cEffGrid = self.effectiveGridId(c.grid);
                 const int cMinStep = cEffGrid >= 0 ? self.gridMinStepCost(cEffGrid) : 0;
                 const std::vector<std::int32_t> * cTurnField =
-                    (cRawMove > 0 && c.minR == 1 && c.maxR == 1 && cEffGrid >= 0 && self.gridMaxFiniteCost(cEffGrid) > 1)
+                    (cRawMove > 0 && cEffGrid >= 0 && self.gridMaxFiniteCost(cEffGrid) > 1)
                         ? self.forwardTurnSteppedField(cEffGrid, c.pos, cRawMove)
                         : nullptr;
                 list.push_back(UnifiedTeamEvaluator::CoverEvalScratch::ShooterCoverBase{
@@ -1674,11 +1719,52 @@ namespace Coordinator
             MilliFunds skipIfRawLeq,
             const CoverBlockerOcc & blockerOcc,
             std::vector<std::pair<MilliFunds, std::size_t>> & threatsScratch,
-            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut)
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut,
+            bool hasMinDefBound = false,
+            bool useFullGross = false,
+            MilliFunds totalMaxGross = 0)
         {
-            if (contributorsOut != nullptr)
-                contributorsOut->clear();
             const auto & att = shooters[si];
+            if (contributorsOut == nullptr)
+            {
+                MilliFunds rawSum = 0;
+                const bool useRemBound = hasMinDefBound && totalMaxGross < std::numeric_limits<MilliFunds>::max();
+                MilliFunds remMaxGross = totalMaxGross;
+                for (std::size_t ei = 0; ei < eligibleCovers.size(); ++ei)
+                {
+                    const auto & ec = eligibleCovers[ei];
+                    if (useRemBound)
+                    {
+                        const MilliFunds ecBound = useFullGross ? ec.maxGrossFull : ec.maxGrossPost;
+                        remMaxGross = remMaxGross >= ecBound ? (remMaxGross - ecBound) : 0;
+                    }
+                    const auto & c = defenders[ec.idx];
+                    if (c.pos != fireSq)
+                    {
+                        const MilliFunds cNet = coverRetaliationNetAtSquare(
+                            self, c, c.hp, ec.move, ec.maxMoves, ec.maxReach, ec.effGrid, ec.turnField,
+                            att, attPostHp, fireSq, 1, blockerOcc);
+                        if (cNet > 0)
+                        {
+                            checkedAdd(rawSum, cNet);
+                            // Early-out only when rawSum also clears skipIfRawLeq so skipIfRawLeq >= arcNet still returns 0.
+                            if (rawSum >= arcNet && rawSum > skipIfRawLeq)
+                                return arcNet;
+                        }
+                    }
+                    if (useRemBound)
+                    {
+                        MilliFunds maxPossible = rawSum;
+                        checkedAdd(maxPossible, remMaxGross);
+                        if (maxPossible <= skipIfRawLeq)
+                            return 0;
+                    }
+                }
+                if (rawSum <= skipIfRawLeq)
+                    return 0;
+                return std::min(arcNet, rawSum);
+            }
+            contributorsOut->clear();
             threatsScratch.clear();
             MilliFunds rawSum = 0;
             for (std::size_t ei = 0; ei < eligibleCovers.size(); ++ei)
@@ -1706,11 +1792,8 @@ namespace Coordinator
             for (const auto & [rawNet, ei] : threatsScratch)
             {
                 const auto & ec = eligibleCovers[ei];
-                if (contributorsOut != nullptr)
-                    contributorsOut->push_back({ec.idx, rawNet});
+                contributorsOut->push_back({ec.idx, rawNet});
                 checkedAdd(uncoveredNet, rawNet);
-                if (contributorsOut == nullptr && uncoveredNet >= arcNet)
-                    return arcNet;
             }
             return std::min(arcNet, uncoveredNet);
         }
@@ -1873,7 +1956,8 @@ namespace Coordinator
                         pen = evaluateCoverPenaltyAtSquare(
                             self, shooters, attIdx, defenders, eligibleCovers,
                             qAttPostHp, arcNetLoss, fireSq, bestPenalty,
-                            attBlockerOcc, threatsScratch, nullptr);
+                            attBlockerOcc, threatsScratch, nullptr,
+                            hasMinDefBound, !qSurvives, qSurvives ? sumMaxGrossPost : sumMaxGrossFull);
                         if (canMemoSq && sqEffFt == effFtInOut)
                         {
                             const MilliFunds cachedPen = pen > bestPenalty ? pen : bestPenalty;
@@ -3882,6 +3966,182 @@ namespace Coordinator
             }
         }
 
+        static void repriceSingleArcPerLeftFlow(
+            std::size_t leftCount,
+            std::size_t rightCount,
+            std::span<const TeamValueDetail::BipartiteFlowArc> arcs,
+            TeamValueDetail::BipartiteFlowScratch & scratch,
+            UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo)
+        {
+            // Mutating scratch directly invalidates memo->total so later solveSideFlow calls never serve stale scratch.
+            if (memo != nullptr)
+                memo->total.reset();
+            scratch.leftProfit.assign(leftCount, 0);
+            scratch.rightProfit.assign(rightCount, 0);
+            scratch.rightUsedFlow.assign(rightCount, 0);
+            scratch.leftPrimaryRight.assign(leftCount, -1);
+            if (leftCount == 0 || rightCount == 0 || arcs.empty())
+                return;
+
+            constexpr std::size_t NO_ARC = std::numeric_limits<std::size_t>::max();
+            auto & rightCandArcs = scratch.ssaRightCandArcs;
+            auto & rightArcs = scratch.ssaRightArcs;
+            auto & rightMaxMelee = scratch.ssaRightMaxMelee;
+            auto & assignedArc = scratch.ssaAssignedArc;
+            if (rightCandArcs.size() < rightCount)
+                rightCandArcs.resize(rightCount);
+            if (rightArcs.size() < rightCount)
+                rightArcs.resize(rightCount);
+            if (assignedArc.size() < leftCount)
+                assignedArc.resize(leftCount, NO_ARC);
+            for (std::size_t r = 0; r < rightCount; ++r)
+                rightCandArcs[r].clear();
+            rightMaxMelee.assign(rightCount, std::numeric_limits<int>::max());
+
+            for (std::size_t ai = 0; ai < arcs.size(); ++ai)
+            {
+                const auto & a = arcs[ai];
+                if (a.left >= leftCount || a.right >= rightCount || a.cap <= 0 || a.unitProfitFull <= 0)
+                    continue;
+                if (a.consumesMeleeSlot)
+                {
+                    if (a.maxMeleeSlots >= 0)
+                        rightMaxMelee[a.right] = std::min(rightMaxMelee[a.right], a.maxMeleeSlots);
+                    if (a.maxMeleeSlots <= 0)
+                        continue;
+                }
+                rightCandArcs[a.right].push_back(ai);
+            }
+
+            for (std::size_t r = 0; r < rightCount; ++r)
+            {
+                auto & cand = rightCandArcs[r];
+                if (cand.empty())
+                    continue;
+                if (cand.size() == 1)
+                {
+                    const auto & a = arcs[cand[0]];
+                    const std::int64_t used = std::min(TeamValueDetail::BIPARTITE_FLOW_SCALE, a.cap);
+                    const MilliFunds contrib = (a.unitProfitFull * used) / TeamValueDetail::BIPARTITE_FLOW_SCALE;
+                    if (contrib > 0)
+                    {
+                        scratch.leftProfit[a.left] = contrib;
+                        scratch.rightProfit[r] = contrib;
+                        scratch.rightUsedFlow[r] = used;
+                        scratch.leftPrimaryRight[a.left] = static_cast<int>(r);
+                    }
+                    continue;
+                }
+                for (const std::size_t ai : cand)
+                    assignedArc[arcs[ai].left] = NO_ARC;
+                auto & curArcs = rightArcs[r];
+                curArcs.clear();
+                int meleeUsed = 0;
+                MilliFunds curVal = 0;
+                for (;;)
+                {
+                    MilliFunds bestGain = 0;
+                    std::size_t bestAi = NO_ARC;
+                    MilliFunds bestNewVal = 0;
+                    for (const std::size_t ai : cand)
+                    {
+                        if (assignedArc[arcs[ai].left] != NO_ARC)
+                            continue;
+                        if (arcs[ai].consumesMeleeSlot && meleeUsed >= rightMaxMelee[r])
+                            continue;
+                        const MilliFunds nv = evalRightNodeProfit(arcs, curArcs, NO_ARC, ai);
+                        const MilliFunds gain = nv - curVal;
+                        if (gain > bestGain || (gain == bestGain && gain > 0 && arcs[ai].left < arcs[bestAi].left))
+                        {
+                            bestGain = gain;
+                            bestAi = ai;
+                            bestNewVal = nv;
+                        }
+                    }
+                    if (bestGain <= 0 || bestAi == NO_ARC)
+                        break;
+                    assignedArc[arcs[bestAi].left] = bestAi;
+                    insertArcSorted(arcs, curArcs, bestAi);
+                    if (arcs[bestAi].consumesMeleeSlot)
+                        ++meleeUsed;
+                    curVal = bestNewVal;
+                }
+                // Match solveSingleShotAssignment Phase 2 when melee-slot capacity blocks Phase-1 greedy additions.
+                if (meleeUsed >= rightMaxMelee[r] && cand.size() > curArcs.size())
+                {
+                    for (;;)
+                    {
+                        bool improved = false;
+                        for (const std::size_t ai : cand)
+                        {
+                            if (assignedArc[arcs[ai].left] != NO_ARC)
+                                continue;
+                            if (arcs[ai].consumesMeleeSlot && meleeUsed >= rightMaxMelee[r])
+                                continue;
+                            const MilliFunds nv = evalRightNodeProfit(arcs, curArcs, NO_ARC, ai);
+                            if (nv > curVal)
+                            {
+                                assignedArc[arcs[ai].left] = ai;
+                                insertArcSorted(arcs, curArcs, ai);
+                                if (arcs[ai].consumesMeleeSlot)
+                                    ++meleeUsed;
+                                curVal = nv;
+                                improved = true;
+                            }
+                        }
+                        if (improved)
+                            continue;
+                        for (std::size_t idx1 = 0; idx1 < curArcs.size() && !improved; ++idx1)
+                        {
+                            const std::size_t ai1Old = curArcs[idx1];
+                            const bool ai1OldMelee = arcs[ai1Old].consumesMeleeSlot;
+                            for (const std::size_t ai2New : cand)
+                            {
+                                if (assignedArc[arcs[ai2New].left] != NO_ARC)
+                                    continue;
+                                const int meleeDelta =
+                                    static_cast<int>(arcs[ai2New].consumesMeleeSlot) - static_cast<int>(ai1OldMelee);
+                                if (meleeDelta > 0 && meleeUsed + meleeDelta > rightMaxMelee[r])
+                                    continue;
+                                const MilliFunds swapped = evalRightNodeProfit(arcs, curArcs, ai1Old, ai2New);
+                                if (swapped > curVal)
+                                {
+                                    removeArcFromRight(curArcs, ai1Old);
+                                    if (ai1OldMelee)
+                                        --meleeUsed;
+                                    assignedArc[arcs[ai1Old].left] = NO_ARC;
+                                    assignedArc[arcs[ai2New].left] = ai2New;
+                                    insertArcSorted(arcs, curArcs, ai2New);
+                                    if (arcs[ai2New].consumesMeleeSlot)
+                                        ++meleeUsed;
+                                    curVal = swapped;
+                                    improved = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!improved)
+                            break;
+                    }
+                }
+                std::int64_t remCap = TeamValueDetail::BIPARTITE_FLOW_SCALE;
+                for (const std::size_t ai : curArcs)
+                {
+                    if (remCap <= 0)
+                        break;
+                    const std::int64_t used = std::min(remCap, arcs[ai].cap);
+                    if (used <= 0)
+                        continue;
+                    const MilliFunds contrib = (arcs[ai].unitProfitFull * used) / TeamValueDetail::BIPARTITE_FLOW_SCALE;
+                    checkedAdd(scratch.leftProfit[arcs[ai].left], contrib);
+                    checkedAdd(scratch.rightProfit[r], contrib);
+                    scratch.rightUsedFlow[r] += used;
+                    scratch.leftPrimaryRight[arcs[ai].left] = static_cast<int>(r);
+                    remCap -= used;
+                }
+            }
+        }
+
         static void evaluatePass2Strategy(
             const UnifiedTeamEvaluator & self,
             UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
@@ -3968,7 +4228,7 @@ namespace Coordinator
                     buildPass2FlowArcs(
                         self, horizon, shooters, defenders, defOccGen, defOccGrid,
                         candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
-                    solveSideFlow(self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
+                    repriceSingleArcPerLeftFlow(totalLeft, dCount, flowArcs, scratch, memo);
                 }
             }
 
