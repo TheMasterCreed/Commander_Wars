@@ -150,6 +150,7 @@ namespace Coordinator
         std::vector<int> deterredShooters;
         std::vector<int> deterredCapShooters;
         FlatIntMap<MilliFunds> deterredF1NetByShooter;
+        FlatIntMap<MilliFunds> executedF1NetByShooter;
         FlatIntMap<MilliFunds> deterredE0RealizedByShooter;
         FlatIntMap<MilliFunds> deterredVacateRealizedByShooter;
         FlatIntMap<std::vector<std::pair<int, TilePoint>>> deterredRetaliatorsByShooter;
@@ -1062,7 +1063,9 @@ namespace Coordinator
                                                   int move, int maxCostBudget) const;
 
         // Module 1: Realized material + silo service.
-        std::optional<MilliFunds> computeUnifiedRealizedMaterial(const ReplyPassEvaluation & eval) const;
+        std::optional<MilliFunds> computeUnifiedRealizedMaterial(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> deterredShooters = {}) const;
         MilliFunds computeMissileServiceValue(const ReplyPassEvaluation & eval) const;
 
         // Module 2: Vacate/wallbreak + F1 counter retaliation (symmetric by forEnemy).
@@ -1074,7 +1077,8 @@ namespace Coordinator
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills = {},
             std::span<const VacateRetaliationStrike> vacateStrikes = {},
-            bool forEnemy = false) const;
+            bool forEnemy = false,
+            std::span<const int> skipShooters = {}) const;
 
         // Module 3: Forward combat continuation Phi = D_ours - D_enemy (symmetric by forEnemy).
         MilliFunds computeSideForwardCombat(

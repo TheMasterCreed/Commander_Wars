@@ -926,7 +926,8 @@ namespace Coordinator
             const F1RetaliationResult & f1Res,
             std::span<const int> deterredShooters)
         {
-            std::optional<MilliFunds> realized = self.computeUnifiedRealizedMaterial(eval);
+            // Both computeUnifiedRealizedMaterial and detVac/detF1 already exclude deterredShooters.
+            std::optional<MilliFunds> realized = self.computeUnifiedRealizedMaterial(eval, deterredShooters);
             if (!realized.has_value())
                 return std::nullopt;
             MilliFunds total = *realized;
@@ -942,13 +943,6 @@ namespace Coordinator
             for (const auto & [e, cap] : f1Res.deterredVacateRealizedByShooter)
                 checkedAdd(detAllSum, cap);
             checkedAdd(total, std::max<MilliFunds>(0, f1Res.minimaxTotal - detAllSum));
-            // Only add back deterred E0 eval.shots because detVac.totalLoss already excluded deterred vacate strikes.
-            for (const int e : deterredShooters)
-            {
-                if (const auto it = f1Res.deterredE0RealizedByShooter.find(e);
-                    it != f1Res.deterredE0RealizedByShooter.end())
-                    checkedAdd(total, it->second);
-            }
             for (const auto & [e, f1Net] : f1Res.deterredF1NetByShooter)
             {
                 if (std::ranges::find(deterredShooters, e) == deterredShooters.end())
@@ -1640,6 +1634,39 @@ namespace Coordinator
                 terminalMatchesFloor = std::tuple{terminal, scorePace} == std::tuple{floorTc, floorPace};
             }
 
+            // Build filteredF1 before Gate 1 so Gate 1 upper bound matches Forward on every deterred branch.
+            F1RetaliationResult filteredF1;
+            const F1RetaliationResult * fwdF1 = &f1Res;
+            if (!f1Res.deterredShooters.empty() || !deterredShooters.empty())
+            {
+                filteredF1.enemyAfterF1 = f1Res.enemyAfterF1;
+                filteredF1.usedFriendlies = f1Res.usedFriendlies;
+                filteredF1.friendlyNextPos = f1Res.friendlyNextPos;
+                filteredF1.friendlyAfterF1 = f1Res.friendlyAfterF1;
+                filteredF1.deterredShooters.assign(deterredShooters.begin(), deterredShooters.end());
+                for (const int e : f1Res.deterredShooters)
+                {
+                    if (std::ranges::find(deterredShooters, e) != deterredShooters.end())
+                        continue;
+                    if (const auto itE = f1Res.deterredEnemyAfterF1ByShooter.find(e);
+                        itE != f1Res.deterredEnemyAfterF1ByShooter.end())
+                    {
+                        filteredF1.enemyAfterF1[e] = itE->second;
+                    }
+                    if (const auto itR = f1Res.deterredRetaliatorsDetailByShooter.find(e);
+                        itR != f1Res.deterredRetaliatorsDetailByShooter.end())
+                    {
+                        for (const auto & [rKi, rDest, rAfter] : itR->second)
+                        {
+                            filteredF1.usedFriendlies.push_back(rKi);
+                            filteredF1.friendlyNextPos[rKi] = rDest;
+                            filteredF1.friendlyAfterF1[rKi] = rAfter;
+                        }
+                    }
+                }
+                fwdF1 = &filteredF1;
+            }
+
             // Economic B&B Gate 1: skip Forward..Stealth when conservative exact upper bound already trails pruneFloor.
             MilliFunds gate1Ub = std::numeric_limits<MilliFunds>::max();
             bool hasGate1Ub = false;
@@ -1649,7 +1676,7 @@ namespace Coordinator
                 MilliFunds fwdUb = 0;
                 MilliFunds restUb1 = 0;
                 MilliFunds sumUb = *realizedOpt;
-                if (computeLiveForwardUpperBound(self, state, f1Res, fwdUb) &&
+                if (computeLiveForwardUpperBound(self, state, *fwdF1, fwdUb) &&
                     computeLiveRestUpperBound(self, eval, state, true, restUb1) &&
                     checkedAdd(sumUb, fwdUb) && checkedAdd(sumUb, restUb1))
                 {
@@ -1684,38 +1711,6 @@ namespace Coordinator
             }
 
             profile.next(Profile::Phase::Forward);
-            F1RetaliationResult filteredF1;
-            const F1RetaliationResult * fwdF1 = &f1Res;
-            if (!f1Res.deterredShooters.empty())
-            {
-                // Preserve executed F1 retaliations for all non-deterred shooters (including partial-deterrence branches).
-                filteredF1.enemyAfterF1 = f1Res.enemyAfterF1;
-                filteredF1.usedFriendlies = f1Res.usedFriendlies;
-                filteredF1.friendlyNextPos = f1Res.friendlyNextPos;
-                filteredF1.friendlyAfterF1 = f1Res.friendlyAfterF1;
-                filteredF1.deterredShooters.assign(deterredShooters.begin(), deterredShooters.end());
-                for (const int e : f1Res.deterredShooters)
-                {
-                    if (std::ranges::find(deterredShooters, e) != deterredShooters.end())
-                        continue;
-                    if (const auto itE = f1Res.deterredEnemyAfterF1ByShooter.find(e);
-                        itE != f1Res.deterredEnemyAfterF1ByShooter.end())
-                    {
-                        filteredF1.enemyAfterF1[e] = itE->second;
-                    }
-                    if (const auto itR = f1Res.deterredRetaliatorsDetailByShooter.find(e);
-                        itR != f1Res.deterredRetaliatorsDetailByShooter.end())
-                    {
-                        for (const auto & [rKi, rDest, rAfter] : itR->second)
-                        {
-                            filteredF1.usedFriendlies.push_back(rKi);
-                            filteredF1.friendlyNextPos[rKi] = rDest;
-                            filteredF1.friendlyAfterF1[rKi] = rAfter;
-                        }
-                    }
-                }
-                fwdF1 = &filteredF1;
-            }
             // Compute forward combat first so m_fast->overmatch and post-F1 state stay consistent downstream.
             F1ForwardOutcome f1FwdOut;
             const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false, &f1FwdOut);
@@ -1997,6 +1992,39 @@ namespace Coordinator
             using Profile = UnifiedTeamEvaluator::EvaluationProfile;
             Profile::Timer profile(self.m_evaluationProfile.get(), Profile::Phase::Vacate);
             return self.computeVacateRetaliationLoss(eval, deterredShooters, false);
+        }
+
+        static bool applyDeterredBranch(
+            UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
+            std::span<const int> detSet,
+            std::int32_t abandonedCapPts,
+            const UnifiedTeamScore * pruneFloor,
+            std::int64_t workBefore,
+            bool trackEconSnap,
+            UnifiedTeamScore & polScore,
+            std::vector<std::uint8_t> & bestEconConcededMask,
+            std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries)
+        {
+            const VacateRetaliationResult detVac = evaluateVacate(self, eval, detSet);
+            const F1RetaliationResult detF1 =
+                self.computeF1RetaliationValue(eval, detVac.kills, detVac.strikes, false, detSet);
+            const UnifiedTeamScore detScore = evaluateOutcome(
+                self, eval, detVac.kills, detVac, detF1, detSet, abandonedCapPts, 0, pruneFloor,
+                workBefore, nullptr);
+            if (self.m_workerNeedsMainThread)
+                return false;
+            if (!detScore.valid || polScore.strictlyBetterThan(detScore))
+            {
+                polScore = detScore;
+                if (trackEconSnap)
+                {
+                    if (self.m_fast && self.m_fast->overmatch.friendlyConcededMask.size() == self.m_unitCount)
+                        bestEconConcededMask = self.m_fast->overmatch.friendlyConcededMask;
+                    bestEconTrWinEntries = self.m_lastEconTrWinEntries;
+                }
+            }
+            return true;
         }
     };
 
@@ -4350,33 +4378,104 @@ namespace Coordinator
             };
             const bool prunedBeforeDeter = losesToFloorBeforeDeter(polScore);
 
-            // P0-4: if any enemy E0 shooter is deterred, re-evaluate full deterred counterfactual preserving HQ safety & all caches.
+            // Minimax E0 deterrence closure: enemy may decline any net-punished or jointly unprofitable E0 attacks.
             bool ranDeterredEval = false;
-            if (!prunedBeforeDeter && !f1Res.deterredShooters.empty())
+            std::vector<std::uint8_t> bestEconConcededMask;
+            std::vector<WorkerEvalResult::TransportWinEntry> bestEconTrWinEntries;
+            if (pi == 0)
             {
-                ranDeterredEval = true;
-                const VacateRetaliationResult detVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredShooters);
-                const UnifiedTeamScore detScore = EvalCoreHelper::evaluateOutcome(
-                    *this, eval, detVac.kills, detVac, f1Res, f1Res.deterredShooters, abandonedCapPts, 0, pruneFloor,
-                    workBefore, nullptr);
-                if (m_workerNeedsMainThread)
-                    return worstScore;
-                if (!detScore.valid || polScore.strictlyBetterThan(detScore))
-                    polScore = detScore;
+                if (m_fast && m_fast->overmatch.friendlyConcededMask.size() == m_unitCount)
+                    bestEconConcededMask = m_fast->overmatch.friendlyConcededMask;
+                bestEconTrWinEntries = m_lastEconTrWinEntries;
             }
-            if (!prunedBeforeDeter && polScore.valid && !losesToFloorBeforeDeter(polScore) &&
-                !f1Res.deterredCapShooters.empty() &&
-                f1Res.deterredCapShooters.size() < f1Res.deterredShooters.size())
+            if (!prunedBeforeDeter && (!eval.shots.empty() || !vacRes.strikes.empty()))
             {
-                ranDeterredEval = true;
-                const VacateRetaliationResult detCapVac = EvalCoreHelper::evaluateVacate(*this, eval, f1Res.deterredCapShooters);
-                const UnifiedTeamScore detCapScore = EvalCoreHelper::evaluateOutcome(
-                    *this, eval, detCapVac.kills, detCapVac, f1Res, f1Res.deterredCapShooters, abandonedCapPts, 0, pruneFloor,
-                    workBefore, nullptr);
-                if (m_workerNeedsMainThread)
-                    return worstScore;
-                if (!detCapScore.valid || polScore.strictlyBetterThan(detCapScore))
-                    polScore = detCapScore;
+                std::vector<int> allE0Shooters;
+                FlatIntMap<MilliFunds> e0GainByShooter;
+                for (const auto & shot : eval.shots)
+                {
+                    if (shot.shooterIndex < 0)
+                        continue;
+                    allE0Shooters.push_back(shot.shooterIndex);
+                    MilliFunds targetCap = shot.targetCapital;
+                    if (!m_local.ownFire && targetCap == 0 && shot.hpStepsAfter < shot.hpStepsBefore &&
+                        shot.targetKnowledge >= 0 && static_cast<std::size_t>(shot.targetKnowledge) < m_local.units.size())
+                    {
+                        const MilliFunds tCost = m_local.units[static_cast<std::size_t>(shot.targetKnowledge)].replacementCost;
+                        if (tCost > 0)
+                        {
+                            targetCap = combatCapitalLoss(
+                                tCost, static_cast<double>(shot.hpStepsBefore), static_cast<double>(shot.hpStepsAfter));
+                        }
+                    }
+                    MilliFunds gain = targetCap - shot.counterCapital;
+                    if (shot.hpStepsAfter <= 0 && shot.targetKnowledge >= 0 &&
+                        static_cast<std::size_t>(shot.targetKnowledge) < m_local.units.size())
+                    {
+                        checkedAdd(gain, m_local.units[static_cast<std::size_t>(shot.targetKnowledge)].loadedCargoCost);
+                    }
+                    if (gain > 0)
+                        checkedAdd(e0GainByShooter[shot.shooterIndex], gain);
+                }
+                for (const auto & vs : vacRes.strikes)
+                {
+                    if (vs.attackerKi < 0 || vs.netGain <= 0)
+                        continue;
+                    allE0Shooters.push_back(vs.attackerKi);
+                    checkedAdd(e0GainByShooter[vs.attackerKi], vs.netGain);
+                }
+                std::ranges::sort(allE0Shooters);
+                allE0Shooters.erase(std::unique(allE0Shooters.begin(), allE0Shooters.end()), allE0Shooters.end());
+
+                std::vector<int> execPunished(f1Res.deterredShooters.begin(), f1Res.deterredShooters.end());
+                for (const int e : allE0Shooters)
+                {
+                    MilliFunds punish = 0;
+                    if (const auto it = f1Res.executedF1NetByShooter.find(e); it != f1Res.executedF1NetByShooter.end())
+                        checkedAdd(punish, it->second);
+                    if (const auto it = f1Res.deterredF1NetByShooter.find(e); it != f1Res.deterredF1NetByShooter.end())
+                        checkedAdd(punish, it->second);
+                    if (m_fast && static_cast<std::size_t>(e) < m_fast->overmatch.enemyOvermatchLoss.size())
+                        checkedAdd(punish, m_fast->overmatch.enemyOvermatchLoss[static_cast<std::size_t>(e)]);
+                    const auto gIt = e0GainByShooter.find(e);
+                    const MilliFunds eGain = (gIt != e0GainByShooter.end()) ? gIt->second : 0;
+                    if (punish > eGain)
+                        execPunished.push_back(e);
+                }
+                std::ranges::sort(execPunished);
+                execPunished.erase(std::unique(execPunished.begin(), execPunished.end()), execPunished.end());
+
+                if (!execPunished.empty())
+                {
+                    ranDeterredEval = true;
+                    if (!EvalCoreHelper::applyDeterredBranch(
+                            *this, eval, execPunished, abandonedCapPts, pruneFloor, workBefore,
+                            pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries))
+                        return worstScore;
+                }
+                if (polScore.valid && !losesToFloorBeforeDeter(polScore) &&
+                    !allE0Shooters.empty() && allE0Shooters != execPunished)
+                {
+                    ranDeterredEval = true;
+                    if (!EvalCoreHelper::applyDeterredBranch(
+                            *this, eval, allE0Shooters, abandonedCapPts, pruneFloor, workBefore,
+                            pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries))
+                        return worstScore;
+                }
+                if (polScore.valid && !losesToFloorBeforeDeter(polScore) && !f1Res.deterredCapShooters.empty())
+                {
+                    std::vector<int> detCaps(f1Res.deterredCapShooters.begin(), f1Res.deterredCapShooters.end());
+                    std::ranges::sort(detCaps);
+                    detCaps.erase(std::unique(detCaps.begin(), detCaps.end()), detCaps.end());
+                    if (detCaps != execPunished && detCaps != allE0Shooters)
+                    {
+                        ranDeterredEval = true;
+                        if (!EvalCoreHelper::applyDeterredBranch(
+                                *this, eval, detCaps, abandonedCapPts, pruneFloor, workBefore,
+                                pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries))
+                            return worstScore;
+                    }
+                }
             }
             if (!polScore.valid || m_workerNeedsMainThread)
                 return worstScore;
@@ -4388,9 +4487,8 @@ namespace Coordinator
                 hasEconGeoSnapshot = true;
                 hasEconomic = true;
                 bestPolicyWorst = polScore;
-                m_lastEconConcededMask.clear();
-                if (m_fast && m_fast->overmatch.friendlyConcededMask.size() == m_unitCount)
-                    m_lastEconConcededMask = m_fast->overmatch.friendlyConcededMask;
+                m_lastEconConcededMask = std::move(bestEconConcededMask);
+                m_lastEconTrWinEntries = std::move(bestEconTrWinEntries);
             }
             else if (!bestPolicyWorst.valid || bestPolicyWorst.strictlyBetterThan(polScore))
             {

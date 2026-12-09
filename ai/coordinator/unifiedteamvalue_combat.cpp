@@ -896,6 +896,7 @@ namespace Coordinator
         struct F1RetaliationCtx
         {
             const UnifiedTeamEvaluator & self;
+            const ReplyPassEvaluation & eval;
             const UnifiedTeamEvaluator::PostReplyBoardState & state;
             bool forEnemy{false};
             std::span<const int> capperShooters;
@@ -912,6 +913,74 @@ namespace Coordinator
             std::vector<TilePoint> & claimedF1Squares;
             F1RetaliationResult & res;
         };
+
+        // Match ourF1 by allowing an uncommitted, non-capturing mobile friendly to vacate an F1 square.
+        static bool canFriendlyVacateF1Square(
+            const F1RetaliationCtx & ctx, TilePoint sq, int moverKi)
+        {
+            const auto & self = ctx.self;
+            if (sq.x < 0 || sq.x >= self.m_local.width || sq.y < 0 || sq.y >= self.m_local.height)
+                return false;
+            const std::size_t idx =
+                static_cast<std::size_t>(sq.y) * static_cast<std::size_t>(self.m_local.width) +
+                static_cast<std::size_t>(sq.x);
+            if (ctx.occRetGenGrid[idx] != ctx.occRetGen)
+                return true;
+            const int occKi = ctx.occRetKiGrid[idx];
+            if (occKi == moverKi)
+                return true;
+            if (occKi < 0 || static_cast<std::size_t>(occKi) >= self.m_local.units.size())
+                return false;
+            const auto & occPawn = self.m_local.units[static_cast<std::size_t>(occKi)];
+            if (occPawn.movement <= 0)
+                return false;
+            for (const auto & ru : ctx.readyUnits)
+            {
+                if (ru.ki == occKi && ru.used)
+                    return false;
+            }
+            if (occPawn.capper && static_cast<std::size_t>(occKi) < self.m_knowledge.units().size() &&
+                self.m_knowledge.units()[static_cast<std::size_t>(occKi)].capturePoints > 0)
+            {
+                return false;
+            }
+            if (!ctx.forEnemy && static_cast<std::size_t>(occKi) < ctx.state.actorSlotForKi.size())
+            {
+                const int slot = ctx.state.actorSlotForKi[static_cast<std::size_t>(occKi)];
+                if (slot != NO_UNIT && static_cast<std::size_t>(slot) < ctx.eval.actors.size())
+                {
+                    const auto & act = ctx.eval.actors[static_cast<std::size_t>(slot)];
+                    const auto & mem = self.m_problem.actors()[static_cast<std::size_t>(act.actorSlot)];
+                    const auto & cand = mem.candidates[static_cast<std::size_t>(act.candidateIndex)];
+                    if (mem.stockRow != NO_STOCK_ROW && cand.capture.has_value() && cand.capture->turnsUntilOwned > 0)
+                        return false;
+                }
+            }
+            const int occGrid = self.effectiveGridId(self.pawnTravelGrid(occPawn));
+            if (occGrid < 0 || static_cast<std::size_t>(occGrid) >= self.m_local.grids.size())
+                return false;
+            const auto & grid = self.m_local.grids[static_cast<std::size_t>(occGrid)];
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                const TilePoint nb{sq.x + step.dx, sq.y + step.dy};
+                if (!grid.onGrid(nb.x, nb.y))
+                    continue;
+                const std::size_t nbIdx =
+                    static_cast<std::size_t>(nb.y) * static_cast<std::size_t>(self.m_local.width) +
+                    static_cast<std::size_t>(nb.x);
+                if (ctx.occOppGenGrid[nbIdx] == ctx.occOppGen)
+                    continue;
+                if (ctx.occRetGenGrid[nbIdx] == ctx.occRetGen && ctx.occRetKiGrid[nbIdx] != moverKi)
+                    continue;
+                if (std::ranges::find(ctx.claimedF1Squares, nb) != ctx.claimedF1Squares.end())
+                    continue;
+                const std::int32_t stepCost = grid.uncheckedCost(nbIdx, dir);
+                if (stepCost >= 0 && stepCost <= occPawn.movement)
+                    return true;
+            }
+            return false;
+        }
 
         static void evalRangedSquare(
             F1RetaliationCtx & ctx, int e, const CombatPawn & ep, TilePoint firingTile,
@@ -1128,9 +1197,7 @@ namespace Coordinator
                                         continue;
                                     if (std::ranges::find(ctx.claimedF1Squares, sq) != ctx.claimedF1Squares.end())
                                         continue;
-                                    const std::size_t sIdx = static_cast<std::size_t>(sy) * static_cast<std::size_t>(self.m_local.width) +
-                                        static_cast<std::size_t>(sx);
-                                    if (ctx.occRetGenGrid[sIdx] == ctx.occRetGen && sq != r.pos)
+                                    if (!canFriendlyVacateF1Square(ctx, sq, r.ki))
                                         continue;
                                     if (self.canMoverReachFiringSquare(r.ki, r.pos, sq, r.move, ctx.occOppGen, INVALID_TILE,
                                                                        ctx.occOppGenGrid, ctx.occOppKiGrid))
@@ -1164,9 +1231,7 @@ namespace Coordinator
                             continue;
                         if (std::ranges::find(ctx.claimedF1Squares, adj) != ctx.claimedF1Squares.end())
                             continue;
-                        const std::size_t aIdx = static_cast<std::size_t>(adj.y) * static_cast<std::size_t>(self.m_local.width) +
-                            static_cast<std::size_t>(adj.x);
-                        if (ctx.occRetGenGrid[aIdx] == ctx.occRetGen && adj != r.pos)
+                        if (!canFriendlyVacateF1Square(ctx, adj, r.ki))
                             continue;
                         if (!self.canMoverReachFiringSquare(r.ki, r.pos, adj, r.move, ctx.occOppGen, INVALID_TILE,
                                                             ctx.occOppGenGrid, ctx.occOppKiGrid))
@@ -1299,6 +1364,7 @@ namespace Coordinator
                         ctx.res.friendlyNextPos[ws.retKi] = ws.retDest;
                         ctx.res.friendlyAfterF1[ws.retKi] = ws.afterCounter;
                     }
+                    checkedAdd(ctx.res.executedF1NetByShooter[e], waveTotalNet);
                     checkedAdd(ctx.res.minimaxTotal, waveTotalNet);
                 }
             }
@@ -1792,7 +1858,8 @@ namespace Coordinator
         return CombatHelper::computeMissileServiceValueImpl(*this, eval, nullptr, nullptr, nullptr);
     }
 
-    std::optional<MilliFunds> UnifiedTeamEvaluator::computeUnifiedRealizedMaterial(const ReplyPassEvaluation & eval) const
+    std::optional<MilliFunds> UnifiedTeamEvaluator::computeUnifiedRealizedMaterial(
+        const ReplyPassEvaluation & eval, std::span<const int> deterredShooters) const
     {
         MilliFunds net = 0;
         std::vector<std::uint8_t> cargoCredited(m_local.units.size(), 0);
@@ -1847,6 +1914,9 @@ namespace Coordinator
         }
         for (const auto & shot : eval.shots)
         {
+            if (!deterredShooters.empty() &&
+                std::ranges::find(deterredShooters, shot.shooterIndex) != deterredShooters.end())
+                continue;
             MilliFunds targetCap = shot.targetCapital;
             if (!m_local.ownFire && targetCap == 0 && shot.hpStepsAfter < shot.hpStepsBefore &&
                 shot.targetKnowledge >= 0 && static_cast<std::size_t>(shot.targetKnowledge) < m_local.units.size())
@@ -3014,7 +3084,8 @@ namespace Coordinator
 
     F1RetaliationResult UnifiedTeamEvaluator::computeF1RetaliationValue(
         const ReplyPassEvaluation & eval, std::span<const int> vacateKills,
-        std::span<const VacateRetaliationStrike> vacateStrikes, bool forEnemy) const
+        std::span<const VacateRetaliationStrike> vacateStrikes, bool forEnemy,
+        std::span<const int> skipShooters) const
     {
         F1RetaliationResult res;
         if (m_stockField.horizonTurns() == 1)
@@ -3024,9 +3095,9 @@ namespace Coordinator
         if (!m_local.weapon && !m_local.weaponSlots)
             return res;
         const PostReplyBoardState state =
-            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty())
+            (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && skipShooters.empty())
             ? m_fast->postReplyState
-            : buildPostReplyBoardState(eval, vacateKills, {});
+            : buildPostReplyBoardState(eval, vacateKills, skipShooters);
 
         std::vector<ReadyRetaliator> readyUnits;
         readyUnits.reserve(m_unitCount);
@@ -3130,6 +3201,9 @@ namespace Coordinator
             {
                 if (s.shooterIndex < 0 || static_cast<std::size_t>(s.shooterIndex) >= e0RealizedByShooter.size())
                     continue;
+                if (!skipShooters.empty() &&
+                    std::ranges::find(skipShooters, s.shooterIndex) != skipShooters.end())
+                    continue;
                 MilliFunds realizedStake = std::max<MilliFunds>(0, s.targetCapital - s.counterCapital);
                 if (s.hpStepsAfter <= 0 &&
                     s.targetKnowledge >= 0 && static_cast<std::size_t>(s.targetKnowledge) < m_local.units.size() &&
@@ -3179,7 +3253,7 @@ namespace Coordinator
         std::vector<TilePoint> claimedF1Squares;
 
         CombatHelper::F1RetaliationCtx retCtx{
-            *this, state, forEnemy, capperShooters, liveOpponents,
+            *this, eval, state, forEnemy, capperShooters, liveOpponents,
             occRetGen, occRetGenGrid, occRetKiGrid,
             occOppGen, occOppGenGrid, occOppKiGrid,
             readyUnits, shooterRemHpVal, shooterRemHpSet, claimedF1Squares, res
@@ -3191,6 +3265,9 @@ namespace Coordinator
             {
                 if (shot.shooterIndex < 0 || static_cast<std::size_t>(shot.shooterIndex) >= e0RealizedByShooter.size())
                     continue;
+                if (!skipShooters.empty() &&
+                    std::ranges::find(skipShooters, shot.shooterIndex) != skipShooters.end())
+                    continue;
                 CombatHelper::retaliateAgainst(
                     retCtx, shot.shooterIndex, shot.firingTile,
                     e0RealizedByShooter[static_cast<std::size_t>(shot.shooterIndex)], false);
@@ -3199,6 +3276,9 @@ namespace Coordinator
             for (const auto & vs : vacateStrikes)
             {
                 if (vs.attackerKi < 0 || vs.netGain <= 0)
+                    continue;
+                if (!skipShooters.empty() &&
+                    std::ranges::find(skipShooters, vs.attackerKi) != skipShooters.end())
                     continue;
                 MilliFunds vRealized = vs.netGain;
                 CombatHelper::retaliateAgainst(retCtx, vs.attackerKi, vs.firingTile, vRealized, true);
