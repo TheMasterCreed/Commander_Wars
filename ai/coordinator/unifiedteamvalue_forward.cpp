@@ -3686,7 +3686,8 @@ namespace Coordinator
             std::vector<double> & t1StrikeDmgOut,
             Pass2ArcCoverMode coverMode = Pass2ArcCoverMode::SoloCovered,
             std::span<const std::uint8_t> forceSoloArc = {},
-            std::span<const int> restrictTargetByShooter = {})
+            std::span<const int> restrictTargetByShooter = {},
+            std::span<const std::uint8_t> excludeShooter = {})
         {
             const std::size_t dCount = defenders.size();
             candidatesOut.clear();
@@ -3696,6 +3697,8 @@ namespace Coordinator
             for (std::size_t arcIdx = 0; arcIdx < arcsIn.size(); ++arcIdx)
             {
                 const auto & pa = arcsIn[arcIdx];
+                if (!excludeShooter.empty() && pa.si < excludeShooter.size() && excludeShooter[pa.si] != 0)
+                    continue;
                 if (!restrictTargetByShooter.empty())
                 {
                     if (pa.si >= restrictTargetByShooter.size() ||
@@ -4644,7 +4647,8 @@ namespace Coordinator
             std::vector<std::uint8_t> * penalizedOut = nullptr,
             std::vector<int> * stratTargetOut = nullptr,
             std::vector<int> * restrictOut = nullptr,
-            const std::vector<int> * skipIfSameRestrict = nullptr)
+            const std::vector<int> * skipIfSameRestrict = nullptr,
+            std::span<const std::uint8_t> excludeShooter = {})
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
@@ -4656,7 +4660,7 @@ namespace Coordinator
             auto & tmpT1Dmg = fwdScratch.coverTmpT1Dmg;
             populatePass2Candidates(
                 horizon, shooters, defenders, pendingArcs, candidates, indirectArcs,
-                tmpBestTurn, tmpT1Dmg, coverMode, forceSoloArc);
+                tmpBestTurn, tmpT1Dmg, coverMode, forceSoloArc, {}, excludeShooter);
             if (candidates.empty())
             {
                 out.totalNet = 0;
@@ -4711,7 +4715,7 @@ namespace Coordinator
                 {
                     populatePass2Candidates(
                         horizon, shooters, defenders, pendingArcs, candidates, indirectArcs,
-                        tmpBestTurn, tmpT1Dmg, Pass2ArcCoverMode::Uncovered, {}, restrictTarget);
+                        tmpBestTurn, tmpT1Dmg, Pass2ArcCoverMode::Uncovered, {}, restrictTarget, excludeShooter);
                     totalLeft = sCount;
                     extraOwner.clear();
                     buildPass2FlowArcs(
@@ -4991,10 +4995,12 @@ namespace Coordinator
             auto & strat2Target = fwdScratch.coverStrat2Target;
 
             std::vector<int> wave1RestrictTarget;
+            std::vector<std::uint8_t> wave1Dropped;
+            std::vector<std::uint8_t> wave3Dropped;
             evaluatePass2Strategy(
                 self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                 scratch, fwdScratch, Pass2ArcCoverMode::SoloCovered, {}, soloBestTurn, soloT1Dmg, wave1,
-                nullptr, nullptr, nullptr, &wave1RestrictTarget);
+                &wave1Dropped, nullptr, nullptr, &wave1RestrictTarget);
             evaluatePass2Strategy(
                 self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                 scratch, fwdScratch, Pass2ArcCoverMode::Uncovered, {}, soloBestTurn, soloT1Dmg, wave2,
@@ -5061,15 +5067,64 @@ namespace Coordinator
                     hasWave3 = evaluatePass2Strategy(
                         self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                         scratch, fwdScratch, Pass2ArcCoverMode::SelectiveSolo, forceSoloArc, soloBestTurn, soloT1Dmg, wave3,
-                        nullptr, nullptr, nullptr, nullptr, &wave1RestrictTarget);
+                        &wave3Dropped, nullptr, nullptr, nullptr, &wave1RestrictTarget);
                 }
             }
 
             const Pass2WaveOutcome * winner = &wave1;
+            const std::vector<std::uint8_t> * winnerDropped = &wave1Dropped;
             if (wave2.totalNet > winner->totalNet)
+            {
                 winner = &wave2;
+                winnerDropped = &droppedMask;
+            }
             if (hasWave3 && wave3.totalNet > winner->totalNet)
+            {
                 winner = &wave3;
+                winnerDropped = &wave3Dropped;
+            }
+
+            // Re-solve excluding cover-dropped shooters so they cannot steal and orphan a teammate's target.
+            bool anyDropped = false;
+            for (const std::uint8_t d : *winnerDropped)
+            {
+                if (d != 0)
+                {
+                    anyDropped = true;
+                    break;
+                }
+            }
+            Pass2WaveOutcome reoptWinner;
+            if (anyDropped)
+            {
+                std::vector<std::uint8_t> excluded = *winnerDropped;
+                std::vector<std::uint8_t> trialDropped;
+                Pass2WaveOutcome reoptTrial;
+                for (std::size_t iter = 0; iter < sCount; ++iter)
+                {
+                    trialDropped.clear();
+                    evaluatePass2Strategy(
+                        self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
+                        scratch, fwdScratch, Pass2ArcCoverMode::Uncovered, {}, soloBestTurn, soloT1Dmg, reoptTrial,
+                        &trialDropped, nullptr, nullptr, nullptr, nullptr, excluded);
+                    if (reoptTrial.totalNet > winner->totalNet)
+                    {
+                        reoptWinner = std::move(reoptTrial);
+                        winner = &reoptWinner;
+                    }
+                    bool addedExcluded = false;
+                    for (std::size_t si = 0; si < sCount && si < trialDropped.size(); ++si)
+                    {
+                        if (trialDropped[si] != 0 && excluded[si] == 0)
+                        {
+                            excluded[si] = 1;
+                            addedExcluded = true;
+                        }
+                    }
+                    if (!addedExcluded)
+                        break;
+                }
+            }
 
             rightProfitOut = winner->rightProfit;
             rightUsedOut = winner->rightUsed;
