@@ -53,6 +53,27 @@ namespace Coordinator
         MilliFunds total() const;
     };
 
+    struct TileSweepForwardArc
+    {
+        int attackerKi{NO_UNIT};
+        int targetKi{NO_UNIT};
+        int turn{0};
+        MilliFunds value{0};
+    };
+
+    struct TileSweepForwardCapture
+    {
+        MilliFunds ourF1{0};
+        MilliFunds oppF1{0};
+        MilliFunds dOurs2{0};
+        MilliFunds dOpps2{0};
+        MilliFunds net{0};
+        std::vector<TileSweepForwardArc> ourArcs;
+        std::vector<TileSweepForwardArc> oppArcs;
+    };
+
+    void setTileSweepForwardCapture(TileSweepForwardCapture * capture) noexcept;
+
     struct UnifiedTeamScore
     {
         bool valid{false};

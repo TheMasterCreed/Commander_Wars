@@ -3936,6 +3936,118 @@ namespace Coordinator
                 ctx.runPostPairConvergenceAndPolish(convergenceProfile ? &convergenceProfile : nullptr);
             });
         }
+
+        QByteArray formatSweepArcsJson(const std::vector<TileSweepForwardArc> & arcs)
+        {
+            QByteArray out = "[";
+            for (std::size_t i = 0; i < arcs.size(); ++i)
+            {
+                if (i > 0)
+                    out += ",";
+                out += "[" + QByteArray::number(arcs[i].attackerKi) + "," +
+                    QByteArray::number(arcs[i].targetKi) + "," +
+                    QByteArray::number(arcs[i].turn) + "," +
+                    QByteArray::number(static_cast<qint64>(arcs[i].value)) + "]";
+            }
+            out += "]";
+            return out;
+        }
+
+        // Single-threaded post-search diagnostic sweep gated on COW_TILE_SWEEP_DUMP.
+        void runTileSweepDumpIfEnabled(
+            const MasterAssignmentProblem & problem,
+            const BattlefieldKnowledge & knowledge,
+            std::int64_t & work,
+            UnifiedTeamEvaluator & evaluator,
+            const UnifiedTeamSearchResult & out)
+        {
+            const QString sweepPath = qEnvironmentVariable("COW_TILE_SWEEP_DUMP");
+            if (sweepPath.isEmpty() || out.bestTeam.empty())
+                return;
+            static int s_sweepSeq = 0;
+            const int curSeq = ++s_sweepSeq;
+            const std::int64_t savedWork = work;
+            QFile sf(sweepPath);
+            if (!sf.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+                return;
+
+            const auto & ku = knowledge.units();
+            QByteArray hdr = "{\"type\":\"plan\",\"seq\":" + QByteArray::number(curSeq) +
+                ",\"observer\":" + QByteArray::number(knowledge.observerId()) + ",\"units\":[";
+            for (std::size_t i = 0; i < ku.size(); ++i)
+            {
+                if (i > 0)
+                    hdr += ",";
+                hdr += "{\"ki\":" + QByteArray::number(static_cast<int>(i)) +
+                    ",\"id\":\"" + ku[i].unitId.toUtf8() + "\"" +
+                    ",\"owner\":" + QByteArray::number(ku[i].ownerId) +
+                    ",\"x\":" + QByteArray::number(ku[i].x) +
+                    ",\"y\":" + QByteArray::number(ku[i].y) +
+                    ",\"hp\":" + QByteArray::number(ku[i].hpRounded) +
+                    ",\"val\":" + QByteArray::number(ku[i].unitValue) + "}";
+            }
+            hdr += "]}\n";
+            sf.write(hdr);
+
+            TileSweepForwardCapture capture;
+            setTileSweepForwardCapture(&capture);
+            std::vector<int> trial = out.bestTeam;
+            const auto & actors = problem.actors();
+            for (std::size_t ai = 0; ai < actors.size() && ai < trial.size(); ++ai)
+            {
+                const auto & actor = actors[ai];
+                const int chosenCand = out.bestTeam[ai];
+                const QByteArray unitType = (actor.knowledgeUnitIndex >= 0 &&
+                    static_cast<std::size_t>(actor.knowledgeUnitIndex) < ku.size())
+                    ? ku[static_cast<std::size_t>(actor.knowledgeUnitIndex)].unitId.toUtf8()
+                    : QByteArray("?");
+                for (int ci = 0; ci < static_cast<int>(actor.candidates.size()); ++ci)
+                {
+                    const auto & cand = actor.candidates[static_cast<std::size_t>(ci)];
+                    trial[ai] = ci;
+                    work = UNIFIED_FULL_SEARCH_WORK_BUDGET;
+                    capture = TileSweepForwardCapture{};
+                    const UnifiedTeamScore sc = evaluator.evaluate(
+                        trial, nullptr, nullptr, out.bestFireOrders, out.bestFireOrders.empty());
+                    if (!sc.valid)
+                        continue;
+                    const MilliFunds stockOnly = sc.ledger.postReplyPropertyAndStrategicPhi + sc.ownCaptureRisk;
+                    QByteArray line = "{\"type\":\"cand\",\"seq\":" + QByteArray::number(curSeq) +
+                        ",\"actor\":" + QByteArray::number(static_cast<int>(ai)) +
+                        ",\"ki\":" + QByteArray::number(actor.knowledgeUnitIndex) +
+                        ",\"uid\":" + QByteArray::number(actor.engineUnitId) +
+                        ",\"unit\":\"" + unitType + "\"" +
+                        ",\"from\":[" + QByteArray::number(cand.origin.x) + "," + QByteArray::number(cand.origin.y) + "]" +
+                        ",\"ci\":" + QByteArray::number(ci) +
+                        ",\"chosen\":" + QByteArray(ci == chosenCand ? "1" : "0") +
+                        ",\"to\":[" + QByteArray::number(cand.destination.x) + "," + QByteArray::number(cand.destination.y) + "]" +
+                        ",\"kind\":" + QByteArray::number(static_cast<int>(cand.actionKind)) +
+                        ",\"tgt\":[" + QByteArray::number(cand.target.x) + "," + QByteArray::number(cand.target.y) + "]" +
+                        ",\"worst\":" + QByteArray::number(static_cast<qint64>(sc.worstEconomicValue)) +
+                        ",\"mat\":" + QByteArray::number(static_cast<qint64>(sc.ledger.realizedMaterial)) +
+                        ",\"ourF1\":" + QByteArray::number(static_cast<qint64>(capture.ourF1)) +
+                        ",\"oppF1\":" + QByteArray::number(static_cast<qint64>(capture.oppF1)) +
+                        ",\"dOurs2\":" + QByteArray::number(static_cast<qint64>(capture.dOurs2)) +
+                        ",\"dOpps2\":" + QByteArray::number(static_cast<qint64>(capture.dOpps2)) +
+                        ",\"fwd\":" + QByteArray::number(static_cast<qint64>(sc.ledger.forwardCombatPhi)) +
+                        ",\"stock\":" + QByteArray::number(static_cast<qint64>(stockOnly)) +
+                        ",\"stratRisk\":" + QByteArray::number(static_cast<qint64>(sc.ownCaptureRisk)) +
+                        ",\"openSites\":" + QByteArray::number(static_cast<qint64>(sc.ledger.productionOpenSitePhi)) +
+                        ",\"repFuel\":" + QByteArray::number(static_cast<qint64>(sc.ledger.repairAndFuelPhi)) +
+                        ",\"tr\":" + QByteArray::number(static_cast<qint64>(sc.ledger.transportMarginalPhi)) +
+                        ",\"geo\":" + QByteArray::number(static_cast<qint64>(sc.geodesicProgress)) +
+                        ",\"pol\":" + QByteArray::number(static_cast<int>(sc.bindingPolicy)) +
+                        ",\"bTgt\":" + QByteArray::number(sc.bindingTargetUnit) +
+                        ",\"ourArcs\":" + formatSweepArcsJson(capture.ourArcs) +
+                        ",\"oppArcs\":" + formatSweepArcsJson(capture.oppArcs) + "}\n";
+                    sf.write(line);
+                }
+                trial[ai] = chosenCand;
+            }
+            setTileSweepForwardCapture(nullptr);
+            sf.flush();
+            work = savedWork;
+        }
     } // namespace
 
     UnifiedTeamSearchResult optimizeUnifiedTeam(
@@ -3985,6 +4097,7 @@ namespace Coordinator
             out.bestTeam != std::vector<int>(startingTeam.begin(), startingTeam.end()) ||
             !out.bestFireOrders.empty();
         out.improved = teamOrOrderChanged && out.bestScore.strictlyBetterThan(out.baselineScore);
+        runTileSweepDumpIfEnabled(problem, knowledge, work, evaluator, out);
         return out;
     }
 }

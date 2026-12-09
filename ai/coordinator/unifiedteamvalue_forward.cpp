@@ -3,6 +3,7 @@
 #include "ai/coordinator/unifiedthreadpool.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <condition_variable>
@@ -15,6 +16,16 @@
 
 namespace Coordinator
 {
+    namespace
+    {
+        std::atomic<TileSweepForwardCapture *> s_tileSweepCapture{nullptr};
+    } // namespace
+
+    void setTileSweepForwardCapture(TileSweepForwardCapture * capture) noexcept
+    {
+        s_tileSweepCapture.store(capture, std::memory_order_release);
+    }
+
     struct UnifiedTeamEvaluator::CoverEvalScratch
     {
         struct EligibleCoverDefender
@@ -7601,7 +7612,8 @@ namespace Coordinator
                 : nullptr;
         ForwardCombatMemoState * localFwd = m_fast ? m_fast->forwardMemo.get() : nullptr;
         ForwardCombatMemoState::WholeKey wholeKey;
-        const bool canMemoWhole = (masterFwd != nullptr || localFwd != nullptr);
+        TileSweepForwardCapture * sweepCapture = !forEnemy ? s_tileSweepCapture.load(std::memory_order_acquire) : nullptr;
+        const bool canMemoWhole = (masterFwd != nullptr || localFwd != nullptr) && sweepCapture == nullptr;
         if (canMemoWhole)
         {
             wholeKey = ForwardCombatMemoState::makeWholeKey(forEnemy, !eval.actors.empty(), ours, opps);
@@ -7855,6 +7867,42 @@ namespace Coordinator
             }
         }
         const MilliFunds netVal = dOurs - dOpps;
+        if (sweepCapture != nullptr)
+        {
+            sweepCapture->ourF1 = ourF1.totalProfit;
+            sweepCapture->oppF1 = oppF1.totalProfit;
+            sweepCapture->dOurs2 = dOurs2;
+            sweepCapture->dOpps2 = dOpps2;
+            sweepCapture->net = netVal;
+            sweepCapture->ourArcs.clear();
+            sweepCapture->oppArcs.clear();
+            for (std::size_t fi = 0; fi < ours.size(); ++fi)
+            {
+                if (ourF1.leftProfit[fi] > 0)
+                    sweepCapture->ourArcs.push_back({ours[fi].ki, NO_UNIT, 1, ourF1.leftProfit[fi]});
+                if (ourLeftProfit[fi] > 0)
+                {
+                    const int tgtKi = (ourPrimaryTarget[fi] >= 0 &&
+                                       static_cast<std::size_t>(ourPrimaryTarget[fi]) < opps.size())
+                        ? opps[static_cast<std::size_t>(ourPrimaryTarget[fi])].ki
+                        : NO_UNIT;
+                    sweepCapture->ourArcs.push_back({ours[fi].ki, tgtKi, ourPrimaryTurn[fi], ourLeftProfit[fi]});
+                }
+            }
+            for (std::size_t ei = 0; ei < opps.size(); ++ei)
+            {
+                if (oppF1.leftProfit[ei] > 0)
+                    sweepCapture->oppArcs.push_back({opps[ei].ki, NO_UNIT, 1, oppF1.leftProfit[ei]});
+                if (oppLeftProfit[ei] > 0)
+                {
+                    const int tgtKi = (oppPrimaryTarget[ei] >= 0 &&
+                                       static_cast<std::size_t>(oppPrimaryTarget[ei]) < ours.size())
+                        ? ours[static_cast<std::size_t>(oppPrimaryTarget[ei])].ki
+                        : NO_UNIT;
+                    sweepCapture->oppArcs.push_back({opps[ei].ki, tgtKi, oppPrimaryTurn[ei], oppLeftProfit[ei]});
+                }
+            }
+        }
         if (canMemoWhole && m_work > 0 && !m_workerNeedsMainThread && localFwd != nullptr)
         {
             if (m_isWorkerClone && localFwd->wholeCache.size() >= WORKER_FWD_CACHE_MAX_ENTRIES)
