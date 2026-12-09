@@ -2005,8 +2005,11 @@ namespace Coordinator
             bool trackEconSnap,
             UnifiedTeamScore & polScore,
             std::vector<std::uint8_t> & bestEconConcededMask,
-            std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries)
+            std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries,
+            bool * improvedOut = nullptr)
         {
+            if (improvedOut != nullptr)
+                *improvedOut = false;
             const VacateRetaliationResult detVac = evaluateVacate(self, eval, detSet);
             const F1RetaliationResult detF1 =
                 self.computeF1RetaliationValue(eval, detVac.kills, detVac.strikes, false, detSet);
@@ -2017,6 +2020,8 @@ namespace Coordinator
                 return false;
             if (!detScore.valid || polScore.strictlyBetterThan(detScore))
             {
+                if (improvedOut != nullptr && detScore.valid)
+                    *improvedOut = true;
                 polScore = detScore;
                 if (trackEconSnap)
                 {
@@ -2026,6 +2031,170 @@ namespace Coordinator
                 }
             }
             return true;
+        }
+
+        static std::size_t detDsuFind(std::vector<std::size_t> & parent, std::size_t x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        static void detDsuUnite(std::vector<std::size_t> & parent, std::size_t a, std::size_t b)
+        {
+            const std::size_t ra = detDsuFind(parent, a);
+            const std::size_t rb = detDsuFind(parent, b);
+            if (ra != rb)
+                parent[rb] = ra;
+        }
+
+        // Partition E0 shooters into canonical connected tactical components by shared target, F1 retaliator, or vacate tile.
+        static std::vector<std::vector<int>> buildDeterrenceComponents(
+            std::span<const int> allE0Shooters,
+            const ReplyPassEvaluation & eval,
+            const VacateRetaliationResult & vacRes,
+            const F1RetaliationResult & f1Res)
+        {
+            const std::size_t m = allE0Shooters.size();
+            std::vector<std::size_t> parent(m);
+            for (std::size_t i = 0; i < m; ++i)
+                parent[i] = i;
+            FlatIntMap<std::size_t> shooterToIdx;
+            for (std::size_t i = 0; i < m; ++i)
+                shooterToIdx[allE0Shooters[i]] = i;
+
+            FlatIntMap<std::size_t> firstByTarget;
+            for (const auto & shot : eval.shots)
+            {
+                const auto sIt = shooterToIdx.find(shot.shooterIndex);
+                if (sIt == shooterToIdx.end() || shot.targetKnowledge < 0)
+                    continue;
+                const auto [tIt, inserted] = firstByTarget.try_emplace(shot.targetKnowledge, sIt->second);
+                if (!inserted)
+                    detDsuUnite(parent, tIt->second, sIt->second);
+            }
+
+            std::vector<std::pair<TilePoint, std::size_t>> firstByVacTile;
+            for (const auto & vs : vacRes.strikes)
+            {
+                const auto sIt = shooterToIdx.find(vs.attackerKi);
+                if (sIt == shooterToIdx.end() || vs.netGain <= 0 || vs.firingTile == INVALID_TILE)
+                    continue;
+                bool found = false;
+                for (const auto & [tile, ownerIdx] : firstByVacTile)
+                {
+                    if (tile == vs.firingTile)
+                    {
+                        detDsuUnite(parent, ownerIdx, sIt->second);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    firstByVacTile.emplace_back(vs.firingTile, sIt->second);
+            }
+
+            FlatIntMap<std::size_t> firstByRet;
+            for (const auto & [shooterKi, retList] : f1Res.deterredRetaliatorsByShooter)
+            {
+                const auto sIt = shooterToIdx.find(shooterKi);
+                if (sIt == shooterToIdx.end())
+                    continue;
+                for (const auto & [retKi, retDest] : retList)
+                {
+                    (void)retDest;
+                    const auto [rIt, inserted] = firstByRet.try_emplace(retKi, sIt->second);
+                    if (!inserted)
+                        detDsuUnite(parent, rIt->second, sIt->second);
+                }
+            }
+
+            std::vector<std::vector<int>> buckets(m);
+            for (std::size_t i = 0; i < m; ++i)
+                buckets[detDsuFind(parent, i)].push_back(allE0Shooters[i]);
+            std::vector<std::vector<int>> comps;
+            for (auto & bucket : buckets)
+            {
+                if (bucket.empty())
+                    continue;
+                std::ranges::sort(bucket);
+                comps.push_back(std::move(bucket));
+            }
+            std::sort(comps.begin(), comps.end(), [](const std::vector<int> & a, const std::vector<int> & b) {
+                return a.front() < b.front();
+            });
+            return comps;
+        }
+
+        static bool tryDeterrenceSubset(
+            UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
+            const std::vector<int> & candidate,
+            std::int32_t abandonedCapPts,
+            const UnifiedTeamScore * pruneFloor,
+            std::int64_t workBefore,
+            bool trackEconSnap,
+            bool & ranDeterredEval,
+            UnifiedTeamScore & polScore,
+            std::vector<std::uint8_t> & bestEconConcededMask,
+            std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries,
+            std::vector<int> & bestDeter,
+            std::vector<std::vector<int>> & seenSubsets,
+            bool & improvedFlag)
+        {
+            if (std::ranges::find(seenSubsets, candidate) != seenSubsets.end())
+                return true;
+            seenSubsets.push_back(candidate);
+            ranDeterredEval = true;
+            bool stepImproved = false;
+            if (!applyDeterredBranch(
+                    self, eval, candidate, abandonedCapPts, pruneFloor, workBefore,
+                    trackEconSnap, polScore, bestEconConcededMask, bestEconTrWinEntries, &stepImproved))
+                return false;
+            if (stepImproved)
+            {
+                bestDeter = candidate;
+                improvedFlag = true;
+            }
+            return true;
+        }
+
+        static std::vector<int> toggleDeterGroup(
+            std::span<const int> current, std::span<const int> group)
+        {
+            bool allPresent = true;
+            for (const int e : group)
+            {
+                if (std::ranges::find(current, e) == current.end())
+                {
+                    allPresent = false;
+                    break;
+                }
+            }
+            std::vector<int> next;
+            if (allPresent)
+            {
+                next.reserve(current.size());
+                for (const int e : current)
+                {
+                    if (std::ranges::find(group, e) == group.end())
+                        next.push_back(e);
+                }
+            }
+            else
+            {
+                next.assign(current.begin(), current.end());
+                for (const int e : group)
+                {
+                    if (std::ranges::find(next, e) == next.end())
+                        next.push_back(e);
+                }
+                std::ranges::sort(next);
+            }
+            return next;
         }
     };
 
@@ -4446,21 +4615,25 @@ namespace Coordinator
                 std::ranges::sort(execPunished);
                 execPunished.erase(std::unique(execPunished.begin(), execPunished.end()), execPunished.end());
 
+                std::vector<int> bestDeter;
+                std::vector<std::vector<int>> seenSubsets;
+                seenSubsets.emplace_back();
+                bool seedImproved = false;
+
                 if (!execPunished.empty())
                 {
-                    ranDeterredEval = true;
-                    if (!EvalCoreHelper::applyDeterredBranch(
+                    if (!EvalCoreHelper::tryDeterrenceSubset(
                             *this, eval, execPunished, abandonedCapPts, pruneFloor, workBefore,
-                            pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries))
+                            pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                            bestDeter, seenSubsets, seedImproved))
                         return worstScore;
                 }
-                if (polScore.valid && !losesToFloorBeforeDeter(polScore) &&
-                    !allE0Shooters.empty() && allE0Shooters != execPunished)
+                if (polScore.valid && !losesToFloorBeforeDeter(polScore) && !allE0Shooters.empty())
                 {
-                    ranDeterredEval = true;
-                    if (!EvalCoreHelper::applyDeterredBranch(
+                    if (!EvalCoreHelper::tryDeterrenceSubset(
                             *this, eval, allE0Shooters, abandonedCapPts, pruneFloor, workBefore,
-                            pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries))
+                            pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                            bestDeter, seenSubsets, seedImproved))
                         return worstScore;
                 }
                 if (polScore.valid && !losesToFloorBeforeDeter(polScore) && !f1Res.deterredCapShooters.empty())
@@ -4468,13 +4641,48 @@ namespace Coordinator
                     std::vector<int> detCaps(f1Res.deterredCapShooters.begin(), f1Res.deterredCapShooters.end());
                     std::ranges::sort(detCaps);
                     detCaps.erase(std::unique(detCaps.begin(), detCaps.end()), detCaps.end());
-                    if (detCaps != execPunished && detCaps != allE0Shooters)
+                    if (!EvalCoreHelper::tryDeterrenceSubset(
+                            *this, eval, detCaps, abandonedCapPts, pruneFloor, workBefore,
+                            pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                            bestDeter, seenSubsets, seedImproved))
+                        return worstScore;
+                }
+                // Two-level deterrence closure: toggle connected components and individual shooters so multi-theater attacks separate cleanly.
+                if (polScore.valid && !losesToFloorBeforeDeter(polScore) && allE0Shooters.size() >= 2)
+                {
+                    const std::vector<std::vector<int>> comps =
+                        EvalCoreHelper::buildDeterrenceComponents(allE0Shooters, eval, vacRes, f1Res);
+                    for (;;)
                     {
-                        ranDeterredEval = true;
-                        if (!EvalCoreHelper::applyDeterredBranch(
-                                *this, eval, detCaps, abandonedCapPts, pruneFloor, workBefore,
-                                pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries))
-                            return worstScore;
+                        bool improvedPass = false;
+                        if (comps.size() >= 2)
+                        {
+                            for (const auto & comp : comps)
+                            {
+                                if (!polScore.valid || losesToFloorBeforeDeter(polScore))
+                                    break;
+                                const std::vector<int> trial = EvalCoreHelper::toggleDeterGroup(bestDeter, comp);
+                                if (!EvalCoreHelper::tryDeterrenceSubset(
+                                        *this, eval, trial, abandonedCapPts, pruneFloor, workBefore,
+                                        pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                                        bestDeter, seenSubsets, improvedPass))
+                                    return worstScore;
+                            }
+                        }
+                        for (const int e : allE0Shooters)
+                        {
+                            if (!polScore.valid || losesToFloorBeforeDeter(polScore))
+                                break;
+                            const std::array<int, 1> single{e};
+                            const std::vector<int> trial = EvalCoreHelper::toggleDeterGroup(bestDeter, single);
+                            if (!EvalCoreHelper::tryDeterrenceSubset(
+                                    *this, eval, trial, abandonedCapPts, pruneFloor, workBefore,
+                                    pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                                    bestDeter, seenSubsets, improvedPass))
+                                return worstScore;
+                        }
+                        if (!improvedPass || !polScore.valid || losesToFloorBeforeDeter(polScore))
+                            break;
                     }
                 }
             }
