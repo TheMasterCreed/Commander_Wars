@@ -2384,10 +2384,11 @@ namespace Coordinator
             return {losses[ki], ki < turns.size() ? turns[ki] : horizon};
         }
 
+        // Only credit evacuation when ferrying an overmatched unit across an impassable foot barrier.
         static MilliFunds ferryEvacSaveFor(
-            const FerryEvacOvermatch & ov, MilliFunds replacementCost, double pHp, int tLoad)
+            const FerryEvacOvermatch & ov, MilliFunds replacementCost, double pHp, int tLoad, bool crossBarrier)
         {
-            if (ov.bookedLoss <= 0 || tLoad >= ov.ovTurn || replacementCost <= 0 || pHp <= 0.0)
+            if (!crossBarrier || ov.bookedLoss <= 0 || tLoad >= ov.ovTurn || replacementCost <= 0 || pHp <= 0.0)
                 return 0;
             const MilliFunds pLiveCap = combatCapitalLoss(replacementCost, pHp, 0.0);
             return std::min(pLiveCap, ov.bookedLoss);
@@ -2542,8 +2543,9 @@ namespace Coordinator
                 const auto & pp = self.m_local.units[static_cast<std::size_t>(pKi)];
                 const TilePoint pPos = state.posAfterReply[static_cast<std::size_t>(pKi)];
                 const double pHp = state.hpAfterReply[static_cast<std::size_t>(pKi)];
+                const int pTravelGrid = UnifiedTeamEvaluator::pawnTravelGrid(pp);
                 const auto cands = reduceEmbarksForPassenger(
-                    self, state, info, trPawn, trDest, UnifiedTeamEvaluator::pawnTravelGrid(pp),
+                    self, state, info, trPawn, trDest, pTravelGrid,
                     pPos, std::max(1, pp.movement), unloadDelay, horizon, forEnemy, claimedProps,
                     NO_VIRTUAL_SPAWN, &interceptCache, trStartTurn);
                 if (!cands)
@@ -2578,7 +2580,11 @@ namespace Coordinator
                         if (safeAct < cand.actTurn || (safeAct == cand.actTurn && safeLoad <= cand.tLoad))
                             continue;
                     }
-                    const MilliFunds candEvacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, cand.tLoad);
+                    const bool crossBarrier = (pEvacOv.bookedLoss > 0 && cand.tLoad < pEvacOv.ovTurn &&
+                        drop.unloadTile != INVALID_TILE &&
+                        self.gridTileDistance(pTravelGrid, pPos, drop.unloadTile, false) >= UNIFIED_UNREACHABLE_COST);
+                    const MilliFunds candEvacSave = ferryEvacSaveFor(
+                        pEvacOv, pp.replacementCost, pHp, cand.tLoad, crossBarrier);
                     const int deliveryTurn = std::max(cand.tLoad, cand.actTurn - unloadDelay);
                     if (canPruneCapperUb && drop.forCapper)
                     {
@@ -2635,45 +2641,6 @@ namespace Coordinator
                         bid.unloadTile = drop.unloadTile;
                         bid.targetReservations = trialReservations;
                         bid.propertyReservations = trialProperties;
-                    }
-                }
-                if (trStartTurn == 0 && pEvacOv.bookedLoss > 0 && cands->empty() && !info.drops.empty() && !info.embarks.empty() &&
-                    pp.replacementCost > 0)
-                {
-                    const int pGrid = UnifiedTeamEvaluator::pawnTravelGrid(pp);
-                    const std::size_t trCell = static_cast<std::size_t>(trDest.y) * static_cast<std::size_t>(self.m_local.width) +
-                        static_cast<std::size_t>(trDest.x);
-                    for (const auto & emb : info.embarks)
-                    {
-                        if (!fundFerryChoice(self))
-                            return std::nullopt;
-                        if (emb.passengerGridId != pGrid || trCell >= emb.trDistToEmbark.size() ||
-                            emb.trDistToEmbark[trCell] >= std::numeric_limits<std::int32_t>::max())
-                            continue;
-                        const int trT = TeamValueDetail::turnSteppedTurns(emb.trDistToEmbark[trCell], info.trMove);
-                        const int pT = self.gridTurnSteppedTurns(pGrid, pPos, emb.embarkTile, std::max(1, pp.movement), false);
-                        if (pT >= UNIFIED_UNREACHABLE_COST)
-                            continue;
-                        const int effPT = (pT == 0) ? 1 : pT;
-                        const int tLoad = std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPT));
-                        if (tLoad + unloadDelay >= horizon)
-                            continue;
-                        const MilliFunds evacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, tLoad);
-                        if (evacSave > bid.gain)
-                        {
-                            bid.gain = evacSave;
-                            bid.loadTurn = tLoad;
-                            bid.actTurn = tLoad + unloadDelay;
-                            bid.deliveryTurn = tLoad;
-                            bid.trRemHp = effTrHp;
-                            bid.passenger = pKi;
-                            bid.virtualSite = INVALID_TILE;
-                            bid.embarkTile = emb.embarkTile;
-                            bid.dropTile = INVALID_TILE;
-                            bid.unloadTile = INVALID_TILE;
-                            bid.targetReservations.clear();
-                            bid.propertyReservations.clear();
-                        }
                     }
                 }
             }
@@ -2806,7 +2773,6 @@ namespace Coordinator
                 const bool canPruneCapperUb = unarmedHull && !pp.transportCapacity && pp.capper;
                 const int minPassCapTurns = canPruneCapperUb ? capTurnsAtHp(self, pKi, pHp) : 1;
                 const bool passRemovedFromStock = !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0;
-                const MilliFunds evacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, voyageLoadTurn);
                 auto * trMemo = self.m_fast ? self.m_fast->transportMemo.get() : nullptr;
                 std::vector<FerryPropertyReservation> localTrialProperties;
                 std::vector<std::pair<int, MilliFunds>> localTrialReservations;
@@ -2846,6 +2812,11 @@ namespace Coordinator
                     const int actTurn = deliveryTurn + unloadDelay;
                     if (actTurn >= horizon)
                         continue;
+                    const bool crossBarrier = (pEvacOv.bookedLoss > 0 && voyageLoadTurn < pEvacOv.ovTurn &&
+                        drop.unloadTile != INVALID_TILE &&
+                        self.gridTileDistance(pGrid, pPos, drop.unloadTile, false) >= UNIFIED_UNREACHABLE_COST);
+                    const MilliFunds candEvacSave = ferryEvacSaveFor(
+                        pEvacOv, pp.replacementCost, pHp, voyageLoadTurn, crossBarrier);
                     if (canPruneCapperUb && drop.forCapper)
                     {
                         MilliFunds ub = capperDropZeroInterceptUpperBound(
@@ -2853,7 +2824,7 @@ namespace Coordinator
                             forEnemy, passRemovedFromStock, claimedProps);
                         const auto localCounter = passengerLocalCounterBonus(
                             self, interceptCache, pKi, pHp, drop.unloadTile, std::max(1, deliveryTurn));
-                        if (localCounter && checkedAdd(ub, evacSave) && checkedAdd(ub, *localCounter) &&
+                        if (localCounter && checkedAdd(ub, candEvacSave) && checkedAdd(ub, *localCounter) &&
                             ((bid.gain == 0 && ub <= 0) || (bid.gain > 0 && ub < bid.gain)))
                         {
                             continue;
@@ -2873,8 +2844,8 @@ namespace Coordinator
                     if (!quote)
                         return std::nullopt;
                     MilliFunds dVal = *quote;
-                    if (evacSave > 0)
-                        checkedAdd(dVal, evacSave);
+                    if (candEvacSave > 0)
+                        checkedAdd(dVal, candEvacSave);
                     if (dVal > bid.gain ||
                         (dVal == bid.gain && bid.gain > 0 &&
                          std::tuple{deliveryTurn, actTurn, pKi, drop.dropTile.y, drop.dropTile.x, drop.unloadTile.y, drop.unloadTile.x} <
