@@ -938,8 +938,8 @@ namespace Coordinator
 
             if (pEnemyRolloutCache != nullptr)
             {
-                // Precompute surplus shares divide across all sites without propagating per-site exhaustion.
-                const bool waveRequiresExactBudget = anyWaveExhausted || preUsed > 0;
+                const bool waveRequiresExactBudget =
+                    anyWaveExhausted || UnifiedProductionInternalAccess::surplusWorkExhausted(eModel0);
                 std::int64_t reqWave = 0;
                 if (waveRequiresExactBudget)
                 {
@@ -954,7 +954,10 @@ namespace Coordinator
                             step.minBudget * static_cast<std::int64_t>(step.remWaves);
                         reqWave = std::max(reqWave + step.tauUsed, minForShare) + step.carryUsed;
                     }
-                    reqWave = std::max(reqWave + used0, wave0MinBudget * 2);
+                    const std::int64_t waveAfterPreReq = std::max(reqWave + used0, wave0MinBudget * 2);
+                    reqWave = std::max(
+                        UnifiedProductionInternalAccess::surplusMinWorkBudget(eModel0),
+                        waveAfterPreReq + preUsed);
                 }
                 CachedEnemyProdSnapshot snap;
                 snap.viewerPlayerId = viewerId;

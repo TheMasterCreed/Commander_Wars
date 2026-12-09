@@ -9844,6 +9844,22 @@ namespace Coordinator
             auto carry = extractWorkerCarrySnapshot(*worker.m_fast);
             mergeTomorrowSnapshotIntoMaster(*master.m_fast, tmrw);
             mergeCarrySnapshotIntoMaster(*master.m_fast, carry);
+            for (const auto & [k, v] : worker.m_fast->baseT1Cache)
+                master.m_fast->baseT1Cache.try_emplace(k, v);
+        }
+    }
+
+    void UnifiedProductionInternalAccess::mergeWorkerBaseT1CachesIntoMaster(
+        UnifiedProductionModel & master, std::span<UnifiedProductionModel> workers)
+    {
+        if (!master.m_fast)
+            return;
+        for (auto & worker : workers)
+        {
+            if (!worker.m_fast)
+                continue;
+            for (const auto & [k, v] : worker.m_fast->baseT1Cache)
+                master.m_fast->baseT1Cache.try_emplace(k, v);
         }
     }
 } // namespace Coordinator

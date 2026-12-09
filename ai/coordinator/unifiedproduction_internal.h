@@ -2174,6 +2174,8 @@ namespace Coordinator
         bool isParallelWorker{false};
         bool surplusSkipUnthreatenedOwnSites{false};
         bool surplusSkipAllOwnSites{false};
+        bool surplusWorkExhausted{false};
+        std::int64_t surplusMinWorkBudget{0};
         std::vector<std::uint8_t> surplusNonOwnSiteMask;
         struct ReusableEnemyWorkerClone
         {
@@ -2744,6 +2746,7 @@ namespace Coordinator
             MilliFunds baselineGrowth{0};
             std::span<const std::int64_t> siteWorkShares{};
             std::vector<std::int64_t> * siteWorkUsed{nullptr};
+            std::vector<std::uint8_t> * siteWorkExhausted{nullptr};
             std::vector<MilliFunds> & computedSurplus;
             std::vector<MilliFunds> & computedOneTime;
             std::vector<MilliFunds> & computedOwnLoss;
@@ -2756,7 +2759,8 @@ namespace Coordinator
                                                    const std::vector<double> & cov,
                                                    const std::vector<std::int32_t> & claims,
                                                    std::int64_t workBudget = 0,
-                                                   std::int64_t * workUsedOut = nullptr);
+                                                   std::int64_t * workUsedOut = nullptr,
+                                                   bool * budgetExhaustedOut = nullptr);
         static MilliFunds evaluateSitesMultiWavePerWaveSurplus(const UnifiedProductionModel & m,
                                                                std::span<const int> sites,
                                                                MilliFunds waveBudget,
@@ -2764,11 +2768,16 @@ namespace Coordinator
                                                                const std::vector<double> & cov,
                                                                const std::vector<std::int32_t> & claims,
                                                                std::int64_t workBudget = 0,
-                                                               std::int64_t * workUsedOut = nullptr);
+                                                               std::int64_t * workUsedOut = nullptr,
+                                                               bool * budgetExhaustedOut = nullptr);
         static void evaluateSingleSiteCaptureSurplus(const UnifiedProductionModel & m, int si,
                                                      const SiteCaptureSurplusContext & ctx);
         static void mergeWorkerReadCachesIntoMaster(UnifiedProductionModel & master,
                                                     std::span<UnifiedProductionModel> workers);
+        static void mergeWorkerBaseT1CachesIntoMaster(UnifiedProductionModel & master,
+                                                      std::span<UnifiedProductionModel> workers);
+        static bool surplusWorkExhausted(const UnifiedProductionModel & m) noexcept;
+        static std::int64_t surplusMinWorkBudget(const UnifiedProductionModel & m) noexcept;
         struct SurplusPrecomputeOptions
         {
             bool skipUnthreatenedOwnSites{false};

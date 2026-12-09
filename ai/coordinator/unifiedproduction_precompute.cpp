@@ -2985,7 +2985,10 @@ namespace Coordinator
         }
         fast.dynSnap = nextDyn;
         fast.mutableDynSnap.reset();
+        // Preserve baseT1Cache across clearDynamicCaches when enemyThreatFromTurn did not change.
+        auto preservedBaseT1 = std::move(fast.baseT1Cache);
         fast.clearDynamicCaches();
+        fast.baseT1Cache = std::move(preservedBaseT1);
     }
 
     std::vector<std::tuple<std::size_t, std::size_t, std::int32_t>>
@@ -6871,24 +6874,34 @@ namespace Coordinator
             }
     }
 
+    bool UnifiedProductionInternalAccess::surplusWorkExhausted(const UnifiedProductionModel & m) noexcept
+    {
+        return m.m_fast != nullptr && m.m_fast->surplusWorkExhausted;
+    }
+
+    std::int64_t UnifiedProductionInternalAccess::surplusMinWorkBudget(const UnifiedProductionModel & m) noexcept
+    {
+        return m.m_fast != nullptr ? m.m_fast->surplusMinWorkBudget : 0;
+    }
+
     MilliFunds UnifiedProductionInternalAccess::evaluateSitesSurplusWith(
         const UnifiedProductionModel & m, std::span<const int> sites, MilliFunds budget,
         const std::vector<double> & cov, const std::vector<std::int32_t> & claims,
-        std::int64_t workBudget, std::int64_t * workUsedOut)
+        std::int64_t workBudget, std::int64_t * workUsedOut, bool * budgetExhaustedOut)
     {
         if (sites.empty() || budget <= 0)
             return 0;
         const auto initOutcome = m.initialProductionState(budget, cov, claims);
         const auto st = m.searchStateFromOutcome(initOutcome);
         return m.evaluateSingleTurnGreedy(
-                    sites, budget, 0, st, true, true, true, false, workBudget, nullptr, workUsedOut)
+                    sites, budget, 0, st, true, true, true, false, workBudget, budgetExhaustedOut, workUsedOut)
             .utility;
     }
 
     MilliFunds UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
         const UnifiedProductionModel & m, std::span<const int> sites, MilliFunds waveBudget,
         std::int32_t maxWaves, const std::vector<double> & cov, const std::vector<std::int32_t> & claims,
-        std::int64_t workBudget, std::int64_t * workUsedOut)
+        std::int64_t workBudget, std::int64_t * workUsedOut, bool * budgetExhaustedOut)
     {
         if (sites.empty() || waveBudget <= 0 || maxWaves <= 0)
             return 0;
@@ -6906,9 +6919,16 @@ namespace Coordinator
             const std::int64_t waveShare = workBudget > 0
                 ? std::max<std::int64_t>(0, workBudget - localUsed) : 0;
             if (workBudget > 0 && waveShare <= 0)
+            {
+                if (budgetExhaustedOut != nullptr)
+                    *budgetExhaustedOut = true;
                 break;
+            }
+            bool waveExhausted = false;
             auto waveOut = m.evaluateSingleTurnGreedy(
-                sites, budgetW, w, st, false, true, false, true, waveShare, nullptr, &localUsed);
+                sites, budgetW, w, st, false, true, false, true, waveShare, &waveExhausted, &localUsed);
+            if (waveExhausted && budgetExhaustedOut != nullptr)
+                *budgetExhaustedOut = true;
             if (w > 0 && waveOut.utility <= 0 && m.m_fast && budgetW >= m.m_fast->maxOwnBuildableCost)
                 break;
             weightedSum += waveOut.utility;
@@ -7018,24 +7038,35 @@ namespace Coordinator
         const std::int64_t siteShare = static_cast<std::size_t>(si) < ctx.siteWorkShares.size()
             ? ctx.siteWorkShares[static_cast<std::size_t>(si)] : 0;
         if (hasPool && siteShare <= 0)
+        {
+            if (ctx.siteWorkExhausted != nullptr && static_cast<std::size_t>(si) < ctx.siteWorkExhausted->size())
+                (*ctx.siteWorkExhausted)[static_cast<std::size_t>(si)] = 1;
             return;
+        }
         std::int64_t localUsed = 0;
+        bool localExhausted = false;
         const auto probeSingle = [&](std::span<const int> sites, MilliFunds budget,
                                      const std::vector<double> & cov,
                                      const std::vector<std::int32_t> & claims) -> MilliFunds {
             const std::int64_t rem = remainingSurplusShare(siteShare, localUsed);
             if (hasPool && rem <= 0)
+            {
+                localExhausted = true;
                 return 0;
-            return evaluateSitesSurplusWith(m, sites, budget, cov, claims, rem, &localUsed);
+            }
+            return evaluateSitesSurplusWith(m, sites, budget, cov, claims, rem, &localUsed, &localExhausted);
         };
         const auto probeMulti = [&](std::span<const int> sites, MilliFunds budget,
                                     const std::vector<double> & cov,
                                     const std::vector<std::int32_t> & claims) -> MilliFunds {
             const std::int64_t rem = remainingSurplusShare(siteShare, localUsed);
             if (hasPool && rem <= 0)
+            {
+                localExhausted = true;
                 return 0;
+            }
             return evaluateSitesMultiWavePerWaveSurplus(
-                m, sites, budget, rolloutWaves, cov, claims, rem, &localUsed);
+                m, sites, budget, rolloutWaves, cov, claims, rem, &localUsed, &localExhausted);
         };
         MilliFunds liveSurplus = 0;
         MilliFunds futureSurplus = 0;
@@ -7123,6 +7154,11 @@ namespace Coordinator
         }
         if (ctx.siteWorkUsed != nullptr && static_cast<std::size_t>(si) < ctx.siteWorkUsed->size())
             (*ctx.siteWorkUsed)[static_cast<std::size_t>(si)] = localUsed;
+        if (ctx.siteWorkExhausted != nullptr && static_cast<std::size_t>(si) < ctx.siteWorkExhausted->size() &&
+            (localExhausted || (hasPool && localUsed >= siteShare)))
+        {
+            (*ctx.siteWorkExhausted)[static_cast<std::size_t>(si)] = 1;
+        }
         const MilliFunds oneTimeCapperWave = std::max<MilliFunds>(0, liveSurplus - recurringSiteWave);
         if (isOwnSite)
         {
@@ -7139,6 +7175,11 @@ namespace Coordinator
     void UnifiedProductionModel::computeSiteCaptureSurpluses(
         const std::vector<std::tuple<std::size_t, std::size_t, std::int32_t>> & threatenedOwnPropEnemies)
     {
+        if (m_fast)
+        {
+            m_fast->surplusWorkExhausted = false;
+            m_fast->surplusMinWorkBudget = 0;
+        }
         if (!valid() || !m_fast || !m_fast->mutableDynSnap || !m_input.computeOwnSiteSurpluses)
             return;
         auto & fast = *m_fast;
@@ -7315,8 +7356,46 @@ namespace Coordinator
             }
         }
 
-        // Publish prewarmed zero-surplus snapshot + freeze StaticCache so parallel surplus workers are lock-free.
+        // Publish prewarmed zero-surplus snapshot + warm master baseT1Cache before freezing StaticCache.
         fast.dynSnap = fast.mutableDynSnap;
+        if (!fast.isParallelWorker && !siteDispatchOrder.empty() && !m_input.enemies.empty())
+        {
+            const auto prewarmState = initialProductionState(liveProbeBudget, baseCoverage, baseClaimed);
+            std::vector<int> prewarmSites;
+            prewarmSites.reserve(ownSites.size() + siteDispatchOrder.size());
+            std::vector<std::uint8_t> seenPrewarm(siteCount, 0);
+            for (const int si : ownSites)
+            {
+                if (si >= 0 && static_cast<std::size_t>(si) < siteCount && seenPrewarm[static_cast<std::size_t>(si)] == 0)
+                {
+                    seenPrewarm[static_cast<std::size_t>(si)] = 1;
+                    prewarmSites.push_back(si);
+                }
+            }
+            for (const int si : siteDispatchOrder)
+            {
+                if (si >= 0 && static_cast<std::size_t>(si) < siteCount && seenPrewarm[static_cast<std::size_t>(si)] == 0)
+                {
+                    seenPrewarm[static_cast<std::size_t>(si)] = 1;
+                    prewarmSites.push_back(si);
+                }
+            }
+            const std::int32_t prewarmWaves = std::min<std::int32_t>(incWaves, 2);
+            for (std::int32_t w = 0; w < prewarmWaves; ++w)
+            {
+                for (const int sIdx : prewarmSites)
+                {
+                    for (const int ti : m_input.sites[static_cast<std::size_t>(sIdx)].buildableTemplateIndices)
+                    {
+                        if (ti < 0 || static_cast<std::size_t>(ti) >= tmplCount)
+                            continue;
+                        const auto & tmpl = m_input.templates[static_cast<std::size_t>(ti)];
+                        if (tmpl.hasWeapons && tmpl.canMoveAndFire && tmpl.minRange <= 1)
+                            (void)quotePurchaseReadOnly(sIdx, ti, w, prewarmState);
+                    }
+                }
+            }
+        }
         FastCache::StaticCache::ScopedFreeze scFreeze(fast.sc.get());
 
         std::vector<MilliFunds> computedSurplus(siteCount, 0);
@@ -7345,6 +7424,7 @@ namespace Coordinator
             std::array<MilliFunds, SURPLUS_BASE_TASKS_WITH_GROWTH> baseResults{0, 0, 0};
             std::array<std::int64_t, SURPLUS_BASE_TASKS_WITH_GROWTH> baseUsed{0, 0, 0};
             std::array<std::int64_t, SURPLUS_BASE_TASKS_WITH_GROWTH> baseShares{0, 0, 0};
+            std::array<std::uint8_t, SURPLUS_BASE_TASKS_WITH_GROWTH> baseExhausted{0, 0, 0};
             if (hasExplicitPool)
             {
                 const std::int64_t basePool = currentAvailPool();
@@ -7353,15 +7433,17 @@ namespace Coordinator
             }
             const auto runBaselineTask = [&](const UnifiedProductionModel & mdl, std::size_t bi) {
                 const std::int64_t share = baseShares[bi];
-                if (hasExplicitPool && share <= 0)
-                    return;
-                if (bi == 0)
-                    baseResults[0] = UnifiedProductionInternalAccess::evaluateSitesSurplusWith(
-                        mdl, ownSites, liveProbeBudget, baseCoverage, baseClaimed, share, &baseUsed[0]);
-                else
-                    baseResults[bi] = UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
-                        mdl, ownSites, bi == 1 ? steadyBudget : growthBudget, rolloutWaves,
-                        futureCoverage, futureClaimed, share, &baseUsed[bi]);
+                if (hasExplicitPool && share <= 0) { baseExhausted[bi] = 1; return; }
+                bool taskExhausted = false;
+                const MilliFunds waveBudget = (bi == 1) ? steadyBudget : growthBudget;
+                baseResults[bi] = (bi == 0)
+                    ? UnifiedProductionInternalAccess::evaluateSitesSurplusWith(
+                          mdl, ownSites, liveProbeBudget, baseCoverage, baseClaimed, share, &baseUsed[0], &taskExhausted)
+                    : UnifiedProductionInternalAccess::evaluateSitesMultiWavePerWaveSurplus(
+                          mdl, ownSites, waveBudget, rolloutWaves, futureCoverage, futureClaimed,
+                          share, &baseUsed[bi], &taskExhausted);
+                if (taskExhausted || (hasExplicitPool && baseUsed[bi] >= share))
+                    baseExhausted[bi] = 1;
             };
 
             const int poolThreads = resolvedUnifiedThreadCount();
@@ -7413,6 +7495,7 @@ namespace Coordinator
 
             std::vector<std::int64_t> siteWorkShares;
             std::vector<std::int64_t> siteWorkUsed(siteCount, 0);
+            std::vector<std::uint8_t> siteWorkExhausted(siteCount, 0);
             if (hasExplicitPool)
             {
                 const std::int64_t availPool = currentAvailPool();
@@ -7430,7 +7513,7 @@ namespace Coordinator
             const UnifiedProductionInternalAccess::SiteCaptureSurplusContext surplusCtx{
                 ownSites, liveProbeBudget, growthBudget, incWaves, baseCoverage, futureCoverage, baseClaimed, futureClaimed,
                 baselineLive, baselineFuture, baselineGrowth,
-                siteWorkShares, &siteWorkUsed,
+                siteWorkShares, &siteWorkUsed, &siteWorkExhausted,
                 computedSurplus, computedOneTime, computedOwnLoss, computedOwnOneTime,
             };
 
@@ -7464,10 +7547,43 @@ namespace Coordinator
                     UnifiedProductionInternalAccess::evaluateSingleSiteCaptureSurplus(*this, si, surplusCtx);
                 }
             }
+            if (!fast.isParallelWorker && !workers.empty())
+                UnifiedProductionInternalAccess::mergeWorkerBaseT1CachesIntoMaster(*this, workers);
             if (parentSurplusWork != nullptr)
             {
                 for (const std::int64_t u : siteWorkUsed)
                     *parentSurplusWork = std::max<std::int64_t>(0, *parentSurplusWork - u);
+            }
+            if (hasExplicitPool)
+            {
+                bool anyExh = parentSurplusWork != nullptr && *parentSurplusWork <= 0;
+                std::int64_t minBasePool = 0;
+                std::int64_t baseUsedSum = 0;
+                for (std::size_t bi = 0; bi < baseTaskCount; ++bi)
+                {
+                    baseUsedSum += baseUsed[bi];
+                    if (baseShares[bi] <= 0 || baseExhausted[bi] != 0 || baseUsed[bi] >= baseShares[bi])
+                        anyExh = true;
+                    else
+                        minBasePool = std::max(minBasePool, (baseUsed[bi] + 1) * static_cast<std::int64_t>(baseTaskCount));
+                }
+                std::int64_t minSitePool = 0;
+                for (const int si : siteDispatchOrder)
+                {
+                    const std::size_t usi = static_cast<std::size_t>(si);
+                    if (usi >= siteWorkShares.size() || siteWorkShares[usi] <= 0 ||
+                        siteWorkExhausted[usi] != 0 || siteWorkUsed[usi] >= siteWorkShares[usi])
+                    {
+                        anyExh = true;
+                    }
+                    else
+                    {
+                        minSitePool = std::max(
+                            minSitePool, (siteWorkUsed[usi] + 1) * static_cast<std::int64_t>(activeSiteCount));
+                    }
+                }
+                fast.surplusWorkExhausted = anyExh;
+                fast.surplusMinWorkBudget = anyExh ? 0 : std::max(minBasePool, baseUsedSum + minSitePool);
             }
         }
 
@@ -7496,6 +7612,7 @@ namespace Coordinator
                 if (oi < tiedCountByOi.size())
                     ++tiedCountByOi[oi];
             }
+            bool enemyThreatChanged = false;
             for (const auto & [bIdx, oi, bestInterruptTurn] : threatenedOwnPropEnemies)
             {
                 const auto & op = m_input.ownProperties[oi];
@@ -7512,10 +7629,16 @@ namespace Coordinator
                     continue;
                 for (std::int32_t ft = 1; ft <= bestInterruptTurn && ft < H; ++ft)
                 {
-                    m_enemyThreatFromTurn[bIdx][static_cast<std::size_t>(ft)] = std::max(
-                        m_enemyThreatFromTurn[bIdx][static_cast<std::size_t>(ft)], stake);
+                    auto & dst = m_enemyThreatFromTurn[bIdx][static_cast<std::size_t>(ft)];
+                    if (stake > dst)
+                    {
+                        dst = stake;
+                        enemyThreatChanged = true;
+                    }
                 }
             }
+            if (enemyThreatChanged)
+                fast.baseT1Cache.clear();
         }
         fast.capperCache.clear();
         fast.capperClaimsArena.clear();
