@@ -1562,9 +1562,10 @@ namespace Coordinator
                         const auto alliedStops = fieldWindow == 1 ? freeStops : fields.occupiedStops;
                         const auto transitOnlyOpponents = ignoresCollision && fieldWindow > 1 ? opposing : freeStops;
                         std::vector<std::uint64_t> visitedMask;
+                        const bool occFirstActOnly = (!ignoresCollision && fieldWindow > 1);
                         const ActivationField::Limits limits{occupancy, occGen, &self.m_work,
                             alliedStops, fields.stopGeneration, capper.pos, transitOnlyOpponents,
-                            recordMask ? &visitedMask : nullptr, false};
+                            recordMask ? &visitedMask : nullptr, false, occFirstActOnly};
                         ActivationField localField;
                         auto & travel = self.m_fast ? self.m_fast->strategicTravel : localField;
                         const auto workBefore = self.m_work;

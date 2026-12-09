@@ -352,6 +352,8 @@ namespace Coordinator
             std::vector<std::uint64_t> * visitedMask{nullptr};
             // False lets multi-turn occupied-stop builds use word-parallel bitboards without tracking summed routeCost.
             bool trackRouteCost{true};
+            // True restricts Turn-0 opposing occupancy blocking to activation == 1 so bodies never form eternal multi-turn walls.
+            bool occupancyOnlyFirstActivation{false};
         };
 
         // An empty read set settles at once, since nothing is read from the result.

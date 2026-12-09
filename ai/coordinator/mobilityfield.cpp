@@ -1033,8 +1033,11 @@ namespace Coordinator
             ++unsettledReadTiles;
         }
         freshState(index(origin.x, origin.y)).label = ActivationLabel{0, 0, 0};
-        if (!limits.occupiedStops.empty() || !limits.transitOnlyOpponents.empty())
+        if (!limits.occupiedStops.empty() || !limits.transitOnlyOpponents.empty() ||
+            (limits.occupancyOnlyFirstActivation && !limits.occupancy.empty()))
+        {
             return buildWithOccupiedStops(grid, movementPoints, activationLimit, unsettledReadTiles, readTiles, limits);
+        }
         if (movementPoints > 0 && movementPoints <= ACTIVATION_DIAL_MAX_MP)
         {
             const std::int32_t stride = movementPoints + 1;
@@ -1448,6 +1451,12 @@ namespace Coordinator
                 }
             }
             std::swap(m_bbFrontier, m_bbNextFrontier);
+            if (turn == 1 && limits.occupancyOnlyFirstActivation)
+            {
+                std::ranges::fill(m_bbBlocked, 0);
+                // Re-include m_origin so a unit stalled behind Turn-0 enemies can cross once Turn 2 clears them.
+                addBuf(m_bbFrontier, originWord, std::uint64_t{1} << (static_cast<std::size_t>(m_origin.x) % GRID_WORD_BITS));
+            }
         }
         return true;
     }
@@ -1541,7 +1550,8 @@ namespace Coordinator
                         continue;
                     const std::size_t next = index(x, y);
                     markVisited(next);
-                    if (next < limits.occupancy.size() && limits.occupancy[next] == limits.generation)
+                    if ((!limits.occupancyOnlyFirstActivation || turn == 1) &&
+                        next < limits.occupancy.size() && limits.occupancy[next] == limits.generation)
                         continue;
                     const std::int32_t cost = grid.uncheckedCost(next, direction);
                     if (cost < 0 || cost > movementPoints - current.spent)
@@ -1557,6 +1567,8 @@ namespace Coordinator
                 }
             }
             m_stopFrontier.swap(m_nextStopFrontier);
+            if (turn == 1 && limits.occupancyOnlyFirstActivation)
+                m_stopFrontier.push_back(m_origin);
         }
         return true;
     }
