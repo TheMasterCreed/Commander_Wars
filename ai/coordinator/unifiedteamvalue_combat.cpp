@@ -200,6 +200,7 @@ namespace Coordinator
 
         static void pushCase1For(
             const UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval, bool forEnemy,
             std::span<const VacateEnemyUnit> attackers,
             std::span<const VacateFriendlyVictim> victims,
             std::size_t bi, std::size_t fi, std::uint32_t occVictimGen,
@@ -208,6 +209,19 @@ namespace Coordinator
         {
             const auto & blocker = attackers[bi];
             const auto & victim = victims[fi];
+            // If blocker forgoes its E0 shot on victim to vacate, restore blocker's E0 damage on victim before att strikes.
+            double effVictimHp = victim.hp;
+            if (!forEnemy && blocker.firedInE0)
+            {
+                double blockerDmg = 0.0;
+                for (const ReplyPassShot & s : eval.shots)
+                {
+                    if (s.shooterIndex == blocker.ki && s.targetKnowledge == victim.ki)
+                        blockerDmg += std::max(0.0, s.realBefore - s.realAfter);
+                }
+                if (blockerDmg > 0.0)
+                    effVictimHp = std::min(UNIFIED_HP_STEPS_DOUBLE, effVictimHp + blockerDmg);
+            }
             for (std::size_t ei = 0; ei < attackers.size(); ++ei)
             {
                 if (ei == bi)
@@ -218,7 +232,7 @@ namespace Coordinator
                     continue;
                 if (!attackerCanReachTile(self, att, blocker.pos, INVALID_TILE, occVictimGen, occVGenGrid, occVKiGrid))
                     continue;
-                const auto [net, afterV] = directTradeFrom(self, att, blocker.pos, victim, victim.hp);
+                const auto [net, afterV] = directTradeFrom(self, att, blocker.pos, victim, effVictimHp);
                 const MilliFunds netGain = net - blocker.e0ShotNet;
                 if (netGain > 0)
                 {
@@ -2650,7 +2664,7 @@ namespace Coordinator
                     for (std::size_t ai = 0; ai < cnt; ++ai)
                     {
                         CombatHelper::pushCase1For(
-                            *this, attackers, victims, bi, adjFis[ai],
+                            *this, eval, forEnemy, attackers, victims, bi, adjFis[ai],
                             occVictimGen, occVGenGrid, occVKiGrid, strikes);
                     }
                 }
@@ -2661,7 +2675,7 @@ namespace Coordinator
                         if (manhattanDistance(blocker.pos, victims[fi].pos) == 1)
                         {
                             CombatHelper::pushCase1For(
-                                *this, attackers, victims, bi, fi,
+                                *this, eval, forEnemy, attackers, victims, bi, fi,
                                 occVictimGen, occVGenGrid, occVKiGrid, strikes);
                         }
                     }
