@@ -385,8 +385,11 @@ namespace Coordinator
                 bool prunedAtEconGate{false};
                 std::int64_t gate1WorkDelta{0};
                 std::int64_t gate2WorkDelta{0};
+                std::int64_t gate3aWorkDelta{0};
                 MilliFunds gate1UpperBound{0};
                 MilliFunds gate2UpperBound{0};
+                MilliFunds gate3aUpperBound{std::numeric_limits<MilliFunds>::max()};
+                MilliFunds gate3bUpperBound{std::numeric_limits<MilliFunds>::max()};
             };
 
             struct TransportWinEntry
@@ -936,6 +939,10 @@ namespace Coordinator
             std::vector<int> unitProdTmplIdx;
             bool econBoundsExact{false};
             MilliFunds staticStockUpperBound{0};
+            bool hasFriendlyTransport{false};
+            bool hasFriendlyTransportVirtualPassengers{false};
+            MilliFunds staticFriendlyTransportPropUb{0};
+            std::vector<int> friendlyTransportCanBoardKis;
             std::vector<std::vector<std::int32_t>> enemyPropPathDistByGrid;
             std::vector<std::vector<std::int32_t>> openPropPathDistByGrid;
             std::vector<std::vector<std::int32_t>> unownedFactoryPathDistByGrid;
@@ -1151,7 +1158,10 @@ namespace Coordinator
         std::optional<MilliFunds> computeTransportContinuationValue(const ReplyPassEvaluation & eval,
                                                      std::span<const int> vacateKills = {},
                                                      std::span<const int> deterredShooters = {},
-                                                     const PostReplyBoardState * stateOverride = nullptr) const;
+                                                     const PostReplyBoardState * stateOverride = nullptr,
+                                                     const MilliFunds * minNetForPrune = nullptr,
+                                                     bool * prunedBeforeEnemyOut = nullptr,
+                                                     MilliFunds * ownValOut = nullptr) const;
 
         // Shared weapon, path, occupancy, and escape primitives.
         double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const;

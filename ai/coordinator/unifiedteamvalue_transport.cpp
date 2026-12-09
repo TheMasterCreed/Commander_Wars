@@ -2415,10 +2415,10 @@ namespace Coordinator
             std::vector<FerryPropertyReservation> propertyReservations;
         };
 
-        static std::optional<MilliFunds> passengerMaxCounterBonus(
+        static std::optional<MilliFunds> passengerLocalCounterBonus(
             const UnifiedTeamEvaluator & self,
             const InterceptionEvalCache & interceptCache,
-            int pKi, double pHp)
+            int pKi, double pHp, TilePoint unloadTile, int interceptionTurns)
         {
             if (!self.m_static || interceptCache.attackers.empty() || !self.unitHasNativeWeapon(pKi) || pHp <= 0.0)
                 return 0;
@@ -2430,8 +2430,27 @@ namespace Coordinator
             MilliFunds rangedBonus = 0;
             for (const auto & att : interceptCache.attackers)
             {
+                if (interceptionTurns <= 1 && att.spentTurn0)
+                    continue;
+                const double attHp = self.postOvermatchSurvivalHpForUnit(
+                    att.ki, att.enemy, att.hp, att.cost, interceptionTurns);
+                if (attHp <= 0.0)
+                    continue;
+                const int mDist = manhattanDistance(att.pos, unloadTile);
+                const bool ranged = att.maxR > 1 && (att.minR > 1 || mDist > 1);
+                if (ranged)
+                {
+                    if (unitRingWithinTurnsFastReject(
+                            self, att.grid, att.pos, unloadTile, att.move, att.minR, att.maxR, interceptionTurns))
+                        continue;
+                }
+                else if (mDist > 1 && unitRingWithinTurnsFastReject(
+                             self, att.grid, att.pos, unloadTile, att.move, 1, 1, interceptionTurns))
+                {
+                    continue;
+                }
                 const MilliFunds attUb = self.singleAttackerCounterUpperBound(
-                    *self.m_static, pKi, pHp, att.ki, att.cost, att.hp, att.minR, att.maxR, ctrMelee, ctrRange);
+                    *self.m_static, pKi, pHp, att.ki, att.cost, attHp, att.minR, att.maxR, ctrMelee, ctrRange);
                 if (attUb <= 0)
                     continue;
                 if (att.maxR <= 1)
@@ -2529,11 +2548,7 @@ namespace Coordinator
                 std::vector<std::pair<int, int>> bestSafeUnload;
                 if (unarmedHull)
                     bestSafeUnload.assign(self.m_cellCount, {UNIFIED_UNREACHABLE_COST, UNIFIED_UNREACHABLE_COST});
-                const auto maxCounterOpt = (unarmedHull && !pp.transportCapacity && pp.capper)
-                    ? passengerMaxCounterBonus(self, interceptCache, pKi, pHp)
-                    : std::optional<MilliFunds>{};
-                const bool canPruneCapperUb = maxCounterOpt.has_value();
-                const MilliFunds maxCounterBonus = maxCounterOpt.value_or(0);
+                const bool canPruneCapperUb = unarmedHull && !pp.transportCapacity && pp.capper;
                 const int minPassCapTurns = canPruneCapperUb ? capTurnsAtHp(self, pKi, pHp) : 1;
                 const bool passRemovedFromStock = !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0;
                 for (const auto & cand : *cands)
@@ -2550,17 +2565,22 @@ namespace Coordinator
                             continue;
                     }
                     const MilliFunds candEvacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, cand.tLoad);
-                    if (canPruneCapperUb && drop.forCapper && bid.gain > 0)
+                    const int deliveryTurn = std::max(cand.tLoad, cand.actTurn - unloadDelay);
+                    if (canPruneCapperUb && drop.forCapper)
                     {
                         MilliFunds ub = capperDropZeroInterceptUpperBound(
                             self, state, drop, pKi, cand.actTurn, minPassCapTurns, horizon,
                             forEnemy, passRemovedFromStock, claimedProps);
-                        if (checkedAdd(ub, candEvacSave) && checkedAdd(ub, maxCounterBonus) && ub < bid.gain)
+                        const auto localCounter = passengerLocalCounterBonus(
+                            self, interceptCache, pKi, pHp, drop.unloadTile, std::max(1, deliveryTurn));
+                        if (localCounter && checkedAdd(ub, candEvacSave) && checkedAdd(ub, *localCounter) &&
+                            ((bid.gain == 0 && ub <= 0) || (bid.gain > 0 && ub < bid.gain)))
+                        {
                             continue;
+                        }
                     }
                     trialProperties.clear();
                     trialReservations.clear();
-                    const int deliveryTurn = std::max(cand.tLoad, cand.actTurn - unloadDelay);
                     double trialTrRemHp = effTrHp;
                     bool zeroIntercept = false;
                     const auto quote = evaluateDeliveryWithInterception(
@@ -2749,6 +2769,7 @@ namespace Coordinator
                 return bid;
             const std::size_t curDropCell = static_cast<std::size_t>(curDropTile.y) * static_cast<std::size_t>(self.m_local.width) +
                 static_cast<std::size_t>(curDropTile.x);
+            const bool unarmedHull = !self.unitHasNativeWeapon(info.trKi);
             for (const int pKi : trPawn.compatiblePassengerKis)
             {
                 if (!ferryPassengerAvailable(self, state, usedPassenger, pKi, forEnemy))
@@ -2764,6 +2785,10 @@ namespace Coordinator
                 const bool pIsCapper = transportHasCapperCargo(self, pKi);
                 const FerryEvacOvermatch pEvacOv = ferryPassengerOvermatch(
                     self, static_cast<std::size_t>(pKi), horizon);
+                const bool canPruneCapperUb = unarmedHull && !pp.transportCapacity && pp.capper;
+                const int minPassCapTurns = canPruneCapperUb ? capTurnsAtHp(self, pKi, pHp) : 1;
+                const bool passRemovedFromStock = !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0;
+                const MilliFunds evacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, voyageLoadTurn);
                 std::vector<FerryPropertyReservation> trialProperties;
                 std::vector<std::pair<int, MilliFunds>> trialReservations;
                 for (const auto & drop : info.drops)
@@ -2800,13 +2825,26 @@ namespace Coordinator
                     const int actTurn = deliveryTurn + unloadDelay;
                     if (actTurn >= horizon)
                         continue;
+                    if (canPruneCapperUb && drop.forCapper)
+                    {
+                        MilliFunds ub = capperDropZeroInterceptUpperBound(
+                            self, state, drop, pKi, actTurn, minPassCapTurns, horizon,
+                            forEnemy, passRemovedFromStock, claimedProps);
+                        const auto localCounter = passengerLocalCounterBonus(
+                            self, interceptCache, pKi, pHp, drop.unloadTile, std::max(1, deliveryTurn));
+                        if (localCounter && checkedAdd(ub, evacSave) && checkedAdd(ub, *localCounter) &&
+                            ((bid.gain == 0 && ub <= 0) || (bid.gain > 0 && ub < bid.gain)))
+                        {
+                            continue;
+                        }
+                    }
                     trialProperties.clear();
                     trialReservations.clear();
                     double trialTrRemHp = trCurHp;
                     const auto quote = evaluateDeliveryWithInterception(
                         self, interceptCache, state, info.trKi, trDest, pKi, pHp, drop.unloadTile, drop.dropTile, drop,
                         deliveryTurn, actTurn, horizon, false,
-                        !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0,
+                        passRemovedFromStock,
                         claimedProps, &trialProperties, forEnemy, remTargetCap, &trialReservations, convoyCombatKis,
                         trCurHp, sameDockSameTurn, &trialTrRemHp);
                     changeDropTargetReservations(trialReservations, remTargetCap, false);
@@ -2814,7 +2852,6 @@ namespace Coordinator
                     if (!quote)
                         return std::nullopt;
                     MilliFunds dVal = *quote;
-                    const MilliFunds evacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, voyageLoadTurn);
                     if (evacSave > 0)
                         checkedAdd(dVal, evacSave);
                     if (dVal > bid.gain ||
@@ -5328,8 +5365,15 @@ namespace Coordinator
         const ReplyPassEvaluation & eval,
         std::span<const int> vacateKills,
         std::span<const int> deterredShooters,
-        const PostReplyBoardState * stateOverride) const
+        const PostReplyBoardState * stateOverride,
+        const MilliFunds * minNetForPrune,
+        bool * prunedBeforeEnemyOut,
+        MilliFunds * ownValOut) const
     {
+        if (prunedBeforeEnemyOut != nullptr)
+            *prunedBeforeEnemyOut = false;
+        if (ownValOut != nullptr)
+            *ownValOut = std::numeric_limits<MilliFunds>::max();
         if (!m_static || m_static->friendlyTransports.empty())
             return 0;
         const PostReplyBoardState * cachedState = stateOverride;
@@ -5442,6 +5486,15 @@ namespace Coordinator
         {
             m_work = 0;
             return std::nullopt;
+        }
+        if (ownValOut != nullptr)
+            *ownValOut = *ownVal;
+        // Gate 3b: enemy side never has ACTION_UNLOAD drops, so enemyVal >= 0 strictly and ownVal is an exact upper bound.
+        if (minNetForPrune != nullptr && *ownVal < *minNetForPrune)
+        {
+            if (prunedBeforeEnemyOut != nullptr)
+                *prunedBeforeEnemyOut = true;
+            return *ownVal;
         }
         const auto enemyVal = TransportHelper::evaluateTransportSideCached(
             *this, eval, state, unloadDrops, loadActions, trOrder, true, horizon, claimedProps, remTargetCap, nullptr);

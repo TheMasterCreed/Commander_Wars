@@ -1081,9 +1081,215 @@ namespace Coordinator
             bool prunedAtGate{false};
             std::int64_t gate1WorkDelta{0};
             std::int64_t gate2WorkDelta{0};
+            std::int64_t gate3aWorkDelta{0};
             MilliFunds gate1UpperBound{0};
             MilliFunds gate2UpperBound{0};
+            MilliFunds gate3aUpperBound{std::numeric_limits<MilliFunds>::max()};
+            MilliFunds gate3bUpperBound{std::numeric_limits<MilliFunds>::max()};
         };
+
+        static bool accumulateUnitCounterUpperBound(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            int pKi,
+            double pHp,
+            MilliFunds & outUb)
+        {
+            if (pHp <= 0.0 || !self.unitHasNativeWeapon(pKi))
+                return true;
+            const bool ctrMelee = self.unitCanCounterAtDistance(pKi, 1);
+            const bool ctrRange = self.unitCanCounterOnRangeAttacks(pKi);
+            if (!ctrMelee && !ctrRange)
+                return true;
+            std::array<MilliFunds, ENTRY_DIRECTIONS.size()> topMelee{};
+            for (std::size_t e = 0; e < self.m_local.units.size(); ++e)
+            {
+                const auto & ep = self.m_local.units[e];
+                if (!ep.enemy || ep.replacementCost <= 0)
+                    continue;
+                double eHp = UNIFIED_HP_STEPS_DOUBLE;
+                if (ep.present)
+                {
+                    if (state.aliveAfterReply[e] == 0)
+                        continue;
+                    eHp = state.hpAfterReply[e];
+                }
+                else if (ep.carrierKnowledgeIndex != KnownUnit::NO_CARRIER)
+                {
+                    eHp = ep.realHp > 0.0 ? ep.realHp : UNIFIED_HP_STEPS_DOUBLE;
+                }
+                else
+                {
+                    continue;
+                }
+                if (eHp <= 0.0)
+                    continue;
+                const int eKi = static_cast<int>(e);
+                const auto [eMinR, eMaxR] = self.unitAttackRange(eKi);
+                const MilliFunds attUb = self.singleAttackerCounterUpperBound(
+                    *self.m_static, pKi, pHp, eKi, ep.replacementCost, eHp, eMinR, eMaxR, ctrMelee, ctrRange);
+                if (attUb <= 0)
+                    continue;
+                if (eMaxR <= 1)
+                {
+                    auto minIt = std::ranges::min_element(topMelee);
+                    if (attUb > *minIt)
+                        *minIt = attUb;
+                }
+                else if (!checkedAdd(outUb, attUb))
+                {
+                    return false;
+                }
+            }
+            for (const MilliFunds v : topMelee)
+            {
+                if (v > 0 && !checkedAdd(outUb, v))
+                    return false;
+            }
+            return true;
+        }
+
+        static bool computeLiveFriendlyTransportUpperBound(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            bool preF1Stage,
+            MilliFunds & outBound)
+        {
+            outBound = 0;
+            if (!self.m_static || !self.m_static->hasFriendlyTransport)
+                return true;
+            bool anyAliveTr = false;
+            MilliFunds ub = 0;
+            for (const auto & info : self.m_static->friendlyTransports)
+            {
+                if (info.trKi < 0 || static_cast<std::size_t>(info.trKi) >= self.m_local.units.size())
+                    continue;
+                const std::size_t trU = static_cast<std::size_t>(info.trKi);
+                const auto & trP = self.m_local.units[trU];
+                if (trP.enemy || state.aliveAfterReply[trU] == 0 || state.isLoadBundled[trU] != 0 ||
+                    state.posAfterReply[trU] == INVALID_TILE)
+                {
+                    continue;
+                }
+                anyAliveTr = true;
+                if (self.unitHasNativeWeapon(info.trKi))
+                {
+                    MilliFunds singleDropCtr = 0;
+                    if (!accumulateUnitCounterUpperBound(self, state, info.trKi, state.hpAfterReply[trU], singleDropCtr))
+                        return false;
+                    const MilliFunds horizonDrops = std::max<MilliFunds>(
+                        1, self.m_static->ferryHorizon > 0 ? self.m_static->ferryHorizon : DEFAULT_ECONOMIC_RELEVANCE_HORIZON);
+                    const MilliFunds maxDrops = static_cast<MilliFunds>(std::max(1, trP.loadingPlace)) * horizonDrops;
+                    if (singleDropCtr > 0 &&
+                        (singleDropCtr > std::numeric_limits<MilliFunds>::max() / maxDrops ||
+                         !checkedAdd(ub, singleDropCtr * maxDrops)))
+                    {
+                        return false;
+                    }
+                }
+            }
+            if (!anyAliveTr)
+                return true;
+            if (self.m_static->staticFriendlyTransportPropUb > 0 &&
+                !checkedAdd(ub, self.m_static->staticFriendlyTransportPropUb))
+            {
+                return false;
+            }
+            bool hasNestedTransport = false;
+            std::vector<int> aliveCombatCargoKis;
+            for (const int uKi : self.m_static->friendlyTransportCanBoardKis)
+            {
+                const std::size_t u = static_cast<std::size_t>(uKi);
+                const auto & up = self.m_local.units[u];
+                if (up.enemy)
+                    continue;
+                double uHp = 0.0;
+                MilliFunds evacUb = 0;
+                if (up.present)
+                {
+                    if (state.aliveAfterReply[u] == 0)
+                        continue;
+                    uHp = state.hpAfterReply[u];
+                    if (uHp <= 0.0)
+                        continue;
+                    if (!up.carrying && up.replacementCost > 0)
+                    {
+                        const MilliFunds liveCap = combatCapitalLoss(up.replacementCost, uHp, 0.0);
+                        if (preF1Stage || !self.m_fast || u >= self.m_fast->overmatch.friendlyOvermatchLoss.size())
+                            evacUb = liveCap;
+                        else
+                            evacUb = std::min(liveCap, std::max<MilliFunds>(0, self.m_fast->overmatch.friendlyOvermatchLoss[u]));
+                    }
+                }
+                else if (up.carrierKnowledgeIndex != KnownUnit::NO_CARRIER)
+                {
+                    uHp = up.realHp > 0.0 ? up.realHp : UNIFIED_HP_STEPS_DOUBLE;
+                }
+                else
+                {
+                    continue;
+                }
+                if (evacUb > 0 && !checkedAdd(ub, evacUb))
+                    return false;
+                if (!accumulateUnitCounterUpperBound(self, state, uKi, uHp, ub))
+                    return false;
+                if (up.transportCapacity)
+                    hasNestedTransport = true;
+                else if (!up.capper && self.unitHasNativeWeapon(uKi))
+                    aliveCombatCargoKis.push_back(uKi);
+            }
+            if (hasNestedTransport || !aliveCombatCargoKis.empty())
+            {
+                for (std::size_t e = 0; e < self.m_local.units.size(); ++e)
+                {
+                    const auto & ep = self.m_local.units[e];
+                    if (!ep.enemy || ep.replacementCost <= 0)
+                        continue;
+                    MilliFunds eCap = 0;
+                    if (ep.present)
+                    {
+                        if (state.aliveAfterReply[e] == 0)
+                            continue;
+                        eCap = combatCapitalLoss(ep.replacementCost, state.hpAfterReply[e], 0.0);
+                    }
+                    else if (ep.carrierKnowledgeIndex != KnownUnit::NO_CARRIER)
+                    {
+                        eCap = ep.replacementCost;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                    if (eCap <= 0)
+                        continue;
+                    if (!hasNestedTransport)
+                    {
+                        bool anyCanDamage = false;
+                        const int eKi = static_cast<int>(e);
+                        for (const int cKi : aliveCombatCargoKis)
+                        {
+                            const auto [minR, maxR] = self.unitAttackRange(cKi);
+                            for (int r = std::max(1, minR); r <= std::max(1, maxR); ++r)
+                            {
+                                if (self.maxWeaponBaseDamage(cKi, eKi, r) > 0.0)
+                                {
+                                    anyCanDamage = true;
+                                    break;
+                                }
+                            }
+                            if (anyCanDamage)
+                                break;
+                        }
+                        if (!anyCanDamage)
+                            continue;
+                    }
+                    if (!checkedAdd(ub, eCap))
+                        return false;
+                }
+            }
+            outBound = ub;
+            return true;
+        }
 
         static bool computeLiveRestUpperBound(
             const UnifiedTeamEvaluator & self,
@@ -1095,6 +1301,9 @@ namespace Coordinator
             if (!self.m_static || !self.m_static->econBoundsExact)
                 return false;
             MilliFunds ub = self.m_static->staticStockUpperBound;
+            MilliFunds trUb = 0;
+            if (!computeLiveFriendlyTransportUpperBound(self, state, preF1Stage, trUb) || !checkedAdd(ub, trUb))
+                return false;
             bool anySupportAction = false;
             for (const auto & actor : eval.actors)
             {
@@ -1312,6 +1521,8 @@ namespace Coordinator
                 gateTraceOut->gate1WorkDelta = gate1Work;
                 gateTraceOut->gate1UpperBound = gate1Ub;
                 gateTraceOut->gate2UpperBound = std::numeric_limits<MilliFunds>::max();
+                gateTraceOut->gate3aUpperBound = std::numeric_limits<MilliFunds>::max();
+                gateTraceOut->gate3bUpperBound = std::numeric_limits<MilliFunds>::max();
             }
             if (terminalMatchesFloor && hasGate1Ub && gate1Ub < pruneFloor->worstEconomicValue)
             {
@@ -1434,15 +1645,100 @@ namespace Coordinator
             profile.next(Profile::Phase::Repair);
             const MilliFunds repFuel = self.computeSideRepairAndFuelValue(eval, postF1State, false) -
                 self.computeSideRepairAndFuelValue(eval, postF1State, true);
-            profile.next(Profile::Phase::Transport);
-            const auto transportVal = self.computeTransportContinuationValue(eval, vacateKills, deterredShooters, &postF1State);
-            if (!transportVal)
-                return {};
             profile.next(Profile::Phase::Breakable);
             const MilliFunds breakableVal = self.computeBreakableTerrainValue(eval);
             profile.next(Profile::Phase::Stealth);
             const MilliFunds stealthVal = self.computeSideStealthUncertainty(eval, postF1State, false) -
                 self.computeSideStealthUncertainty(eval, postF1State, true);
+
+            // Economic B&B Gate 3a/3b: exact non-transport prefix + tight live transport UB (and ownVal before enemySide).
+            MilliFunds exactPrefix = *realizedOpt;
+            const bool hasExactPrefix = checkedAdd(exactPrefix, postStock - enemyStratRisk) &&
+                checkedAdd(exactPrefix, fwdCov) && checkedAdd(exactPrefix, openSites) &&
+                checkedAdd(exactPrefix, repFuel) && checkedAdd(exactPrefix, breakableVal) &&
+                checkedAdd(exactPrefix, stealthVal);
+            MilliFunds gate3aUb = std::numeric_limits<MilliFunds>::max();
+            bool hasGate3aUb = false;
+            if (hasExactPrefix && self.m_static && self.m_static->econBoundsExact &&
+                self.m_static->hasFriendlyTransport && (terminalMatchesFloor || gateTraceOut != nullptr))
+            {
+                MilliFunds liveTrUb = 0;
+                MilliFunds sumUb = exactPrefix;
+                if (computeLiveFriendlyTransportUpperBound(self, postF1State, false, liveTrUb) &&
+                    checkedAdd(sumUb, liveTrUb))
+                {
+                    gate3aUb = sumUb;
+                    hasGate3aUb = true;
+                }
+            }
+            const std::int64_t gate3aWork = std::max<std::int64_t>(0, policyWorkStart - self.m_work);
+            if (gateTraceOut != nullptr && gateTraceOut->hasBounds && hasGate3aUb)
+            {
+                gateTraceOut->gate3aWorkDelta = gate3aWork;
+                gateTraceOut->gate3aUpperBound = gate3aUb;
+            }
+            if (terminalMatchesFloor && hasGate3aUb && gate3aUb < pruneFloor->worstEconomicValue)
+            {
+                score.worstEconomicValue = gate3aUb;
+                score.abandonedCapturePoints = abandonedCapPts;
+                score.realizedMaterial = *realizedOpt;
+                score.postReplyStock = postStock - enemyStratRisk;
+                score.forwardCoverage = fwdCov;
+                score.factoryValue = openSites;
+                score.ownFactoryValue = *ourOpenSites;
+                score.ownServiceSpend = ownServices;
+                if (gateTraceOut != nullptr)
+                    gateTraceOut->prunedAtGate = true;
+                profile.finish();
+                return score;
+            }
+
+            profile.next(Profile::Phase::Transport);
+            MilliFunds minTrNeeded = 0;
+            bool useGate3b = false;
+            if (terminalMatchesFloor && hasExactPrefix && self.m_static && !self.m_static->friendlyTransports.empty())
+            {
+                const MilliFunds floorEcon = pruneFloor->worstEconomicValue;
+                if ((exactPrefix >= 0 && floorEcon >= std::numeric_limits<MilliFunds>::min() + exactPrefix) ||
+                    (exactPrefix < 0 && floorEcon <= std::numeric_limits<MilliFunds>::max() + exactPrefix))
+                {
+                    minTrNeeded = floorEcon - exactPrefix;
+                    useGate3b = true;
+                }
+            }
+            bool prunedAtGate3b = false;
+            MilliFunds ownTrVal = std::numeric_limits<MilliFunds>::max();
+            const auto transportVal = self.computeTransportContinuationValue(
+                eval, vacateKills, deterredShooters, &postF1State,
+                useGate3b ? &minTrNeeded : nullptr, &prunedAtGate3b,
+                gateTraceOut != nullptr ? &ownTrVal : nullptr);
+            if (!transportVal)
+                return {};
+            if (gateTraceOut != nullptr && gateTraceOut->hasBounds && hasExactPrefix &&
+                ownTrVal < std::numeric_limits<MilliFunds>::max())
+            {
+                MilliFunds gate3bUb = exactPrefix;
+                if (checkedAdd(gate3bUb, ownTrVal))
+                    gateTraceOut->gate3bUpperBound = gate3bUb;
+            }
+            if (prunedAtGate3b)
+            {
+                MilliFunds prunedEcon = exactPrefix;
+                checkedAdd(prunedEcon, *transportVal);
+                score.worstEconomicValue = prunedEcon;
+                score.abandonedCapturePoints = abandonedCapPts;
+                score.realizedMaterial = *realizedOpt;
+                score.postReplyStock = postStock - enemyStratRisk;
+                score.forwardCoverage = fwdCov;
+                score.factoryValue = openSites;
+                score.ownFactoryValue = *ourOpenSites;
+                score.ownServiceSpend = ownServices;
+                score.transportValue = *transportVal;
+                if (gateTraceOut != nullptr)
+                    gateTraceOut->prunedAtGate = true;
+                profile.finish();
+                return score;
+            }
             profile.finish();
             if (self.m_workerNeedsMainThread)
                 return UnifiedTeamScore{};
@@ -2192,8 +2488,38 @@ namespace Coordinator
                         ok = false;
                 }
             }
+            cache.hasFriendlyTransport = hasFriendlyTransport;
+            cache.hasFriendlyTransportVirtualPassengers = false;
+            cache.staticFriendlyTransportPropUb = 0;
+            cache.friendlyTransportCanBoardKis.clear();
             if (ok && hasFriendlyTransport)
             {
+                std::vector<std::uint8_t> canBoard(m_unitCount, 0);
+                for (const auto & info : cache.friendlyTransports)
+                {
+                    if (info.trKi < 0 || static_cast<std::size_t>(info.trKi) >= m_local.units.size())
+                        continue;
+                    const auto & trP = m_local.units[static_cast<std::size_t>(info.trKi)];
+                    if (trP.enemy)
+                        continue;
+                    if (!info.virtualPassengers.empty())
+                        cache.hasFriendlyTransportVirtualPassengers = true;
+                    for (const int cKi : trP.loadedCargoKis)
+                    {
+                        if (cKi >= 0 && static_cast<std::size_t>(cKi) < m_unitCount)
+                            canBoard[static_cast<std::size_t>(cKi)] = 1;
+                    }
+                    for (const int pKi : trP.compatiblePassengerKis)
+                    {
+                        if (pKi >= 0 && static_cast<std::size_t>(pKi) < m_unitCount)
+                            canBoard[static_cast<std::size_t>(pKi)] = 1;
+                    }
+                }
+                for (std::size_t u = 0; u < m_unitCount; ++u)
+                {
+                    if (canBoard[u] != 0 && !m_local.units[u].enemy)
+                        cache.friendlyTransportCanBoardKis.push_back(static_cast<int>(u));
+                }
                 if (cache.friendlyFerryPropEnd > 0)
                 {
                     if (cache.ferryHorizon <= 0 || cache.ferryPropValueTable.empty())
@@ -2212,93 +2538,19 @@ namespace Coordinator
                                 if (idx < cache.ferryPropValueTable.size())
                                     pMax = std::max(pMax, cache.ferryPropValueTable[idx]);
                             }
-                            if (pMax > 0 && !checkedAdd(stockUb, pMax))
+                            const auto & fp = cache.ferryProperties[pi];
+                            if (!cache.hasFriendlyTransportVirtualPassengers && !fp.isHq)
+                            {
+                                const int worstWalkT = std::max(fp.walkClaimTurn, fp.secondBestWalkTurn);
+                                if (worstWalkT >= 0 && static_cast<std::size_t>(worstWalkT) < hCols)
+                                {
+                                    const std::size_t wIdx = pi * hCols + static_cast<std::size_t>(worstWalkT);
+                                    if (wIdx < cache.ferryPropValueTable.size())
+                                        pMax = std::max<MilliFunds>(0, pMax - cache.ferryPropValueTable[wIdx]);
+                                }
+                            }
+                            if (pMax > 0 && !checkedAdd(cache.staticFriendlyTransportPropUb, pMax))
                                 ok = false;
-                        }
-                    }
-                }
-                std::vector<std::uint8_t> canBoard(m_unitCount, 0);
-                for (const auto & info : cache.friendlyTransports)
-                {
-                    if (info.trKi < 0 || static_cast<std::size_t>(info.trKi) >= m_local.units.size())
-                        continue;
-                    const auto & trP = m_local.units[static_cast<std::size_t>(info.trKi)];
-                    if (trP.enemy)
-                        continue;
-                    for (const int cKi : trP.loadedCargoKis)
-                    {
-                        if (cKi >= 0 && static_cast<std::size_t>(cKi) < m_unitCount)
-                            canBoard[static_cast<std::size_t>(cKi)] = 1;
-                    }
-                    for (const int pKi : trP.compatiblePassengerKis)
-                    {
-                        if (pKi >= 0 && static_cast<std::size_t>(pKi) < m_unitCount)
-                            canBoard[static_cast<std::size_t>(pKi)] = 1;
-                    }
-                }
-                bool hasCombatCargo = false;
-                for (std::size_t u = 0; u < m_unitCount && ok; ++u)
-                {
-                    if (canBoard[u] == 0)
-                        continue;
-                    const auto & up = m_local.units[u];
-                    if (up.enemy)
-                        continue;
-                    if (up.transportCapacity || (!up.capper && unitHasNativeWeapon(static_cast<int>(u))))
-                        hasCombatCargo = true;
-                    if (up.present && !up.carrying && up.replacementCost > 0 &&
-                        !checkedAdd(stockUb, up.replacementCost))
-                    {
-                        ok = false;
-                    }
-                    if (ok && unitHasNativeWeapon(static_cast<int>(u)))
-                    {
-                        const int pKi = static_cast<int>(u);
-                        const bool ctrMelee = unitCanCounterAtDistance(pKi, 1);
-                        const bool ctrRange = unitCanCounterOnRangeAttacks(pKi);
-                        if (ctrMelee || ctrRange)
-                        {
-                            std::array<MilliFunds, ENTRY_DIRECTIONS.size()> topMelee{};
-                            for (std::size_t e = 0; e < m_unitCount && ok; ++e)
-                            {
-                                const auto & ep = m_local.units[e];
-                                if (!ep.enemy || (!ep.present && !ep.carrying) || ep.replacementCost <= 0)
-                                    continue;
-                                const int eKi = static_cast<int>(e);
-                                const auto [eMinR, eMaxR] = unitAttackRange(eKi);
-                                const MilliFunds attUb = singleAttackerCounterUpperBound(
-                                    cache, pKi, UNIFIED_HP_STEPS_DOUBLE, eKi, ep.replacementCost,
-                                    UNIFIED_HP_STEPS_DOUBLE, eMinR, eMaxR, ctrMelee, ctrRange);
-                                if (attUb <= 0)
-                                    continue;
-                                if (eMaxR <= 1)
-                                {
-                                    auto minIt = std::ranges::min_element(topMelee);
-                                    if (attUb > *minIt)
-                                        *minIt = attUb;
-                                }
-                                else if (!checkedAdd(stockUb, attUb))
-                                {
-                                    ok = false;
-                                }
-                            }
-                            for (const MilliFunds v : topMelee)
-                            {
-                                if (v > 0 && !checkedAdd(stockUb, v))
-                                    ok = false;
-                            }
-                        }
-                    }
-                }
-                if (ok && hasCombatCargo)
-                {
-                    for (const auto & ep : m_local.units)
-                    {
-                        if (ep.enemy && (ep.present || ep.carrying) && ep.replacementCost > 0 &&
-                            !checkedAdd(stockUb, ep.replacementCost))
-                        {
-                            ok = false;
-                            break;
                         }
                     }
                 }
@@ -3175,6 +3427,20 @@ namespace Coordinator
                         outPrunedUsed = 1;
                         return true;
                     }
+                    if (step.gate3aUpperBound < currentFloor->worstEconomicValue)
+                    {
+                        accWork += step.gate3aWorkDelta;
+                        ++accEvals;
+                        outScore = UnifiedTeamScore{};
+                        outWorkUsed = accWork;
+                        outEvalsUsed = accEvals;
+                        outPrunedUsed = 1;
+                        return true;
+                    }
+                    if (step.gate3bUpperBound < currentFloor->worstEconomicValue)
+                    {
+                        return false;
+                    }
                 }
                 else if ((econFloorTightened || terminalFloorChanged) && m_static && m_static->econBoundsExact)
                 {
@@ -3875,8 +4141,9 @@ namespace Coordinator
                 policyTraceOut->push_back({
                     pol, tgt, std::max<std::int64_t>(0, workBefore - m_work), polScore,
                     recordGate, gateTrace.prunedAtGate,
-                    gateTrace.gate1WorkDelta, gateTrace.gate2WorkDelta,
+                    gateTrace.gate1WorkDelta, gateTrace.gate2WorkDelta, gateTrace.gate3aWorkDelta,
                     gateTrace.gate1UpperBound, gateTrace.gate2UpperBound,
+                    gateTrace.gate3aUpperBound, gateTrace.gate3bUpperBound,
                 });
             }
             if (pruneFloor != nullptr && pruneFloor->valid)
