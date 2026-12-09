@@ -34,9 +34,8 @@ namespace Coordinator
         {
             std::size_t idx{0};
             int move{0};
-            int maxMoves{0};
             int effGrid{-1};
-            int maxReach{-1};
+            int minStep{0};
             double baseDmg{0.0};
             const std::vector<std::int32_t> * turnField{nullptr};
         };
@@ -1582,22 +1581,15 @@ namespace Coordinator
                 const double cBase = self.maxWeaponBaseDamage(c.ki, att.ki, c.minR);
                 if (cBase <= 0.0)
                     continue;
-                // Cover retaliation is strictly immediate 1-turn retaliation after the strike (directs move+fire 1 turn, indirects stationary).
-                const int cMaxMoves = c.canMoveAndFire ? 1 : 0;
-                const int cMove = cMaxMoves > 0 ? c.move : 0;
+                const int cRawMove = std::max(0, c.move);
                 const int cEffGrid = self.effectiveGridId(c.grid);
                 const int cMinStep = cEffGrid >= 0 ? self.gridMinStepCost(cEffGrid) : 0;
-                int cMaxReach = -1;
-                if (cMove > 0 && cMinStep >= 1)
-                    cMaxReach = (cMove / cMinStep) + c.maxR;
-                else if (cMove == 0)
-                    cMaxReach = c.maxR;
                 const std::vector<std::int32_t> * cTurnField =
-                    (cMove > 0 && c.minR == 1 && c.maxR == 1 && cEffGrid >= 0 && self.gridMaxFiniteCost(cEffGrid) > 1)
-                        ? self.forwardTurnSteppedField(cEffGrid, c.pos, cMove)
+                    (cRawMove > 0 && c.minR == 1 && c.maxR == 1 && cEffGrid >= 0 && self.gridMaxFiniteCost(cEffGrid) > 1)
+                        ? self.forwardTurnSteppedField(cEffGrid, c.pos, cRawMove)
                         : nullptr;
                 list.push_back(UnifiedTeamEvaluator::CoverEvalScratch::ShooterCoverBase{
-                    ci, cMove, cMaxMoves, cEffGrid, cMaxReach, cBase, cTurnField});
+                    ci, cRawMove, cEffGrid, cMinStep, cBase, cTurnField});
             }
         }
 
@@ -1637,7 +1629,16 @@ namespace Coordinator
                 const auto & c = defenders[ci];
                 if (c.ki == tgtKi || c.readyTurn > effBudget)
                     continue;
-                if (anchorRadius >= 0 && base.maxReach >= 0 && manhattanDistance(c.pos, anchorPos) > anchorRadius + base.maxReach)
+                // Causal cover budget scales with strike turn ft: directs get ft moves, indirects get ft - 1 setup moves.
+                const int availTurns = std::max(1, effBudget - c.readyTurn + 1);
+                const int cMaxMoves = c.canMoveAndFire ? availTurns : (availTurns - 1);
+                const int cMove = cMaxMoves > 0 ? base.move : 0;
+                int cMaxReach = -1;
+                if (cMove > 0 && base.minStep >= 1)
+                    cMaxReach = (cMove / base.minStep) * cMaxMoves + c.maxR;
+                else if (cMove == 0)
+                    cMaxReach = c.maxR;
+                if (anchorRadius >= 0 && cMaxReach >= 0 && manhattanDistance(c.pos, anchorPos) > anchorRadius + cMaxReach)
                     continue;
                 MilliFunds maxGrossPost = 0;
                 MilliFunds maxGrossFull = 0;
@@ -1654,9 +1655,10 @@ namespace Coordinator
                     checkedAdd(sumMaxGrossPostOut, maxGrossPost);
                     checkedAdd(sumMaxGrossFullOut, maxGrossFull);
                 }
+                const std::vector<std::int32_t> * cTurnField = cMove > 0 ? base.turnField : nullptr;
                 out.push_back(EligibleCoverDefender{
-                    ci, base.move, base.maxMoves, base.effGrid, base.maxReach, base.baseDmg,
-                    maxGrossPost, maxGrossFull, base.turnField});
+                    ci, cMove, cMaxMoves, base.effGrid, cMaxReach, base.baseDmg,
+                    maxGrossPost, maxGrossFull, cTurnField});
             }
         }
 
