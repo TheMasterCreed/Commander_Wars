@@ -334,6 +334,7 @@ namespace Coordinator
             std::vector<std::int32_t> witnessRowByNode;
             std::vector<SequentialRowWitness> witnessRows;
             std::vector<UnifiedTeamEvaluator::CapperWitnessCommitment> rowFirstSteps;
+            std::vector<UnifiedTeamEvaluator::EnemyNeutralCommitment> enemyNeutralCommitments;
             std::vector<std::uint8_t> effectiveEnemyBlocked;
         };
 
@@ -2208,10 +2209,13 @@ namespace Coordinator
             std::span<const std::uint8_t> enemyBlockedCols,
             bool excludeOurOwnedCols,
             int hDelay,
-            std::vector<std::int32_t> * enemyFinishTurnByColOut = nullptr)
+            std::vector<std::int32_t> * enemyFinishTurnByColOut = nullptr,
+            std::vector<UnifiedTeamEvaluator::EnemyNeutralCommitment> * agentCommitmentsOut = nullptr)
         {
             if (enemyFinishTurnByColOut != nullptr)
                 enemyFinishTurnByColOut->assign(self.m_stockField.columnCount(), std::numeric_limits<std::int32_t>::max());
+            if (agentCommitmentsOut != nullptr)
+                agentCommitmentsOut->clear();
             if (!self.m_stockContext.valid() || hDelay <= 1)
                 return 0;
             const int capPts = self.m_stockField.capturePointsToCapture() > 0
@@ -2245,8 +2249,12 @@ namespace Coordinator
                 return 0;
             struct SeqEnemyCapper
             {
+                int ki{NO_UNIT};
                 TilePoint pos{INVALID_TILE};
                 TilePoint activeTile{INVALID_TILE};
+                TilePoint firstTile{INVALID_TILE};
+                MilliFunds firstOneTurnSwing{0};
+                MilliFunds totalVal{0};
                 int availTurn{0};
                 int gridId{NO_UNIT};
                 int move{1};
@@ -2277,7 +2285,7 @@ namespace Coordinator
                 const int rate = std::max(1, replyCaptureRate(origRate, std::max(0, origHp - steps), false, origHp));
                 const int carried = e < self.m_knowledge.units().size() ? self.m_knowledge.units()[e].capturePoints : 0;
                 agents.push_back({
-                    ep.tile, carried > 0 ? ep.tile : INVALID_TILE, 0, gridId,
+                    eIdx, ep.tile, carried > 0 ? ep.tile : INVALID_TILE, INVALID_TILE, 0, 0, 0, gridId,
                     std::max(1, ep.movement), roundUpCapTurns(capPts, rate), carried, rate});
             }
             if (agents.empty())
@@ -2331,10 +2339,27 @@ namespace Coordinator
                 if (enemyFinishTurnByColOut != nullptr && nodes[bestNi].col < enemyFinishTurnByColOut->size())
                     (*enemyFinishTurnByColOut)[nodes[bestNi].col] = bestFin;
                 auto & winAg = agents[static_cast<std::size_t>(bestAg)];
+                if (winAg.firstTile == INVALID_TILE)
+                {
+                    winAg.firstTile = nodes[bestNi].tile;
+                    winAg.firstOneTurnSwing = nodes[bestNi].oneTurnSwing;
+                }
+                checkedAdd(winAg.totalVal, bestVal);
                 winAg.pos = nodes[bestNi].tile;
                 winAg.activeTile = INVALID_TILE;
                 winAg.carried = 0;
                 winAg.availTurn = bestFin;
+            }
+            if (agentCommitmentsOut != nullptr)
+            {
+                for (const auto & ag : agents)
+                {
+                    if (ag.totalVal > 0)
+                    {
+                        agentCommitmentsOut->push_back({
+                            ag.ki, 0, ag.firstTile, ag.firstOneTurnSwing, ag.pos, ag.availTurn});
+                    }
+                }
             }
             return total;
         }
@@ -3591,11 +3616,71 @@ namespace Coordinator
             return value > 0 ? EnemyRiskQuote{simFin, value} : EnemyRiskQuote{};
         }
 
+        static EnemyRiskQuote conserveEnemyNeutralOverlap(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            std::span<const StockDefUnitPair> friendlyDefs,
+            TargetRiskDefCache & targetCache,
+            const EnemyRiskFactoryMask & factoryMask,
+            std::vector<CapThreatDef> & simDefs,
+            StrategicTravelFields & travelFields,
+            std::uint32_t occFriendlyGen,
+            std::uint32_t occEnemyGen,
+            bool hasConcededMask,
+            int capPts,
+            int baseHorizon,
+            bool includesSilo,
+            const StratCapper & ec,
+            const UnifiedTeamEvaluator::EnemyNeutralCommitment & cn,
+            const EnemyRiskTarget & tgt,
+            const EnemyRiskQuote & directQuote)
+        {
+            if (tgt.isHq || tgt.owner != OwnerSign::Ours || tgt.epIndex != NO_UNIT ||
+                cn.forgoneValue <= 0 || ec.fromLoadedTransport)
+            {
+                return directQuote;
+            }
+            // Conserve one enemy capper across neutral PropertyStockField and owned-city risk (direct-or-chained marginal).
+            MilliFunds salvageVal = 0;
+            if (cn.firstTile != INVALID_TILE && cn.firstOneTurnSwing > 0 && ec.grid >= 0)
+            {
+                const int mtBack = self.gridTurnSteppedTurns(ec.grid, tgt.tile, cn.firstTile, ec.move, false);
+                if (mtBack < UNIFIED_UNREACHABLE_COST)
+                {
+                    const int salvageFin = directQuote.finishTurn + std::max(1, mtBack) + ec.capTurns - 1;
+                    if (salvageFin < baseHorizon)
+                    {
+                        const MilliFunds rawSalvage = scalePaybackToRelevanceHorizon(
+                            cn.firstOneTurnSwing * static_cast<MilliFunds>(baseHorizon - salvageFin), baseHorizon);
+                        salvageVal = std::min(cn.forgoneValue, rawSalvage);
+                    }
+                }
+            }
+            const MilliFunds marginalA = std::max<MilliFunds>(0, directQuote.value + salvageVal - cn.forgoneValue);
+            EnemyRiskQuote afterNeutral{};
+            if (cn.endTile != INVALID_TILE && cn.finishTurn > 0 && cn.finishTurn < baseHorizon)
+            {
+                afterNeutral = quoteEnemyRiskCapture(
+                    self, state, friendlyDefs, targetCache, factoryMask, simDefs,
+                    travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
+                    capPts, baseHorizon, includesSilo, ec, tgt, EnemyRiskRouteEnd{cn.endTile, cn.finishTurn});
+                if (self.m_strategicTravelBudgetExhausted)
+                    return {};
+            }
+            if (afterNeutral.value > marginalA ||
+                (afterNeutral.value == marginalA && afterNeutral.value > 0 && afterNeutral.finishTurn < directQuote.finishTurn))
+            {
+                return afterNeutral;
+            }
+            return marginalA > 0 ? EnemyRiskQuote{directQuote.finishTurn, marginalA} : EnemyRiskQuote{};
+        }
+
         static MilliFunds solveConservedEnemyStrategicRisk(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
             std::span<const StockDefUnitPair> friendlyDefs,
             std::span<const StratCapper> enemyCappers,
+            std::span<const UnifiedTeamEvaluator::EnemyNeutralCommitment> capperNeutral,
             StrategicTravelFields & travelFields,
             std::uint32_t occFriendlyGen,
             std::uint32_t occEnemyGen,
@@ -3617,7 +3702,7 @@ namespace Coordinator
                 const auto & tgt = targets[ti];
                 for (std::size_t ei = 0; ei < enemyCappers.size(); ++ei)
                 {
-                    const EnemyRiskQuote quote = quoteEnemyRiskCapture(
+                    EnemyRiskQuote quote = quoteEnemyRiskCapture(
                         self, state, friendlyDefs, targetCaches[ti], factoryMask, simDefsScratch,
                         travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
                         capPts, baseHorizon, includesSilo, enemyCappers[ei], tgt, {});
@@ -3625,6 +3710,17 @@ namespace Coordinator
                         return 0;
                     if (quote.value <= 0)
                         continue;
+                    if (!tgt.isHq && ei < capperNeutral.size() && capperNeutral[ei].forgoneValue > 0)
+                    {
+                        quote = conserveEnemyNeutralOverlap(
+                            self, state, friendlyDefs, targetCaches[ti], factoryMask, simDefsScratch,
+                            travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
+                            capPts, baseHorizon, includesSilo, enemyCappers[ei], capperNeutral[ei], tgt, quote);
+                        if (self.m_strategicTravelBudgetExhausted)
+                            return 0;
+                        if (quote.value <= 0)
+                            continue;
+                    }
                     if (tgt.isHq)
                         maxHqRisk = std::max(maxHqRisk, quote.value);
                     else
@@ -5564,6 +5660,7 @@ namespace Coordinator
         if (!m_stockContext.valid() || m_stockContext.nodeCount() == 0)
         {
             m_lastStockCommitments.clear();
+            m_lastEnemyNeutralCommitments.clear();
             m_lastStockWitnessTurnByNode.clear();
             std::vector<std::pair<TilePoint, std::int32_t>> matchedStratTurns;
             const std::int32_t hDelay = m_stockField.horizonTurns() > 0
@@ -5896,9 +5993,64 @@ namespace Coordinator
             // Keep OwnerSign::Ours plain-income threat strictly in computeEnemyStrategicPropertyRisk and apply 1:1 sequential enemy neutral parity.
             const MilliFunds singleEnemyVal = m_stockField.enemyStockValue(
                 cacheKey.removedEnemyIndices, effectiveEnemyBlocked, excludeOurOwnedCols);
+            std::vector<EnemyNeutralCommitment> seqEnemyCommitments;
             const MilliFunds seqEnemyVal = StockHelper::computeSequentialEnemyStockValue(
-                *this, cacheKey.removedEnemyIndices, effectiveEnemyBlocked, excludeOurOwnedCols, hDelay);
+                *this, cacheKey.removedEnemyIndices, effectiveEnemyBlocked, excludeOurOwnedCols, hDelay,
+                nullptr, excludeOurOwnedCols ? &seqEnemyCommitments : nullptr);
             const MilliFunds enemyVal = std::max(singleEnemyVal, seqEnemyVal);
+            if (localEntry.hasValidFloor && excludeOurOwnedCols && enemyVal > 0)
+            {
+                std::vector<int> candKis;
+                if (seqEnemyVal >= singleEnemyVal)
+                {
+                    candKis.reserve(seqEnemyCommitments.size());
+                    for (const auto & c : seqEnemyCommitments)
+                        candKis.push_back(c.ki);
+                }
+                else
+                {
+                    for (std::size_t e = 0; e < m_local.units.size(); ++e)
+                    {
+                        const auto & ep = m_local.units[e];
+                        const auto eIdx = static_cast<std::int32_t>(e);
+                        if (ep.present && ep.enemy && ep.capper && ep.movement > 0 &&
+                            m_stockField.enemyRowOf(eIdx) != NO_STOCK_ROW &&
+                            std::ranges::find(cacheKey.removedEnemyIndices, eIdx) == cacheKey.removedEnemyIndices.end())
+                        {
+                            candKis.push_back(eIdx);
+                        }
+                    }
+                }
+                std::vector<std::int32_t> removedPlusKi;
+                removedPlusKi.reserve(cacheKey.removedEnemyIndices.size() + 1);
+                for (const int ki : candKis)
+                {
+                    removedPlusKi = cacheKey.removedEnemyIndices;
+                    removedPlusKi.push_back(ki);
+                    const MilliFunds valWithout = std::max(
+                        m_stockField.enemyStockValue(removedPlusKi, effectiveEnemyBlocked, excludeOurOwnedCols),
+                        StockHelper::computeSequentialEnemyStockValue(
+                            *this, removedPlusKi, effectiveEnemyBlocked, excludeOurOwnedCols, hDelay));
+                    const MilliFunds rawForgone = std::max<MilliFunds>(0, enemyVal - valWithout);
+                    if (rawForgone <= 0)
+                        continue;
+                    EnemyNeutralCommitment comm{};
+                    comm.ki = ki;
+                    comm.forgoneValue = scalePaybackToRelevanceHorizon(rawForgone, hDelay);
+                    for (const auto & sc : seqEnemyCommitments)
+                    {
+                        if (sc.ki == ki)
+                        {
+                            comm.firstTile = sc.firstTile;
+                            comm.firstOneTurnSwing = sc.firstOneTurnSwing;
+                            comm.endTile = sc.endTile;
+                            comm.finishTurn = sc.finishTurn;
+                            break;
+                        }
+                    }
+                    localEntry.enemyNeutralCommitments.push_back(comm);
+                }
+            }
             localEntry.effectiveEnemyBlocked = std::move(effectiveEnemyBlocked);
             const MilliFunds spawnGain = (fl.status == ReplyStockStatus::Valid && !m_properties.empty())
                 ? m_stockContext.futureFactorySpawnGain(key, fl, m_properties, m_knowledge.observerId(), blocked)
@@ -5918,6 +6070,7 @@ namespace Coordinator
 
         const SeqStockCacheEntry & entry = *entryPtr;
         m_lastStockCommitments = entry.rowFirstSteps;
+        m_lastEnemyNeutralCommitments = entry.enemyNeutralCommitments;
         if (entry.hasValidFloor)
             m_lastStockWitnessTurnByNode = entry.witnessTurnByNode;
         else
@@ -5938,6 +6091,23 @@ namespace Coordinator
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
         StockHelper::appendFriendlyLoadedTransportNeutralTurns(*this, state, baseHStrat, matchedStratTurns);
         m_lastStockStratTurnByTile = matchedStratTurns;
+        if (!matchedStratTurns.empty() && !m_lastEnemyNeutralCommitments.empty())
+        {
+            // Clear neutral opportunity cost when friendly strategic capture beats the enemy's sole neutral target.
+            for (auto & cn : m_lastEnemyNeutralCommitments)
+            {
+                if (cn.forgoneValue <= 0 || cn.firstTile == INVALID_TILE || cn.firstTile != cn.endTile)
+                    continue;
+                for (const auto & [mtTile, mtTurn] : matchedStratTurns)
+                {
+                    if (mtTile == cn.firstTile && mtTurn <= cn.finishTurn)
+                    {
+                        cn.forgoneValue = 0;
+                        break;
+                    }
+                }
+            }
+        }
         if (!matchedStratTurns.empty() && !m_lastStockWitnessTurnByNode.empty())
         {
             for (const auto & [mtTile, mtTurn] : matchedStratTurns)
@@ -6876,6 +7046,23 @@ namespace Coordinator
             else
                 riskTargets.push_back({ownProp.tile, OwnerSign::Ours, ownProp.isHq, false, NO_UNIT, oneTurn, baseHorizon});
         }
+        std::vector<EnemyNeutralCommitment> capperNeutral(enemyCappers.size());
+        if (!m_lastEnemyNeutralCommitments.empty())
+        {
+            for (std::size_t ei = 0; ei < enemyCappers.size(); ++ei)
+            {
+                if (enemyCappers[ei].fromLoadedTransport)
+                    continue;
+                for (const auto & cn : m_lastEnemyNeutralCommitments)
+                {
+                    if (cn.ki == enemyCappers[ei].ki)
+                    {
+                        capperNeutral[ei] = cn;
+                        break;
+                    }
+                }
+            }
+        }
         StockMemoState * localStock = m_fast ? m_fast->stockMemo.get() : nullptr;
         const StockMemoState * masterStock =
             (m_isWorkerClone && m_masterOwner != nullptr && m_masterOwner->m_fast)
@@ -6888,7 +7075,7 @@ namespace Coordinator
             constexpr std::size_t RISK_KEY_HEADER_WORDS = 4;
             constexpr std::size_t RISK_KEY_WORDS_PER_FDEF = 8;
             constexpr std::size_t RISK_KEY_WORDS_PER_EDEF = 2;
-            constexpr std::size_t RISK_KEY_WORDS_PER_CAP = 7;
+            constexpr std::size_t RISK_KEY_WORDS_PER_CAP = 12;
             riskKey.words.reserve(
                 RISK_KEY_HEADER_WORDS +
                 friendlyDefs.size() * RISK_KEY_WORDS_PER_FDEF +
@@ -6945,8 +7132,9 @@ namespace Coordinator
                 pushW(pairW(ed.ki, ed.pos.x));
                 pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(ed.pos.y)));
             }
-            for (const auto & ec : enemyCappers)
+            for (std::size_t ei = 0; ei < enemyCappers.size(); ++ei)
             {
+                const auto & ec = enemyCappers[ei];
                 pushW(pairW(ec.ki, ec.cargoKi));
                 pushW(pairW(ec.pos.x, ec.pos.y));
                 pushW(pairW(ec.activeCapTile.x, ec.activeCapTile.y));
@@ -6955,6 +7143,15 @@ namespace Coordinator
                 const std::int32_t flags = (ec.fromLoadedTransport ? 1 : 0) | (ec.firedInE0 ? 2 : 0);
                 pushW(pairW(ec.baseDelay, flags));
                 pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(ec.capTurns)));
+                const auto & cn = capperNeutral[ei];
+                pushW(static_cast<std::uint64_t>(cn.forgoneValue));
+                if (cn.forgoneValue > 0)
+                {
+                    pushW(pairW(cn.firstTile.x, cn.firstTile.y));
+                    pushW(static_cast<std::uint64_t>(cn.firstOneTurnSwing));
+                    pushW(pairW(cn.endTile.x, cn.endTile.y));
+                    pushW(static_cast<std::uint64_t>(static_cast<std::uint32_t>(cn.finishTurn)));
+                }
             }
             for (const auto & rt : riskTargets)
             {
@@ -6987,7 +7184,7 @@ namespace Coordinator
         }
         const auto riskStartWork = m_work;
         const MilliFunds totalRisk = StockHelper::solveConservedEnemyStrategicRisk(
-            *this, state, friendlyDefs, enemyCappers, travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
+            *this, state, friendlyDefs, enemyCappers, capperNeutral, travelFields, occFriendlyGen, occEnemyGen, hasConcededMask,
             capPts, baseHorizon, riskTargets);
         if (canMemoRisk && localStock != nullptr && !m_strategicTravelBudgetExhausted && !m_workerNeedsMainThread)
         {

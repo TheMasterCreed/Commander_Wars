@@ -694,6 +694,16 @@ namespace Coordinator
             TilePoint lastTile{INVALID_TILE};
         };
 
+        struct EnemyNeutralCommitment
+        {
+            int ki{NO_UNIT};
+            MilliFunds forgoneValue{0};
+            TilePoint firstTile{INVALID_TILE};
+            MilliFunds firstOneTurnSwing{0};
+            TilePoint endTile{INVALID_TILE};
+            int finishTurn{0};
+        };
+
         struct SurvivingStealthFriendly
         {
             int ki{NO_UNIT};
@@ -1495,6 +1505,7 @@ namespace Coordinator
         mutable std::uint32_t m_curOccEnemyGen{0};
 
         mutable std::vector<CapperWitnessCommitment> m_lastStockCommitments;
+        mutable std::vector<EnemyNeutralCommitment> m_lastEnemyNeutralCommitments;
         mutable std::vector<std::int32_t> m_lastStockWitnessTurnByNode;
         mutable std::vector<std::pair<TilePoint, std::int32_t>> m_lastStockStratTurnByTile;
         mutable std::vector<std::pair<int, int>> m_lastFwdCapperReadyByRow;
