@@ -1109,6 +1109,9 @@ namespace Coordinator
         MilliFunds computeBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
         double postOvermatchSurvivalHpForUnit(int ki, bool forEnemy, double baseHp, MilliFunds cost, int checkTurn) const;
         MilliFunds survivingHqCascadeValue(TilePoint hqTile, int ownTurn, int horizon, const PostReplyBoardState & state) const;
+        MilliFunds singleAttackerCounterUpperBound(
+            const StaticCache & st, int pKi, double pHp, int attKi, MilliFunds attCost, double attHp,
+            int attMinR, int attMaxR, bool ctrMelee, bool ctrRange) const;
         int simulateTransportDropCapperFinishTurn(
             TilePoint propTile,
             int arrT,

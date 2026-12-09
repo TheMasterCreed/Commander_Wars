@@ -2,6 +2,98 @@
 
 namespace Coordinator
 {
+    namespace
+    {
+        int candidateMoveFuel(const MasterCandidate & cand)
+        {
+            return cand.source.movementFuelCost >= 0
+                ? cand.source.movementFuelCost
+                : std::max(0, cand.source.movementCost);
+        }
+
+        bool isNoOpSupportAllRation(
+            const MasterAssignmentProblem & problem,
+            const CombatTerrain & local,
+            std::span<const int> bestTeam,
+            const MasterActor & member,
+            int slot,
+            const MasterCandidate & c)
+        {
+            if (c.source.bundle.components.size() != 1)
+            {
+                return false;
+            }
+            const auto & comp = c.source.bundle.components.front();
+            if (comp.kind != ComponentKind::Service ||
+                comp.service.serviceKind != ServiceActionKind::SupportAll ||
+                comp.service.supportAction != SupportActionCode::Ration ||
+                comp.service.repairHealSteps != 0 ||
+                comp.service.repairFundsCost != 0)
+            {
+                return false;
+            }
+            for (std::size_t ki = 0; ki < local.units.size(); ++ki)
+            {
+                if (static_cast<int>(ki) == member.knowledgeUnitIndex)
+                {
+                    continue;
+                }
+                const auto & u = local.units[ki];
+                if (!u.present || u.enemy)
+                {
+                    continue;
+                }
+                TilePoint adjPos = u.tile;
+                bool movedOrFired = false;
+                bool loaded = false;
+                for (const auto & pAct : problem.actors())
+                {
+                    if (pAct.knowledgeUnitIndex != static_cast<int>(ki))
+                    {
+                        continue;
+                    }
+                    const int pSlot = pAct.canonicalSlot;
+                    if (pSlot != slot && pSlot >= 0 && static_cast<std::size_t>(pSlot) < bestTeam.size())
+                    {
+                        const int pOpt = bestTeam[static_cast<std::size_t>(pSlot)];
+                        if (pOpt >= 0 && static_cast<std::size_t>(pOpt) < pAct.candidates.size())
+                        {
+                            const auto & pCand = pAct.candidates[static_cast<std::size_t>(pOpt)];
+                            if (isTransportLoadBundle(pCand.source.bundle))
+                            {
+                                loaded = true;
+                            }
+                            else
+                            {
+                                adjPos = pCand.destination;
+                                movedOrFired = candidateMoveFuel(pCand) > 0 || pCand.targetUnitId != NO_UNIT;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if (loaded || adjPos == INVALID_TILE || manhattanDistance(adjPos, c.destination) != 1)
+                {
+                    continue;
+                }
+                if (movedOrFired)
+                {
+                    return false;
+                }
+                if (u.maxFuel > 0 && (u.fuel < u.maxFuel || u.dailyFuelCost.value_or(0) > 0))
+                {
+                    return false;
+                }
+                if ((u.maxAmmoByWeapon[0] > 0 && u.ammoByWeapon[0] >= 0 && u.ammoByWeapon[0] < u.maxAmmoByWeapon[0]) ||
+                    (u.maxAmmoByWeapon[1] > 0 && u.ammoByWeapon[1] >= 0 && u.ammoByWeapon[1] < u.maxAmmoByWeapon[1]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
     void UnifiedSearchContext::pickBestRepairSiteOption(
         const MasterActor & member,
         int ki,
@@ -1284,7 +1376,25 @@ namespace Coordinator
             }
             if (isRepairOrSupportBundle(c.source.bundle) || isMissileLaunchBundle(c.source.bundle))
             {
-                addOpt(opt);
+                bool skipDuplicateRation = false;
+                if (!isCapturableDest(c.destination) &&
+                    isNoOpSupportAllRation(problem, local, out.bestTeam, member, slot, c))
+                {
+                    for (const auto & w : member.candidates)
+                    {
+                        if (w.plannable && isPureWaitCandidate(w) &&
+                            w.destination == c.destination && w.origin == c.origin &&
+                            candidateMoveFuel(w) == candidateMoveFuel(c) && breakthroughDepsMetBest(slot, w))
+                        {
+                            skipDuplicateRation = true;
+                            break;
+                        }
+                    }
+                }
+                if (!skipDuplicateRation)
+                {
+                    addOpt(opt);
+                }
                 continue;
             }
             if (isMultiOrSingleUnloadBundle(c.source.bundle))

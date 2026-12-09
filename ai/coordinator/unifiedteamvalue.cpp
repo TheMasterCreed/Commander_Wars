@@ -23,6 +23,7 @@ namespace Coordinator
         constexpr double NS_PER_MS = 1'000'000.0;
         constexpr std::size_t DEFAULT_ARENA_WORK_DECREMENT = 1;
         constexpr std::size_t MIN_POLICIES_RESERVED = 12;
+        constexpr std::int64_t OPEN_SITE_UB_PROBE_WORK = 10'000'000;
 
         struct ScopedReplyModeGuard
         {
@@ -1096,21 +1097,22 @@ namespace Coordinator
                 const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
                 for (const auto & comp : cand.source.bundle.components)
                 {
-                    if (comp.kind == ComponentKind::Service &&
-                        (comp.service.serviceKind == ServiceActionKind::SupportAll ||
-                         comp.service.serviceKind == ServiceActionKind::SupportSingle))
+                    if (comp.kind == ComponentKind::Service)
                     {
-                        if (comp.service.serviceKind == ServiceActionKind::SupportSingle &&
-                            comp.service.repairHealSteps > 0)
-                        {
+                        if (comp.service.repairFundsCost > 0)
                             return false;
+                        if (comp.service.serviceKind == ServiceActionKind::SupportAll ||
+                            comp.service.serviceKind == ServiceActionKind::SupportSingle)
+                        {
+                            if (comp.service.serviceKind == ServiceActionKind::SupportSingle &&
+                                comp.service.repairHealSteps > 0)
+                            {
+                                return false;
+                            }
+                            anySupportAction = true;
                         }
-                        anySupportAction = true;
-                        break;
                     }
                 }
-                if (anySupportAction)
-                    break;
             }
             for (std::size_t ki = 0; ki < self.m_local.units.size(); ++ki)
             {
@@ -2103,15 +2105,25 @@ namespace Coordinator
         precomputeTransportFerry(cache, initCapKey);
         precomputeContestedNeutrals(cache);
 
-        // Precompute conservative exact upper bounds for economic B&B Gates 1 and 2 when all non-stock terms vanish.
+        // Precompute conservative exact upper bounds for economic B&B Gates 1 and 2 across stock, factories, and unarmed ferries.
         const bool useProdSurplus =
             m_productionModel != nullptr && m_productionModel->valid() && !m_productionModel->input().templates.empty();
-        const bool zeroOwnFactories =
-            m_productionModel == nullptr || !m_productionModel->valid() || cache.friendlyFactories.empty();
+        bool hasFriendlyTransport = false;
+        bool allFriendlyTransportsUnarmed = true;
+        for (const auto & info : cache.friendlyTransports)
+        {
+            if (info.trKi < 0 || static_cast<std::size_t>(info.trKi) >= m_local.units.size())
+                continue;
+            if (m_local.units[static_cast<std::size_t>(info.trKi)].enemy)
+                continue;
+            hasFriendlyTransport = true;
+            if (unitHasNativeWeapon(info.trKi))
+                allFriendlyTransportsUnarmed = false;
+        }
         const bool zeroBreakables = cache.breakableProfilesFriendly.empty() &&
             cache.breakableProfilesEnemy.empty() && !cache.hasActiveBreakableHazard;
         if (m_local.rememberedStealthEnemies.empty() && zeroBreakables &&
-            cache.friendlyTransports.empty() && zeroOwnFactories &&
+            allFriendlyTransportsUnarmed &&
             (useProdSurplus || cache.unownedFactories.empty()))
         {
             MilliFunds stockUb = std::max<MilliFunds>(0, cache.ownedStrategicBaseline);
@@ -2158,6 +2170,131 @@ namespace Coordinator
                     (esp.siloBonus > 0 && !checkedAdd(stockUb, esp.siloBonus)))
                 {
                     ok = false;
+                }
+            }
+            if (ok && !cache.friendlyFactories.empty() && m_productionModel != nullptr && m_productionModel->valid())
+            {
+                const MilliFunds curFunds = m_productionModel->input().currentFunds;
+                if (curFunds > 0)
+                {
+                    UnifiedProductionModel probeProd = m_productionModel->cloneForParallelWorker(true);
+                    std::int64_t probeWork = std::max<std::int64_t>(m_work, OPEN_SITE_UB_PROBE_WORK);
+                    bool probeExhausted = false;
+                    const MilliFunds maxOwnOpenSites = probeProd.marginalOpenSitesValue(
+                        cache.friendlyFactories, curFunds, {}, &probeWork, &probeExhausted);
+                    if (probeExhausted || (maxOwnOpenSites > 0 && !checkedAdd(stockUb, maxOwnOpenSites)))
+                        ok = false;
+                }
+            }
+            if (ok && hasFriendlyTransport)
+            {
+                if (cache.friendlyFerryPropEnd > 0)
+                {
+                    if (cache.ferryHorizon <= 0 || cache.ferryPropValueTable.empty())
+                    {
+                        ok = false;
+                    }
+                    else
+                    {
+                        const std::size_t hCols = static_cast<std::size_t>(cache.ferryHorizon);
+                        for (std::size_t pi = 0; pi < cache.friendlyFerryPropEnd && ok; ++pi)
+                        {
+                            MilliFunds pMax = 0;
+                            for (std::size_t t = 0; t < hCols; ++t)
+                            {
+                                const std::size_t idx = pi * hCols + t;
+                                if (idx < cache.ferryPropValueTable.size())
+                                    pMax = std::max(pMax, cache.ferryPropValueTable[idx]);
+                            }
+                            if (pMax > 0 && !checkedAdd(stockUb, pMax))
+                                ok = false;
+                        }
+                    }
+                }
+                std::vector<std::uint8_t> canBoard(m_unitCount, 0);
+                for (const auto & info : cache.friendlyTransports)
+                {
+                    if (info.trKi < 0 || static_cast<std::size_t>(info.trKi) >= m_local.units.size())
+                        continue;
+                    const auto & trP = m_local.units[static_cast<std::size_t>(info.trKi)];
+                    if (trP.enemy)
+                        continue;
+                    for (const int cKi : trP.loadedCargoKis)
+                    {
+                        if (cKi >= 0 && static_cast<std::size_t>(cKi) < m_unitCount)
+                            canBoard[static_cast<std::size_t>(cKi)] = 1;
+                    }
+                    for (const int pKi : trP.compatiblePassengerKis)
+                    {
+                        if (pKi >= 0 && static_cast<std::size_t>(pKi) < m_unitCount)
+                            canBoard[static_cast<std::size_t>(pKi)] = 1;
+                    }
+                }
+                bool hasCombatCargo = false;
+                for (std::size_t u = 0; u < m_unitCount && ok; ++u)
+                {
+                    if (canBoard[u] == 0)
+                        continue;
+                    const auto & up = m_local.units[u];
+                    if (up.enemy)
+                        continue;
+                    if (up.transportCapacity || (!up.capper && unitHasNativeWeapon(static_cast<int>(u))))
+                        hasCombatCargo = true;
+                    if (up.present && !up.carrying && up.replacementCost > 0 &&
+                        !checkedAdd(stockUb, up.replacementCost))
+                    {
+                        ok = false;
+                    }
+                    if (ok && unitHasNativeWeapon(static_cast<int>(u)))
+                    {
+                        const int pKi = static_cast<int>(u);
+                        const bool ctrMelee = unitCanCounterAtDistance(pKi, 1);
+                        const bool ctrRange = unitCanCounterOnRangeAttacks(pKi);
+                        if (ctrMelee || ctrRange)
+                        {
+                            std::array<MilliFunds, ENTRY_DIRECTIONS.size()> topMelee{};
+                            for (std::size_t e = 0; e < m_unitCount && ok; ++e)
+                            {
+                                const auto & ep = m_local.units[e];
+                                if (!ep.enemy || (!ep.present && !ep.carrying) || ep.replacementCost <= 0)
+                                    continue;
+                                const int eKi = static_cast<int>(e);
+                                const auto [eMinR, eMaxR] = unitAttackRange(eKi);
+                                const MilliFunds attUb = singleAttackerCounterUpperBound(
+                                    cache, pKi, UNIFIED_HP_STEPS_DOUBLE, eKi, ep.replacementCost,
+                                    UNIFIED_HP_STEPS_DOUBLE, eMinR, eMaxR, ctrMelee, ctrRange);
+                                if (attUb <= 0)
+                                    continue;
+                                if (eMaxR <= 1)
+                                {
+                                    auto minIt = std::ranges::min_element(topMelee);
+                                    if (attUb > *minIt)
+                                        *minIt = attUb;
+                                }
+                                else if (!checkedAdd(stockUb, attUb))
+                                {
+                                    ok = false;
+                                }
+                            }
+                            for (const MilliFunds v : topMelee)
+                            {
+                                if (v > 0 && !checkedAdd(stockUb, v))
+                                    ok = false;
+                            }
+                        }
+                    }
+                }
+                if (ok && hasCombatCargo)
+                {
+                    for (const auto & ep : m_local.units)
+                    {
+                        if (ep.enemy && (ep.present || ep.carrying) && ep.replacementCost > 0 &&
+                            !checkedAdd(stockUb, ep.replacementCost))
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
             }
             if (ok)
@@ -3771,6 +3908,44 @@ namespace Coordinator
     std::int64_t UnifiedTeamEvaluator::remainingWork() const
     {
         return m_work;
+    }
+
+    MilliFunds UnifiedTeamEvaluator::singleAttackerCounterUpperBound(
+        const StaticCache & st, int pKi, double pHp, int attKi, MilliFunds attCost, double attHp,
+        int attMinR, int attMaxR, bool ctrMelee, bool ctrRange) const
+    {
+        if (attCost <= 0 || attHp <= 0.0 || pHp <= 0.0)
+            return 0;
+        double maxCBase = 0.0;
+        if (ctrMelee && attMinR <= 1 && maxWeaponBaseDamage(attKi, pKi, 1) > 0.0)
+            maxCBase = std::max(maxCBase, maxWeaponBaseDamage(pKi, attKi, 1));
+        if (ctrRange && attMaxR > 1)
+        {
+            for (int d = std::max(2, attMinR); d <= attMaxR; ++d)
+            {
+                if (unitCanCounterAtDistance(pKi, d) && maxWeaponBaseDamage(attKi, pKi, d) > 0.0)
+                    maxCBase = std::max(maxCBase, maxWeaponBaseDamage(pKi, attKi, d));
+            }
+        }
+        if (maxCBase <= 0.0)
+            return 0;
+        MilliFunds attUb = combatCapitalLoss(attCost, attHp, 0.0);
+        if (st.flatDefenseValid && st.flatDefenseMinBoundValid && m_cellCount > 0 && attKi >= 0)
+        {
+            const std::size_t attBase = static_cast<std::size_t>(attKi) * m_cellCount;
+            if (attBase < st.flatDefenseTable.size())
+            {
+                TerrainDefenseRule minRule = st.flatDefenseTable[attBase];
+                minRule.stars = st.minDefenseStars;
+                const std::int32_t defSteps = minRule.stars < 0 ? ceilHpSteps(attHp) : 1;
+                const double hit = engineShotDamage(terrainReducedDamage(minRule, maxCBase, pHp, defSteps));
+                const double hpLoss = hit / FastBattleEstimate::HP_SCALE + (1.0 / ENGINE_HP_PRECISION);
+                const MilliFunds tightUb = combatCapitalLoss(attCost, attHp, std::max(0.0, attHp - hpLoss));
+                if (tightUb < attUb)
+                    attUb = tightUb + 1;
+            }
+        }
+        return attUb;
     }
 
     MilliFunds UnifiedTeamEvaluator::survivingHqCascadeValue(

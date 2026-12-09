@@ -2400,29 +2400,43 @@ namespace Coordinator
             std::vector<FerryPropertyReservation> propertyReservations;
         };
 
-        static bool passengerCanCounterAnyAttacker(
+        static std::optional<MilliFunds> passengerMaxCounterBonus(
             const UnifiedTeamEvaluator & self,
             const InterceptionEvalCache & interceptCache,
-            int pKi)
+            int pKi, double pHp)
         {
-            if (interceptCache.attackers.empty() || !self.unitHasNativeWeapon(pKi))
-                return false;
+            if (!self.m_static || interceptCache.attackers.empty() || !self.unitHasNativeWeapon(pKi) || pHp <= 0.0)
+                return 0;
             const bool ctrMelee = self.unitCanCounterAtDistance(pKi, 1);
             const bool ctrRange = self.unitCanCounterOnRangeAttacks(pKi);
             if (!ctrMelee && !ctrRange)
-                return false;
+                return 0;
+            std::array<MilliFunds, ENTRY_DIRECTIONS.size()> topMelee{};
+            MilliFunds rangedBonus = 0;
             for (const auto & att : interceptCache.attackers)
             {
-                if (ctrMelee && self.maxWeaponBaseDamage(pKi, att.ki, 1) > 0.0)
-                    return true;
-                if (ctrRange && att.maxR > 1)
+                const MilliFunds attUb = self.singleAttackerCounterUpperBound(
+                    *self.m_static, pKi, pHp, att.ki, att.cost, att.hp, att.minR, att.maxR, ctrMelee, ctrRange);
+                if (attUb <= 0)
+                    continue;
+                if (att.maxR <= 1)
                 {
-                    if (self.maxWeaponBaseDamage(pKi, att.ki, att.minR) > 0.0 ||
-                        self.maxWeaponBaseDamage(pKi, att.ki, att.maxR) > 0.0)
-                        return true;
+                    auto minIt = std::ranges::min_element(topMelee);
+                    if (attUb > *minIt)
+                        *minIt = attUb;
+                }
+                else if (!checkedAdd(rangedBonus, attUb))
+                {
+                    return std::nullopt;
                 }
             }
-            return false;
+            MilliFunds total = rangedBonus;
+            for (const MilliFunds v : topMelee)
+            {
+                if (v > 0 && !checkedAdd(total, v))
+                    return std::nullopt;
+            }
+            return total;
         }
 
         static MilliFunds capperDropZeroInterceptUpperBound(
@@ -2500,8 +2514,11 @@ namespace Coordinator
                 std::vector<std::pair<int, int>> bestSafeUnload;
                 if (unarmedHull)
                     bestSafeUnload.assign(self.m_cellCount, {UNIFIED_UNREACHABLE_COST, UNIFIED_UNREACHABLE_COST});
-                const bool canPruneCapperUb = unarmedHull && !pp.transportCapacity &&
-                    !passengerCanCounterAnyAttacker(self, interceptCache, pKi);
+                const auto maxCounterOpt = (unarmedHull && !pp.transportCapacity && pp.capper)
+                    ? passengerMaxCounterBonus(self, interceptCache, pKi, pHp)
+                    : std::optional<MilliFunds>{};
+                const bool canPruneCapperUb = maxCounterOpt.has_value();
+                const MilliFunds maxCounterBonus = maxCounterOpt.value_or(0);
                 const int minPassCapTurns = canPruneCapperUb ? capTurnsAtHp(self, pKi, pHp) : 1;
                 const bool passRemovedFromStock = !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0;
                 for (const auto & cand : *cands)
@@ -2525,10 +2542,10 @@ namespace Coordinator
                     }
                     if (canPruneCapperUb && drop.forCapper && bid.gain > 0)
                     {
-                        const MilliFunds ub = capperDropZeroInterceptUpperBound(
+                        MilliFunds ub = capperDropZeroInterceptUpperBound(
                             self, state, drop, pKi, cand.actTurn, minPassCapTurns, horizon,
-                            forEnemy, passRemovedFromStock, claimedProps) + candEvacSave;
-                        if (ub < bid.gain)
+                            forEnemy, passRemovedFromStock, claimedProps);
+                        if (checkedAdd(ub, candEvacSave) && checkedAdd(ub, maxCounterBonus) && ub < bid.gain)
                             continue;
                     }
                     trialProperties.clear();
