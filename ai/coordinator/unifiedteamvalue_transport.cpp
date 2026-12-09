@@ -472,6 +472,43 @@ namespace Coordinator
             return roundUpCapTurnsTr(capPts, effRate);
         }
 
+        static MilliFunds ferryStrategicBonusForProp(
+            const UnifiedTeamEvaluator & self,
+            TilePoint tile, bool isHq, bool isSilo,
+            MilliFunds linearStratBonus, MilliFunds staticStratBonus,
+            int ownTurn, int horizon, bool isOwnProp, bool forEnemy)
+        {
+            if (ownTurn >= horizon || horizon <= 0)
+                return 0;
+            MilliFunds total = linearStratBonus > 0
+                ? (linearStratBonus * static_cast<MilliFunds>(horizon - ownTurn)) / horizon
+                : 0;
+            if (self.m_productionModel != nullptr && self.m_productionModel->valid())
+            {
+                // Match strategicPropNetAtTurn 1:1 so dynamic survivingHqCascadeValue==0 never resurrects static HQ scalar.
+                if (isOwnProp)
+                {
+                    const bool includeScalar = !isHq || staticStratBonus <= 0;
+                    checkedAdd(total, self.m_productionModel->ownStrategicCaptureLoss(tile, ownTurn, horizon, includeScalar));
+                    checkedAdd(total, self.m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Enemy));
+                }
+                else if (!forEnemy)
+                {
+                    const bool includeScalar = !isHq && !isSilo;
+                    checkedAdd(total, self.m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Own));
+                    checkedAdd(total, self.m_productionModel->enemySiteProductionLoss(tile, ownTurn, horizon));
+                    checkedAdd(total, self.m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, false, includeScalar));
+                }
+                else
+                {
+                    const bool includeScalar = !isHq && !isSilo;
+                    checkedAdd(total, self.m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Enemy));
+                    checkedAdd(total, self.m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, true, includeScalar));
+                }
+            }
+            return total;
+        }
+
         static MilliFunds propValueAtTurn(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::StaticCache & st,
@@ -492,9 +529,9 @@ namespace Coordinator
             const MilliFunds linearStrat = (fp.isHq && state != nullptr)
                 ? self.survivingHqCascadeValue(fp.tile, ownTurn, horizon, *state)
                 : fp.strategicBonus;
-            const MilliFunds scaledStrat = self.ferryStrategicBonusAtTurn(
-                fp.tile, fp.canProduce, linearStrat, ownTurn, horizon, fp.isOwnProp,
-                pi >= st.friendlyFerryPropEnd);
+            const MilliFunds scaledStrat = ferryStrategicBonusForProp(
+                self, fp.tile, fp.isHq, fp.isSilo, linearStrat, fp.strategicBonus, ownTurn, horizon,
+                fp.isOwnProp, pi >= st.friendlyFerryPropEnd);
             return scaledStream + scaledStrat;
         }
 
@@ -4574,32 +4611,8 @@ namespace Coordinator
         int ownTurn, int horizon, bool isOwnProp, bool forEnemy) const
     {
         (void)canProduce;
-        if (ownTurn >= horizon || horizon <= 0)
-            return 0;
-        MilliFunds total = linearStratBonus > 0
-            ? (linearStratBonus * static_cast<MilliFunds>(horizon - ownTurn)) / horizon
-            : 0;
-        if (m_productionModel != nullptr && m_productionModel->valid())
-        {
-            const bool includeScalar = (linearStratBonus <= 0);
-            if (isOwnProp)
-            {
-                checkedAdd(total, m_productionModel->ownStrategicCaptureLoss(tile, ownTurn, horizon, includeScalar));
-                checkedAdd(total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Enemy));
-            }
-            else if (!forEnemy)
-            {
-                checkedAdd(total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Own));
-                checkedAdd(total, m_productionModel->enemySiteProductionLoss(tile, ownTurn, horizon));
-                checkedAdd(total, m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, false, includeScalar));
-            }
-            else
-            {
-                checkedAdd(total, m_productionModel->siteCaptureProductionSurplus(tile, ownTurn, horizon, TeamSide::Enemy));
-                checkedAdd(total, m_productionModel->combatBonusCaptureValue(tile, ownTurn, horizon, true, includeScalar));
-            }
-        }
-        return total;
+        return TransportHelper::ferryStrategicBonusForProp(
+            *this, tile, false, false, linearStratBonus, linearStratBonus, ownTurn, horizon, isOwnProp, forEnemy);
     }
 
     void UnifiedTeamEvaluator::precomputeTransportFerry(StaticCache & cache, const ContinuationKey & initCapKey)
@@ -4646,8 +4659,9 @@ namespace Coordinator
                 {
                     const MilliFunds rawStream = fp.oneTurnSwing * static_cast<MilliFunds>(baseHorizon - ownTurn);
                     const MilliFunds scaledStream = scalePaybackToRelevanceHorizon(rawStream, baseHorizon);
-                    const MilliFunds scaledStrat = ferryStrategicBonusAtTurn(
-                        fp.tile, fp.canProduce, fp.strategicBonus, ownTurn, baseHorizon, fp.isOwnProp, isEnemySide);
+                    const MilliFunds scaledStrat = TransportHelper::ferryStrategicBonusForProp(
+                        *this, fp.tile, fp.isHq, fp.isSilo, fp.strategicBonus, fp.strategicBonus,
+                        ownTurn, baseHorizon, fp.isOwnProp, isEnemySide);
                     cache.ferryPropValueTable[pi * hCols + static_cast<std::size_t>(ownTurn)] = scaledStream + scaledStrat;
                 }
             }
