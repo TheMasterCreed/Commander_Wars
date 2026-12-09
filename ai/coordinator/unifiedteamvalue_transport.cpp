@@ -5280,7 +5280,9 @@ namespace Coordinator
                         if (bestSail < UNIFIED_UNREACHABLE_COST)
                         {
                             const int dTurns = TeamValueDetail::turnSteppedTurns(d, mv);
-                            return dTurns * mv + bestSail;
+                            const int sailTurns = TeamValueDetail::turnSteppedTurns(bestSail, mv);
+                            const int subMp = (d > 0) ? (((d - 1) % mv) + 1) : 0;
+                            return (dTurns + sailTurns) * (mv + 1) + subMp;
                         }
                         break;
                     }
@@ -5331,15 +5333,16 @@ namespace Coordinator
                             continue;
                         const int effPT = (bestPT == 0) ? 1 : bestPT;
                         const int sailStartT = TeamValueDetail::transportSailStartTurn(trT, effPT);
-                        const int waitTurns = std::max(0, sailStartT - std::max(1, trT));
-                        const int embState = (waitTurns > 0) ? (std::max(0, sailStartT - 1) * mv) : trState;
-                        int candScore = embState;
-                        if (emb.bestDropIdx >= 0 && emb.sailCostToBestDrop < UNIFIED_UNREACHABLE_COST)
+                        const int sailExtra = (emb.bestDropIdx >= 0 && emb.sailCostToBestDrop < UNIFIED_UNREACHABLE_COST)
+                            ? TeamValueDetail::turnSteppedExtraTurns(emb.sailCostToBestDrop, mv) : 0;
+                        const int totalT = sailStartT + sailExtra;
+                        int subMp = 0;
+                        if (trState > 0)
                         {
-                            const int sailExtra = TeamValueDetail::turnSteppedExtraTurns(emb.sailCostToBestDrop, mv);
-                            if (sailExtra > 0)
-                                candScore = (TeamValueDetail::turnSteppedTurns(embState, mv) + sailExtra) * mv;
+                            const bool arrivesEarly = sailStartT > trT + 1;
+                            subMp = arrivesEarly ? 1 : (((trState - 1) % mv) + 1);
                         }
+                        const int candScore = std::max(0, totalT - 1) * (mv + 1) + subMp;
                         if (candScore < bestScore)
                             bestScore = candScore;
                     }
