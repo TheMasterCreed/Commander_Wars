@@ -444,6 +444,7 @@ namespace Coordinator
             bool consumesMeleeSlot{false};
             int maxMeleeSlots{static_cast<int>(ENTRY_DIRECTIONS.size())};
             double shotHit{0.0};
+            bool coverAdjusted{false};
         };
 
         struct F1ArcCandidate
@@ -3846,14 +3847,16 @@ namespace Coordinator
                 const MilliFunds dLiveCap = unitLiveTotalCap(d, d.hp);
                 if (dLiveCap <= 0)
                     continue;
-                const double share = std::min(1.0, static_cast<double>(netAfter) / static_cast<double>(dLiveCap));
+                const MilliFunds physShareNet = std::max(netAfter, pa.trade.baseNet);
+                const double share = std::min(1.0, static_cast<double>(physShareNet) / static_cast<double>(dLiveCap));
                 const std::int64_t cap = std::clamp<std::int64_t>(
                     std::llround(share * static_cast<double>(TeamValueDetail::BIPARTITE_FLOW_SCALE)),
                     std::int64_t{1}, TeamValueDetail::BIPARTITE_FLOW_SCALE);
+                const bool coverAdjusted = netAfter < physShareNet;
                 bestTurnOut[pa.di] = std::min(bestTurnOut[pa.di], ftAfter);
                 ForwardArcCandidate arc{
                     pa.si, pa.di, ftAfter, horizon, cap, dLiveCap, netAfter,
-                    s.minR == 1 && pa.timing.mc > 0, pa.timing.meleeSlots, pa.trade.hit};
+                    s.minR == 1 && pa.timing.mc > 0, pa.timing.meleeSlots, pa.trade.hit, coverAdjusted};
                 candidatesOut.push_back(arc);
                 if (s.minR > 1)
                     indirectArcsOut.push_back(arc);
@@ -3894,7 +3897,22 @@ namespace Coordinator
             // Keep symmetric 1 forward shot per shooter for directs and indirects (no corner-retreat extraCap farming).
             for (const auto & c : candidates)
             {
-                const MilliFunds profit = (c.targetCap * (horizon - c.firstTurn)) / horizon;
+                const MilliFunds uncovProfit = (c.targetCap * (horizon - c.firstTurn)) / horizon;
+                MilliFunds profit = uncovProfit;
+                if (c.coverAdjusted && c.cap > 0)
+                {
+                    const MilliFunds fullShotDiscNet = (c.netGain * (horizon - c.firstTurn)) / horizon;
+                    if (fullShotDiscNet <= 0)
+                        profit = 0;
+                    else
+                    {
+                        const MilliFunds scaled = static_cast<MilliFunds>(
+                            (static_cast<__int128>(fullShotDiscNet) *
+                             static_cast<__int128>(TeamValueDetail::BIPARTITE_FLOW_SCALE)) /
+                            static_cast<__int128>(c.cap));
+                        profit = std::min(uncovProfit, std::max<MilliFunds>(1, scaled));
+                    }
+                }
                 if (profit > 0)
                     flowArcsOut.push_back({c.shooterIdx, c.targetIdx, c.cap, profit, c.consumesMeleeSlot, c.maxMeleeSlots});
             }
@@ -4581,7 +4599,8 @@ namespace Coordinator
             std::size_t rightCount,
             std::span<const TeamValueDetail::BipartiteFlowArc> arcs,
             TeamValueDetail::BipartiteFlowScratch & scratch,
-            UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo)
+            UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
+            std::span<const MilliFunds> densityPriorityByLeft = {})
         {
             // Mutating scratch directly invalidates memo->total so later solveSideFlow calls never serve stale scratch.
             if (memo != nullptr)
@@ -4623,6 +4642,7 @@ namespace Coordinator
                 rightCandArcs[a.right].push_back(ai);
             }
 
+            const bool useDensityOrder = densityPriorityByLeft.size() >= leftCount;
             for (std::size_t r = 0; r < rightCount; ++r)
             {
                 auto & cand = rightCandArcs[r];
@@ -4639,6 +4659,42 @@ namespace Coordinator
                         scratch.rightProfit[r] = contrib;
                         scratch.rightUsedFlow[r] = used;
                         scratch.leftPrimaryRight[a.left] = static_cast<int>(r);
+                    }
+                    continue;
+                }
+                if (useDensityOrder)
+                {
+                    std::sort(cand.begin(), cand.end(), [&](std::size_t a, std::size_t b) {
+                        const MilliFunds pa = densityPriorityByLeft[arcs[a].left];
+                        const MilliFunds pb = densityPriorityByLeft[arcs[b].left];
+                        if (pa != pb)
+                            return pa > pb;
+                        if (arcs[a].unitProfitFull != arcs[b].unitProfitFull)
+                            return arcs[a].unitProfitFull > arcs[b].unitProfitFull;
+                        return arcs[a].left < arcs[b].left;
+                    });
+                    std::int64_t remCap = TeamValueDetail::BIPARTITE_FLOW_SCALE;
+                    int meleeUsed = 0;
+                    for (const std::size_t ai : cand)
+                    {
+                        if (remCap <= 0)
+                            break;
+                        if (arcs[ai].consumesMeleeSlot && meleeUsed >= rightMaxMelee[r])
+                            continue;
+                        const std::int64_t used = std::min(remCap, arcs[ai].cap);
+                        if (used <= 0)
+                            continue;
+                        const MilliFunds contrib = (arcs[ai].unitProfitFull * used) / TeamValueDetail::BIPARTITE_FLOW_SCALE;
+                        if (contrib > 0)
+                        {
+                            checkedAdd(scratch.leftProfit[arcs[ai].left], contrib);
+                            checkedAdd(scratch.rightProfit[r], contrib);
+                            scratch.rightUsedFlow[r] += used;
+                            scratch.leftPrimaryRight[arcs[ai].left] = static_cast<int>(r);
+                            if (arcs[ai].consumesMeleeSlot)
+                                ++meleeUsed;
+                            remCap -= used;
+                        }
                     }
                     continue;
                 }
@@ -4816,9 +4872,12 @@ namespace Coordinator
             buildPass2FlowArcs(
                 self, horizon, shooters, defenders, defOccGen, defOccGrid,
                 candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
+            std::vector<TeamValueDetail::BipartiteFlowArc> savedCoverArcs;
+            if (coverMode != Pass2ArcCoverMode::Uncovered)
+                savedCoverArcs = flowArcs;
             solveSideFlow(self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch);
 
-            // Re-price non-Uncovered assignments using uncovered capacities before Min-Cut so cover is never double-counted.
+            // Re-price non-Uncovered assignments preserving cover-density priority so penalized arcs never steal HP back.
             if (coverMode != Pass2ArcCoverMode::Uncovered)
             {
                 auto & restrictTarget = fwdScratch.coverRestrictTarget;
@@ -4839,6 +4898,12 @@ namespace Coordinator
                     return false;
                 if (anyAssigned)
                 {
+                    std::vector<MilliFunds> densityPriorityByLeft(sCount, 0);
+                    for (const auto & a : savedCoverArcs)
+                    {
+                        if (a.left < sCount && static_cast<int>(a.right) == restrictTarget[a.left])
+                            densityPriorityByLeft[a.left] = std::max(densityPriorityByLeft[a.left], a.unitProfitFull);
+                    }
                     populatePass2Candidates(
                         horizon, shooters, defenders, pendingArcs, candidates, indirectArcs,
                         tmpBestTurn, tmpT1Dmg, Pass2ArcCoverMode::Uncovered, {}, restrictTarget, excludeArc);
@@ -4847,7 +4912,7 @@ namespace Coordinator
                     buildPass2FlowArcs(
                         self, horizon, shooters, defenders, defOccGen, defOccGrid,
                         candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
-                    repriceSingleArcPerLeftFlow(totalLeft, dCount, flowArcs, scratch, memo);
+                    repriceSingleArcPerLeftFlow(totalLeft, dCount, flowArcs, scratch, memo, densityPriorityByLeft);
                 }
             }
 
@@ -4877,6 +4942,92 @@ namespace Coordinator
                 }
             }
             return added;
+        }
+
+        // Monotone closure: exclude any cover-penalized arc on a contested target that crowds out cleaner teammates.
+        static void runPenalizedCrowdingClosure(
+            const UnifiedTeamEvaluator & self,
+            UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
+            int horizon,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const FwdUnitEntry> defenders,
+            std::uint32_t defOccGen,
+            const std::vector<std::uint32_t> & defOccGrid,
+            std::span<const PendingPass2FlowArc> pendingArcs,
+            std::span<const std::size_t> targetArcCount,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            TeamValueDetail::BipartiteFlowScratch & scratch,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            std::span<const std::int32_t> soloBestTurn,
+            std::span<const double> soloT1Dmg,
+            Pass2WaveOutcome & reoptWinner,
+            std::vector<std::uint8_t> & reoptPenalized,
+            std::vector<int> & reoptTarget,
+            std::vector<std::uint8_t> & winnerExcluded,
+            const Pass2WaveOutcome *& winner,
+            const std::vector<std::uint8_t> *& winnerPenalized,
+            const std::vector<int> *& winnerTarget)
+        {
+            const std::size_t arcCount = pendingArcs.size();
+            const std::size_t dCount = defenders.size();
+            std::vector<std::uint8_t> trialExcluded(arcCount, 0);
+            std::vector<std::uint8_t> trialDropped;
+            std::vector<std::uint8_t> trialPenalized;
+            std::vector<int> trialTarget;
+            Pass2WaveOutcome trialOut;
+            for (std::size_t pass = 0; pass < arcCount; ++pass)
+            {
+                bool foundImprovement = false;
+                MilliFunds bestPassNet = winner->totalNet;
+                Pass2WaveOutcome bestPassOut;
+                std::vector<std::uint8_t> bestPassPenalized;
+                std::vector<int> bestPassTarget;
+                std::vector<std::uint8_t> bestPassExcluded;
+                for (std::size_t ai = 0; ai < arcCount; ++ai)
+                {
+                    if (winnerExcluded[ai] != 0)
+                        continue;
+                    const auto & pa = pendingArcs[ai];
+                    if (pa.si >= winnerPenalized->size() || (*winnerPenalized)[pa.si] == 0)
+                        continue;
+                    if (pa.si >= winnerTarget->size() || (*winnerTarget)[pa.si] != static_cast<int>(pa.di))
+                        continue;
+                    if (pa.di >= dCount || targetArcCount[pa.di] < 2)
+                        continue;
+                    trialExcluded = winnerExcluded;
+                    trialExcluded[ai] = 1;
+                    for (std::size_t cleanIter = 0; cleanIter < arcCount; ++cleanIter)
+                    {
+                        trialDropped.clear();
+                        trialPenalized.clear();
+                        trialTarget.clear();
+                        evaluatePass2Strategy(
+                            self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
+                            scratch, fwdScratch, Pass2ArcCoverMode::Uncovered, {}, soloBestTurn, soloT1Dmg, trialOut,
+                            &trialDropped, &trialPenalized, &trialTarget, nullptr, nullptr, trialExcluded);
+                        if (trialOut.totalNet > bestPassNet)
+                        {
+                            bestPassNet = trialOut.totalNet;
+                            bestPassOut = trialOut;
+                            bestPassPenalized = trialPenalized;
+                            bestPassTarget = trialTarget;
+                            bestPassExcluded = trialExcluded;
+                            foundImprovement = true;
+                        }
+                        if (!markDroppedPass2Arcs(pendingArcs, trialDropped, trialTarget, trialExcluded))
+                            break;
+                    }
+                }
+                if (!foundImprovement)
+                    break;
+                reoptWinner = std::move(bestPassOut);
+                reoptPenalized = std::move(bestPassPenalized);
+                reoptTarget = std::move(bestPassTarget);
+                winnerExcluded = std::move(bestPassExcluded);
+                winner = &reoptWinner;
+                winnerPenalized = &reoptPenalized;
+                winnerTarget = &reoptTarget;
+            }
         }
 
         static MilliFunds buildSideFlow(
@@ -5146,15 +5297,24 @@ namespace Coordinator
             std::vector<int> wave1Target;
             std::vector<int> wave3Target;
             std::vector<std::uint8_t> wave1Dropped;
+            std::vector<std::uint8_t> wave1Penalized;
             std::vector<std::uint8_t> wave3Dropped;
+            std::vector<std::uint8_t> wave3Penalized;
             evaluatePass2Strategy(
                 self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                 scratch, fwdScratch, Pass2ArcCoverMode::SoloCovered, {}, soloBestTurn, soloT1Dmg, wave1,
-                &wave1Dropped, nullptr, &wave1Target, &wave1RestrictTarget);
+                &wave1Dropped, &wave1Penalized, &wave1Target, &wave1RestrictTarget);
             evaluatePass2Strategy(
                 self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                 scratch, fwdScratch, Pass2ArcCoverMode::Uncovered, {}, soloBestTurn, soloT1Dmg, wave2,
                 &droppedMask, &penalizedMask, &strat2Target);
+
+            std::vector<std::size_t> targetArcCount(dCount, 0);
+            for (const auto & pa : pendingArcs)
+            {
+                if (pa.di < dCount)
+                    ++targetArcCount[pa.di];
+            }
 
             bool runStrat3 = false;
             auto & forceSoloArc = fwdScratch.coverForceSoloArc;
@@ -5169,12 +5329,6 @@ namespace Coordinator
             }
             if (!runStrat3)
             {
-                std::vector<std::size_t> targetArcCount(dCount, 0);
-                for (const auto & pa : pendingArcs)
-                {
-                    if (pa.di < dCount)
-                        ++targetArcCount[pa.di];
-                }
                 for (std::size_t si = 0; si < sCount && !runStrat3; ++si)
                 {
                     if (penalizedMask[si] == 0 || strat2Target[si] < 0)
@@ -5237,51 +5391,68 @@ namespace Coordinator
                     hasWave3 = evaluatePass2Strategy(
                         self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                         scratch, fwdScratch, Pass2ArcCoverMode::SelectiveSolo, forceSoloArc, soloBestTurn, soloT1Dmg, wave3,
-                        &wave3Dropped, nullptr, &wave3Target, nullptr, &wave1RestrictTarget);
+                        &wave3Dropped, &wave3Penalized, &wave3Target, nullptr, &wave1RestrictTarget);
                 }
             }
 
             const Pass2WaveOutcome * winner = &wave1;
             const std::vector<std::uint8_t> * winnerDropped = &wave1Dropped;
+            const std::vector<std::uint8_t> * winnerPenalized = &wave1Penalized;
             const std::vector<int> * winnerTarget = &wave1Target;
             if (wave2.totalNet > winner->totalNet)
             {
                 winner = &wave2;
                 winnerDropped = &droppedMask;
+                winnerPenalized = &penalizedMask;
                 winnerTarget = &strat2Target;
             }
             if (hasWave3 && wave3.totalNet > winner->totalNet)
             {
                 winner = &wave3;
                 winnerDropped = &wave3Dropped;
+                winnerPenalized = &wave3Penalized;
                 winnerTarget = &wave3Target;
             }
 
             // Exclude only cover-dropped (si, di) arcs so dropped shooters keep safe fallback targets.
             std::vector<std::uint8_t> excludedArc(pendingArcs.size(), 0);
+            std::vector<std::uint8_t> winnerExcluded(pendingArcs.size(), 0);
             Pass2WaveOutcome reoptWinner;
+            std::vector<std::uint8_t> reoptPenalized;
+            std::vector<int> reoptTarget;
             if (markDroppedPass2Arcs(pendingArcs, *winnerDropped, *winnerTarget, excludedArc))
             {
                 std::vector<std::uint8_t> trialDropped;
+                std::vector<std::uint8_t> trialPenalized;
                 std::vector<int> trialTarget;
                 Pass2WaveOutcome reoptTrial;
                 for (std::size_t iter = 0; iter < pendingArcs.size(); ++iter)
                 {
                     trialDropped.clear();
+                    trialPenalized.clear();
                     trialTarget.clear();
                     evaluatePass2Strategy(
                         self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                         scratch, fwdScratch, Pass2ArcCoverMode::Uncovered, {}, soloBestTurn, soloT1Dmg, reoptTrial,
-                        &trialDropped, nullptr, &trialTarget, nullptr, nullptr, excludedArc);
+                        &trialDropped, &trialPenalized, &trialTarget, nullptr, nullptr, excludedArc);
                     if (reoptTrial.totalNet > winner->totalNet)
                     {
                         reoptWinner = std::move(reoptTrial);
+                        reoptPenalized = trialPenalized;
+                        reoptTarget = trialTarget;
+                        winnerExcluded = excludedArc;
                         winner = &reoptWinner;
+                        winnerPenalized = &reoptPenalized;
+                        winnerTarget = &reoptTarget;
                     }
                     if (!markDroppedPass2Arcs(pendingArcs, trialDropped, trialTarget, excludedArc))
                         break;
                 }
             }
+            runPenalizedCrowdingClosure(
+                self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, targetArcCount,
+                coverScratch, scratch, fwdScratch, soloBestTurn, soloT1Dmg,
+                reoptWinner, reoptPenalized, reoptTarget, winnerExcluded, winner, winnerPenalized, winnerTarget);
 
             rightProfitOut = winner->rightProfit;
             rightUsedOut = winner->rightUsed;
