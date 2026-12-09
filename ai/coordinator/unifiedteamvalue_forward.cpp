@@ -1257,6 +1257,8 @@ namespace Coordinator
             std::vector<std::uint8_t> localReady;
             std::vector<std::vector<TilePoint>> * cache{nullptr};
             std::vector<std::uint8_t> * ready{nullptr};
+            std::vector<TerrainDefenseRule> bestDefCache;
+            std::vector<std::uint8_t> bestDefReady;
 
             void init(const UnifiedTeamEvaluator & self, std::size_t dCount)
             {
@@ -1273,6 +1275,8 @@ namespace Coordinator
                 if (cache->size() < dCount)
                     cache->resize(dCount);
                 ready->assign(dCount, 0);
+                bestDefCache.resize(dCount);
+                bestDefReady.assign(dCount, 0);
             }
 
             const std::vector<TilePoint> & getOrCompute(
@@ -1295,6 +1299,32 @@ namespace Coordinator
                     (*ready)[di] = 1;
                 }
                 return (*cache)[di];
+            }
+
+            TerrainDefenseRule getOrComputeBestDefense(
+                const UnifiedTeamEvaluator & self,
+                std::size_t di,
+                const FwdUnitEntry & tgt,
+                std::uint32_t defOccGen,
+                const std::vector<std::uint32_t> & defOccGrid)
+            {
+                if (bestDefReady[di] == 0)
+                {
+                    TerrainDefenseRule bestDef = fastDefenseAt(self, tgt.ki, tgt.pos);
+                    if (tgt.move > 0 && tgt.grid >= 0 && static_cast<std::size_t>(tgt.grid) < self.m_local.grids.size())
+                    {
+                        const auto & tiles = getOrCompute(self, di, tgt, defOccGen, defOccGrid);
+                        for (const TilePoint q : tiles)
+                        {
+                            const TerrainDefenseRule qDef = fastDefenseAt(self, tgt.ki, q);
+                            if (qDef.stars > bestDef.stars)
+                                bestDef = qDef;
+                        }
+                    }
+                    bestDefCache[di] = bestDef;
+                    bestDefReady[di] = 1;
+                }
+                return bestDefCache[di];
             }
         };
 
@@ -3027,7 +3057,8 @@ namespace Coordinator
             const CoverBlockerOcc & shooterOcc,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
             std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * wingmanContribsOut = nullptr,
-            bool retainFullyDeterred = false)
+            bool retainFullyDeterred = false,
+            PullbackEscCache * defEscCache = nullptr)
         {
             if (wingmanContribsOut != nullptr)
                 wingmanContribsOut->clear();
@@ -3038,7 +3069,13 @@ namespace Coordinator
             const double dBaseHp = d.hp;
             const TilePoint dEffTile = timing.usedFromTileT1 ? d.initTile : d.pos;
             out.baseDmg = baseDmg;
-            out.dDef = fastDefenseAt(self, d.ki, dEffTile);
+            // Mobile non-capturing defenders facing ft>=2 strikes have >=1 move to step onto nearby cover terrain.
+            const bool mobilePass2Def = (defEscCache != nullptr && timing.ft >= 2 && !timing.usedFromTileT1 && d.move > 0 &&
+                (d.ki < 0 || static_cast<std::size_t>(d.ki) >= self.m_knowledge.units().size() ||
+                 self.m_knowledge.units()[static_cast<std::size_t>(d.ki)].capturePoints <= 0));
+            out.dDef = mobilePass2Def
+                ? defEscCache->getOrComputeBestDefense(self, di, d, defOccGen, defOccGrid)
+                : fastDefenseAt(self, d.ki, dEffTile);
             const int dRep = timing.usedFromTileT1 ? 0 : repairStepsAt(self, d.ki, d.pos);
             out.dDefHp = (dRep > 0 && dBaseHp < UNIFIED_HP_STEPS_DOUBLE)
                 ? std::min(UNIFIED_HP_STEPS_DOUBLE, dBaseHp + static_cast<double>(dRep) * static_cast<double>(timing.ft))
@@ -4004,6 +4041,8 @@ namespace Coordinator
             pendingArcs.reserve(sCount * dCount);
             const bool canReuseF1Timing = reusableTimings != nullptr && defOccUnchanged &&
                 preF1Shooters.size() == sCount && preF1Defenders.size() == dCount;
+            PullbackEscCache pullbackEscCache;
+            pullbackEscCache.init(self, dCount);
 
             for (std::size_t si = 0; si < sCount; ++si)
             {
@@ -4047,7 +4086,7 @@ namespace Coordinator
                         continue;
                     const ArcTradeOutcome trade = computeArcTrade(
                         self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing,
-                        defOccGen, defOccGrid, shooterOcc, coverScratch, &arcContribs, true);
+                        defOccGen, defOccGrid, shooterOcc, coverScratch, &arcContribs, true, &pullbackEscCache);
                     if (!trade.valid)
                         continue;
                     const bool pbElig = (trade.ft >= 2 && d.move >= s.move && !timing.stationary && s.maxR <= 1);
@@ -4064,8 +4103,6 @@ namespace Coordinator
                         PendingPass2FlowArc{si, di, timing, trade, pbElig, 0, trade.ft, contribStart, contribCount});
                 }
             }
-            PullbackEscCache pullbackEscCache;
-            pullbackEscCache.init(self, dCount);
             // Evaluate pullback cover with zero premature claims so deterred or unpicked arcs never drain cover defenders.
             for (auto & pa : pendingArcs)
             {
@@ -5920,12 +5957,14 @@ namespace Coordinator
                 for (const auto & a : f1UncovArcsOut)
                     shooterHasF1Arc[a.shooterIdx] = 1;
             }
+            PullbackEscCache f1PullbackEscCache;
+            f1PullbackEscCache.init(self, dCount);
             for (const auto & dt : deferredFloorTimings)
             {
                 const auto & s = shooters[dt.si];
                 const ArcTradeOutcome trade = computeArcTrade(
                     self, horizon, shooters, defenders, dt.si, dt.di, s.hp, dt.baseDmg, dt.timing,
-                    defOccGen, defOccGrid, shooterOcc, coverScratch);
+                    defOccGen, defOccGrid, shooterOcc, coverScratch, nullptr, false, &f1PullbackEscCache);
                 if (trade.valid)
                     pendingFloorArcs.push_back(PendingF1FloorArc{dt.si, dt.di, dt.timing, trade});
             }
@@ -5946,8 +5985,6 @@ namespace Coordinator
                 laterFloorByShooterOut.assign(sCount, 0);
                 return;
             }
-            PullbackEscCache f1PullbackEscCache;
-            f1PullbackEscCache.init(self, dCount);
             for (std::size_t idx = 0; idx < neededEnd; ++idx)
             {
                 const auto & pa = pendingFloorArcs[idx];
