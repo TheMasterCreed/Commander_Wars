@@ -2606,6 +2606,65 @@ namespace Coordinator
             return self.unitThreatensInOneTurn(s.ki, s.pos, d.initTile, s.move, s.minR, s.maxR);
         }
 
+        struct IndirectRingEval
+        {
+            MilliFunds pen{0};
+            TilePoint bestSq{INVALID_TILE};
+            bool anyValidSq{false};
+        };
+
+        static IndirectRingEval evaluateIndirectRingMinPenalty(
+            const UnifiedTeamEvaluator & self,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const FwdUnitEntry> defenders,
+            std::size_t si,
+            double sAfterSame,
+            MilliFunds maxWingPen,
+            const CoverBlockerOcc & attBlockerOcc,
+            std::span<const TilePoint> ringSquares,
+            std::span<const EligibleCoverDefender> eligibleCovers,
+            bool hasMinDefBound,
+            MilliFunds sumMaxGrossPost,
+            std::vector<std::pair<MilliFunds, std::size_t>> & wingmanThreats,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
+        {
+            if (ringSquares.empty())
+                return {};
+            // Fast zero-cover check: if any reachable ring tile lies outside every cover defender's maxReach, penalty is 0.
+            for (const TilePoint sq : ringSquares)
+            {
+                bool anyInReach = false;
+                for (const auto & ec : eligibleCovers)
+                {
+                    if (ec.maxReach < 0 || manhattanDistance(defenders[ec.idx].pos, sq) <= ec.maxReach)
+                    {
+                        anyInReach = true;
+                        break;
+                    }
+                }
+                if (!anyInReach)
+                    return {0, sq, true};
+            }
+            IndirectRingEval res{maxWingPen, INVALID_TILE, false};
+            for (const TilePoint sq : ringSquares)
+            {
+                const MilliFunds cap = res.anyValidSq ? res.pen : maxWingPen;
+                const MilliFunds pen = evaluateCoverPenaltyAtSquare(
+                    self, shooters, si, defenders, eligibleCovers,
+                    sAfterSame, cap, sq, 0, attBlockerOcc, wingmanThreats, nullptr,
+                    &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
+                if (!res.anyValidSq || pen < res.pen)
+                {
+                    res.anyValidSq = true;
+                    res.pen = pen;
+                    res.bestSq = sq;
+                }
+                if (res.pen == 0)
+                    return res;
+            }
+            return res;
+        }
+
         static MilliFunds computeUncoveredWingmanPenalty(
             const UnifiedTeamEvaluator & self,
             std::span<const FwdUnitEntry> shooters,
@@ -2620,7 +2679,8 @@ namespace Coordinator
             const CoverBlockerOcc & shooterOcc,
             std::int32_t & effFt,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
-            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut = nullptr)
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut = nullptr,
+            int maxFireTurn = 0)
         {
             if (contributorsOut != nullptr)
                 contributorsOut->clear();
@@ -2650,7 +2710,9 @@ namespace Coordinator
             auto & wingmanThreats = self.m_fast ? self.m_fast->wingmanThreatsScratch : localWingmanThreats;
             CoverBlockerOcc attBlockerOcc = shooterOcc;
             attBlockerOcc.ignoredTile = stationary ? INVALID_TILE : s.pos;
-            if (stationary)
+            const std::int32_t startT = (stationary && effFt > s.readyTurn) ? effFt : (effFt + 1);
+            const bool canDelayIndirect = (s.maxR > 1 && s.move > 0 && maxFireTurn > startT);
+            if (stationary && !canDelayIndirect)
             {
                 return evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
@@ -2776,54 +2838,100 @@ namespace Coordinator
                 }
                 return bestPen;
             }
-            // Moving indirects must occupy an enterable reachable tile in [s.minR, s.maxR] around d.pos.
-            const int maxMoveTurns = std::max<int>(1, effFt - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
-            auto & ringSquares = coverScratch.ringSquares;
-            collectReachableIndirectRingSquares(self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares);
-            if (ringSquares.empty())
-                return 0;
-            // Fast zero-cover check: if any reachable ring tile lies outside every cover defender's maxReach, penalty is 0.
-            for (const TilePoint sq : ringSquares)
-            {
-                bool anyInReach = false;
-                for (const auto & ec : eligibleCovers)
-                {
-                    if (ec.maxReach < 0 || manhattanDistance(defenders[ec.idx].pos, sq) <= ec.maxReach)
-                    {
-                        anyInReach = true;
-                        break;
-                    }
-                }
-                if (!anyInReach)
-                    return 0;
-            }
+            // Indirects evaluate earliest-turn firing cover, then later-turn safe ring tiles if covered.
             const MilliFunds maxWingPen = std::min(arcNet, unitLiveTotalCap(s, sAfterSame));
-            MilliFunds bestPen = maxWingPen;
-            bool anyValidSq = false;
-            TilePoint bestSq = INVALID_TILE;
-            for (const TilePoint sq : ringSquares)
+            auto & ringSquares = coverScratch.ringSquares;
+            std::size_t prevRingCount = 0;
+            IndirectRingEval initEval{};
+            if (stationary)
             {
-                const MilliFunds cap = anyValidSq ? bestPen : maxWingPen;
-                const MilliFunds pen = evaluateCoverPenaltyAtSquare(
+                const MilliFunds statPen = evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, cap, sq, 0, attBlockerOcc, wingmanThreats, nullptr,
+                    sAfterSame, maxWingPen, s.pos, 0, attBlockerOcc, wingmanThreats, nullptr,
                     &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
-                if (!anyValidSq || pen < bestPen)
-                {
-                    anyValidSq = true;
-                    bestPen = pen;
-                    bestSq = sq;
-                }
-                if (bestPen == 0)
-                    return 0;
+                initEval = {statPen, s.pos, true};
             }
-            if (!anyValidSq)
+            else
+            {
+                const int maxMoveTurns = std::max<int>(1, effFt - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
+                collectReachableIndirectRingSquares(self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares);
+                if (ringSquares.empty())
+                    return 0;
+                prevRingCount = ringSquares.size();
+                initEval = evaluateIndirectRingMinPenalty(
+                    self, shooters, defenders, si, sAfterSame, maxWingPen, attBlockerOcc,
+                    ringSquares, eligibleCovers, hasMinDefBound, sumMaxGrossPost, wingmanThreats, coverScratch);
+            }
+            if (!initEval.anyValidSq || initEval.pen == 0)
                 return 0;
+            std::int32_t bestT = effFt;
+            bool bestMoved = !stationary;
+            MilliFunds bestPen = initEval.pen;
+            TilePoint bestSq = initEval.bestSq;
+            std::int32_t coverBudgetT = effFt;
+            bool coverBudgetMoved = !stationary;
+            if (canDelayIndirect)
+            {
+                CoverBlockerOcc moveBlockerOcc = shooterOcc;
+                moveBlockerOcc.ignoredTile = s.pos;
+                MilliFunds bestDiscNet = ((arcNet - bestPen) * static_cast<MilliFunds>(maxFireTurn - bestT)) / maxFireTurn;
+                for (std::int32_t candT = startT; candT < maxFireTurn; ++candT)
+                {
+                    if ((arcNet * static_cast<MilliFunds>(maxFireTurn - candT)) / maxFireTurn <= bestDiscNet)
+                        break;
+                    if (canTargetEvadeFasterAttacker(self, s, d, candT, 0, defOccGrid, defOccGen, defOccGrid))
+                        break;
+                    const int candMoveTurns = std::max<int>(1, candT - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
+                    collectReachableIndirectRingSquares(self, s, d, candMoveTurns, defOccGen, defOccGrid, ringSquares);
+                    if (ringSquares.empty() || ringSquares.size() == prevRingCount)
+                        continue;
+                    prevRingCount = ringSquares.size();
+                    sumMaxGrossPost = 0;
+                    sumMaxGrossFull = 0;
+                    collectEligibleCoverDefenders(
+                        self, defenders, si, di, {}, s, sAfterSame, candT, d.pos, s.maxR,
+                        hasMinDefBound, minDefRule, sumMaxGrossPost, sumMaxGrossFull, coverScratch);
+                    coverBudgetT = candT;
+                    coverBudgetMoved = true;
+                    const IndirectRingEval candEval = evaluateIndirectRingMinPenalty(
+                        self, shooters, defenders, si, sAfterSame, maxWingPen, moveBlockerOcc,
+                        ringSquares, coverScratch.eligibleCovers, hasMinDefBound, sumMaxGrossPost,
+                        wingmanThreats, coverScratch);
+                    if (!candEval.anyValidSq)
+                        continue;
+                    const MilliFunds candDiscNet =
+                        ((arcNet - candEval.pen) * static_cast<MilliFunds>(maxFireTurn - candT)) / maxFireTurn;
+                    if (candDiscNet > bestDiscNet)
+                    {
+                        bestDiscNet = candDiscNet;
+                        bestT = candT;
+                        bestMoved = true;
+                        bestPen = candEval.pen;
+                        bestSq = candEval.bestSq;
+                    }
+                    if (candEval.pen == 0)
+                        break;
+                }
+            }
+            effFt = bestT;
             if (contributorsOut != nullptr && bestPen > 0)
             {
+                const bool bestIsStationary = !bestMoved;
+                if (coverBudgetT != bestT || coverBudgetMoved != bestMoved)
+                {
+                    const TilePoint bestAnchor = bestIsStationary ? s.pos : d.pos;
+                    const int bestRadius = bestIsStationary ? 0 : s.maxR;
+                    sumMaxGrossPost = 0;
+                    sumMaxGrossFull = 0;
+                    collectEligibleCoverDefenders(
+                        self, defenders, si, di, {}, s, sAfterSame, bestT, bestAnchor, bestRadius,
+                        hasMinDefBound, minDefRule, sumMaxGrossPost, sumMaxGrossFull, coverScratch);
+                }
+                CoverBlockerOcc bestBlockerOcc = shooterOcc;
+                bestBlockerOcc.ignoredTile = bestIsStationary ? INVALID_TILE : s.pos;
                 evaluateCoverPenaltyAtSquare(
-                    self, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, arcNet, bestSq, 0, attBlockerOcc, wingmanThreats, contributorsOut, &coverScratch);
+                    self, shooters, si, defenders, coverScratch.eligibleCovers,
+                    sAfterSame, arcNet, bestSq, 0, bestBlockerOcc, wingmanThreats, contributorsOut, &coverScratch);
             }
             return bestPen;
         }
@@ -3675,9 +3783,10 @@ namespace Coordinator
             const bool usesPullbackCover = (out.ft >= 2 && d.move >= s.move && !timing.stationary && s.maxR <= 1);
             if (!usesPullbackCover)
             {
+                const int maxFireTurn = (timing.ft >= 2 && !timing.usedFromTileT1) ? horizon : 0;
                 out.wingmanPenalty = computeUncoveredWingmanPenalty(
                     self, shooters, defenders, si, di, timing.stationary, out.sAfterSame, out.baseNet,
-                    defOccGen, defOccGrid, shooterOcc, out.ft, coverScratch, wingmanContribsOut);
+                    defOccGen, defOccGrid, shooterOcc, out.ft, coverScratch, wingmanContribsOut, maxFireTurn);
             }
             out.net = std::max<MilliFunds>(0, out.baseNet - out.wingmanPenalty);
             if (out.ft >= horizon)
