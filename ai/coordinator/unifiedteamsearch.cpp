@@ -4,6 +4,9 @@
 #include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QScopeGuard>
 
 namespace Coordinator
@@ -4048,6 +4051,613 @@ namespace Coordinator
             sf.flush();
             work = savedWork;
         }
+
+        TilePoint parseAuditTile(const QJsonValue & val)
+        {
+            if (!val.isArray())
+                return INVALID_TILE;
+            const QJsonArray arr = val.toArray();
+            if (arr.size() != 2)
+                return INVALID_TILE;
+            return TilePoint{arr[0].toInt(-1), arr[1].toInt(-1)};
+        }
+
+        QJsonArray formatAuditTile(TilePoint p)
+        {
+            return QJsonArray{p.x, p.y};
+        }
+
+        QJsonArray formatAuditArcsArray(const std::vector<TileSweepForwardArc> & arcs)
+        {
+            QJsonArray out;
+            for (const auto & a : arcs)
+            {
+                out.append(QJsonArray{a.attackerKi, a.targetKi, a.turn, static_cast<qint64>(a.value)});
+            }
+            return out;
+        }
+
+        QJsonObject formatAuditScoreJson(const UnifiedTeamScore & sc, const TileSweepForwardCapture & cap)
+        {
+            const MilliFunds stockOnly = sc.ledger.postReplyPropertyAndStrategicPhi + sc.ownCaptureRisk;
+            return QJsonObject{
+                {"valid", sc.valid},
+                {"w", static_cast<qint64>(sc.worstEconomicValue)},
+                {"mat", static_cast<qint64>(sc.ledger.realizedMaterial)},
+                {"f1Our", static_cast<qint64>(cap.ourF1)},
+                {"f1Opp", static_cast<qint64>(cap.oppF1)},
+                {"p2Our", static_cast<qint64>(cap.dOurs2)},
+                {"p2Opp", static_cast<qint64>(cap.dOpps2)},
+                {"fwd", static_cast<qint64>(sc.ledger.forwardCombatPhi)},
+                {"stk", static_cast<qint64>(stockOnly)},
+                {"sr", static_cast<qint64>(sc.ownCaptureRisk)},
+                {"tr", static_cast<qint64>(sc.ledger.transportMarginalPhi)},
+                {"fac", static_cast<qint64>(sc.ledger.productionOpenSitePhi)},
+                {"rf", static_cast<qint64>(sc.ledger.repairAndFuelPhi)},
+                {"brk", static_cast<qint64>(sc.ledger.breakableTerrainPhi)},
+                {"stl", static_cast<qint64>(sc.ledger.stealthUncertaintyPhi)},
+                {"geo", static_cast<qint64>(sc.geodesicProgress)},
+                {"pol", static_cast<int>(sc.bindingPolicy)},
+                {"bTgt", sc.bindingTargetUnit},
+                {"ourArcs", formatAuditArcsArray(cap.ourArcs)},
+                {"oppArcs", formatAuditArcsArray(cap.oppArcs)},
+            };
+        }
+
+        std::vector<TilePoint> collectCandidateUnloadDrops(const MasterCandidate & cand)
+        {
+            std::vector<TilePoint> drops;
+            for (const auto & step : cand.plannedAction.unloadSteps)
+            {
+                if (step.unloadTile != INVALID_TILE)
+                    drops.push_back(step.unloadTile);
+            }
+            if (drops.empty())
+            {
+                for (const auto & comp : cand.source.bundle.components)
+                {
+                    if (comp.kind == ComponentKind::Service &&
+                        comp.service.serviceKind == ServiceActionKind::Unload &&
+                        comp.service.unloadTile != INVALID_TILE)
+                    {
+                        drops.push_back(comp.service.unloadTile);
+                    }
+                }
+            }
+            std::sort(drops.begin(), drops.end(), [](TilePoint a, TilePoint b) {
+                return a.y != b.y ? a.y < b.y : a.x < b.x;
+            });
+            return drops;
+        }
+
+        int candidateLoadPartnerKi(const MasterCandidate & cand)
+        {
+            for (const auto & comp : cand.source.bundle.components)
+            {
+                if (comp.kind == ComponentKind::Service && comp.service.serviceKind == ServiceActionKind::Load)
+                    return comp.service.partnerKnowledgeIndex;
+            }
+            return NO_UNIT;
+        }
+
+        QJsonObject describeAuditCandidate(
+            std::size_t actorIdx,
+            const MasterActor & actor,
+            int candIdx,
+            const BattlefieldKnowledge & knowledge)
+        {
+            const auto & ku = knowledge.units();
+            const QString unitType = (actor.knowledgeUnitIndex >= 0 &&
+                static_cast<std::size_t>(actor.knowledgeUnitIndex) < ku.size())
+                ? ku[static_cast<std::size_t>(actor.knowledgeUnitIndex)].unitId
+                : QStringLiteral("?");
+            QJsonObject obj{
+                {"actor", static_cast<int>(actorIdx)},
+                {"ki", actor.knowledgeUnitIndex},
+                {"uid", actor.engineUnitId},
+                {"unit", unitType},
+                {"cand", candIdx},
+            };
+            if (candIdx >= 0 && static_cast<std::size_t>(candIdx) < actor.candidates.size())
+            {
+                const auto & c = actor.candidates[static_cast<std::size_t>(candIdx)];
+                obj.insert("action", c.plannedAction.actionId);
+                obj.insert("kind", static_cast<int>(c.actionKind));
+                obj.insert("svc", static_cast<int>(c.plannedAction.serviceKind));
+                obj.insert("from", formatAuditTile(c.origin));
+                obj.insert("to", formatAuditTile(c.destination));
+                if (c.target != INVALID_TILE)
+                    obj.insert("target", formatAuditTile(c.target));
+                const auto drops = collectCandidateUnloadDrops(c);
+                if (!drops.empty())
+                {
+                    QJsonArray dArr;
+                    for (TilePoint d : drops)
+                        dArr.append(formatAuditTile(d));
+                    obj.insert("drops", dArr);
+                }
+                const int pKi = candidateLoadPartnerKi(c);
+                if (pKi != NO_UNIT)
+                    obj.insert("partnerKi", pKi);
+            }
+            return obj;
+        }
+
+        bool candidateMatchesAuditAction(
+            const MasterCandidate & cand,
+            const QString & actName,
+            TilePoint dest,
+            TilePoint target,
+            const std::vector<TilePoint> & sortedDrops,
+            int partnerKi)
+        {
+            if (cand.destination != dest)
+                return false;
+            if (actName == QLatin1String("ACTION_WAIT"))
+            {
+                return cand.plannedAction.actionId == QLatin1String("ACTION_WAIT") ||
+                    (cand.plannedAction.actionId.isEmpty() && !cand.capture.has_value() &&
+                     cand.plannedAction.serviceKind == ServiceActionKind::None &&
+                     cand.actionKind == PlanBundleKind::Wait);
+            }
+            if (actName == QLatin1String("ACTION_FIRE"))
+            {
+                const bool isFire = cand.plannedAction.actionId == QLatin1String("ACTION_FIRE") ||
+                    cand.actionKind == PlanBundleKind::Fire || cand.actionKind == PlanBundleKind::MoveAndFire;
+                return isFire && (target == INVALID_TILE || cand.target == target);
+            }
+            if (actName == QLatin1String("ACTION_CAPTURE"))
+                return cand.plannedAction.actionId == QLatin1String("ACTION_CAPTURE") || cand.capture.has_value();
+            if (actName == QLatin1String("ACTION_LOAD"))
+            {
+                if (cand.plannedAction.serviceKind != ServiceActionKind::Load)
+                    return false;
+                const int cPartner = candidateLoadPartnerKi(cand);
+                return partnerKi == NO_UNIT || cPartner == NO_UNIT || cPartner == partnerKi;
+            }
+            if (actName == QLatin1String("ACTION_UNLOAD"))
+            {
+                if (cand.plannedAction.serviceKind != ServiceActionKind::Unload)
+                    return false;
+                if (sortedDrops.empty())
+                    return true;
+                return collectCandidateUnloadDrops(cand) == sortedDrops;
+            }
+            if (actName == QLatin1String("ACTION_MISSILE"))
+            {
+                if (cand.plannedAction.serviceKind != ServiceActionKind::Missile)
+                    return false;
+                if (target == INVALID_TILE)
+                    return true;
+                for (const auto & comp : cand.source.bundle.components)
+                {
+                    if (comp.kind == ComponentKind::Service && comp.service.missileTargetTile == target)
+                        return true;
+                }
+                return cand.target == target;
+            }
+            if (cand.plannedAction.actionId != actName)
+                return false;
+            if (target == INVALID_TILE)
+                return true;
+            if (cand.target == target)
+                return true;
+            for (const auto & comp : cand.source.bundle.components)
+            {
+                if (comp.kind == ComponentKind::Service && comp.service.supportTargetTile == target)
+                    return true;
+            }
+            return false;
+        }
+
+        int findAuditCandidate(
+            const MasterActor & actor,
+            const QString & actName,
+            TilePoint dest,
+            TilePoint target,
+            const std::vector<TilePoint> & sortedDrops,
+            int partnerKi)
+        {
+            int fallback = NO_CANDIDATE;
+            for (int ci = 0; ci < static_cast<int>(actor.candidates.size()); ++ci)
+            {
+                const auto & c = actor.candidates[static_cast<std::size_t>(ci)];
+                if (!candidateMatchesAuditAction(c, actName, dest, target, sortedDrops, partnerKi))
+                    continue;
+                if (partnerKi != NO_UNIT && c.plannedAction.serviceKind == ServiceActionKind::Unload)
+                {
+                    bool cargoHit = false;
+                    for (const auto & comp : c.source.bundle.components)
+                    {
+                        if (comp.kind == ComponentKind::Service &&
+                            comp.service.serviceKind == ServiceActionKind::Unload &&
+                            comp.service.cargoKnowledgeIndex == partnerKi)
+                        {
+                            cargoHit = true;
+                            break;
+                        }
+                    }
+                    if (cargoHit && c.requiredKilledEnemyIds.empty())
+                        return ci;
+                    if (fallback == NO_CANDIDATE)
+                        fallback = ci;
+                    continue;
+                }
+                if (c.requiredKilledEnemyIds.empty())
+                    return ci;
+                if (fallback == NO_CANDIDATE)
+                    fallback = ci;
+            }
+            return fallback;
+        }
+
+        QJsonObject evalAuditTeam(
+            UnifiedTeamEvaluator & evaluator,
+            std::int64_t & work,
+            std::span<const int> team,
+            std::span<const CombatFireOrder> fireOrders,
+            bool useDefaultFireOrders)
+        {
+            TileSweepForwardCapture cap;
+            setTileSweepForwardCapture(&cap);
+            work = UNIFIED_FULL_SEARCH_WORK_BUDGET;
+            const UnifiedTeamScore sc = evaluator.evaluate(team, nullptr, nullptr, fireOrders, useDefaultFireOrders);
+            setTileSweepForwardCapture(nullptr);
+            return formatAuditScoreJson(sc, cap);
+        }
+
+        std::size_t auditDsuFind(std::vector<std::size_t> & parent, std::size_t x)
+        {
+            while (parent[x] != x)
+            {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        void auditDsuUnite(std::vector<std::size_t> & parent, std::size_t a, std::size_t b)
+        {
+            const std::size_t ra = auditDsuFind(parent, a);
+            const std::size_t rb = auditDsuFind(parent, b);
+            if (ra != rb)
+                parent[rb] = ra;
+        }
+
+        void linkAuditLoadCandidate(
+            std::span<const MasterActor> actors,
+            const std::vector<TilePoint> & actorOrigins,
+            std::vector<std::size_t> & parent,
+            std::size_t ai,
+            int candIdx)
+        {
+            if (candIdx < 0 || static_cast<std::size_t>(candIdx) >= actors[ai].candidates.size())
+                return;
+            const auto & cand = actors[ai].candidates[static_cast<std::size_t>(candIdx)];
+            if (cand.plannedAction.serviceKind != ServiceActionKind::Load)
+                return;
+            const int pKi = candidateLoadPartnerKi(cand);
+            for (std::size_t aj = 0; aj < actors.size(); ++aj)
+            {
+                if (aj == ai)
+                    continue;
+                if ((pKi != NO_UNIT && actors[aj].knowledgeUnitIndex == pKi) ||
+                    (pKi == NO_UNIT && actorOrigins[aj] == cand.destination))
+                {
+                    auditDsuUnite(parent, ai, aj);
+                    break;
+                }
+            }
+        }
+
+        std::vector<std::vector<std::size_t>> collectAuditLinkedGroups(
+            const MasterAssignmentProblem & problem,
+            const std::vector<int> & bestTeam,
+            const std::vector<int> & humanTeam,
+            const QJsonArray & specGroups,
+            const std::vector<TilePoint> & actorOrigins)
+        {
+            const auto & actors = problem.actors();
+            const std::size_t n = actors.size();
+            std::vector<std::size_t> parent(n);
+            for (std::size_t i = 0; i < n; ++i)
+                parent[i] = i;
+            for (std::size_t ai = 0; ai < n; ++ai)
+            {
+                if (ai < bestTeam.size())
+                    linkAuditLoadCandidate(actors, actorOrigins, parent, ai, bestTeam[ai]);
+                if (ai < humanTeam.size())
+                    linkAuditLoadCandidate(actors, actorOrigins, parent, ai, humanTeam[ai]);
+            }
+            for (const QJsonValue & gv : specGroups)
+            {
+                const QJsonArray gArr = gv.toArray();
+                std::vector<std::size_t> members;
+                for (const QJsonValue & tv : gArr)
+                {
+                    const TilePoint orig = parseAuditTile(tv);
+                    for (std::size_t ai = 0; ai < n; ++ai)
+                    {
+                        if (actorOrigins[ai] == orig)
+                        {
+                            members.push_back(ai);
+                            break;
+                        }
+                    }
+                }
+                for (std::size_t k = 1; k < members.size(); ++k)
+                    auditDsuUnite(parent, members[0], members[k]);
+            }
+            std::vector<std::vector<std::size_t>> buckets(n);
+            for (std::size_t i = 0; i < n; ++i)
+                buckets[auditDsuFind(parent, i)].push_back(i);
+            std::vector<std::vector<std::size_t>> groups;
+            for (auto & b : buckets)
+            {
+                if (b.size() >= 2)
+                    groups.push_back(std::move(b));
+            }
+            return groups;
+        }
+
+        // Single-threaded post-search replay audit gated on COW_HUMAN_AUDIT_DUMP (zero cost when unset).
+        void runHumanAuditDumpIfEnabled(
+            const MasterAssignmentProblem & problem,
+            const BattlefieldKnowledge & knowledge,
+            std::int64_t & work,
+            UnifiedTeamEvaluator & evaluator,
+            const UnifiedTeamSearchResult & out)
+        {
+            const QString specPath = qEnvironmentVariable("COW_HUMAN_AUDIT_DUMP");
+            if (specPath.isEmpty() || out.bestTeam.empty())
+                return;
+            static int s_auditSeq = 0;
+            const int curSeq = ++s_auditSeq;
+
+            QFile specFile(specPath);
+            if (!specFile.open(QIODevice::ReadOnly))
+                return;
+            const QJsonDocument doc = QJsonDocument::fromJson(specFile.readAll());
+            if (!doc.isObject())
+                return;
+            const QJsonObject root = doc.object();
+            const QString outPath = root.value("outPath").toString();
+            if (outPath.isEmpty())
+                return;
+            const QJsonArray turns = root.value("turns").toArray();
+            QJsonObject turnObj;
+            bool foundTurn = false;
+            for (const QJsonValue & tv : turns)
+            {
+                const QJsonObject obj = tv.toObject();
+                if (obj.value("seq").toInt(-1) == curSeq)
+                {
+                    turnObj = obj;
+                    foundTurn = true;
+                    break;
+                }
+            }
+            if (!foundTurn)
+                return;
+
+            const auto & actors = problem.actors();
+            const auto & ku = knowledge.units();
+            std::vector<TilePoint> actorOrigins(actors.size(), INVALID_TILE);
+            for (std::size_t ai = 0; ai < actors.size(); ++ai)
+            {
+                if (!actors[ai].candidates.empty())
+                    actorOrigins[ai] = actors[ai].candidates[0].origin;
+                else if (actors[ai].knowledgeUnitIndex >= 0 &&
+                         static_cast<std::size_t>(actors[ai].knowledgeUnitIndex) < ku.size())
+                {
+                    const auto & u = ku[static_cast<std::size_t>(actors[ai].knowledgeUnitIndex)];
+                    actorOrigins[ai] = TilePoint{u.x, u.y};
+                }
+            }
+
+            std::vector<int> humanTeam = out.bestTeam;
+            std::vector<std::uint8_t> actorMatched(actors.size(), 0);
+            QJsonArray missingArr;
+            QJsonArray matchedArr;
+            const QJsonArray specActs = turnObj.value("actions").toArray();
+            for (const QJsonValue & av : specActs)
+            {
+                const QJsonObject aObj = av.toObject();
+                const TilePoint origin = parseAuditTile(aObj.value("origin"));
+                const TilePoint dest = parseAuditTile(aObj.value("dest"));
+                const TilePoint target = parseAuditTile(aObj.value("target"));
+                const TilePoint partnerOrigin = parseAuditTile(aObj.value("partnerOrigin"));
+                const QString actName = aObj.value("action").toString();
+                std::vector<TilePoint> drops;
+                for (const QJsonValue & dv : aObj.value("drops").toArray())
+                {
+                    const TilePoint dp = parseAuditTile(dv);
+                    if (dp != INVALID_TILE)
+                        drops.push_back(dp);
+                }
+                std::sort(drops.begin(), drops.end(), [](TilePoint a, TilePoint b) {
+                    return a.y != b.y ? a.y < b.y : a.x < b.x;
+                });
+
+                int partnerKi = NO_UNIT;
+                if (partnerOrigin != INVALID_TILE)
+                {
+                    for (std::size_t ui = 0; ui < ku.size(); ++ui)
+                    {
+                        if (ku[ui].x == partnerOrigin.x && ku[ui].y == partnerOrigin.y &&
+                            ku[ui].ownerId == knowledge.observerId())
+                        {
+                            partnerKi = static_cast<int>(ui);
+                            break;
+                        }
+                    }
+                }
+
+                std::size_t foundActor = actors.size();
+                for (std::size_t ai = 0; ai < actors.size(); ++ai)
+                {
+                    if (actorOrigins[ai] == origin)
+                    {
+                        foundActor = ai;
+                        break;
+                    }
+                }
+                if (foundActor >= actors.size())
+                {
+                    missingArr.append(QJsonObject{
+                        {"reason", QStringLiteral("ACTOR_NOT_FOUND")},
+                        {"origin", formatAuditTile(origin)},
+                        {"dest", formatAuditTile(dest)},
+                        {"action", actName},
+                    });
+                    continue;
+                }
+                const int ci = findAuditCandidate(actors[foundActor], actName, dest, target, drops, partnerKi);
+                if (ci == NO_CANDIDATE)
+                {
+                    QJsonArray sameDestActs;
+                    for (const auto & c : actors[foundActor].candidates)
+                    {
+                        if (c.destination == dest)
+                            sameDestActs.append(c.plannedAction.actionId);
+                    }
+                    QJsonObject miss = describeAuditCandidate(foundActor, actors[foundActor], NO_CANDIDATE, knowledge);
+                    miss.insert("reason", QStringLiteral("CANDIDATE_MISSING"));
+                    miss.insert("origin", formatAuditTile(origin));
+                    miss.insert("dest", formatAuditTile(dest));
+                    miss.insert("action", actName);
+                    if (target != INVALID_TILE)
+                        miss.insert("target", formatAuditTile(target));
+                    if (partnerKi != NO_UNIT)
+                        miss.insert("partnerKi", partnerKi);
+                    miss.insert("numCands", static_cast<int>(actors[foundActor].candidates.size()));
+                    miss.insert("sameDestActions", sameDestActs);
+                    missingArr.append(miss);
+                    continue;
+                }
+                humanTeam[foundActor] = ci;
+                actorMatched[foundActor] = 1;
+            }
+
+            // Unlisted units stayed put on the recorded turn; map them to WAIT at origin.
+            for (std::size_t ai = 0; ai < actors.size(); ++ai)
+            {
+                if (actorMatched[ai] != 0)
+                    continue;
+                const int waitCi = findAuditCandidate(
+                    actors[ai], QStringLiteral("ACTION_WAIT"), actorOrigins[ai], INVALID_TILE, {}, NO_UNIT);
+                if (waitCi != NO_CANDIDATE)
+                {
+                    humanTeam[ai] = waitCi;
+                    actorMatched[ai] = 1;
+                }
+                else
+                {
+                    QJsonObject miss = describeAuditCandidate(ai, actors[ai], NO_CANDIDATE, knowledge);
+                    miss.insert("reason", QStringLiteral("IMPLICIT_WAIT_MISSING"));
+                    miss.insert("origin", formatAuditTile(actorOrigins[ai]));
+                    missingArr.append(miss);
+                }
+            }
+
+            for (std::size_t ai = 0; ai < actors.size(); ++ai)
+            {
+                matchedArr.append(QJsonObject{
+                    {"best", describeAuditCandidate(ai, actors[ai], out.bestTeam[ai], knowledge)},
+                    {"human", describeAuditCandidate(ai, actors[ai], humanTeam[ai], knowledge)},
+                    {"matched", actorMatched[ai] != 0},
+                    {"same", out.bestTeam[ai] == humanTeam[ai]},
+                });
+            }
+
+            const std::int64_t savedWork = work;
+            const QJsonObject bestScoreObj = evalAuditTeam(
+                evaluator, work, out.bestTeam, out.bestFireOrders, out.bestFireOrders.empty());
+            const QJsonObject humanScoreObj = evalAuditTeam(evaluator, work, humanTeam, {}, true);
+
+            QJsonArray singleSwaps;
+            for (std::size_t ai = 0; ai < actors.size(); ++ai)
+            {
+                if (actorMatched[ai] == 0 || out.bestTeam[ai] == humanTeam[ai])
+                    continue;
+                std::vector<int> bWithH = out.bestTeam;
+                bWithH[ai] = humanTeam[ai];
+                std::vector<int> hWithB = humanTeam;
+                hWithB[ai] = out.bestTeam[ai];
+                singleSwaps.append(QJsonObject{
+                    {"actor", static_cast<int>(ai)},
+                    {"ki", actors[ai].knowledgeUnitIndex},
+                    {"bestWithHuman", evalAuditTeam(evaluator, work, bWithH, {}, true)},
+                    {"humanWithBest", evalAuditTeam(evaluator, work, hWithB, {}, true)},
+                });
+            }
+
+            QJsonArray groupSwaps;
+            const auto groups = collectAuditLinkedGroups(
+                problem, out.bestTeam, humanTeam, turnObj.value("groups").toArray(), actorOrigins);
+            for (const auto & g : groups)
+            {
+                bool anyDiff = false;
+                for (std::size_t ai : g)
+                {
+                    if (out.bestTeam[ai] != humanTeam[ai])
+                        anyDiff = true;
+                }
+                if (!anyDiff)
+                    continue;
+                std::vector<int> bWithH = out.bestTeam;
+                std::vector<int> hWithB = humanTeam;
+                QJsonArray membersArr;
+                for (std::size_t ai : g)
+                {
+                    bWithH[ai] = humanTeam[ai];
+                    hWithB[ai] = out.bestTeam[ai];
+                    membersArr.append(static_cast<int>(ai));
+                }
+                groupSwaps.append(QJsonObject{
+                    {"actors", membersArr},
+                    {"bestWithHuman", evalAuditTeam(evaluator, work, bWithH, {}, true)},
+                    {"humanWithBest", evalAuditTeam(evaluator, work, hWithB, {}, true)},
+                });
+            }
+            work = savedWork;
+
+            QJsonArray unitsArr;
+            for (std::size_t ui = 0; ui < ku.size(); ++ui)
+            {
+                unitsArr.append(QJsonObject{
+                    {"ki", static_cast<int>(ui)},
+                    {"id", ku[ui].unitId},
+                    {"owner", ku[ui].ownerId},
+                    {"x", ku[ui].x},
+                    {"y", ku[ui].y},
+                    {"hp", ku[ui].hpRounded},
+                    {"val", static_cast<qint64>(ku[ui].unitValue)},
+                });
+            }
+            QJsonObject rec{
+                {"type", QStringLiteral("tactical_audit")},
+                {"seq", curSeq},
+                {"day", turnObj.value("day").toInt(0)},
+                {"player", turnObj.value("player").toInt(knowledge.observerId())},
+                {"observer", knowledge.observerId()},
+                {"humanComplete", missingArr.isEmpty()},
+                {"units", unitsArr},
+                {"actors", matchedArr},
+                {"missing", missingArr},
+                {"creedfishBest", bestScoreObj},
+                {"humanFull", humanScoreObj},
+                {"singleSwaps", singleSwaps},
+                {"groupSwaps", groupSwaps},
+            };
+            QFile outFile(outPath);
+            if (outFile.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+            {
+                outFile.write(QJsonDocument(rec).toJson(QJsonDocument::Compact));
+                outFile.write("\n");
+                outFile.flush();
+            }
+        }
     } // namespace
 
     UnifiedTeamSearchResult optimizeUnifiedTeam(
@@ -4098,6 +4708,7 @@ namespace Coordinator
             !out.bestFireOrders.empty();
         out.improved = teamOrOrderChanged && out.bestScore.strictlyBetterThan(out.baselineScore);
         runTileSweepDumpIfEnabled(problem, knowledge, work, evaluator, out);
+        runHumanAuditDumpIfEnabled(problem, knowledge, work, evaluator, out);
         return out;
     }
 }

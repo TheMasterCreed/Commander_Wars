@@ -185,6 +185,149 @@ void writePlanningTimingAuditFor(
 #endif
 }
 
+QJsonArray serializeAuditProdOrders(const std::vector<Coordinator::ProductionBuildOrder> & orders)
+{
+    QJsonArray arr;
+    for (const auto & o : orders)
+    {
+        arr.append(QJsonObject{
+            {"tile", QJsonArray{o.tile.x, o.tile.y}},
+            {"unitId", o.unitId},
+            {"cost", static_cast<qint64>(o.cost)},
+            {"utility", static_cast<qint64>(o.utility)},
+            {"capperGain", static_cast<qint64>(o.capperGain)},
+            {"combatGain", static_cast<qint64>(o.combatGain)},
+            {"arrivalTurns", o.arrivalTurns},
+        });
+    }
+    return arr;
+}
+
+// Post-plan production replay audit gated on COW_HUMAN_AUDIT_DUMP (zero cost when unset).
+void runProductionHumanAuditIfEnabled(
+    const Coordinator::UnifiedProductionModel & model,
+    const Coordinator::ProductionPlan & creedfishPlan,
+    std::span<const Coordinator::TilePoint> openSites,
+    Coordinator::MilliFunds spendableFunds,
+    qint32 currentDay,
+    qint32 observerId)
+{
+    const QString specPath = qEnvironmentVariable("COW_HUMAN_AUDIT_DUMP");
+    if (specPath.isEmpty())
+        return;
+    QFile specFile(specPath);
+    if (!specFile.open(QIODevice::ReadOnly))
+        return;
+    const QJsonDocument doc = QJsonDocument::fromJson(specFile.readAll());
+    if (!doc.isObject())
+        return;
+    const QJsonObject root = doc.object();
+    const QString outPath = root.value("outPath").toString();
+    if (outPath.isEmpty())
+        return;
+    QJsonObject turnObj;
+    bool foundTurn = false;
+    for (const QJsonValue & tv : root.value("turns").toArray())
+    {
+        const QJsonObject obj = tv.toObject();
+        if (obj.value("day").toInt(-1) == currentDay && obj.value("player").toInt(-1) == observerId)
+        {
+            turnObj = obj;
+            foundTurn = true;
+            break;
+        }
+    }
+    if (!foundTurn || !turnObj.contains("builds"))
+        return;
+
+    const QJsonArray specBuilds = turnObj.value("builds").toArray();
+    Coordinator::ProductionModelInput humanInp = model.input();
+    std::vector<Coordinator::TilePoint> humanSites;
+    QJsonArray missingBuilds;
+    QJsonArray humanSingles;
+    for (const QJsonValue & bv : specBuilds)
+    {
+        const QJsonObject bObj = bv.toObject();
+        const QJsonArray tArr = bObj.value("tile").toArray();
+        if (tArr.size() != 2)
+            continue;
+        const Coordinator::TilePoint tile{tArr[0].toInt(-1), tArr[1].toInt(-1)};
+        const QString unitType = bObj.value("unitType").toString();
+        int tmplIdx = -1;
+        for (std::size_t ti = 0; ti < humanInp.templates.size(); ++ti)
+        {
+            if (humanInp.templates[ti].unitId == unitType)
+            {
+                tmplIdx = static_cast<int>(ti);
+                break;
+            }
+        }
+        bool siteFound = false;
+        if (tmplIdx >= 0)
+        {
+            for (auto & s : humanInp.sites)
+            {
+                if (s.owner == Coordinator::OwnerSign::Ours && s.tile == tile)
+                {
+                    const auto it = std::ranges::find(s.buildableTemplateIndices, tmplIdx);
+                    if (it != s.buildableTemplateIndices.end())
+                    {
+                        s.buildableTemplateIndices = {tmplIdx};
+                        humanSites.push_back(tile);
+                        siteFound = true;
+                        const Coordinator::MilliFunds gross = model.zeroCostSpawnHorizonValue(tile, tmplIdx);
+                        const Coordinator::MilliFunds cost = humanInp.templates[static_cast<std::size_t>(tmplIdx)].cost;
+                        humanSingles.append(QJsonObject{
+                            {"tile", QJsonArray{tile.x, tile.y}},
+                            {"unitType", unitType},
+                            {"cost", static_cast<qint64>(cost)},
+                            {"grossValue", static_cast<qint64>(gross)},
+                            {"netValue", static_cast<qint64>(gross - cost)},
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        if (!siteFound)
+        {
+            missingBuilds.append(QJsonObject{
+                {"tile", QJsonArray{tile.x, tile.y}},
+                {"unitType", unitType},
+                {"reason", QStringLiteral("BUILD_MISSING")},
+            });
+        }
+    }
+
+    const Coordinator::ProductionPlan deferPlan = model.planBuilds({}, spendableFunds);
+    const Coordinator::UnifiedProductionModel humanModel(std::move(humanInp));
+    const Coordinator::ProductionPlan humanPlan = humanModel.planBuilds(humanSites, spendableFunds);
+    QJsonArray openArr;
+    for (const auto & st : openSites)
+        openArr.append(QJsonArray{st.x, st.y});
+    QJsonObject rec{
+        {"type", QStringLiteral("prod_audit")},
+        {"day", currentDay},
+        {"player", observerId},
+        {"spendableFunds", static_cast<qint64>(spendableFunds)},
+        {"openSites", openArr},
+        {"deferValue", static_cast<qint64>(deferPlan.totalValue)},
+        {"creedfishValue", static_cast<qint64>(creedfishPlan.totalValue)},
+        {"creedfishOrders", serializeAuditProdOrders(creedfishPlan.orders)},
+        {"humanValue", static_cast<qint64>(humanPlan.totalValue)},
+        {"humanOrders", serializeAuditProdOrders(humanPlan.orders)},
+        {"humanSingles", humanSingles},
+        {"missing", missingBuilds},
+    };
+    QFile outFile(outPath);
+    if (outFile.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+    {
+        outFile.write(QJsonDocument(rec).toJson(QJsonDocument::Compact));
+        outFile.write("\n");
+        outFile.flush();
+    }
+}
+
 QString relationName(Coordinator::Relation relation)
 {
     switch (relation)
@@ -2337,6 +2480,9 @@ bool CoordinatedAi::buildUnits(spQmlVectorBuilding & pBuildings, spQmlVectorUnit
                         .arg(profPlanMs, 0, 'f', 1));
             }
             m_unifiedBuildQueue = plan.orders;
+            runProductionHumanAuditIfEnabled(
+                model, plan, openSites, Coordinator::toMilliFunds(currentFunds),
+                m_pMap->getCurrentDay(), m_pPlayer->getPlayerID());
 
             if (isCombatJsonlEnabled())
             {
