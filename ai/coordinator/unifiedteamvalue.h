@@ -385,9 +385,11 @@ namespace Coordinator
                 bool prunedAtEconGate{false};
                 std::int64_t gate1WorkDelta{0};
                 std::int64_t gate2WorkDelta{0};
+                std::int64_t gate2bWorkDelta{0};
                 std::int64_t gate3aWorkDelta{0};
-                MilliFunds gate1UpperBound{0};
-                MilliFunds gate2UpperBound{0};
+                MilliFunds gate1UpperBound{std::numeric_limits<MilliFunds>::max()};
+                MilliFunds gate2UpperBound{std::numeric_limits<MilliFunds>::max()};
+                MilliFunds gate2bUpperBound{std::numeric_limits<MilliFunds>::max()};
                 MilliFunds gate3aUpperBound{std::numeric_limits<MilliFunds>::max()};
                 MilliFunds gate3bUpperBound{std::numeric_limits<MilliFunds>::max()};
             };
@@ -938,7 +940,12 @@ namespace Coordinator
             std::vector<TerrainDefenseRule> flatDefenseTable;
             std::vector<int> unitProdTmplIdx;
             bool econBoundsExact{false};
+            bool stockOnlyBoundExact{false};
             MilliFunds staticStockUpperBound{0};
+            MilliFunds staticStockOnlyUpperBound{0};
+            std::vector<double> staticMaxBaseDmg;
+            std::vector<MilliFunds> staticMaxShotCap;
+            std::vector<int> staticUnitMaxAmmo;
             bool hasFriendlyTransport{false};
             bool hasFriendlyTransportVirtualPassengers{false};
             MilliFunds staticFriendlyTransportPropUb{0};
@@ -1074,6 +1081,15 @@ namespace Coordinator
             const PostReplyBoardState * stateOverride = nullptr,
             std::vector<std::uint8_t> * enemyBlockedColsOut = nullptr,
             std::vector<std::uint8_t> * finishingNowOut = nullptr) const;
+        void computeBlockedStockNodesInto(
+            const ReplyPassEvaluation & eval,
+            std::span<const int> vacateKills,
+            std::span<const int> deterredShooters,
+            std::vector<std::uint8_t> & blockedOut,
+            std::vector<std::uint8_t> * unstartedPokedStepsOut,
+            const PostReplyBoardState * stateOverride,
+            std::vector<std::uint8_t> * enemyBlockedColsOut,
+            std::vector<std::uint8_t> * finishingNowOut) const;
         MilliFunds cachedPostReplyStock(const ReplyPassEvaluation & eval,
                                         std::span<const int> vacateKills = {},
                                         std::span<const int> deterredShooters = {},

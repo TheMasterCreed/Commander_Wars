@@ -156,6 +156,30 @@ namespace Coordinator
             MilliFunds nodeValue{0};
         };
 
+        struct StockDefUnitPair
+        {
+            int ki{NO_UNIT};
+            TilePoint pos{INVALID_TILE};
+            double hp{0.0};
+            MilliFunds cost{0};
+            int moveBudget{0};
+            int minR{1};
+            int maxR{1};
+            bool canMoveAndFire{true};
+            bool firedE0{false};
+        };
+
+        struct EnemyRiskTarget
+        {
+            TilePoint tile{INVALID_TILE};
+            OwnerSign owner{OwnerSign::Ours};
+            bool isHq{false};
+            bool isSilo{false};
+            int epIndex{NO_UNIT};
+            MilliFunds plainOneTurn{0};
+            int neutralOurBestTurn{UNIFIED_UNREACHABLE_COST};
+        };
+
         struct StratCapper
         {
             int ki{NO_UNIT};
@@ -473,6 +497,17 @@ namespace Coordinator
         std::unordered_map<RevTurnSteppedKey, std::vector<std::int32_t>, RevTurnSteppedKeyHash> revTurnSteppedCache;
         std::unordered_map<EnemyStratRiskKey, EnemyStratRiskVal, EnemyStratRiskKeyHash> enemyStratRiskCache;
         std::vector<std::pair<EnemyStratRiskKey, EnemyStratRiskVal>> deltaEnemyStratRisk;
+        std::vector<StockDefUnitPair> stratFriendlyDefs;
+        std::vector<StockDefUnitPair> stratEnemyDefs;
+        std::vector<StratCapper> stratEnemyCappers;
+        std::vector<TilePoint> stratCoveredHqTiles;
+        std::vector<EnemyRiskTarget> stratRiskTargets;
+        std::vector<UnifiedTeamEvaluator::EnemyNeutralCommitment> stratCapperNeutral;
+        EnemyStratRiskKey stratRiskKeyScratch;
+        std::vector<std::uint8_t> stockBlockedScratch;
+        std::vector<std::uint8_t> stockUnstartedPokedScratch;
+        std::vector<std::uint8_t> stockEnemyBlockedColsScratch;
+        std::vector<std::uint8_t> stockFinishingNowScratch;
 
         void init()
         {
@@ -1088,25 +1123,15 @@ namespace Coordinator
             return false;
         }
 
-        struct StockDefUnitPair
-        {
-            int ki{NO_UNIT};
-            TilePoint pos{INVALID_TILE};
-            double hp{0.0};
-            MilliFunds cost{0};
-            int moveBudget{0};
-            int minR{1};
-            int maxR{1};
-            bool canMoveAndFire{true};
-            bool firedE0{false};
-        };
+        using StockDefUnitPair = Coordinator::StockDefUnitPair;
 
-        static std::vector<StockDefUnitPair> buildSideDefenders(
+        static void buildSideDefendersInto(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
-            bool defenderIsEnemy)
+            bool defenderIsEnemy,
+            std::vector<StockDefUnitPair> & out)
         {
-            std::vector<StockDefUnitPair> out;
+            out.clear();
             out.reserve(self.m_unitCount);
             for (int u = 0; u < static_cast<int>(self.m_local.units.size()); ++u)
             {
@@ -1125,6 +1150,15 @@ namespace Coordinator
                 out.push_back({u, pos, hp, p.replacementCost, mb, minR, maxR,
                                self.unitCanMoveAndFire(u), state.firedInE0[uu] != 0});
             }
+        }
+
+        static std::vector<StockDefUnitPair> buildSideDefenders(
+            const UnifiedTeamEvaluator & self,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            bool defenderIsEnemy)
+        {
+            std::vector<StockDefUnitPair> out;
+            buildSideDefendersInto(self, state, defenderIsEnemy, out);
             return out;
         }
 
@@ -3069,16 +3103,7 @@ namespace Coordinator
                 simDefs, simHp, simCarried, cap.origHp, cap.origRate, capPts, firstStrikeTurn, minFinish, capDef);
         }
 
-        struct EnemyRiskTarget
-        {
-            TilePoint tile{INVALID_TILE};
-            OwnerSign owner{OwnerSign::Ours};
-            bool isHq{false};
-            bool isSilo{false};
-            int epIndex{NO_UNIT};
-            MilliFunds plainOneTurn{0};
-            int neutralOurBestTurn{UNIFIED_UNREACHABLE_COST};
-        };
+        using EnemyRiskTarget = Coordinator::EnemyRiskTarget;
 
         struct EnemyRiskQuote
         {
@@ -5051,14 +5076,34 @@ namespace Coordinator
         std::vector<std::uint8_t> * enemyBlockedColsOut,
         std::vector<std::uint8_t> * finishingNowOut) const
     {
+        std::vector<std::uint8_t> blocked;
+        computeBlockedStockNodesInto(
+            eval, vacateKills, deterredShooters, blocked, unstartedPokedStepsOut,
+            stateOverride, enemyBlockedColsOut, finishingNowOut);
+        return blocked;
+    }
+
+    void UnifiedTeamEvaluator::computeBlockedStockNodesInto(
+        const ReplyPassEvaluation & eval,
+        std::span<const int> vacateKills,
+        std::span<const int> deterredShooters,
+        std::vector<std::uint8_t> & blocked,
+        std::vector<std::uint8_t> * unstartedPokedStepsOut,
+        const PostReplyBoardState * stateOverride,
+        std::vector<std::uint8_t> * enemyBlockedColsOut,
+        std::vector<std::uint8_t> * finishingNowOut) const
+    {
         if (!m_stockContext.valid() || m_stockContext.nodeCount() == 0)
-            return {};
+        {
+            blocked.clear();
+            return;
+        }
         const std::size_t nodeCount = m_stockContext.nodeCount();
-        std::vector<std::uint8_t> blocked(nodeCount, 0);
+        blocked.assign(nodeCount, 0);
         if (unstartedPokedStepsOut != nullptr)
             unstartedPokedStepsOut->assign(nodeCount, 0);
         if (m_local.width <= 0 || m_local.height <= 0 || !m_static)
-            return blocked;
+            return;
 
         const PostReplyBoardState * cachedState = stateOverride;
         if (cachedState == nullptr && m_fast && m_fast->postReplyState.sourceEval == &eval &&
@@ -5664,8 +5709,7 @@ namespace Coordinator
                 *this, state, coverUnits, defenders, occEnemyGen, occFriendlyGen, horizon, capPts, *enemyBlockedColsOut);
         }
         if (finishingNowOut != nullptr)
-            *finishingNowOut = std::move(finishingNow);
-        return blocked;
+            finishingNowOut->assign(finishingNow.begin(), finishingNow.end());
     }
 
     MilliFunds UnifiedTeamEvaluator::cachedPostReplyStock(
@@ -5721,12 +5765,18 @@ namespace Coordinator
         const std::int32_t hDelay = m_stockField.horizonTurns() > 0
             ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
 
-        std::vector<std::uint8_t> unstartedPokedSteps;
-        std::vector<std::uint8_t> enemyBlockedCols;
-        std::vector<std::uint8_t> finishingNow;
-        const std::vector<std::uint8_t> blocked =
-            computeBlockedStockNodes(eval, vacateKills, deterredShooters, &unstartedPokedSteps, &state,
-                                     &enemyBlockedCols, &finishingNow);
+        StockMemoState * stockScratch = m_fast ? m_fast->stockMemo.get() : nullptr;
+        std::vector<std::uint8_t> localBlocked;
+        std::vector<std::uint8_t> localUnstartedPokedSteps;
+        std::vector<std::uint8_t> localEnemyBlockedCols;
+        std::vector<std::uint8_t> localFinishingNow;
+        auto & blocked = stockScratch != nullptr ? stockScratch->stockBlockedScratch : localBlocked;
+        auto & unstartedPokedSteps = stockScratch != nullptr ? stockScratch->stockUnstartedPokedScratch : localUnstartedPokedSteps;
+        auto & enemyBlockedCols = stockScratch != nullptr ? stockScratch->stockEnemyBlockedColsScratch : localEnemyBlockedCols;
+        auto & finishingNow = stockScratch != nullptr ? stockScratch->stockFinishingNowScratch : localFinishingNow;
+        computeBlockedStockNodesInto(
+            eval, vacateKills, deterredShooters, blocked, &unstartedPokedSteps, &state,
+            &enemyBlockedCols, &finishingNow);
 
         ContinuationKey key = eval.afterReply;
         for (const auto & actor : eval.actors)
@@ -6912,14 +6962,21 @@ namespace Coordinator
 
         const bool hasConcededMask = m_fast &&
             m_fast->overmatch.friendlyConcededMask.size() == m_unitCount;
-        const auto friendlyDefs = StockHelper::buildSideDefenders(*this, state, false);
-        const auto enemyDefs = StockHelper::buildSideDefenders(*this, state, true);
+        StockMemoState * localStock = m_fast ? m_fast->stockMemo.get() : nullptr;
+        std::vector<StockDefUnitPair> localFriendlyDefs;
+        std::vector<StockDefUnitPair> localEnemyDefs;
+        std::vector<StratCapper> localEnemyCappers;
+        auto & friendlyDefs = localStock != nullptr ? localStock->stratFriendlyDefs : localFriendlyDefs;
+        auto & enemyDefs = localStock != nullptr ? localStock->stratEnemyDefs : localEnemyDefs;
+        auto & enemyCappers = localStock != nullptr ? localStock->stratEnemyCappers : localEnemyCappers;
+        StockHelper::buildSideDefendersInto(*this, state, false, friendlyDefs);
+        StockHelper::buildSideDefendersInto(*this, state, true, enemyDefs);
         const std::uint32_t occFriendlyGen = StockHelper::storeStrategicOccupancy(*this, friendlyDefs, false);
         const std::uint32_t occEnemyGen = StockHelper::storeStrategicOccupancy(*this, enemyDefs, true);
         const std::span<const std::uint32_t> enemyStops = enemyDefs.size() > 1
             ? std::span{m_occEnemyGen} : std::span<const std::uint32_t>{};
 
-        std::vector<StratCapper> enemyCappers;
+        enemyCappers.clear();
         for (std::size_t e = 0; e < m_local.units.size(); ++e)
         {
             const auto & ep = m_local.units[e];
@@ -7034,10 +7091,14 @@ namespace Coordinator
         if (enemyCappers.empty())
             return {hqSafe, 0};
 
-        std::vector<TilePoint> coveredHqTiles;
+        std::vector<TilePoint> localCoveredHqTiles;
+        auto & coveredHqTiles = localStock != nullptr ? localStock->stratCoveredHqTiles : localCoveredHqTiles;
+        coveredHqTiles.clear();
         StockHelper::StrategicTravelFields travelFields{StockHelper::StrategicTravelContext::EnemyCapture,
             enemyDefs, friendlyDefs, enemyStops, occEnemyGen};
-        std::vector<StockHelper::EnemyRiskTarget> riskTargets;
+        std::vector<StockHelper::EnemyRiskTarget> localRiskTargets;
+        auto & riskTargets = localStock != nullptr ? localStock->stratRiskTargets : localRiskTargets;
+        riskTargets.clear();
         riskTargets.reserve(m_static->evalStrategicProps.size() + m_static->ownCapturableProperties.size());
         for (std::size_t epi = 0; epi < m_static->evalStrategicProps.size(); ++epi)
         {
@@ -7081,7 +7142,9 @@ namespace Coordinator
             else
                 riskTargets.push_back({ownProp.tile, OwnerSign::Ours, ownProp.isHq, false, NO_UNIT, oneTurn, baseHorizon});
         }
-        std::vector<EnemyNeutralCommitment> capperNeutral(enemyCappers.size());
+        std::vector<EnemyNeutralCommitment> localCapperNeutral;
+        auto & capperNeutral = localStock != nullptr ? localStock->stratCapperNeutral : localCapperNeutral;
+        capperNeutral.assign(enemyCappers.size(), EnemyNeutralCommitment{});
         if (!m_lastEnemyNeutralCommitments.empty())
         {
             for (std::size_t ei = 0; ei < enemyCappers.size(); ++ei)
@@ -7098,12 +7161,14 @@ namespace Coordinator
                 }
             }
         }
-        StockMemoState * localStock = m_fast ? m_fast->stockMemo.get() : nullptr;
         const StockMemoState * masterStock =
             (m_isWorkerClone && m_masterOwner != nullptr && m_masterOwner->m_fast)
                 ? m_masterOwner->m_fast->stockMemo.get()
                 : nullptr;
-        StockMemoState::EnemyStratRiskKey riskKey;
+        StockMemoState::EnemyStratRiskKey localRiskKey;
+        auto & riskKey = localStock != nullptr ? localStock->stratRiskKeyScratch : localRiskKey;
+        riskKey.words.clear();
+        riskKey.hash = 0;
         const bool canMemoRisk = (masterStock != nullptr || localStock != nullptr) && !m_strategicTravelBudgetExhausted;
         if (canMemoRisk)
         {
@@ -7228,7 +7293,7 @@ namespace Coordinator
             const StockMemoState::EnemyStratRiskVal val{totalRisk, riskStartWork - m_work};
             if (m_isWorkerClone)
                 localStock->deltaEnemyStratRisk.emplace_back(riskKey, val);
-            localStock->enemyStratRiskCache.emplace(std::move(riskKey), val);
+            localStock->enemyStratRiskCache.emplace(riskKey, val);
         }
         return {hqSafe, totalRisk};
     }
