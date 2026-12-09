@@ -983,7 +983,7 @@ namespace Coordinator
         }
 
         static void evalRangedSquare(
-            F1RetaliationCtx & ctx, int e, const CombatPawn & ep, TilePoint firingTile,
+            const F1RetaliationCtx & ctx, int e, const CombatPawn & ep, TilePoint firingTile,
             const TerrainDefenseRule & eDef, double simShooterHp, std::size_t ri, const ReadyRetaliator & r,
             double baseDmg, TilePoint sq, int dist,
             MilliFunds & bestNet, int & bestIdx, double & bestAfterE, double & bestAfterCounter,
@@ -1029,6 +1029,392 @@ namespace Coordinator
             }
         }
 
+        struct RetaliatorShotCandidate
+        {
+            MilliFunds net{0};
+            MilliFunds eLoss{0};
+            double afterE{0.0};
+            double afterCounter{0.0};
+            TilePoint fireSq{INVALID_TILE};
+            bool valid{false};
+        };
+
+        struct RetaliationTargetSpec
+        {
+            int ki{NO_UNIT};
+            TilePoint firingTile{INVALID_TILE};
+            MilliFunds * remRealizedPtr{nullptr};
+            MilliFunds localRealized{0};
+            bool isVacateStrike{false};
+        };
+
+        static bool isRetaliationTargetSpotted(
+            const F1RetaliationCtx & ctx, const CombatPawn & ep, TilePoint firingTile)
+        {
+            if (!ep.isStealthed)
+                return true;
+            const auto & self = ctx.self;
+            for (std::size_t uKi = 0; uKi < self.m_local.units.size(); ++uKi)
+            {
+                const auto & up = self.m_local.units[uKi];
+                if (!up.present || up.enemy != ctx.forEnemy || ctx.state.aliveAfterReply[uKi] == 0)
+                    continue;
+                if (ctx.state.isLoadBundled[uKi] != 0)
+                    continue;
+                if (manhattanDistance(ctx.state.posAfterReply[uKi], firingTile) == 1)
+                    return true;
+            }
+            return false;
+        }
+
+        static RetaliatorShotCandidate scoreRetaliatorOnTarget(
+            const F1RetaliationCtx & ctx,
+            int e,
+            const CombatPawn & ep,
+            TilePoint firingTile,
+            const TerrainDefenseRule & eDef,
+            bool shooterSpotted,
+            double simShooterHp,
+            MilliFunds remForBlindSpot,
+            std::size_t ri,
+            MilliFunds minNetFloor = 0)
+        {
+            RetaliatorShotCandidate out;
+            const auto & self = ctx.self;
+            const auto & r = ctx.readyUnits[ri];
+            if (r.used || simShooterHp <= 0.0)
+                return out;
+            if (!shooterSpotted && (r.minR > 1 || !r.canMoveAndFire))
+                return out;
+            const std::size_t eIdx = static_cast<std::size_t>(e);
+            int bestIdx = -1;
+            MilliFunds bestNet = minNetFloor;
+            double bestAfterE = simShooterHp;
+            double bestAfterCounter = 0.0;
+            TilePoint bestFireSq = INVALID_TILE;
+
+            if (!r.canMoveAndFire)
+            {
+                const int dist = manhattanDistance(r.pos, firingTile);
+                if (dist < r.minR || dist > r.maxR)
+                    return out;
+                const double baseDmg = self.maxWeaponBaseDamage(r.ki, e, dist);
+                if (baseDmg <= 0.0)
+                    return out;
+                if (r.minR > 1)
+                {
+                    const auto [eMinR, eMaxR] = self.unitAttackRange(e);
+                    (void)eMaxR;
+                    if (eMinR <= 1 && self.unitCanMoveAndFire(e) && ep.movement > 0)
+                    {
+                        const double eOnRBase = self.maxWeaponBaseDamage(e, r.ki, 1);
+                        if (eOnRBase > 0.0 &&
+                            self.canMoverReachAttackOccupied(
+                                e, ep.tile, r.pos, ep.movement, 1, 1,
+                                ctx.occRetGen, INVALID_TILE, ctx.occRetGenGrid, ctx.occRetKiGrid))
+                        {
+                            double ePreReplyHp = ctx.state.hpAfterOwn[eIdx];
+                            if (ctx.forEnemy)
+                            {
+                                if (ep.realHp >= 0.0)
+                                    ePreReplyHp = ep.realHp;
+                                else if (eIdx < self.m_knowledge.units().size())
+                                    ePreReplyHp = static_cast<double>(self.m_knowledge.units()[eIdx].hpRounded);
+                                else
+                                    ePreReplyHp = UNIFIED_HP_STEPS_DOUBLE;
+                            }
+                            if (ePreReplyHp > 0.0)
+                            {
+                                const TerrainDefenseRule rDef = self.m_local.defense
+                                    ? self.m_local.defense(r.ki, r.pos) : TerrainDefenseRule{};
+                                const double rawOnR = terrainReducedDamage(rDef, eOnRBase, ePreReplyHp, ceilHpSteps(r.hp));
+                                const double rAfterE = engineHpAfterReply(r.hp, engineShotDamage(rawOnR));
+                                if (combatCapitalLoss(r.cost, r.hp, rAfterE) > remForBlindSpot)
+                                    return out;
+                            }
+                        }
+                    }
+                }
+                const double rawHit = terrainReducedDamage(eDef, baseDmg, r.hp, ceilHpSteps(simShooterHp));
+                const double hit = engineShotDamage(rawHit);
+                if (hit <= 0.0)
+                    return out;
+                const double eAfter = engineHpAfterReply(simShooterHp, hit);
+                const MilliFunds eLoss = combatCapitalLoss(ep.replacementCost, simShooterHp, eAfter);
+                MilliFunds rLoss = 0;
+                double rAfterCounter = r.hp;
+                if (eAfter > 0.0 && self.unitCanCounterAtDistance(e, dist))
+                {
+                    const double cBase = self.maxWeaponBaseDamage(e, r.ki, dist);
+                    if (cBase > 0.0)
+                    {
+                        const TerrainDefenseRule rDef = self.m_local.defense
+                            ? self.m_local.defense(r.ki, r.pos) : TerrainDefenseRule{};
+                        const double rawC = sameActionCounterDamage(
+                            rDef, cBase, simShooterHp, rawHit, ceilHpSteps(r.hp));
+                        rAfterCounter = engineHpAfterReply(r.hp, engineShotDamage(rawC));
+                        rLoss = combatCapitalLoss(r.cost, r.hp, rAfterCounter);
+                    }
+                }
+                const MilliFunds preExpMargin = eLoss - rLoss - bestNet;
+                if (preExpMargin <= 0)
+                    return out;
+                const MilliFunds e1Exp = computeE1CounterExposure(
+                    ctx.self, ctx.liveOpponents, ctx.shooterRemHpSet, ctx.shooterRemHpVal,
+                    ctx.occRetGen, ctx.occRetGenGrid, ctx.occRetKiGrid,
+                    r.ki, r.pos, rAfterCounter, r.cost, e, eAfter, firingTile, preExpMargin);
+                if (eLoss - rLoss - e1Exp > bestNet)
+                {
+                    out.net = eLoss - rLoss - e1Exp;
+                    out.eLoss = eLoss;
+                    out.afterE = eAfter;
+                    out.afterCounter = rAfterCounter;
+                    out.fireSq = INVALID_TILE;
+                    out.valid = true;
+                }
+                return out;
+            }
+            if (r.maxR > 1)
+            {
+                const int curDist = manhattanDistance(r.pos, firingTile);
+                const int x0 = std::max(0, firingTile.x - r.maxR);
+                const int x1 = std::min(self.m_local.width - 1, firingTile.x + r.maxR);
+                const int y0 = std::max(0, firingTile.y - r.maxR);
+                const int y1 = std::min(self.m_local.height - 1, firingTile.y + r.maxR);
+                if (curDist >= r.minR && curDist <= r.maxR)
+                {
+                    const double baseDmgAtDist = self.maxWeaponBaseDamage(r.ki, e, curDist);
+                    if (baseDmgAtDist > 0.0)
+                    {
+                        evalRangedSquare(ctx, e, ep, firingTile, eDef, simShooterHp, ri, r, baseDmgAtDist,
+                                         r.pos, curDist, bestNet, bestIdx, bestAfterE, bestAfterCounter, bestFireSq);
+                    }
+                }
+                else if (r.move > 0)
+                {
+                    for (int sy = y0; sy <= y1; ++sy)
+                    {
+                        for (int sx = x0; sx <= x1; ++sx)
+                        {
+                            const TilePoint sq{sx, sy};
+                            const int d = manhattanDistance(sq, firingTile);
+                            if (d < r.minR || d > r.maxR)
+                                continue;
+                            const double baseDmgAtDist = self.maxWeaponBaseDamage(r.ki, e, d);
+                            if (baseDmgAtDist <= 0.0)
+                                continue;
+                            if (std::ranges::find(ctx.claimedF1Squares, sq) != ctx.claimedF1Squares.end())
+                                continue;
+                            if (!canFriendlyVacateF1Square(ctx, sq, r.ki))
+                                continue;
+                            if (self.canMoverReachFiringSquare(r.ki, r.pos, sq, r.move, ctx.occOppGen, INVALID_TILE,
+                                                               ctx.occOppGenGrid, ctx.occOppKiGrid))
+                            {
+                                evalRangedSquare(ctx, e, ep, firingTile, eDef, simShooterHp, ri, r, baseDmgAtDist,
+                                                 sq, d, bestNet, bestIdx, bestAfterE, bestAfterCounter, bestFireSq);
+                            }
+                        }
+                    }
+                }
+                if (bestIdx >= 0 && bestNet > minNetFloor)
+                {
+                    out.net = bestNet;
+                    out.eLoss = combatCapitalLoss(ep.replacementCost, simShooterHp, bestAfterE);
+                    out.afterE = bestAfterE;
+                    out.afterCounter = bestAfterCounter;
+                    out.fireSq = bestFireSq;
+                    out.valid = true;
+                }
+                return out;
+            }
+            const double baseDmg = self.maxWeaponBaseDamage(r.ki, e, 1);
+            if (baseDmg <= 0.0)
+                return out;
+            const double rawHit = terrainReducedDamage(eDef, baseDmg, r.hp, ceilHpSteps(simShooterHp));
+            const double hit = engineShotDamage(rawHit);
+            if (hit <= 0.0)
+                return out;
+            const double eAfter = engineHpAfterReply(simShooterHp, hit);
+            const MilliFunds eLoss = combatCapitalLoss(ep.replacementCost, simShooterHp, eAfter);
+            if (r.cost >= 0 && eLoss <= bestNet)
+                return out;
+            const double cBase = (eAfter > 0.0 && self.unitCanCounterAtDistance(e, 1))
+                ? self.maxWeaponBaseDamage(e, r.ki, 1) : 0.0;
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                const TilePoint adj{firingTile.x + step.dx, firingTile.y + step.dy};
+                if (adj.x < 0 || adj.x >= self.m_local.width || adj.y < 0 || adj.y >= self.m_local.height)
+                    continue;
+                if (std::ranges::find(ctx.claimedF1Squares, adj) != ctx.claimedF1Squares.end())
+                    continue;
+                if (!canFriendlyVacateF1Square(ctx, adj, r.ki))
+                    continue;
+                if (!self.canMoverReachFiringSquare(r.ki, r.pos, adj, r.move, ctx.occOppGen, INVALID_TILE,
+                                                    ctx.occOppGenGrid, ctx.occOppKiGrid))
+                    continue;
+                MilliFunds rLoss = 0;
+                double rAfterCtr = r.hp;
+                if (cBase > 0.0)
+                {
+                    const TerrainDefenseRule rDef = self.m_local.defense ? self.m_local.defense(r.ki, adj) : TerrainDefenseRule{};
+                    const double rawC = sameActionCounterDamage(
+                        rDef, cBase, simShooterHp, rawHit, ceilHpSteps(r.hp));
+                    rAfterCtr = engineHpAfterReply(r.hp, engineShotDamage(rawC));
+                    rLoss = combatCapitalLoss(r.cost, r.hp, rAfterCtr);
+                }
+                MilliFunds facBlockCost = 0;
+                if (adj != r.pos && self.m_productionModel != nullptr && self.m_productionModel->valid() &&
+                    self.m_static)
+                {
+                    const auto & sideFactories = ctx.forEnemy
+                        ? self.m_static->enemyFactories : self.m_static->friendlyFactories;
+                    if (std::ranges::find(sideFactories, adj) != sideFactories.end())
+                    {
+                        const std::int32_t prodH = self.m_productionModel->input().horizonTurns > 0
+                            ? self.m_productionModel->input().horizonTurns : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+                        const MilliFunds loss1 = ctx.forEnemy
+                            ? self.m_productionModel->enemySiteProductionLoss(adj, 1, prodH)
+                            : self.m_productionModel->ownSiteProductionLoss(adj, 1, prodH);
+                        const MilliFunds loss2 = ctx.forEnemy
+                            ? self.m_productionModel->enemySiteProductionLoss(adj, 2, prodH)
+                            : self.m_productionModel->ownSiteProductionLoss(adj, 2, prodH);
+                        facBlockCost = std::max<MilliFunds>(0, loss1 - loss2);
+                    }
+                }
+                const MilliFunds preExposureMargin = eLoss - rLoss - facBlockCost - bestNet;
+                if (preExposureMargin <= 0)
+                    continue;
+                const MilliFunds e1Exposure = computeE1CounterExposure(
+                    ctx.self, ctx.liveOpponents, ctx.shooterRemHpSet, ctx.shooterRemHpVal,
+                    ctx.occRetGen, ctx.occRetGenGrid, ctx.occRetKiGrid,
+                    r.ki, adj, rAfterCtr, r.cost, e, eAfter, firingTile, preExposureMargin);
+                if (eLoss - rLoss - facBlockCost - e1Exposure > bestNet)
+                {
+                    bestNet = eLoss - rLoss - facBlockCost - e1Exposure;
+                    bestIdx = static_cast<int>(ri);
+                    bestAfterE = eAfter;
+                    bestAfterCounter = rAfterCtr;
+                    bestFireSq = adj;
+                }
+            }
+            if (bestIdx >= 0 && bestNet > minNetFloor)
+            {
+                out.net = bestNet;
+                out.eLoss = eLoss;
+                out.afterE = bestAfterE;
+                out.afterCounter = bestAfterCounter;
+                out.fireSq = bestFireSq;
+                out.valid = true;
+            }
+            return out;
+        }
+
+        static void commitRetaliationShot(
+            F1RetaliationCtx & ctx,
+            int e,
+            std::size_t ri,
+            const RetaliatorShotCandidate & shot,
+            std::vector<WaveRetShot> & waveShots,
+            MilliFunds & waveTotalNet,
+            MilliFunds & waveVisibleNet,
+            double & simShooterHp)
+        {
+            const auto & self = ctx.self;
+            const int retKi = ctx.readyUnits[ri].ki;
+            const TilePoint retDest = shot.fireSq != INVALID_TILE ? shot.fireSq : ctx.readyUnits[ri].pos;
+            ctx.readyUnits[ri].used = true;
+            if (shot.fireSq != INVALID_TILE)
+                ctx.claimedF1Squares.push_back(shot.fireSq);
+            checkedAdd(ctx.res.total, shot.net);
+            ctx.res.executedEnemyAfterF1[e] = shot.afterE;
+            ctx.res.executedUsedFriendlies.push_back(retKi);
+            ctx.res.executedFriendlyNextPos[retKi] = retDest;
+
+            bool hiddenUnspottedAmbush = false;
+            if (retKi >= 0 && static_cast<std::size_t>(retKi) < self.m_local.units.size() &&
+                self.m_local.units[static_cast<std::size_t>(retKi)].isStealthed)
+            {
+                const TilePoint retOriginPos = ctx.readyUnits[ri].pos;
+                bool spottedAtF0 = false;
+                for (std::size_t oKi = 0; oKi < self.m_local.units.size(); ++oKi)
+                {
+                    const auto & op2 = self.m_local.units[oKi];
+                    if (!op2.present || op2.enemy == ctx.forEnemy || ctx.state.hpAfterOwn[oKi] <= 0.0 ||
+                        ctx.state.posAfterOwn[oKi] == INVALID_TILE)
+                    {
+                        continue;
+                    }
+                    if (manhattanDistance(ctx.state.posAfterOwn[oKi], retOriginPos) == 1)
+                    {
+                        spottedAtF0 = true;
+                        break;
+                    }
+                }
+                hiddenUnspottedAmbush = !spottedAtF0;
+            }
+            waveShots.push_back(WaveRetShot{retKi, retDest, shot.afterE, shot.afterCounter, shot.net, hiddenUnspottedAmbush});
+            checkedAdd(waveTotalNet, shot.net);
+            if (!hiddenUnspottedAmbush)
+                checkedAdd(waveVisibleNet, shot.net);
+            simShooterHp = shot.afterE;
+        }
+
+        static void finalizeRetaliationWave(
+            F1RetaliationCtx & ctx,
+            int e,
+            MilliFunds initialRemRealized,
+            MilliFunds & remRealized,
+            bool isVacateStrike,
+            double simShooterHp,
+            MilliFunds waveTotalNet,
+            MilliFunds waveVisibleNet,
+            const std::vector<WaveRetShot> & waveShots)
+        {
+            if (waveShots.empty())
+                return;
+            if (waveVisibleNet > initialRemRealized)
+            {
+                if (std::ranges::find(ctx.res.deterredShooters, e) == ctx.res.deterredShooters.end())
+                    ctx.res.deterredShooters.push_back(e);
+                if (std::ranges::find(ctx.capperShooters, e) != ctx.capperShooters.end() &&
+                    std::ranges::find(ctx.res.deterredCapShooters, e) == ctx.res.deterredCapShooters.end())
+                    ctx.res.deterredCapShooters.push_back(e);
+                checkedAdd(ctx.res.deterredF1NetByShooter[e], waveTotalNet);
+                if (initialRemRealized > 0)
+                {
+                    if (isVacateStrike)
+                        checkedAdd(ctx.res.deterredVacateRealizedByShooter[e], initialRemRealized);
+                    else
+                        checkedAdd(ctx.res.deterredE0RealizedByShooter[e], initialRemRealized);
+                    checkedAdd(ctx.res.minimaxTotal, initialRemRealized);
+                }
+                auto & detRets = ctx.res.deterredRetaliatorsByShooter[e];
+                auto & detDetails = ctx.res.deterredRetaliatorsDetailByShooter[e];
+                for (const auto & ws : waveShots)
+                {
+                    detRets.emplace_back(ws.retKi, ws.retDest);
+                    detDetails.emplace_back(ws.retKi, ws.retDest, ws.afterCounter);
+                }
+                ctx.res.deterredEnemyAfterF1ByShooter[e] = simShooterHp;
+                remRealized = 0;
+            }
+            else
+            {
+                remRealized = std::max<MilliFunds>(0, initialRemRealized - waveVisibleNet);
+                ctx.shooterRemHpVal[static_cast<std::size_t>(e)] = simShooterHp;
+                ctx.res.enemyAfterF1[e] = simShooterHp;
+                for (const auto & ws : waveShots)
+                {
+                    ctx.res.usedFriendlies.push_back(ws.retKi);
+                    ctx.res.friendlyNextPos[ws.retKi] = ws.retDest;
+                    ctx.res.friendlyAfterF1[ws.retKi] = ws.afterCounter;
+                }
+                checkedAdd(ctx.res.executedF1NetByShooter[e], waveTotalNet);
+                checkedAdd(ctx.res.minimaxTotal, waveTotalNet);
+            }
+        }
+
         static void retaliateAgainst(
             F1RetaliationCtx & ctx, int e, TilePoint firingTile, MilliFunds & remRealized, bool isVacateStrike)
         {
@@ -1044,328 +1430,631 @@ namespace Coordinator
                 ctx.shooterRemHpSet[eIdx] = 1;
                 ctx.shooterRemHpVal[eIdx] = ctx.state.hpAfterReply[eIdx];
             }
-            double & shooterHp = ctx.shooterRemHpVal[eIdx];
-            if (shooterHp <= 0.0)
+            if (ctx.shooterRemHpVal[eIdx] <= 0.0)
                 return;
 
-            bool shooterSpotted = !ep.isStealthed;
-            if (ep.isStealthed)
-            {
-                for (std::size_t uKi = 0; uKi < self.m_local.units.size(); ++uKi)
-                {
-                    const auto & up = self.m_local.units[uKi];
-                    if (!up.present || up.enemy != ctx.forEnemy || ctx.state.aliveAfterReply[uKi] == 0)
-                        continue;
-                    if (ctx.state.isLoadBundled[uKi] != 0)
-                        continue;
-                    if (manhattanDistance(ctx.state.posAfterReply[uKi], firingTile) == 1)
-                    {
-                        shooterSpotted = true;
-                        break;
-                    }
-                }
-            }
+            const bool shooterSpotted = isRetaliationTargetSpotted(ctx, ep, firingTile);
             const TerrainDefenseRule eDef = self.m_local.defense ? self.m_local.defense(e, firingTile) : TerrainDefenseRule{};
             const MilliFunds initialRemRealized = remRealized;
             MilliFunds waveVisibleNet = 0;
             MilliFunds waveTotalNet = 0;
             std::vector<WaveRetShot> waveShots;
-            double simShooterHp = shooterHp;
+            double simShooterHp = ctx.shooterRemHpVal[eIdx];
             while (simShooterHp > 0.0)
             {
                 int bestIdx = -1;
-                MilliFunds bestNet = 0;
-                double bestAfterE = simShooterHp;
-                double bestAfterCounter = 0.0;
-                TilePoint bestFireSq = INVALID_TILE;
+                RetaliatorShotCandidate bestShot;
                 const MilliFunds remForBlindSpot = std::max<MilliFunds>(0, initialRemRealized - waveVisibleNet);
                 for (std::size_t ri = 0; ri < ctx.readyUnits.size(); ++ri)
                 {
-                    const auto & r = ctx.readyUnits[ri];
-                    if (r.used)
-                        continue;
-                    if (!shooterSpotted && (r.minR > 1 || !r.canMoveAndFire))
-                        continue;
-                    if (!r.canMoveAndFire)
+                    const RetaliatorShotCandidate cand = scoreRetaliatorOnTarget(
+                        ctx, e, ep, firingTile, eDef, shooterSpotted, simShooterHp, remForBlindSpot, ri, bestShot.net);
+                    if (cand.valid)
                     {
-                        const int dist = manhattanDistance(r.pos, firingTile);
-                        if (dist < r.minR || dist > r.maxR)
-                            continue;
-                        const double baseDmg = self.maxWeaponBaseDamage(r.ki, e, dist);
-                        if (baseDmg <= 0.0)
-                            continue;
-                        if (r.minR > 1)
-                        {
-                            const auto [eMinR, eMaxR] = self.unitAttackRange(e);
-                            (void)eMaxR;
-                            if (eMinR <= 1 && self.unitCanMoveAndFire(e) && ep.movement > 0)
-                            {
-                                const double eOnRBase = self.maxWeaponBaseDamage(e, r.ki, 1);
-                                if (eOnRBase > 0.0 &&
-                                    self.canMoverReachAttackOccupied(
-                                        e, ep.tile, r.pos, ep.movement, 1, 1,
-                                        ctx.occRetGen, INVALID_TILE, ctx.occRetGenGrid, ctx.occRetKiGrid))
-                                {
-                                    double ePreReplyHp = ctx.state.hpAfterOwn[eIdx];
-                                    if (ctx.forEnemy)
-                                    {
-                                        if (ep.realHp >= 0.0)
-                                            ePreReplyHp = ep.realHp;
-                                        else if (eIdx < self.m_knowledge.units().size())
-                                            ePreReplyHp = static_cast<double>(self.m_knowledge.units()[eIdx].hpRounded);
-                                        else
-                                            ePreReplyHp = UNIFIED_HP_STEPS_DOUBLE;
-                                    }
-                                    if (ePreReplyHp > 0.0)
-                                    {
-                                        const TerrainDefenseRule rDef = self.m_local.defense
-                                            ? self.m_local.defense(r.ki, r.pos) : TerrainDefenseRule{};
-                                        const double rawOnR = terrainReducedDamage(rDef, eOnRBase, ePreReplyHp, ceilHpSteps(r.hp));
-                                        const double rAfterE = engineHpAfterReply(r.hp, engineShotDamage(rawOnR));
-                                        if (combatCapitalLoss(r.cost, r.hp, rAfterE) > remForBlindSpot)
-                                            continue;
-                                    }
-                                }
-                            }
-                        }
-                        const double rawHit = terrainReducedDamage(eDef, baseDmg, r.hp, ceilHpSteps(simShooterHp));
-                        const double hit = engineShotDamage(rawHit);
-                        if (hit <= 0.0)
-                            continue;
-                        const double eAfter = engineHpAfterReply(simShooterHp, hit);
-                        const MilliFunds eLoss = combatCapitalLoss(ep.replacementCost, simShooterHp, eAfter);
-                        MilliFunds rLoss = 0;
-                        double rAfterCounter = r.hp;
-                        if (eAfter > 0.0 && self.unitCanCounterAtDistance(e, dist))
-                        {
-                            const double cBase = self.maxWeaponBaseDamage(e, r.ki, dist);
-                            if (cBase > 0.0)
-                            {
-                                const TerrainDefenseRule rDef = self.m_local.defense
-                                    ? self.m_local.defense(r.ki, r.pos) : TerrainDefenseRule{};
-                                const double rawC = sameActionCounterDamage(
-                                    rDef, cBase, simShooterHp, rawHit, ceilHpSteps(r.hp));
-                                rAfterCounter = engineHpAfterReply(r.hp, engineShotDamage(rawC));
-                                rLoss = combatCapitalLoss(r.cost, r.hp, rAfterCounter);
-                            }
-                        }
-                        const MilliFunds preExpMargin = eLoss - rLoss - bestNet;
-                        if (preExpMargin <= 0)
-                            continue;
-                        const MilliFunds e1Exp = computeE1CounterExposure(
-                            ctx.self, ctx.liveOpponents, ctx.shooterRemHpSet, ctx.shooterRemHpVal,
-                            ctx.occRetGen, ctx.occRetGenGrid, ctx.occRetKiGrid,
-                            r.ki, r.pos, rAfterCounter, r.cost, e, eAfter, firingTile, preExpMargin);
-                        if (eLoss - rLoss - e1Exp > bestNet)
-                        {
-                            bestNet = eLoss - rLoss - e1Exp;
-                            bestIdx = static_cast<int>(ri);
-                            bestAfterE = eAfter;
-                            bestAfterCounter = rAfterCounter;
-                            bestFireSq = INVALID_TILE;
-                        }
-                        continue;
-                    }
-                    if (r.maxR > 1)
-                    {
-                        const int curDist = manhattanDistance(r.pos, firingTile);
-                        const int x0 = std::max(0, firingTile.x - r.maxR);
-                        const int x1 = std::min(self.m_local.width - 1, firingTile.x + r.maxR);
-                        const int y0 = std::max(0, firingTile.y - r.maxR);
-                        const int y1 = std::min(self.m_local.height - 1, firingTile.y + r.maxR);
-                        if (curDist >= r.minR && curDist <= r.maxR)
-                        {
-                            const double baseDmgAtDist = self.maxWeaponBaseDamage(r.ki, e, curDist);
-                            if (baseDmgAtDist > 0.0)
-                            {
-                                evalRangedSquare(ctx, e, ep, firingTile, eDef, simShooterHp, ri, r, baseDmgAtDist,
-                                                 r.pos, curDist, bestNet, bestIdx, bestAfterE, bestAfterCounter, bestFireSq);
-                            }
-                        }
-                        else if (r.move > 0)
-                        {
-                            for (int sy = y0; sy <= y1; ++sy)
-                            {
-                                for (int sx = x0; sx <= x1; ++sx)
-                                {
-                                    const TilePoint sq{sx, sy};
-                                    const int d = manhattanDistance(sq, firingTile);
-                                    if (d < r.minR || d > r.maxR)
-                                        continue;
-                                    const double baseDmgAtDist = self.maxWeaponBaseDamage(r.ki, e, d);
-                                    if (baseDmgAtDist <= 0.0)
-                                        continue;
-                                    if (std::ranges::find(ctx.claimedF1Squares, sq) != ctx.claimedF1Squares.end())
-                                        continue;
-                                    if (!canFriendlyVacateF1Square(ctx, sq, r.ki))
-                                        continue;
-                                    if (self.canMoverReachFiringSquare(r.ki, r.pos, sq, r.move, ctx.occOppGen, INVALID_TILE,
-                                                                       ctx.occOppGenGrid, ctx.occOppKiGrid))
-                                    {
-                                        evalRangedSquare(ctx, e, ep, firingTile, eDef, simShooterHp, ri, r, baseDmgAtDist,
-                                                         sq, d, bestNet, bestIdx, bestAfterE, bestAfterCounter, bestFireSq);
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    const double baseDmg = self.maxWeaponBaseDamage(r.ki, e, 1);
-                    if (baseDmg <= 0.0)
-                        continue;
-                    const double rawHit = terrainReducedDamage(eDef, baseDmg, r.hp, ceilHpSteps(simShooterHp));
-                    const double hit = engineShotDamage(rawHit);
-                    if (hit <= 0.0)
-                        continue;
-                    const double eAfter = engineHpAfterReply(simShooterHp, hit);
-                    const MilliFunds eLoss = combatCapitalLoss(ep.replacementCost, simShooterHp, eAfter);
-                    if (r.cost >= 0 && eLoss <= bestNet)
-                        continue;
-                    const double cBase = (eAfter > 0.0 && self.unitCanCounterAtDistance(e, 1))
-                        ? self.maxWeaponBaseDamage(e, r.ki, 1) : 0.0;
-                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                    {
-                        const StepVector step = entryStep(dir);
-                        const TilePoint adj{firingTile.x + step.dx, firingTile.y + step.dy};
-                        if (adj.x < 0 || adj.x >= self.m_local.width || adj.y < 0 || adj.y >= self.m_local.height)
-                            continue;
-                        if (std::ranges::find(ctx.claimedF1Squares, adj) != ctx.claimedF1Squares.end())
-                            continue;
-                        if (!canFriendlyVacateF1Square(ctx, adj, r.ki))
-                            continue;
-                        if (!self.canMoverReachFiringSquare(r.ki, r.pos, adj, r.move, ctx.occOppGen, INVALID_TILE,
-                                                            ctx.occOppGenGrid, ctx.occOppKiGrid))
-                            continue;
-                        MilliFunds rLoss = 0;
-                        double rAfterCtr = r.hp;
-                        if (cBase > 0.0)
-                        {
-                            const TerrainDefenseRule rDef = self.m_local.defense ? self.m_local.defense(r.ki, adj) : TerrainDefenseRule{};
-                            const double rawC = sameActionCounterDamage(
-                                rDef, cBase, simShooterHp, rawHit, ceilHpSteps(r.hp));
-                            rAfterCtr = engineHpAfterReply(r.hp, engineShotDamage(rawC));
-                            rLoss = combatCapitalLoss(r.cost, r.hp, rAfterCtr);
-                        }
-                        MilliFunds facBlockCost = 0;
-                        if (adj != r.pos && self.m_productionModel != nullptr && self.m_productionModel->valid() &&
-                            self.m_static)
-                        {
-                            const auto & sideFactories = ctx.forEnemy
-                                ? self.m_static->enemyFactories : self.m_static->friendlyFactories;
-                            if (std::ranges::find(sideFactories, adj) != sideFactories.end())
-                            {
-                                const std::int32_t prodH = self.m_productionModel->input().horizonTurns > 0
-                                    ? self.m_productionModel->input().horizonTurns : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
-                                const MilliFunds loss1 = ctx.forEnemy
-                                    ? self.m_productionModel->enemySiteProductionLoss(adj, 1, prodH)
-                                    : self.m_productionModel->ownSiteProductionLoss(adj, 1, prodH);
-                                const MilliFunds loss2 = ctx.forEnemy
-                                    ? self.m_productionModel->enemySiteProductionLoss(adj, 2, prodH)
-                                    : self.m_productionModel->ownSiteProductionLoss(adj, 2, prodH);
-                                facBlockCost = std::max<MilliFunds>(0, loss1 - loss2);
-                            }
-                        }
-                        const MilliFunds preExposureMargin = eLoss - rLoss - facBlockCost - bestNet;
-                        if (preExposureMargin <= 0)
-                            continue;
-                        const MilliFunds e1Exposure = computeE1CounterExposure(
-                            ctx.self, ctx.liveOpponents, ctx.shooterRemHpSet, ctx.shooterRemHpVal,
-                            ctx.occRetGen, ctx.occRetGenGrid, ctx.occRetKiGrid,
-                            r.ki, adj, rAfterCtr, r.cost, e, eAfter, firingTile, preExposureMargin);
-                        if (eLoss - rLoss - facBlockCost - e1Exposure > bestNet)
-                        {
-                            bestNet = eLoss - rLoss - facBlockCost - e1Exposure;
-                            bestIdx = static_cast<int>(ri);
-                            bestAfterE = eAfter;
-                            bestAfterCounter = rAfterCtr;
-                            bestFireSq = adj;
-                        }
+                        bestIdx = static_cast<int>(ri);
+                        bestShot = cand;
                     }
                 }
-                if (bestIdx < 0 || bestNet <= 0)
+                if (bestIdx < 0 || !bestShot.valid)
                     break;
-                const int retKi = ctx.readyUnits[static_cast<std::size_t>(bestIdx)].ki;
-                const TilePoint retDest = bestFireSq != INVALID_TILE
-                    ? bestFireSq : ctx.readyUnits[static_cast<std::size_t>(bestIdx)].pos;
-                ctx.readyUnits[static_cast<std::size_t>(bestIdx)].used = true;
-                if (bestFireSq != INVALID_TILE)
-                    ctx.claimedF1Squares.push_back(bestFireSq);
-                checkedAdd(ctx.res.total, bestNet);
-                ctx.res.executedEnemyAfterF1[e] = bestAfterE;
-                ctx.res.executedUsedFriendlies.push_back(retKi);
-                ctx.res.executedFriendlyNextPos[retKi] = retDest;
-
-                bool hiddenUnspottedAmbush = false;
-                if (retKi >= 0 && static_cast<std::size_t>(retKi) < self.m_local.units.size() &&
-                    self.m_local.units[static_cast<std::size_t>(retKi)].isStealthed)
-                {
-                    const TilePoint retOriginPos = ctx.readyUnits[static_cast<std::size_t>(bestIdx)].pos;
-                    bool spottedAtF0 = false;
-                    for (std::size_t oKi = 0; oKi < self.m_local.units.size(); ++oKi)
-                    {
-                        const auto & op2 = self.m_local.units[oKi];
-                        if (!op2.present || op2.enemy == ctx.forEnemy || ctx.state.hpAfterOwn[oKi] <= 0.0 ||
-                            ctx.state.posAfterOwn[oKi] == INVALID_TILE)
-                        {
-                            continue;
-                        }
-                        if (manhattanDistance(ctx.state.posAfterOwn[oKi], retOriginPos) == 1)
-                        {
-                            spottedAtF0 = true;
-                            break;
-                        }
-                    }
-                    hiddenUnspottedAmbush = !spottedAtF0;
-                }
-                waveShots.push_back(WaveRetShot{retKi, retDest, bestAfterE, bestAfterCounter, bestNet, hiddenUnspottedAmbush});
-                checkedAdd(waveTotalNet, bestNet);
-                if (!hiddenUnspottedAmbush)
-                    checkedAdd(waveVisibleNet, bestNet);
-                simShooterHp = bestAfterE;
+                commitRetaliationShot(
+                    ctx, e, static_cast<std::size_t>(bestIdx), bestShot,
+                    waveShots, waveTotalNet, waveVisibleNet, simShooterHp);
                 if (waveVisibleNet > initialRemRealized)
                     break;
             }
-            if (!waveShots.empty())
+            finalizeRetaliationWave(
+                ctx, e, initialRemRealized, remRealized, isVacateStrike,
+                simShooterHp, waveTotalNet, waveVisibleNet, waveShots);
+        }
+
+        static std::size_t f1DsuFind(std::vector<std::size_t> & parent, std::size_t x)
+        {
+            while (parent[x] != x)
             {
-                if (waveVisibleNet > initialRemRealized)
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        }
+
+        static void f1DsuUnite(std::vector<std::size_t> & parent, std::size_t a, std::size_t b)
+        {
+            const std::size_t ra = f1DsuFind(parent, a);
+            const std::size_t rb = f1DsuFind(parent, b);
+            if (ra != rb)
+                parent[rb] = ra;
+        }
+
+        struct CoupledRetArc
+        {
+            std::size_t ri{0};
+            std::size_t ai{0};
+            std::int64_t cap{0};
+            MilliFunds unitProfitFull{0};
+            bool consumesMelee{false};
+        };
+
+        static bool coupledArcHigherProfit(
+            std::span<const CoupledRetArc> arcs, std::size_t a, std::size_t b)
+        {
+            if (arcs[a].unitProfitFull != arcs[b].unitProfitFull)
+                return arcs[a].unitProfitFull > arcs[b].unitProfitFull;
+            return arcs[a].ri < arcs[b].ri;
+        }
+
+        static MilliFunds evalCoupledTargetProfit(
+            std::span<const CoupledRetArc> arcs,
+            std::span<const std::size_t> sortedCurArcs,
+            std::size_t excludeArc,
+            std::size_t includeArc)
+        {
+            const bool hasIncl = includeArc < arcs.size();
+            bool inclConsumed = !hasIncl;
+            std::int64_t remCap = TeamValueDetail::BIPARTITE_FLOW_SCALE;
+            MilliFunds sum = 0;
+            for (const std::size_t idx : sortedCurArcs)
+            {
+                if (remCap <= 0)
+                    break;
+                if (idx == excludeArc)
+                    continue;
+                if (!inclConsumed && coupledArcHigherProfit(arcs, includeArc, idx))
                 {
-                    if (std::ranges::find(ctx.res.deterredShooters, e) == ctx.res.deterredShooters.end())
-                        ctx.res.deterredShooters.push_back(e);
-                    if (std::ranges::find(ctx.capperShooters, e) != ctx.capperShooters.end() &&
-                        std::ranges::find(ctx.res.deterredCapShooters, e) == ctx.res.deterredCapShooters.end())
-                        ctx.res.deterredCapShooters.push_back(e);
-                    checkedAdd(ctx.res.deterredF1NetByShooter[e], waveTotalNet);
-                    if (initialRemRealized > 0)
+                    const std::int64_t usedIncl = std::min(remCap, arcs[includeArc].cap);
+                    if (usedIncl > 0)
                     {
-                        if (isVacateStrike)
-                            checkedAdd(ctx.res.deterredVacateRealizedByShooter[e], initialRemRealized);
-                        else
-                            checkedAdd(ctx.res.deterredE0RealizedByShooter[e], initialRemRealized);
-                        checkedAdd(ctx.res.minimaxTotal, initialRemRealized);
+                        checkedAdd(sum, (arcs[includeArc].unitProfitFull * usedIncl) / TeamValueDetail::BIPARTITE_FLOW_SCALE);
+                        remCap -= usedIncl;
                     }
-                    auto & detRets = ctx.res.deterredRetaliatorsByShooter[e];
-                    auto & detDetails = ctx.res.deterredRetaliatorsDetailByShooter[e];
-                    for (const auto & ws : waveShots)
+                    inclConsumed = true;
+                    if (remCap <= 0)
+                        break;
+                }
+                const std::int64_t used = std::min(remCap, arcs[idx].cap);
+                if (used <= 0)
+                    continue;
+                checkedAdd(sum, (arcs[idx].unitProfitFull * used) / TeamValueDetail::BIPARTITE_FLOW_SCALE);
+                remCap -= used;
+            }
+            if (!inclConsumed && remCap > 0)
+            {
+                const std::int64_t usedIncl = std::min(remCap, arcs[includeArc].cap);
+                if (usedIncl > 0)
+                    checkedAdd(sum, (arcs[includeArc].unitProfitFull * usedIncl) / TeamValueDetail::BIPARTITE_FLOW_SCALE);
+            }
+            return sum;
+        }
+
+        static void insertCoupledArcSorted(
+            std::span<const CoupledRetArc> arcs, std::vector<std::size_t> & list, std::size_t arcIdx)
+        {
+            auto it = list.begin();
+            while (it != list.end() && coupledArcHigherProfit(arcs, *it, arcIdx))
+                ++it;
+            list.insert(it, arcIdx);
+        }
+
+        static void removeCoupledArc(std::vector<std::size_t> & list, std::size_t arcIdx)
+        {
+            const auto it = std::ranges::find(list, arcIdx);
+            if (it != list.end())
+                list.erase(it);
+        }
+
+        // Exact 1-shot-per-retaliator submodular greedy + 1-move, 2-hop, and 2-cycle swap polish.
+        static void assignCoupledRetaliators(
+            std::size_t rCount,
+            std::size_t aCount,
+            std::span<const CoupledRetArc> arcs,
+            std::span<const int> rightMaxMelee,
+            std::vector<int> & bestAiForR)
+        {
+            constexpr std::size_t NO_ARC = std::numeric_limits<std::size_t>::max();
+            bestAiForR.assign(rCount, -1);
+            if (rCount == 0 || aCount == 0 || arcs.empty())
+                return;
+
+            std::vector<std::vector<std::size_t>> leftAdj(rCount);
+            std::vector<std::vector<std::size_t>> rightCandArcs(aCount);
+            for (std::size_t idx = 0; idx < arcs.size(); ++idx)
+            {
+                const auto & a = arcs[idx];
+                if (a.ri >= rCount || a.ai >= aCount || a.cap <= 0 || a.unitProfitFull <= 0)
+                    continue;
+                if (a.consumesMelee && rightMaxMelee[a.ai] <= 0)
+                    continue;
+                leftAdj[a.ri].push_back(idx);
+                rightCandArcs[a.ai].push_back(idx);
+            }
+            std::vector<std::size_t> assignedArc(rCount, NO_ARC);
+            std::vector<std::vector<std::size_t>> rightArcs(aCount);
+            std::vector<int> rightMeleeUsed(aCount, 0);
+            std::vector<MilliFunds> rightVal(aCount, 0);
+
+            for (;;)
+            {
+                MilliFunds bestGain = 0;
+                std::size_t bestR = NO_ARC;
+                std::size_t bestIdx = NO_ARC;
+                MilliFunds bestNewVal = 0;
+                for (std::size_t ri = 0; ri < rCount; ++ri)
+                {
+                    if (assignedArc[ri] != NO_ARC)
+                        continue;
+                    for (const std::size_t idx : leftAdj[ri])
                     {
-                        detRets.emplace_back(ws.retKi, ws.retDest);
-                        detDetails.emplace_back(ws.retKi, ws.retDest, ws.afterCounter);
+                        const auto & a = arcs[idx];
+                        if (a.consumesMelee && rightMeleeUsed[a.ai] >= rightMaxMelee[a.ai])
+                            continue;
+                        const MilliFunds nv = evalCoupledTargetProfit(arcs, rightArcs[a.ai], NO_ARC, idx);
+                        const MilliFunds gain = nv - rightVal[a.ai];
+                        if (gain > bestGain)
+                        {
+                            bestGain = gain;
+                            bestR = ri;
+                            bestIdx = idx;
+                            bestNewVal = nv;
+                        }
                     }
-                    ctx.res.deterredEnemyAfterF1ByShooter[e] = simShooterHp;
-                    remRealized = 0;
+                }
+                if (bestGain <= 0 || bestR == NO_ARC)
+                    break;
+                assignedArc[bestR] = bestIdx;
+                const auto & chosen = arcs[bestIdx];
+                insertCoupledArcSorted(arcs, rightArcs[chosen.ai], bestIdx);
+                if (chosen.consumesMelee)
+                    ++rightMeleeUsed[chosen.ai];
+                rightVal[chosen.ai] = bestNewVal;
+            }
+
+            for (;;)
+            {
+                bool improved = false;
+                for (std::size_t ri = 0; ri < rCount; ++ri)
+                {
+                    const std::size_t oldIdx = assignedArc[ri];
+                    const std::size_t oldAi = oldIdx != NO_ARC ? arcs[oldIdx].ai : NO_ARC;
+                    const bool oldMelee = oldIdx != NO_ARC && arcs[oldIdx].consumesMelee;
+                    const MilliFunds oldWithout = oldIdx != NO_ARC
+                        ? evalCoupledTargetProfit(arcs, rightArcs[oldAi], oldIdx, NO_ARC) : 0;
+                    const MilliFunds lossOld = oldIdx != NO_ARC ? (rightVal[oldAi] - oldWithout) : 0;
+                    MilliFunds bestDelta = 0;
+                    std::size_t bestNewIdx = NO_ARC;
+                    std::size_t bestSubR = NO_ARC;
+                    std::size_t bestSubIdx = NO_ARC;
+                    for (const std::size_t idx : leftAdj[ri])
+                    {
+                        if (idx == oldIdx)
+                            continue;
+                        const auto & a = arcs[idx];
+                        if (a.ai == oldAi)
+                            continue;
+                        if (a.consumesMelee && rightMeleeUsed[a.ai] >= rightMaxMelee[a.ai])
+                            continue;
+                        const MilliFunds nv = evalCoupledTargetProfit(arcs, rightArcs[a.ai], NO_ARC, idx);
+                        const MilliFunds gainNew = nv - rightVal[a.ai];
+                        const MilliFunds delta1 = gainNew - lossOld;
+                        if (delta1 > bestDelta)
+                        {
+                            bestDelta = delta1;
+                            bestNewIdx = idx;
+                            bestSubR = NO_ARC;
+                            bestSubIdx = NO_ARC;
+                        }
+                        if (oldIdx == NO_ARC)
+                            continue;
+                        // 2-hop swap: move ri from oldAi to a.ai and backfill oldAi with an unassigned retaliator.
+                        for (const std::size_t subIdx : rightCandArcs[oldAi])
+                        {
+                            const std::size_t subR = arcs[subIdx].ri;
+                            if (subR == ri || assignedArc[subR] != NO_ARC)
+                                continue;
+                            const int meleeAfter = rightMeleeUsed[oldAi] - static_cast<int>(oldMelee) +
+                                static_cast<int>(arcs[subIdx].consumesMelee);
+                            if (meleeAfter > rightMaxMelee[oldAi])
+                                continue;
+                            const MilliFunds oldWithSub = evalCoupledTargetProfit(arcs, rightArcs[oldAi], oldIdx, subIdx);
+                            const MilliFunds delta2 = gainNew + (oldWithSub - rightVal[oldAi]);
+                            if (delta2 > bestDelta)
+                            {
+                                bestDelta = delta2;
+                                bestNewIdx = idx;
+                                bestSubR = subR;
+                                bestSubIdx = subIdx;
+                            }
+                        }
+                    }
+                    if (bestDelta > 0 && bestNewIdx != NO_ARC)
+                    {
+                        if (oldIdx != NO_ARC)
+                        {
+                            removeCoupledArc(rightArcs[oldAi], oldIdx);
+                            if (oldMelee)
+                                --rightMeleeUsed[oldAi];
+                            rightVal[oldAi] = oldWithout;
+                        }
+                        const auto & chosen = arcs[bestNewIdx];
+                        assignedArc[ri] = bestNewIdx;
+                        insertCoupledArcSorted(arcs, rightArcs[chosen.ai], bestNewIdx);
+                        if (chosen.consumesMelee)
+                            ++rightMeleeUsed[chosen.ai];
+                        rightVal[chosen.ai] = evalCoupledTargetProfit(arcs, rightArcs[chosen.ai], NO_ARC, NO_ARC);
+                        if (bestSubR != NO_ARC && bestSubIdx != NO_ARC)
+                        {
+                            assignedArc[bestSubR] = bestSubIdx;
+                            insertCoupledArcSorted(arcs, rightArcs[oldAi], bestSubIdx);
+                            if (arcs[bestSubIdx].consumesMelee)
+                                ++rightMeleeUsed[oldAi];
+                            rightVal[oldAi] = evalCoupledTargetProfit(arcs, rightArcs[oldAi], NO_ARC, NO_ARC);
+                        }
+                        improved = true;
+                        break;
+                    }
+                }
+                if (improved)
+                    continue;
+                // Direct 2-cycle swap between two assigned retaliators on distinct targets.
+                for (std::size_t r1 = 0; r1 < rCount && !improved; ++r1)
+                {
+                    const std::size_t idx1 = assignedArc[r1];
+                    if (idx1 == NO_ARC)
+                        continue;
+                    const std::size_t a1 = arcs[idx1].ai;
+                    for (std::size_t r2 = r1 + 1; r2 < rCount && !improved; ++r2)
+                    {
+                        const std::size_t idx2 = assignedArc[r2];
+                        if (idx2 == NO_ARC || arcs[idx2].ai == a1)
+                            continue;
+                        const std::size_t a2 = arcs[idx2].ai;
+                        std::size_t r1ToA2 = NO_ARC;
+                        for (const std::size_t cand : leftAdj[r1])
+                        {
+                            if (arcs[cand].ai == a2)
+                            {
+                                r1ToA2 = cand;
+                                break;
+                            }
+                        }
+                        std::size_t r2ToA1 = NO_ARC;
+                        for (const std::size_t cand : leftAdj[r2])
+                        {
+                            if (arcs[cand].ai == a1)
+                            {
+                                r2ToA1 = cand;
+                                break;
+                            }
+                        }
+                        if (r1ToA2 == NO_ARC || r2ToA1 == NO_ARC)
+                            continue;
+                        const int m1 = rightMeleeUsed[a1] - static_cast<int>(arcs[idx1].consumesMelee) +
+                            static_cast<int>(arcs[r2ToA1].consumesMelee);
+                        const int m2 = rightMeleeUsed[a2] - static_cast<int>(arcs[idx2].consumesMelee) +
+                            static_cast<int>(arcs[r1ToA2].consumesMelee);
+                        if (m1 > rightMaxMelee[a1] || m2 > rightMaxMelee[a2])
+                            continue;
+                        const MilliFunds nv1 = evalCoupledTargetProfit(arcs, rightArcs[a1], idx1, r2ToA1);
+                        const MilliFunds nv2 = evalCoupledTargetProfit(arcs, rightArcs[a2], idx2, r1ToA2);
+                        if ((nv1 + nv2) > (rightVal[a1] + rightVal[a2]))
+                        {
+                            removeCoupledArc(rightArcs[a1], idx1);
+                            removeCoupledArc(rightArcs[a2], idx2);
+                            insertCoupledArcSorted(arcs, rightArcs[a1], r2ToA1);
+                            insertCoupledArcSorted(arcs, rightArcs[a2], r1ToA2);
+                            rightMeleeUsed[a1] = m1;
+                            rightMeleeUsed[a2] = m2;
+                            rightVal[a1] = nv1;
+                            rightVal[a2] = nv2;
+                            assignedArc[r1] = r1ToA2;
+                            assignedArc[r2] = r2ToA1;
+                            improved = true;
+                        }
+                    }
+                }
+                if (!improved)
+                    break;
+            }
+
+            for (std::size_t ri = 0; ri < rCount; ++ri)
+            {
+                if (assignedArc[ri] != NO_ARC)
+                    bestAiForR[ri] = static_cast<int>(arcs[assignedArc[ri]].ai);
+            }
+        }
+
+        static int countOpenF1MeleeSquares(const F1RetaliationCtx & ctx, TilePoint firingTile)
+        {
+            int openCount = 0;
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector step = entryStep(dir);
+                const TilePoint adj{firingTile.x + step.dx, firingTile.y + step.dy};
+                if (adj.x < 0 || adj.x >= ctx.self.m_local.width || adj.y < 0 || adj.y >= ctx.self.m_local.height)
+                    continue;
+                if (std::ranges::find(ctx.claimedF1Squares, adj) != ctx.claimedF1Squares.end())
+                    continue;
+                bool open = canFriendlyVacateF1Square(ctx, adj, NO_UNIT);
+                if (!open)
+                {
+                    for (const auto & r : ctx.readyUnits)
+                    {
+                        if (!r.used && r.canMoveAndFire && r.maxR == 1 && r.pos == adj)
+                        {
+                            open = true;
+                            break;
+                        }
+                    }
+                }
+                if (open)
+                    ++openCount;
+            }
+            return openCount;
+        }
+
+        // Order-independent capacity-aware retaliation assignment for coupled target components.
+        static void retaliateCoupledComponent(
+            F1RetaliationCtx & ctx,
+            std::vector<RetaliationTargetSpec> & targets,
+            const std::vector<std::size_t> & compIndices)
+        {
+            const auto & self = ctx.self;
+            const std::size_t k = compIndices.size();
+            const std::size_t rCount = ctx.readyUnits.size();
+            struct TargetWaveState
+            {
+                std::size_t targetIdx{0};
+                int e{NO_UNIT};
+                TilePoint firingTile{INVALID_TILE};
+                TerrainDefenseRule eDef{};
+                bool spotted{false};
+                bool isVacate{false};
+                MilliFunds initialRem{0};
+                double simHp{0.0};
+                MilliFunds waveTotalNet{0};
+                MilliFunds waveVisibleNet{0};
+                std::vector<WaveRetShot> shots;
+            };
+            std::vector<TargetWaveState> states;
+            states.reserve(k);
+            for (const std::size_t ti : compIndices)
+            {
+                const auto & spec = targets[ti];
+                const std::size_t eIdx = static_cast<std::size_t>(spec.ki);
+                const auto & ep = self.m_local.units[eIdx];
+                if (ctx.shooterRemHpSet[eIdx] == 0)
+                {
+                    ctx.shooterRemHpSet[eIdx] = 1;
+                    ctx.shooterRemHpVal[eIdx] = ctx.state.hpAfterReply[eIdx];
+                }
+                const MilliFunds remVal = spec.remRealizedPtr != nullptr ? *spec.remRealizedPtr : spec.localRealized;
+                states.push_back(TargetWaveState{
+                    ti, spec.ki, spec.firingTile,
+                    self.m_local.defense ? self.m_local.defense(spec.ki, spec.firingTile) : TerrainDefenseRule{},
+                    isRetaliationTargetSpotted(ctx, ep, spec.firingTile),
+                    spec.isVacateStrike, remVal, ctx.shooterRemHpVal[eIdx], 0, 0, {}});
+            }
+
+            std::vector<CoupledRetArc> coupledArcs;
+            std::vector<int> rightMaxMelee;
+            std::vector<int> bestAiForR;
+            std::vector<std::size_t> activeLocal;
+            std::vector<std::vector<RetaliatorShotCandidate>> shotTable;
+            for (std::size_t pass = 0; pass < rCount; ++pass)
+            {
+                activeLocal.clear();
+                for (std::size_t li = 0; li < states.size(); ++li)
+                {
+                    if (states[li].simHp > 0.0 && states[li].waveVisibleNet <= states[li].initialRem)
+                        activeLocal.push_back(li);
+                }
+                if (activeLocal.empty())
+                    break;
+                const std::size_t aCount = activeLocal.size();
+                coupledArcs.clear();
+                rightMaxMelee.assign(aCount, 0);
+                shotTable.assign(aCount, std::vector<RetaliatorShotCandidate>(rCount));
+                for (std::size_t ai = 0; ai < aCount; ++ai)
+                {
+                    const auto & st = states[activeLocal[ai]];
+                    const auto & ep = self.m_local.units[static_cast<std::size_t>(st.e)];
+                    const MilliFunds liveCap = combatCapitalLoss(ep.replacementCost, st.simHp, 0.0);
+                    if (liveCap <= 0)
+                        continue;
+                    rightMaxMelee[ai] = countOpenF1MeleeSquares(ctx, st.firingTile);
+                    const MilliFunds remBlind = std::max<MilliFunds>(0, st.initialRem - st.waveVisibleNet);
+                    for (std::size_t ri = 0; ri < rCount; ++ri)
+                    {
+                        if (ctx.readyUnits[ri].used)
+                            continue;
+                        const RetaliatorShotCandidate cand = scoreRetaliatorOnTarget(
+                            ctx, st.e, ep, st.firingTile, st.eDef, st.spotted, st.simHp, remBlind, ri, 0);
+                        if (!cand.valid)
+                            continue;
+                        shotTable[ai][ri] = cand;
+                        const double frac = std::min(1.0, static_cast<double>(cand.eLoss) / static_cast<double>(liveCap));
+                        const std::int64_t cap = std::clamp<std::int64_t>(
+                            std::llround(frac * static_cast<double>(TeamValueDetail::BIPARTITE_FLOW_SCALE)),
+                            1, TeamValueDetail::BIPARTITE_FLOW_SCALE);
+                        const MilliFunds unitProf = static_cast<MilliFunds>(
+                            (static_cast<__int128>(cand.net) *
+                             static_cast<__int128>(TeamValueDetail::BIPARTITE_FLOW_SCALE)) /
+                            static_cast<__int128>(cap));
+                        if (unitProf > 0)
+                            coupledArcs.push_back({ri, ai, cap, unitProf, ctx.readyUnits[ri].canMoveAndFire && ctx.readyUnits[ri].maxR == 1});
+                    }
+                }
+                if (coupledArcs.empty())
+                    break;
+                assignCoupledRetaliators(rCount, aCount, coupledArcs, rightMaxMelee, bestAiForR);
+                struct AssignedShot
+                {
+                    std::size_t ri{0};
+                    std::size_t localIdx{0};
+                    MilliFunds net{0};
+                };
+                std::vector<AssignedShot> assigned;
+                for (std::size_t ri = 0; ri < rCount; ++ri)
+                {
+                    if (bestAiForR[ri] < 0)
+                        continue;
+                    const std::size_t ai = static_cast<std::size_t>(bestAiForR[ri]);
+                    assigned.push_back({ri, activeLocal[ai], shotTable[ai][ri].net});
+                }
+                if (assigned.empty())
+                    break;
+                std::sort(assigned.begin(), assigned.end(), [&](const AssignedShot & a, const AssignedShot & b) {
+                    if (a.net != b.net)
+                        return a.net > b.net;
+                    if (states[a.localIdx].e != states[b.localIdx].e)
+                        return states[a.localIdx].e < states[b.localIdx].e;
+                    return ctx.readyUnits[a.ri].ki < ctx.readyUnits[b.ri].ki;
+                });
+                int committed = 0;
+                for (const auto & asg : assigned)
+                {
+                    auto & st = states[asg.localIdx];
+                    if (ctx.readyUnits[asg.ri].used || st.simHp <= 0.0 || st.waveVisibleNet > st.initialRem)
+                        continue;
+                    const auto & ep = self.m_local.units[static_cast<std::size_t>(st.e)];
+                    const MilliFunds remBlind = std::max<MilliFunds>(0, st.initialRem - st.waveVisibleNet);
+                    const RetaliatorShotCandidate liveCand = scoreRetaliatorOnTarget(
+                        ctx, st.e, ep, st.firingTile, st.eDef, st.spotted, st.simHp, remBlind, asg.ri, 0);
+                    if (!liveCand.valid)
+                        continue;
+                    commitRetaliationShot(
+                        ctx, st.e, asg.ri, liveCand,
+                        st.shots, st.waveTotalNet, st.waveVisibleNet, st.simHp);
+                    ++committed;
+                }
+                if (committed == 0)
+                    break;
+            }
+            for (auto & st : states)
+            {
+                auto & spec = targets[st.targetIdx];
+                MilliFunds & remRef = spec.remRealizedPtr != nullptr ? *spec.remRealizedPtr : spec.localRealized;
+                finalizeRetaliationWave(
+                    ctx, st.e, st.initialRem, remRef, st.isVacate,
+                    st.simHp, st.waveTotalNet, st.waveVisibleNet, st.shots);
+            }
+        }
+
+        static void retaliateAgainstBatch(
+            F1RetaliationCtx & ctx, std::vector<RetaliationTargetSpec> & targets)
+        {
+            if (targets.empty())
+                return;
+            std::sort(targets.begin(), targets.end(), [](const RetaliationTargetSpec & a, const RetaliationTargetSpec & b) {
+                if (a.ki != b.ki)
+                    return a.ki < b.ki;
+                if (a.firingTile.y != b.firingTile.y)
+                    return a.firingTile.y < b.firingTile.y;
+                if (a.firingTile.x != b.firingTile.x)
+                    return a.firingTile.x < b.firingTile.x;
+                return static_cast<int>(a.isVacateStrike) < static_cast<int>(b.isVacateStrike);
+            });
+            if (targets.size() == 1)
+            {
+                MilliFunds & remRef = targets[0].remRealizedPtr != nullptr
+                    ? *targets[0].remRealizedPtr : targets[0].localRealized;
+                retaliateAgainst(ctx, targets[0].ki, targets[0].firingTile, remRef, targets[0].isVacateStrike);
+                return;
+            }
+
+            const auto & self = ctx.self;
+            const std::size_t n = targets.size();
+            const std::size_t rCount = ctx.readyUnits.size();
+            std::vector<std::size_t> parent(n);
+            for (std::size_t i = 0; i < n; ++i)
+                parent[i] = i;
+            std::vector<std::size_t> firstTargetForR(rCount, n);
+            std::vector<std::pair<TilePoint, std::size_t>> claimedSqOwner;
+            for (std::size_t ti = 0; ti < n; ++ti)
+            {
+                const auto & spec = targets[ti];
+                if (spec.ki < 0 || static_cast<std::size_t>(spec.ki) >= self.m_local.units.size() ||
+                    spec.firingTile == INVALID_TILE)
+                {
+                    continue;
+                }
+                const std::size_t eIdx = static_cast<std::size_t>(spec.ki);
+                const auto & ep = self.m_local.units[eIdx];
+                if (!ep.present || ep.enemy == ctx.forEnemy || ep.replacementCost <= 0)
+                    continue;
+                const double simHp = (ctx.shooterRemHpSet[eIdx] != 0)
+                    ? ctx.shooterRemHpVal[eIdx] : ctx.state.hpAfterReply[eIdx];
+                if (simHp <= 0.0)
+                    continue;
+                const bool spotted = isRetaliationTargetSpotted(ctx, ep, spec.firingTile);
+                const TerrainDefenseRule eDef = self.m_local.defense
+                    ? self.m_local.defense(spec.ki, spec.firingTile) : TerrainDefenseRule{};
+                const MilliFunds remVal = spec.remRealizedPtr != nullptr ? *spec.remRealizedPtr : spec.localRealized;
+                for (std::size_t ri = 0; ri < rCount; ++ri)
+                {
+                    if (ctx.readyUnits[ri].used)
+                        continue;
+                    const RetaliatorShotCandidate cand = scoreRetaliatorOnTarget(
+                        ctx, spec.ki, ep, spec.firingTile, eDef, spotted, simHp, remVal, ri, 0);
+                    if (!cand.valid)
+                        continue;
+                    if (firstTargetForR[ri] < n)
+                        f1DsuUnite(parent, firstTargetForR[ri], ti);
+                    else
+                        firstTargetForR[ri] = ti;
+                    if (cand.fireSq != INVALID_TILE)
+                    {
+                        bool seenSq = false;
+                        for (const auto & [sq, ownerTi] : claimedSqOwner)
+                        {
+                            if (sq == cand.fireSq)
+                            {
+                                f1DsuUnite(parent, ownerTi, ti);
+                                seenSq = true;
+                                break;
+                            }
+                        }
+                        if (!seenSq)
+                            claimedSqOwner.emplace_back(cand.fireSq, ti);
+                    }
+                }
+            }
+
+            std::vector<std::vector<std::size_t>> comps(n);
+            for (std::size_t ti = 0; ti < n; ++ti)
+                comps[f1DsuFind(parent, ti)].push_back(ti);
+            for (const auto & comp : comps)
+            {
+                if (comp.empty())
+                    continue;
+                if (comp.size() == 1)
+                {
+                    auto & spec = targets[comp[0]];
+                    MilliFunds & remRef = spec.remRealizedPtr != nullptr ? *spec.remRealizedPtr : spec.localRealized;
+                    retaliateAgainst(ctx, spec.ki, spec.firingTile, remRef, spec.isVacateStrike);
                 }
                 else
                 {
-                    remRealized = std::max<MilliFunds>(0, initialRemRealized - waveVisibleNet);
-                    shooterHp = simShooterHp;
-                    ctx.res.enemyAfterF1[e] = simShooterHp;
-                    for (const auto & ws : waveShots)
-                    {
-                        ctx.res.usedFriendlies.push_back(ws.retKi);
-                        ctx.res.friendlyNextPos[ws.retKi] = ws.retDest;
-                        ctx.res.friendlyAfterF1[ws.retKi] = ws.afterCounter;
-                    }
-                    checkedAdd(ctx.res.executedF1NetByShooter[e], waveTotalNet);
-                    checkedAdd(ctx.res.minimaxTotal, waveTotalNet);
+                    retaliateCoupledComponent(ctx, targets, comp);
                 }
             }
         }
@@ -3261,6 +3950,9 @@ namespace Coordinator
 
         if (!forEnemy)
         {
+            std::vector<CombatHelper::RetaliationTargetSpec> shotTargets;
+            shotTargets.reserve(eval.shots.size());
+            std::vector<std::uint8_t> seenShotKi(m_local.units.size(), 0);
             for (const auto & shot : eval.shots)
             {
                 if (shot.shooterIndex < 0 || static_cast<std::size_t>(shot.shooterIndex) >= e0RealizedByShooter.size())
@@ -3268,11 +3960,18 @@ namespace Coordinator
                 if (!skipShooters.empty() &&
                     std::ranges::find(skipShooters, shot.shooterIndex) != skipShooters.end())
                     continue;
-                CombatHelper::retaliateAgainst(
-                    retCtx, shot.shooterIndex, shot.firingTile,
-                    e0RealizedByShooter[static_cast<std::size_t>(shot.shooterIndex)], false);
+                if (seenShotKi[static_cast<std::size_t>(shot.shooterIndex)] != 0)
+                    continue;
+                seenShotKi[static_cast<std::size_t>(shot.shooterIndex)] = 1;
+                shotTargets.push_back({
+                    shot.shooterIndex, shot.firingTile,
+                    &e0RealizedByShooter[static_cast<std::size_t>(shot.shooterIndex)], 0, false});
             }
+            CombatHelper::retaliateAgainstBatch(retCtx, shotTargets);
             res.shotsMinimaxTotal = res.minimaxTotal;
+
+            std::vector<CombatHelper::RetaliationTargetSpec> vacateTargets;
+            vacateTargets.reserve(vacateStrikes.size());
             for (const auto & vs : vacateStrikes)
             {
                 if (vs.attackerKi < 0 || vs.netGain <= 0)
@@ -3280,21 +3979,24 @@ namespace Coordinator
                 if (!skipShooters.empty() &&
                     std::ranges::find(skipShooters, vs.attackerKi) != skipShooters.end())
                     continue;
-                MilliFunds vRealized = vs.netGain;
-                CombatHelper::retaliateAgainst(retCtx, vs.attackerKi, vs.firingTile, vRealized, true);
+                vacateTargets.push_back({vs.attackerKi, vs.firingTile, nullptr, vs.netGain, true});
             }
+            CombatHelper::retaliateAgainstBatch(retCtx, vacateTargets);
         }
         else
         {
+            std::vector<CombatHelper::RetaliationTargetSpec> ownTargets;
+            ownTargets.reserve(eval.actors.size());
             for (const auto & actor : eval.actors)
             {
                 if (actor.stepsAfterReply <= 0 || actor.ownShot.target < 0)
                     continue;
                 const auto & member = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
                 const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
-                MilliFunds ownRealized = std::max<MilliFunds>(0, actor.ownShot.targetCapital - actor.ownShot.counterCapital);
-                CombatHelper::retaliateAgainst(retCtx, member.knowledgeUnitIndex, cand.destination, ownRealized, false);
+                const MilliFunds ownRealized = std::max<MilliFunds>(0, actor.ownShot.targetCapital - actor.ownShot.counterCapital);
+                ownTargets.push_back({member.knowledgeUnitIndex, cand.destination, nullptr, ownRealized, false});
             }
+            CombatHelper::retaliateAgainstBatch(retCtx, ownTargets);
         }
         return res;
     }
