@@ -2357,17 +2357,32 @@ namespace Coordinator
             return out;
         }
 
-        static std::pair<bool, int> ferryPassengerOvermatch(const UnifiedTeamEvaluator & self, std::size_t ki, int horizon)
+        struct FerryEvacOvermatch
         {
-            if (self.m_fast == nullptr)
-                return {false, horizon};
+            MilliFunds bookedLoss{0};
+            int ovTurn{0};
+        };
+
+        static FerryEvacOvermatch ferryPassengerOvermatch(const UnifiedTeamEvaluator & self, std::size_t ki, int horizon)
+        {
+            if (self.m_fast == nullptr || ki >= self.m_local.units.size())
+                return {0, horizon};
             const auto & overmatch = self.m_fast->overmatch;
             const bool enemy = self.m_local.units[ki].enemy;
-            const auto & mask = enemy ? overmatch.enemyConcededMask : overmatch.friendlyConcededMask;
-            if (ki >= mask.size() || mask[ki] == 0)
-                return {false, horizon};
+            const auto & losses = enemy ? overmatch.enemyOvermatchLoss : overmatch.friendlyOvermatchLoss;
+            if (ki >= losses.size() || losses[ki] <= 0)
+                return {0, horizon};
             const auto & turns = enemy ? overmatch.enemyOvermatchTurn : overmatch.friendlyOvermatchTurn;
-            return {true, ki < turns.size() ? turns[ki] : horizon};
+            return {losses[ki], ki < turns.size() ? turns[ki] : horizon};
+        }
+
+        static MilliFunds ferryEvacSaveFor(
+            const FerryEvacOvermatch & ov, MilliFunds replacementCost, double pHp, int tLoad)
+        {
+            if (ov.bookedLoss <= 0 || tLoad >= ov.ovTurn || replacementCost <= 0 || pHp <= 0.0)
+                return 0;
+            const MilliFunds pLiveCap = combatCapitalLoss(replacementCost, pHp, 0.0);
+            return std::min(pLiveCap, ov.bookedLoss);
         }
 
         static bool ferryPassengerAvailable(const UnifiedTeamEvaluator & self,
@@ -2506,7 +2521,7 @@ namespace Coordinator
                     NO_VIRTUAL_SPAWN, &interceptCache, trStartTurn);
                 if (!cands)
                     return std::nullopt;
-                const auto [pConceded, pOvTurn] = ferryPassengerOvermatch(
+                const FerryEvacOvermatch pEvacOv = ferryPassengerOvermatch(
                     self, static_cast<std::size_t>(pKi), horizon);
                 std::vector<FerryPropertyReservation> trialProperties;
                 std::vector<std::pair<int, MilliFunds>> trialReservations;
@@ -2534,12 +2549,7 @@ namespace Coordinator
                         if (safeAct < cand.actTurn || (safeAct == cand.actTurn && safeLoad <= cand.tLoad))
                             continue;
                     }
-                    MilliFunds candEvacSave = 0;
-                    if (pConceded && cand.tLoad < pOvTurn && pp.replacementCost > 0)
-                    {
-                        const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
-                        candEvacSave = (pLiveCap * static_cast<MilliFunds>(horizon - cand.tLoad)) / horizon;
-                    }
+                    const MilliFunds candEvacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, cand.tLoad);
                     if (canPruneCapperUb && drop.forCapper && bid.gain > 0)
                     {
                         MilliFunds ub = capperDropZeroInterceptUpperBound(
@@ -2593,7 +2603,7 @@ namespace Coordinator
                         bid.propertyReservations = std::move(trialProperties);
                     }
                 }
-                if (trStartTurn == 0 && pConceded && cands->empty() && !info.drops.empty() && !info.embarks.empty() &&
+                if (trStartTurn == 0 && pEvacOv.bookedLoss > 0 && cands->empty() && !info.drops.empty() && !info.embarks.empty() &&
                     pp.replacementCost > 0)
                 {
                     const int pGrid = UnifiedTeamEvaluator::pawnTravelGrid(pp);
@@ -2612,10 +2622,9 @@ namespace Coordinator
                             continue;
                         const int effPT = (pT == 0) ? 1 : pT;
                         const int tLoad = std::max(1, TeamValueDetail::transportSailStartTurn(trT, effPT));
-                        if (tLoad >= pOvTurn || tLoad + unloadDelay >= horizon)
+                        if (tLoad + unloadDelay >= horizon)
                             continue;
-                        const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
-                        const MilliFunds evacSave = (pLiveCap * static_cast<MilliFunds>(horizon - tLoad)) / horizon;
+                        const MilliFunds evacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, tLoad);
                         if (evacSave > bid.gain)
                         {
                             bid.gain = evacSave;
@@ -2753,7 +2762,7 @@ namespace Coordinator
                 if (pT >= UNIFIED_UNREACHABLE_COST || std::max(1, pT) > voyageLoadTurn)
                     continue;
                 const bool pIsCapper = transportHasCapperCargo(self, pKi);
-                const auto [pConceded, pOvTurn] = ferryPassengerOvermatch(
+                const FerryEvacOvermatch pEvacOv = ferryPassengerOvermatch(
                     self, static_cast<std::size_t>(pKi), horizon);
                 std::vector<FerryPropertyReservation> trialProperties;
                 std::vector<std::pair<int, MilliFunds>> trialReservations;
@@ -2805,12 +2814,9 @@ namespace Coordinator
                     if (!quote)
                         return std::nullopt;
                     MilliFunds dVal = *quote;
-                    if (pConceded && voyageLoadTurn < pOvTurn && pp.replacementCost > 0)
-                    {
-                        const MilliFunds pLiveCap = combatCapitalLoss(pp.replacementCost, pHp, 0.0);
-                        const MilliFunds evacSave = (pLiveCap * static_cast<MilliFunds>(horizon - voyageLoadTurn)) / horizon;
+                    const MilliFunds evacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, voyageLoadTurn);
+                    if (evacSave > 0)
                         checkedAdd(dVal, evacSave);
-                    }
                     if (dVal > bid.gain ||
                         (dVal == bid.gain && bid.gain > 0 &&
                          std::tuple{deliveryTurn, actTurn, pKi, drop.dropTile.y, drop.dropTile.x, drop.unloadTile.y, drop.unloadTile.x} <
@@ -4285,8 +4291,9 @@ namespace Coordinator
                 const auto ki = static_cast<std::size_t>(kiInt);
                 const bool alive = state.aliveAfterReply[ki] != 0;
                 const double curHp = alive ? state.hpAfterReply[ki] : 0.0;
-                const auto [conceded, concededTurn] = ferryPassengerOvermatch(self, ki, horizon);
-                int overmatchTurn = concededTurn;
+                const FerryEvacOvermatch evacOv = ferryPassengerOvermatch(self, ki, horizon);
+                const bool conceded = evacOv.bookedLoss > 0;
+                int overmatchTurn = evacOv.ovTurn;
                 MilliFunds overmatchLoss = 0;
                 double ovF1Hp = curHp;
                 double ovCausalHp = curHp;
