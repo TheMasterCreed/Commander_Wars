@@ -28,6 +28,10 @@ namespace Coordinator
             MilliFunds maxGrossPost{0};
             MilliFunds maxGrossFull{0};
             const std::vector<std::int32_t> * turnField{nullptr};
+            int moveDist{1};
+            double moveBaseDmg{0.0};
+            bool moveAttCanCtr{false};
+            double moveAttCtrBase{0.0};
         };
 
         struct ShooterCoverBase
@@ -38,6 +42,10 @@ namespace Coordinator
             int minStep{0};
             double baseDmg{0.0};
             const std::vector<std::int32_t> * turnField{nullptr};
+            int moveDist{1};
+            double moveBaseDmg{0.0};
+            bool moveAttCanCtr{false};
+            double moveAttCtrBase{0.0};
         };
 
         struct CoverContributor
@@ -53,13 +61,44 @@ namespace Coordinator
         std::vector<TilePoint> ringSquares;
         std::vector<std::vector<ShooterCoverBase>> coverBaseByShooter;
         std::vector<std::uint8_t> coverBaseReady;
+        std::size_t sideCellCount{0};
+        std::size_t sideDefCount{0};
+        std::uint32_t sideGen{0};
+        std::vector<std::uint32_t> ringMinGen;
+        std::vector<std::int32_t> ringMinState;
+        std::vector<std::uint32_t> meleeDefGen;
+        std::vector<TerrainDefenseRule> meleeDefVal;
 
-        void resetForSide(std::size_t shooterCount, std::size_t /*defCount*/)
+        void resetForSide(std::size_t shooterCount, std::size_t defCount, std::size_t cellCount)
         {
             if (coverBaseByShooter.size() < shooterCount)
                 coverBaseByShooter.resize(shooterCount);
             coverBaseReady.assign(shooterCount, 0);
             allContributors.clear();
+            sideDefCount = defCount;
+            sideCellCount = cellCount;
+            const std::size_t need = defCount * cellCount;
+            if (sideGen == std::numeric_limits<std::uint32_t>::max())
+            {
+                ringMinGen.assign(need, 0);
+                meleeDefGen.assign(need, 0);
+                sideGen = 1;
+            }
+            else
+            {
+                ++sideGen;
+                if (ringMinGen.size() < need)
+                {
+                    ringMinGen.resize(need, 0);
+                    ringMinState.resize(need, UNIFIED_UNREACHABLE_COST);
+                    meleeDefGen.resize(need, 0);
+                    meleeDefVal.resize(need);
+                }
+            }
+            if (ringMinState.size() < need)
+                ringMinState.resize(need, UNIFIED_UNREACHABLE_COST);
+            if (meleeDefVal.size() < need)
+                meleeDefVal.resize(need);
         }
     };
 
@@ -1796,22 +1835,17 @@ namespace Coordinator
             TilePoint ignoredTile{INVALID_TILE};
         };
 
-        static bool ringReachableInTurnField(
+        static std::int32_t ringMinTurnStateInField(
             const std::vector<std::int32_t> & field,
             int w,
             int h,
             TilePoint checkSq,
             int minR,
-            int maxR,
-            int cMove,
-            int cMaxMoves)
+            int maxR)
         {
             const int effMin = std::max(1, minR);
             const int effMax = std::max(effMin, maxR);
-            const std::int64_t rawLimit = static_cast<std::int64_t>(cMaxMoves) * static_cast<std::int64_t>(std::max(1, cMove));
-            const std::int32_t maxAllowedState = rawLimit >= static_cast<std::int64_t>(UNIFIED_UNREACHABLE_COST)
-                ? (UNIFIED_UNREACHABLE_COST - 1)
-                : static_cast<std::int32_t>(rawLimit);
+            std::int32_t best = UNIFIED_UNREACHABLE_COST;
             if (effMin == 1 && effMax == 1)
             {
                 for (const EntryDirection dir : ENTRY_DIRECTIONS)
@@ -1823,10 +1857,10 @@ namespace Coordinator
                         continue;
                     const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
                         static_cast<std::size_t>(ax);
-                    if (aCell < field.size() && field[aCell] <= maxAllowedState)
-                        return true;
+                    if (aCell < field.size() && field[aCell] < best)
+                        best = field[aCell];
                 }
-                return false;
+                return best;
             }
             const int y0 = std::max(0, checkSq.y - effMax);
             const int y1 = std::min(h - 1, checkSq.y + effMax);
@@ -1843,8 +1877,8 @@ namespace Coordinator
                     for (int ax = lx0; ax <= lx1; ++ax)
                     {
                         const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
-                        if (aCell < field.size() && field[aCell] <= maxAllowedState)
-                            return true;
+                        if (aCell < field.size() && field[aCell] < best)
+                            best = field[aCell];
                     }
                 }
                 else
@@ -1854,39 +1888,77 @@ namespace Coordinator
                     for (int ax = lx0; ax <= lx1; ++ax)
                     {
                         const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
-                        if (aCell < field.size() && field[aCell] <= maxAllowedState)
-                            return true;
+                        if (aCell < field.size() && field[aCell] < best)
+                            best = field[aCell];
                     }
                     const int rx0 = std::max(0, checkSq.x + dxMin);
                     const int rx1 = std::min(w - 1, checkSq.x + dxMax);
                     for (int ax = rx0; ax <= rx1; ++ax)
                     {
                         const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
-                        if (aCell < field.size() && field[aCell] <= maxAllowedState)
-                            return true;
+                        if (aCell < field.size() && field[aCell] < best)
+                            best = field[aCell];
                     }
                 }
             }
-            return false;
+            return best;
+        }
+
+        static bool ringReachableCached(
+            const std::vector<std::int32_t> & field,
+            int w,
+            int h,
+            TilePoint checkSq,
+            std::size_t defIdx,
+            int minR,
+            int maxR,
+            int cMove,
+            int cMaxMoves,
+            UnifiedTeamEvaluator::CoverEvalScratch * coverScratch)
+        {
+            const std::int64_t rawLimit = static_cast<std::int64_t>(cMaxMoves) * static_cast<std::int64_t>(std::max(1, cMove));
+            const std::int32_t maxAllowedState = rawLimit >= static_cast<std::int64_t>(UNIFIED_UNREACHABLE_COST)
+                ? (UNIFIED_UNREACHABLE_COST - 1)
+                : static_cast<std::int32_t>(rawLimit);
+            if (coverScratch != nullptr && coverScratch->sideGen != 0 &&
+                defIdx < coverScratch->sideDefCount && w > 0 && h > 0 &&
+                checkSq.x >= 0 && checkSq.x < w && checkSq.y >= 0 && checkSq.y < h)
+            {
+                const std::size_t sqCell = static_cast<std::size_t>(checkSq.y) * static_cast<std::size_t>(w) +
+                    static_cast<std::size_t>(checkSq.x);
+                if (sqCell < coverScratch->sideCellCount)
+                {
+                    const std::size_t slot = defIdx * coverScratch->sideCellCount + sqCell;
+                    if (coverScratch->ringMinGen[slot] != coverScratch->sideGen)
+                    {
+                        coverScratch->ringMinState[slot] = ringMinTurnStateInField(field, w, h, checkSq, minR, maxR);
+                        coverScratch->ringMinGen[slot] = coverScratch->sideGen;
+                    }
+                    return coverScratch->ringMinState[slot] <= maxAllowedState;
+                }
+            }
+            return ringMinTurnStateInField(field, w, h, checkSq, minR, maxR) <= maxAllowedState;
         }
 
         static MilliFunds coverRetaliationNetAtSquare(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & c,
             double cHp,
-            int cMove,
-            int cMaxMoves,
-            int cMaxReach,
-            int cEffGrid,
-            const std::vector<std::int32_t> * cTurnField,
+            const UnifiedTeamEvaluator::CoverEvalScratch::EligibleCoverDefender & ec,
             const FwdUnitEntry & att,
             double attPostHp,
             TilePoint checkSq,
             MilliFunds minRequiredNet,
-            const CoverBlockerOcc & blockerOcc)
+            const CoverBlockerOcc & blockerOcc,
+            UnifiedTeamEvaluator::CoverEvalScratch * coverScratch)
         {
             if (cHp <= 0.0 || attPostHp <= 0.0)
                 return 0;
+            const int cMove = ec.move;
+            const int cMaxMoves = ec.maxMoves;
+            const int cMaxReach = ec.maxReach;
+            const int cEffGrid = ec.effGrid;
+            const auto * cTurnField = ec.turnField;
             const int md = manhattanDistance(c.pos, checkSq);
             const bool stationaryInRange = (md >= c.minR && md <= c.maxR) && (c.canMoveAndFire || !c.mustVacateProp);
             bool reaches = false;
@@ -1912,8 +1984,9 @@ namespace Coordinator
                         cMove == self.m_static->unitThreat1TMove[static_cast<std::size_t>(c.ki)];
                     if (cTurnField != nullptr && !useThreatBitset)
                     {
-                        reaches = ringReachableInTurnField(
-                            *cTurnField, self.m_local.width, self.m_local.height, checkSq, c.minR, c.maxR, cMove, 1);
+                        reaches = ringReachableCached(
+                            *cTurnField, self.m_local.width, self.m_local.height, checkSq,
+                            ec.idx, c.minR, c.maxR, cMove, 1, coverScratch);
                     }
                     else
                     {
@@ -1922,8 +1995,9 @@ namespace Coordinator
                 }
                 else if (cTurnField != nullptr)
                 {
-                    reaches = ringReachableInTurnField(
-                        *cTurnField, self.m_local.width, self.m_local.height, checkSq, c.minR, c.maxR, cMove, cMaxMoves);
+                    reaches = ringReachableCached(
+                        *cTurnField, self.m_local.width, self.m_local.height, checkSq,
+                        ec.idx, c.minR, c.maxR, cMove, cMaxMoves, coverScratch);
                 }
                 else
                 {
@@ -1933,10 +2007,9 @@ namespace Coordinator
             }
             if (!reaches)
                 return 0;
-            int cDist = c.minR > 1 ? c.maxR : c.minR;
-            if (stationaryInRange)
-                cDist = std::clamp(md, c.minR, c.maxR);
-            const double wBase = self.maxWeaponBaseDamage(c.ki, att.ki, cDist);
+            const bool usePrecompDist = !stationaryInRange || c.minR == c.maxR;
+            const int cDist = usePrecompDist ? ec.moveDist : std::clamp(md, c.minR, c.maxR);
+            const double wBase = usePrecompDist ? ec.moveBaseDmg : self.maxWeaponBaseDamage(c.ki, att.ki, cDist);
             if (wBase <= 0.0)
                 return 0;
             const TerrainDefenseRule checkDef = fastDefenseAt(self, att.ki, checkSq);
@@ -1961,16 +2034,48 @@ namespace Coordinator
                 }
             }
             MilliFunds wCtrLoss = 0;
-            if (sAfterW > 0.0 && self.unitCanCounterAtDistance(att.ki, cDist))
+            const bool attCanCtr = usePrecompDist ? ec.moveAttCanCtr : self.unitCanCounterAtDistance(att.ki, cDist);
+            if (sAfterW > 0.0 && attCanCtr)
             {
-                const double sCtrW = self.maxWeaponBaseDamage(att.ki, c.ki, cDist);
+                const double sCtrW = usePrecompDist ? ec.moveAttCtrBase : self.maxWeaponBaseDamage(att.ki, c.ki, cDist);
                 if (sCtrW > 0.0)
                 {
                     TerrainDefenseRule cDef{};
                     if (stationaryInRange)
+                    {
                         cDef = fastDefenseAt(self, c.ki, c.pos);
+                    }
                     else if (cMove > 0 && cDist == 1)
-                        cDef = meleeFiringDefenseWithField(self, c.ki, c.pos, checkSq, cMove, cEffGrid, cTurnField);
+                    {
+                        const int w = self.m_local.width;
+                        const int h = self.m_local.height;
+                        if (coverScratch != nullptr && coverScratch->sideGen != 0 &&
+                            ec.idx < coverScratch->sideDefCount && w > 0 && h > 0 &&
+                            checkSq.x >= 0 && checkSq.x < w && checkSq.y >= 0 && checkSq.y < h)
+                        {
+                            const std::size_t sqCell = static_cast<std::size_t>(checkSq.y) * static_cast<std::size_t>(w) +
+                                static_cast<std::size_t>(checkSq.x);
+                            if (sqCell < coverScratch->sideCellCount)
+                            {
+                                const std::size_t slot = ec.idx * coverScratch->sideCellCount + sqCell;
+                                if (coverScratch->meleeDefGen[slot] != coverScratch->sideGen)
+                                {
+                                    coverScratch->meleeDefVal[slot] = meleeFiringDefenseWithField(
+                                        self, c.ki, c.pos, checkSq, cMove, cEffGrid, cTurnField);
+                                    coverScratch->meleeDefGen[slot] = coverScratch->sideGen;
+                                }
+                                cDef = coverScratch->meleeDefVal[slot];
+                            }
+                            else
+                            {
+                                cDef = meleeFiringDefenseWithField(self, c.ki, c.pos, checkSq, cMove, cEffGrid, cTurnField);
+                            }
+                        }
+                        else
+                        {
+                            cDef = meleeFiringDefenseWithField(self, c.ki, c.pos, checkSq, cMove, cEffGrid, cTurnField);
+                        }
+                    }
                     const double rawWC = sameActionCounterDamage(cDef, sCtrW, attPostHp, rawW, ceilHpSteps(cHp));
                     const double cAfterW = engineHpAfterReply(cHp, engineShotDamage(rawWC));
                     wCtrLoss = combatCapitalLoss(c.cost, cHp, cAfterW) + lethalCargoLoss(c, cAfterW);
@@ -2007,11 +2112,16 @@ namespace Coordinator
                 const int cEffGrid = self.effectiveGridId(c.grid);
                 const int cMinStep = cEffGrid >= 0 ? self.gridMinStepCost(cEffGrid) : 0;
                 const std::vector<std::int32_t> * cTurnField =
-                    (cRawMove > 0 && cEffGrid >= 0 && self.gridMaxFiniteCost(cEffGrid) > 1)
+                    (cRawMove > 0 && cEffGrid >= 0)
                         ? self.forwardTurnSteppedField(cEffGrid, c.pos, cRawMove)
                         : nullptr;
+                const int moveDist = c.minR > 1 ? c.maxR : c.minR;
+                const double moveBaseDmg = (moveDist == c.minR) ? cBase : self.maxWeaponBaseDamage(c.ki, att.ki, moveDist);
+                const bool moveAttCanCtr = self.unitCanCounterAtDistance(att.ki, moveDist);
+                const double moveAttCtrBase = moveAttCanCtr ? self.maxWeaponBaseDamage(att.ki, c.ki, moveDist) : 0.0;
                 list.push_back(UnifiedTeamEvaluator::CoverEvalScratch::ShooterCoverBase{
-                    ci, cRawMove, cEffGrid, cMinStep, cBase, cTurnField});
+                    ci, cRawMove, cEffGrid, cMinStep, cBase, cTurnField,
+                    moveDist, moveBaseDmg, moveAttCanCtr, moveAttCtrBase});
             }
         }
 
@@ -2084,7 +2194,8 @@ namespace Coordinator
                 const std::vector<std::int32_t> * cTurnField = cMove > 0 ? base.turnField : nullptr;
                 out.push_back(EligibleCoverDefender{
                     ci, cMove, cMaxMoves, base.effGrid, cMaxReach, base.baseDmg,
-                    maxGrossPost, maxGrossFull, cTurnField});
+                    maxGrossPost, maxGrossFull, cTurnField,
+                    base.moveDist, base.moveBaseDmg, base.moveAttCanCtr, base.moveAttCtrBase});
             }
         }
 
@@ -2101,6 +2212,7 @@ namespace Coordinator
             const CoverBlockerOcc & blockerOcc,
             std::vector<std::pair<MilliFunds, std::size_t>> & threatsScratch,
             std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut,
+            UnifiedTeamEvaluator::CoverEvalScratch * coverScratch = nullptr,
             bool hasMinDefBound = false,
             bool useFullGross = false,
             MilliFunds totalMaxGross = 0)
@@ -2123,8 +2235,7 @@ namespace Coordinator
                     if (c.pos != fireSq)
                     {
                         const MilliFunds cNet = coverRetaliationNetAtSquare(
-                            self, c, c.hp, ec.move, ec.maxMoves, ec.maxReach, ec.effGrid, ec.turnField,
-                            att, attPostHp, fireSq, 1, blockerOcc);
+                            self, c, c.hp, ec, att, attPostHp, fireSq, 1, blockerOcc, coverScratch);
                         if (cNet > 0)
                         {
                             checkedAdd(rawSum, cNet);
@@ -2155,8 +2266,7 @@ namespace Coordinator
                 if (c.pos == fireSq)
                     continue;
                 const MilliFunds cNet = coverRetaliationNetAtSquare(
-                    self, c, c.hp, ec.move, ec.maxMoves, ec.maxReach, ec.effGrid, ec.turnField,
-                    att, attPostHp, fireSq, 1, blockerOcc);
+                    self, c, c.hp, ec, att, attPostHp, fireSq, 1, blockerOcc, coverScratch);
                 if (cNet > 0)
                 {
                     threatsScratch.emplace_back(cNet, ei);
@@ -2247,6 +2357,7 @@ namespace Coordinator
             MilliFunds bestPenalty = 0;
             std::int32_t bestEffFt = effFtInOut;
             TilePoint bestQ = INVALID_TILE;
+            TilePoint bestFireSq = INVALID_TILE;
             double bestQAttPostHp = attPostHp;
             for (const TilePoint q : escTiles)
             {
@@ -2264,8 +2375,10 @@ namespace Coordinator
                 if (canMemoSq && !qSurvives && sqGenFull == 0)
                     sqGenFull = nextCoverSqFullGen(*self.m_fast, self.m_cellCount);
                 bool anyOpenFireSq = false;
+                bool qHasBestSq = false;
                 MilliFunds qMinPenalty = arcNetLoss;
                 std::int32_t qWorstEffFt = effFtInOut;
+                TilePoint qBestFireSq = INVALID_TILE;
                 for (const EntryDirection dir : ENTRY_DIRECTIONS)
                 {
                     const StepVector sv = entryStep(dir);
@@ -2336,10 +2449,11 @@ namespace Coordinator
                         }
                         pen = evaluateCoverPenaltyAtSquare(
                             self, shooters, attIdx, defenders, eligibleCovers,
-                            qAttPostHp, arcNetLoss, fireSq, bestPenalty,
-                            attBlockerOcc, threatsScratch, nullptr,
+                            qAttPostHp, qMinPenalty, fireSq, bestPenalty,
+                            attBlockerOcc, threatsScratch, nullptr, &coverScratch,
                             hasMinDefBound, !qSurvives, qSurvives ? sumMaxGrossPost : sumMaxGrossFull);
-                        if (canMemoSq && sqEffFt == effFtInOut)
+                        // Cache only exact or arcNetLoss-capped values so early-aborted qMinPenalty caps never poison coverSqVal.
+                        if (canMemoSq && sqEffFt == effFtInOut && (pen < qMinPenalty || qMinPenalty == arcNetLoss))
                         {
                             const MilliFunds cachedPen = pen > bestPenalty ? pen : bestPenalty;
                             if (qSurvives)
@@ -2359,10 +2473,12 @@ namespace Coordinator
                         qMinPenalty = pen;
                         break;
                     }
-                    if (pen < qMinPenalty)
+                    if (!qHasBestSq || pen < qMinPenalty)
                     {
+                        qHasBestSq = true;
                         qMinPenalty = pen;
                         qWorstEffFt = sqEffFt;
+                        qBestFireSq = fireSq;
                     }
                     else if (pen == qMinPenalty && sqEffFt > qWorstEffFt)
                     {
@@ -2374,6 +2490,7 @@ namespace Coordinator
                     bestPenalty = qMinPenalty;
                     bestEffFt = qWorstEffFt;
                     bestQ = q;
+                    bestFireSq = qBestFireSq;
                     bestQAttPostHp = qAttPostHp;
                     if (bestPenalty >= arcNetLoss)
                         break;
@@ -2381,46 +2498,15 @@ namespace Coordinator
             }
             if (bestPenalty > 0 && bestQ != INVALID_TILE)
             {
-                if (claimedCoversOut != nullptr)
+                if (claimedCoversOut != nullptr && bestFireSq != INVALID_TILE)
                 {
-                    // Record cover contributors strictly from the winning minimum-penalty firing square around bestQ.
+                    // Record cover contributors once from the already-identified winning minimum-penalty firing square.
                     auto & sqContributors = coverScratch.sqContributors;
-                    auto & bestSqContribs = coverScratch.bestSqContributors;
-                    bestSqContribs.clear();
-                    bool foundBestSq = false;
-                    MilliFunds minSqPen = 0;
-                    std::int32_t minSqFt = effFtInOut;
-                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                    {
-                        const StepVector sv = entryStep(dir);
-                        const TilePoint fireSq{bestQ.x + sv.dx, bestQ.y + sv.dy};
-                        if (!attGrid->onGrid(fireSq.x, fireSq.y) || !UnifiedTeamEvaluator::tileEnterable(*attGrid, fireSq))
-                            continue;
-                        if (defOccGen != 0 && fireSq != tgt.pos && mapWidth > 0)
-                        {
-                            const std::size_t sqCell =
-                                static_cast<std::size_t>(fireSq.y) * static_cast<std::size_t>(mapWidth) +
-                                static_cast<std::size_t>(fireSq.x);
-                            if (sqCell < defOccGrid.size() && defOccGrid[sqCell] == defOccGen)
-                                continue;
-                        }
-                        std::int32_t sqEffFt = effFtInOut;
-                        const MilliFunds pen = evaluateCoverPenaltyAtSquare(
-                            self, shooters, attIdx, defenders, eligibleCovers,
-                            bestQAttPostHp, arcNetLoss, fireSq, 0,
-                            attBlockerOcc, threatsScratch, &sqContributors);
-                        if (pen == bestPenalty)
-                            bestEffFt = std::max(bestEffFt, sqEffFt);
-                        if (!foundBestSq || pen < minSqPen || (pen == minSqPen && sqEffFt < minSqFt))
-                        {
-                            foundBestSq = true;
-                            minSqPen = pen;
-                            minSqFt = sqEffFt;
-                            bestSqContribs.swap(sqContributors);
-                        }
-                    }
-                    if (foundBestSq)
-                        *claimedCoversOut = bestSqContribs;
+                    evaluateCoverPenaltyAtSquare(
+                        self, shooters, attIdx, defenders, eligibleCovers,
+                        bestQAttPostHp, arcNetLoss, bestFireSq, 0,
+                        attBlockerOcc, threatsScratch, &sqContributors, &coverScratch);
+                    *claimedCoversOut = sqContributors;
                 }
                 if (bestPenalty < arcNetLoss)
                     effFtInOut = std::max(effFtInOut, bestEffFt);
@@ -2546,7 +2632,8 @@ namespace Coordinator
             {
                 return evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, arcNet, s.pos, 0, attBlockerOcc, wingmanThreats, contributorsOut);
+                    sAfterSame, arcNet, s.pos, 0, attBlockerOcc, wingmanThreats, contributorsOut,
+                    &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
             }
             const int sEffGrid = self.effectiveGridId(s.grid);
             const int mapWidth = self.m_local.width;
@@ -2622,7 +2709,8 @@ namespace Coordinator
                 {
                     return evaluateCoverPenaltyAtSquare(
                         self, shooters, si, defenders, eligibleCovers,
-                        sAfterSame, arcNet, d.pos, 0, attBlockerOcc, wingmanThreats, contributorsOut);
+                        sAfterSame, arcNet, d.pos, 0, attBlockerOcc, wingmanThreats, contributorsOut,
+                        &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
                 }
                 for (std::size_t k = 0; k < sqCount; ++k)
                 {
@@ -2639,34 +2727,30 @@ namespace Coordinator
                         return 0;
                 }
                 MilliFunds bestPen = arcNet;
-                std::int32_t bestFt = effFt;
                 bool anySq = false;
-                auto * sqContribsPtr = contributorsOut != nullptr ? &coverScratch.sqContributors : nullptr;
-                auto & bestSqContribs = coverScratch.bestSqContributors;
-                bestSqContribs.clear();
+                TilePoint bestSq = INVALID_TILE;
                 for (std::size_t k = 0; k < sqCount; ++k)
                 {
-                    std::int32_t sqFt = effFt;
+                    const MilliFunds cap = anySq ? bestPen : arcNet;
                     const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                         self, shooters, si, defenders, eligibleCovers,
-                        sAfterSame, arcNet, sqList[k], 0, attBlockerOcc, wingmanThreats, sqContribsPtr);
-                    if (!anySq || pen < bestPen || (pen == bestPen && sqFt < bestFt))
+                        sAfterSame, cap, sqList[k], 0, attBlockerOcc, wingmanThreats, nullptr,
+                        &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
+                    if (!anySq || pen < bestPen)
                     {
                         anySq = true;
                         bestPen = pen;
-                        bestFt = sqFt;
-                        if (sqContribsPtr != nullptr)
-                            bestSqContribs.swap(*sqContribsPtr);
+                        bestSq = sqList[k];
                     }
                     if (bestPen == 0)
-                    {
-                        effFt = bestFt;
                         return 0;
-                    }
                 }
-                if (contributorsOut != nullptr && anySq)
-                    *contributorsOut = bestSqContribs;
-                effFt = bestFt;
+                if (contributorsOut != nullptr && anySq && bestPen > 0)
+                {
+                    evaluateCoverPenaltyAtSquare(
+                        self, shooters, si, defenders, eligibleCovers,
+                        sAfterSame, arcNet, bestSq, 0, attBlockerOcc, wingmanThreats, contributorsOut, &coverScratch);
+                }
                 return bestPen;
             }
             // Moving indirects must occupy an enterable reachable tile in [s.minR, s.maxR] around d.pos.
@@ -2691,36 +2775,32 @@ namespace Coordinator
                     return 0;
             }
             MilliFunds bestPen = arcNet;
-            std::int32_t bestFt = effFt;
             bool anyValidSq = false;
-            auto * sqContribsPtr = contributorsOut != nullptr ? &coverScratch.sqContributors : nullptr;
-            auto & bestSqContribs = coverScratch.bestSqContributors;
-            bestSqContribs.clear();
+            TilePoint bestSq = INVALID_TILE;
             for (const TilePoint sq : ringSquares)
             {
-                std::int32_t sqFt = effFt;
+                const MilliFunds cap = anyValidSq ? bestPen : arcNet;
                 const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, arcNet, sq, 0, attBlockerOcc, wingmanThreats, sqContribsPtr);
-                if (!anyValidSq || pen < bestPen || (pen == bestPen && sqFt < bestFt))
+                    sAfterSame, cap, sq, 0, attBlockerOcc, wingmanThreats, nullptr,
+                    &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
+                if (!anyValidSq || pen < bestPen)
                 {
                     anyValidSq = true;
                     bestPen = pen;
-                    bestFt = sqFt;
-                    if (sqContribsPtr != nullptr)
-                        bestSqContribs.swap(*sqContribsPtr);
+                    bestSq = sq;
                 }
                 if (bestPen == 0)
-                {
-                    effFt = bestFt;
                     return 0;
-                }
             }
             if (!anyValidSq)
                 return 0;
-            if (contributorsOut != nullptr)
-                *contributorsOut = bestSqContribs;
-            effFt = bestFt;
+            if (contributorsOut != nullptr && bestPen > 0)
+            {
+                evaluateCoverPenaltyAtSquare(
+                    self, shooters, si, defenders, eligibleCovers,
+                    sAfterSame, arcNet, bestSq, 0, attBlockerOcc, wingmanThreats, contributorsOut, &coverScratch);
+            }
             return bestPen;
         }
 
@@ -3805,7 +3885,8 @@ namespace Coordinator
             UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
             std::vector<MilliFunds> & scaledPOut,
             std::vector<std::int32_t> & effTurnsOut,
-            std::vector<std::uint8_t> & activeLocalOut)
+            std::vector<std::uint8_t> & activeLocalOut,
+            MilliFunds minBeatNet = 0)
         {
             const std::size_t m = compShooters.size();
             scaledPOut.assign(m, 0);
@@ -3850,8 +3931,20 @@ namespace Coordinator
                         slotThreats.push_back({cc.coverIdx, effT, w, shooters[si].ki, li});
                 }
             }
-            if (sumP <= 0)
+            if (sumP <= minBeatNet)
                 return 0;
+            if (m == 1)
+            {
+                // Single shooter has distinct coverIdx contributors in one parallel layer, so max-flow is closed-form.
+                MilliFunds sumW = 0;
+                for (const auto & st : slotThreats)
+                    checkedAdd(sumW, st.weight);
+                const MilliFunds minCut = std::min(scaledPOut[0], std::min(scaledCap[0], sumW));
+                const MilliFunds compNet = sumP > minCut ? (sumP - minCut) : 0;
+                if (compNet > 0)
+                    activeLocalOut[0] = 1;
+                return compNet;
+            }
 
             std::stable_sort(slotThreats.begin(), slotThreats.end(), [](const CoverSlotThreat & a, const CoverSlotThreat & b) {
                 return std::tuple{a.coverIdx, a.turn, a.weight, a.shooterKi, a.localIdx} <
@@ -4105,9 +4198,30 @@ namespace Coordinator
                             const std::int32_t candSyncT = uniqueTurns[ti];
                             if (candSyncT >= horizon)
                                 break;
+                            MilliFunds sumPCand = 0;
+                            for (const std::size_t si : compShooters)
+                            {
+                                const auto & pa = pendingArcs[arcByShooter[si]];
+                                const std::int32_t natFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                                const std::int32_t effT = (candSyncT > natFt) ? candSyncT : natFt;
+                                if (effT >= horizon)
+                                    continue;
+                                MilliFunds pVal = shooterTotalP[si];
+                                if (effT > natFt)
+                                {
+                                    pVal = static_cast<MilliFunds>(
+                                        (static_cast<__int128>(pVal) * static_cast<__int128>(horizon - effT)) /
+                                        static_cast<__int128>(horizon - natFt));
+                                }
+                                if (pVal > 0)
+                                    checkedAdd(sumPCand, pVal);
+                            }
+                            // Scaled total profit is monotonically non-increasing in candSyncT.
+                            if (sumPCand <= bestNet)
+                                break;
                             const MilliFunds candNet = solveCoverComponentMinCut(
                                 horizon, shooters, pendingArcs, coverScratch, compShooters, arcByShooter,
-                                shooterTotalP, candSyncT, fwdScratch, compScaledP, compTurns, compActive);
+                                shooterTotalP, candSyncT, fwdScratch, compScaledP, compTurns, compActive, bestNet);
                             if (candNet > bestNet)
                             {
                                 bestNet = candNet;
@@ -4498,7 +4612,7 @@ namespace Coordinator
             }
         }
 
-        static void evaluatePass2Strategy(
+        static bool evaluatePass2Strategy(
             const UnifiedTeamEvaluator & self,
             UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
             int horizon,
@@ -4517,7 +4631,9 @@ namespace Coordinator
             Pass2WaveOutcome & out,
             std::vector<std::uint8_t> * droppedOut = nullptr,
             std::vector<std::uint8_t> * penalizedOut = nullptr,
-            std::vector<int> * stratTargetOut = nullptr)
+            std::vector<int> * stratTargetOut = nullptr,
+            std::vector<int> * restrictOut = nullptr,
+            const std::vector<int> * skipIfSameRestrict = nullptr)
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
@@ -4550,7 +4666,9 @@ namespace Coordinator
                     penalizedOut->assign(sCount, 0);
                 if (stratTargetOut != nullptr)
                     stratTargetOut->assign(sCount, NO_UNIT);
-                return;
+                if (restrictOut != nullptr)
+                    restrictOut->assign(sCount, NO_UNIT);
+                return true;
             }
             std::size_t totalLeft = sCount;
             extraOwner.clear();
@@ -4574,6 +4692,10 @@ namespace Coordinator
                         anyAssigned = true;
                     }
                 }
+                if (restrictOut != nullptr)
+                    *restrictOut = restrictTarget;
+                if (skipIfSameRestrict != nullptr && *skipIfSameRestrict == restrictTarget)
+                    return false;
                 if (anyAssigned)
                 {
                     populatePass2Candidates(
@@ -4591,6 +4713,7 @@ namespace Coordinator
             materializeWaveOutcome(
                 horizon, shooters, defenders, pendingArcs, coverScratch, candidates, extraOwner,
                 scratch, soloBestTurn, soloT1Dmg, fwdScratch, out, droppedOut, penalizedOut, stratTargetOut);
+            return true;
         }
 
         static MilliFunds buildSideFlow(
@@ -4653,7 +4776,7 @@ namespace Coordinator
             }
             UnifiedTeamEvaluator::CoverEvalScratch localCoverScratch;
             auto & coverScratch = getCoverScratch(self, localCoverScratch);
-            coverScratch.resetForSide(sCount, dCount);
+            coverScratch.resetForSide(sCount, dCount, self.m_cellCount);
             auto & arcContribs = fwdScratch.arcContribs;
             auto & pendingArcs = fwdScratch.pendingArcs;
             pendingArcs.clear();
@@ -4856,9 +4979,11 @@ namespace Coordinator
             auto & penalizedMask = fwdScratch.coverPenalizedMask;
             auto & strat2Target = fwdScratch.coverStrat2Target;
 
+            std::vector<int> wave1RestrictTarget;
             evaluatePass2Strategy(
                 self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
-                scratch, fwdScratch, Pass2ArcCoverMode::SoloCovered, {}, soloBestTurn, soloT1Dmg, wave1);
+                scratch, fwdScratch, Pass2ArcCoverMode::SoloCovered, {}, soloBestTurn, soloT1Dmg, wave1,
+                nullptr, nullptr, nullptr, &wave1RestrictTarget);
             evaluatePass2Strategy(
                 self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
                 scratch, fwdScratch, Pass2ArcCoverMode::Uncovered, {}, soloBestTurn, soloT1Dmg, wave2,
@@ -4908,6 +5033,7 @@ namespace Coordinator
             bool hasWave3 = false;
             if (runStrat3)
             {
+                std::size_t forcedCount = 0;
                 for (std::size_t ai = 0; ai < pendingArcs.size(); ++ai)
                 {
                     const auto & pa = pendingArcs[ai];
@@ -4915,12 +5041,17 @@ namespace Coordinator
                         (penalizedMask[pa.si] != 0 && static_cast<int>(pa.di) == strat2Target[pa.si]))
                     {
                         forceSoloArc[ai] = 1;
+                        ++forcedCount;
                     }
                 }
-                evaluatePass2Strategy(
-                    self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
-                    scratch, fwdScratch, Pass2ArcCoverMode::SelectiveSolo, forceSoloArc, soloBestTurn, soloT1Dmg, wave3);
-                hasWave3 = true;
+                // All-0 matches wave2 (Uncovered) and all-1 matches wave1 (SoloCovered), so skip duplicate wave3.
+                if (forcedCount > 0 && forcedCount < pendingArcs.size())
+                {
+                    hasWave3 = evaluatePass2Strategy(
+                        self, memo, horizon, shooters, defenders, defOccGen, defOccGrid, pendingArcs, coverScratch,
+                        scratch, fwdScratch, Pass2ArcCoverMode::SelectiveSolo, forceSoloArc, soloBestTurn, soloT1Dmg, wave3,
+                        nullptr, nullptr, nullptr, nullptr, &wave1RestrictTarget);
+                }
             }
 
             const Pass2WaveOutcome * winner = &wave1;
@@ -5344,7 +5475,7 @@ namespace Coordinator
             auto & f1Reachers = fwdScratch.fleeF1Reachers;
             UnifiedTeamEvaluator::CoverEvalScratch localCoverScratch;
             auto & coverScratch = getCoverScratch(self, localCoverScratch);
-            coverScratch.resetForSide(ours.size(), opps.size());
+            coverScratch.resetForSide(ours.size(), opps.size(), self.m_cellCount);
             for (std::size_t di = 0; di < opps.size(); ++di)
             {
                 auto & le = opps[di];
@@ -5462,7 +5593,7 @@ namespace Coordinator
                                     occOppGenGrid[newIdx] = occOppGen;
                                     occOppKiGrid[newIdx] = le.ki;
                                 }
-                                coverScratch.resetForSide(ours.size(), opps.size());
+                                coverScratch.resetForSide(ours.size(), opps.size(), self.m_cellCount);
                             }
                             continue;
                         }
@@ -5529,7 +5660,7 @@ namespace Coordinator
                         }
                         bestFleeing = (bestQ != le.pos) && (std::get<0>(bestSc) != 0);
                         // Clear temporary q coverBase entries unconditionally so cold==warm holds even when bestQ == le.pos.
-                        coverScratch.resetForSide(ours.size(), opps.size());
+                        coverScratch.resetForSide(ours.size(), opps.size(), self.m_cellCount);
                     }
                 }
                 if (canMemoFlee && localFwd != nullptr)
@@ -5559,7 +5690,7 @@ namespace Coordinator
                         occOppGenGrid[newIdx] = occOppGen;
                         occOppKiGrid[newIdx] = le.ki;
                     }
-                    coverScratch.resetForSide(ours.size(), opps.size());
+                    coverScratch.resetForSide(ours.size(), opps.size(), self.m_cellCount);
                 }
             }
         }
@@ -6464,7 +6595,7 @@ namespace Coordinator
                 return;
             }
 
-            coverScratch.resetForSide(sCount, dCount);
+            coverScratch.resetForSide(sCount, dCount, self.m_cellCount);
             auto & laterDirectProfits = fwdScratch.f1LaterDirectProfits;
             laterDirectProfits.clear();
             auto & targetHasF1Attacker = fwdScratch.f1TargetHasAttacker;
