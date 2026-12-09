@@ -2229,6 +2229,13 @@ namespace Coordinator
             MilliFunds totalMaxGross = 0)
         {
             const auto & att = shooters[si];
+            const MilliFunds maxPen = std::min(arcNet, unitLiveTotalCap(att, attPostHp));
+            if (maxPen <= 0)
+            {
+                if (contributorsOut != nullptr)
+                    contributorsOut->clear();
+                return 0;
+            }
             if (contributorsOut == nullptr)
             {
                 MilliFunds rawSum = 0;
@@ -2250,9 +2257,9 @@ namespace Coordinator
                         if (cNet > 0)
                         {
                             checkedAdd(rawSum, cNet);
-                            // Early-out only when rawSum also clears skipIfRawLeq so skipIfRawLeq >= arcNet still returns 0.
-                            if (rawSum >= arcNet && rawSum > skipIfRawLeq)
-                                return arcNet;
+                            // Early-out only when rawSum also clears skipIfRawLeq so skipIfRawLeq >= maxPen still returns 0.
+                            if (rawSum >= maxPen && rawSum > skipIfRawLeq)
+                                return maxPen;
                         }
                     }
                     if (useRemBound)
@@ -2265,7 +2272,7 @@ namespace Coordinator
                 }
                 if (rawSum <= skipIfRawLeq)
                     return 0;
-                return std::min(arcNet, rawSum);
+                return std::min(maxPen, rawSum);
             }
             contributorsOut->clear();
             threatsScratch.clear();
@@ -2297,7 +2304,7 @@ namespace Coordinator
                 contributorsOut->push_back({ec.idx, rawNet});
                 checkedAdd(uncoveredNet, rawNet);
             }
-            return std::min(arcNet, uncoveredNet);
+            return std::min(maxPen, uncoveredNet);
         }
 
         static MilliFunds computePullbackCoverPenalty(
@@ -2370,24 +2377,28 @@ namespace Coordinator
             TilePoint bestQ = INVALID_TILE;
             TilePoint bestFireSq = INVALID_TILE;
             double bestQAttPostHp = attPostHp;
+            const MilliFunds maxFullPen = std::min(arcNetLoss, unitLiveTotalCap(att, att.hp));
             for (const TilePoint q : escTiles)
             {
                 const TerrainDefenseRule qDef = fastDefenseAt(self, tgt.ki, q);
                 const double qHit = engineShotDamage(terrainReducedDamage(qDef, qBase, att.hp, tgtSteps));
                 const bool qSurvives = (qHit <= 0.0 || engineHpAfterReply(tgt.hp, qHit) > 0.0);
+                // If att 1-shots tgt on q, att suffers zero same-action counter before cover retaliates.
+                const double qAttPostHp = qSurvives ? attPostHp : att.hp;
+                const MilliFunds qMaxPen = std::min(arcNetLoss, unitLiveTotalCap(att, qAttPostHp));
+                if (qMaxPen <= bestPenalty)
+                    continue;
                 if (hasMinDefBound)
                 {
                     const MilliFunds qGrossCap = qSurvives ? sumMaxGrossPost : sumMaxGrossFull;
                     if (qGrossCap <= bestPenalty)
                         continue;
                 }
-                // If att 1-shots tgt on q, att suffers zero same-action counter before cover retaliates.
-                const double qAttPostHp = qSurvives ? attPostHp : att.hp;
                 if (canMemoSq && !qSurvives && sqGenFull == 0)
                     sqGenFull = nextCoverSqFullGen(*self.m_fast, self.m_cellCount);
                 bool anyOpenFireSq = false;
                 bool qHasBestSq = false;
-                MilliFunds qMinPenalty = arcNetLoss;
+                MilliFunds qMinPenalty = qMaxPen;
                 std::int32_t qWorstEffFt = effFtInOut;
                 TilePoint qBestFireSq = INVALID_TILE;
                 for (const EntryDirection dir : ENTRY_DIRECTIONS)
@@ -2463,8 +2474,8 @@ namespace Coordinator
                             qAttPostHp, qMinPenalty, fireSq, bestPenalty,
                             attBlockerOcc, threatsScratch, nullptr, &coverScratch,
                             hasMinDefBound, !qSurvives, qSurvives ? sumMaxGrossPost : sumMaxGrossFull);
-                        // Cache only exact or arcNetLoss-capped values so early-aborted qMinPenalty caps never poison coverSqVal.
-                        if (canMemoSq && sqEffFt == effFtInOut && (pen < qMinPenalty || qMinPenalty == arcNetLoss))
+                        // Cache only exact or qMaxPen-capped values so early-aborted qMinPenalty caps never poison coverSqVal.
+                        if (canMemoSq && sqEffFt == effFtInOut && (pen < qMinPenalty || qMinPenalty == qMaxPen))
                         {
                             const MilliFunds cachedPen = pen > bestPenalty ? pen : bestPenalty;
                             if (qSurvives)
@@ -2503,7 +2514,7 @@ namespace Coordinator
                     bestQ = q;
                     bestFireSq = qBestFireSq;
                     bestQAttPostHp = qAttPostHp;
-                    if (bestPenalty >= arcNetLoss)
+                    if (bestPenalty >= maxFullPen)
                         break;
                 }
             }
@@ -2737,12 +2748,13 @@ namespace Coordinator
                     if (!anyInReach)
                         return 0;
                 }
-                MilliFunds bestPen = arcNet;
+                const MilliFunds maxWingPen = std::min(arcNet, unitLiveTotalCap(s, sAfterSame));
+                MilliFunds bestPen = maxWingPen;
                 bool anySq = false;
                 TilePoint bestSq = INVALID_TILE;
                 for (std::size_t k = 0; k < sqCount; ++k)
                 {
-                    const MilliFunds cap = anySq ? bestPen : arcNet;
+                    const MilliFunds cap = anySq ? bestPen : maxWingPen;
                     const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                         self, shooters, si, defenders, eligibleCovers,
                         sAfterSame, cap, sqList[k], 0, attBlockerOcc, wingmanThreats, nullptr,
@@ -2785,12 +2797,13 @@ namespace Coordinator
                 if (!anyInReach)
                     return 0;
             }
-            MilliFunds bestPen = arcNet;
+            const MilliFunds maxWingPen = std::min(arcNet, unitLiveTotalCap(s, sAfterSame));
+            MilliFunds bestPen = maxWingPen;
             bool anyValidSq = false;
             TilePoint bestSq = INVALID_TILE;
             for (const TilePoint sq : ringSquares)
             {
-                const MilliFunds cap = anyValidSq ? bestPen : arcNet;
+                const MilliFunds cap = anyValidSq ? bestPen : maxWingPen;
                 const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
                     sAfterSame, cap, sq, 0, attBlockerOcc, wingmanThreats, nullptr,
