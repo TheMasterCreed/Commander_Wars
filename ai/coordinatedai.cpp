@@ -56,7 +56,7 @@
 
 namespace
 {
-constexpr std::chrono::milliseconds COORDINATED_UI_PUMP_INTERVAL{8};
+constexpr std::chrono::milliseconds COORDINATED_UI_PUMP_INTERVAL{40};
 constexpr int COORDINATED_UI_PUMP_MAX_SLICE_MS = 5;
 constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
 constexpr qint32 CO_BONUS_PCT_DENOM = 100;
