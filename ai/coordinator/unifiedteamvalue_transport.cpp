@@ -4113,6 +4113,7 @@ namespace Coordinator
             std::vector<TilePoint> guardTiles;
             for (std::size_t u = 0; u < nUnits; ++u)
             {
+                pumpUiEventsIfDue();
                 if (!self.m_local.units[u].present || unitPossibleTiles[u].empty())
                     continue;
                 if (!defFactorySiteTiles.empty() &&
@@ -4715,6 +4716,7 @@ namespace Coordinator
                 std::vector<RawDrop> rawDrops;
                 for (int y = 0; y < m_local.height; ++y)
                 {
+                    pumpUiEventsIfDue();
                     for (int x = 0; x < m_local.width; ++x)
                     {
                         const TilePoint dTile{x, y};
@@ -4809,6 +4811,7 @@ namespace Coordinator
                 const bool pUnitCost = gridMaxFiniteCost(pGridId) <= 1;
                 for (const auto & rd : rawDrops)
                 {
+                    pumpUiEventsIfDue();
                     FerryDropOption opt;
                     opt.dropTile = rd.dropTile;
                     opt.unloadTile = rd.unloadTile;
@@ -4850,6 +4853,7 @@ namespace Coordinator
                 {
                     for (int y = 0; y < m_local.height; ++y)
                     {
+                        pumpUiEventsIfDue();
                         for (int x = 0; x < m_local.width; ++x)
                         {
                             const TilePoint eTile{x, y};

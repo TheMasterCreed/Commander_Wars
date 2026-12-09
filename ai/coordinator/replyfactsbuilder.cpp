@@ -7,6 +7,7 @@
 #include <QHash>
 
 #include "ai/coordinator/bundlebuilder.h"
+#include "ai/coordinator/coordinatorcommon.h"
 
 #include "game/building.h"
 #include "game/co.h"
@@ -462,6 +463,7 @@ namespace Coordinator
         const auto started = m_profileTimings ? Clock::now() : Clock::time_point{};
         auto facts = std::make_shared<ReplyFacts>();
         facts->tile = cachedTileFacts(destination);
+        Coordinator::pumpUiEventsIfDue();
         if (!m_hasCombatModifiers && m_hasRulesCache &&
             destination.x >= 0 && destination.y >= 0 && destination.x < m_width && destination.y < m_height)
         {
@@ -498,6 +500,7 @@ namespace Coordinator
         facts->shots.reserve(facts->tile->shooters.size());
         for (const ReplyShooterFacts & shooter : facts->tile->shooters)
         {
+            Coordinator::pumpUiEventsIfDue();
             ReplyShotBase shot;
             const KnownUnit & enemy = known(shooter.shooterIndex);
             Unit* pEnemy = shooter.live ? liveUnitFor(m_map, enemy) : nullptr;

@@ -12,6 +12,7 @@
 #include <QCoreApplication>
 #include <QDataStream>
 #include <QDebug>
+#include <QEventLoop>
 #include <QFile>
 #include <QIODevice>
 #include <QJsonArray>
@@ -56,6 +57,7 @@
 namespace
 {
 constexpr std::chrono::milliseconds COORDINATED_UI_PUMP_INTERVAL{8};
+constexpr int COORDINATED_UI_PUMP_MAX_SLICE_MS = 5;
 constexpr double PROFILE_NS_TO_MS = 1'000'000.0;
 constexpr qint32 CO_BONUS_PCT_DENOM = 100;
 std::atomic<QThread *> g_uiPumpMainThread{nullptr};
@@ -75,10 +77,9 @@ void pumpCoordinatedUiEvents()
         return;
     }
     lastPump = now;
-    Interpreter * pInterpreter = Interpreter::getInstance();
-    if (pInterpreter != nullptr && pInterpreter->thread() == uiThread)
+    if (QCoreApplication::instance() != nullptr)
     {
-        pInterpreter->threadProcessEvents();
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, COORDINATED_UI_PUMP_MAX_SLICE_MS);
     }
 }
 
@@ -4877,20 +4878,27 @@ CoordinatedAi::CoachPlanSnapshot CoordinatedAi::computeCoachSnapshot(
             const auto liveProperties = Coordinator::buildPropertyEconomics(*m_pMap, liveKnowledge);
             Coordinator::DamageOracle & liveOracle = sharedAverageOracle();
             const auto rememberedStealth = rememberedStealthEnemies();
-            std::int64_t snapProdWork =
-                (m_pMap != nullptr && pPlayer == m_pPlayer && m_turnWorkDay == m_pMap->getCurrentDay() &&
-                 m_turnWorkRemaining > 0)
-                    ? m_turnWorkRemaining
-                    : Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
-            const auto model = Coordinator::buildLiveUnifiedProductionModel(
-                *m_pMap, *pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
-                rememberedStealth, &snapProdWork, &m_enemyProdCache);
-            Coordinator::runOffMainThreadWithUiPump([&]() {
-                snap.productionPlan = model.planBuilds(
-                    snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapProdWork);
-            });
-            snap.productionValid = true;
-            snap.nextTurnIncome = model.nextTurnIncome();
+            const bool sameTurnBudget =
+                m_pMap != nullptr && pPlayer == m_pPlayer && m_turnWorkDay == m_pMap->getCurrentDay();
+            std::int64_t snapProdWork = sameTurnBudget
+                ? std::max<std::int64_t>(0, m_turnWorkRemaining)
+                : Coordinator::UNIFIED_FULL_SEARCH_WORK_BUDGET;
+            if (snapProdWork > 0)
+            {
+                const auto model = Coordinator::buildLiveUnifiedProductionModel(
+                    *m_pMap, *pPlayer, liveKnowledge, m_mobilityFields, liveOracle, liveProperties, m_propertyStock, false,
+                    rememberedStealth, &snapProdWork, &m_enemyProdCache);
+                Coordinator::runOffMainThreadWithUiPump([&]() {
+                    snap.productionPlan = model.planBuilds(
+                        snap.openProductionSites, Coordinator::toMilliFunds(snap.funds), {}, &snapProdWork);
+                });
+                if (sameTurnBudget)
+                {
+                    m_turnWorkRemaining = std::max<std::int64_t>(0, snapProdWork);
+                }
+                snap.productionValid = true;
+                snap.nextTurnIncome = model.nextTurnIncome();
+            }
         }
     }
     return snap;

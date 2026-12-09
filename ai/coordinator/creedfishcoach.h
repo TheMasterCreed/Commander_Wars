@@ -147,6 +147,9 @@ namespace Coordinator
         static QJsonArray buildFrontTakeoverSummaryJson(const OpenHorizonAnchor & anchor);
         void ensureOverlayRoot();
         void ensureHud();
+        void showThinkingHud(qint32 playerId);
+        CoordinatedAi::CoachPlanSnapshot runCoachSnapshotGuarded(
+            CoordinatedAi* pAdvisor, Player* pPlayer, bool includeProduction);
         void clearOverlay();
         void rebuildVisuals();
         void updateHudText();
@@ -158,6 +161,8 @@ namespace Coordinator
         GameMenue* m_pMenu{nullptr};
         GameMap* m_pMap{nullptr};
         bool m_stepExecuting{false};
+        bool m_replanning{false};
+        bool m_replanPending{false};
         std::shared_ptr<bool> m_aliveFlag{std::make_shared<bool>(true)};
         std::map<qint32, SeatCoachMode> m_seatModes;
         std::uint64_t m_offBannerGeneration{0};

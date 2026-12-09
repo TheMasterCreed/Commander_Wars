@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
@@ -224,14 +225,6 @@ namespace Coordinator
             return std::ranges::any_of(snap.orders, [](const CoordinatedAi::CoachOrder & o) {
                 return !o.isNoOpWait;
             });
-        }
-
-        CoordinatedAi::CoachPlanSnapshot computeCoachTurnSnapshot(
-            CoordinatedAi* pAdvisor, GameMenue* pMenu, Player* pPlayer)
-        {
-            if (pAdvisor == nullptr || pMenu == nullptr || pPlayer == nullptr)
-                return {};
-            return pAdvisor->computeCoachSnapshot(pMenu, pPlayer, true);
         }
 
         bool tryRebindPlannedOrderToUnit(
@@ -544,7 +537,7 @@ namespace Coordinator
         if (actionId == CoreAI::ACTION_BUILD_UNITS && m_currentPlan.valid && !m_currentPlan.productionValid &&
             m_currentPlan.day == pending.day && m_currentPlan.playerId == pending.playerId)
         {
-            const auto prodSnap = advisorFor(pending.playerId)->computeCoachSnapshot(m_pMenu, pCur, true);
+            const auto prodSnap = runCoachSnapshotGuarded(advisorFor(pending.playerId), pCur, true);
             m_currentPlan.productionValid = prodSnap.productionValid;
             m_currentPlan.openProductionSites = prodSnap.openProductionSites;
             m_currentPlan.productionPlan = prodSnap.productionPlan;
@@ -737,6 +730,11 @@ namespace Coordinator
 
     void CreedfishCoach::onPostAction()
     {
+        if (m_replanning)
+        {
+            m_replanPending = true;
+            return;
+        }
         if (!isAllowed())
         {
             clearOverlay();
@@ -1041,7 +1039,7 @@ namespace Coordinator
                 }
                 if (!keptJointPlan)
                 {
-                    m_currentPlan = computeCoachTurnSnapshot(pAdvisor, m_pMenu, pCur);
+                    m_currentPlan = runCoachSnapshotGuarded(pAdvisor, pCur, true);
                 }
                 if (!matched && resolvedPending->prePlan.valid)
                 {
@@ -1070,7 +1068,7 @@ namespace Coordinator
         }
         const BoardLedger curLedger = captureBoardLedger(pCur);
         CoordinatedAi* pAdvisor = advisorFor(pid);
-        m_currentPlan = computeCoachTurnSnapshot(pAdvisor, m_pMenu, pCur);
+        m_currentPlan = runCoachSnapshotGuarded(pAdvisor, pCur, true);
         recordTurnStartSnapshot(pCur, curLedger.day, curLedger, m_currentPlan);
         maybeEmitHindsightRecord(pCur, curLedger, m_currentPlan);
         advanceOpenHorizonAnchors(pCur, curLedger, m_currentPlan);
@@ -1103,7 +1101,7 @@ namespace Coordinator
 
     void CreedfishCoach::cycleOverlayMode()
     {
-        if (!isCurrentHumanTurn())
+        if (m_replanning || !isCurrentHumanTurn())
             return;
         Player* pCur = m_pMap->getCurrentPlayer();
         if (pCur == nullptr)
@@ -1154,7 +1152,7 @@ namespace Coordinator
             m_currentPlan.playerId != pid)
         {
             const BoardLedger curLedger = captureBoardLedger(pCur);
-            m_currentPlan = computeCoachTurnSnapshot(advisorFor(pid), m_pMenu, pCur);
+            m_currentPlan = runCoachSnapshotGuarded(advisorFor(pid), pCur, true);
             recordTurnStartSnapshot(pCur, curLedger.day, curLedger, m_currentPlan);
             maybeEmitHindsightRecord(pCur, curLedger, m_currentPlan);
             advanceOpenHorizonAnchors(pCur, curLedger, m_currentPlan);
@@ -1164,7 +1162,7 @@ namespace Coordinator
 
     bool CreedfishCoach::stepExecuteNext()
     {
-        if (!isCurrentHumanTurn() || m_pMenu->getActionRunning())
+        if (m_replanning || !isCurrentHumanTurn() || m_pMenu->getActionRunning())
             return false;
         Player* pCur = m_pMap->getCurrentPlayer();
         if (pCur == nullptr || seatModeFor(pCur->getPlayerID()) == SeatCoachMode::SeatOff)
@@ -1174,7 +1172,7 @@ namespace Coordinator
             m_currentPlan.day != m_pMap->getCurrentDay() ||
             m_currentPlan.playerId != pCur->getPlayerID())
         {
-            m_currentPlan = computeCoachTurnSnapshot(pAdvisor, m_pMenu, pCur);
+            m_currentPlan = runCoachSnapshotGuarded(pAdvisor, pCur, true);
         }
 
         spGameAction actionToRun;
@@ -1267,6 +1265,50 @@ namespace Coordinator
             m_pHudBox->addChild(m_pHudText);
             m_pMenu->addChild(m_pHudBox);
         }
+    }
+
+    void CreedfishCoach::showThinkingHud(qint32 playerId)
+    {
+        if (m_pMenu == nullptr || seatModeFor(playerId) == SeatCoachMode::SeatOff)
+            return;
+        Mainapp::getInstance()->pauseRendering();
+        ensureHud();
+        if (m_pHudBox.get() != nullptr && m_pHudText.get() != nullptr)
+        {
+            m_pHudBox->setSize(COACH_HUD_WIDTH, COACH_HUD_PILL_HEIGHT);
+            m_pHudText->setSize(COACH_HUD_WIDTH - 2.0f * COACH_HUD_PAD_X,
+                                COACH_HUD_PILL_HEIGHT - 2.0f * COACH_HUD_PAD_Y);
+            m_pHudText->setHtmlText(QStringLiteral("COACH: Thinking..."));
+            m_pHudBox->setVisible(true);
+        }
+        Mainapp::getInstance()->continueRendering();
+    }
+
+    CoordinatedAi::CoachPlanSnapshot CreedfishCoach::runCoachSnapshotGuarded(
+        CoordinatedAi* pAdvisor, Player* pPlayer, bool includeProduction)
+    {
+        if (pAdvisor == nullptr || m_pMenu == nullptr || pPlayer == nullptr)
+            return {};
+        if (m_replanning)
+        {
+            m_replanPending = true;
+            return m_currentPlan;
+        }
+        m_replanning = true;
+        const auto resetGuard = qScopeGuard([this]() { m_replanning = false; });
+        showThinkingHud(pPlayer->getPlayerID());
+        CoordinatedAi::CoachPlanSnapshot snap = pAdvisor->computeCoachSnapshot(m_pMenu, pPlayer, includeProduction);
+        if (m_replanPending)
+        {
+            m_replanPending = false;
+            const QPointer<GameMenue> menuGuard(m_pMenu);
+            const std::weak_ptr<bool> aliveWeak(m_aliveFlag);
+            QTimer::singleShot(0, m_pMenu, [this, menuGuard, aliveWeak]() {
+                if (menuGuard && !aliveWeak.expired())
+                    onPostAction();
+            });
+        }
+        return snap;
     }
 
     void CreedfishCoach::clearOverlay()

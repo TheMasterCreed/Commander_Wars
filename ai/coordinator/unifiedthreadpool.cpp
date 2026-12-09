@@ -92,6 +92,7 @@ namespace
         void (*trampoline)(void *, int, int){nullptr};
         void * fnPtr{nullptr};
         std::atomic<int> nextIdx{0};
+        std::atomic<bool> batchBusy{false};
         int itemCount{0};
         int activeHelpers{0};
         int doneHelpers{0};
@@ -307,6 +308,21 @@ namespace
         }
 
         PoolRuntime & rt = poolRuntime();
+        bool expectedBusy = false;
+        if (!rt.batchBusy.compare_exchange_strong(expectedBusy, true, std::memory_order_acq_rel))
+        {
+            InPoolGuard guard;
+            for (int i = 0; i < count; ++i)
+            {
+                trampoline(fnPtr, 0, i);
+            }
+            return;
+        }
+        struct BatchBusyGuard
+        {
+            std::atomic<bool> & flag;
+            ~BatchBusyGuard() { flag.store(false, std::memory_order_release); }
+        } batchGuard{rt.batchBusy};
         const int helpers = std::min(effThreads, count) - 1;
         {
             std::lock_guard<std::mutex> lock(rt.mutex);
@@ -396,6 +412,7 @@ namespace
             }
             session.mainCv.notify_one();
         });
+        auto lastPump = std::chrono::steady_clock::now();
         for (;;)
         {
             OffMainThreadRunFn callFn = nullptr;
@@ -428,12 +445,19 @@ namespace
                     session.pendingComplete = true;
                 }
                 session.callDoneCv.notify_one();
+                const auto now = std::chrono::steady_clock::now();
+                if (now - lastPump >= UI_PUMP_WAIT_INTERVAL && !QCoreApplication::closingDown())
+                {
+                    lastPump = now;
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, UI_PUMP_MAX_EVENT_SLICE_MS);
+                }
                 continue;
             }
-            // Pump AllEvents (matching Interpreter::threadProcessEvents) so mouse cursor, hover, and repaint stay live.
+            // Keep Win32 paint and window heartbeat alive while blocking re-entrant clicks/hotkeys mid-worker.
             if (!QCoreApplication::closingDown())
             {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, UI_PUMP_MAX_EVENT_SLICE_MS);
+                lastPump = std::chrono::steady_clock::now();
+                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, UI_PUMP_MAX_EVENT_SLICE_MS);
             }
         }
         worker.join();

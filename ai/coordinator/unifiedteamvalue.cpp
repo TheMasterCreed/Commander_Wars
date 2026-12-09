@@ -1815,6 +1815,7 @@ namespace Coordinator
                 const std::size_t base = u * m_cellCount;
                 for (int y = 0; y < h; ++y)
                 {
+                    pumpUiEventsIfDue();
                     const std::size_t rowBase = base + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
                     for (int x = 0; x < w; ++x)
                     {

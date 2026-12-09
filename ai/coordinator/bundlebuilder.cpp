@@ -1024,6 +1024,7 @@ namespace
     {
         for (const MoveOption & option : options)
         {
+            Coordinator::pumpUiEventsIfDue();
             if (option.clearingUnit != nullptr)
             {
                 spGameAction pAction = MemoryManagement::create<GameAction>(CoreAI::ACTION_WAIT, &m_context.map);
@@ -1233,6 +1234,7 @@ namespace
     {
         for (const MoveOption & option : options)
         {
+            Coordinator::pumpUiEventsIfDue();
             if (option.destination != actor.tile && !actor.canMoveAndFire)
             {
                 continue;
@@ -1260,6 +1262,7 @@ namespace
         }
         for (const MoveOption & option : options)
         {
+            Coordinator::pumpUiEventsIfDue();
             const Coordinator::PropertyFacts* pFacts = propertyAt(option.destination);
             if (pFacts == nullptr || !pFacts->capturable)
             {
@@ -1501,6 +1504,7 @@ namespace
             }
             for (const MoveOption & option : options)
             {
+                Coordinator::pumpUiEventsIfDue();
                 std::vector<std::vector<LegalUnloadDrop>> legalDropsBySlot(static_cast<std::size_t>(loadedCount));
                 bool anyDrop = false;
                 bool hasImmediatelyFreeDrop = false;
@@ -1715,6 +1719,7 @@ namespace
         }
         for (const MoveOption & option : options)
         {
+            Coordinator::pumpUiEventsIfDue();
             Terrain* pDestTerrain = m_context.map.getTerrain(option.destination.x, option.destination.y);
             if (!queryActionTerrainFlag(m_pCache->unloadTerrainAllowed, actorUnitId, actor.pUnit, pDestTerrain,
                                         m_context.map, CoreAI::ACTION_UNLOAD, QStringLiteral("isUnloadTerrain"), true))
@@ -1784,6 +1789,7 @@ namespace
         const QString actorUnitId = actor.pUnit->getUnitID();
         for (const MoveOption & option : options)
         {
+            Coordinator::pumpUiEventsIfDue();
             Terrain* pDestTerrain = m_context.map.getTerrain(option.destination.x, option.destination.y);
             Building* pBuilding = pDestTerrain != nullptr ? pDestTerrain->getBuilding() : nullptr;
             if (pBuilding == nullptr)
@@ -2013,6 +2019,7 @@ namespace
                      ? pfs.getAllNodePointsFast(actor.movementPoints + NODE_COST_BOUND_MARGIN)
                      : std::vector<QPoint>{})
             {
+                Coordinator::pumpUiEventsIfDue();
                 const TilePoint dest{node.x(), node.y()};
                 if (dest == actor.tile || !m_context.map.onMap(dest.x, dest.y))
                 {
@@ -2090,6 +2097,7 @@ namespace
                     1, pTransport->getLoadingPlace() - pTransport->getLoadedUnitCount());
                 for (const TilePoint q : transportRendezvousTiles(transportKi, *pTransport))
                 {
+                    Coordinator::pumpUiEventsIfDue();
                     if (q == actor.tile || q == trOrigin)
                     {
                         continue;
@@ -2147,6 +2155,7 @@ namespace
         {
             for (const MoveOption & option : options)
             {
+                Coordinator::pumpUiEventsIfDue();
                 bool anyNeedyAdj = false;
                 for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
                 {
@@ -2205,6 +2214,7 @@ namespace
             {
                 for (const MoveOption & option : options)
                 {
+                    Coordinator::pumpUiEventsIfDue();
                     bool checkedLegal = false;
                     bool isLegal = false;
                     for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
