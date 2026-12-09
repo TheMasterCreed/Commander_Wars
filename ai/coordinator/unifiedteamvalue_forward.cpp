@@ -242,6 +242,7 @@ namespace Coordinator
             TilePoint initTile{INVALID_TILE};
             double hp{0.0};
             MilliFunds cost{0};
+            MilliFunds loadedCargoCost{0};
             int grid{-1};
             int move{0};
             int minR{1};
@@ -625,6 +626,7 @@ namespace Coordinator
             TilePoint initTile{INVALID_TILE};
             std::uint64_t hpBits{0};
             MilliFunds cost{0};
+            MilliFunds loadedCargoCost{0};
             int grid{NO_UNIT};
             int move{0};
             int minR{1};
@@ -729,7 +731,7 @@ namespace Coordinator
             for (const bool b : bits)
                 fl = (fl << 1) | (b ? 1U : 0U);
             return UnitKey{
-                e.ki, e.pos, e.initTile, doubleBits(e.hp), e.cost, e.grid, e.move,
+                e.ki, e.pos, e.initTile, doubleBits(e.hp), e.cost, e.loadedCargoCost, e.grid, e.move,
                 e.minR, e.maxR, e.readyTurn, fl, e.f1ShotsUsed, e.maxAmmo};
         }
 
@@ -742,6 +744,7 @@ namespace Coordinator
             h = hashCombine(h, static_cast<std::size_t>(e.initTile.y));
             h = hashCombine(h, static_cast<std::size_t>(e.hpBits));
             h = hashCombine(h, static_cast<std::size_t>(e.cost));
+            h = hashCombine(h, static_cast<std::size_t>(e.loadedCargoCost));
             h = hashCombine(h, static_cast<std::size_t>(e.grid));
             h = hashCombine(h, static_cast<std::size_t>(e.move));
             h = hashCombine(h, static_cast<std::size_t>(e.minR));
@@ -1142,6 +1145,132 @@ namespace Coordinator
             return std::max<int>(0, self.m_local.repairStepsOnTerrain(ki, t));
         }
 
+        static MilliFunds lethalCargoLoss(const FwdUnitEntry & u, double afterHp) noexcept
+        {
+            return (afterHp <= 0.0 && u.loadedCargoCost > 0) ? u.loadedCargoCost : 0;
+        }
+
+        static MilliFunds unitLiveTotalCap(const FwdUnitEntry & u, double hp) noexcept
+        {
+            if (hp <= 0.0)
+                return 0;
+            return combatCapitalLoss(u.cost, hp, 0.0) + std::max<MilliFunds>(0, u.loadedCargoCost);
+        }
+
+        static MilliFunds effectiveUnitCargoCost(
+            const UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            std::size_t ki)
+        {
+            const auto & p = self.m_local.units[ki];
+            MilliFunds cargo = std::max<MilliFunds>(0, p.loadedCargoCost);
+            if (p.enemy)
+                return cargo;
+            const std::size_t unitCount = self.m_local.units.size();
+            const int hostSlot = state.actorSlotForKi[ki];
+            if (!p.loadedCargoKis.empty() && hostSlot != NO_UNIT &&
+                static_cast<std::size_t>(hostSlot) < eval.actors.size())
+            {
+                const auto & actor = eval.actors[static_cast<std::size_t>(hostSlot)];
+                const auto & member = self.m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                const auto & comps = cand.source.bundle.components;
+                std::size_t unloadedCount = 0;
+                for (std::size_t ci = 0; ci < comps.size(); ++ci)
+                {
+                    const auto & comp = comps[ci];
+                    if (comp.kind != ComponentKind::Service || comp.service.serviceKind != ServiceActionKind::Unload)
+                        continue;
+                    const int cKi = comp.service.cargoKnowledgeIndex;
+                    if (cKi < 0 || static_cast<std::size_t>(cKi) >= unitCount)
+                        continue;
+                    bool seenBefore = false;
+                    for (std::size_t pj = 0; pj < ci; ++pj)
+                    {
+                        if (comps[pj].kind == ComponentKind::Service &&
+                            comps[pj].service.serviceKind == ServiceActionKind::Unload &&
+                            comps[pj].service.cargoKnowledgeIndex == cKi)
+                        {
+                            seenBefore = true;
+                            break;
+                        }
+                    }
+                    if (seenBefore || std::ranges::find(p.loadedCargoKis, cKi) == p.loadedCargoKis.end())
+                        continue;
+                    ++unloadedCount;
+                    const auto & cp = self.m_local.units[static_cast<std::size_t>(cKi)];
+                    double cHp = UNIFIED_HP_STEPS_DOUBLE;
+                    if (cp.realHp >= 0.0)
+                        cHp = cp.realHp;
+                    else if (static_cast<std::size_t>(cKi) < self.m_knowledge.units().size())
+                        cHp = static_cast<double>(self.m_knowledge.units()[static_cast<std::size_t>(cKi)].hpRounded);
+                    // Match sumNestedCargoCapital (combatterrainbuilder.cpp) integer-step rounding so full unloads leave 0.
+                    const int cSteps = std::clamp(ceilHpSteps(cHp), 1, UNIT_HP_STEPS);
+                    const MilliFunds cLoss =
+                        (std::max<MilliFunds>(0, cp.replacementCost) * static_cast<MilliFunds>(cSteps)) / UNIT_HP_STEPS +
+                        std::max<MilliFunds>(0, cp.loadedCargoCost);
+                    cargo = std::max<MilliFunds>(0, cargo - cLoss);
+                }
+                if (unloadedCount >= p.loadedCargoKis.size())
+                    cargo = 0;
+            }
+            if (p.transportCapacity > 0)
+            {
+                const qint32 hostEngineId = p.engineUnitId;
+                const TilePoint hostPos = state.posAfterReply[ki];
+                for (const auto & actor : eval.actors)
+                {
+                    const auto & member = self.m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                    const int cKi = member.knowledgeUnitIndex;
+                    if (cKi < 0 || static_cast<std::size_t>(cKi) >= unitCount || static_cast<std::size_t>(cKi) == ki)
+                        continue;
+                    const std::size_t cU = static_cast<std::size_t>(cKi);
+                    if (state.isLoadBundled[cU] == 0)
+                        continue;
+                    const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                    bool loadsIntoHost = false;
+                    for (const auto & comp : cand.source.bundle.components)
+                    {
+                        if (comp.kind != ComponentKind::Service || comp.service.serviceKind != ServiceActionKind::Load)
+                            continue;
+                        if (comp.service.partnerKnowledgeIndex != NO_UNIT)
+                        {
+                            if (comp.service.partnerKnowledgeIndex == static_cast<int>(ki))
+                            {
+                                loadsIntoHost = true;
+                                break;
+                            }
+                        }
+                        else if ((comp.service.partnerUnitId == static_cast<std::int32_t>(ki) ||
+                                  (hostEngineId != NO_UNIT && comp.service.partnerUnitId == hostEngineId)) &&
+                                 (hostPos == INVALID_TILE || cand.destination == hostPos))
+                        {
+                            loadsIntoHost = true;
+                            break;
+                        }
+                    }
+                    if (!loadsIntoHost)
+                        continue;
+                    const auto & cp = self.m_local.units[cU];
+                    double cHp = state.hpAfterOwn[cU];
+                    if (cHp <= 0.0)
+                    {
+                        if (cp.realHp >= 0.0)
+                            cHp = cp.realHp;
+                        else if (cU < self.m_knowledge.units().size())
+                            cHp = static_cast<double>(self.m_knowledge.units()[cU].hpRounded);
+                    }
+                    if (cHp > 0.0)
+                    {
+                        checkedAdd(cargo, combatCapitalLoss(cp.replacementCost, cHp, 0.0) +
+                            std::max<MilliFunds>(0, cp.loadedCargoCost));
+                    }
+                }
+            }
+            return cargo;
+        }
+
         static void appendUnitEntry(
             const UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
@@ -1220,6 +1349,7 @@ namespace Coordinator
             e.initTile = p.tile;
             e.hp = hp;
             e.cost = p.replacementCost;
+            e.loadedCargoCost = effectiveUnitCargoCost(self, eval, state, ki);
             e.grid = UnifiedTeamEvaluator::pawnTravelGrid(p);
             e.move = std::max(0, p.movement);
             e.minR = minR;
@@ -1815,7 +1945,7 @@ namespace Coordinator
             if (wHit <= 0.0)
                 return 0;
             const double sAfterW = engineHpAfterReply(attPostHp, wHit);
-            const MilliFunds sLossW = combatCapitalLoss(att.cost, attPostHp, sAfterW);
+            const MilliFunds sLossW = combatCapitalLoss(att.cost, attPostHp, sAfterW) + lethalCargoLoss(att, sAfterW);
             // Skip bestMeleeFiringDefense when gross retaliation already falls short of minRequiredNet.
             if (sLossW < minRequiredNet)
                 return 0;
@@ -1842,7 +1972,8 @@ namespace Coordinator
                     else if (cMove > 0 && cDist == 1)
                         cDef = meleeFiringDefenseWithField(self, c.ki, c.pos, checkSq, cMove, cEffGrid, cTurnField);
                     const double rawWC = sameActionCounterDamage(cDef, sCtrW, attPostHp, rawW, ceilHpSteps(cHp));
-                    wCtrLoss = combatCapitalLoss(c.cost, cHp, engineHpAfterReply(cHp, engineShotDamage(rawWC)));
+                    const double cAfterW = engineHpAfterReply(cHp, engineShotDamage(rawWC));
+                    wCtrLoss = combatCapitalLoss(c.cost, cHp, cAfterW) + lethalCargoLoss(c, cAfterW);
                 }
             }
             return std::max<MilliFunds>(0, sLossW - wCtrLoss);
@@ -1936,13 +2067,17 @@ namespace Coordinator
                 if (hasMinDefBound)
                 {
                     const double hPost = engineShotDamage(terrainReducedDamage(minDefRule, base.baseDmg, c.hp, attPostSteps));
-                    maxGrossPost = hPost > 0.0
-                        ? combatCapitalLoss(att.cost, attPostHp, engineHpAfterReply(attPostHp, hPost))
-                        : 0;
+                    if (hPost > 0.0)
+                    {
+                        const double afterPost = engineHpAfterReply(attPostHp, hPost);
+                        maxGrossPost = combatCapitalLoss(att.cost, attPostHp, afterPost) + lethalCargoLoss(att, afterPost);
+                    }
                     const double hFull = engineShotDamage(terrainReducedDamage(minDefRule, base.baseDmg, c.hp, attFullSteps));
-                    maxGrossFull = hFull > 0.0
-                        ? combatCapitalLoss(att.cost, att.hp, engineHpAfterReply(att.hp, hFull))
-                        : 0;
+                    if (hFull > 0.0)
+                    {
+                        const double afterFull = engineHpAfterReply(att.hp, hFull);
+                        maxGrossFull = combatCapitalLoss(att.cost, att.hp, afterFull) + lethalCargoLoss(att, afterFull);
+                    }
                     checkedAdd(sumMaxGrossPostOut, maxGrossPost);
                     checkedAdd(sumMaxGrossFullOut, maxGrossFull);
                 }
@@ -3405,7 +3540,7 @@ namespace Coordinator
             if (out.hit <= 0.0)
                 return out;
             out.dAfter = engineHpAfterReply(out.dDefHp, out.hit);
-            out.dLoss = combatCapitalLoss(d.cost, out.dDefHp, out.dAfter);
+            out.dLoss = combatCapitalLoss(d.cost, out.dDefHp, out.dAfter) + lethalCargoLoss(d, out.dAfter);
             if (out.dLoss <= 0)
                 return out;
             out.fireDist = timing.stationary ? std::clamp(manhattanDistance(s.pos, dEffTile), s.minR, s.maxR) : s.maxR;
@@ -3426,7 +3561,7 @@ namespace Coordinator
                     const double rawC = sameActionCounterDamage(
                         out.sDef, retB, out.dDefHp, out.rawHit, ceilHpSteps(sEffHp));
                     out.sAfterSame = engineHpAfterReply(sEffHp, engineShotDamage(rawC));
-                    out.sCtr = combatCapitalLoss(s.cost, sEffHp, out.sAfterSame);
+                    out.sCtr = combatCapitalLoss(s.cost, sEffHp, out.sAfterSame) + lethalCargoLoss(s, out.sAfterSame);
                 }
             }
             out.baseNet = out.dLoss - out.sCtr;
@@ -3492,7 +3627,7 @@ namespace Coordinator
                     continue;
                 const auto & s = shooters[pa.si];
                 const auto & d = defenders[pa.di];
-                const MilliFunds dLiveCap = combatCapitalLoss(d.cost, d.hp, 0.0);
+                const MilliFunds dLiveCap = unitLiveTotalCap(d, d.hp);
                 if (dLiveCap <= 0)
                     continue;
                 const double share = std::min(1.0, static_cast<double>(netAfter) / static_cast<double>(dLiveCap));
@@ -3702,7 +3837,7 @@ namespace Coordinator
                     continue;
                 scaledPOut[li] = pVal;
                 checkedAdd(sumP, pVal);
-                const MilliFunds rawCap = combatCapitalLoss(shooters[si].cost, pa.trade.sAfterSame, 0.0);
+                const MilliFunds rawCap = unitLiveTotalCap(shooters[si], pa.trade.sAfterSame);
                 const MilliFunds sCap = (rawCap * static_cast<MilliFunds>(horizon - effT)) / horizon;
                 scaledCap[li] = sCap;
                 if (sCap <= 0)
@@ -4837,7 +4972,7 @@ namespace Coordinator
             if (h <= 0.0)
                 return 0;
             const double eAfter = engineHpAfterReply(target.hp, h);
-            const MilliFunds eLoss = combatCapitalLoss(target.cost, target.hp, eAfter);
+            const MilliFunds eLoss = combatCapitalLoss(target.cost, target.hp, eAfter) + lethalCargoLoss(target, eAfter);
             if (eLoss <= 0)
                 return 0;
             const int fireDist = stationaryU
@@ -4861,7 +4996,7 @@ namespace Coordinator
                     }
                     const double rawC = sameActionCounterDamage(fDef, retD, target.hp, rawH, ceilHpSteps(uFireHp));
                     uAfterSame = engineHpAfterReply(uFireHp, engineShotDamage(rawC));
-                    uCtr = combatCapitalLoss(u.cost, uFireHp, uAfterSame);
+                    uCtr = combatCapitalLoss(u.cost, uFireHp, uAfterSame) + lethalCargoLoss(u, uAfterSame);
                 }
             }
             const MilliFunds baseNet = std::max<MilliFunds>(0, eLoss - uCtr);
@@ -4961,7 +5096,7 @@ namespace Coordinator
                     }
                 }
             }
-            const MilliFunds leCap = combatCapitalLoss(le.cost, le.hp, 0.0);
+            const MilliFunds leCap = unitLiveTotalCap(le, le.hp);
             int minTurn = horizon;
             int minCost = UNIFIED_UNREACHABLE_COST;
             MilliFunds sumF1Net = 0;
@@ -5135,7 +5270,7 @@ namespace Coordinator
                 if (h <= 0.0)
                     continue;
                 const double eAfter = engineHpAfterReply(remHp, h);
-                const MilliFunds eLoss = combatCapitalLoss(le.cost, remHp, eAfter);
+                const MilliFunds eLoss = combatCapitalLoss(le.cost, remHp, eAfter) + lethalCargoLoss(le, eAfter);
                 const bool stationaryU = (c.mc == 0 && !u.mustVacateProp);
                 const int fireDist = stationaryU
                     ? std::clamp(manhattanDistance(u.pos, le.pos), u.minR, u.maxR)
@@ -5158,10 +5293,10 @@ namespace Coordinator
                         }
                         const double rawC = sameActionCounterDamage(fDef, retD, remHp, rawH, ceilHpSteps(c.uFireHp));
                         uAfterSame = engineHpAfterReply(c.uFireHp, engineShotDamage(rawC));
-                        uCtr = combatCapitalLoss(u.cost, c.uFireHp, uAfterSame);
+                        uCtr = combatCapitalLoss(u.cost, c.uFireHp, uAfterSame) + lethalCargoLoss(u, uAfterSame);
                     }
                 }
-                const MilliFunds attPostCap = combatCapitalLoss(u.cost, uAfterSame, 0.0);
+                const MilliFunds attPostCap = unitLiveTotalCap(u, uAfterSame);
                 if (attPostCap > 0)
                 {
                     std::int32_t effFt = 1;
@@ -5668,7 +5803,7 @@ namespace Coordinator
             if (hit <= 0.0)
                 return out;
             const double dAfter = engineHpAfterReply(curDefHp, hit);
-            const MilliFunds dLoss = combatCapitalLoss(d.cost, curDefHp, dAfter);
+            const MilliFunds dLoss = combatCapitalLoss(d.cost, curDefHp, dAfter) + lethalCargoLoss(d, dAfter);
             if (dLoss <= 0)
                 return out;
             MilliFunds sCtr = 0;
@@ -5681,7 +5816,7 @@ namespace Coordinator
                     const double rawC = sameActionCounterDamage(
                         arc.sDef, retB, curDefHp, rawHit, ceilHpSteps(s.hp));
                     sAfterSame = engineHpAfterReply(s.hp, engineShotDamage(rawC));
-                    sCtr = combatCapitalLoss(s.cost, s.hp, sAfterSame);
+                    sCtr = combatCapitalLoss(s.cost, s.hp, sAfterSame) + lethalCargoLoss(s, sAfterSame);
                 }
             }
             MilliFunds net = dLoss - sCtr;
@@ -5783,7 +5918,7 @@ namespace Coordinator
                     res.executedShots.push_back({a->shooterIdx, {a->singleShotProfit, res.remDefHp, a->sAfterSame, a->shotHit}});
                 return res;
             }
-            const MilliFunds dLiveCap = combatCapitalLoss(defender.cost, defender.hp, 0.0);
+            const MilliFunds dLiveCap = unitLiveTotalCap(defender, defender.hp);
             const MilliFunds maxTargetProfit = (dLiveCap * (horizon - 1)) / horizon;
             if (p <= LETHAL_DP_MAX_ARC)
             {
@@ -5880,7 +6015,8 @@ namespace Coordinator
                     terrainReducedDamage(a->dDef, a->baseDmg, shooters[a->shooterIdx].hp, UNIT_HP_STEPS));
                 const double hitMax = engineShotDamage(rawMax);
                 const MilliFunds capLoss = combatCapitalLoss(
-                    defender.cost, UNIFIED_HP_STEPS_DOUBLE, engineHpAfterReply(UNIFIED_HP_STEPS_DOUBLE, hitMax));
+                    defender.cost, UNIFIED_HP_STEPS_DOUBLE, engineHpAfterReply(UNIFIED_HP_STEPS_DOUBLE, hitMax)) +
+                    std::max<MilliFunds>(0, defender.loadedCargoCost);
                 const MilliFunds ub = (capLoss * (horizon - 1)) / horizon + 1;
                 bnb.zeroDefUb[idx] = ub;
                 totalZeroDefUb += ub;
@@ -5939,7 +6075,8 @@ namespace Coordinator
                 terrainReducedDamage(a.dDef, a.baseDmg, s.hp, UNIT_HP_STEPS));
             const double hitMax = engineShotDamage(rawMax);
             const MilliFunds capLoss = combatCapitalLoss(
-                d.cost, UNIFIED_HP_STEPS_DOUBLE, engineHpAfterReply(UNIFIED_HP_STEPS_DOUBLE, hitMax));
+                d.cost, UNIFIED_HP_STEPS_DOUBLE, engineHpAfterReply(UNIFIED_HP_STEPS_DOUBLE, hitMax)) +
+                std::max<MilliFunds>(0, d.loadedCargoCost);
             return (capLoss * (horizon - 1)) / horizon + 1;
         }
 
@@ -6383,7 +6520,7 @@ namespace Coordinator
                             pendingFloorArcs.push_back(PendingF1FloorArc{si, di, timing, trade});
                         continue;
                     }
-                    const MilliFunds dLiveCap = combatCapitalLoss(d.cost, dBaseHp, 0.0);
+                    const MilliFunds dLiveCap = unitLiveTotalCap(d, dBaseHp);
                     const MilliFunds uncovEffNet = std::min(trade.baseNet, dLiveCap);
                     const MilliFunds uncovProfit = (uncovEffNet * (horizon - trade.ft)) / horizon;
                     if (uncovProfit <= 0)
@@ -6484,7 +6621,7 @@ namespace Coordinator
                             continue;
                     }
                 }
-                const MilliFunds dLiveCap = combatCapitalLoss(d.cost, d.hp, 0.0);
+                const MilliFunds dLiveCap = unitLiveTotalCap(d, d.hp);
                 const MilliFunds effNet = std::min(trade.net, dLiveCap);
                 const MilliFunds profit = (effNet * (horizon - trade.ft)) / horizon;
                 if (profit > 0)
@@ -6654,7 +6791,7 @@ namespace Coordinator
             {
                 const std::size_t di = grp.targetIndices[lt];
                 globalToLocalTarget[di] = lt;
-                const MilliFunds dLiveCap = combatCapitalLoss(defenders[di].cost, defenders[di].hp, 0.0);
+                const MilliFunds dLiveCap = unitLiveTotalCap(defenders[di], defenders[di].hp);
                 solver.maxTargetProfit[lt] = (dLiveCap * (horizon - 1)) / horizon;
             }
             solver.laterFloor.resize(gk);
@@ -7017,7 +7154,7 @@ namespace Coordinator
                     const std::size_t si = compShooters[li];
                     const MilliFunds pVal = res.leftProfit[si];
                     checkedAdd(sumP, pVal);
-                    const MilliFunds rawCap = combatCapitalLoss(shooters[si].cost, res.shooterPostHp[si], 0.0);
+                    const MilliFunds rawCap = unitLiveTotalCap(shooters[si], res.shooterPostHp[si]);
                     const MilliFunds sCap = (rawCap * static_cast<MilliFunds>(remH)) / horizon;
                     scaledCap[li] = sCap;
                     if (sCap <= 0)

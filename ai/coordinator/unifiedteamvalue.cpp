@@ -4560,6 +4560,28 @@ namespace Coordinator
         const Relation rel = m_knowledge.relation(hqProp->ownerId);
         if (rel == Relation::Neutral)
             return 0;
+        const bool enemyOwner = (rel == Relation::Enemy);
+        std::vector<TilePoint> capturedTurn0Tiles;
+        if (enemyOwner && state.sourceEval != nullptr)
+        {
+            for (const auto & actor : state.sourceEval->actors)
+            {
+                if (actor.stepsAfterOwnActions <= 0 || actor.actorSlot < 0 ||
+                    static_cast<std::size_t>(actor.actorSlot) >= m_problem.actors().size())
+                {
+                    continue;
+                }
+                const auto & member = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                if (actor.candidateIndex < 0 ||
+                    static_cast<std::size_t>(actor.candidateIndex) >= member.candidates.size())
+                {
+                    continue;
+                }
+                const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                if (cand.capture.has_value() && cand.capture->turnsUntilOwned <= 0 && cand.destination != INVALID_TILE)
+                    capturedTurn0Tiles.push_back(cand.destination);
+            }
+        }
         int ownerHqs = 0;
         MilliFunds ownerPropIncome = 0;
         for (const auto & p : m_properties)
@@ -4568,13 +4590,18 @@ namespace Coordinator
                 continue;
             if (p.objective == ObjectiveKind::Headquarters)
                 ++ownerHqs;
-            if (p.x == hqProp->x && p.y == hqProp->y)
+            const bool isTargetHq = (p.x == hqProp->x && p.y == hqProp->y);
+            if (isTargetHq)
                 continue;
+            if (!capturedTurn0Tiles.empty() &&
+                std::ranges::find(capturedTurn0Tiles, TilePoint{p.x, p.y}) != capturedTurn0Tiles.end())
+            {
+                continue;
+            }
             checkedAdd(ownerPropIncome, std::max<MilliFunds>(0, toMilliFunds(p.rawIncomePerTurn)));
         }
         if (ownerHqs != 1)
             return 0;
-        const bool enemyOwner = (rel == Relation::Enemy);
         const auto & knownUnits = m_knowledge.units();
         MilliFunds unitCap = 0;
         for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
