@@ -265,6 +265,8 @@ namespace Coordinator
 
         constexpr std::size_t FLOW_COMP_CACHE_MAX_ENTRIES = 4096U;
         constexpr std::size_t E0_FLEE_CACHE_MAX_ENTRIES = 4096U;
+        constexpr std::size_t PULLBACK_ESC_CACHE_MAX_ENTRIES = 4096U;
+        constexpr unsigned PULLBACK_OCC_COORD_SHIFT = 16U;
 
         struct ArcReachTiming
         {
@@ -276,6 +278,62 @@ namespace Coordinator
             int mc{0};
             std::uint8_t adjMask{0};
             int meleeSlots{static_cast<int>(ENTRY_DIRECTIONS.size())};
+        };
+
+        struct ArcTradeOutcome
+        {
+            bool valid{false};
+            std::int32_t ft{0};
+            double baseDmg{0.0};
+            TerrainDefenseRule dDef{};
+            double dDefHp{0.0};
+            double rawHit{0.0};
+            double hit{0.0};
+            double dAfter{0.0};
+            MilliFunds dLoss{0};
+            int fireDist{1};
+            TerrainDefenseRule sDef{};
+            double sAfterSame{0.0};
+            MilliFunds sCtr{0};
+            MilliFunds baseNet{0};
+            MilliFunds wingmanPenalty{0};
+            MilliFunds net{0};
+        };
+
+        struct PendingPass2FlowArc
+        {
+            std::size_t si{0};
+            std::size_t di{0};
+            ArcReachTiming timing;
+            ArcTradeOutcome trade;
+            bool pullbackEligible{false};
+            MilliFunds pbPen{0};
+            std::int32_t pbFt{0};
+            std::size_t contribStart{0};
+            std::size_t contribCount{0};
+        };
+
+        struct PendingF1FloorArc
+        {
+            std::size_t si{0};
+            std::size_t di{0};
+            ArcReachTiming timing;
+            ArcTradeOutcome trade;
+        };
+
+        struct DeferredFloorTiming
+        {
+            std::size_t si{0};
+            std::size_t di{0};
+            double baseDmg{0.0};
+            ArcReachTiming timing;
+        };
+
+        struct FlowCompBuild
+        {
+            std::vector<std::size_t> lefts;
+            std::vector<std::size_t> rights;
+            std::vector<TeamValueDetail::BipartiteFlowArc> compArcs;
         };
 
         struct F1ReusableTimings
@@ -377,8 +435,15 @@ namespace Coordinator
         class DisjointSet
         {
         public:
+            DisjointSet() = default;
             explicit DisjointSet(std::size_t n) : m_parent(n)
             {
+                std::iota(m_parent.begin(), m_parent.end(), std::size_t{0});
+            }
+
+            void reset(std::size_t n)
+            {
+                m_parent.resize(n);
                 std::iota(m_parent.begin(), m_parent.end(), std::size_t{0});
             }
 
@@ -770,14 +835,43 @@ namespace Coordinator
             bool fleeingE0{false};
         };
 
+        struct PullbackEscKey
+        {
+            int grid{-1};
+            TilePoint pos{INVALID_TILE};
+            int move{0};
+            int ki{-1};
+            std::vector<std::uint32_t> occBox;
+            std::size_t hash{0};
+
+            bool operator==(const PullbackEscKey & o) const noexcept
+            {
+                return hash == o.hash && grid == o.grid && pos == o.pos &&
+                    move == o.move && ki == o.ki && occBox == o.occBox;
+            }
+        };
+
+        struct PullbackEscKeyHash
+        {
+            std::size_t operator()(const PullbackEscKey & k) const noexcept { return k.hash; }
+        };
+
+        struct PullbackEscVal
+        {
+            std::vector<TilePoint> escTiles;
+            TerrainDefenseRule bestDef{};
+        };
+
         std::unordered_map<WholeKey, WholeVal, WholeKeyHash> wholeCache;
         std::unordered_map<F1GroupKey, F1GroupVal, F1GroupKeyHash> f1GroupCache;
         std::unordered_map<FlowCompKey, FlowCompVal, FlowCompKeyHash> flowCompCache;
         std::unordered_map<E0FleeKey, E0FleeVal, E0FleeKeyHash> e0FleeCache;
+        std::unordered_map<PullbackEscKey, PullbackEscVal, PullbackEscKeyHash> pullbackEscCache;
         std::vector<std::pair<WholeKey, WholeVal>> deltaWhole;
         std::vector<std::pair<F1GroupKey, F1GroupVal>> deltaF1Group;
         std::vector<std::pair<FlowCompKey, FlowCompVal>> deltaFlowComp;
         std::vector<std::pair<E0FleeKey, E0FleeVal>> deltaE0Flee;
+        std::vector<std::pair<PullbackEscKey, PullbackEscVal>> deltaPullbackEsc;
 
         void clear()
         {
@@ -785,10 +879,12 @@ namespace Coordinator
             f1GroupCache.clear();
             flowCompCache.clear();
             e0FleeCache.clear();
+            pullbackEscCache.clear();
             deltaWhole.clear();
             deltaF1Group.clear();
             deltaFlowComp.clear();
             deltaE0Flee.clear();
+            deltaPullbackEsc.clear();
         }
     };
 
@@ -859,6 +955,31 @@ namespace Coordinator
         TeamValueDetail::BipartiteFlowScratch subFlowScratch;
         F1ReusableTimings ourF1Timings;
         F1ReusableTimings oppF1Timings;
+        std::vector<PendingPass2FlowArc> pendingArcs;
+        std::vector<const std::vector<TilePoint> *> pullbackEscPtrs;
+        std::vector<TerrainDefenseRule> pullbackBestDefCache;
+        std::vector<std::uint8_t> pullbackBestDefReady;
+        UnifiedTeamEvaluator::ForwardCombatMemoState::PullbackEscKey pullbackKeyScratch;
+        DisjointSet flowDsu;
+        std::vector<std::uint8_t> flowLeftActive;
+        std::vector<std::uint8_t> flowRightActive;
+        std::vector<int> flowRootToComp;
+        std::vector<FlowCompBuild> flowComps;
+        std::vector<std::size_t> flowLocalLeftIdx;
+        std::vector<std::size_t> flowLocalRightIdx;
+        UnifiedTeamEvaluator::ForwardCombatMemoState::FlowCompKey flowCompKeyScratch;
+        std::vector<std::uint8_t> f1DefVisible;
+        std::vector<std::tuple<std::size_t, std::size_t, MilliFunds>> f1LaterDirectProfits;
+        std::vector<std::uint8_t> f1TargetHasAttacker;
+        std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> f1ArcContribs;
+        std::vector<std::uint8_t> f1CoverTouchCount;
+        std::vector<std::size_t> f1CoverLastShooter;
+        std::vector<DeferredFloorTiming> f1DeferredFloorTimings;
+        std::vector<PendingF1FloorArc> f1PendingFloorArcs;
+        std::vector<std::uint8_t> f1ShooterHasArc;
+        std::vector<F1ArcCandidate> f1ArcsScratch;
+        std::vector<F1ArcCandidate> f1UncovArcsScratch;
+        std::vector<MilliFunds> f1LaterFloorScratch;
     };
 
     std::shared_ptr<UnifiedTeamEvaluator::ForwardCombatMemoState> UnifiedTeamEvaluator::createForwardMemoState()
@@ -876,18 +997,22 @@ namespace Coordinator
     {
         if (state == nullptr)
             return;
-        // Keep exact-work wholeCache, f1GroupCache, flowCompCache, and e0FleeCache warm across worker batch candidates.
+        // Keep exact-work caches warm across worker batch candidates; cap pullbackEscCache between evals so mid-eval pointers stay valid.
+        if (state->pullbackEscCache.size() >= PULLBACK_ESC_CACHE_MAX_ENTRIES)
+            state->pullbackEscCache.clear();
         state->deltaWhole.clear();
         state->deltaF1Group.clear();
         state->deltaFlowComp.clear();
         state->deltaE0Flee.clear();
+        state->deltaPullbackEsc.clear();
     }
 
     std::shared_ptr<UnifiedTeamEvaluator::ForwardCombatMemoState> UnifiedTeamEvaluator::extractWorkerForwardDelta(
         ForwardCombatMemoState * state)
     {
         if (state == nullptr || (state->deltaWhole.empty() && state->deltaF1Group.empty() &&
-                                 state->deltaFlowComp.empty() && state->deltaE0Flee.empty()))
+                                 state->deltaFlowComp.empty() && state->deltaE0Flee.empty() &&
+                                 state->deltaPullbackEsc.empty()))
             return nullptr;
         auto delta = std::make_shared<ForwardCombatMemoState>();
         for (auto & [k, v] : state->deltaWhole)
@@ -898,10 +1023,13 @@ namespace Coordinator
             delta->flowCompCache.emplace(std::move(k), std::move(v));
         for (auto & [k, v] : state->deltaE0Flee)
             delta->e0FleeCache.emplace(std::move(k), std::move(v));
+        for (auto & [k, v] : state->deltaPullbackEsc)
+            delta->pullbackEscCache.emplace(std::move(k), std::move(v));
         state->deltaWhole.clear();
         state->deltaF1Group.clear();
         state->deltaFlowComp.clear();
         state->deltaE0Flee.clear();
+        state->deltaPullbackEsc.clear();
         return delta;
     }
 
@@ -917,6 +1045,8 @@ namespace Coordinator
             dst->flowCompCache.try_emplace(k, v);
         for (const auto & [k, v] : delta->e0FleeCache)
             dst->e0FleeCache.try_emplace(k, v);
+        for (const auto & [k, v] : delta->pullbackEscCache)
+            dst->pullbackEscCache.try_emplace(k, v);
     }
 
     struct ForwardCombatHelper
@@ -1254,12 +1384,21 @@ namespace Coordinator
         {
             std::vector<std::vector<TilePoint>> localCache;
             std::vector<std::uint8_t> localReady;
+            std::vector<const std::vector<TilePoint> *> localEscPtrs;
+            std::vector<TerrainDefenseRule> localBestDefCache;
+            std::vector<std::uint8_t> localBestDefReady;
+            UnifiedTeamEvaluator::ForwardCombatMemoState::PullbackEscKey localKeyScratch;
             std::vector<std::vector<TilePoint>> * cache{nullptr};
             std::vector<std::uint8_t> * ready{nullptr};
-            std::vector<TerrainDefenseRule> bestDefCache;
-            std::vector<std::uint8_t> bestDefReady;
+            std::vector<const std::vector<TilePoint> *> * escPtrs{nullptr};
+            std::vector<TerrainDefenseRule> * bestDefCache{nullptr};
+            std::vector<std::uint8_t> * bestDefReady{nullptr};
+            UnifiedTeamEvaluator::ForwardCombatMemoState::PullbackEscKey * keyScratch{nullptr};
 
-            void init(const UnifiedTeamEvaluator & self, std::size_t dCount)
+            void init(
+                const UnifiedTeamEvaluator & self,
+                std::size_t dCount,
+                UnifiedTeamEvaluator::FastCache::ForwardCombatScratch * fwdScratch = nullptr)
             {
                 if (self.m_fast != nullptr)
                 {
@@ -1271,11 +1410,27 @@ namespace Coordinator
                     cache = &localCache;
                     ready = &localReady;
                 }
+                if (fwdScratch != nullptr)
+                {
+                    escPtrs = &fwdScratch->pullbackEscPtrs;
+                    bestDefCache = &fwdScratch->pullbackBestDefCache;
+                    bestDefReady = &fwdScratch->pullbackBestDefReady;
+                    keyScratch = &fwdScratch->pullbackKeyScratch;
+                }
+                else
+                {
+                    escPtrs = &localEscPtrs;
+                    bestDefCache = &localBestDefCache;
+                    bestDefReady = &localBestDefReady;
+                    keyScratch = &localKeyScratch;
+                }
                 if (cache->size() < dCount)
                     cache->resize(dCount);
                 ready->assign(dCount, 0);
-                bestDefCache.resize(dCount);
-                bestDefReady.assign(dCount, 0);
+                escPtrs->assign(dCount, nullptr);
+                if (bestDefCache->size() < dCount)
+                    bestDefCache->resize(dCount);
+                bestDefReady->assign(dCount, 0);
             }
 
             const std::vector<TilePoint> & getOrCompute(
@@ -1287,7 +1442,79 @@ namespace Coordinator
             {
                 if ((*ready)[di] == 0)
                 {
+                    using FwdMemo = UnifiedTeamEvaluator::ForwardCombatMemoState;
                     const auto & grid = self.m_local.grids[static_cast<std::size_t>(tgt.grid)];
+                    const FwdMemo * masterFwd =
+                        (self.m_isWorkerClone && self.m_masterOwner != nullptr && self.m_masterOwner->m_fast)
+                            ? self.m_masterOwner->m_fast->forwardMemo.get()
+                            : nullptr;
+                    FwdMemo * localFwd = self.m_fast ? self.m_fast->forwardMemo.get() : nullptr;
+                    const bool canMemo = (masterFwd != nullptr || localFwd != nullptr) &&
+                        !grid.hasZeroCost() && self.m_local.width > 0 && self.m_local.height > 0 && tgt.move > 0;
+                    if (canMemo)
+                    {
+                        auto & key = *keyScratch;
+                        key.grid = tgt.grid;
+                        key.pos = tgt.pos;
+                        key.move = tgt.move;
+                        key.ki = tgt.ki;
+                        key.occBox.clear();
+                        const int w = self.m_local.width;
+                        const int h = self.m_local.height;
+                        const int minStep = std::max(1, self.gridMinStepCost(tgt.grid));
+                        const int maxR = tgt.move / minStep;
+                        if (defOccGen != 0 && defOccGrid.size() >= static_cast<std::size_t>(w) * static_cast<std::size_t>(h))
+                        {
+                            const int y0 = std::max(0, tgt.pos.y - maxR);
+                            const int y1 = std::min(h - 1, tgt.pos.y + maxR);
+                            for (int y = y0; y <= y1; ++y)
+                            {
+                                const int dxMax = maxR - std::abs(y - tgt.pos.y);
+                                const int x0 = std::max(0, tgt.pos.x - dxMax);
+                                const int x1 = std::min(w - 1, tgt.pos.x + dxMax);
+                                const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+                                for (int x = x0; x <= x1; ++x)
+                                {
+                                    if (x == tgt.pos.x && y == tgt.pos.y)
+                                        continue;
+                                    if (defOccGrid[rowOff + static_cast<std::size_t>(x)] == defOccGen)
+                                    {
+                                        key.occBox.push_back(
+                                            (static_cast<std::uint32_t>(y) << PULLBACK_OCC_COORD_SHIFT) |
+                                            static_cast<std::uint32_t>(x));
+                                    }
+                                }
+                            }
+                        }
+                        std::size_t kh = hashCombine(static_cast<std::size_t>(key.grid), static_cast<std::size_t>(key.move));
+                        kh = hashCombine(kh, static_cast<std::size_t>(key.ki));
+                        kh = hashCombine(kh, static_cast<std::size_t>(key.pos.x));
+                        kh = hashCombine(kh, static_cast<std::size_t>(key.pos.y));
+                        for (const std::uint32_t packed : key.occBox)
+                            kh = hashCombine(kh, static_cast<std::size_t>(packed));
+                        key.hash = kh;
+
+                        const FwdMemo::PullbackEscVal * hit = nullptr;
+                        if (masterFwd != nullptr)
+                        {
+                            if (const auto it = masterFwd->pullbackEscCache.find(key); it != masterFwd->pullbackEscCache.end())
+                                hit = &it->second;
+                        }
+                        if (hit == nullptr && localFwd != nullptr)
+                        {
+                            if (const auto it = localFwd->pullbackEscCache.find(key); it != localFwd->pullbackEscCache.end())
+                                hit = &it->second;
+                        }
+                        if (hit != nullptr)
+                        {
+                            (*escPtrs)[di] = &hit->escTiles;
+                            (*bestDefCache)[di] = hit->bestDef;
+                            (*bestDefReady)[di] = 1;
+                            (*ready)[di] = 1;
+                            return *(*escPtrs)[di];
+                        }
+                    }
+
                     const int maxStep = std::max(1, self.gridMaxFiniteCost(tgt.grid));
                     const std::vector<std::uint32_t> emptyOpp;
                     collectDialReachableUnoccupied(
@@ -1295,9 +1522,32 @@ namespace Coordinator
                         0, emptyOpp, defOccGen, defOccGrid, maxStep, (*cache)[di]);
                     // Always include staying put on tgt.pos so covered/boxed-in targets never drop to 0 cover.
                     (*cache)[di].push_back(tgt.pos);
+                    TerrainDefenseRule bestDef = fastDefenseAt(self, tgt.ki, tgt.pos);
+                    for (const TilePoint q : (*cache)[di])
+                    {
+                        const TerrainDefenseRule qDef = fastDefenseAt(self, tgt.ki, q);
+                        if (qDef.stars > bestDef.stars)
+                            bestDef = qDef;
+                    }
+                    (*bestDefCache)[di] = bestDef;
+                    (*bestDefReady)[di] = 1;
+                    if (canMemo && localFwd != nullptr &&
+                        localFwd->pullbackEscCache.size() < PULLBACK_ESC_CACHE_MAX_ENTRIES)
+                    {
+                        FwdMemo::PullbackEscVal val{(*cache)[di], bestDef};
+                        if (self.m_isWorkerClone)
+                            localFwd->deltaPullbackEsc.emplace_back(*keyScratch, val);
+                        auto [it, inserted] = localFwd->pullbackEscCache.try_emplace(*keyScratch, std::move(val));
+                        (void)inserted;
+                        (*escPtrs)[di] = &it->second.escTiles;
+                    }
+                    else
+                    {
+                        (*escPtrs)[di] = &(*cache)[di];
+                    }
                     (*ready)[di] = 1;
                 }
-                return (*cache)[di];
+                return *(*escPtrs)[di];
             }
 
             TerrainDefenseRule getOrComputeBestDefense(
@@ -1307,23 +1557,19 @@ namespace Coordinator
                 std::uint32_t defOccGen,
                 const std::vector<std::uint32_t> & defOccGrid)
             {
-                if (bestDefReady[di] == 0)
+                if ((*bestDefReady)[di] == 0)
                 {
-                    TerrainDefenseRule bestDef = fastDefenseAt(self, tgt.ki, tgt.pos);
                     if (tgt.move > 0 && tgt.grid >= 0 && static_cast<std::size_t>(tgt.grid) < self.m_local.grids.size())
                     {
-                        const auto & tiles = getOrCompute(self, di, tgt, defOccGen, defOccGrid);
-                        for (const TilePoint q : tiles)
-                        {
-                            const TerrainDefenseRule qDef = fastDefenseAt(self, tgt.ki, q);
-                            if (qDef.stars > bestDef.stars)
-                                bestDef = qDef;
-                        }
+                        (void)getOrCompute(self, di, tgt, defOccGen, defOccGrid);
                     }
-                    bestDefCache[di] = bestDef;
-                    bestDefReady[di] = 1;
+                    else
+                    {
+                        (*bestDefCache)[di] = fastDefenseAt(self, tgt.ki, tgt.pos);
+                        (*bestDefReady)[di] = 1;
+                    }
                 }
-                return bestDefCache[di];
+                return (*bestDefCache)[di];
             }
         };
 
@@ -2790,7 +3036,7 @@ namespace Coordinator
             std::size_t leftCount, std::size_t rightCount, std::vector<TeamValueDetail::BipartiteFlowArc> arcs,
             TeamValueDetail::BipartiteFlowScratch & scratch,
             UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
-            TeamValueDetail::BipartiteFlowScratch & subScratch)
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
         {
             if (memo != nullptr && memo->total.has_value() && scratch.leftProfit.size() == leftCount &&
                 scratch.rightProfit.size() == rightCount && memo->arcs == arcs)
@@ -2820,9 +3066,12 @@ namespace Coordinator
             FwdMemo * localFwd = self.m_fast ? self.m_fast->forwardMemo.get() : nullptr;
 
             // Partition bipartite flow into independent Union-Find components and memoize each component losslessly.
-            DisjointSet dsu(leftCount + rightCount);
-            std::vector<std::uint8_t> leftActive(leftCount, 0);
-            std::vector<std::uint8_t> rightActive(rightCount, 0);
+            auto & dsu = fwdScratch.flowDsu;
+            dsu.reset(leftCount + rightCount);
+            auto & leftActive = fwdScratch.flowLeftActive;
+            auto & rightActive = fwdScratch.flowRightActive;
+            leftActive.assign(leftCount, 0);
+            rightActive.assign(rightCount, 0);
             for (const auto & a : arcs)
             {
                 if (a.left < leftCount && a.right < rightCount)
@@ -2832,16 +3081,14 @@ namespace Coordinator
                     dsu.unite(a.left, leftCount + a.right);
                 }
             }
-            std::vector<int> rootToComp(leftCount + rightCount, -1);
-            struct FlowCompBuild
-            {
-                std::vector<std::size_t> lefts;
-                std::vector<std::size_t> rights;
-                std::vector<TeamValueDetail::BipartiteFlowArc> compArcs;
-            };
-            std::vector<FlowCompBuild> comps;
-            std::vector<std::size_t> localLeftIdx(leftCount, 0);
-            std::vector<std::size_t> localRightIdx(rightCount, 0);
+            auto & rootToComp = fwdScratch.flowRootToComp;
+            rootToComp.assign(leftCount + rightCount, -1);
+            auto & comps = fwdScratch.flowComps;
+            std::size_t compCount = 0;
+            auto & localLeftIdx = fwdScratch.flowLocalLeftIdx;
+            auto & localRightIdx = fwdScratch.flowLocalRightIdx;
+            localLeftIdx.assign(leftCount, 0);
+            localRightIdx.assign(rightCount, 0);
             for (std::size_t l = 0; l < leftCount; ++l)
             {
                 if (leftActive[l] == 0)
@@ -2849,8 +3096,13 @@ namespace Coordinator
                 const std::size_t r = dsu.find(l);
                 if (rootToComp[r] < 0)
                 {
-                    rootToComp[r] = static_cast<int>(comps.size());
-                    comps.emplace_back();
+                    const std::size_t cid = compCount++;
+                    if (comps.size() < compCount)
+                        comps.emplace_back();
+                    comps[cid].lefts.clear();
+                    comps[cid].rights.clear();
+                    comps[cid].compArcs.clear();
+                    rootToComp[r] = static_cast<int>(cid);
                 }
                 auto & cb = comps[static_cast<std::size_t>(rootToComp[r])];
                 localLeftIdx[l] = cb.lefts.size();
@@ -2883,14 +3135,16 @@ namespace Coordinator
             scratch.rightProfit.assign(rightCount, 0);
             scratch.rightUsedFlow.assign(rightCount, 0);
             scratch.leftPrimaryRight.assign(leftCount, -1);
+            auto & subScratch = fwdScratch.subFlowScratch;
+            auto & key = fwdScratch.flowCompKeyScratch;
             MilliFunds total = 0;
-            for (auto & cb : comps)
+            for (std::size_t ci = 0; ci < compCount; ++ci)
             {
+                auto & cb = comps[ci];
                 if (cb.compArcs.empty())
                     continue;
                 const std::size_t cL = cb.lefts.size();
                 const std::size_t cR = cb.rights.size();
-                FwdMemo::FlowCompKey key;
                 key.leftCount = cL;
                 key.rightCount = cR;
                 std::size_t h = hashCombine(cL, cR);
@@ -2904,7 +3158,7 @@ namespace Coordinator
                     h = hashCombine(h, static_cast<std::size_t>(a.maxMeleeSlots));
                 }
                 key.hash = h;
-                key.arcs = std::move(cb.compArcs);
+                key.arcs.assign(cb.compArcs.begin(), cb.compArcs.end());
                 const FwdMemo::FlowCompVal * hit = nullptr;
                 if (masterFwd != nullptr)
                 {
@@ -2960,7 +3214,7 @@ namespace Coordinator
                         subScratch.rightUsedFlow, subScratch.leftPrimaryRight};
                     if (self.m_isWorkerClone)
                         localFwd->deltaFlowComp.emplace_back(key, val);
-                    localFwd->flowCompCache.try_emplace(std::move(key), std::move(val));
+                    localFwd->flowCompCache.try_emplace(key, std::move(val));
                 }
             }
             if (memo != nullptr)
@@ -2970,26 +3224,6 @@ namespace Coordinator
             }
             return total;
         }
-
-        struct ArcTradeOutcome
-        {
-            bool valid{false};
-            std::int32_t ft{0};
-            double baseDmg{0.0};
-            TerrainDefenseRule dDef{};
-            double dDefHp{0.0};
-            double rawHit{0.0};
-            double hit{0.0};
-            double dAfter{0.0};
-            MilliFunds dLoss{0};
-            int fireDist{1};
-            TerrainDefenseRule sDef{};
-            double sAfterSame{0.0};
-            MilliFunds sCtr{0};
-            MilliFunds baseNet{0};
-            MilliFunds wingmanPenalty{0};
-            MilliFunds net{0};
-        };
 
         static std::uint8_t computeReachableMeleeMask(
             const UnifiedTeamEvaluator & self,
@@ -3214,19 +3448,6 @@ namespace Coordinator
             out.valid = true;
             return out;
         }
-
-        struct PendingPass2FlowArc
-        {
-            std::size_t si{0};
-            std::size_t di{0};
-            ArcReachTiming timing;
-            ArcTradeOutcome trade;
-            bool pullbackEligible{false};
-            MilliFunds pbPen{0};
-            std::int32_t pbFt{0};
-            std::size_t contribStart{0};
-            std::size_t contribCount{0};
-        };
 
         static void populatePass2Candidates(
             int horizon,
@@ -4201,7 +4422,7 @@ namespace Coordinator
             buildPass2FlowArcs(
                 self, horizon, shooters, defenders, defOccGen, defOccGrid,
                 candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
-            solveSideFlow(self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
+            solveSideFlow(self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch);
 
             // Re-price non-Uncovered assignments using uncovered capacities before Min-Cut so cover is never double-counted.
             if (coverMode != Pass2ArcCoverMode::Uncovered)
@@ -4299,12 +4520,13 @@ namespace Coordinator
             auto & coverScratch = getCoverScratch(self, localCoverScratch);
             coverScratch.resetForSide(sCount, dCount);
             auto & arcContribs = fwdScratch.arcContribs;
-            std::vector<PendingPass2FlowArc> pendingArcs;
+            auto & pendingArcs = fwdScratch.pendingArcs;
+            pendingArcs.clear();
             pendingArcs.reserve(sCount * dCount);
             const bool canReuseF1Timing = reusableTimings != nullptr && defOccUnchanged &&
                 preF1Shooters.size() == sCount && preF1Defenders.size() == dCount;
             PullbackEscCache pullbackEscCache;
-            pullbackEscCache.init(self, dCount);
+            pullbackEscCache.init(self, dCount, &fwdScratch);
 
             for (std::size_t si = 0; si < sCount; ++si)
             {
@@ -4431,7 +4653,7 @@ namespace Coordinator
                     self, horizon, shooters, defenders, defOccGen, defOccGrid,
                     candidates, indirectArcs, coverScratch, flowArcs, totalLeft, extraOwner);
                 const MilliFunds flowTotal = solveSideFlow(
-                    self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch.subFlowScratch);
+                    self, totalLeft, dCount, std::move(flowArcs), scratch, memo, fwdScratch);
                 rightProfitOut = scratch.rightProfit;
                 rightUsedOut = scratch.rightUsedFlow;
                 leftProfitOut.assign(
@@ -6049,6 +6271,7 @@ namespace Coordinator
             const std::vector<int> & defKiGrid,
             const CoverBlockerOcc & shooterOcc,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
             std::vector<F1ArcCandidate> & f1ArcsOut,
             std::vector<F1ArcCandidate> & f1UncovArcsOut,
             bool & hasSharedF1CoverOut,
@@ -6061,7 +6284,8 @@ namespace Coordinator
             const std::size_t dCount = defenders.size();
             if (reusableTimingsOut != nullptr)
                 reusableTimingsOut->reset(sCount, dCount);
-            std::vector<std::uint8_t> defVisible(dCount, 1);
+            auto & defVisible = fwdScratch.f1DefVisible;
+            defVisible.assign(dCount, 1);
             for (std::size_t di = 0; di < dCount; ++di)
             {
                 const int dKi = defenders[di].ki;
@@ -6104,27 +6328,20 @@ namespace Coordinator
             }
 
             coverScratch.resetForSide(sCount, dCount);
-            std::vector<std::tuple<std::size_t, std::size_t, MilliFunds>> laterDirectProfits;
-            std::vector<std::uint8_t> targetHasF1Attacker(dCount, 0);
-            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> f1ArcContribs;
-            std::vector<std::uint8_t> f1CoverTouchCount(dCount, 0);
-            std::vector<std::size_t> f1CoverLastShooter(dCount, sCount);
-            struct PendingF1FloorArc
-            {
-                std::size_t si{0};
-                std::size_t di{0};
-                ArcReachTiming timing;
-                ArcTradeOutcome trade;
-            };
-            struct DeferredFloorTiming
-            {
-                std::size_t si{0};
-                std::size_t di{0};
-                double baseDmg{0.0};
-                ArcReachTiming timing;
-            };
-            std::vector<DeferredFloorTiming> deferredFloorTimings;
-            std::vector<PendingF1FloorArc> pendingFloorArcs;
+            auto & laterDirectProfits = fwdScratch.f1LaterDirectProfits;
+            laterDirectProfits.clear();
+            auto & targetHasF1Attacker = fwdScratch.f1TargetHasAttacker;
+            targetHasF1Attacker.assign(dCount, 0);
+            auto & f1ArcContribs = fwdScratch.f1ArcContribs;
+            f1ArcContribs.clear();
+            auto & f1CoverTouchCount = fwdScratch.f1CoverTouchCount;
+            f1CoverTouchCount.assign(dCount, 0);
+            auto & f1CoverLastShooter = fwdScratch.f1CoverLastShooter;
+            f1CoverLastShooter.assign(dCount, sCount);
+            auto & deferredFloorTimings = fwdScratch.f1DeferredFloorTimings;
+            deferredFloorTimings.clear();
+            auto & pendingFloorArcs = fwdScratch.f1PendingFloorArcs;
+            pendingFloorArcs.clear();
 
             for (std::size_t si = 0; si < sCount; ++si)
             {
@@ -6211,7 +6428,8 @@ namespace Coordinator
                 laterFloorByShooterOut.assign(sCount, 0);
                 return;
             }
-            std::vector<std::uint8_t> shooterHasF1Arc(sCount, 0);
+            auto & shooterHasF1Arc = fwdScratch.f1ShooterHasArc;
+            shooterHasF1Arc.assign(sCount, 0);
             for (const auto & a : f1ArcsOut)
                 shooterHasF1Arc[a.shooterIdx] = 1;
             if (hasSharedF1CoverOut)
@@ -6220,7 +6438,7 @@ namespace Coordinator
                     shooterHasF1Arc[a.shooterIdx] = 1;
             }
             PullbackEscCache f1PullbackEscCache;
-            f1PullbackEscCache.init(self, dCount);
+            f1PullbackEscCache.init(self, dCount, &fwdScratch);
             for (const auto & dt : deferredFloorTimings)
             {
                 const auto & s = shooters[dt.si];
@@ -6975,13 +7193,16 @@ namespace Coordinator
 
             UnifiedTeamEvaluator::CoverEvalScratch localCoverScratch;
             auto & coverScratch = getCoverScratch(self, localCoverScratch);
-            std::vector<F1ArcCandidate> f1Arcs;
-            std::vector<F1ArcCandidate> f1UncovArcs;
+            auto & f1Arcs = fwdScratch.f1ArcsScratch;
+            auto & f1UncovArcs = fwdScratch.f1UncovArcsScratch;
+            auto & laterFloorByShooter = fwdScratch.f1LaterFloorScratch;
+            f1Arcs.clear();
+            f1UncovArcs.clear();
+            laterFloorByShooter.clear();
             bool hasSharedF1Cover = false;
-            std::vector<MilliFunds> laterFloorByShooter;
             buildF1ArcsAndFloors(
                 self, horizon, shooters, defenders, defOccGen, defOccGrid, defKiGrid, shooterOcc,
-                coverScratch, f1Arcs, f1UncovArcs, hasSharedF1Cover,
+                coverScratch, fwdScratch, f1Arcs, f1UncovArcs, hasSharedF1Cover,
                 laterFloorByShooter, bestTurnOut, reusableTimingsOut);
 
             F1SideSolveResult solSolo = solveSideF1Core(

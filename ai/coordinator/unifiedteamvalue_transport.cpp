@@ -401,6 +401,14 @@ namespace Coordinator
         std::vector<std::uint32_t> indepTargetGen;
         std::vector<int> indepTargetOwner;
         std::array<InterceptionEvalCache, 2> interceptCacheScratch;
+        std::vector<FerryPropertyReservation> ferryTrialProperties;
+        std::vector<std::pair<int, MilliFunds>> ferryTrialReservations;
+        std::vector<std::pair<int, int>> ferryBestSafeUnload;
+        std::vector<int> ferryBestVirtUnloadAct;
+        std::vector<std::uint8_t> evalUsedPassenger;
+        std::vector<int> evalUsedVirtualCount;
+        std::vector<int> evalLoadedNowMask;
+        std::vector<int> evalConvoyCombatKis;
 
         void init()
         {
@@ -2542,12 +2550,18 @@ namespace Coordinator
                     return std::nullopt;
                 const FerryEvacOvermatch pEvacOv = ferryPassengerOvermatch(
                     self, static_cast<std::size_t>(pKi), horizon);
-                std::vector<FerryPropertyReservation> trialProperties;
-                std::vector<std::pair<int, MilliFunds>> trialReservations;
+                auto * trMemo = self.m_fast ? self.m_fast->transportMemo.get() : nullptr;
+                std::vector<FerryPropertyReservation> localTrialProperties;
+                std::vector<std::pair<int, MilliFunds>> localTrialReservations;
+                std::vector<std::pair<int, int>> localBestSafeUnload;
+                auto & trialProperties = trMemo != nullptr ? trMemo->ferryTrialProperties : localTrialProperties;
+                auto & trialReservations = trMemo != nullptr ? trMemo->ferryTrialReservations : localTrialReservations;
                 // Track zero-interception (actTurn, tLoad) per unloadTile to prune dominated docks losslessly.
-                std::vector<std::pair<int, int>> bestSafeUnload;
+                auto & bestSafeUnload = trMemo != nullptr ? trMemo->ferryBestSafeUnload : localBestSafeUnload;
                 if (unarmedHull)
                     bestSafeUnload.assign(self.m_cellCount, {UNIFIED_UNREACHABLE_COST, UNIFIED_UNREACHABLE_COST});
+                else
+                    bestSafeUnload.clear();
                 const bool canPruneCapperUb = unarmedHull && !pp.transportCapacity && pp.capper;
                 const int minPassCapTurns = canPruneCapperUb ? capTurnsAtHp(self, pKi, pHp) : 1;
                 const bool passRemovedFromStock = !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0;
@@ -2619,8 +2633,8 @@ namespace Coordinator
                         bid.embarkTile = info.embarks[candEmbIdx].embarkTile;
                         bid.dropTile = drop.dropTile;
                         bid.unloadTile = drop.unloadTile;
-                        bid.targetReservations = std::move(trialReservations);
-                        bid.propertyReservations = std::move(trialProperties);
+                        bid.targetReservations = trialReservations;
+                        bid.propertyReservations = trialProperties;
                     }
                 }
                 if (trStartTurn == 0 && pEvacOv.bookedLoss > 0 && cands->empty() && !info.drops.empty() && !info.embarks.empty() &&
@@ -2701,8 +2715,12 @@ namespace Coordinator
                     vp.siteTile, vp.movement, unloadDelay, horizon, forEnemy, claimedProps, spawnOffset, &interceptCache, trStartTurn);
                 if (!vCands)
                     return std::nullopt;
-                std::vector<FerryPropertyReservation> trialProperties;
-                std::vector<int> bestVirtUnloadAct(self.m_cellCount, UNIFIED_UNREACHABLE_COST);
+                auto * trMemo = self.m_fast ? self.m_fast->transportMemo.get() : nullptr;
+                std::vector<FerryPropertyReservation> localTrialProperties;
+                std::vector<int> localBestVirtUnloadAct;
+                auto & trialProperties = trMemo != nullptr ? trMemo->ferryTrialProperties : localTrialProperties;
+                auto & bestVirtUnloadAct = trMemo != nullptr ? trMemo->ferryBestVirtUnloadAct : localBestVirtUnloadAct;
+                bestVirtUnloadAct.assign(self.m_cellCount, UNIFIED_UNREACHABLE_COST);
                 for (const auto & cand : *vCands)
                 {
                     if (!fundFerryChoice(self))
@@ -2742,7 +2760,7 @@ namespace Coordinator
                         bid.dropTile = drop.dropTile;
                         bid.unloadTile = drop.unloadTile;
                         bid.targetReservations.clear();
-                        bid.propertyReservations = std::move(trialProperties);
+                        bid.propertyReservations = trialProperties;
                     }
                 }
             }
@@ -2789,8 +2807,11 @@ namespace Coordinator
                 const int minPassCapTurns = canPruneCapperUb ? capTurnsAtHp(self, pKi, pHp) : 1;
                 const bool passRemovedFromStock = !loadedNowMask.empty() && loadedNowMask[static_cast<std::size_t>(pKi)] != 0;
                 const MilliFunds evacSave = ferryEvacSaveFor(pEvacOv, pp.replacementCost, pHp, voyageLoadTurn);
-                std::vector<FerryPropertyReservation> trialProperties;
-                std::vector<std::pair<int, MilliFunds>> trialReservations;
+                auto * trMemo = self.m_fast ? self.m_fast->transportMemo.get() : nullptr;
+                std::vector<FerryPropertyReservation> localTrialProperties;
+                std::vector<std::pair<int, MilliFunds>> localTrialReservations;
+                auto & trialProperties = trMemo != nullptr ? trMemo->ferryTrialProperties : localTrialProperties;
+                auto & trialReservations = trMemo != nullptr ? trMemo->ferryTrialReservations : localTrialReservations;
                 for (const auto & drop : info.drops)
                 {
                     if (!fundFerryChoice(self))
@@ -2868,8 +2889,8 @@ namespace Coordinator
                         bid.embarkTile = voyageEmbarkTile;
                         bid.dropTile = drop.dropTile;
                         bid.unloadTile = drop.unloadTile;
-                        bid.targetReservations = std::move(trialReservations);
-                        bid.propertyReservations = std::move(trialProperties);
+                        bid.targetReservations = trialReservations;
+                        bid.propertyReservations = trialProperties;
                     }
                 }
             }
@@ -3265,16 +3286,25 @@ namespace Coordinator
                 return std::nullopt;
             if (independent->applicable)
                 return independent->gain;
-            std::vector<std::uint8_t> usedPassenger(self.m_unitCount, 0);
-            std::vector<int> usedVirtualCount(self.m_cellCount, 0);
-            std::vector<int> loadedNowMask(self.m_unitCount, 0);
+            auto * trMemo = self.m_fast ? self.m_fast->transportMemo.get() : nullptr;
+            std::vector<std::uint8_t> localUsedPassenger;
+            std::vector<int> localUsedVirtualCount;
+            std::vector<int> localLoadedNowMask;
+            std::vector<int> localConvoyCombatKis;
+            auto & usedPassenger = trMemo != nullptr ? trMemo->evalUsedPassenger : localUsedPassenger;
+            auto & usedVirtualCount = trMemo != nullptr ? trMemo->evalUsedVirtualCount : localUsedVirtualCount;
+            auto & loadedNowMask = trMemo != nullptr ? trMemo->evalLoadedNowMask : localLoadedNowMask;
+            auto & convoyCombatKis = trMemo != nullptr ? trMemo->evalConvoyCombatKis : localConvoyCombatKis;
+            usedPassenger.assign(self.m_unitCount, 0);
+            usedVirtualCount.assign(self.m_cellCount, 0);
+            loadedNowMask.assign(self.m_unitCount, 0);
             for (const auto & lr : loadActions)
             {
                 if (lr.passKi >= 0 && static_cast<std::size_t>(lr.passKi) < self.m_unitCount)
                     loadedNowMask[static_cast<std::size_t>(lr.passKi)] = 1;
             }
             // Pool convoy combat cargo so multi-Lander beaches unlock guarded towns/artillery screens (Phase D 14d-3).
-            std::vector<int> convoyCombatKis;
+            convoyCombatKis.clear();
             for (const int idx : transportIndexOrder)
             {
                 const auto & tInfo = self.m_static->friendlyTransports[static_cast<std::size_t>(idx)];
@@ -3480,8 +3510,10 @@ namespace Coordinator
                         TilePoint bestUnloadTile = INVALID_TILE;
                         std::vector<std::pair<int, MilliFunds>> bestTargetReservations;
                         std::vector<FerryPropertyReservation> bestPropertyReservations;
-                        std::vector<FerryPropertyReservation> trialProperties;
-                        std::vector<std::pair<int, MilliFunds>> combatTargetsOut;
+                        std::vector<FerryPropertyReservation> localTrialProperties;
+                        std::vector<std::pair<int, MilliFunds>> localCombatTargetsOut;
+                        auto & trialProperties = trMemo != nullptr ? trMemo->ferryTrialProperties : localTrialProperties;
+                        auto & combatTargetsOut = trMemo != nullptr ? trMemo->ferryTrialReservations : localCombatTargetsOut;
                         for (std::size_t ai = 0; ai < aboardList.size(); ++ai)
                         {
                             if (deliveredAboard[ai] != 0)
@@ -3576,8 +3608,8 @@ namespace Coordinator
                                     bestTrRemHp = trialTrRemHp;
                                     bestTarget = drop.dropTile;
                                     bestUnloadTile = drop.unloadTile;
-                                    bestTargetReservations = std::move(combatTargetsOut);
-                                    bestPropertyReservations = std::move(trialProperties);
+                                    bestTargetReservations = combatTargetsOut;
+                                    bestPropertyReservations = trialProperties;
                                 }
                             }
                         }
