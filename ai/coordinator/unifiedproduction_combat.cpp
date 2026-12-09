@@ -3448,8 +3448,20 @@ namespace Coordinator
                 }
                 const BaseT1Key t1Key{stKey, spawnTurn, combatView.effDirectVehicles,
                                       meta.maroonedGroundLandmass && canUseCombatBoard};
-                auto t1It = m_fast->baseT1Cache.find(t1Key);
-                if (t1It == m_fast->baseT1Cache.end())
+                const std::vector<FastCache::BaseT1Entry> * baseT1Entries = nullptr;
+                if (const auto t1It = m_fast->baseT1Cache.find(t1Key); t1It != m_fast->baseT1Cache.end())
+                {
+                    baseT1Entries = &t1It->second;
+                }
+                else if (m_fast->masterTomorrowReadCache != nullptr)
+                {
+                    if (const auto mIt = m_fast->masterTomorrowReadCache->baseT1Cache.find(t1Key);
+                        mIt != m_fast->masterTomorrowReadCache->baseT1Cache.end())
+                    {
+                        baseT1Entries = &mIt->second;
+                    }
+                }
+                if (baseT1Entries == nullptr)
                 {
                     std::vector<FastCache::BaseT1Entry> entries;
                     entries.reserve(waveTargetIdxList.size());
@@ -3466,7 +3478,8 @@ namespace Coordinator
                         if (a.gain != b.gain) return a.gain > b.gain;
                         return a.origIdx < b.origIdx;
                     });
-                    t1It = m_fast->baseT1Cache.emplace(t1Key, std::move(entries)).first;
+                    const auto [insIt, _] = m_fast->baseT1Cache.emplace(t1Key, std::move(entries));
+                    baseT1Entries = &insIt->second;
                 }
                 DynamicBitMask dirtyT1Mask;
                 const bool anyDirtyCounter = dirtyCounterMask.any();
@@ -3492,7 +3505,7 @@ namespace Coordinator
                         dirtyT1Mask.set(ei);
                 }
                 std::uint16_t bestOrigIdx = std::numeric_limits<std::uint16_t>::max();
-                for (const auto & e : t1It->second)
+                for (const auto & e : *baseT1Entries)
                 {
                     if (dirtyT1Mask.test(static_cast<std::size_t>(e.ei)))
                         continue;

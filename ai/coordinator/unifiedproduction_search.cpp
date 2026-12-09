@@ -265,22 +265,35 @@ namespace Coordinator
                 tsd.maxInterceptLoss < Access::templateCostFor(mdl, siteIdx, tmplIdx, spawnTurn);
         }
 
-        void prewarmFutureSitesBeforeFreeze(const UnifiedProductionModel & mdl, std::span<const int> futureSites)
+        void prewarmWaveSites(
+            const UnifiedProductionModel & mdl, std::span<const int> waveSites,
+            std::int32_t wave, const GreedyTurnOutcome & rootState)
         {
             const auto & input = Access::input(mdl);
-            for (const int sIdx : futureSites)
+            for (const int sIdx : waveSites)
             {
                 if (sIdx < 0 || static_cast<std::size_t>(sIdx) >= input.sites.size())
                     continue;
                 for (const int ti : input.sites[static_cast<std::size_t>(sIdx)].buildableTemplateIndices)
                 {
-                    if (ti >= 0 && static_cast<std::size_t>(ti) < input.templates.size())
-                    {
-                        Access::ensureSiteTmplPrecomputed(mdl, sIdx, ti);
-                        Access::ensureDynSiteTmplCombat(mdl, sIdx, ti);
-                    }
+                    if (ti < 0 || static_cast<std::size_t>(ti) >= input.templates.size())
+                        continue;
+                    Access::ensureSiteTmplPrecomputed(mdl, sIdx, ti);
+                    Access::ensureDynSiteTmplCombat(mdl, sIdx, ti);
+                    const auto & tmpl = input.templates[static_cast<std::size_t>(ti)];
+                    // Prewarm master baseT1Cache once before freeze so parallel workers avoid cold T1 duplication.
+                    if (tmpl.hasWeapons && tmpl.canMoveAndFire && tmpl.minRange <= 1 && !input.enemies.empty())
+                        (void)Access::quotePurchaseReadOnly(mdl, sIdx, ti, wave, rootState);
                 }
             }
+        }
+
+        void prewarmFutureSitesBeforeFreeze(
+            const UnifiedProductionModel & mdl, std::span<const int> todaySites,
+            std::span<const int> futureSites, const GreedyTurnOutcome & rootState)
+        {
+            prewarmWaveSites(mdl, todaySites, 0, rootState);
+            prewarmWaveSites(mdl, futureSites, 1, rootState);
         }
 
         struct TomorrowEntryRef
@@ -2136,32 +2149,103 @@ namespace Coordinator
                 part.cost = c;
                 const bool skipBasePaidFerry = tmpl.canCapture && base.boughtCapperTransportSlots > 0 &&
                     corners.paidFerryCaptureCeiling > 0 && fast != nullptr;
-                if (skipBasePaidFerry)
+                GreedyTurnOutcome baseNoPfStorage;
+                const GreedyTurnOutcome & baseForQuote = [&]() -> const GreedyTurnOutcome & {
+                    if (skipBasePaidFerry)
+                    {
+                        baseNoPfStorage = base;
+                        baseNoPfStorage.boughtCapperTransportSlots = 0;
+                        return baseNoPfStorage;
+                    }
+                    return base;
+                }();
+                CachedTemplateScore baseSlot;
+                const bool baseOverrun = wave > 0 && fast != nullptr &&
+                    Access::isSiteOverrunAt(
+                        mdl, siteIdx, wave, baseForQuote.coverage,
+                        ProdInternal::frontBoughtCapAt(fast->snap().siteFrontComp, siteIdx, baseForQuote.frontBoughtCap));
+                accumulateOptimisticQuoteParts(
+                    Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, wave, baseForQuote, baseSlot), part);
+                if (baseOverrun)
+                    baseSlot.validMask = 0;
+                const bool keepCapAcrossSameCov = !baseOverrun && baseForQuote.boughtCapperTransportSlots == 0;
+                const bool padCanVary = wave == 0 && hasPadE0;
+                std::uint8_t baseKeepMask = 0;
+                if (!baseOverrun)
                 {
-                    GreedyTurnOutcome baseNoPf = base;
-                    baseNoPf.boughtCapperTransportSlots = 0;
-                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, baseNoPf), part);
-                }
-                else
-                {
-                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, base), part);
+                    baseKeepMask |= CachedTemplateScore::VALID_RESUP;
+                    if (!tmpl.canCapture || keepCapAcrossSameCov)
+                        baseKeepMask |= CachedTemplateScore::VALID_CAP;
+                    if (!tmpl.hasWeapons)
+                        baseKeepMask |= CachedTemplateScore::VALID_CBT;
+                    if (!tmpl.isTransporter)
+                        baseKeepMask |= CachedTemplateScore::VALID_TR;
+                    if (!padCanVary)
+                        baseKeepMask |= CachedTemplateScore::VALID_E0;
                 }
                 if (noEnemies)
                 {
                     // With no enemies, combat/screen/E0 are zero and screenAndTr dominates directCombat/indirectCombat/capperUnlocked.
-                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr), part);
+                    CachedTemplateScore scrSlot = baseSlot;
+                    scrSlot.validMask &= baseKeepMask;
+                    accumulateOptimisticQuoteParts(
+                        Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, wave, corners.screenAndTr, scrSlot), part);
                 }
                 else
                 {
-                    const bool pureTransport = tmpl.isTransporter && !tmpl.hasWeapons && !tmpl.canCapture;
-                    if (!pureTransport)
+                    CachedTemplateScore scrSlot = baseSlot;
+                    scrSlot.validMask &= baseKeepMask;
+                    if (tmpl.hasWeapons || (baseOverrun && !tmpl.canCapture && !tmpl.isTransporter))
                     {
-                        accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.directCombat), part);
-                        accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.indirectCombat), part);
+                        CachedTemplateScore dirSlot = baseSlot;
+                        dirSlot.validMask &= baseKeepMask;
+                        accumulateOptimisticQuoteParts(
+                            Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, wave, corners.directCombat, dirSlot), part);
+                        const bool isIndirect = tmpl.minRange > 1 || tmpl.maxRange > 1;
+                        const bool groundChokeNonMonotone =
+                            tmpl.canMoveAndFire && tmpl.minRange == 1 &&
+                            ProdInternal::isGroundDomainUnit(tmpl.unitType, tmpl.bypassesGroundDefense) &&
+                            Access::totalFrontDirectSlots(mdl) > 0 && base.directVehicles > 0;
+                        if (tmpl.hasWeapons &&
+                            (isIndirect || ProdInternal::isNavalUnitType(tmpl.unitType) || groundChokeNonMonotone))
+                        {
+                            CachedTemplateScore indSlot = dirSlot;
+                            indSlot.validMask &= static_cast<std::uint8_t>(
+                                ~(CachedTemplateScore::VALID_CBT | CachedTemplateScore::VALID_SCR));
+                            accumulateOptimisticQuoteParts(
+                                Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, wave, corners.indirectCombat, indSlot), part);
+                        }
+                        if (!baseOverrun && padCanVary)
+                        {
+                            scrSlot.e0 = dirSlot.e0;
+                            scrSlot.validMask |= CachedTemplateScore::VALID_E0;
+                        }
                     }
-                    accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.screenAndTr), part);
+                    accumulateOptimisticQuoteParts(
+                        Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, wave, corners.screenAndTr, scrSlot), part);
                     if (tmpl.canCapture || tmpl.isTransporter)
-                        accumulateOptimisticQuoteParts(Access::quotePurchaseReadOnly(mdl, siteIdx, ti, wave, corners.capperUnlocked), part);
+                    {
+                        CachedTemplateScore capSlot = scrSlot;
+                        if (baseOverrun)
+                        {
+                            capSlot.validMask = 0;
+                        }
+                        else
+                        {
+                            std::uint8_t capKeep = CachedTemplateScore::VALID_RESUP;
+                            if (!tmpl.canCapture)
+                                capKeep |= CachedTemplateScore::VALID_CAP;
+                            if (!tmpl.hasWeapons)
+                                capKeep |= CachedTemplateScore::VALID_CBT;
+                            if (!tmpl.isTransporter)
+                                capKeep |= CachedTemplateScore::VALID_TR;
+                            if (!padCanVary)
+                                capKeep |= CachedTemplateScore::VALID_E0;
+                            capSlot.validMask &= capKeep;
+                        }
+                        accumulateOptimisticQuoteParts(
+                            Access::scoreSiteTemplateIncremental(mdl, siteIdx, ti, wave, corners.capperUnlocked, capSlot), part);
+                    }
                 }
                 if (tmpl.canCapture && corners.paidFerryCaptureCeiling > 0 && fast != nullptr)
                 {
@@ -3677,6 +3761,95 @@ namespace Coordinator
             return static_cast<MilliFunds>(std::min<__int128>(total, std::numeric_limits<MilliFunds>::max()));
         }
 
+        bool tryProbeTomorrowCacheReadOnly(
+            const UnifiedProductionModel & mdl, std::span<const int> futureSites,
+            const GreedyTurnOutcome & state, bool projectActiveClaims, MilliFunds & valueOut)
+        {
+            const auto & input = Access::input(mdl);
+            const auto * fast = Access::fastPtr(mdl);
+            if (fast == nullptr || relaxedExtraBudget(*fast) != 0 ||
+                input.horizonTurns <= 2 || futureSites.empty())
+            {
+                return false;
+            }
+            const MilliFunds waveFunds = std::max<MilliFunds>(
+                0, state.remainingFunds + Access::scheduledIncomeForWave(mdl, 1, state.claims) - input.nextTurnRepairBill);
+            const bool reuseCashRange = !input.disableSearchBounds;
+            const std::size_t enemyCount = input.enemies.size();
+            std::vector<std::int32_t> fallbackStops;
+            const bool hasValidStops = state.threatStopTurns.size() == enemyCount;
+            if (!hasValidStops)
+                fallbackStops.assign(enemyCount, input.horizonTurns);
+            const std::span<const std::int32_t> initStopTurns = hasValidStops
+                ? std::span<const std::int32_t>(state.threatStopTurns)
+                : std::span<const std::int32_t>(fallbackStops);
+            const DynamicBitMask liveDawnSeats = fast->snap().transportTablesReady
+                ? keepLiveFerrySeats(state.capperFerrySeatState, fast->snap().totalWaitingLiveTransportSlots)
+                : state.capperFerrySeatState;
+            DynamicBitMask futureObsMask;
+            const DynamicBitMask * observedFuture =
+                buildFutureCarryCoverageReadMask(mdl, futureSites, 1, futureObsMask);
+            auto & mutFast = const_cast<FastCache &>(*fast);
+            auto & coverageBits = mutFast.scratchProjectedCovBits;
+            auto & stopKey = mutFast.scratchProjectedStopKey;
+            coverageBits.resize(state.coverage.size());
+            if (observedFuture != nullptr)
+            {
+                for (std::size_t i = 0; i < state.coverage.size(); ++i)
+                    coverageBits[i] = observedFuture->test(i) ? std::bit_cast<std::uint64_t>(state.coverage[i]) : 0;
+                stopKey.resize(initStopTurns.size());
+                for (std::size_t i = 0; i < initStopTurns.size(); ++i)
+                    stopKey[i] = observedFuture->test(i) ? initStopTurns[i] : input.horizonTurns;
+                appendCoveredReliefKey(stopKey, state.coveredRelief, observedFuture);
+            }
+            else
+            {
+                stopKey.assign(initStopTurns.begin(), initStopTurns.end());
+                appendCoveredReliefKey(stopKey, state.coveredRelief);
+                std::ranges::transform(state.coverage, coverageBits.begin(), [](double value) {
+                    return std::bit_cast<std::uint64_t>(value);
+                });
+            }
+            const std::int32_t normCombatCnt =
+                (state.directCapital > 0 || state.combatCount > 0 || input.totalFriendlyCombatCapital > 0) ? 1 : 0;
+            const std::int32_t normCapperCnt =
+                (fast->anyTransportTemplate || fast->snap().totalWaitingLiveTransportSlots > 0)
+                    ? state.capperCount : 0;
+            const NavalState normNaval = normalizeCacheNaval(fast, state.naval);
+            const FastCache::TomorrowCacheKeyView view{
+                1, reuseCashRange ? 0 : waveFunds, state.directCapital, state.directVehicles, normCombatCnt,
+                state.screens.additionalBodies, state.screens.assignedVehicles, state.indirectCount,
+                normCapperCnt, normNaval, projectActiveClaims, state.combatTransportSlots,
+                state.boughtCombatTransportSlots, 0, state.boughtTotalCapperTransportSlots,
+                state.boughtCombatTrSiteMask.view(), state.supportReservationMask.view(), liveDawnSeats.view(), {},
+                futureSites, coverageBits, state.claims, stopKey, {}};
+            if (const auto it = fast->tomorrowCache.find(view); it != fast->tomorrowCache.end())
+            {
+                if (const auto hit = reuseCashRange
+                    ? it->second.find(waveFunds)
+                    : std::optional<FastCache::TomorrowCashInterval>{{it->second.value, it->second.minFunds, it->second.maxFunds}})
+                {
+                    valueOut = hit->value;
+                    return true;
+                }
+            }
+            if (fast->masterTomorrowReadCache != nullptr)
+            {
+                if (const auto it = fast->masterTomorrowReadCache->tomorrowCache.find(view);
+                    it != fast->masterTomorrowReadCache->tomorrowCache.end())
+                {
+                    if (const auto hit = reuseCashRange
+                        ? it->second.find(waveFunds)
+                        : std::optional<FastCache::TomorrowCashInterval>{{it->second.value, it->second.minFunds, it->second.maxFunds}})
+                    {
+                        valueOut = hit->value;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         void considerExactLeaf(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             const GreedyTurnOutcome & leafState, const std::vector<ProductionBuildOrder> & leafOrders,
@@ -3723,8 +3896,23 @@ namespace Coordinator
                         recordPrunedLeaf(saturatingAddFunds(leafState.utility, rootTmrwUb));
                         return;
                     }
-                    if (!leafOrders.empty())
+                    MilliFunds probedTomorrow = 0;
+                    const bool hitTomorrowCache = !leafOrders.empty() &&
+                        tryProbeTomorrowCacheReadOnly(mdl, ctx.futureSites, leafState, ctx.projectActiveClaims, probedTomorrow);
+                    if (hitTomorrowCache)
+                    {
+                        if (probedTomorrow < floorHint)
+                        {
+                            // probedTomorrow is an exact cached value, so record it as a leaf to preserve cold==warm LOO certification.
+                            if (ctx.leaveOneOut != nullptr && !fast.relaxPaidFerryPassengerCollisions)
+                                ctx.leaveOneOut->recordLeaf(input, ctx.sites, leafOrders, saturatingAddFunds(leafState.utility, probedTomorrow));
+                            return;
+                        }
+                    }
+                    else if (!leafOrders.empty())
+                    {
                         leafSbPtr = findOrFillStateBoundEntry(ctx, mdl, ctx.sites.size(), leafState);
+                    }
                     if (leafSbPtr != nullptr)
                     {
                         const MilliFunds sbTmrwUb = evalTomorrowUpperBoundAtBudget(
@@ -5356,6 +5544,28 @@ namespace Coordinator
                 keySites, covBitsOut, claimsOut, stopKeyOut, state.frontBoughtCap};
         }
 
+        bool stateMatchesRootWave1Inputs(const GreedyTurnOutcome & a, const GreedyTurnOutcome & b) noexcept
+        {
+            return a.directCapital == b.directCapital && a.directVehicles == b.directVehicles &&
+                a.combatCount == b.combatCount && a.indirectCount == b.indirectCount &&
+                a.capperCount == b.capperCount &&
+                a.screens.additionalBodies == b.screens.additionalBodies &&
+                a.screens.assignedVehicles == b.screens.assignedVehicles &&
+                a.naval == b.naval &&
+                a.combatTransportSlots == b.combatTransportSlots &&
+                a.boughtCombatTransportSlots == b.boughtCombatTransportSlots &&
+                a.boughtCapperTransportSlots == b.boughtCapperTransportSlots &&
+                a.boughtTotalCapperTransportSlots == b.boughtTotalCapperTransportSlots &&
+                a.boughtCombatTrSiteMask == b.boughtCombatTrSiteMask &&
+                a.supportReservationMask == b.supportReservationMask &&
+                a.capperFerrySeatState == b.capperFerrySeatState &&
+                a.absorbedE0StrikerMask == b.absorbedE0StrikerMask &&
+                a.coverage == b.coverage && a.claims == b.claims &&
+                a.threatStopTurns == b.threatStopTurns &&
+                a.coveredRelief == b.coveredRelief &&
+                a.frontBoughtCap == b.frontBoughtCap;
+        }
+
         const FastCache::StateBoundEntry * findOrFillStateBoundEntry(
             const ExactSearchCtx & ctx, const UnifiedProductionModel & mdl,
             std::size_t pos, const GreedyTurnOutcome & state)
@@ -5392,7 +5602,10 @@ namespace Coordinator
                 }
             }
             const MilliFunds maxW1Budget = bt.wave1MaxIncome + ctx.funds;
-            evalStateWave1UpperBound(ctx, mdl, pos, state, maxW1Budget, entry.wave1Hull);
+            if (stateMatchesRootWave1Inputs(state, ctx.rootState))
+                entry.wave1Hull = bt.wave1SlopeHull;
+            else
+                evalStateWave1UpperBound(ctx, mdl, pos, state, maxW1Budget, entry.wave1Hull);
             entry.carryAboveOrdMergedHull = bt.carryAboveOrdMergedHull;
             entry.allCarryMergedHull = bt.allCarryMergedHull;
             entry.carryWaveSum = bt.carryWaveSum;
@@ -9292,66 +9505,87 @@ namespace Coordinator
             }
             const int initialBranchCount = static_cast<int>(rootBranches.size());
             if (initialBranchCount >= PROD_PARALLEL_EXACT_MIN_BRANCHES && nSites > 1 &&
-                !m_fast->anyTransportTemplate && m_fast->snap().guardedFerryEnemyList.empty() &&
-                !rootBranches[0].stagedCapper && !rootBranches[0].stagedCapTrPending)
+                m_fast->snap().guardedFerryEnemyList.empty())
             {
-                const ExactRootBranch topBr = rootBranches[0];
                 const int site1 = sites[1];
-                std::vector<ExactRootBranch> expanded0;
-                bool expanded0Exhausted = false;
-                if (static_cast<std::size_t>(site1) >= m_fast->siteMinBuildableCost.size() ||
-                    topBr.state.remainingFunds >= m_fast->siteMinBuildableCost[static_cast<std::size_t>(site1)])
+                const std::size_t skipBrIdx = static_cast<std::size_t>(initialBranchCount - 1);
+                const std::array<std::size_t, 2> splitIndices{std::size_t{0}, skipBrIdx};
+                const std::size_t splitCount = skipBrIdx > 0 ? splitIndices.size() : std::size_t{1};
+                for (std::size_t si = 0; si < splitCount; ++si)
                 {
-                    std::vector<CachedTemplateScore> s1Slots(
-                        m_input.sites[static_cast<std::size_t>(site1)].buildableTemplateIndices.size());
-                    const auto combined1 = buildExactSiteCandidates(ctx, *this, 1, site1, topBr.state, &s1Slots, rootCandWork);
-                    for (const auto & sc1 : combined1)
+                    const std::size_t brIdx = splitIndices[si];
+                    if (best.budgetExhausted || brIdx >= rootBranches.size())
+                        break;
+                    const auto & curBr = rootBranches[brIdx];
+                    if (curBr.state.boughtCapperTransportSlots != 0 ||
+                        curBr.state.boughtCombatTransportSlots != 0 ||
+                        curBr.stagedCapper || curBr.stagedCapTrPending)
                     {
-                        const int ti = sc1.templateIndex;
-                        if (ti < 0 || ti >= static_cast<int>(m_input.templates.size()))
-                            continue;
-                        const MilliFunds tCost = templateCostFor(site1, ti, 0);
-                        if (tCost <= 0 || tCost > topBr.state.remainingFunds)
-                            continue;
-                        auto next1 = topBr.state;
-                        CandidateScore cSc1 = sc1;
-                        bool staged1 = false;
-                        if (m_input.templates[static_cast<std::size_t>(ti)].canCapture)
-                        {
-                            if (!rootWork.charge(elementaryProdEvalCost(m_input)))
-                            {
-                                expanded0Exhausted = true;
-                                break;
-                            }
-                            cSc1 = quotePurchase(site1, ti, 0, next1, true, nullptr, &rootWork);
-                            if (rootWork.exhausted)
-                            {
-                                expanded0Exhausted = true;
-                                break;
-                            }
-                            staged1 = cSc1.utility <= 0 && canStageWave0Capper(ctx, *this, 1, site1, ti, topBr.state, cSc1);
-                            if (cSc1.utility <= 0 && !staged1)
-                                continue;
-                        }
-                        advancePurchase(next1, cSc1, site1);
-                        ExactRootBranch ch{std::move(next1), topBr.orders, topBr.orderSiteTmpl, staged1, false, 2};
-                        ch.orders.push_back(purchaseOrder(site1, cSc1));
-                        ch.orderSiteTmpl.emplace_back(site1, ti);
-                        expanded0.push_back(std::move(ch));
+                        continue;
                     }
-                }
-                if (expanded0Exhausted)
-                {
-                    best.budgetExhausted = true;
-                }
-                else
-                {
-                    expanded0.push_back(ExactRootBranch{topBr.state, topBr.orders, topBr.orderSiteTmpl, false, false, 2});
-                    if (!expanded0.empty())
+                    const ExactRootBranch parentBr = curBr;
+                    std::vector<ExactRootBranch> expanded;
+                    bool expandedExhausted = false;
+                    if (static_cast<std::size_t>(site1) >= m_fast->siteMinBuildableCost.size() ||
+                        parentBr.state.remainingFunds >= m_fast->siteMinBuildableCost[static_cast<std::size_t>(site1)])
                     {
-                        rootBranches[0] = std::move(expanded0[0]);
-                        for (std::size_t ei = 1; ei < expanded0.size(); ++ei)
-                            rootBranches.push_back(std::move(expanded0[ei]));
+                        std::vector<CachedTemplateScore> s1Slots(
+                            m_input.sites[static_cast<std::size_t>(site1)].buildableTemplateIndices.size());
+                        const auto combined1 = buildExactSiteCandidates(ctx, *this, 1, site1, parentBr.state, &s1Slots, rootCandWork);
+                        for (const auto & sc1 : combined1)
+                        {
+                            const int ti = sc1.templateIndex;
+                            if (ti < 0 || ti >= static_cast<int>(m_input.templates.size()))
+                                continue;
+                            const MilliFunds tCost = templateCostFor(site1, ti, 0);
+                            if (tCost <= 0 || tCost > parentBr.state.remainingFunds)
+                                continue;
+                            auto next1 = parentBr.state;
+                            CandidateScore cSc1 = sc1;
+                            bool staged1 = false;
+                            bool stagedCapTr1 = false;
+                            const auto & tmpl1 = m_input.templates[static_cast<std::size_t>(ti)];
+                            if (tmpl1.canCapture || tmpl1.isTransporter || sc1.usedCombatTransport)
+                            {
+                                if (!rootWork.charge(elementaryProdEvalCost(m_input)))
+                                {
+                                    expandedExhausted = true;
+                                    break;
+                                }
+                                cSc1 = quotePurchase(site1, ti, 0, next1, true, nullptr, &rootWork);
+                                if (rootWork.exhausted)
+                                {
+                                    expandedExhausted = true;
+                                    break;
+                                }
+                                staged1 = cSc1.utility <= 0 && canStageWave0Capper(ctx, *this, 1, site1, ti, parentBr.state, cSc1);
+                                const bool stagedCombatTr1 =
+                                    cSc1.utility <= 0 && canStageCombatFerryHelper(*this, site1, ti, 0, parentBr.state, cSc1);
+                                stagedCapTr1 = cSc1.utility <= 0 && !stagedCombatTr1 &&
+                                    canStageExactCapperFerry(ctx, *this, 1, site1, ti, parentBr.state, cSc1);
+                                if (cSc1.utility <= 0 && !stagedCombatTr1 && !stagedCapTr1 && !staged1)
+                                    continue;
+                            }
+                            advancePurchase(next1, cSc1, site1);
+                            ExactRootBranch ch{std::move(next1), parentBr.orders, parentBr.orderSiteTmpl, staged1, stagedCapTr1, 2};
+                            ch.orders.push_back(purchaseOrder(site1, cSc1));
+                            ch.orderSiteTmpl.emplace_back(site1, ti);
+                            expanded.push_back(std::move(ch));
+                        }
+                    }
+                    if (expandedExhausted)
+                    {
+                        best.budgetExhausted = true;
+                    }
+                    else
+                    {
+                        expanded.push_back(ExactRootBranch{parentBr.state, parentBr.orders, parentBr.orderSiteTmpl, false, false, 2});
+                        if (!expanded.empty())
+                        {
+                            rootBranches[brIdx] = std::move(expanded[0]);
+                            for (std::size_t ei = 1; ei < expanded.size(); ++ei)
+                                rootBranches.push_back(std::move(expanded[ei]));
+                        }
                     }
                 }
             }
@@ -9371,7 +9605,7 @@ namespace Coordinator
 
                 finishPhase(&FastCache::ProdProfileStats::exactRootNs);
                 if (!activeBranches.empty())
-                    prewarmFutureSitesBeforeFreeze(*this, futureSites);
+                    prewarmFutureSitesBeforeFreeze(*this, sites, futureSites, rootState);
                 finishPhase(&FastCache::ProdProfileStats::exactPrewarmNs);
 
                 const bool useParallelPool = exactThreads > 1 && branchCount > 1 && !detail::threadLocalInUnifiedPool();
