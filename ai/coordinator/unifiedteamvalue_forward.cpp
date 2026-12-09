@@ -1463,7 +1463,7 @@ namespace Coordinator
             return minTurns;
         }
 
-        static void collectReachableIndirectRingSquares(
+        static bool collectReachableIndirectRingSquares(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & s,
             const FwdUnitEntry & d,
@@ -1475,7 +1475,7 @@ namespace Coordinator
             out.clear();
             const int sEffGrid = self.effectiveGridId(s.grid);
             if (s.move <= 0 || sEffGrid < 0 || static_cast<std::size_t>(sEffGrid) >= self.m_local.grids.size())
-                return;
+                return false;
             const auto & sGrid = self.m_local.grids[static_cast<std::size_t>(sEffGrid)];
             const int sMinStep = self.gridMinStepCost(sEffGrid);
             const int mapWidth = self.m_local.width;
@@ -1484,6 +1484,7 @@ namespace Coordinator
             const int x1 = std::min(self.m_local.width - 1, d.pos.x + s.maxR);
             const int y0 = std::max(0, d.pos.y - s.maxR);
             const int y1 = std::min(self.m_local.height - 1, d.pos.y + s.maxR);
+            std::vector<TilePoint> occFallback;
             for (int sy = y0; sy <= y1; ++sy)
             {
                 for (int sx = x0; sx <= x1; ++sx)
@@ -1497,7 +1498,10 @@ namespace Coordinator
                     const std::size_t cell = mapWidth > 0
                         ? (static_cast<std::size_t>(sy) * static_cast<std::size_t>(mapWidth) + static_cast<std::size_t>(sx))
                         : 0;
-                    if (defOccGen != 0 && mapWidth > 0 && cell < defOccGrid.size() && defOccGrid[cell] == defOccGen)
+                    const bool isDefOcc = defOccGen != 0 && mapWidth > 0 &&
+                        cell < defOccGrid.size() && defOccGrid[cell] == defOccGen;
+                    // Skip occupied fallback work once any open ring square has been found.
+                    if (isDefOcc && !out.empty())
                         continue;
                     if (sTurnField != nullptr)
                     {
@@ -1531,9 +1535,18 @@ namespace Coordinator
                             }
                         }
                     }
-                    out.push_back(sq);
+                    if (isDefOcc)
+                        occFallback.push_back(sq);
+                    else
+                        out.push_back(sq);
                 }
             }
+            if (out.empty() && !occFallback.empty())
+            {
+                out.assign(occFallback.begin(), occFallback.end());
+                return true;
+            }
+            return false;
         }
 
         static UnifiedTeamEvaluator::CoverEvalScratch & getCoverScratch(
@@ -2227,7 +2240,8 @@ namespace Coordinator
             UnifiedTeamEvaluator::CoverEvalScratch * coverScratch = nullptr,
             bool hasMinDefBound = false,
             bool useFullGross = false,
-            MilliFunds totalMaxGross = 0)
+            MilliFunds totalMaxGross = 0,
+            bool allowSelfTileCover = false)
         {
             const auto & att = shooters[si];
             const MilliFunds maxPen = std::min(arcNet, unitLiveTotalCap(att, attPostHp));
@@ -2251,7 +2265,7 @@ namespace Coordinator
                         remMaxGross = remMaxGross >= ecBound ? (remMaxGross - ecBound) : 0;
                     }
                     const auto & c = defenders[ec.idx];
-                    if (c.pos != fireSq)
+                    if (c.pos != fireSq || allowSelfTileCover)
                     {
                         const MilliFunds cNet = coverRetaliationNetAtSquare(
                             self, c, c.hp, ec, att, attPostHp, fireSq, 1, blockerOcc, coverScratch);
@@ -2282,7 +2296,7 @@ namespace Coordinator
             {
                 const auto & ec = eligibleCovers[ei];
                 const auto & c = defenders[ec.idx];
-                if (c.pos == fireSq)
+                if (c.pos == fireSq && !allowSelfTileCover)
                     continue;
                 const MilliFunds cNet = coverRetaliationNetAtSquare(
                     self, c, c.hp, ec, att, attPostHp, fireSq, 1, blockerOcc, coverScratch);
@@ -2627,7 +2641,8 @@ namespace Coordinator
             bool hasMinDefBound,
             MilliFunds sumMaxGrossPost,
             std::vector<std::pair<MilliFunds, std::size_t>> & wingmanThreats,
-            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            bool allowSelfTileCover = false)
         {
             if (ringSquares.empty())
                 return {};
@@ -2653,7 +2668,7 @@ namespace Coordinator
                 const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
                     sAfterSame, cap, sq, 0, attBlockerOcc, wingmanThreats, nullptr,
-                    &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
+                    &coverScratch, hasMinDefBound, false, sumMaxGrossPost, allowSelfTileCover);
                 if (!res.anyValidSq || pen < res.pen)
                 {
                     res.anyValidSq = true;
@@ -2843,6 +2858,8 @@ namespace Coordinator
             const MilliFunds maxWingPen = std::min(arcNet, unitLiveTotalCap(s, sAfterSame));
             auto & ringSquares = coverScratch.ringSquares;
             std::size_t prevRingCount = 0;
+            bool prevUsedOcc = false;
+            bool initUsedOcc = false;
             IndirectRingEval initEval{};
             if (stationary)
             {
@@ -2855,18 +2872,25 @@ namespace Coordinator
             else
             {
                 const int maxMoveTurns = std::max<int>(1, effFt - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
-                collectReachableIndirectRingSquares(self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares);
+                initUsedOcc = collectReachableIndirectRingSquares(
+                    self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares);
                 if (ringSquares.empty())
-                    return 0;
+                {
+                    ringSquares.push_back(d.pos);
+                    initUsedOcc = true;
+                }
                 prevRingCount = ringSquares.size();
+                prevUsedOcc = initUsedOcc;
                 initEval = evaluateIndirectRingMinPenalty(
                     self, shooters, defenders, si, sAfterSame, maxWingPen, attBlockerOcc,
-                    ringSquares, eligibleCovers, hasMinDefBound, sumMaxGrossPost, wingmanThreats, coverScratch);
+                    ringSquares, eligibleCovers, hasMinDefBound, sumMaxGrossPost,
+                    wingmanThreats, coverScratch, initUsedOcc);
             }
             if (!initEval.anyValidSq || initEval.pen == 0)
                 return 0;
             std::int32_t bestT = effFt;
             bool bestMoved = !stationary;
+            bool bestUsedOcc = !stationary && initUsedOcc;
             MilliFunds bestPen = initEval.pen;
             TilePoint bestSq = initEval.bestSq;
             std::int32_t coverBudgetT = effFt;
@@ -2883,10 +2907,15 @@ namespace Coordinator
                     if (canTargetEvadeFasterAttacker(self, s, d, candT, 0, defOccGrid, defOccGen, defOccGrid))
                         break;
                     const int candMoveTurns = std::max<int>(1, candT - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
-                    collectReachableIndirectRingSquares(self, s, d, candMoveTurns, defOccGen, defOccGrid, ringSquares);
-                    if (ringSquares.empty() || ringSquares.size() == prevRingCount)
+                    const bool candUsedOcc = collectReachableIndirectRingSquares(
+                        self, s, d, candMoveTurns, defOccGen, defOccGrid, ringSquares);
+                    if (ringSquares.empty() || (candUsedOcc && !prevUsedOcc) ||
+                        (ringSquares.size() == prevRingCount && candUsedOcc == prevUsedOcc))
+                    {
                         continue;
+                    }
                     prevRingCount = ringSquares.size();
+                    prevUsedOcc = candUsedOcc;
                     sumMaxGrossPost = 0;
                     sumMaxGrossFull = 0;
                     collectEligibleCoverDefenders(
@@ -2897,7 +2926,7 @@ namespace Coordinator
                     const IndirectRingEval candEval = evaluateIndirectRingMinPenalty(
                         self, shooters, defenders, si, sAfterSame, maxWingPen, moveBlockerOcc,
                         ringSquares, coverScratch.eligibleCovers, hasMinDefBound, sumMaxGrossPost,
-                        wingmanThreats, coverScratch);
+                        wingmanThreats, coverScratch, candUsedOcc);
                     if (!candEval.anyValidSq)
                         continue;
                     const MilliFunds candDiscNet =
@@ -2907,6 +2936,7 @@ namespace Coordinator
                         bestDiscNet = candDiscNet;
                         bestT = candT;
                         bestMoved = true;
+                        bestUsedOcc = candUsedOcc;
                         bestPen = candEval.pen;
                         bestSq = candEval.bestSq;
                     }
@@ -2932,7 +2962,8 @@ namespace Coordinator
                 bestBlockerOcc.ignoredTile = bestIsStationary ? INVALID_TILE : s.pos;
                 evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, coverScratch.eligibleCovers,
-                    sAfterSame, arcNet, bestSq, 0, bestBlockerOcc, wingmanThreats, contributorsOut, &coverScratch);
+                    sAfterSame, arcNet, bestSq, 0, bestBlockerOcc, wingmanThreats, contributorsOut,
+                    &coverScratch, false, false, 0, bestUsedOcc);
             }
             return bestPen;
         }
