@@ -3399,6 +3399,7 @@ namespace Coordinator
                 scratch.rightProfit.assign(rightCount, 0);
                 scratch.rightUsedFlow.assign(rightCount, 0);
                 scratch.leftPrimaryRight.assign(leftCount, -1);
+                scratch.leftPrimaryFlow.assign(leftCount, 0);
                 if (memo != nullptr)
                 {
                     memo->arcs = std::move(arcs);
@@ -3564,6 +3565,23 @@ namespace Coordinator
                         localFwd->deltaFlowComp.emplace_back(key, val);
                     localFwd->flowCompCache.try_emplace(key, std::move(val));
                 }
+            }
+            // Reconstruct leftPrimaryFlow identically on cache hit and miss from cached leftProfit/leftPrimaryRight.
+            scratch.leftPrimaryFlow.assign(leftCount, 0);
+            for (const auto & a : arcs)
+            {
+                if (a.left >= leftCount || a.unitProfitFull <= 0 || a.cap <= 0)
+                    continue;
+                if (scratch.leftPrimaryRight[a.left] != static_cast<int>(a.right) || scratch.leftProfit[a.left] <= 0)
+                    continue;
+                const std::int64_t approxUsed = std::clamp<std::int64_t>(
+                    static_cast<std::int64_t>(
+                        (static_cast<__int128>(scratch.leftProfit[a.left]) *
+                         static_cast<__int128>(TeamValueDetail::BIPARTITE_FLOW_SCALE) +
+                         static_cast<__int128>(a.unitProfitFull - 1)) /
+                        static_cast<__int128>(a.unitProfitFull)),
+                    std::int64_t{1}, a.cap);
+                scratch.leftPrimaryFlow[a.left] = std::max(scratch.leftPrimaryFlow[a.left], approxUsed);
             }
             if (memo != nullptr)
             {
@@ -4609,6 +4627,7 @@ namespace Coordinator
             scratch.rightProfit.assign(rightCount, 0);
             scratch.rightUsedFlow.assign(rightCount, 0);
             scratch.leftPrimaryRight.assign(leftCount, -1);
+            scratch.leftPrimaryFlow.assign(leftCount, 0);
             if (leftCount == 0 || rightCount == 0 || arcs.empty())
                 return;
 
@@ -4659,6 +4678,7 @@ namespace Coordinator
                         scratch.rightProfit[r] = contrib;
                         scratch.rightUsedFlow[r] = used;
                         scratch.leftPrimaryRight[a.left] = static_cast<int>(r);
+                        scratch.leftPrimaryFlow[a.left] = used;
                     }
                     continue;
                 }
@@ -4691,6 +4711,7 @@ namespace Coordinator
                             checkedAdd(scratch.rightProfit[r], contrib);
                             scratch.rightUsedFlow[r] += used;
                             scratch.leftPrimaryRight[arcs[ai].left] = static_cast<int>(r);
+                            scratch.leftPrimaryFlow[arcs[ai].left] = used;
                             if (arcs[ai].consumesMeleeSlot)
                                 ++meleeUsed;
                             remCap -= used;
@@ -4803,6 +4824,7 @@ namespace Coordinator
                     checkedAdd(scratch.rightProfit[r], contrib);
                     scratch.rightUsedFlow[r] += used;
                     scratch.leftPrimaryRight[arcs[ai].left] = static_cast<int>(r);
+                    scratch.leftPrimaryFlow[arcs[ai].left] = used;
                     remCap -= used;
                 }
             }
@@ -4944,7 +4966,69 @@ namespace Coordinator
             return added;
         }
 
-        // Monotone closure: exclude any cover-penalized arc on a contested target that crowds out cleaner teammates.
+        static bool hasSaturatedPenalizedTarget(
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const PendingPass2FlowArc> pendingArcs,
+            std::span<const std::size_t> targetArcCount,
+            std::span<const std::uint8_t> winnerExcluded,
+            const Pass2WaveOutcome & winner,
+            std::span<const std::uint8_t> winnerPenalized,
+            std::span<const int> winnerTarget,
+            std::vector<int> & winnerMeleeOnTarget)
+        {
+            const std::size_t dCount = targetArcCount.size();
+            bool anyContestedPen = false;
+            for (std::size_t ai = 0; ai < pendingArcs.size(); ++ai)
+            {
+                if (winnerExcluded[ai] != 0)
+                    continue;
+                const auto & pa = pendingArcs[ai];
+                if (pa.si >= winnerPenalized.size() || winnerPenalized[pa.si] == 0)
+                    continue;
+                if (pa.si >= winnerTarget.size() || winnerTarget[pa.si] != static_cast<int>(pa.di))
+                    continue;
+                if (pa.di < dCount && targetArcCount[pa.di] >= 2)
+                {
+                    anyContestedPen = true;
+                    break;
+                }
+            }
+            if (!anyContestedPen)
+                return false;
+            winnerMeleeOnTarget.assign(dCount, 0);
+            for (const auto & pa : pendingArcs)
+            {
+                if (pa.di >= dCount || pa.si >= winner.primaryTarget.size())
+                    continue;
+                if (winner.primaryTarget[pa.si] == static_cast<int>(pa.di) &&
+                    pa.si < winner.leftProfit.size() && winner.leftProfit[pa.si] > 0 &&
+                    shooters[pa.si].minR == 1 && pa.timing.mc > 0)
+                {
+                    ++winnerMeleeOnTarget[pa.di];
+                }
+            }
+            for (std::size_t ai = 0; ai < pendingArcs.size(); ++ai)
+            {
+                if (winnerExcluded[ai] != 0)
+                    continue;
+                const auto & pa = pendingArcs[ai];
+                if (pa.si >= winnerPenalized.size() || winnerPenalized[pa.si] == 0)
+                    continue;
+                if (pa.si >= winnerTarget.size() || winnerTarget[pa.si] != static_cast<int>(pa.di))
+                    continue;
+                if (pa.di >= dCount || targetArcCount[pa.di] < 2)
+                    continue;
+                const bool hpSat = pa.di < winner.rightUsed.size() &&
+                    winner.rightUsed[pa.di] >= TeamValueDetail::BIPARTITE_FLOW_SCALE;
+                const bool meleeSat = shooters[pa.si].minR == 1 && pa.timing.mc > 0 &&
+                    winnerMeleeOnTarget[pa.di] >= pa.timing.meleeSlots;
+                if (hpSat || meleeSat)
+                    return true;
+            }
+            return false;
+        }
+
+        // Monotone closure: exclude any cover-penalized arc on a resource-saturated contested target that crowds out cleaner teammates.
         static void runPenalizedCrowdingClosure(
             const UnifiedTeamEvaluator & self,
             UnifiedTeamEvaluator::FastCache::ForwardFlowMemo * memo,
@@ -4970,6 +5054,11 @@ namespace Coordinator
         {
             const std::size_t arcCount = pendingArcs.size();
             const std::size_t dCount = defenders.size();
+            std::vector<int> winnerMeleeOnTarget;
+            if (!hasSaturatedPenalizedTarget(
+                    shooters, pendingArcs, targetArcCount, winnerExcluded,
+                    *winner, *winnerPenalized, *winnerTarget, winnerMeleeOnTarget))
+                return;
             std::vector<std::uint8_t> trialExcluded(arcCount, 0);
             std::vector<std::uint8_t> trialDropped;
             std::vector<std::uint8_t> trialPenalized;
@@ -4977,6 +5066,10 @@ namespace Coordinator
             Pass2WaveOutcome trialOut;
             for (std::size_t pass = 0; pass < arcCount; ++pass)
             {
+                if (pass > 0 && !hasSaturatedPenalizedTarget(
+                        shooters, pendingArcs, targetArcCount, winnerExcluded,
+                        *winner, *winnerPenalized, *winnerTarget, winnerMeleeOnTarget))
+                    break;
                 bool foundImprovement = false;
                 MilliFunds bestPassNet = winner->totalNet;
                 Pass2WaveOutcome bestPassOut;
@@ -4993,6 +5086,12 @@ namespace Coordinator
                     if (pa.si >= winnerTarget->size() || (*winnerTarget)[pa.si] != static_cast<int>(pa.di))
                         continue;
                     if (pa.di >= dCount || targetArcCount[pa.di] < 2)
+                        continue;
+                    const bool hpSat = pa.di < winner->rightUsed.size() &&
+                        winner->rightUsed[pa.di] >= TeamValueDetail::BIPARTITE_FLOW_SCALE;
+                    const bool meleeSat = shooters[pa.si].minR == 1 && pa.timing.mc > 0 &&
+                        winnerMeleeOnTarget[pa.di] >= pa.timing.meleeSlots;
+                    if (!hpSat && !meleeSat)
                         continue;
                     trialExcluded = winnerExcluded;
                     trialExcluded[ai] = 1;
