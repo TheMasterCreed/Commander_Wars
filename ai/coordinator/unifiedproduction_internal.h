@@ -1361,6 +1361,7 @@ namespace Coordinator
             std::int32_t bestTurnsUnscreened{UNIFIED_PROD_UNREACHABLE_TURNS};
             std::vector<std::size_t> occupyingEnemies;
             std::int32_t propIdx{-1};
+            std::vector<std::size_t> threateningEnemies;
         };
 
         struct HardCounterAtSqEntry

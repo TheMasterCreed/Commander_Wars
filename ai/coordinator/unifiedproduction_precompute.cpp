@@ -2699,6 +2699,41 @@ namespace Coordinator
         const std::int32_t H = std::max<std::int32_t>(1, m_input.horizonTurns);
 
         const auto threatenedOwnPropEnemies = recomputeDynPhaseEnemyThreats();
+        if (!m_input.ownProperties.empty())
+        {
+            std::map<std::pair<std::int32_t, std::int32_t>, std::vector<std::size_t>> threatByOwnTile;
+            for (const auto & op : m_input.ownProperties)
+                threatByOwnTile.try_emplace(std::pair{op.tile.x, op.tile.y});
+            for (const auto & [eIdx, oi, lastInt] : threatenedOwnPropEnemies)
+            {
+                (void)lastInt;
+                if (oi >= m_input.ownProperties.size())
+                    continue;
+                const TilePoint opTile = m_input.ownProperties[oi].tile;
+                auto & vec = threatByOwnTile[{opTile.x, opTile.y}];
+                if (std::ranges::find(vec, eIdx) == vec.end())
+                    vec.push_back(eIdx);
+            }
+            for (auto & [coords, vec] : threatByOwnTile)
+            {
+                (void)coords;
+                std::sort(vec.begin(), vec.end());
+            }
+            for (auto & zoneList : dyn.indirectZoneTargets)
+            {
+                std::erase_if(zoneList, [&](FastCache::IndirectZoneEntry & zt) {
+                    if (zt.ownLoss <= 0)
+                        return false;
+                    const auto it = threatByOwnTile.find({zt.targetTile.x, zt.targetTile.y});
+                    if (it == threatByOwnTile.end())
+                        return false;
+                    if (it->second.empty())
+                        return true;
+                    zt.threateningEnemies = it->second;
+                    return false;
+                });
+            }
+        }
         recomputeDynPhaseScreenAndCombatTables();
         recomputeDynPhaseFrontOverrunAndHold();
         recomputeDynPhaseGuardAndCapFloor();
@@ -3173,6 +3208,8 @@ namespace Coordinator
                 const bool opOnBoard = op.tile.x >= 0 && op.tile.x < m_input.width &&
                     op.tile.y >= 0 && op.tile.y < m_input.height;
                 std::int32_t nextTileFreeTurn = 0;
+                std::vector<std::pair<std::size_t, std::int32_t>> undefendedCappers;
+                std::int32_t minEffLastInt = H;
                 for (const auto & cand : cands)
                 {
                     const auto & capEnemy = m_input.enemies[cand.ei];
@@ -3325,22 +3362,42 @@ namespace Coordinator
                     }
                     if (liveDefenderInTime)
                         continue;
-                    threatenedOwnPropEnemies.emplace_back(cand.ei, oi, effLastInt);
-                    const std::int32_t finishTurn = std::min<std::int32_t>(H, effLastInt + 1);
-                    const MilliFunds stratLoss = ownStrategicCaptureLoss(op.tile, finishTurn, H);
-                    const MilliFunds incLoss = op.income > 0
-                        ? scalePaybackToRelevanceHorizon(
-                              2 * op.income * static_cast<MilliFunds>(std::max<std::int32_t>(0, H - finishTurn)), H)
-                        : 0;
-                    const MilliFunds stake = (stratLoss > 0 || incLoss > 0)
-                        ? (stratLoss + incLoss)
-                        : ((op.captureLoss * static_cast<MilliFunds>(H - effLastInt)) / H);
-                    if (stake <= 0)
+                    undefendedCappers.emplace_back(cand.ei, effLastInt);
+                    minEffLastInt = std::min(minEffLastInt, effLastInt);
+                }
+                if (undefendedCappers.empty() || minEffLastInt >= H)
+                    continue;
+                // Only one capper can claim op at a time; split the single-property stake across earliest-tier cappers.
+                MilliFunds tiedCount = 0;
+                for (const auto & [cEi, cLastInt] : undefendedCappers)
+                {
+                    (void)cEi;
+                    if (cLastInt == minEffLastInt)
+                        ++tiedCount;
+                }
+                if (tiedCount <= 0)
+                    continue;
+                const std::int32_t finishTurn = std::min<std::int32_t>(H, minEffLastInt + 1);
+                const MilliFunds stratLoss = ownStrategicCaptureLoss(op.tile, finishTurn, H);
+                const MilliFunds incLoss = op.income > 0
+                    ? scalePaybackToRelevanceHorizon(
+                          2 * op.income * static_cast<MilliFunds>(std::max<std::int32_t>(0, H - finishTurn)), H)
+                    : 0;
+                const MilliFunds totalStake = (stratLoss > 0 || incLoss > 0)
+                    ? (stratLoss + incLoss)
+                    : ((op.captureLoss * static_cast<MilliFunds>(H - minEffLastInt)) / H);
+                const MilliFunds splitStake = totalStake > 0 ? (totalStake / tiedCount) : 0;
+                for (const auto & [cEi, cLastInt] : undefendedCappers)
+                {
+                    if (cLastInt != minEffLastInt)
                         continue;
-                    for (std::int32_t ft = 1; ft <= effLastInt && ft < H; ++ft)
+                    threatenedOwnPropEnemies.emplace_back(cEi, oi, cLastInt);
+                    if (splitStake <= 0)
+                        continue;
+                    for (std::int32_t ft = 1; ft <= cLastInt && ft < H; ++ft)
                     {
-                        m_enemyThreatFromTurn[cand.ei][static_cast<std::size_t>(ft)] = std::max(
-                            m_enemyThreatFromTurn[cand.ei][static_cast<std::size_t>(ft)], stake);
+                        m_enemyThreatFromTurn[cEi][static_cast<std::size_t>(ft)] = std::max(
+                            m_enemyThreatFromTurn[cEi][static_cast<std::size_t>(ft)], splitStake);
                     }
                 }
             }
@@ -7431,6 +7488,14 @@ namespace Coordinator
                     : 0;
                 dyn.siteOneTurnHoldValue[static_cast<std::size_t>(osi)] = oneTurnStrat;
             }
+            std::vector<MilliFunds> tiedCountByOi(m_input.ownProperties.size(), 0);
+            for (const auto & [bIdx, oi, bestInterruptTurn] : threatenedOwnPropEnemies)
+            {
+                (void)bIdx;
+                (void)bestInterruptTurn;
+                if (oi < tiedCountByOi.size())
+                    ++tiedCountByOi[oi];
+            }
             for (const auto & [bIdx, oi, bestInterruptTurn] : threatenedOwnPropEnemies)
             {
                 const auto & op = m_input.ownProperties[oi];
@@ -7440,7 +7505,9 @@ namespace Coordinator
                     ? scalePaybackToRelevanceHorizon(
                           2 * op.income * static_cast<MilliFunds>(std::max<std::int32_t>(0, H - finishTurn)), H)
                     : 0;
-                const MilliFunds stake = stratLoss + incLoss;
+                const MilliFunds divisor = (oi < tiedCountByOi.size() && tiedCountByOi[oi] > 0)
+                    ? tiedCountByOi[oi] : 1;
+                const MilliFunds stake = (stratLoss + incLoss) / divisor;
                 if (stake <= 0)
                     continue;
                 for (std::int32_t ft = 1; ft <= bestInterruptTurn && ft < H; ++ft)

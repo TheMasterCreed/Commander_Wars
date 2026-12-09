@@ -790,6 +790,20 @@ namespace Coordinator
                     markScr[static_cast<std::size_t>(amb.ej)] = 1;
                 }
             }
+            if (!tmpl.canMoveAndFire && stKey < snapMut.indirectZoneTargets.size())
+            {
+                for (const auto & zt : snapMut.indirectZoneTargets[stKey])
+                {
+                    for (const std::size_t tEi : zt.threateningEnemies)
+                    {
+                        if (tEi < enemyCount)
+                        {
+                            markUnscr[tEi] = 1;
+                            markScr[tEi] = 1;
+                        }
+                    }
+                }
+            }
             dyn.activeCovEnemies[wb][0].clear();
             dyn.activeCovEnemies[wb][1].clear();
             DynamicBitMask m0;
@@ -3336,12 +3350,20 @@ namespace Coordinator
             for (const auto & zone : snap.indirectZoneTargets[stKey])
             {
                 const auto earliest = zoneArrivalTurn(zone);
-                if (zone.propIdx < 0 || earliest >= horizon)
+                if (earliest >= horizon)
                     continue;
-                const auto property = static_cast<std::size_t>(zone.propIdx);
-                const auto claim = property < state.claimedTurns.size() ? state.claimedTurns[property] : horizon;
-                // Both denial checks compare the claim against a turn in [earliest, horizon).
-                stopBuf.push_back(std::clamp(claim, earliest - 1, horizon - 1));
+                if (zone.propIdx >= 0)
+                {
+                    const auto property = static_cast<std::size_t>(zone.propIdx);
+                    const auto claim = property < state.claimedTurns.size() ? state.claimedTurns[property] : horizon;
+                    // Both denial checks compare the claim against a turn in [earliest, horizon).
+                    stopBuf.push_back(std::clamp(claim, earliest - 1, horizon - 1));
+                }
+                for (const std::size_t tEi : zone.threateningEnemies)
+                {
+                    const double cov = tEi < state.coverage.size() ? state.coverage[tEi] : 0.0;
+                    stopBuf.push_back(enemyRemainingShare(m_input.enemies[tEi], cov) <= 0.0 ? 1 : 0);
+                }
             }
         }
         const std::int32_t effStartTurn = isResidualOrigin ? startActiveTurn : (spawnTurn + 1);
@@ -3979,9 +4001,25 @@ namespace Coordinator
                     {
                         continue;
                     }
-                    const double fullDenial = exactIndirectZoneStakeAt(*this, zt, zoneTurn, horizon);
-                    if (fullDenial > 0.0)
-                        fullZones.emplace_back(fullDenial, zoneTurn);
+                    bool allThreatCovered = !zt.threateningEnemies.empty();
+                    bool allThreatCoveredOrEngaged = !zt.threateningEnemies.empty();
+                    for (const std::size_t tEi : zt.threateningEnemies)
+                    {
+                        const double cov = tEi < state.coverage.size() ? state.coverage[tEi] : 0.0;
+                        const bool isCovered = enemyRemainingShare(m_input.enemies[tEi], cov) <= 0.0;
+                        if (!isCovered)
+                        {
+                            allThreatCovered = false;
+                            if (tEi >= engaged.size() || engaged[tEi] == 0)
+                                allThreatCoveredOrEngaged = false;
+                        }
+                    }
+                    if (!allThreatCovered)
+                    {
+                        const double fullDenial = exactIndirectZoneStakeAt(*this, zt, zoneTurn, horizon);
+                        if (fullDenial > 0.0)
+                            fullZones.emplace_back(fullDenial, zoneTurn);
+                    }
                     bool occupiedByEngaged = false;
                     for (const std::size_t occEi : zt.occupyingEnemies)
                     {
@@ -3991,7 +4029,7 @@ namespace Coordinator
                             break;
                         }
                     }
-                    if (occupiedByEngaged || postCombatHpFrac <= 0.0)
+                    if (occupiedByEngaged || allThreatCoveredOrEngaged || postCombatHpFrac <= 0.0)
                         continue;
                     const std::int32_t effZoneTurn = combatOffense > 0.0 ? std::max(zoneTurn, curTurn) : zoneTurn;
                     if (effZoneTurn >= horizon)
