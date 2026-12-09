@@ -132,8 +132,13 @@ namespace Coordinator
             return false;
         if (const auto order = primaryRankingKey() <=> other.primaryRankingKey(); order != 0)
             return order > 0;
-        return geodesicProgress != UnknownGeodesicProgress && other.geodesicProgress != UnknownGeodesicProgress &&
-            geodesicProgress > other.geodesicProgress;
+        if (geodesicProgress == UnknownGeodesicProgress || other.geodesicProgress == UnknownGeodesicProgress)
+            return false;
+        if (geodesicProgress != other.geodesicProgress)
+            return geodesicProgress > other.geodesicProgress;
+        return indirectScreenProgress != UnknownIndirectScreen &&
+            other.indirectScreenProgress != UnknownIndirectScreen &&
+            indirectScreenProgress > other.indirectScreenProgress;
     }
 
     bool UnifiedTeamScore::notBetterThan(const UnifiedTeamScore & floor) const
@@ -3030,22 +3035,23 @@ namespace Coordinator
         ReplyPassEvaluation econEval;
         ReplyPassEvaluation * econPtr = captureEconomicEval ? &econEval : nullptr;
         std::vector<WorkerEvalResult::PolicyStep> trace;
-        bool hasGeo = false;
-        std::int64_t geoVal = 0;
-        std::int64_t geoWork = 0;
+        WorkerTieBreakOut tieBreak;
 
         res.score = w.evaluateCore(
             choices, pruneFloor, econPtr, fireOrdersOverride, useDefaultFireOrders,
-            recordPolicyTrace ? &trace : nullptr, &hasGeo, &geoVal, &geoWork);
+            recordPolicyTrace ? &trace : nullptr, &tieBreak);
         res.needsMainThreadEval = w.m_workerNeedsMainThread;
         if (!res.needsMainThreadEval)
         {
             res.workUsed = std::max<std::int64_t>(0, startWork - w.m_workerOwnedWork);
             res.evalsUsed = w.m_evals;
             res.prunedUsed = w.m_pruned;
-            res.hasGeodesicProgress = hasGeo;
-            res.geodesicProgress = geoVal;
-            res.geodesicWorkUsed = geoWork;
+            res.hasGeodesicProgress = tieBreak.hasGeo;
+            res.geodesicProgress = tieBreak.geo;
+            res.geodesicWorkUsed = tieBreak.geoWork;
+            res.hasIndirectScreen = tieBreak.hasScreen;
+            res.indirectScreenProgress = tieBreak.screen;
+            res.indirectScreenWorkUsed = tieBreak.screenWork;
             res.policyTrace = std::move(trace);
             if (captureEconomicEval)
                 res.economicEval = std::move(econEval);
@@ -3091,6 +3097,7 @@ namespace Coordinator
               currentFloor->worstEconomicValue == batchFloor->worstEconomicValue &&
               currentFloor->abandonedCapturePoints == batchFloor->abandonedCapturePoints &&
               currentFloor->geodesicProgress == batchFloor->geodesicProgress &&
+              currentFloor->indirectScreenProgress == batchFloor->indirectScreenProgress &&
               currentFloor->bindingPolicy == batchFloor->bindingPolicy &&
               currentFloor->bindingTargetUnit == batchFloor->bindingTargetUnit));
         if (floorUnchanged)
@@ -3121,6 +3128,7 @@ namespace Coordinator
         bool hasAny = false;
         std::int64_t accWork = 0;
         bool chargedGeometry = false;
+        bool chargedScreen = false;
         int accEvals = 0;
         const auto floorPrefix = currentFloor->primaryRankingKey();
         for (const auto & step : res.policyTrace)
@@ -3200,13 +3208,41 @@ namespace Coordinator
                     accWork += res.geodesicWorkUsed;
                     chargedGeometry = true;
                 }
-                if (res.geodesicProgress <= currentFloor->geodesicProgress)
+                if (res.geodesicProgress < currentFloor->geodesicProgress)
                 {
                     outScore = UnifiedTeamScore{};
                     outWorkUsed = accWork;
                     outEvalsUsed = accEvals;
                     outPrunedUsed = 1;
                     return true;
+                }
+                if (res.geodesicProgress == currentFloor->geodesicProgress)
+                {
+                    if (currentFloor->indirectScreenProgress == UnifiedTeamScore::UnknownIndirectScreen)
+                    {
+                        outScore = UnifiedTeamScore{};
+                        outWorkUsed = accWork;
+                        outEvalsUsed = accEvals;
+                        outPrunedUsed = 1;
+                        return true;
+                    }
+                    if (!res.hasIndirectScreen)
+                        return false;
+                    if (!chargedScreen)
+                    {
+                        if (m_work - accWork <= 0 || res.indirectScreenWorkUsed > m_work - accWork)
+                            return false;
+                        accWork += res.indirectScreenWorkUsed;
+                        chargedScreen = true;
+                    }
+                    if (res.indirectScreenProgress <= currentFloor->indirectScreenProgress)
+                    {
+                        outScore = UnifiedTeamScore{};
+                        outWorkUsed = accWork;
+                        outEvalsUsed = accEvals;
+                        outPrunedUsed = 1;
+                        return true;
+                    }
                 }
             }
             if (!hasAny || summary.strictlyBetterThan(pt))
@@ -3220,6 +3256,7 @@ namespace Coordinator
         if (hasAny && res.score.valid)
         {
             summary.geodesicProgress = res.score.geodesicProgress;
+            summary.indirectScreenProgress = res.score.indirectScreenProgress;
             outScore = summary;
             outWorkUsed = res.workUsed;
             outEvalsUsed = res.evalsUsed;
@@ -3610,7 +3647,7 @@ namespace Coordinator
         std::span<const CombatFireOrder> fireOrdersOverride,
         bool useDefaultFireOrders)
     {
-        return evaluateCore(choices, pruneFloor, economicOut, fireOrdersOverride, useDefaultFireOrders, nullptr, nullptr, nullptr, nullptr);
+        return evaluateCore(choices, pruneFloor, economicOut, fireOrdersOverride, useDefaultFireOrders, nullptr, nullptr);
     }
 
     UnifiedTeamScore UnifiedTeamEvaluator::evaluateCore(
@@ -3620,13 +3657,11 @@ namespace Coordinator
         std::span<const CombatFireOrder> fireOrdersOverride,
         bool useDefaultFireOrders,
         std::vector<WorkerEvalResult::PolicyStep> * policyTraceOut,
-        bool * hasGeoOut,
-        std::int64_t * geoOut,
-        std::int64_t * geoWorkOut)
+        WorkerTieBreakOut * tieBreakOut)
     {
         UnifiedTeamScore worstScore;
-        if (hasGeoOut != nullptr)
-            *hasGeoOut = false;
+        if (tieBreakOut != nullptr)
+            *tieBreakOut = WorkerTieBreakOut{};
         m_lastEconTrWinEntries.clear();
         m_lastEconConcededMask.clear();
         if (!m_static || !m_static->repairReplacementFieldsComplete)
@@ -3640,6 +3675,8 @@ namespace Coordinator
 
         bool hasComputedGeo = false;
         std::int64_t cachedGeo = 0;
+        bool hasComputedScreen = false;
+        std::int64_t cachedScreen = 0;
         bool hasEconGeoSnapshot = false;
 
         std::int32_t abandonedCapPts = 0;
@@ -3855,13 +3892,30 @@ namespace Coordinator
                 if (pointPrefix == floorPrefix)
                 {
                     const auto geo = resolveGeoProgress(choices, &seenOutcomes.front(), hasEconGeoSnapshot,
-                                                        hasComputedGeo, cachedGeo, hasGeoOut, geoOut, geoWorkOut);
+                                                        hasComputedGeo, cachedGeo, tieBreakOut);
                     if (!geo)
                         return worstScore;
-                    if (*geo <= pruneFloor->geodesicProgress)
+                    if (*geo < pruneFloor->geodesicProgress)
                     {
                         ++m_pruned;
                         return worstScore;
+                    }
+                    if (*geo == pruneFloor->geodesicProgress)
+                    {
+                        if (pruneFloor->indirectScreenProgress == UnifiedTeamScore::UnknownIndirectScreen)
+                        {
+                            ++m_pruned;
+                            return worstScore;
+                        }
+                        const auto scr = resolveIndirectScreenProgress(
+                            choices, &seenOutcomes.front(), hasComputedScreen, cachedScreen, tieBreakOut);
+                        if (!scr)
+                            return worstScore;
+                        if (*scr <= pruneFloor->indirectScreenProgress)
+                        {
+                            ++m_pruned;
+                            return worstScore;
+                        }
                     }
                 }
             }
@@ -3869,15 +3923,21 @@ namespace Coordinator
         if (!hasEconomic)
             return worstScore;
         const auto geo = resolveGeoProgress(choices, &seenOutcomes.front(), hasEconGeoSnapshot,
-                                            hasComputedGeo, cachedGeo, hasGeoOut, geoOut, geoWorkOut);
+                                            hasComputedGeo, cachedGeo, tieBreakOut);
         bestPolicyWorst.geodesicProgress = geo.value_or(UnifiedTeamScore::UnknownGeodesicProgress);
+        if (geo)
+        {
+            const auto scr = resolveIndirectScreenProgress(
+                choices, &seenOutcomes.front(), hasComputedScreen, cachedScreen, tieBreakOut);
+            bestPolicyWorst.indirectScreenProgress = scr.value_or(UnifiedTeamScore::UnknownIndirectScreen);
+        }
         return bestPolicyWorst;
     }
 
     std::optional<std::int64_t> UnifiedTeamEvaluator::resolveGeoProgress(
         std::span<const int> choices, const ReplyPassEvaluation * economicReplay, bool hasEconGeoSnapshot,
         bool & hasComputedGeo, std::int64_t & cachedGeo,
-        bool * hasGeoOut, std::int64_t * geoOut, std::int64_t * geoWorkOut) const
+        WorkerTieBreakOut * tieBreakOut) const
     {
         if (!hasComputedGeo)
         {
@@ -3890,20 +3950,45 @@ namespace Coordinator
             }
             const auto workBefore = m_work;
             const auto geo = quoteGeodesicProgress(choices, economicReplay);
-            if (geoWorkOut != nullptr)
-                *geoWorkOut = workBefore - m_work;
+            if (tieBreakOut != nullptr)
+                tieBreakOut->geoWork = workBefore - m_work;
             m_activeGeoConcededOverride = prevConceded;
             m_activeGeoTrWinOverride = prevTrWin;
             if (!geo)
                 return std::nullopt;
             cachedGeo = *geo;
             hasComputedGeo = true;
-            if (hasGeoOut != nullptr)
-                *hasGeoOut = true;
-            if (geoOut != nullptr)
-                *geoOut = cachedGeo;
+            if (tieBreakOut != nullptr)
+            {
+                tieBreakOut->hasGeo = true;
+                tieBreakOut->geo = cachedGeo;
+            }
         }
         return cachedGeo;
+    }
+
+    std::optional<std::int64_t> UnifiedTeamEvaluator::resolveIndirectScreenProgress(
+        std::span<const int> choices, const ReplyPassEvaluation * economicReplay,
+        bool & hasComputedScreen, std::int64_t & cachedScreen,
+        WorkerTieBreakOut * tieBreakOut) const
+    {
+        if (!hasComputedScreen)
+        {
+            const auto workBefore = m_work;
+            const auto scr = quoteIndirectScreenProgress(choices, economicReplay);
+            if (tieBreakOut != nullptr)
+                tieBreakOut->screenWork = workBefore - m_work;
+            if (!scr)
+                return std::nullopt;
+            cachedScreen = *scr;
+            hasComputedScreen = true;
+            if (tieBreakOut != nullptr)
+            {
+                tieBreakOut->hasScreen = true;
+                tieBreakOut->screen = cachedScreen;
+            }
+        }
+        return cachedScreen;
     }
 
     std::int64_t UnifiedTeamEvaluator::remainingWork() const

@@ -2587,16 +2587,11 @@ namespace Coordinator
         return quoteGeodesicProgress(choices, nullptr).value_or(0);
     }
 
-    std::optional<std::int64_t> UnifiedTeamEvaluator::quoteGeodesicProgress(
-        std::span<const int> choices, const ReplyPassEvaluation * replay) const
+    void UnifiedTeamEvaluator::populateGeoKilled(
+        std::span<const int> choices, const ReplyPassEvaluation * replay,
+        std::vector<std::uint8_t> & killed, bool & anyKilled) const
     {
-        if (!m_static)
-            return 0;
-        std::int64_t progress = 0;
-        std::optional<std::vector<TilePoint>> screenPlacement;
-        std::vector<std::uint8_t> localKilled;
-        auto & killed = m_fast ? m_fast->geoKilledScratch : localKilled;
-        bool anyKilled = false;
+        anyKilled = false;
         if (replay != nullptr)
         {
             killed.assign(m_unitCount, 0);
@@ -2611,35 +2606,51 @@ namespace Coordinator
         }
         else
             fillKilledEnemiesInChoices(choices, killed, anyKilled);
+    }
+
+    std::uint32_t UnifiedTeamEvaluator::populateGeoTransportGen(std::span<const int> choices) const
+    {
+        if (!m_static || m_static->friendlyTransports.empty() || !m_fast)
+            return 0;
+        if (++m_fast->curGeoTrGen == 0)
+        {
+            std::fill(m_fast->geoLoadGen.begin(), m_fast->geoLoadGen.end(), 0);
+            std::fill(m_fast->geoUnloadGen.begin(), m_fast->geoUnloadGen.end(), 0);
+            std::fill(m_fast->geoUnloadedCargoGen.begin(), m_fast->geoUnloadedCargoGen.end(), 0);
+            m_fast->curGeoTrGen = 1;
+        }
+        const std::uint32_t trGen = m_fast->curGeoTrGen;
+        for (const auto & member : m_problem.actors())
+        {
+            const int slot = member.canonicalSlot;
+            if (slot < 0 || slot >= static_cast<int>(choices.size()))
+                continue;
+            const int opt = choices[static_cast<std::size_t>(slot)];
+            if (opt < 0 || opt >= static_cast<int>(member.candidates.size()))
+                continue;
+            isActorLoadOrUnloadTarget(
+                member.candidates[static_cast<std::size_t>(opt)], m_unitCount,
+                m_fast->geoUnloadGen, m_fast->geoLoadGen, m_fast->geoUnloadedCargoGen,
+                m_fast->geoUnloadedCargoTile, member.knowledgeUnitIndex, trGen);
+        }
+        return trGen;
+    }
+
+    std::optional<std::int64_t> UnifiedTeamEvaluator::quoteGeodesicProgress(
+        std::span<const int> choices, const ReplyPassEvaluation * replay) const
+    {
+        if (!m_static)
+            return 0;
+        std::int64_t progress = 0;
+        std::vector<std::uint8_t> localKilled;
+        auto & killed = m_fast ? m_fast->geoKilledScratch : localKilled;
+        bool anyKilled = false;
+        populateGeoKilled(choices, replay, killed, anyKilled);
 
         std::vector<GeoCapperChoiceRef> localCappers;
         auto & cappers = m_fast ? m_fast->geoCappersScratch : localCappers;
         cappers.clear();
-        std::uint32_t trGen = 0;
-        if (!m_static->friendlyTransports.empty() && m_fast)
-        {
-            if (++m_fast->curGeoTrGen == 0)
-            {
-                std::fill(m_fast->geoLoadGen.begin(), m_fast->geoLoadGen.end(), 0);
-                std::fill(m_fast->geoUnloadGen.begin(), m_fast->geoUnloadGen.end(), 0);
-                std::fill(m_fast->geoUnloadedCargoGen.begin(), m_fast->geoUnloadedCargoGen.end(), 0);
-                m_fast->curGeoTrGen = 1;
-            }
-            trGen = m_fast->curGeoTrGen;
-            for (const auto & member : m_problem.actors())
-            {
-                const int slot = member.canonicalSlot;
-                if (slot < 0 || slot >= static_cast<int>(choices.size()))
-                    continue;
-                const int opt = choices[static_cast<std::size_t>(slot)];
-                if (opt < 0 || opt >= static_cast<int>(member.candidates.size()))
-                    continue;
-                isActorLoadOrUnloadTarget(
-                    member.candidates[static_cast<std::size_t>(opt)], m_unitCount,
-                    m_fast->geoUnloadGen, m_fast->geoLoadGen, m_fast->geoUnloadedCargoGen,
-                    m_fast->geoUnloadedCargoTile, member.knowledgeUnitIndex, trGen);
-            }
-        }
+        const std::uint32_t trGen = populateGeoTransportGen(choices);
         const int obsId = m_knowledge.observerId();
         const std::int64_t unreachableGeoCap = std::min<std::int64_t>(
             UNIFIED_GEO_UNREACHABLE_CAP,
@@ -2781,15 +2792,6 @@ namespace Coordinator
             progress -= geoDist;
             if (sameTurnLoadUnload)
                 progress += (crossBarrierSameTurnUnload && geoDist < unreachableGeoCap) ? unreachableGeoCap : -1;
-            if (!targets.empty() && !isPureTransport && unitAttackRange(ki).first > 1)
-            {
-                if (!screenPlacement)
-                    screenPlacement = screenFootprint(choices, replay);
-                const auto screen = indirectScreenContactCountWithKilled(ki, effDest, *screenPlacement, killed, anyKilled);
-                if (!screen)
-                    return std::nullopt;
-                progress += *screen;
-            }
         }
 
         const std::size_t ownCapperCount = cappers.size();
@@ -2881,6 +2883,79 @@ namespace Coordinator
                 }
                 progress += capperDelta;
             }
+        }
+        return progress;
+    }
+
+    std::optional<std::int64_t> UnifiedTeamEvaluator::quoteIndirectScreenProgress(
+        std::span<const int> choices, const ReplyPassEvaluation * replay) const
+    {
+        if (!m_static)
+            return 0;
+        bool hasIndirectActor = false;
+        for (const auto & member : m_problem.actors())
+        {
+            const int slot = member.canonicalSlot;
+            if (slot < 0 || slot >= static_cast<int>(choices.size()))
+                continue;
+            const int opt = choices[static_cast<std::size_t>(slot)];
+            if (opt < 0 || opt >= static_cast<int>(member.candidates.size()))
+                continue;
+            if (member.stockRow != NO_STOCK_ROW && !m_static->unownedProperties.empty())
+                continue;
+            const int ki = member.knowledgeUnitIndex;
+            const bool isPureTransport = ki >= 0 && ki < static_cast<int>(m_local.units.size()) &&
+                m_local.units[static_cast<std::size_t>(ki)].transportCapacity &&
+                m_local.units[static_cast<std::size_t>(ki)].loadingPlace > 0 &&
+                !unitHasNativeWeapon(ki);
+            if (!isPureTransport && unitAttackRange(ki).first > 1 && !enemyPositionsFor(ki).empty())
+            {
+                hasIndirectActor = true;
+                break;
+            }
+        }
+        if (!hasIndirectActor)
+            return 0;
+
+        std::vector<std::uint8_t> localKilled;
+        auto & killed = m_fast ? m_fast->geoKilledScratch : localKilled;
+        bool anyKilled = false;
+        populateGeoKilled(choices, replay, killed, anyKilled);
+        const std::uint32_t trGen = populateGeoTransportGen(choices);
+        const auto screenPlacement = screenFootprint(choices, replay);
+
+        std::int64_t progress = 0;
+        for (const auto & member : m_problem.actors())
+        {
+            const int slot = member.canonicalSlot;
+            if (slot < 0 || slot >= static_cast<int>(choices.size()))
+                continue;
+            const int opt = choices[static_cast<std::size_t>(slot)];
+            if (opt < 0 || opt >= static_cast<int>(member.candidates.size()))
+                continue;
+            if (member.stockRow != NO_STOCK_ROW && !m_static->unownedProperties.empty())
+                continue;
+            const auto & cand = member.candidates[static_cast<std::size_t>(opt)];
+            const int ki = member.knowledgeUnitIndex;
+            const bool sameTurnLoadUnload = isTransportLoadBundle(cand.source.bundle) &&
+                m_fast && trGen != 0 && ki >= 0 &&
+                static_cast<std::size_t>(ki) < m_fast->geoUnloadedCargoGen.size() &&
+                m_fast->geoUnloadedCargoGen[static_cast<std::size_t>(ki)] == trGen;
+            if (isTransportLoadBundle(cand.source.bundle) && !sameTurnLoadUnload)
+                continue;
+            const bool isPureTransport = ki >= 0 && ki < static_cast<int>(m_local.units.size()) &&
+                m_local.units[static_cast<std::size_t>(ki)].transportCapacity &&
+                m_local.units[static_cast<std::size_t>(ki)].loadingPlace > 0 &&
+                !unitHasNativeWeapon(ki);
+            if (isPureTransport || unitAttackRange(ki).first <= 1 || enemyPositionsFor(ki).empty())
+                continue;
+            const TilePoint effDest = sameTurnLoadUnload
+                ? m_fast->geoUnloadedCargoTile[static_cast<std::size_t>(ki)] : cand.destination;
+            const auto screen = indirectScreenContactCountWithKilled(
+                ki, effDest, screenPlacement, killed, anyKilled);
+            if (!screen)
+                return std::nullopt;
+            progress += *screen;
         }
         return progress;
     }

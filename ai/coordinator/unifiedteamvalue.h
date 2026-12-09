@@ -64,7 +64,9 @@ namespace Coordinator
         std::int32_t abandonedCapturePoints{0};
         // Negative path cost sum breaks exact-MilliFund ties beyond ETA >= H.
         static constexpr auto UnknownGeodesicProgress = std::numeric_limits<std::int64_t>::min();
+        static constexpr auto UnknownIndirectScreen = std::numeric_limits<std::int64_t>::min();
         std::int64_t geodesicProgress{UnknownGeodesicProgress};
+        std::int64_t indirectScreenProgress{UnknownIndirectScreen};
         MilliFunds realizedMaterial{0};
         MilliFunds postReplyStock{0};
         MilliFunds forwardCoverage{0};
@@ -403,6 +405,9 @@ namespace Coordinator
             bool hasGeodesicProgress{false};
             std::int64_t geodesicProgress{0};
             std::int64_t geodesicWorkUsed{0};
+            bool hasIndirectScreen{false};
+            std::int64_t indirectScreenProgress{0};
+            std::int64_t indirectScreenWorkUsed{0};
             std::vector<PolicyStep> policyTrace;
             std::vector<TransportWinEntry> transportWinTargets;
             std::vector<std::uint8_t> econConcededMask;
@@ -476,10 +481,24 @@ namespace Coordinator
         MilliFunds testProductionOpenSiteValue(const ReplyPassEvaluation & eval) const;
         int testEnemyPathDistance(int ki, TilePoint dest) const;
         MilliFunds testBreakableTerrainValue(const ReplyPassEvaluation & eval) const;
+        struct WorkerTieBreakOut
+        {
+            bool hasGeo{false};
+            std::int64_t geo{0};
+            std::int64_t geoWork{0};
+            bool hasScreen{false};
+            std::int64_t screen{0};
+            std::int64_t screenWork{0};
+        };
+
         std::optional<std::int64_t> resolveGeoProgress(
             std::span<const int> choices, const ReplyPassEvaluation * economicReplay, bool hasEconGeoSnapshot,
             bool & hasComputedGeo, std::int64_t & cachedGeo,
-            bool * hasGeoOut, std::int64_t * geoOut, std::int64_t * geoWorkOut) const;
+            WorkerTieBreakOut * tieBreakOut) const;
+        std::optional<std::int64_t> resolveIndirectScreenProgress(
+            std::span<const int> choices, const ReplyPassEvaluation * economicReplay,
+            bool & hasComputedScreen, std::int64_t & cachedScreen,
+            WorkerTieBreakOut * tieBreakOut) const;
         std::vector<std::uint8_t> testComputeBlockedStockNodes(const ReplyPassEvaluation & eval) const;
         std::size_t testUnownedPropertyCount() const;
         std::size_t testEnemyFactoryCount() const;
@@ -1176,6 +1195,11 @@ namespace Coordinator
             std::span<const std::uint8_t> killed, bool anyKilled) const;
         std::optional<std::int64_t> quoteGeodesicProgress(
             std::span<const int> choices, const ReplyPassEvaluation * replay) const;
+        std::optional<std::int64_t> quoteIndirectScreenProgress(
+            std::span<const int> choices, const ReplyPassEvaluation * replay) const;
+        void populateGeoKilled(std::span<const int> choices, const ReplyPassEvaluation * replay,
+                               std::vector<std::uint8_t> & killed, bool & anyKilled) const;
+        std::uint32_t populateGeoTransportGen(std::span<const int> choices) const;
         bool hasAnyExposedActiveCapper(std::span<const int> choices) const;
         void fillKilledEnemiesInChoices(std::span<const int> choices, std::vector<std::uint8_t> & killed,
                                         bool & anyKilled) const;
@@ -1217,9 +1241,7 @@ namespace Coordinator
                                       std::span<const CombatFireOrder> fireOrdersOverride,
                                       bool useDefaultFireOrders,
                                       std::vector<WorkerEvalResult::PolicyStep> * policyTraceOut,
-                                      bool * hasGeoOut,
-                                      std::int64_t * geoOut,
-                                      std::int64_t * geoWorkOut);
+                                      WorkerTieBreakOut * tieBreakOut);
 
         // Worker-owned backing state must precede reference members m_local, m_actingBoard, and m_work.
         std::shared_ptr<CombatTerrain> m_workerOwnedLocal;
