@@ -7468,6 +7468,16 @@ namespace Coordinator
                 sideLiquidFunds = prodEnemyFunds;
             }
         }
+        struct MobileSupplierInfo
+        {
+            int ki{NO_UNIT};
+            TilePoint pos{INVALID_TILE};
+            int move{1};
+            std::int64_t fuelAfterMove{0};
+            bool hasFuelCap{false};
+            bool selfStranded{false};
+        };
+        std::vector<MobileSupplierInfo> mobileSuppliers;
         for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
         {
             const auto & up = m_local.units[ki];
@@ -7475,6 +7485,22 @@ namespace Coordinator
                 continue;
             if (up.autoRation && (forEnemy || state.actorSlotForKi[ki] == NO_UNIT))
                 autoRationUnits.emplace_back(static_cast<int>(ki), state.posAfterReply[ki]);
+            if ((up.autoRation || up.supportsUnits) && state.posAfterReply[ki] != INVALID_TILE)
+            {
+                const int sMoveFuel = !forEnemy ? actorMoveFuel[ki] : 0;
+                const std::int64_t sFuelAfter = std::max<std::int64_t>(0, static_cast<std::int64_t>(up.fuel) - sMoveFuel);
+                const int sEffGrid = effectiveGridId(pawnTravelGrid(up));
+                const int sMinStep = sEffGrid >= 0 ? std::max(1, gridMinStepCost(sEffGrid)) : 1;
+                const bool sHasFuel = up.maxFuel > 0;
+                const bool sSelfStranded = sHasFuel && sFuelAfter < sMinStep;
+                mobileSuppliers.push_back({
+                    static_cast<int>(ki),
+                    state.posAfterReply[ki],
+                    std::max(1, std::max(up.movement, up.movementBeforeFuel)),
+                    sFuelAfter,
+                    sHasFuel,
+                    sSelfStranded});
+            }
         }
 
         const auto repairStepsAt = [&](int uKi, TilePoint site) -> std::int32_t {
@@ -7543,7 +7569,7 @@ namespace Coordinator
             {
                 const auto & pawn = m_local.units[ki];
                 if (!pawn.present || !pawn.enemy || state.isLoadBundled[ki] != 0 ||
-                    (pawn.replacementCost <= 0 && !pawn.autoRation))
+                    (pawn.replacementCost <= 0 && !pawn.autoRation && !pawn.supportsUnits))
                     continue;
                 const std::uint8_t preAliveRaw = ki < state.preF1AliveAfterReply.size()
                     ? state.preF1AliveAfterReply[ki] : state.aliveAfterReply[ki];
@@ -7680,18 +7706,36 @@ namespace Coordinator
                     continue;
                 }
                 const int t = unitTurnSteppedTurns(ki, dest, site, move, false);
-                if (t >= UNIFIED_UNREACHABLE_COST || t > minTurnsOut)
+                if (t >= UNIFIED_UNREACHABLE_COST)
                     continue;
-                if (t == minTurnsOut && !forFuel && steps <= bestStepsOut)
+                if (!forFuel)
+                {
+                    if (t > minTurnsOut || (t == minTurnsOut && steps <= bestStepsOut))
+                        continue;
+                    minTurnsOut = t;
+                    bestStepsOut = steps;
+                    bestSiteOut = site;
                     continue;
-
-                const int routeFuel = tilePathDistance(ki, dest, site, false);
+                }
                 const auto & pawn = m_local.units[static_cast<std::size_t>(ki)];
                 const int minDaily = minimumLaterFuelBurn(pawn);
+                if (minDaily > 0 && t > minTurnsOut)
+                    continue;
+                const int routeFuel = tilePathDistance(ki, dest, site, false);
+                if (routeFuel >= UNIFIED_UNREACHABLE_COST)
+                    continue;
                 const std::int64_t required = static_cast<std::int64_t>(routeFuel) +
                     static_cast<std::int64_t>(std::max(0, t - 1)) * minDaily;
-                if (t == minTurnsOut && forFuel && required >= reqFuelOut)
+                if (minDaily == 0)
+                {
+                    // Ground fuel uses minimum route fuel first since turn-stepped MP reset can prefer a fuel-heavier path.
+                    if (required > reqFuelOut || (required == reqFuelOut && t >= minTurnsOut))
+                        continue;
+                }
+                else if (t == minTurnsOut && required >= reqFuelOut)
+                {
                     continue;
+                }
 
                 minTurnsOut = t;
                 bestStepsOut = steps;
@@ -7706,8 +7750,7 @@ namespace Coordinator
             std::size_t ki{0};
             int turnsToRepair{0};
             int effH{0};
-            int hpRounded{1};
-            int maxSteps{0};
+            std::int32_t chosenSteps{0};
             double hpAfter{0.0};
             TilePoint bestPadTile{INVALID_TILE};
             MilliFunds cost{0};
@@ -7755,18 +7798,32 @@ namespace Coordinator
                 continue;
 
             const bool hasFuelUpkeep = pawn.maxFuel > 0 && pawn.dailyFuelCost.value_or(0) > 0;
+            const bool hasGroundFuel = pawn.maxFuel > 0 && pawn.dailyFuelCost.value_or(0) == 0;
+            const int moveFuel = !forEnemy ? actorMoveFuel[ki] : 0;
+            const std::int64_t fuelAfterMove = std::max<std::int64_t>(0, static_cast<std::int64_t>(pawn.fuel) - moveFuel);
             bool onFuelPad = false;
             int minFuelTurns = UNIFIED_UNREACHABLE_COST;
             std::int32_t fuelSteps = 0;
             std::int64_t reqFuel = std::numeric_limits<std::int64_t>::max();
             TilePoint unusedFuelSite = INVALID_TILE;
             const int futureMove = std::max(1, std::max(pawn.movement, pawn.movementBeforeFuel));
-            if (hasFuelUpkeep)
+            int groundMinStep = 1;
+            int groundStrandT = horizon;
+            if (hasGroundFuel)
+            {
+                const int effGrid = effectiveGridId(pawnTravelGrid(pawn));
+                groundMinStep = effGrid >= 0 ? std::max(1, gridMinStepCost(effGrid)) : 1;
+                groundStrandT = fuelAfterMove < groundMinStep
+                    ? 0
+                    : static_cast<int>((fuelAfterMove + futureMove - 1) / futureMove);
+            }
+            const bool needGroundFuelCheck = hasGroundFuel && groundStrandT < horizon;
+            if (hasFuelUpkeep || needGroundFuelCheck)
                 queryPadBestTurns(static_cast<int>(ki), dest, futureMove, onFuelPad, minFuelTurns, fuelSteps, reqFuel, unusedFuelSite, true);
 
             // Check support adjacency & dawn auto-ration symmetrically.
             bool refilledBySupport = false;
-            if (hasFuelUpkeep && !onFuelPad)
+            if ((hasFuelUpkeep || needGroundFuelCheck) && !onFuelPad)
             {
                 for (const auto & [rKi, rPos] : autoRationUnits)
                 {
@@ -7797,7 +7854,6 @@ namespace Coordinator
 
             if (hasFuelUpkeep && !onFuelPad && !refilledBySupport)
             {
-                const int moveFuel = !forEnemy ? actorMoveFuel[ki] : 0;
                 const int minDaily = minimumLaterFuelBurn(pawn);
                 const auto fuelNext = static_cast<std::int64_t>(pawn.fuel) - moveFuel - *pawn.dailyFuelCost;
                 std::int64_t starveT = UNIFIED_UNREACHABLE_COST;
@@ -7816,6 +7872,89 @@ namespace Coordinator
                     if (doomLoss > 0)
                         checkedSubtract(total, doomLoss);
                     continue;
+                }
+            }
+            else if (needGroundFuelCheck && !onFuelPad && !refilledBySupport)
+            {
+                int rescueT = horizon;
+                bool hasTurn0CapPad = false;
+                for (const auto & pad : capturingPads)
+                {
+                    if (pad.repairTypeMask == 0)
+                        continue;
+                    if (m_local.canRepairOnTerrain)
+                    {
+                        if (!m_local.canRepairOnTerrain(static_cast<int>(ki), pad.tile))
+                            continue;
+                    }
+                    else if (pawn.unitType != 0 && !repairsUnitType(pad.repairTypeMask, pawn.unitType))
+                    {
+                        continue;
+                    }
+                    const int padFuel = pad.tile == dest ? 0 : tilePathDistance(static_cast<int>(ki), dest, pad.tile, false);
+                    if (padFuel >= UNIFIED_UNREACHABLE_COST)
+                        continue;
+                    if (pad.turnsUntilOwned <= 0)
+                    {
+                        if (pad.tile == dest)
+                        {
+                            hasTurn0CapPad = true;
+                            break;
+                        }
+                        if (padFuel < reqFuel)
+                            reqFuel = padFuel;
+                    }
+                    else if (static_cast<std::int64_t>(padFuel) <= fuelAfterMove)
+                    {
+                        const int walkT = pad.tile == dest ? 0
+                            : unitTurnSteppedTurns(static_cast<int>(ki), dest, pad.tile, futureMove, false);
+                        if (walkT < UNIFIED_UNREACHABLE_COST)
+                            rescueT = std::min(rescueT, std::max(pad.turnsUntilOwned + 1, walkT));
+                    }
+                }
+                const bool groundStranded = !hasTurn0CapPad &&
+                    (reqFuel < std::numeric_limits<std::int64_t>::max()
+                         ? (fuelAfterMove < reqFuel && groundStrandT < horizon)
+                         : (fuelAfterMove < groundMinStep));
+                if (groundStranded)
+                {
+                    for (const auto & ms : mobileSuppliers)
+                    {
+                        if (ms.ki == static_cast<int>(ki))
+                            continue;
+                        if (manhattanDistance(ms.pos, dest) <= 1)
+                        {
+                            rescueT = std::min(rescueT, 1);
+                            break;
+                        }
+                        if (ms.selfStranded)
+                            continue;
+                        const int sTurns = unitTurnSteppedTurns(ms.ki, ms.pos, dest, ms.move, true);
+                        if (sTurns >= UNIFIED_UNREACHABLE_COST || sTurns >= rescueT)
+                            continue;
+                        if (ms.hasFuelCap)
+                        {
+                            const int sRouteFuel = tilePathDistance(ms.ki, ms.pos, dest, true);
+                            if (sRouteFuel >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            const std::int64_t sTotalFuel = static_cast<std::int64_t>(sRouteFuel) +
+                                static_cast<std::int64_t>(std::max(0, sTurns - 1)) *
+                                    minimumLaterFuelBurn(m_local.units[static_cast<std::size_t>(ms.ki)]);
+                            if (sTotalFuel > ms.fuelAfterMove)
+                                continue;
+                        }
+                        rescueT = std::min(rescueT, std::max(1, sTurns));
+                    }
+                    const int cappedRescue = std::min(horizon, rescueT);
+                    if (cappedRescue > groundStrandT)
+                    {
+                        // Stranded ground units immobilize chassis only; loaded cargo can still unload.
+                        const MilliFunds strandCap = combatCapitalLoss(cost, hpAfter, 0.0);
+                        const MilliFunds strandLoss =
+                            (strandCap * static_cast<MilliFunds>(cappedRescue - groundStrandT)) / horizon;
+                        if (strandLoss > 0)
+                            checkedSubtract(total, strandLoss);
+                    }
                 }
             }
 
@@ -7864,10 +8003,8 @@ namespace Coordinator
                 if (effH <= 0)
                     continue;
             }
-            const int hpRounded = std::clamp(static_cast<int>(std::ceil(hpAfter)), 1, UNIT_HP_STEPS);
-            const int maxSteps = std::min(static_cast<int>(chosenSteps), UNIT_HP_STEPS - hpRounded);
             pendingRepairs.push_back({
-                ki, turnsToRepair, effH, hpRounded, maxSteps, hpAfter, bestPadTile, cost, pawn.repairCostModifier});
+                ki, turnsToRepair, effH, chosenSteps, hpAfter, bestPadTile, cost, pawn.repairCostModifier});
         }
 
         // Conserve treasury across turns using cumulative dawn cashflow so future repairs never starve Turn-0 repairs.
@@ -7928,54 +8065,89 @@ namespace Coordinator
                 return a.turnsToRepair < b.turnsToRepair;
             return a.ki < b.ki;
         });
+        std::vector<MilliFunds> trialSpent;
+        std::vector<MilliFunds> bestSpent;
         for (const PendingRepairCand & rc : pendingRepairs)
         {
-            int billedSteps = rc.maxSteps;
-            const std::size_t billDawn = std::min<std::size_t>(dawnSlots - 1, static_cast<std::size_t>(rc.turnsToRepair) + 1);
-            if (billedSteps > 0 && sideLiquidFunds >= 0)
+            double curHp = rc.hpAfter;
+            __int128 cumNet = 0;
+            __int128 bestNet = 0;
+            if (!spentAtDawn.empty())
             {
-                const double stepCost = (static_cast<double>(rc.cost) * rc.repairCostModifier) / UNIFIED_HP_STEPS_DOUBLE;
-                if (stepCost > 0.0)
+                trialSpent = spentAtDawn;
+                bestSpent = spentAtDawn;
+            }
+            for (int k = 0; rc.turnsToRepair + k < rc.effH && curHp < UNIFIED_HP_STEPS_DOUBLE; ++k)
+            {
+                const int tickTurn = rc.turnsToRepair + k;
+                const int curHpRounded = std::clamp(static_cast<int>(std::ceil(curHp)), 1, UNIT_HP_STEPS);
+                int billedSteps = std::min(static_cast<int>(rc.chosenSteps), UNIT_HP_STEPS - curHpRounded);
+                const std::size_t billDawn = std::min<std::size_t>(dawnSlots - 1, static_cast<std::size_t>(tickTurn) + 1);
+                if (billedSteps > 0 && sideLiquidFunds >= 0)
                 {
-                    MilliFunds runningSpent = 0;
-                    for (std::size_t u = 0; u < billDawn; ++u)
-                        checkedAdd(runningSpent, spentAtDawn[u]);
-                    MilliFunds netAvail = std::numeric_limits<MilliFunds>::max();
-                    for (std::size_t u = billDawn; u < dawnSlots; ++u)
+                    const double stepCost = (static_cast<double>(rc.cost) * rc.repairCostModifier) / UNIFIED_HP_STEPS_DOUBLE;
+                    if (stepCost > 0.0)
                     {
-                        checkedAdd(runningSpent, spentAtDawn[u]);
-                        netAvail = std::min(netAvail, std::max<MilliFunds>(0, cumTreasury[u] - runningSpent));
+                        MilliFunds runningSpent = 0;
+                        for (std::size_t u = 0; u < billDawn; ++u)
+                            checkedAdd(runningSpent, trialSpent[u]);
+                        MilliFunds netAvail = std::numeric_limits<MilliFunds>::max();
+                        for (std::size_t u = billDawn; u < dawnSlots; ++u)
+                        {
+                            checkedAdd(runningSpent, trialSpent[u]);
+                            netAvail = std::min(netAvail, std::max<MilliFunds>(0, cumTreasury[u] - runningSpent));
+                        }
+                        const int maxAffordable = static_cast<int>(std::floor(static_cast<double>(netAvail) / stepCost));
+                        billedSteps = std::min(billedSteps, std::max(0, maxAffordable));
                     }
-                    const int maxAffordable = static_cast<int>(std::floor(static_cast<double>(netAvail) / stepCost));
-                    billedSteps = std::min(billedSteps, std::max(0, maxAffordable));
                 }
+                if (billedSteps <= 0 && (k > 0 || curHp >= static_cast<double>(curHpRounded)))
+                    break;
+                const double newHp = std::min(UNIFIED_HP_STEPS_DOUBLE, static_cast<double>(curHpRounded + billedSteps));
+                const double hpHealed = std::max(0.0, newHp - curHp);
+                if (hpHealed <= 0.0)
+                    break;
+                const MilliFunds capitalRestored = combatCapitalLoss(rc.cost, curHp + hpHealed, curHp);
+                MilliFunds repairCost = 0;
+                if (billedSteps > 0)
+                {
+                    repairCost = static_cast<MilliFunds>(std::llround(
+                        (static_cast<double>(rc.cost) * static_cast<double>(billedSteps) * rc.repairCostModifier) /
+                        UNIFIED_HP_STEPS_DOUBLE));
+                }
+                const int repairedTurns = rc.effH - tickTurn;
+                const int deploymentTurnsSaved = deployTurnsFromFactories(static_cast<int>(rc.ki), rc.bestPadTile, repairedTurns);
+                // On factoryless pre-deployed maps unspendable cash has zero factory replacement opportunity cost.
+                const __int128 capitalTime = static_cast<__int128>(capitalRestored) * repairedTurns;
+                const __int128 cashTime = anyProductionOnMap
+                    ? (static_cast<__int128>(repairCost) * (horizon - tickTurn))
+                    : 0;
+                const __int128 deploymentTime = static_cast<__int128>(capitalRestored) * deploymentTurnsSaved;
+                const MilliFunds liveCap = combatCapitalLoss(rc.cost, curHp, 0.0);
+                const __int128 offlineCost = k == 0
+                    ? (static_cast<__int128>(liveCap) * rc.turnsToRepair) / horizon
+                    : static_cast<__int128>(liveCap) / horizon;
+                const __int128 tickNet = (capitalTime - cashTime + deploymentTime) / horizon - offlineCost;
+                if (k >= 1 && tickNet <= 0)
+                    break;
+                cumNet += tickNet;
+                if (!trialSpent.empty() && repairCost > 0)
+                    checkedAdd(trialSpent[billDawn], repairCost);
+                if (cumNet > bestNet)
+                {
+                    bestNet = cumNet;
+                    if (!trialSpent.empty())
+                        bestSpent = trialSpent;
+                }
+                curHp = newHp;
             }
-            const double newHp = std::min(UNIFIED_HP_STEPS_DOUBLE, static_cast<double>(rc.hpRounded + billedSteps));
-            const double hpHealed = std::max(0.0, newHp - rc.hpAfter);
-            const MilliFunds capitalRestored = combatCapitalLoss(rc.cost, rc.hpAfter + hpHealed, rc.hpAfter);
-            MilliFunds repairCost = 0;
-            if (billedSteps > 0)
+            if (bestNet > 0)
             {
-                repairCost = static_cast<MilliFunds>(std::llround(
-                    (static_cast<double>(rc.cost) * static_cast<double>(billedSteps) * rc.repairCostModifier) /
-                    UNIFIED_HP_STEPS_DOUBLE));
-            }
-            const int repairedTurns = rc.effH - rc.turnsToRepair;
-            const int deploymentTurnsSaved = deployTurnsFromFactories(static_cast<int>(rc.ki), rc.bestPadTile, repairedTurns);
-            // On factoryless pre-deployed maps unspendable cash has zero factory replacement opportunity cost.
-            const __int128 capitalTime = static_cast<__int128>(capitalRestored) * repairedTurns;
-            const __int128 cashTime = anyProductionOnMap
-                ? (static_cast<__int128>(repairCost) * (horizon - rc.turnsToRepair))
-                : 0;
-            const __int128 deploymentTime = static_cast<__int128>(capitalRestored) * deploymentTurnsSaved;
-            const MilliFunds liveCap = combatCapitalLoss(rc.cost, rc.hpAfter, 0.0);
-            const __int128 offlineCost = (static_cast<__int128>(liveCap) * rc.turnsToRepair) / horizon;
-            const __int128 netRepair = (capitalTime - cashTime + deploymentTime) / horizon - offlineCost;
-            if (netRepair > 0 && netRepair <= std::numeric_limits<MilliFunds>::max())
-            {
-                checkedAdd(total, static_cast<MilliFunds>(netRepair));
-                if (!spentAtDawn.empty() && repairCost > 0)
-                    checkedAdd(spentAtDawn[billDawn], repairCost);
+                const MilliFunds clampedNet = static_cast<MilliFunds>(
+                    std::min<__int128>(bestNet, std::numeric_limits<MilliFunds>::max()));
+                checkedAdd(total, clampedNet);
+                if (!spentAtDawn.empty())
+                    spentAtDawn = bestSpent;
             }
         }
         if (canMemoEnemyRepair && !m_workerNeedsMainThread && localStock != nullptr)

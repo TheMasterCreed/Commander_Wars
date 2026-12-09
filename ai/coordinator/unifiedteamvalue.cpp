@@ -1413,11 +1413,34 @@ namespace Coordinator
                         if (embBound > 0 && !checkedAdd(ub, embBound))
                             return false;
                     }
-                    if (state.aliveAfterReply[ki] != 0 && up.maxFuel > 0 && up.dailyFuelCost.value_or(0) > 0)
+                    if (state.aliveAfterReply[ki] != 0 && up.maxFuel > 0)
                     {
-                        const MilliFunds doomBound = combatCapitalLoss(cost, state.hpAfterReply[ki], 0.0) + cargo;
-                        if (doomBound > 0 && !checkedAdd(ub, doomBound))
-                            return false;
+                        if (up.dailyFuelCost.value_or(0) > 0)
+                        {
+                            const MilliFunds doomBound = combatCapitalLoss(cost, state.hpAfterReply[ki], 0.0) + cargo;
+                            if (doomBound > 0 && !checkedAdd(ub, doomBound))
+                                return false;
+                        }
+                        else
+                        {
+                            const int horizon = self.m_stockField.horizonTurns() > 0
+                                ? self.m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
+                            const int futureMove = std::max(1, std::max(up.movement, up.movementBeforeFuel));
+                            const int effGrid = self.effectiveGridId(UnifiedTeamEvaluator::pawnTravelGrid(up));
+                            const int minStep = effGrid >= 0 ? std::max(1, self.gridMinStepCost(effGrid)) : 1;
+                            const std::int64_t fuelAfter = std::max<std::int64_t>(0, static_cast<std::int64_t>(up.fuel));
+                            const int strandT = fuelAfter < minStep
+                                ? 0
+                                : static_cast<int>((fuelAfter + futureMove - 1) / futureMove);
+                            if (strandT < horizon)
+                            {
+                                const MilliFunds strandUb =
+                                    (combatCapitalLoss(cost, state.hpAfterReply[ki], 0.0) *
+                                     static_cast<MilliFunds>(horizon - strandT)) / horizon;
+                                if (strandUb > 0 && !checkedAdd(ub, strandUb))
+                                    return false;
+                            }
+                        }
                     }
                 }
             }
