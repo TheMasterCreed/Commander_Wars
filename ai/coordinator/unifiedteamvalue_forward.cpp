@@ -5855,8 +5855,11 @@ namespace Coordinator
             const std::vector<int> & occOurKiGrid,
             std::uint32_t occOppGen, std::vector<std::uint32_t> & occOppGenGrid,
             std::vector<int> & occOppKiGrid,
-            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            std::vector<TilePoint> * fledOrigPosOut = nullptr)
         {
+            if (fledOrigPosOut != nullptr)
+                fledOrigPosOut->assign(opps.size(), INVALID_TILE);
             const CoverBlockerOcc shooterOcc{occOurGen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
             using FwdMemo = UnifiedTeamEvaluator::ForwardCombatMemoState;
             const FwdMemo * masterFwd =
@@ -5971,6 +5974,8 @@ namespace Coordinator
                         {
                             if (hit->bestQ != le.pos)
                             {
+                                if (fledOrigPosOut != nullptr)
+                                    (*fledOrigPosOut)[di] = le.pos;
                                 if (le.pos.x >= 0 && le.pos.x < self.m_local.width && le.pos.y >= 0 && le.pos.y < self.m_local.height)
                                 {
                                     const std::size_t oldIdx = static_cast<std::size_t>(le.pos.y) * static_cast<std::size_t>(self.m_local.width) +
@@ -6068,6 +6073,8 @@ namespace Coordinator
                 }
                 if (bestQ != le.pos)
                 {
+                    if (fledOrigPosOut != nullptr)
+                        (*fledOrigPosOut)[di] = le.pos;
                     if (le.pos.x >= 0 && le.pos.x < self.m_local.width && le.pos.y >= 0 && le.pos.y < self.m_local.height)
                     {
                         const std::size_t oldIdx = static_cast<std::size_t>(le.pos.y) * static_cast<std::size_t>(self.m_local.width) +
@@ -8071,11 +8078,12 @@ namespace Coordinator
 
         FastCache::ForwardCombatScratch localFwdScratch;
         auto & fwdScratch = ForwardCombatHelper::getFwdScratch(*this, localFwdScratch);
+        std::vector<TilePoint> e0FledOrigPos;
         if (!eval.actors.empty())
         {
             ForwardCombatHelper::applyEnemyE0Flee(
                 *this, horizon, ours, opps, occOurGen, occOurGenGrid, occOurKiGrid,
-                occOppGen, occOppGenGrid, occOppKiGrid, fwdScratch);
+                occOppGen, occOppGenGrid, occOppKiGrid, fwdScratch, &e0FledOrigPos);
         }
 
         // Integral F1 (ft == 1): causal F1 -> E1 after live F0/E0; simultaneous on empty-eval symmetry probes.
@@ -8156,6 +8164,27 @@ namespace Coordinator
         auto & oppsPostF1 = fwdScratch.oppsPostF1;
         oursPostF1 = ours;
         oppsPostF1 = *oppF1Shooters;
+        // Scope E0 flee strictly to Turn-1 F1 -> E1 so advancing into F1 reach never teleports Pass-2 positions or cover.
+        for (std::size_t oi = 0; oi < oppsPostF1.size() && oi < e0FledOrigPos.size(); ++oi)
+        {
+            const TilePoint origPos = e0FledOrigPos[oi];
+            if (origPos == INVALID_TILE || oppF1.shooterUsed[oi] != 0)
+                continue;
+            bool blockedByOppF1 = false;
+            for (std::size_t oj = 0; oj < oppsPostF1.size(); ++oj)
+            {
+                if (oj == oi || oppF1.shooterUsed[oj] == 0 || oppF1.shooterPostHp[oj] <= 0.0)
+                    continue;
+                const TilePoint dest = oppF1.shooterNextPos[oj] != INVALID_TILE ? oppF1.shooterNextPos[oj] : oppsPostF1[oj].pos;
+                if (dest == origPos)
+                {
+                    blockedByOppF1 = true;
+                    break;
+                }
+            }
+            if (!blockedByOppF1)
+                oppsPostF1[oi].pos = origPos;
+        }
         const std::uint32_t occOurF1Gen = forEnemy ? nextOccEnemyGen() : nextOccFriendlyGen();
         const std::uint32_t occOppF1Gen = forEnemy ? nextOccFriendlyGen() : nextOccEnemyGen();
         ForwardCombatHelper::applyF1SideOutcomeToEntries(
