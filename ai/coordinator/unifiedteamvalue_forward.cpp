@@ -1383,6 +1383,14 @@ namespace Coordinator
             return fast.curCoverSqFullGen;
         }
 
+        struct CoverBlockerOcc
+        {
+            std::uint32_t gen{0};
+            const std::vector<std::uint32_t> * genGrid{nullptr};
+            const std::vector<int> * kiGrid{nullptr};
+            TilePoint ignoredTile{INVALID_TILE};
+        };
+
         static MilliFunds coverRetaliationNetAtSquare(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & c,
@@ -1395,7 +1403,8 @@ namespace Coordinator
             const FwdUnitEntry & att,
             double attPostHp,
             TilePoint checkSq,
-            MilliFunds minRequiredNet)
+            MilliFunds minRequiredNet,
+            const CoverBlockerOcc & blockerOcc)
         {
             if (cHp <= 0.0 || attPostHp <= 0.0)
                 return 0;
@@ -1490,6 +1499,17 @@ namespace Coordinator
             // Skip bestMeleeFiringDefense when gross retaliation already falls short of minRequiredNet.
             if (sLossW < minRequiredNet)
                 return 0;
+            // Mobile 1-turn colliding cover defenders must respect shooter-side blocker occupancy on choke points.
+            if (!stationaryInRange && !c.ignoresCollision && cMove > 0 && cMaxMoves == 1 &&
+                blockerOcc.gen != 0 && blockerOcc.genGrid != nullptr && blockerOcc.kiGrid != nullptr)
+            {
+                if (!self.canMoverReachAttackOccupied(
+                        c.ki, c.pos, checkSq, cMove, c.minR, c.maxR,
+                        blockerOcc.gen, blockerOcc.ignoredTile, *blockerOcc.genGrid, *blockerOcc.kiGrid))
+                {
+                    return 0;
+                }
+            }
             MilliFunds wCtrLoss = 0;
             if (sAfterW > 0.0 && self.unitCanCounterAtDistance(att.ki, cDist))
             {
@@ -1620,6 +1640,7 @@ namespace Coordinator
             MilliFunds arcNet,
             TilePoint fireSq,
             MilliFunds skipIfRawLeq,
+            const CoverBlockerOcc & blockerOcc,
             std::vector<std::pair<MilliFunds, std::size_t>> & threatsScratch,
             std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut)
         {
@@ -1635,7 +1656,8 @@ namespace Coordinator
                 if (c.pos == fireSq)
                     continue;
                 const MilliFunds cNet = coverRetaliationNetAtSquare(
-                    self, c, c.hp, ec.move, ec.maxMoves, ec.maxReach, ec.effGrid, ec.turnField, att, attPostHp, fireSq, 1);
+                    self, c, c.hp, ec.move, ec.maxMoves, ec.maxReach, ec.effGrid, ec.turnField,
+                    att, attPostHp, fireSq, 1, blockerOcc);
                 if (cNet > 0)
                 {
                     threatsScratch.emplace_back(cNet, ei);
@@ -1670,6 +1692,7 @@ namespace Coordinator
             PullbackEscCache & escCache,
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
+            const CoverBlockerOcc & shooterOcc,
             std::span<const std::uint8_t> coverClaimed,
             bool attStationary,
             double attPostHp,
@@ -1723,6 +1746,8 @@ namespace Coordinator
             std::uint32_t sqGenFull = 0;
             std::vector<std::pair<MilliFunds, std::size_t>> localThreats;
             auto & threatsScratch = self.m_fast ? self.m_fast->wingmanThreatsScratch : localThreats;
+            CoverBlockerOcc attBlockerOcc = shooterOcc;
+            attBlockerOcc.ignoredTile = att.pos;
             MilliFunds bestPenalty = 0;
             std::int32_t bestEffFt = effFtInOut;
             TilePoint bestQ = INVALID_TILE;
@@ -1816,7 +1841,7 @@ namespace Coordinator
                         pen = evaluateCoverPenaltyAtSquare(
                             self, shooters, attIdx, defenders, eligibleCovers,
                             qAttPostHp, arcNetLoss, fireSq, bestPenalty,
-                            threatsScratch, nullptr);
+                            attBlockerOcc, threatsScratch, nullptr);
                         if (canMemoSq && sqEffFt == effFtInOut)
                         {
                             const MilliFunds cachedPen = pen > bestPenalty ? pen : bestPenalty;
@@ -1886,7 +1911,7 @@ namespace Coordinator
                         const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                             self, shooters, attIdx, defenders, eligibleCovers,
                             bestQAttPostHp, arcNetLoss, fireSq, 0,
-                            threatsScratch, &sqContributors);
+                            attBlockerOcc, threatsScratch, &sqContributors);
                         if (pen == bestPenalty)
                             bestEffFt = std::max(bestEffFt, sqEffFt);
                         if (!foundBestSq || pen < minSqPen || (pen == minSqPen && sqEffFt < minSqFt))
@@ -1987,6 +2012,7 @@ namespace Coordinator
             MilliFunds arcNet,
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
+            const CoverBlockerOcc & shooterOcc,
             std::int32_t & effFt,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
             std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * contributorsOut = nullptr)
@@ -2017,11 +2043,13 @@ namespace Coordinator
                 return 0;
             std::vector<std::pair<MilliFunds, std::size_t>> localWingmanThreats;
             auto & wingmanThreats = self.m_fast ? self.m_fast->wingmanThreatsScratch : localWingmanThreats;
+            CoverBlockerOcc attBlockerOcc = shooterOcc;
+            attBlockerOcc.ignoredTile = stationary ? INVALID_TILE : s.pos;
             if (stationary)
             {
                 return evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, arcNet, s.pos, 0, wingmanThreats, contributorsOut);
+                    sAfterSame, arcNet, s.pos, 0, attBlockerOcc, wingmanThreats, contributorsOut);
             }
             const int sEffGrid = self.effectiveGridId(s.grid);
             const int mapWidth = self.m_local.width;
@@ -2097,7 +2125,7 @@ namespace Coordinator
                 {
                     return evaluateCoverPenaltyAtSquare(
                         self, shooters, si, defenders, eligibleCovers,
-                        sAfterSame, arcNet, d.pos, 0, wingmanThreats, contributorsOut);
+                        sAfterSame, arcNet, d.pos, 0, attBlockerOcc, wingmanThreats, contributorsOut);
                 }
                 for (std::size_t k = 0; k < sqCount; ++k)
                 {
@@ -2124,7 +2152,7 @@ namespace Coordinator
                     std::int32_t sqFt = effFt;
                     const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                         self, shooters, si, defenders, eligibleCovers,
-                        sAfterSame, arcNet, sqList[k], 0, wingmanThreats, sqContribsPtr);
+                        sAfterSame, arcNet, sqList[k], 0, attBlockerOcc, wingmanThreats, sqContribsPtr);
                     if (!anySq || pen < bestPen || (pen == bestPen && sqFt < bestFt))
                     {
                         anySq = true;
@@ -2176,7 +2204,7 @@ namespace Coordinator
                 std::int32_t sqFt = effFt;
                 const MilliFunds pen = evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, eligibleCovers,
-                    sAfterSame, arcNet, sq, 0, wingmanThreats, sqContribsPtr);
+                    sAfterSame, arcNet, sq, 0, attBlockerOcc, wingmanThreats, sqContribsPtr);
                 if (!anyValidSq || pen < bestPen || (pen == bestPen && sqFt < bestFt))
                 {
                     anyValidSq = true;
@@ -2996,6 +3024,7 @@ namespace Coordinator
             const ArcReachTiming & timing,
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
+            const CoverBlockerOcc & shooterOcc,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
             std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> * wingmanContribsOut = nullptr,
             bool retainFullyDeterred = false)
@@ -3052,7 +3081,7 @@ namespace Coordinator
             {
                 out.wingmanPenalty = computeUncoveredWingmanPenalty(
                     self, shooters, defenders, si, di, timing.stationary, out.sAfterSame, out.baseNet,
-                    defOccGen, defOccGrid, out.ft, coverScratch, wingmanContribsOut);
+                    defOccGen, defOccGrid, shooterOcc, out.ft, coverScratch, wingmanContribsOut);
             }
             out.net = std::max<MilliFunds>(0, out.baseNet - out.wingmanPenalty);
             if (out.ft >= horizon)
@@ -3917,6 +3946,7 @@ namespace Coordinator
             std::span<const FwdUnitEntry> defenders,
             std::uint32_t defOccGen, const std::vector<std::uint32_t> & defOccGrid,
             const std::vector<int> & defKiGrid,
+            const CoverBlockerOcc & shooterOcc,
             std::vector<MilliFunds> & rightProfitOut,
             std::vector<std::int64_t> & rightUsedOut,
             std::vector<MilliFunds> & leftProfitOut,
@@ -4017,7 +4047,7 @@ namespace Coordinator
                         continue;
                     const ArcTradeOutcome trade = computeArcTrade(
                         self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing,
-                        defOccGen, defOccGrid, coverScratch, &arcContribs, true);
+                        defOccGen, defOccGrid, shooterOcc, coverScratch, &arcContribs, true);
                     if (!trade.valid)
                         continue;
                     const bool pbElig = (trade.ft >= 2 && d.move >= s.move && !timing.stationary && s.maxR <= 1);
@@ -4044,7 +4074,7 @@ namespace Coordinator
                 pa.pbFt = pa.trade.ft;
                 pa.pbPen = computePullbackCoverPenalty(
                     self, shooters, pa.si, defenders, pa.di, pullbackEscCache, defOccGen, defOccGrid,
-                    {}, pa.timing.stationary, pa.trade.sAfterSame, pa.pbFt, pa.trade.baseNet,
+                    shooterOcc, {}, pa.timing.stationary, pa.trade.sAfterSame, pa.pbFt, pa.trade.baseNet,
                     coverScratch, &arcContribs);
                 if (!arcContribs.empty())
                 {
@@ -4268,6 +4298,7 @@ namespace Coordinator
             const TerrainDefenseRule & qDef,
             std::uint32_t occOppGen,
             const std::vector<std::uint32_t> & occOppGenGrid,
+            const CoverBlockerOcc & shooterOcc,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
         {
             const auto & u = ours[si];
@@ -4318,7 +4349,7 @@ namespace Coordinator
             std::int32_t effFt = 1;
             const MilliFunds coverPen = computeUncoveredWingmanPenalty(
                 self, ours, opps, si, di, stationaryU, uAfterSame, baseNet,
-                occOppGen, occOppGenGrid, effFt, coverScratch, nullptr);
+                occOppGen, occOppGenGrid, shooterOcc, effFt, coverScratch, nullptr);
             return std::max<MilliFunds>(0, baseNet - coverPen);
         }
 
@@ -4332,6 +4363,7 @@ namespace Coordinator
             TilePoint q,
             std::uint32_t occOppGen,
             std::vector<std::uint32_t> & occOppGenGrid,
+            const CoverBlockerOcc & shooterOcc,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
             const E0EscapeKey & floorKey,
             bool & pruned)
@@ -4388,7 +4420,7 @@ namespace Coordinator
                     {
                         if (u.mustVacateProp || md < u.minR || md > u.maxR)
                             continue;
-                        if (e0FleeProfitableNetAt(self, ours, si, opps, di, q, 0, qDef, occOppGen, occOppGenGrid, coverScratch) > 0)
+                        if (e0FleeProfitableNetAt(self, ours, si, opps, di, q, 0, qDef, occOppGen, occOppGenGrid, shooterOcc, coverScratch) > 0)
                         {
                             pruned = true;
                             return {0, 1, 0, 0, 0};
@@ -4401,7 +4433,7 @@ namespace Coordinator
                         continue;
                     const int mc = self.attackRingPathCost(u.ki, u.pos, q, u.minR, u.maxR);
                     if (mc <= u.move &&
-                        e0FleeProfitableNetAt(self, ours, si, opps, di, q, mc, qDef, occOppGen, occOppGenGrid, coverScratch) > 0)
+                        e0FleeProfitableNetAt(self, ours, si, opps, di, q, mc, qDef, occOppGen, occOppGenGrid, shooterOcc, coverScratch) > 0)
                     {
                         pruned = true;
                         return {0, 1, 0, mc, 0};
@@ -4449,7 +4481,7 @@ namespace Coordinator
                 if (ft == 1)
                 {
                     const MilliFunds f1Net = e0FleeProfitableNetAt(
-                        self, ours, si, opps, di, q, mc, qDef, occOppGen, occOppGenGrid, coverScratch);
+                        self, ours, si, opps, di, q, mc, qDef, occOppGen, occOppGenGrid, shooterOcc, coverScratch);
                     if (f1Net <= 0)
                         continue;
                     MilliFunds nextSum = sumF1Net;
@@ -4502,6 +4534,7 @@ namespace Coordinator
             std::uint32_t occOppGen,
             const std::vector<std::uint32_t> & occOppGenGrid,
             const std::vector<int> & occOppKiGrid,
+            const CoverBlockerOcc & shooterOcc,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
         {
             const auto & le = opps[di];
@@ -4613,7 +4646,7 @@ namespace Coordinator
                     std::int32_t effFt = 1;
                     computeUncoveredWingmanPenalty(
                         self, ours, opps, si, di, stationaryU, uAfterSame, attPostCap,
-                        occOppGen, occOppGenGrid, effFt, coverScratch, &trapContribs);
+                        occOppGen, occOppGenGrid, shooterOcc, effFt, coverScratch, &trapContribs);
                     for (const auto & cc : trapContribs)
                     {
                         if (cc.coverIdx < maxDefCoverRetal.size())
@@ -4638,10 +4671,12 @@ namespace Coordinator
             std::span<const FwdUnitEntry> ours,
             std::vector<FwdUnitEntry> & opps,
             std::uint32_t occOurGen, const std::vector<std::uint32_t> & occOurGenGrid,
+            const std::vector<int> & occOurKiGrid,
             std::uint32_t occOppGen, std::vector<std::uint32_t> & occOppGenGrid,
             std::vector<int> & occOppKiGrid,
             UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
         {
+            const CoverBlockerOcc shooterOcc{occOurGen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
             using FwdMemo = UnifiedTeamEvaluator::ForwardCombatMemoState;
             const FwdMemo * masterFwd =
                 (self.m_isWorkerClone && self.m_masterOwner != nullptr && self.m_masterOwner->m_fast)
@@ -4697,6 +4732,7 @@ namespace Coordinator
                         }
                     }
                     // Hash cover-capable teammates in canonical ki order so cold==warm holds with cover-gated flee.
+                    int maxCoverOppReach = 0;
                     if (canMemoFlee)
                     {
                         for (const auto & o : opps)
@@ -4709,13 +4745,14 @@ namespace Coordinator
                                 canMemoFlee = false;
                                 break;
                             }
+                            maxCoverOppReach = std::max(maxCoverOppReach, o.move + o.maxR);
                             fleeKey.coverOpps.push_back(FwdMemo::makeUnitKey(o));
                             fh = FwdMemo::hashUnitKey(fh, fleeKey.coverOpps.back());
                         }
                     }
                     if (canMemoFlee)
                     {
-                        const int ourBoxR = le.move + 1;
+                        const int ourBoxR = le.move + maxDamagingOurRange + maxCoverOppReach + 1;
                         const int oppBoxR = std::max(le.move, maxDamagingOurMove) + maxDamagingOurRange + 1;
                         const auto packOcc = [](TilePoint p, std::uint64_t sideBit) noexcept {
                             constexpr unsigned COORD_SHIFT = 16U;
@@ -4789,7 +4826,7 @@ namespace Coordinator
                         : (mc == 0 && manhattanDistance(u.pos, le.pos) >= u.minR && manhattanDistance(u.pos, le.pos) <= u.maxR);
                     if (!hitsF1)
                         continue;
-                    if (e0FleeProfitableNetAt(self, ours, si, opps, di, le.pos, mc, initEDef, occOppGen, occOppGenGrid, coverScratch) > 0)
+                    if (e0FleeProfitableNetAt(self, ours, si, opps, di, le.pos, mc, initEDef, occOppGen, occOppGenGrid, shooterOcc, coverScratch) > 0)
                     {
                         threateningU = &u;
                         break;
@@ -4797,7 +4834,7 @@ namespace Coordinator
                     f1Reachers.emplace_back(&u, mc);
                 }
                 if (threateningU == nullptr &&
-                    hasMultiAttackerF1TrapAt(self, ours, f1Reachers, opps, di, initEDef, occOppGen, occOppGenGrid, occOppKiGrid, coverScratch))
+                    hasMultiAttackerF1TrapAt(self, ours, f1Reachers, opps, di, initEDef, occOppGen, occOppGenGrid, occOppKiGrid, shooterOcc, coverScratch))
                 {
                     threateningU = f1Reachers.front().first;
                 }
@@ -4822,12 +4859,12 @@ namespace Coordinator
                         bool dummyPruned = false;
                         const E0EscapeKey minKey{0, 0, std::numeric_limits<MilliFunds>::min(), std::numeric_limits<int>::min(), 0};
                         E0EscapeKey bestSc = e0FleeScoreTile(
-                            self, horizon, ours, opps, di, damagingOurs, le.pos, occOppGen, occOppGenGrid, coverScratch, minKey, dummyPruned);
+                            self, horizon, ours, opps, di, damagingOurs, le.pos, occOppGen, occOppGenGrid, shooterOcc, coverScratch, minKey, dummyPruned);
                         for (const TilePoint q : escapeTiles)
                         {
                             bool pruned = false;
                             const E0EscapeKey sc = e0FleeScoreTile(
-                                self, horizon, ours, opps, di, damagingOurs, q, occOppGen, occOppGenGrid, coverScratch, bestSc, pruned);
+                                self, horizon, ours, opps, di, damagingOurs, q, occOppGen, occOppGenGrid, shooterOcc, coverScratch, bestSc, pruned);
                             if (!pruned && sc > bestSc)
                             {
                                 bestSc = sc;
@@ -5711,6 +5748,7 @@ namespace Coordinator
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
             const std::vector<int> & defKiGrid,
+            const CoverBlockerOcc & shooterOcc,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
             std::vector<F1ArcCandidate> & f1ArcsOut,
             std::vector<F1ArcCandidate> & f1UncovArcsOut,
@@ -5820,7 +5858,7 @@ namespace Coordinator
                     }
                     const ArcTradeOutcome trade = computeArcTrade(
                         self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing,
-                        defOccGen, defOccGrid, coverScratch, &f1ArcContribs, true);
+                        defOccGen, defOccGrid, shooterOcc, coverScratch, &f1ArcContribs, true);
                     if (!trade.valid || (trade.ft > 1 && s.f1ShotsUsed + 1 < s.maxAmmo))
                         continue;
                     if (trade.ft >= 2)
@@ -5887,7 +5925,7 @@ namespace Coordinator
                 const auto & s = shooters[dt.si];
                 const ArcTradeOutcome trade = computeArcTrade(
                     self, horizon, shooters, defenders, dt.si, dt.di, s.hp, dt.baseDmg, dt.timing,
-                    defOccGen, defOccGrid, coverScratch);
+                    defOccGen, defOccGrid, shooterOcc, coverScratch);
                 if (trade.valid)
                     pendingFloorArcs.push_back(PendingF1FloorArc{dt.si, dt.di, dt.timing, trade});
             }
@@ -5920,7 +5958,7 @@ namespace Coordinator
                 {
                     const MilliFunds pbPen = computePullbackCoverPenalty(
                         self, shooters, pa.si, defenders, pa.di, f1PullbackEscCache,
-                        defOccGen, defOccGrid, {}, pa.timing.stationary,
+                        defOccGen, defOccGrid, shooterOcc, {}, pa.timing.stationary,
                         trade.sAfterSame, trade.ft, trade.net, coverScratch, nullptr);
                     if (pbPen > 0)
                     {
@@ -6621,6 +6659,7 @@ namespace Coordinator
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
             const std::vector<int> & defKiGrid,
+            const CoverBlockerOcc & shooterOcc,
             std::vector<std::int32_t> & bestTurnOut,
             UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
             F1ReusableTimings * reusableTimingsOut = nullptr)
@@ -6642,7 +6681,7 @@ namespace Coordinator
             bool hasSharedF1Cover = false;
             std::vector<MilliFunds> laterFloorByShooter;
             buildF1ArcsAndFloors(
-                self, horizon, shooters, defenders, defOccGen, defOccGrid, defKiGrid,
+                self, horizon, shooters, defenders, defOccGen, defOccGrid, defKiGrid, shooterOcc,
                 coverScratch, f1Arcs, f1UncovArcs, hasSharedF1Cover,
                 laterFloorByShooter, bestTurnOut, reusableTimingsOut);
 
@@ -6848,17 +6887,20 @@ namespace Coordinator
         if (!eval.actors.empty())
         {
             ForwardCombatHelper::applyEnemyE0Flee(
-                *this, horizon, ours, opps, occOurGen, occOurGenGrid, occOppGen, occOppGenGrid, occOppKiGrid, fwdScratch);
+                *this, horizon, ours, opps, occOurGen, occOurGenGrid, occOurKiGrid,
+                occOppGen, occOppGenGrid, occOppKiGrid, fwdScratch);
         }
 
         // Simultaneous integral F1 (ft == 1) across independent Union-Find battle groups.
         auto & bestOurF1TurnOnOpp = fwdScratch.bestOurF1TurnOnOpp;
         auto & bestOppF1TurnOnOur = fwdScratch.bestOppF1TurnOnOur;
+        const ForwardCombatHelper::CoverBlockerOcc ourBlockerOcc{occOurGen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
+        const ForwardCombatHelper::CoverBlockerOcc oppBlockerOcc{occOppGen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
         const auto ourF1 = ForwardCombatHelper::solveSideF1(
-            *this, horizon, ours, opps, occOppGen, occOppGenGrid, occOppKiGrid,
+            *this, horizon, ours, opps, occOppGen, occOppGenGrid, occOppKiGrid, ourBlockerOcc,
             bestOurF1TurnOnOpp, fwdScratch, &fwdScratch.ourF1Timings);
         const auto oppF1 = ForwardCombatHelper::solveSideF1(
-            *this, horizon, opps, ours, occOurGen, occOurGenGrid, occOurKiGrid,
+            *this, horizon, opps, ours, occOurGen, occOurGenGrid, occOurKiGrid, oppBlockerOcc,
             bestOppF1TurnOnOur, fwdScratch, &fwdScratch.oppF1Timings);
 
         auto & oursPostF1 = fwdScratch.oursPostF1;
@@ -6931,9 +6973,11 @@ namespace Coordinator
         auto & t1HitOnOpp = fwdScratch.t1HitOnOpp;
         auto & oppCausalTurn = fwdScratch.oppCausalTurn;
         auto & oppCausalPostHp = fwdScratch.oppCausalPostHp;
+        const ForwardCombatHelper::CoverBlockerOcc ourF1BlockerOcc{occOurF1Gen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
+        const ForwardCombatHelper::CoverBlockerOcc oppF1BlockerOcc{occOppF1Gen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
         const MilliFunds dOurs2 = ForwardCombatHelper::buildSideFlow(
             *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2, oursPostF1, oppsPostF1,
-            occOppF1Gen, occOppGenGrid, occOppKiGrid,
+            occOppF1Gen, occOppGenGrid, occOppKiGrid, ourF1BlockerOcc,
             ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
             t1HitOnOpp, oppCausalTurn, oppCausalPostHp,
             fwdScratch, &fwdScratch.ourF1Timings, ours, opps, oppsOccUnchanged);
@@ -6949,7 +6993,7 @@ namespace Coordinator
         auto & ourCausalPostHp = fwdScratch.ourCausalPostHp;
         const MilliFunds dOpps2 = ForwardCombatHelper::buildSideFlow(
             *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2, oppsPostF1, oursPostF1,
-            occOurF1Gen, occOurGenGrid, occOurKiGrid,
+            occOurF1Gen, occOurGenGrid, occOurKiGrid, oppF1BlockerOcc,
             oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
             t1HitOnOur, ourCausalTurn, ourCausalPostHp,
             fwdScratch, &fwdScratch.oppF1Timings, opps, ours, oursOccUnchanged);
