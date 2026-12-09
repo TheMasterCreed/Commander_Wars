@@ -1843,6 +1843,7 @@ namespace Coordinator
             int capperArriveTurns, int firstEnemyTurn, int horizon, std::int32_t tileHazardDmg, double hazardMinHp,
             const TerrainDefenseRule & defRule, bool hasActiveCapper, bool isUnstartedNeutral,
             bool anyHitOnFirstTurn, double remHpAfterE1, int remStepsAfterE1, int carriedBeforeE1,
+            bool hasLiveOvermatch, bool defenderIsEnemy,
             std::span<const UncoveredDefender> uncovered,
             std::vector<double> & defenderHp,
             std::vector<std::uint8_t> & defenderFired,
@@ -1866,10 +1867,16 @@ namespace Coordinator
                     std::uint8_t turnUsedAdjMask = 0;
                     for (std::size_t ui = 0; ui < uncovered.size(); ++ui)
                     {
-                        if (defenderHp[ui] <= 0.0 || uncovered[ui].attackTurn > eTurn)
-                            continue;
                         const auto & item = uncovered[ui];
                         const auto & d = *item.d;
+                        if (hasLiveOvermatch && defenderHp[ui] > 0.0)
+                        {
+                            // Cap surviving defender HP by forward overmatch on eTurn so killed units never fire as zombies.
+                            defenderHp[ui] = std::min(
+                                defenderHp[ui], postOvermatchSurvivalHp(self, d.ki, defenderIsEnemy, d.hp, d.cost, eTurn));
+                        }
+                        if (defenderHp[ui] <= 0.0 || item.attackTurn > eTurn)
+                            continue;
                         if (d.maxRange == 1 &&
                             !claimLowestDirBit(static_cast<std::uint8_t>(item.adjMask & ~turnUsedAdjMask), turnUsedAdjMask))
                             continue;
@@ -1958,6 +1965,7 @@ namespace Coordinator
             std::uint32_t occFriendlyGen,
             int horizon,
             int capPts,
+            bool hasLiveOvermatch,
             std::vector<std::uint8_t> & enemyBlockedCols)
         {
             if (friendlyDefs.empty() || enemyBlockedCols.empty())
@@ -2148,7 +2156,12 @@ namespace Coordinator
                 for (const auto & rt : rawThreats)
                 {
                     const auto & fc = *rt.d;
-                    double effHp = fc.hp;
+                    const int checkTurn = std::max(firstFriendlyTurn, rt.attackTurn);
+                    double effHp = hasLiveOvermatch
+                        ? postOvermatchSurvivalHp(self, fc.ki, false, fc.hp, fc.cost, checkTurn)
+                        : fc.hp;
+                    if (effHp <= 0.0)
+                        continue;
                     bool elim = false;
                     if (rt.attackTurn <= firstFriendlyTurn)
                     {
@@ -2164,7 +2177,7 @@ namespace Coordinator
                                 self.m_fast->overmatch.enemyUncommittedMask[static_cast<std::size_t>(ec.ki)] == 0)
                                 continue;
                             const UnifiedTeamEvaluator::CaptureCoverActor ca{ec.ki, ec.pos, ec.hp, ec.moveBudget, ec.strikeRange, ec.maxRange, ec.cost};
-                            const UnifiedTeamEvaluator::CaptureCoverActor cd{fc.ki, fc.pos, fc.hp, rt.effMove, fc.strikeRange, fc.maxRange, fc.cost};
+                            const UnifiedTeamEvaluator::CaptureCoverActor cd{fc.ki, fc.pos, effHp, rt.effMove, fc.strikeRange, fc.maxRange, fc.cost};
                             const auto afterD = self.defenderHpAfterCover(ca, cd, tile, occEnemyGen, occFriendlyGen);
                             if (!afterD.has_value())
                                 continue;
@@ -2235,7 +2248,7 @@ namespace Coordinator
                     self, 0, tile, capKi, capPts, chosenCap->origRate, chosenCap->origHp, capperArriveTurns,
                     firstFriendlyTurn, horizon, 0, 1.0, defRule,
                     cand.activeCap != nullptr, false, anyHit,
-                    remHp, remSteps, carriedBeforeF1,
+                    remHp, remSteps, carriedBeforeF1, hasLiveOvermatch, false,
                     uncovered, defenderHp, defenderFired, spentOut, tmpBlocked, nullptr);
                 if (tmpBlocked[0] != 0)
                     enemyBlockedCols[cand.col] = 1;
@@ -5543,7 +5556,12 @@ namespace Coordinator
                 for (const auto & rt : rawThreats)
                 {
                     const auto & d = *rt.d;
-                    double effHp = d.hp;
+                    const int checkTurn = std::max(firstEnemyTurn, rt.attackTurn);
+                    double effHp = hasLiveOvermatch
+                        ? StockHelper::postOvermatchSurvivalHp(*this, d.ki, true, d.hp, d.cost, checkTurn)
+                        : d.hp;
+                    if (effHp <= 0.0)
+                        continue;
                     bool elim = false;
                     // Never spend immediate cover units on distant E2+ threats outside the current capture turn.
                     if (rt.attackTurn <= firstEnemyTurn)
@@ -5562,7 +5580,7 @@ namespace Coordinator
                                 effFc.moveBudget = unitCanMoveAndFire(effFc.ki) ? effFc.rawMove : 0;
                             const CaptureCoverActor ca{
                                 effFc.ki, effFc.pos, effFc.hp, effFc.moveBudget, effFc.strikeRange, effFc.maxRange, effFc.cost};
-                            const CaptureCoverActor cd{d.ki, d.pos, d.hp, d.moveBudget, d.strikeRange, d.maxRange, d.cost};
+                            const CaptureCoverActor cd{d.ki, d.pos, effHp, d.moveBudget, d.strikeRange, d.maxRange, d.cost};
                             const auto afterD = defenderHpAfterCover(ca, cd, tile, occEnemyGen, occFriendlyGen);
                             if (!afterD.has_value())
                                 continue;
@@ -5666,7 +5684,7 @@ namespace Coordinator
                 *this, n, tile, capKi, capPts, capOrigRate, capOrigHp, capperArriveTurns,
                 firstEnemyTurn, horizon, tileHazardDmg, hazardMinHp, defRule,
                 activeCapper[n].has_value(), isUnstartedNeutral, anyUncoveredHit,
-                remHpAfterE1, remStepsAfterE1, carriedBeforeE1,
+                remHpAfterE1, remStepsAfterE1, carriedBeforeE1, hasLiveOvermatch, true,
                 uncovered, defenderHp, defenderFired, spentDefOut, blocked, unstartedPokedStepsOut);
         }
 
@@ -5710,7 +5728,8 @@ namespace Coordinator
             }
             // Enforce strict 1:1 ally/enemy mirror on neutral column defender blocking.
             StockHelper::blockEnemyNeutralColumnsByDefenders(
-                *this, state, coverUnits, defenders, occEnemyGen, occFriendlyGen, horizon, capPts, *enemyBlockedColsOut);
+                *this, state, coverUnits, defenders, occEnemyGen, occFriendlyGen, horizon, capPts,
+                hasLiveOvermatch, *enemyBlockedColsOut);
         }
         if (finishingNowOut != nullptr)
             finishingNowOut->assign(finishingNow.begin(), finishingNow.end());
