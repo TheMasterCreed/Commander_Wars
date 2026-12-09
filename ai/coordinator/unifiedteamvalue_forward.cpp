@@ -744,13 +744,15 @@ namespace Coordinator
             UnitKey enemy;
             std::uint8_t enemyExtraFlags{0};
             std::vector<UnitKey> damagingOurs;
+            std::vector<UnitKey> coverOpps;
             std::vector<std::uint64_t> occBox;
             std::size_t hash{0};
 
             bool operator==(const E0FleeKey & o) const noexcept
             {
                 return hash == o.hash && horizon == o.horizon && enemyExtraFlags == o.enemyExtraFlags &&
-                    enemy == o.enemy && damagingOurs == o.damagingOurs && occBox == o.occBox;
+                    enemy == o.enemy && damagingOurs == o.damagingOurs &&
+                    coverOpps == o.coverOpps && occBox == o.occBox;
             }
         };
 
@@ -3040,9 +3042,9 @@ namespace Coordinator
             out.baseNet = out.dLoss - out.sCtr;
             if (out.baseNet <= 0)
                 return out;
-            // Partition cover exhaustively: moving direct vs equal/faster target at ft>=2 uses pullback cover, all else static wingman.
+            // Partition cover exhaustively: moving direct vs equal/faster target at ft>=2 uses pullback cover, all else static cover.
             const bool usesPullbackCover = (out.ft >= 2 && d.move >= s.move && !timing.stationary && s.maxR <= 1);
-            if (!timing.usedFromTileT1 && !usesPullbackCover)
+            if (!usesPullbackCover)
             {
                 out.wingmanPenalty = computeUncoveredWingmanPenalty(
                     self, shooters, defenders, si, di, timing.stationary, out.sAfterSame, out.baseNet,
@@ -4253,12 +4255,19 @@ namespace Coordinator
 
         static MilliFunds e0FleeProfitableNetAt(
             const UnifiedTeamEvaluator & self,
-            const FwdUnitEntry & u,
-            const FwdUnitEntry & target,
+            std::span<const FwdUnitEntry> ours,
+            std::size_t si,
+            std::span<const FwdUnitEntry> opps,
+            std::size_t di,
             TilePoint q,
             int mc,
-            const TerrainDefenseRule & qDef)
+            const TerrainDefenseRule & qDef,
+            std::uint32_t occOppGen,
+            const std::vector<std::uint32_t> & occOppGenGrid,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
         {
+            const auto & u = ours[si];
+            const auto & target = opps[di];
             const double bDmg = self.maxWeaponBaseDamage(u.ki, target.ki, u.minR);
             if (bDmg <= 0.0)
                 return 0;
@@ -4278,6 +4287,7 @@ namespace Coordinator
             const int fireDist = stationaryU
                 ? std::clamp(manhattanDistance(u.pos, q), u.minR, u.maxR)
                 : u.maxR;
+            double uAfterSame = uFireHp;
             MilliFunds uCtr = 0;
             if (eAfter > 0.0 && self.unitCanCounterAtDistance(target.ki, fireDist))
             {
@@ -4294,22 +4304,71 @@ namespace Coordinator
                             fDef = uPosDef;
                     }
                     const double rawC = sameActionCounterDamage(fDef, retD, target.hp, rawH, ceilHpSteps(uFireHp));
-                    uCtr = combatCapitalLoss(u.cost, uFireHp, engineHpAfterReply(uFireHp, engineShotDamage(rawC)));
+                    uAfterSame = engineHpAfterReply(uFireHp, engineShotDamage(rawC));
+                    uCtr = combatCapitalLoss(u.cost, uFireHp, uAfterSame);
                 }
             }
-            return std::max<MilliFunds>(0, eLoss - uCtr);
+            const MilliFunds baseNet = std::max<MilliFunds>(0, eLoss - uCtr);
+            if (baseNet <= 0)
+                return 0;
+            std::int32_t effFt = 1;
+            const MilliFunds coverPen = computeUncoveredWingmanPenalty(
+                self, ours, opps, si, di, stationaryU, uAfterSame, baseNet,
+                occOppGen, occOppGenGrid, effFt, coverScratch, nullptr);
+            return std::max<MilliFunds>(0, baseNet - coverPen);
         }
 
         static E0EscapeKey e0FleeScoreTile(
             const UnifiedTeamEvaluator & self,
             int horizon,
-            const FwdUnitEntry & le,
+            std::span<const FwdUnitEntry> ours,
+            std::vector<FwdUnitEntry> & opps,
+            std::size_t di,
             const std::vector<const FwdUnitEntry *> & damagingOurs,
             TilePoint q,
+            std::uint32_t occOppGen,
+            std::vector<std::uint32_t> & occOppGenGrid,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
             const E0EscapeKey & floorKey,
             bool & pruned)
         {
             pruned = false;
+            auto & le = opps[di];
+            const TilePoint savedPos = le.pos;
+            std::size_t savedCell = 0;
+            std::uint32_t savedOcc = 0;
+            const bool movedQ = (q != savedPos);
+            if (movedQ)
+            {
+                if (savedPos.x >= 0 && savedPos.x < self.m_local.width && savedPos.y >= 0 && savedPos.y < self.m_local.height)
+                {
+                    savedCell = static_cast<std::size_t>(savedPos.y) * static_cast<std::size_t>(self.m_local.width) +
+                        static_cast<std::size_t>(savedPos.x);
+                    if (savedCell < occOppGenGrid.size())
+                    {
+                        savedOcc = occOppGenGrid[savedCell];
+                        occOppGenGrid[savedCell] = 0;
+                    }
+                }
+                le.pos = q;
+            }
+            struct RestoreQGuard
+            {
+                bool active{false};
+                FwdUnitEntry & entry;
+                TilePoint pos;
+                std::vector<std::uint32_t> & grid;
+                std::size_t cell{0};
+                std::uint32_t occ{0};
+                ~RestoreQGuard()
+                {
+                    if (!active)
+                        return;
+                    entry.pos = pos;
+                    if (cell < grid.size())
+                        grid[cell] = occ;
+                }
+            } restoreGuard{movedQ, le, savedPos, occOppGenGrid, savedCell, savedOcc};
             const TerrainDefenseRule qDef = fastDefenseAt(self, le.ki, q);
             // When an F1-safe tile is already known, reject F1-unsafe tiles first before any multi-turn path lookup.
             if (horizon > 1 && std::get<0>(floorKey) > 0)
@@ -4317,6 +4376,7 @@ namespace Coordinator
                 for (const FwdUnitEntry * up : damagingOurs)
                 {
                     const auto & u = *up;
+                    const std::size_t si = static_cast<std::size_t>(up - ours.data());
                     if (u.readyTurn > 1)
                         continue;
                     const int md = manhattanDistance(u.pos, q);
@@ -4324,7 +4384,7 @@ namespace Coordinator
                     {
                         if (u.mustVacateProp || md < u.minR || md > u.maxR)
                             continue;
-                        if (e0FleeProfitableNetAt(self, u, le, q, 0, qDef) > 0)
+                        if (e0FleeProfitableNetAt(self, ours, si, opps, di, q, 0, qDef, occOppGen, occOppGenGrid, coverScratch) > 0)
                         {
                             pruned = true;
                             return {0, 1, 0, 0, 0};
@@ -4336,7 +4396,8 @@ namespace Coordinator
                     if (uMinStep >= 1 && md > u.move / uMinStep + u.maxR)
                         continue;
                     const int mc = self.attackRingPathCost(u.ki, u.pos, q, u.minR, u.maxR);
-                    if (mc <= u.move && e0FleeProfitableNetAt(self, u, le, q, mc, qDef) > 0)
+                    if (mc <= u.move &&
+                        e0FleeProfitableNetAt(self, ours, si, opps, di, q, mc, qDef, occOppGen, occOppGenGrid, coverScratch) > 0)
                     {
                         pruned = true;
                         return {0, 1, 0, mc, 0};
@@ -4350,6 +4411,7 @@ namespace Coordinator
             for (const FwdUnitEntry * up : damagingOurs)
             {
                 const auto & u = *up;
+                const std::size_t si = static_cast<std::size_t>(up - ours.data());
                 const int mc = self.attackRingPathCost(u.ki, u.pos, q, u.minR, u.maxR);
                 if (mc >= UNIFIED_UNREACHABLE_COST)
                     continue;
@@ -4382,7 +4444,8 @@ namespace Coordinator
                     continue;
                 if (ft == 1)
                 {
-                    const MilliFunds f1Net = e0FleeProfitableNetAt(self, u, le, q, mc, qDef);
+                    const MilliFunds f1Net = e0FleeProfitableNetAt(
+                        self, ours, si, opps, di, q, mc, qDef, occOppGen, occOppGenGrid, coverScratch);
                     if (f1Net <= 0)
                         continue;
                     MilliFunds nextSum = sumF1Net;
@@ -4427,13 +4490,17 @@ namespace Coordinator
 
         static bool hasMultiAttackerF1TrapAt(
             const UnifiedTeamEvaluator & self,
+            std::span<const FwdUnitEntry> ours,
             std::span<const std::pair<const FwdUnitEntry *, int>> f1Reachers,
-            const FwdUnitEntry & le,
+            std::span<const FwdUnitEntry> opps,
+            std::size_t di,
             const TerrainDefenseRule & initEDef,
             std::uint32_t occOppGen,
             const std::vector<std::uint32_t> & occOppGenGrid,
-            const std::vector<int> & occOppKiGrid)
+            const std::vector<int> & occOppKiGrid,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
         {
+            const auto & le = opps[di];
             if (f1Reachers.size() < 2)
                 return false;
             struct F1HitCandidate
@@ -4494,6 +4561,9 @@ namespace Coordinator
             double remHp = le.hp;
             MilliFunds totalELoss = 0;
             MilliFunds totalUCtr = 0;
+            MilliFunds sumAttackerPostCap = 0;
+            std::vector<MilliFunds> maxDefCoverRetal(opps.size(), 0);
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::CoverContributor> trapContribs;
             for (const auto & c : cands)
             {
                 if (remHp <= 0.0)
@@ -4501,6 +4571,7 @@ namespace Coordinator
                 if (c.consumesMeleeSlot && !tryAssignMeleeTrapSlot(c.adjMask, slotOwnerMask, 0))
                     continue;
                 const auto & u = *c.u;
+                const std::size_t si = static_cast<std::size_t>(c.u - ours.data());
                 const double rawH = terrainReducedDamage(initEDef, c.baseDmg, c.uFireHp, ceilHpSteps(remHp));
                 const double h = engineShotDamage(rawH);
                 if (h <= 0.0)
@@ -4511,6 +4582,7 @@ namespace Coordinator
                 const int fireDist = stationaryU
                     ? std::clamp(manhattanDistance(u.pos, le.pos), u.minR, u.maxR)
                     : u.maxR;
+                double uAfterSame = c.uFireHp;
                 MilliFunds uCtr = 0;
                 if (eAfter > 0.0 && self.unitCanCounterAtDistance(le.ki, fireDist))
                 {
@@ -4527,16 +4599,33 @@ namespace Coordinator
                                 fDef = uPosDef;
                         }
                         const double rawC = sameActionCounterDamage(fDef, retD, remHp, rawH, ceilHpSteps(c.uFireHp));
-                        uCtr = combatCapitalLoss(u.cost, c.uFireHp, engineHpAfterReply(c.uFireHp, engineShotDamage(rawC)));
+                        uAfterSame = engineHpAfterReply(c.uFireHp, engineShotDamage(rawC));
+                        uCtr = combatCapitalLoss(u.cost, c.uFireHp, uAfterSame);
                     }
+                }
+                const MilliFunds attPostCap = combatCapitalLoss(u.cost, uAfterSame, 0.0);
+                if (attPostCap > 0)
+                {
+                    std::int32_t effFt = 1;
+                    computeUncoveredWingmanPenalty(
+                        self, ours, opps, si, di, stationaryU, uAfterSame, attPostCap,
+                        occOppGen, occOppGenGrid, effFt, coverScratch, &trapContribs);
+                    for (const auto & cc : trapContribs)
+                    {
+                        if (cc.coverIdx < maxDefCoverRetal.size())
+                            maxDefCoverRetal[cc.coverIdx] = std::max(maxDefCoverRetal[cc.coverIdx], std::min(attPostCap, cc.net));
+                    }
+                    checkedAdd(sumAttackerPostCap, attPostCap);
                 }
                 checkedAdd(totalELoss, eLoss);
                 checkedAdd(totalUCtr, uCtr);
                 remHp = eAfter;
-                if (totalELoss > totalUCtr)
-                    return true;
             }
-            return totalELoss > totalUCtr;
+            MilliFunds conservedCover = 0;
+            for (const MilliFunds r : maxDefCoverRetal)
+                checkedAdd(conservedCover, r);
+            conservedCover = std::min(conservedCover, sumAttackerPostCap);
+            return totalELoss > totalUCtr + conservedCover;
         }
 
         static void applyEnemyE0Flee(
@@ -4558,8 +4647,12 @@ namespace Coordinator
             auto & escapeTiles = fwdScratch.fleeEscapeTiles;
             auto & damagingOurs = fwdScratch.fleeDamagingOurs;
             auto & f1Reachers = fwdScratch.fleeF1Reachers;
-            for (auto & le : opps)
+            UnifiedTeamEvaluator::CoverEvalScratch localCoverScratch;
+            auto & coverScratch = getCoverScratch(self, localCoverScratch);
+            coverScratch.resetForSide(ours.size(), opps.size());
+            for (std::size_t di = 0; di < opps.size(); ++di)
             {
+                auto & le = opps[di];
                 if (le.firedInE0 || le.usedInF1Ret || le.move <= 0 || le.grid < 0)
                     continue;
                 if (static_cast<std::size_t>(le.grid) >= self.m_local.grids.size())
@@ -4579,6 +4672,7 @@ namespace Coordinator
                     std::size_t fh = hashCombine(static_cast<std::size_t>(horizon), static_cast<std::size_t>(fleeKey.enemyExtraFlags));
                     fh = FwdMemo::hashUnitKey(fh, fleeKey.enemy);
                     int maxDamagingOurMove = 0;
+                    int maxDamagingOurRange = 1;
                     for (const auto & u : ours)
                     {
                         if (!u.hasWeapons)
@@ -4593,14 +4687,32 @@ namespace Coordinator
                                 break;
                             }
                             maxDamagingOurMove = std::max(maxDamagingOurMove, u.move);
+                            maxDamagingOurRange = std::max(maxDamagingOurRange, u.maxR);
                             fleeKey.damagingOurs.push_back(FwdMemo::makeUnitKey(u));
                             fh = FwdMemo::hashUnitKey(fh, fleeKey.damagingOurs.back());
+                        }
+                    }
+                    // Hash cover-capable teammates in canonical ki order so cold==warm holds with cover-gated flee.
+                    if (canMemoFlee)
+                    {
+                        for (const auto & o : opps)
+                        {
+                            if (o.ki == le.ki || !o.hasWeapons || o.hp <= 0.0)
+                                continue;
+                            if (o.grid >= 0 && static_cast<std::size_t>(o.grid) < self.m_local.grids.size() &&
+                                self.m_local.grids[static_cast<std::size_t>(o.grid)].hasZeroCost())
+                            {
+                                canMemoFlee = false;
+                                break;
+                            }
+                            fleeKey.coverOpps.push_back(FwdMemo::makeUnitKey(o));
+                            fh = FwdMemo::hashUnitKey(fh, fleeKey.coverOpps.back());
                         }
                     }
                     if (canMemoFlee)
                     {
                         const int ourBoxR = le.move + 1;
-                        const int oppBoxR = std::max(le.move, maxDamagingOurMove) + 1;
+                        const int oppBoxR = std::max(le.move, maxDamagingOurMove) + maxDamagingOurRange + 1;
                         const auto packOcc = [](TilePoint p, std::uint64_t sideBit) noexcept {
                             constexpr unsigned COORD_SHIFT = 16U;
                             constexpr std::uint64_t COORD_MASK = 0xFFFFULL;
@@ -4653,6 +4765,7 @@ namespace Coordinator
                                     occOppGenGrid[newIdx] = occOppGen;
                                     occOppKiGrid[newIdx] = le.ki;
                                 }
+                                coverScratch.resetForSide(ours.size(), opps.size());
                             }
                             continue;
                         }
@@ -4661,8 +4774,9 @@ namespace Coordinator
                 const TerrainDefenseRule initEDef = fastDefenseAt(self, le.ki, le.pos);
                 const FwdUnitEntry * threateningU = nullptr;
                 f1Reachers.clear();
-                for (const auto & u : ours)
+                for (std::size_t si = 0; si < ours.size(); ++si)
                 {
+                    const auto & u = ours[si];
                     if (!u.hasWeapons || u.readyTurn > 1 || (!u.canMoveAndFire && u.mustVacateProp))
                         continue;
                     const int mc = self.attackRingPathCost(u.ki, u.pos, le.pos, u.minR, u.maxR);
@@ -4671,7 +4785,7 @@ namespace Coordinator
                         : (mc == 0 && manhattanDistance(u.pos, le.pos) >= u.minR && manhattanDistance(u.pos, le.pos) <= u.maxR);
                     if (!hitsF1)
                         continue;
-                    if (e0FleeProfitableNetAt(self, u, le, le.pos, mc, initEDef) > 0)
+                    if (e0FleeProfitableNetAt(self, ours, si, opps, di, le.pos, mc, initEDef, occOppGen, occOppGenGrid, coverScratch) > 0)
                     {
                         threateningU = &u;
                         break;
@@ -4679,7 +4793,7 @@ namespace Coordinator
                     f1Reachers.emplace_back(&u, mc);
                 }
                 if (threateningU == nullptr &&
-                    hasMultiAttackerF1TrapAt(self, f1Reachers, le, initEDef, occOppGen, occOppGenGrid, occOppKiGrid))
+                    hasMultiAttackerF1TrapAt(self, ours, f1Reachers, opps, di, initEDef, occOppGen, occOppGenGrid, occOppKiGrid, coverScratch))
                 {
                     threateningU = f1Reachers.front().first;
                 }
@@ -4703,11 +4817,13 @@ namespace Coordinator
                         }
                         bool dummyPruned = false;
                         const E0EscapeKey minKey{0, 0, std::numeric_limits<MilliFunds>::min(), std::numeric_limits<int>::min(), 0};
-                        E0EscapeKey bestSc = e0FleeScoreTile(self, horizon, le, damagingOurs, le.pos, minKey, dummyPruned);
+                        E0EscapeKey bestSc = e0FleeScoreTile(
+                            self, horizon, ours, opps, di, damagingOurs, le.pos, occOppGen, occOppGenGrid, coverScratch, minKey, dummyPruned);
                         for (const TilePoint q : escapeTiles)
                         {
                             bool pruned = false;
-                            const E0EscapeKey sc = e0FleeScoreTile(self, horizon, le, damagingOurs, q, bestSc, pruned);
+                            const E0EscapeKey sc = e0FleeScoreTile(
+                                self, horizon, ours, opps, di, damagingOurs, q, occOppGen, occOppGenGrid, coverScratch, bestSc, pruned);
                             if (!pruned && sc > bestSc)
                             {
                                 bestSc = sc;
@@ -4715,6 +4831,8 @@ namespace Coordinator
                             }
                         }
                         bestFleeing = (bestQ != le.pos) && (std::get<0>(bestSc) != 0);
+                        // Clear temporary q coverBase entries unconditionally so cold==warm holds even when bestQ == le.pos.
+                        coverScratch.resetForSide(ours.size(), opps.size());
                     }
                 }
                 if (canMemoFlee && localFwd != nullptr)
@@ -4744,6 +4862,7 @@ namespace Coordinator
                         occOppGenGrid[newIdx] = occOppGen;
                         occOppKiGrid[newIdx] = le.ki;
                     }
+                    coverScratch.resetForSide(ours.size(), opps.size());
                 }
             }
         }
@@ -6395,7 +6514,7 @@ namespace Coordinator
 
         FastCache::ForwardCombatScratch localFwdScratch;
         auto & fwdScratch = ForwardCombatHelper::getFwdScratch(*this, localFwdScratch);
-        if (!forEnemy && !eval.actors.empty())
+        if (!eval.actors.empty())
         {
             ForwardCombatHelper::applyEnemyE0Flee(
                 *this, horizon, ours, opps, occOurGen, occOurGenGrid, occOppGen, occOppGenGrid, occOppKiGrid, fwdScratch);
