@@ -1,4 +1,5 @@
 #include "ai/coordinator/unifiedteamvalue.h"
+#include "ai/coordinator/bundlebuilder.h"
 #include "ai/coordinator/coordinatorcommon.h"
 #include "ai/coordinator/unifiedspecialactions.h"
 #include <QFile>
@@ -2487,7 +2488,7 @@ namespace Coordinator
             }
             if (!prop.capturable && !isSilo)
                 continue;
-            const PropertyIncome inc{toMilliFunds(prop.incomePerTurn), toMilliFunds(prop.rawIncomePerTurn)};
+            const PropertyIncome inc = captureIncome(prop);
             if (isOwn)
             {
                 cache.ownCapturableProperties.push_back({pt, inc, prop.objective == ObjectiveKind::Headquarters});

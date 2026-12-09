@@ -1,4 +1,5 @@
 #include "ai/coordinator/unifiedteamvalue.h"
+#include "ai/coordinator/bundlebuilder.h"
 #include "ai/coordinator/coordinatorcommon.h"
 #include <algorithm>
 #include <array>
@@ -3739,7 +3740,7 @@ namespace Coordinator
                     continue;
                 const bool isOwnProp = (rel == Relation::Own || rel == Relation::Allied);
                 const TilePoint pt{prop.x, prop.y};
-                const PropertyIncome inc{toMilliFunds(prop.incomePerTurn), toMilliFunds(prop.rawIncomePerTurn)};
+                const PropertyIncome inc = captureIncome(prop);
                 const OwnerSign targetSign = forEnemy ? OwnerSign::Enemy : OwnerSign::Ours;
                 OwnerSign beforeSign = OwnerSign::Neutral;
                 if (isOwnProp)
@@ -3798,7 +3799,7 @@ namespace Coordinator
                 entry.isNeutral = (rel == Relation::Neutral);
                 entry.isSilo = isSiloProp;
                 entry.isHq = (prop.objective == ObjectiveKind::Headquarters);
-                entry.rawIncomePerTurn = toMilliFunds(prop.rawIncomePerTurn);
+                entry.rawIncomePerTurn = inc.oursPerTurn;
                 entry.canProduce = prop.canProduce;
                 entry.isOwnProp = isOwnProp;
                 cache.ferryProperties.push_back(std::move(entry));
@@ -4581,7 +4582,7 @@ namespace Coordinator
         {
             if (p.x == tile.x && p.y == tile.y)
             {
-                const PropertyIncome inc{toMilliFunds(p.incomePerTurn), toMilliFunds(p.rawIncomePerTurn)};
+                const PropertyIncome inc = captureIncome(p);
                 const Relation rel = m_knowledge.relation(p.ownerId);
                 OwnerSign before = OwnerSign::Neutral;
                 if (rel == Relation::Own || rel == Relation::Allied)
