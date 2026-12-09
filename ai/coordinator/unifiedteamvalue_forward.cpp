@@ -7574,14 +7574,18 @@ namespace Coordinator
             std::vector<FwdUnitEntry> & sideEntries,
             std::uint32_t occGen,
             std::vector<std::uint32_t> & occGenGrid,
-            std::vector<int> & occKiGrid)
+            std::vector<int> & occKiGrid,
+            bool applyOppHits = true)
         {
             for (std::size_t i = 0; i < sideEntries.size(); ++i)
             {
                 auto & u = sideEntries[i];
                 double hp = ownF1.shooterPostHp[i];
-                for (const double hit : oppF1.hitsOnDefender[i])
-                    hp = std::max(0.0, engineHpAfterReply(hp, hit));
+                if (applyOppHits)
+                {
+                    for (const double hit : oppF1.hitsOnDefender[i])
+                        hp = std::max(0.0, engineHpAfterReply(hp, hit));
+                }
                 u.hp = hp;
                 if (ownF1.shooterUsed[i] != 0)
                 {
@@ -7746,34 +7750,98 @@ namespace Coordinator
                 occOppGen, occOppGenGrid, occOppKiGrid, fwdScratch);
         }
 
-        // Simultaneous integral F1 (ft == 1) across independent Union-Find battle groups.
+        // Integral F1 (ft == 1): causal F1 -> E1 after live F0/E0; simultaneous on empty-eval symmetry probes.
+        const bool causalF1 = !eval.actors.empty();
         auto & bestOurF1TurnOnOpp = fwdScratch.bestOurF1TurnOnOpp;
         auto & bestOppF1TurnOnOur = fwdScratch.bestOppF1TurnOnOur;
         const ForwardCombatHelper::CoverBlockerOcc ourBlockerOcc{occOurGen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
-        const ForwardCombatHelper::CoverBlockerOcc oppBlockerOcc{occOppGen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
         const auto ourF1 = ForwardCombatHelper::solveSideF1(
             *this, horizon, ours, opps, occOppGen, occOppGenGrid, occOppKiGrid, ourBlockerOcc,
             bestOurF1TurnOnOpp, fwdScratch, &fwdScratch.ourF1Timings);
+
+        std::vector<FwdUnitEntry> oppsForOppF1Buf;
+        std::vector<FwdUnitEntry> oursForOppF1Buf;
+        const std::vector<FwdUnitEntry> * oppF1Shooters = &opps;
+        const std::vector<FwdUnitEntry> * oppF1Defenders = &ours;
+        std::uint32_t occOurForOppF1Gen = occOurGen;
+        std::uint32_t occOppForOppF1Gen = occOppGen;
+        if (causalF1)
+        {
+            oppsForOppF1Buf = opps;
+            bool oppDiedInOurF1 = false;
+            for (std::size_t oi = 0; oi < oppsForOppF1Buf.size(); ++oi)
+            {
+                double hp = oppsForOppF1Buf[oi].hp;
+                for (const double hit : ourF1.hitsOnDefender[oi])
+                    hp = std::max(0.0, engineHpAfterReply(hp, hit));
+                if (oppsForOppF1Buf[oi].hp > 0.0 && hp <= 0.0)
+                    oppDiedInOurF1 = true;
+                oppsForOppF1Buf[oi].hp = hp;
+            }
+            oursForOppF1Buf = ours;
+            bool ourDiedInOurF1 = false;
+            for (std::size_t fi = 0; fi < oursForOppF1Buf.size(); ++fi)
+            {
+                // Keep pre-F1 positions because ourF1 already priced E1 cover on fireSq; update HP only.
+                if (oursForOppF1Buf[fi].hp > 0.0 && ourF1.shooterPostHp[fi] <= 0.0)
+                    ourDiedInOurF1 = true;
+                oursForOppF1Buf[fi].hp = ourF1.shooterPostHp[fi];
+            }
+            if (ourDiedInOurF1)
+            {
+                occOurForOppF1Gen = forEnemy ? nextOccEnemyGen() : nextOccFriendlyGen();
+                for (const auto & u : oursForOppF1Buf)
+                {
+                    if (u.hp > 0.0 && u.pos.x >= 0 && u.pos.x < m_local.width && u.pos.y >= 0 && u.pos.y < m_local.height)
+                    {
+                        const std::size_t c = static_cast<std::size_t>(u.pos.y) * static_cast<std::size_t>(m_local.width) +
+                            static_cast<std::size_t>(u.pos.x);
+                        occOurGenGrid[c] = occOurForOppF1Gen;
+                        occOurKiGrid[c] = u.ki;
+                    }
+                }
+            }
+            if (oppDiedInOurF1)
+            {
+                occOppForOppF1Gen = forEnemy ? nextOccFriendlyGen() : nextOccEnemyGen();
+                for (const auto & o : oppsForOppF1Buf)
+                {
+                    if (o.hp > 0.0 && o.pos.x >= 0 && o.pos.x < m_local.width && o.pos.y >= 0 && o.pos.y < m_local.height)
+                    {
+                        const std::size_t c = static_cast<std::size_t>(o.pos.y) * static_cast<std::size_t>(m_local.width) +
+                            static_cast<std::size_t>(o.pos.x);
+                        occOppGenGrid[c] = occOppForOppF1Gen;
+                        occOppKiGrid[c] = o.ki;
+                    }
+                }
+            }
+            oppF1Shooters = &oppsForOppF1Buf;
+            oppF1Defenders = &oursForOppF1Buf;
+        }
+        const ForwardCombatHelper::CoverBlockerOcc oppBlockerOcc{
+            occOppForOppF1Gen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
         const auto oppF1 = ForwardCombatHelper::solveSideF1(
-            *this, horizon, opps, ours, occOurGen, occOurGenGrid, occOurKiGrid, oppBlockerOcc,
-            bestOppF1TurnOnOur, fwdScratch, &fwdScratch.oppF1Timings);
+            *this, horizon, *oppF1Shooters, *oppF1Defenders, occOurForOppF1Gen, occOurGenGrid, occOurKiGrid,
+            oppBlockerOcc, bestOppF1TurnOnOur, fwdScratch, &fwdScratch.oppF1Timings);
 
         auto & oursPostF1 = fwdScratch.oursPostF1;
         auto & oppsPostF1 = fwdScratch.oppsPostF1;
         oursPostF1 = ours;
-        oppsPostF1 = opps;
+        oppsPostF1 = *oppF1Shooters;
         const std::uint32_t occOurF1Gen = forEnemy ? nextOccEnemyGen() : nextOccFriendlyGen();
         const std::uint32_t occOppF1Gen = forEnemy ? nextOccFriendlyGen() : nextOccEnemyGen();
         ForwardCombatHelper::applyF1SideOutcomeToEntries(
-            *this, ourF1, oppF1, oursPostF1, occOurF1Gen, occOurGenGrid, occOurKiGrid);
+            *this, ourF1, oppF1, oursPostF1, occOurF1Gen, occOurGenGrid, occOurKiGrid, true);
+        // Under causalF1, oppF1 already ran on post-ourF1 HP so skip re-applying ourF1.hitsOnDefender.
         ForwardCombatHelper::applyF1SideOutcomeToEntries(
-            *this, oppF1, ourF1, oppsPostF1, occOppF1Gen, occOppGenGrid, occOppKiGrid);
+            *this, oppF1, ourF1, oppsPostF1, occOppF1Gen, occOppGenGrid, occOppKiGrid, !causalF1);
 
-        bool oursOccUnchanged = oursPostF1.size() == ours.size();
-        for (std::size_t i = 0; oursOccUnchanged && i < ours.size(); ++i)
+        bool oursOccUnchangedSinceOppF1 = oursPostF1.size() == oppF1Defenders->size();
+        for (std::size_t i = 0; oursOccUnchangedSinceOppF1 && i < oppF1Defenders->size(); ++i)
         {
-            if (oursPostF1[i].pos != ours[i].pos || (oursPostF1[i].hp > 0.0) != (ours[i].hp > 0.0))
-                oursOccUnchanged = false;
+            if (oursPostF1[i].pos != (*oppF1Defenders)[i].pos ||
+                (oursPostF1[i].hp > 0.0) != ((*oppF1Defenders)[i].hp > 0.0))
+                oursOccUnchangedSinceOppF1 = false;
         }
         bool oppsOccUnchanged = oppsPostF1.size() == opps.size();
         for (std::size_t i = 0; oppsOccUnchanged && i < opps.size(); ++i)
@@ -7851,7 +7919,7 @@ namespace Coordinator
             occOurF1Gen, occOurGenGrid, occOurKiGrid, oppF1BlockerOcc,
             oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
             t1HitOnOur, ourCausalTurn, ourCausalPostHp,
-            fwdScratch, &fwdScratch.oppF1Timings, opps, ours, oursOccUnchanged);
+            fwdScratch, &fwdScratch.oppF1Timings, *oppF1Shooters, *oppF1Defenders, oursOccUnchangedSinceOppF1);
 
         const std::vector<std::int32_t> & finalOppCausalTurn = oppCausalTurn;
         const std::vector<double> & finalOppCausalPostHp = oppCausalPostHp;
