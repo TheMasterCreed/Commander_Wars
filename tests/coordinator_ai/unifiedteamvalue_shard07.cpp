@@ -29,6 +29,7 @@ namespace UnifiedTeamValueTests
                     constexpr int FOUR_FAC_COUNT = 4;
 
                     ProductionModelInput corrInp;
+                    corrInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     corrInp.width = CORR_W;
                     corrInp.height = CORR_H;
                     corrInp.horizonTurns = 10;
@@ -94,6 +95,7 @@ namespace UnifiedTeamValueTests
 
                     // 4-factory $14.4k no-base-skip + 8-factory $70k combined arms check.
                     ProductionModelInput multiInp;
+                    multiInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     multiInp.width = 16;
                     multiInp.height = 12;
                     multiInp.horizonTurns = 10;
@@ -379,8 +381,10 @@ namespace UnifiedTeamValueTests
                                     {TerminalClass::Unresolved, 0, 0, 0}};
                             },
                             [](const ReplyPassEvaluation &) { return 0; });
+                        qputenv("COW_DIAG", "1");
                         const UnifiedTeamScore retreatScore = ev.evaluate(std::array<int, 2>{0, 0});
                         const UnifiedTeamScore advanceScore = ev.evaluate(std::array<int, 2>{1, 1});
+                        qunsetenv("COW_DIAG");
                         expect(retreatScore.valid && advanceScore.valid &&
                                    advanceScore.forwardCoverage > retreatScore.forwardCoverage &&
                                    advanceScore.strictlyBetterThan(retreatScore),

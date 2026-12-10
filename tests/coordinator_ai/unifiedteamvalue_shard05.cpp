@@ -18,6 +18,7 @@ namespace UnifiedTeamValueTests
                     grid.setTileCost(x, y, 1);
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = PROD_W;
             inp.height = PROD_H;
             inp.horizonTurns = 10;
@@ -108,6 +109,7 @@ namespace UnifiedTeamValueTests
                 grid.setTileCost(x, 0, 1);
 
             ProductionModelInput padInp;
+            padInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             padInp.width = CHOKE_W;
             padInp.height = CHOKE_H;
             padInp.horizonTurns = 10;
@@ -192,6 +194,7 @@ namespace UnifiedTeamValueTests
                    "factory capture delay test: builds on factory to delay lone enemy capper takeover");
 
             ProductionModelInput chokeInp;
+            chokeInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             chokeInp.width = CHOKE_W;
             chokeInp.height = CHOKE_H;
             chokeInp.horizonTurns = 10;
@@ -532,6 +535,7 @@ namespace UnifiedTeamValueTests
                    "chokepoint ring vacate test: Artillery vacates dist=1 blind spot to firing ring for Tank finisher");
 
             ProductionModelInput satInp;
+            satInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             satInp.width = 8;
             satInp.height = 1;
             satInp.horizonTurns = 10;
@@ -883,6 +887,7 @@ namespace UnifiedTeamValueTests
                 };
 
                 ProductionModelInput d5Inp;
+                d5Inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 d5Inp.width = AV_W;
                 d5Inp.height = AV_H;
                 d5Inp.horizonTurns = AV_HORIZON;
@@ -915,6 +920,7 @@ namespace UnifiedTeamValueTests
                        "amber valley day 5 test: builds on all 3 Factories without premature mobile-enemy Artillery");
 
                 ProductionModelInput d10Inp;
+                d10Inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 d10Inp.width = AV_W;
                 d10Inp.height = AV_H;
                 d10Inp.horizonTurns = AV_HORIZON;

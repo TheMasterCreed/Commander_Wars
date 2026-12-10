@@ -249,6 +249,7 @@ namespace V422RegressionTests
                 }
                 const auto makeBoatInput = [&](bool explicitEmpty) {
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = EX_W;
                     inp.height = EX_H;
                     inp.horizonTurns = EX_HORIZON;
@@ -339,6 +340,7 @@ namespace V422RegressionTests
 
                 const auto makeV591Input = [&](bool withWaitingApc) {
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = V591_W;
                     inp.height = V591_H;
                     inp.horizonTurns = V591_HORIZON;
@@ -786,6 +788,7 @@ namespace V422RegressionTests
                 const std::vector<PropertyFacts> props{efac};
 
                 ProductionModelInput pInp;
+                pInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 pInp.width = V595_W;
                 pInp.height = V595_H;
                 pInp.horizonTurns = DEFAULT_ECONOMIC_RELEVANCE_HORIZON;

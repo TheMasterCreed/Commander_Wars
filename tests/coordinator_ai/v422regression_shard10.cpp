@@ -235,6 +235,7 @@ namespace V422RegressionTests
                 // #7: Empty live enemy gun (0 first-strike) vs 1-shell gun (70% first-strike) on factory pad.
                 const auto evalPadThreat = [&](double enemyPadStrike) -> MilliFunds {
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = P4_W;
                     inp.height = P4_H;
                     inp.horizonTurns = HORIZON_P4;
@@ -286,6 +287,7 @@ namespace V422RegressionTests
                 // #8: Cruiser dual magazines (1 torpedo vs Sub + unlimited AA vs 2 B-Copters) beats 1 shared ammo.
                 const auto evalCruiserAmmo = [&](bool dualMag) -> MilliFunds {
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = P4_W;
                     inp.height = P4_H;
                     inp.horizonTurns = HORIZON_P4;
@@ -349,6 +351,7 @@ namespace V422RegressionTests
                 constexpr int HORIZON_FOUR_P4 = 4;
                 const auto evalEnemyRepair = [&](double repairSteps) -> MilliFunds {
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = P4_W;
                     inp.height = P4_H;
                     inp.horizonTurns = HORIZON_FOUR_P4;
@@ -399,6 +402,7 @@ namespace V422RegressionTests
                 // #12: Post-power tomorrow cost ($6.3k) prevents tomorrow's $4k wallet from falsely budgeting a $3.5k Hachi Tank.
                 const auto evalFutureCostModel = [&](MilliFunds futureTankCost) -> MilliFunds {
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = P4_W;
                     inp.height = P4_H;
                     inp.horizonTurns = HORIZON_P4;
@@ -866,6 +870,7 @@ namespace V422RegressionTests
 
                 const auto runCapGain = [&](const MobilityCostGrid & g, int cityX) -> MilliFunds {
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = MTN_W;
                     inp.height = MTN_H;
                     inp.horizonTurns = MTN_HORIZON;

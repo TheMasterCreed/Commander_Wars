@@ -71,6 +71,7 @@ namespace V422RegressionTests
 
             const auto evalSubScenario = [&](bool subCanStealth, bool withCruiserEscort) -> ProductionPlan {
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = SEA_W;
                 inp.height = SEA_H;
                 inp.horizonTurns = HORIZON;
@@ -199,6 +200,7 @@ namespace V422RegressionTests
             }
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = MAP_W;
             inp.height = MAP_H;
             inp.horizonTurns = HORIZON;
@@ -313,6 +315,7 @@ namespace V422RegressionTests
 
             const auto buildOverrunInput = [&](bool hqAdjacent) {
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = MAP_W;
                 inp.height = MAP_H;
                 inp.horizonTurns = HORIZON;
@@ -488,6 +491,7 @@ namespace V422RegressionTests
             enum class EvacCase { DelayedOverrun, ImminentDoom, Winning };
             const auto evalEvacGain = [&](EvacCase mode) -> MilliFunds {
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = MAP_W;
                 inp.height = MAP_H;
                 inp.horizonTurns = HORIZON;
@@ -599,6 +603,7 @@ namespace V422RegressionTests
             const auto evalMirrored = [&](bool mirrorX) -> std::pair<bool, MilliFunds> {
                 const auto mx = [&](int x) { return mirrorX ? (MAP_W - 1 - x) : x; };
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = MAP_W;
                 inp.height = MAP_H;
                 inp.horizonTurns = HORIZON;
@@ -754,6 +759,7 @@ namespace V422RegressionTests
 
             const auto evalDay1Order = [&](bool factoryFirst) -> ProductionPlan {
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = MAP_W;
                 inp.height = MAP_H;
                 inp.horizonTurns = HORIZON;
@@ -848,6 +854,7 @@ namespace V422RegressionTests
 
             const auto evalCombatWithCounters = [&](bool buildHeavy, bool includeCounters) -> MilliFunds {
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = CB_W;
                 inp.height = CB_H;
                 inp.horizonTurns = HORIZON;
@@ -988,6 +995,7 @@ namespace V422RegressionTests
 
             const auto evalSeaLander = [&](bool withBattleship) -> MilliFunds {
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = SEA_W;
                 inp.height = SEA_H;
                 inp.horizonTurns = HORIZON;

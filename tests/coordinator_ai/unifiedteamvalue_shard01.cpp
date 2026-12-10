@@ -184,6 +184,7 @@ namespace UnifiedTeamValueTests
                     openGrid.setTileCost(x, y, 1);
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = PROD_W;
             inp.height = PROD_H;
             inp.horizonTurns = 10;
@@ -544,6 +545,7 @@ namespace UnifiedTeamValueTests
             constexpr TilePoint ENEMY_FACTORY{2, 0};
 
             ProductionModelInput prodIn;
+            prodIn.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             prodIn.width = MAP_W;
             prodIn.height = MAP_H;
             prodIn.horizonTurns = 10;

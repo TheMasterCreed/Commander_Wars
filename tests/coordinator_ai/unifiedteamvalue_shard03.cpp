@@ -673,6 +673,7 @@ namespace UnifiedTeamValueTests
         // 22. Multi-base production spends treasury across all affordable open factories instead of skipping bases.
         {
             ProductionModelInput prodIn;
+            prodIn.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             prodIn.width = 10;
             prodIn.height = 3;
             prodIn.horizonTurns = 6;

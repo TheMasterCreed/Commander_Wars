@@ -152,6 +152,7 @@ namespace UnifiedTeamValueTests
                     av20Grid.setTileCost(x, y, 1);
             const std::vector<ProductionUnitTemplate> avTmpls = buildAv20Templates();
             ProductionModelInput avD5;
+            avD5.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             avD5.width = AV20_W;
             avD5.height = AV20_H;
             avD5.horizonTurns = AV20_HORIZON;
@@ -289,6 +290,7 @@ namespace UnifiedTeamValueTests
             }
 
             ProductionModelInput avD5;
+            avD5.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             avD5.width = AV20_W;
             avD5.height = AV20_H;
             avD5.horizonTurns = AV20_HORIZON;
@@ -722,6 +724,7 @@ namespace UnifiedTeamValueTests
                 // (a) One-time repair bill preserves recurring nextTurnIncome.
                 {
                     ProductionModelInput repIn;
+                    repIn.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     repIn.width = P_W;
                     repIn.height = P_H;
                     repIn.horizonTurns = HORIZON;
@@ -743,6 +746,7 @@ namespace UnifiedTeamValueTests
                 {
                     auto buildCityCapModel = [&](OwnerSign ownerSign) {
                         ProductionModelInput capIn;
+                        capIn.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                         capIn.width = P_W;
                         capIn.height = P_H;
                         capIn.horizonTurns = HORIZON;

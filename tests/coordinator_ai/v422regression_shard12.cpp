@@ -209,6 +209,7 @@ namespace V422RegressionTests
                         seaG.setTileCost(x, y, 1);
 
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = V598_W;
                 inp.height = V598_H;
                 inp.horizonTurns = V598_HORIZON;

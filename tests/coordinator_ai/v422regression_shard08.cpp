@@ -168,6 +168,7 @@ namespace V422RegressionTests
 
             // v56_d(b): ProjectedProductionSpawn preserves spawnMoveTurn=2 immobility and pad-occupancy fields on UnifiedProductionModel.
             ProductionModelInput projIn;
+            projIn.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             projIn.width = CH_W;
             projIn.height = CH_H;
             projIn.horizonTurns = DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
@@ -209,10 +210,10 @@ namespace V422RegressionTests
             constexpr int APC_MOVE = 6;
             constexpr MilliFunds APC_COST = 5'000'000;
             constexpr int RAW_TOWN_INC = 1000;
-            constexpr TilePoint INF_START{0, 1};
-            constexpr TilePoint APC_START{1, 1};
-            constexpr TilePoint APC_DROP_FROM{6, 1};
-            constexpr TilePoint CITY_POS{7, 1};
+            constexpr TilePoint INF_START{0, 0};
+            constexpr TilePoint APC_START{1, 0};
+            constexpr TilePoint APC_DROP_FROM{6, 0};
+            constexpr TilePoint CITY_POS{7, 0};
 
             MobilityCostGrid openG(APC_W, APC_H);
             for (int y = 0; y < APC_H; ++y)
@@ -316,9 +317,10 @@ namespace V422RegressionTests
                     const UnifiedTeamScore scWait = eval.evaluate(std::array<int, 2>{0, 0});
                     const UnifiedTeamScore scDrop = eval.evaluate(std::array<int, 2>{1, 1});
                     expect(scWait.valid && scDrop.valid &&
-                               scDrop.transportValue > scWait.transportValue &&
+                               scDrop.postReplyStock > scWait.postReplyStock &&
+                               scDrop.transportValue == 0 &&
                                scDrop.strictlyBetterThan(scWait),
-                           "v56_f(a) (#303): land APC same-turn LOAD+drive+UNLOAD onto distant city earns positive transportValue (actTurn=1)");
+                           "v56_f(a) (#303): land APC same-turn LOAD+drive+UNLOAD onto distant city beats wait via postReplyStock with zero transport double-count");
                 }
             }
 

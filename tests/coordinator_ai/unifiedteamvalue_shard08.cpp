@@ -296,6 +296,7 @@ namespace UnifiedTeamValueTests
                                 tHeliTmpl.isTransporter = true;
                                 tHeliTmpl.bypassesGroundDefense = true;
                                 ProductionModelInput plugInp;
+                                plugInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                                 plugInp.width = AA_MAP_W;
                                 plugInp.height = AA_MAP_H;
                                 plugInp.horizonTurns = AA_HORIZON;
@@ -633,6 +634,7 @@ namespace UnifiedTeamValueTests
                                 constexpr int FLOOD_ARTY_MOVE = 5;
                                 constexpr int FLOOD_ARTY_MAX_R = 3;
                                 ProductionModelInput floodIn;
+                                floodIn.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                                 floodIn.width = FLOOD_W;
                                 floodIn.height = FLOOD_H;
                                 floodIn.horizonTurns = DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
@@ -730,6 +732,7 @@ namespace UnifiedTeamValueTests
                                 constexpr MilliFunds SUB_COST = 20'000'000;
                                 constexpr MilliFunds BB_COST = 28'000'000;
                                 ProductionModelInput seaIn;
+                                seaIn.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                                 seaIn.width = FLOOD_W;
                                 seaIn.height = FLOOD_H;
                                 seaIn.horizonTurns = DEFAULT_ECONOMIC_RELEVANCE_HORIZON;

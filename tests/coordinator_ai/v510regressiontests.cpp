@@ -133,6 +133,7 @@ namespace V510RegressionTests
             // (a1) Multi-factory land map (Caustic Finale Day 4).
             {
                 ProductionModelInput in;
+                in.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 in.width = W; in.height = H; in.horizonTurns = HORIZON_STD;
                 in.currentFunds = FUNDS; in.nextTurnIncome = INCOME;
                 in.grids.push_back(makeGrid(W, H));
@@ -153,6 +154,7 @@ namespace V510RegressionTests
                 constexpr int W2 = 14, SEA2_MIN = 9, SEA2_MAX = 10;
                 constexpr MilliFunds FUNDS_ISL = 10'000'000, INCOME_ISL = 8'000'000;
                 ProductionModelInput in;
+                in.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 in.width = W2; in.height = H; in.horizonTurns = HORIZON_STD;
                 in.currentFunds = FUNDS_ISL; in.nextTurnIncome = INCOME_ISL;
                 in.grids = {
@@ -193,6 +195,7 @@ namespace V510RegressionTests
             constexpr double INF_DMG = 55.0;
 
             ProductionModelInput in;
+            in.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             in.width = W; in.height = H; in.horizonTurns = HORIZON_STD;
             in.currentFunds = FUNDS_D3; in.nextTurnIncome = INCOME_D3;
             in.grids = {
@@ -225,6 +228,7 @@ namespace V510RegressionTests
             constexpr double INF_DMG = 55.0, RECON_VS_INF = 70.0, RECON_VS_RECON = 35.0, INF_VS_RECON = 12.0;
 
             ProductionModelInput in;
+            in.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             in.width = W; in.height = H; in.horizonTurns = HORIZON_STD;
             in.currentFunds = FUNDS_D8; in.nextTurnIncome = INCOME_D8;
             in.grids = {

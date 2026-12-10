@@ -308,6 +308,7 @@ namespace V422RegressionTests
 
             constexpr MilliFunds MILLI_SCALE = 1000;
             ProductionModelInput prodInp;
+            prodInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             prodInp.width = CC_W;
             prodInp.height = CC_H;
             prodInp.horizonTurns = DEFAULT_ECONOMIC_RELEVANCE_HORIZON;

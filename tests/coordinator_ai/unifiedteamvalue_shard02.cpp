@@ -17,6 +17,7 @@ namespace UnifiedTeamValueTests
                     grid.setTileCost(x, y, 1);
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = PROD_W;
             inp.height = PROD_H;
             inp.horizonTurns = 10;
@@ -92,6 +93,7 @@ namespace UnifiedTeamValueTests
         // and fills spare factory with INFANTRY screen/contested capper even when all neutral properties are claimed.
         {
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = 16;
             inp.height = 12;
             inp.horizonTurns = 10;

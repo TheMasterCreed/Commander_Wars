@@ -547,6 +547,7 @@ namespace V422RegressionTests
                         for (int x = 0; x < PA_W; ++x)
                             g.setTileCost(x, y, (x >= 1 && x <= MTN_END_X) ? midCost : 1);
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = PA_W;
                     inp.height = PA_H;
                     inp.horizonTurns = HORIZON_THREE;
@@ -600,6 +601,7 @@ namespace V422RegressionTests
                         for (int x = 0; x < PA_W; ++x)
                             g.setTileCost(x, y, 1);
                     ProductionModelInput inp;
+                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                     inp.width = PA_W;
                     inp.height = PA_H;
                     inp.horizonTurns = HORIZON_TEN;

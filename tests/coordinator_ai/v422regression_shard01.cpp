@@ -123,6 +123,7 @@ namespace V422RegressionTests
             constexpr int CITY_X2 = 9;
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = MAP_W;
             inp.height = MAP_H;
             inp.horizonTurns = HORIZON;
@@ -213,6 +214,7 @@ namespace V422RegressionTests
             constexpr int E1_X = 9;
             constexpr double COV_NEAR_ONE = 0.9;
             ProductionModelInput baseInp;
+            baseInp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             baseInp.width = MAP_W;
             baseInp.height = MAP_H;
             baseInp.horizonTurns = HORIZON;
@@ -267,6 +269,7 @@ namespace V422RegressionTests
             constexpr int ENEMY_X = 5;
             constexpr int ENEMY_Y = 2;
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = MAP_W;
             inp.height = MAP_H;
             inp.horizonTurns = HORIZON;
@@ -316,6 +319,7 @@ namespace V422RegressionTests
             constexpr int LIVE_TANK_X = 8;
             constexpr int PROJ_AIR_X = 14;
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = MAP_W;
             inp.height = MAP_H;
             inp.horizonTurns = HORIZON;
@@ -383,6 +387,7 @@ namespace V422RegressionTests
             constexpr MilliFunds BUDGET_7K = 7'000'000;
             constexpr MilliFunds MAX_LINEAR_CAP_GAIN = 500'000'000;
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = MAP_W;
             inp.height = MAP_H;
             inp.horizonTurns = LONG_H;
@@ -445,6 +450,7 @@ namespace V422RegressionTests
                     seaGrid.setTileCost(x, y, 1);
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = NAV_W;
             inp.height = NAV_H;
             inp.horizonTurns = HORIZON;
@@ -556,6 +562,7 @@ namespace V422RegressionTests
             }
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = ISL_W;
             inp.height = ISL_H;
             inp.horizonTurns = HORIZON;
@@ -694,6 +701,7 @@ namespace V422RegressionTests
                     flatGrid.setTileCost(x, y, 1);
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = RK_W;
             inp.height = RK_H;
             inp.horizonTurns = HORIZON;
@@ -790,6 +798,7 @@ namespace V422RegressionTests
             }
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = ISL_W;
             inp.height = ISL_H;
             inp.horizonTurns = HORIZON;
@@ -906,6 +915,7 @@ namespace V422RegressionTests
 
             const auto evalAirPlan = [&](bool includeGuardedCities) -> ProductionPlan {
                 ProductionModelInput inp;
+                inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
                 inp.width = AIR_W;
                 inp.height = AIR_H;
                 inp.horizonTurns = HORIZON;
@@ -978,6 +988,7 @@ namespace V422RegressionTests
                     openG.setTileCost(x, y, 1);
 
             ProductionModelInput inp;
+            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
             inp.width = RES_W;
             inp.height = RES_H;
             inp.horizonTurns = HORIZON;
