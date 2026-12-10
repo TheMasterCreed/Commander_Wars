@@ -308,6 +308,7 @@ namespace Coordinator
             bool usedInF1Ret{false};
             bool fleeingE0{false};
             bool revealedAtF0End{false};
+            bool movedInF1{false};
             int f1ShotsUsed{0};
             int maxAmmo{std::numeric_limits<int>::max()};
 
@@ -2726,7 +2727,8 @@ namespace Coordinator
             auto & wingmanThreats = self.m_fast ? self.m_fast->wingmanThreatsScratch : localWingmanThreats;
             CoverBlockerOcc attBlockerOcc = shooterOcc;
             attBlockerOcc.ignoredTile = stationary ? INVALID_TILE : s.pos;
-            const std::int32_t startT = (stationary && effFt > s.readyTurn) ? effFt : (effFt + 1);
+            const int effReadyTurn = d.movedInF1 ? std::max(s.readyTurn, 2) : s.readyTurn;
+            const std::int32_t startT = (stationary && effFt > effReadyTurn) ? effFt : (effFt + 1);
             const bool canDelayIndirect = (s.maxR > 1 && s.move > 0 && maxFireTurn > startT);
             if (stationary && !canDelayIndirect)
             {
@@ -2747,7 +2749,7 @@ namespace Coordinator
                 {
                     const auto & sGrid = self.m_local.grids[static_cast<std::size_t>(sEffGrid)];
                     const int sMinStep = self.gridMinStepCost(sEffGrid);
-                    const int maxMoveTurns = std::max<int>(1, effFt - s.readyTurn + 1);
+                    const int maxMoveTurns = std::max<int>(1, effFt - effReadyTurn + 1);
                     const std::vector<std::int32_t> * sTurnField =
                         s.move > 0 ? self.forwardTurnSteppedField(sEffGrid, s.pos, s.move) : nullptr;
                     for (const EntryDirection dir : ENTRY_DIRECTIONS)
@@ -2871,7 +2873,7 @@ namespace Coordinator
             }
             else
             {
-                const int maxMoveTurns = std::max<int>(1, effFt - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
+                const int maxMoveTurns = std::max<int>(1, effFt - effReadyTurn + (s.canMoveAndFire ? 1 : 0));
                 initUsedOcc = collectReachableIndirectRingSquares(
                     self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares);
                 if (ringSquares.empty())
@@ -2906,7 +2908,7 @@ namespace Coordinator
                         break;
                     if (canTargetEvadeFasterAttacker(self, s, d, candT, 0, defOccGrid, defOccGen, defOccGrid))
                         break;
-                    const int candMoveTurns = std::max<int>(1, candT - s.readyTurn + (s.canMoveAndFire ? 1 : 0));
+                    const int candMoveTurns = std::max<int>(1, candT - effReadyTurn + (s.canMoveAndFire ? 1 : 0));
                     const bool candUsedOcc = collectReachableIndirectRingSquares(
                         self, s, d, candMoveTurns, defOccGen, defOccGrid, ringSquares);
                     if (ringSquares.empty() || (candUsedOcc && !prevUsedOcc) ||
@@ -3671,6 +3673,8 @@ namespace Coordinator
             bool needMeleeMask)
         {
             ArcReachTiming out;
+            // Defenders arriving at d.pos at the end of F1 cannot be pre-approached during Turn 1.
+            const int effReadyTurn = d.movedInF1 ? std::max(s.readyTurn, 2) : s.readyTurn;
             const int mc = self.attackRingPathCost(s.ki, s.pos, d.pos, s.minR, s.maxR);
             std::int32_t ft = horizon;
             if (mc < UNIFIED_UNREACHABLE_COST)
@@ -3678,25 +3682,25 @@ namespace Coordinator
                 if (s.canMoveAndFire)
                 {
                     if (mc == 0)
-                        ft = s.readyTurn;
+                        ft = effReadyTurn;
                     else if (s.move > 0)
                     {
                         const int mt = mc <= s.move ? 1
                             : self.unitAttackRingTurnSteppedTurns(s.ki, s.pos, d.pos, s.move, s.minR, s.maxR);
                         if (mt < UNIFIED_UNREACHABLE_COST)
-                            ft = std::max(s.readyTurn, s.readyTurn - 1 + mt);
+                            ft = std::max(effReadyTurn, effReadyTurn - 1 + mt);
                     }
                 }
                 else if (mc == 0 && !s.mustVacateProp)
                 {
-                    ft = s.readyTurn;
+                    ft = effReadyTurn;
                 }
                 else if (s.move > 0)
                 {
                     const int mt = mc <= s.move ? 1
                         : self.unitAttackRingTurnSteppedTurns(s.ki, s.pos, d.pos, s.move, s.minR, s.maxR);
                     if (mt < UNIFIED_UNREACHABLE_COST)
-                        ft = s.readyTurn + std::max(1, mt);
+                        ft = effReadyTurn + std::max(1, mt);
                 }
             }
             const bool rawFtAtLeastTwo = (ft >= 2);
@@ -3706,9 +3710,9 @@ namespace Coordinator
             if (ft >= horizon || canTargetEvadeFasterAttacker(self, s, d, ft, 0, defOccGrid, defOccGen, defOccGrid))
             {
                 if (d.fleeingE0 && indirectCoversFromTileT1(self, s, d) &&
-                    std::max<std::int32_t>(2, s.readyTurn + 1) < horizon)
+                    std::max<std::int32_t>(2, effReadyTurn + 1) < horizon)
                 {
-                    ft = std::max<std::int32_t>(2, s.readyTurn + 1);
+                    ft = std::max<std::int32_t>(2, effReadyTurn + 1);
                     usedFromTileT1 = true;
                 }
                 else
@@ -5253,7 +5257,7 @@ namespace Coordinator
                         continue;
                     ArcReachTiming timing;
                     const ArcReachTiming * reusedTiming = nullptr;
-                    if (sUnchanged && d.pos == preF1Defenders[di].pos &&
+                    if (sUnchanged && !d.movedInF1 && d.pos == preF1Defenders[di].pos &&
                         d.readyTurn == preF1Defenders[di].readyTurn &&
                         d.fleeingE0 == preF1Defenders[di].fleeingE0)
                     {
@@ -7076,7 +7080,8 @@ namespace Coordinator
             bool & hasSharedF1CoverOut,
             std::vector<MilliFunds> & laterFloorByShooterOut,
             std::vector<std::int32_t> & bestTurnOut,
-            F1ReusableTimings * reusableTimingsOut = nullptr)
+            F1ReusableTimings * reusableTimingsOut = nullptr,
+            std::span<const std::uint8_t> excludedShooters = {})
         {
             hasSharedF1CoverOut = false;
             const std::size_t sCount = shooters.size();
@@ -7100,8 +7105,11 @@ namespace Coordinator
             for (std::size_t si = 0; si < sCount && !anyPossibleF1; ++si)
             {
                 const auto & s = shooters[si];
-                if (!s.hasWeapons || s.usedInF1Ret || s.readyTurn > 1 || s.hp <= 0.0)
+                if (!s.hasWeapons || s.usedInF1Ret || s.readyTurn > 1 || s.hp <= 0.0 ||
+                    (!excludedShooters.empty() && excludedShooters[si] != 0))
+                {
                     continue;
+                }
                 for (std::size_t di = 0; di < dCount; ++di)
                 {
                     if (defVisible[di] == 0)
@@ -7145,8 +7153,11 @@ namespace Coordinator
             for (std::size_t si = 0; si < sCount; ++si)
             {
                 const auto & s = shooters[si];
-                if (!s.hasWeapons || s.usedInF1Ret || s.readyTurn >= horizon || s.hp <= 0.0)
+                if (!s.hasWeapons || s.usedInF1Ret || s.readyTurn >= horizon || s.hp <= 0.0 ||
+                    (!excludedShooters.empty() && excludedShooters[si] != 0))
+                {
                     continue;
+                }
                 for (std::size_t di = 0; di < dCount; ++di)
                 {
                     if (defVisible[di] == 0)
@@ -7978,7 +7989,8 @@ namespace Coordinator
             const CoverBlockerOcc & shooterOcc,
             std::vector<std::int32_t> & bestTurnOut,
             UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
-            F1ReusableTimings * reusableTimingsOut = nullptr)
+            F1ReusableTimings * reusableTimingsOut = nullptr,
+            std::span<const std::uint8_t> excludedShooters = {})
         {
             const std::size_t sCount = shooters.size();
             const std::size_t dCount = defenders.size();
@@ -8002,7 +8014,7 @@ namespace Coordinator
             buildF1ArcsAndFloors(
                 self, horizon, shooters, defenders, defOccGen, defOccGrid, defKiGrid, shooterOcc,
                 coverScratch, fwdScratch, f1Arcs, f1UncovArcs, hasSharedF1Cover,
-                laterFloorByShooter, bestTurnOut, reusableTimingsOut);
+                laterFloorByShooter, bestTurnOut, reusableTimingsOut, excludedShooters);
 
             F1SideSolveResult solSolo = solveSideF1Core(
                 self, horizon, shooters, defenders, f1Arcs, laterFloorByShooter, defOccGen, defOccGrid);
@@ -8052,10 +8064,13 @@ namespace Coordinator
                         hp = std::max(0.0, engineHpAfterReply(hp, hit));
                 }
                 u.hp = hp;
+                const TilePoint oldPos = u.pos;
                 if (ownF1.shooterUsed[i] != 0)
                 {
                     if (ownF1.shooterNextPos[i] != INVALID_TILE)
                         u.pos = ownF1.shooterNextPos[i];
+                    if (u.pos != oldPos)
+                        u.movedInF1 = true;
                     if (u.minR <= 1)
                         u.usedInF1Ret = true;
                     u.readyTurn = std::max(u.readyTurn, 2);
@@ -8070,6 +8085,421 @@ namespace Coordinator
                     occKiGrid[c] = u.ki;
                 }
             }
+        }
+
+        static void stampOccGrid(
+            const UnifiedTeamEvaluator & self,
+            std::span<const FwdUnitEntry> entries,
+            std::uint32_t occGen,
+            std::vector<std::uint32_t> & occGenGrid,
+            std::vector<int> & occKiGrid)
+        {
+            for (const auto & u : entries)
+            {
+                if (u.hp > 0.0 && u.pos.x >= 0 && u.pos.x < self.m_local.width &&
+                    u.pos.y >= 0 && u.pos.y < self.m_local.height)
+                {
+                    const std::size_t c = static_cast<std::size_t>(u.pos.y) * static_cast<std::size_t>(self.m_local.width) +
+                        static_cast<std::size_t>(u.pos.x);
+                    occGenGrid[c] = occGen;
+                    occKiGrid[c] = u.ki;
+                }
+            }
+        }
+
+        static void buildCausalPostOurF1(
+            const UnifiedTeamEvaluator & self,
+            bool forEnemy,
+            const std::vector<FwdUnitEntry> & ours,
+            const std::vector<FwdUnitEntry> & opps,
+            const F1SideSolveResult & ourF1,
+            std::vector<FwdUnitEntry> & oursBuf,
+            std::vector<FwdUnitEntry> & oppsBuf,
+            std::uint32_t & occOurForOppF1Gen,
+            std::uint32_t & occOppForOppF1Gen,
+            std::vector<std::uint32_t> & occOurGenGrid,
+            std::vector<int> & occOurKiGrid,
+            std::vector<std::uint32_t> & occOppGenGrid,
+            std::vector<int> & occOppKiGrid,
+            bool forceRestamp)
+        {
+            oppsBuf = opps;
+            bool oppDiedInOurF1 = false;
+            for (std::size_t oi = 0; oi < oppsBuf.size(); ++oi)
+            {
+                double hp = oppsBuf[oi].hp;
+                for (const double hit : ourF1.hitsOnDefender[oi])
+                    hp = std::max(0.0, engineHpAfterReply(hp, hit));
+                if (oppsBuf[oi].hp > 0.0 && hp <= 0.0)
+                    oppDiedInOurF1 = true;
+                oppsBuf[oi].hp = hp;
+            }
+            oursBuf = ours;
+            bool ourDiedInOurF1 = false;
+            for (std::size_t fi = 0; fi < oursBuf.size(); ++fi)
+            {
+                // Keep pre-F1 positions because ourF1 already priced E1 cover on fireSq; update HP only.
+                if (oursBuf[fi].hp > 0.0 && ourF1.shooterPostHp[fi] <= 0.0)
+                    ourDiedInOurF1 = true;
+                oursBuf[fi].hp = ourF1.shooterPostHp[fi];
+            }
+            if (forceRestamp || ourDiedInOurF1)
+            {
+                occOurForOppF1Gen = forEnemy ? self.nextOccEnemyGen() : self.nextOccFriendlyGen();
+                stampOccGrid(self, oursBuf, occOurForOppF1Gen, occOurGenGrid, occOurKiGrid);
+            }
+            if (forceRestamp || oppDiedInOurF1)
+            {
+                occOppForOppF1Gen = forEnemy ? self.nextOccFriendlyGen() : self.nextOccEnemyGen();
+                stampOccGrid(self, oppsBuf, occOppForOppF1Gen, occOppGenGrid, occOppKiGrid);
+            }
+        }
+
+        static MilliFunds evalPostF1Pass2(
+            const UnifiedTeamEvaluator & self,
+            bool forEnemy,
+            bool causalF1,
+            int horizon,
+            const std::vector<FwdUnitEntry> & ours,
+            const std::vector<FwdUnitEntry> & opps,
+            const std::vector<FwdUnitEntry> & oppF1Shooters,
+            const std::vector<FwdUnitEntry> & oppF1Defenders,
+            std::span<const TilePoint> e0FledOrigPos,
+            const F1SideSolveResult & ourF1,
+            const F1SideSolveResult & oppF1,
+            std::vector<std::uint32_t> & occOurGenGrid,
+            std::vector<int> & occOurKiGrid,
+            std::vector<std::uint32_t> & occOppGenGrid,
+            std::vector<int> & occOppKiGrid,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            bool useMemoAndReuse,
+            MilliFunds & dOurs2Out,
+            MilliFunds & dOpps2Out)
+        {
+            auto & oursPostF1 = fwdScratch.oursPostF1;
+            auto & oppsPostF1 = fwdScratch.oppsPostF1;
+            oursPostF1 = ours;
+            oppsPostF1 = oppF1Shooters;
+            // Scope E0 flee strictly to Turn-1 F1 -> E1 so advancing into F1 reach never teleports Pass-2 positions or cover.
+            for (std::size_t oi = 0; oi < oppsPostF1.size() && oi < e0FledOrigPos.size(); ++oi)
+            {
+                const TilePoint origPos = e0FledOrigPos[oi];
+                if (origPos == INVALID_TILE || oppF1.shooterUsed[oi] != 0)
+                    continue;
+                bool blockedByOppF1 = false;
+                for (std::size_t oj = 0; oj < oppsPostF1.size(); ++oj)
+                {
+                    if (oj == oi || oppF1.shooterUsed[oj] == 0 || oppF1.shooterPostHp[oj] <= 0.0)
+                        continue;
+                    const TilePoint dest =
+                        oppF1.shooterNextPos[oj] != INVALID_TILE ? oppF1.shooterNextPos[oj] : oppsPostF1[oj].pos;
+                    if (dest == origPos)
+                    {
+                        blockedByOppF1 = true;
+                        break;
+                    }
+                }
+                if (!blockedByOppF1)
+                    oppsPostF1[oi].pos = origPos;
+            }
+            const std::uint32_t occOurF1Gen = forEnemy ? self.nextOccEnemyGen() : self.nextOccFriendlyGen();
+            const std::uint32_t occOppF1Gen = forEnemy ? self.nextOccFriendlyGen() : self.nextOccEnemyGen();
+            applyF1SideOutcomeToEntries(
+                self, ourF1, oppF1, oursPostF1, occOurF1Gen, occOurGenGrid, occOurKiGrid, true);
+            // Under causalF1, oppF1 already ran on post-ourF1 HP so skip re-applying ourF1.hitsOnDefender.
+            applyF1SideOutcomeToEntries(
+                self, oppF1, ourF1, oppsPostF1, occOppF1Gen, occOppGenGrid, occOppKiGrid, !causalF1);
+
+            bool oursOccUnchangedSinceOppF1 = useMemoAndReuse && oursPostF1.size() == oppF1Defenders.size();
+            for (std::size_t i = 0; oursOccUnchangedSinceOppF1 && i < oppF1Defenders.size(); ++i)
+            {
+                if (oursPostF1[i].pos != oppF1Defenders[i].pos ||
+                    (oursPostF1[i].hp > 0.0) != (oppF1Defenders[i].hp > 0.0))
+                {
+                    oursOccUnchangedSinceOppF1 = false;
+                }
+            }
+            bool oppsOccUnchanged = useMemoAndReuse && oppsPostF1.size() == opps.size();
+            for (std::size_t i = 0; oppsOccUnchanged && i < opps.size(); ++i)
+            {
+                if (oppsPostF1[i].pos != opps[i].pos || (oppsPostF1[i].hp > 0.0) != (opps[i].hp > 0.0))
+                    oppsOccUnchanged = false;
+            }
+
+            const CoverBlockerOcc ourF1BlockerOcc{occOurF1Gen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
+            const CoverBlockerOcc oppF1BlockerOcc{occOppF1Gen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
+            dOurs2Out = buildSideFlow(
+                self, (useMemoAndReuse && self.m_fast) ? &self.m_fast->openingFlow : nullptr,
+                horizon, 2, oursPostF1, oppsPostF1,
+                occOppF1Gen, occOppGenGrid, occOppKiGrid, ourF1BlockerOcc,
+                fwdScratch.ourRightProfit, fwdScratch.ourRightUsed, fwdScratch.ourLeftProfit,
+                fwdScratch.bestOurTurnOnOpp, fwdScratch.ourPrimaryTurn, fwdScratch.ourPrimaryTarget,
+                fwdScratch.t1HitOnOpp, fwdScratch.oppCausalTurn, fwdScratch.oppCausalPostHp,
+                fwdScratch, useMemoAndReuse ? &fwdScratch.ourF1Timings : nullptr, ours, opps, oppsOccUnchanged);
+
+            dOpps2Out = buildSideFlow(
+                self, (useMemoAndReuse && self.m_fast) ? &self.m_fast->replyFlow : nullptr,
+                horizon, 2, oppsPostF1, oursPostF1,
+                occOurF1Gen, occOurGenGrid, occOurKiGrid, oppF1BlockerOcc,
+                fwdScratch.oppRightProfit, fwdScratch.oppRightUsed, fwdScratch.oppLeftProfit,
+                fwdScratch.bestOppTurnOnOur, fwdScratch.oppPrimaryTurn, fwdScratch.oppPrimaryTarget,
+                fwdScratch.t1HitOnOur, fwdScratch.ourCausalTurn, fwdScratch.ourCausalPostHp,
+                fwdScratch, useMemoAndReuse ? &fwdScratch.oppF1Timings : nullptr,
+                oppF1Shooters, oppF1Defenders, oursOccUnchangedSinceOppF1);
+
+            return (ourF1.totalProfit + dOurs2Out) - (oppF1.totalProfit + dOpps2Out);
+        }
+
+        struct F1Pass2Snapshot
+        {
+            F1SideSolveResult ourF1;
+            F1SideSolveResult oppF1;
+            MilliFunds dOurs2{0};
+            MilliFunds dOpps2{0};
+            MilliFunds netVal{0};
+            std::vector<FwdUnitEntry> oursPostF1;
+            std::vector<FwdUnitEntry> oppsPostF1;
+            std::vector<std::int32_t> bestOurF1TurnOnOpp;
+            std::vector<std::int32_t> bestOppF1TurnOnOur;
+            std::vector<MilliFunds> ourRightProfit;
+            std::vector<MilliFunds> ourLeftProfit;
+            std::vector<std::int32_t> bestOurTurnOnOpp;
+            std::vector<std::int32_t> ourPrimaryTurn;
+            std::vector<int> ourPrimaryTarget;
+            std::vector<std::int32_t> oppCausalTurn;
+            std::vector<double> oppCausalPostHp;
+            std::vector<MilliFunds> oppRightProfit;
+            std::vector<MilliFunds> oppLeftProfit;
+            std::vector<std::int32_t> bestOppTurnOnOur;
+            std::vector<std::int32_t> oppPrimaryTurn;
+            std::vector<int> oppPrimaryTarget;
+            std::vector<std::int32_t> ourCausalTurn;
+            std::vector<double> ourCausalPostHp;
+        };
+
+        static F1Pass2Snapshot captureF1Pass2Snapshot(
+            const F1SideSolveResult & ourF1,
+            const F1SideSolveResult & oppF1,
+            MilliFunds dOurs2,
+            MilliFunds dOpps2,
+            MilliFunds netVal,
+            const UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
+        {
+            return F1Pass2Snapshot{
+                ourF1, oppF1, dOurs2, dOpps2, netVal,
+                fwdScratch.oursPostF1, fwdScratch.oppsPostF1,
+                fwdScratch.bestOurF1TurnOnOpp, fwdScratch.bestOppF1TurnOnOur,
+                fwdScratch.ourRightProfit, fwdScratch.ourLeftProfit,
+                fwdScratch.bestOurTurnOnOpp, fwdScratch.ourPrimaryTurn, fwdScratch.ourPrimaryTarget,
+                fwdScratch.oppCausalTurn, fwdScratch.oppCausalPostHp,
+                fwdScratch.oppRightProfit, fwdScratch.oppLeftProfit,
+                fwdScratch.bestOppTurnOnOur, fwdScratch.oppPrimaryTurn, fwdScratch.oppPrimaryTarget,
+                fwdScratch.ourCausalTurn, fwdScratch.ourCausalPostHp};
+        }
+
+        static void restoreF1Pass2Snapshot(
+            const F1Pass2Snapshot & snap,
+            F1SideSolveResult & ourF1,
+            F1SideSolveResult & oppF1,
+            MilliFunds & dOurs2,
+            MilliFunds & dOpps2,
+            MilliFunds & netVal,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
+        {
+            ourF1 = snap.ourF1;
+            oppF1 = snap.oppF1;
+            dOurs2 = snap.dOurs2;
+            dOpps2 = snap.dOpps2;
+            netVal = snap.netVal;
+            fwdScratch.oursPostF1 = snap.oursPostF1;
+            fwdScratch.oppsPostF1 = snap.oppsPostF1;
+            fwdScratch.bestOurF1TurnOnOpp = snap.bestOurF1TurnOnOpp;
+            fwdScratch.bestOppF1TurnOnOur = snap.bestOppF1TurnOnOur;
+            fwdScratch.ourRightProfit = snap.ourRightProfit;
+            fwdScratch.ourLeftProfit = snap.ourLeftProfit;
+            fwdScratch.bestOurTurnOnOpp = snap.bestOurTurnOnOpp;
+            fwdScratch.ourPrimaryTurn = snap.ourPrimaryTurn;
+            fwdScratch.ourPrimaryTarget = snap.ourPrimaryTarget;
+            fwdScratch.oppCausalTurn = snap.oppCausalTurn;
+            fwdScratch.oppCausalPostHp = snap.oppCausalPostHp;
+            fwdScratch.oppRightProfit = snap.oppRightProfit;
+            fwdScratch.oppLeftProfit = snap.oppLeftProfit;
+            fwdScratch.bestOppTurnOnOur = snap.bestOppTurnOnOur;
+            fwdScratch.oppPrimaryTurn = snap.oppPrimaryTurn;
+            fwdScratch.oppPrimaryTarget = snap.oppPrimaryTarget;
+            fwdScratch.ourCausalTurn = snap.ourCausalTurn;
+            fwdScratch.ourCausalPostHp = snap.ourCausalPostHp;
+        }
+
+        static bool hasPunishedF1Shooter(
+            const F1SideSolveResult & sideF1,
+            std::span<const MilliFunds> oppPass2RightProfit)
+        {
+            if (sideF1.totalProfit <= 0)
+                return false;
+            for (std::size_t si = 0; si < sideF1.shooterUsed.size(); ++si)
+            {
+                if (sideF1.shooterUsed[si] == 0)
+                    continue;
+                const MilliFunds pass2Loss = si < oppPass2RightProfit.size() ? oppPass2RightProfit[si] : 0;
+                if (pass2Loss > sideF1.leftProfit[si] || sideF1.shooterDiedCounter[si] != 0)
+                    return true;
+            }
+            return false;
+        }
+
+        static bool collectPunishedF1Shooters(
+            const F1SideSolveResult & sideF1,
+            std::span<const MilliFunds> oppPass2RightProfit,
+            std::vector<std::uint8_t> & excludedMask)
+        {
+            bool added = false;
+            if (sideF1.totalProfit <= 0)
+                return false;
+            for (std::size_t si = 0; si < sideF1.shooterUsed.size() && si < excludedMask.size(); ++si)
+            {
+                if (sideF1.shooterUsed[si] == 0 || excludedMask[si] != 0)
+                    continue;
+                const MilliFunds pass2Loss = si < oppPass2RightProfit.size() ? oppPass2RightProfit[si] : 0;
+                if (pass2Loss > sideF1.leftProfit[si] || sideF1.shooterDiedCounter[si] != 0)
+                {
+                    excludedMask[si] = 1;
+                    added = true;
+                }
+            }
+            return added;
+        }
+
+        static bool runOppF1BaitExclusion(
+            const UnifiedTeamEvaluator & self,
+            bool forEnemy,
+            bool causalF1,
+            int horizon,
+            const std::vector<FwdUnitEntry> & ours,
+            const std::vector<FwdUnitEntry> & opps,
+            const std::vector<FwdUnitEntry> & oppF1Shooters,
+            const std::vector<FwdUnitEntry> & oppF1Defenders,
+            std::span<const TilePoint> e0FledOrigPos,
+            const F1SideSolveResult & ourF1,
+            F1SideSolveResult & oppF1,
+            MilliFunds & dOurs2,
+            MilliFunds & dOpps2,
+            MilliFunds & netVal,
+            std::vector<std::uint32_t> & occOurGenGrid,
+            std::vector<int> & occOurKiGrid,
+            std::vector<std::uint32_t> & occOppGenGrid,
+            std::vector<int> & occOppKiGrid,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
+        {
+            if (!hasPunishedF1Shooter(oppF1, fwdScratch.ourRightProfit))
+                return false;
+            std::vector<std::uint8_t> excludedMask(oppF1Shooters.size(), 0);
+            if (!collectPunishedF1Shooters(oppF1, fwdScratch.ourRightProfit, excludedMask))
+                return false;
+            F1Pass2Snapshot bestSnap = captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            const MilliFunds initNet = netVal;
+            for (;;)
+            {
+                const std::uint32_t occOurTrialGen = forEnemy ? self.nextOccEnemyGen() : self.nextOccFriendlyGen();
+                const std::uint32_t occOppTrialGen = forEnemy ? self.nextOccFriendlyGen() : self.nextOccEnemyGen();
+                stampOccGrid(self, oppF1Defenders, occOurTrialGen, occOurGenGrid, occOurKiGrid);
+                stampOccGrid(self, oppF1Shooters, occOppTrialGen, occOppGenGrid, occOppKiGrid);
+                const CoverBlockerOcc oppTrialBlocker{occOppTrialGen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
+                F1SideSolveResult oppTrial = solveSideF1(
+                    self, horizon, oppF1Shooters, oppF1Defenders, occOurTrialGen, occOurGenGrid, occOurKiGrid,
+                    oppTrialBlocker, fwdScratch.bestOppF1TurnOnOur, fwdScratch, nullptr, excludedMask);
+                MilliFunds trialOurs2 = 0;
+                MilliFunds trialOpps2 = 0;
+                const MilliFunds trialNet = evalPostF1Pass2(
+                    self, forEnemy, causalF1, horizon, ours, opps, oppF1Shooters, oppF1Defenders, e0FledOrigPos,
+                    ourF1, oppTrial, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
+                    fwdScratch, false, trialOurs2, trialOpps2);
+                if (trialNet < bestSnap.netVal)
+                    bestSnap = captureF1Pass2Snapshot(ourF1, oppTrial, trialOurs2, trialOpps2, trialNet, fwdScratch);
+                if (!collectPunishedF1Shooters(oppTrial, fwdScratch.ourRightProfit, excludedMask))
+                    break;
+            }
+            F1SideSolveResult dummyOurF1;
+            restoreF1Pass2Snapshot(bestSnap, dummyOurF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            return netVal < initNet;
+        }
+
+        static bool runOurF1BaitExclusion(
+            const UnifiedTeamEvaluator & self,
+            bool forEnemy,
+            bool causalF1,
+            int horizon,
+            const std::vector<FwdUnitEntry> & ours,
+            const std::vector<FwdUnitEntry> & opps,
+            std::span<const TilePoint> e0FledOrigPos,
+            F1SideSolveResult & ourF1,
+            F1SideSolveResult & oppF1,
+            MilliFunds & dOurs2,
+            MilliFunds & dOpps2,
+            MilliFunds & netVal,
+            std::vector<std::uint32_t> & occOurGenGrid,
+            std::vector<int> & occOurKiGrid,
+            std::vector<std::uint32_t> & occOppGenGrid,
+            std::vector<int> & occOppKiGrid,
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
+        {
+            if (!hasPunishedF1Shooter(ourF1, fwdScratch.oppRightProfit))
+                return false;
+            std::vector<std::uint8_t> excludedMask(ours.size(), 0);
+            if (!collectPunishedF1Shooters(ourF1, fwdScratch.oppRightProfit, excludedMask))
+                return false;
+            F1Pass2Snapshot bestSnap = captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            const F1SideSolveResult fixedOppF1 = oppF1;
+            const MilliFunds initNet = netVal;
+            std::vector<FwdUnitEntry> oursTrialBuf;
+            std::vector<FwdUnitEntry> oppsTrialBuf;
+            for (;;)
+            {
+                const std::uint32_t occOurTrialGen = forEnemy ? self.nextOccEnemyGen() : self.nextOccFriendlyGen();
+                const std::uint32_t occOppTrialGen = forEnemy ? self.nextOccFriendlyGen() : self.nextOccEnemyGen();
+                stampOccGrid(self, ours, occOurTrialGen, occOurGenGrid, occOurKiGrid);
+                stampOccGrid(self, opps, occOppTrialGen, occOppGenGrid, occOppKiGrid);
+                const CoverBlockerOcc ourTrialBlocker{occOurTrialGen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
+                F1SideSolveResult ourTrial = solveSideF1(
+                    self, horizon, ours, opps, occOppTrialGen, occOppGenGrid, occOppKiGrid,
+                    ourTrialBlocker, fwdScratch.bestOurF1TurnOnOpp, fwdScratch, nullptr, excludedMask);
+                F1SideSolveResult oppTrial = fixedOppF1;
+                const std::vector<FwdUnitEntry> * oppTrialShooters = &opps;
+                const std::vector<FwdUnitEntry> * oppTrialDefenders = &ours;
+                if (causalF1)
+                {
+                    std::uint32_t occOurForOppGen = occOurTrialGen;
+                    std::uint32_t occOppForOppGen = occOppTrialGen;
+                    buildCausalPostOurF1(
+                        self, forEnemy, ours, opps, ourTrial, oursTrialBuf, oppsTrialBuf,
+                        occOurForOppGen, occOppForOppGen, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, true);
+                    oppTrialShooters = &oppsTrialBuf;
+                    oppTrialDefenders = &oursTrialBuf;
+                    const CoverBlockerOcc oppTrialBlocker{occOppForOppGen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
+                    oppTrial = solveSideF1(
+                        self, horizon, *oppTrialShooters, *oppTrialDefenders, occOurForOppGen, occOurGenGrid, occOurKiGrid,
+                        oppTrialBlocker, fwdScratch.bestOppF1TurnOnOur, fwdScratch, nullptr);
+                }
+                MilliFunds trialOurs2 = 0;
+                MilliFunds trialOpps2 = 0;
+                MilliFunds trialNet = evalPostF1Pass2(
+                    self, forEnemy, causalF1, horizon, ours, opps, *oppTrialShooters, *oppTrialDefenders, e0FledOrigPos,
+                    ourTrial, oppTrial, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
+                    fwdScratch, false, trialOurs2, trialOpps2);
+                if (causalF1)
+                {
+                    runOppF1BaitExclusion(
+                        self, forEnemy, true, horizon, ours, opps, *oppTrialShooters, *oppTrialDefenders, e0FledOrigPos,
+                        ourTrial, oppTrial, trialOurs2, trialOpps2, trialNet,
+                        occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+                }
+                if (trialNet > bestSnap.netVal)
+                    bestSnap = captureF1Pass2Snapshot(ourTrial, oppTrial, trialOurs2, trialOpps2, trialNet, fwdScratch);
+                if (!collectPunishedF1Shooters(ourTrial, fwdScratch.oppRightProfit, excludedMask))
+                    break;
+            }
+            restoreF1Pass2Snapshot(bestSnap, ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            return netVal > initNet;
         }
     };
 
@@ -8221,7 +8651,7 @@ namespace Coordinator
         auto & bestOurF1TurnOnOpp = fwdScratch.bestOurF1TurnOnOpp;
         auto & bestOppF1TurnOnOur = fwdScratch.bestOppF1TurnOnOur;
         const ForwardCombatHelper::CoverBlockerOcc ourBlockerOcc{occOurGen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
-        const auto ourF1 = ForwardCombatHelper::solveSideF1(
+        auto ourF1 = ForwardCombatHelper::solveSideF1(
             *this, horizon, ours, opps, occOppGen, occOppGenGrid, occOppKiGrid, ourBlockerOcc,
             bestOurF1TurnOnOpp, fwdScratch, &fwdScratch.ourF1Timings);
 
@@ -8233,109 +8663,104 @@ namespace Coordinator
         std::uint32_t occOppForOppF1Gen = occOppGen;
         if (causalF1)
         {
-            oppsForOppF1Buf = opps;
-            bool oppDiedInOurF1 = false;
-            for (std::size_t oi = 0; oi < oppsForOppF1Buf.size(); ++oi)
-            {
-                double hp = oppsForOppF1Buf[oi].hp;
-                for (const double hit : ourF1.hitsOnDefender[oi])
-                    hp = std::max(0.0, engineHpAfterReply(hp, hit));
-                if (oppsForOppF1Buf[oi].hp > 0.0 && hp <= 0.0)
-                    oppDiedInOurF1 = true;
-                oppsForOppF1Buf[oi].hp = hp;
-            }
-            oursForOppF1Buf = ours;
-            bool ourDiedInOurF1 = false;
-            for (std::size_t fi = 0; fi < oursForOppF1Buf.size(); ++fi)
-            {
-                // Keep pre-F1 positions because ourF1 already priced E1 cover on fireSq; update HP only.
-                if (oursForOppF1Buf[fi].hp > 0.0 && ourF1.shooterPostHp[fi] <= 0.0)
-                    ourDiedInOurF1 = true;
-                oursForOppF1Buf[fi].hp = ourF1.shooterPostHp[fi];
-            }
-            if (ourDiedInOurF1)
-            {
-                occOurForOppF1Gen = forEnemy ? nextOccEnemyGen() : nextOccFriendlyGen();
-                for (const auto & u : oursForOppF1Buf)
-                {
-                    if (u.hp > 0.0 && u.pos.x >= 0 && u.pos.x < m_local.width && u.pos.y >= 0 && u.pos.y < m_local.height)
-                    {
-                        const std::size_t c = static_cast<std::size_t>(u.pos.y) * static_cast<std::size_t>(m_local.width) +
-                            static_cast<std::size_t>(u.pos.x);
-                        occOurGenGrid[c] = occOurForOppF1Gen;
-                        occOurKiGrid[c] = u.ki;
-                    }
-                }
-            }
-            if (oppDiedInOurF1)
-            {
-                occOppForOppF1Gen = forEnemy ? nextOccFriendlyGen() : nextOccEnemyGen();
-                for (const auto & o : oppsForOppF1Buf)
-                {
-                    if (o.hp > 0.0 && o.pos.x >= 0 && o.pos.x < m_local.width && o.pos.y >= 0 && o.pos.y < m_local.height)
-                    {
-                        const std::size_t c = static_cast<std::size_t>(o.pos.y) * static_cast<std::size_t>(m_local.width) +
-                            static_cast<std::size_t>(o.pos.x);
-                        occOppGenGrid[c] = occOppForOppF1Gen;
-                        occOppKiGrid[c] = o.ki;
-                    }
-                }
-            }
+            ForwardCombatHelper::buildCausalPostOurF1(
+                *this, forEnemy, ours, opps, ourF1, oursForOppF1Buf, oppsForOppF1Buf,
+                occOurForOppF1Gen, occOppForOppF1Gen, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, false);
             oppF1Shooters = &oppsForOppF1Buf;
             oppF1Defenders = &oursForOppF1Buf;
         }
         const ForwardCombatHelper::CoverBlockerOcc oppBlockerOcc{
             occOppForOppF1Gen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
-        const auto oppF1 = ForwardCombatHelper::solveSideF1(
+        auto oppF1 = ForwardCombatHelper::solveSideF1(
             *this, horizon, *oppF1Shooters, *oppF1Defenders, occOurForOppF1Gen, occOurGenGrid, occOurKiGrid,
             oppBlockerOcc, bestOppF1TurnOnOur, fwdScratch, &fwdScratch.oppF1Timings);
 
-        auto & oursPostF1 = fwdScratch.oursPostF1;
-        auto & oppsPostF1 = fwdScratch.oppsPostF1;
-        oursPostF1 = ours;
-        oppsPostF1 = *oppF1Shooters;
-        // Scope E0 flee strictly to Turn-1 F1 -> E1 so advancing into F1 reach never teleports Pass-2 positions or cover.
-        for (std::size_t oi = 0; oi < oppsPostF1.size() && oi < e0FledOrigPos.size(); ++oi)
+        // Pass-2 (ft >= 2) stays simultaneous without speculative multi-turn preemption cliffs; Turn-1 F1 already updates PostF1 HP.
+        MilliFunds dOurs2 = 0;
+        MilliFunds dOpps2 = 0;
+        MilliFunds netVal = ForwardCombatHelper::evalPostF1Pass2(
+            *this, forEnemy, causalF1, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
+            ourF1, oppF1, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
+            fwdScratch, true, dOurs2, dOpps2);
+
+        // Per-shooter F1 bait exclusion: reject Turn-1 F1 strikes that walk into a net-worse Pass-2 punishment.
+        if (causalF1)
         {
-            const TilePoint origPos = e0FledOrigPos[oi];
-            if (origPos == INVALID_TILE || oppF1.shooterUsed[oi] != 0)
-                continue;
-            bool blockedByOppF1 = false;
-            for (std::size_t oj = 0; oj < oppsPostF1.size(); ++oj)
+            ForwardCombatHelper::runOppF1BaitExclusion(
+                *this, forEnemy, true, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
+                ourF1, oppF1, dOurs2, dOpps2, netVal,
+                occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+            ForwardCombatHelper::runOurF1BaitExclusion(
+                *this, forEnemy, true, horizon, ours, opps, e0FledOrigPos,
+                ourF1, oppF1, dOurs2, dOpps2, netVal,
+                occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+        }
+        else
+        {
+            const bool oppHasPun = ForwardCombatHelper::hasPunishedF1Shooter(oppF1, fwdScratch.ourRightProfit);
+            const bool ourHasPun = ForwardCombatHelper::hasPunishedF1Shooter(ourF1, fwdScratch.oppRightProfit);
+            if (oppHasPun && !ourHasPun)
             {
-                if (oj == oi || oppF1.shooterUsed[oj] == 0 || oppF1.shooterPostHp[oj] <= 0.0)
-                    continue;
-                const TilePoint dest = oppF1.shooterNextPos[oj] != INVALID_TILE ? oppF1.shooterNextPos[oj] : oppsPostF1[oj].pos;
-                if (dest == origPos)
+                ForwardCombatHelper::runOppF1BaitExclusion(
+                    *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
+                    ourF1, oppF1, dOurs2, dOpps2, netVal,
+                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+            }
+            else if (ourHasPun && !oppHasPun)
+            {
+                ForwardCombatHelper::runOurF1BaitExclusion(
+                    *this, forEnemy, false, horizon, ours, opps, e0FledOrigPos,
+                    ourF1, oppF1, dOurs2, dOpps2, netVal,
+                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+            }
+            else if (oppHasPun && ourHasPun)
+            {
+                const ForwardCombatHelper::F1Pass2Snapshot initSnap =
+                    ForwardCombatHelper::captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+                const bool oppChanged = ForwardCombatHelper::runOppF1BaitExclusion(
+                    *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
+                    ourF1, oppF1, dOurs2, dOpps2, netVal,
+                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+                ForwardCombatHelper::F1Pass2Snapshot oppSnap;
+                if (oppChanged)
+                    oppSnap = ForwardCombatHelper::captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+                ForwardCombatHelper::restoreF1Pass2Snapshot(initSnap, ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+                const bool ourChanged = ForwardCombatHelper::runOurF1BaitExclusion(
+                    *this, forEnemy, false, horizon, ours, opps, e0FledOrigPos,
+                    ourF1, oppF1, dOurs2, dOpps2, netVal,
+                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+                if (oppChanged && ourChanged)
                 {
-                    blockedByOppF1 = true;
-                    break;
+                    oppF1 = oppSnap.oppF1;
+                    fwdScratch.bestOppF1TurnOnOur = oppSnap.bestOppF1TurnOnOur;
+                    netVal = ForwardCombatHelper::evalPostF1Pass2(
+                        *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
+                        ourF1, oppF1, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
+                        fwdScratch, false, dOurs2, dOpps2);
+                }
+                else if (oppChanged && !ourChanged)
+                {
+                    ForwardCombatHelper::restoreF1Pass2Snapshot(oppSnap, ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
                 }
             }
-            if (!blockedByOppF1)
-                oppsPostF1[oi].pos = origPos;
         }
-        const std::uint32_t occOurF1Gen = forEnemy ? nextOccEnemyGen() : nextOccFriendlyGen();
-        const std::uint32_t occOppF1Gen = forEnemy ? nextOccFriendlyGen() : nextOccEnemyGen();
-        ForwardCombatHelper::applyF1SideOutcomeToEntries(
-            *this, ourF1, oppF1, oursPostF1, occOurF1Gen, occOurGenGrid, occOurKiGrid, true);
-        // Under causalF1, oppF1 already ran on post-ourF1 HP so skip re-applying ourF1.hitsOnDefender.
-        ForwardCombatHelper::applyF1SideOutcomeToEntries(
-            *this, oppF1, ourF1, oppsPostF1, occOppF1Gen, occOppGenGrid, occOppKiGrid, !causalF1);
 
-        bool oursOccUnchangedSinceOppF1 = oursPostF1.size() == oppF1Defenders->size();
-        for (std::size_t i = 0; oursOccUnchangedSinceOppF1 && i < oppF1Defenders->size(); ++i)
-        {
-            if (oursPostF1[i].pos != (*oppF1Defenders)[i].pos ||
-                (oursPostF1[i].hp > 0.0) != ((*oppF1Defenders)[i].hp > 0.0))
-                oursOccUnchangedSinceOppF1 = false;
-        }
-        bool oppsOccUnchanged = oppsPostF1.size() == opps.size();
-        for (std::size_t i = 0; oppsOccUnchanged && i < opps.size(); ++i)
-        {
-            if (oppsPostF1[i].pos != opps[i].pos || (oppsPostF1[i].hp > 0.0) != (opps[i].hp > 0.0))
-                oppsOccUnchanged = false;
-        }
+        const auto & oursPostF1 = fwdScratch.oursPostF1;
+        const auto & oppsPostF1 = fwdScratch.oppsPostF1;
+        const auto & ourRightProfit = fwdScratch.ourRightProfit;
+        const auto & ourLeftProfit = fwdScratch.ourLeftProfit;
+        const auto & bestOurTurnOnOpp = fwdScratch.bestOurTurnOnOpp;
+        const auto & ourPrimaryTurn = fwdScratch.ourPrimaryTurn;
+        const auto & ourPrimaryTarget = fwdScratch.ourPrimaryTarget;
+        const auto & oppCausalTurn = fwdScratch.oppCausalTurn;
+        const auto & oppCausalPostHp = fwdScratch.oppCausalPostHp;
+        const auto & oppRightProfit = fwdScratch.oppRightProfit;
+        const auto & oppLeftProfit = fwdScratch.oppLeftProfit;
+        const auto & bestOppTurnOnOur = fwdScratch.bestOppTurnOnOur;
+        const auto & oppPrimaryTurn = fwdScratch.oppPrimaryTurn;
+        const auto & oppPrimaryTarget = fwdScratch.oppPrimaryTarget;
+        const auto & ourCausalTurn = fwdScratch.ourCausalTurn;
+        const auto & ourCausalPostHp = fwdScratch.ourCausalPostHp;
 
         if (activeF1Out != nullptr)
         {
@@ -8373,48 +8798,10 @@ namespace Coordinator
             }
         }
 
-        // Pass-2 (ft >= 2) stays simultaneous without speculative multi-turn preemption cliffs; Turn-1 F1 already updates PostF1 HP.
-        auto & ourRightProfit = fwdScratch.ourRightProfit;
-        auto & ourRightUsed = fwdScratch.ourRightUsed;
-        auto & ourLeftProfit = fwdScratch.ourLeftProfit;
-        auto & bestOurTurnOnOpp = fwdScratch.bestOurTurnOnOpp;
-        auto & ourPrimaryTurn = fwdScratch.ourPrimaryTurn;
-        auto & ourPrimaryTarget = fwdScratch.ourPrimaryTarget;
-        auto & t1HitOnOpp = fwdScratch.t1HitOnOpp;
-        auto & oppCausalTurn = fwdScratch.oppCausalTurn;
-        auto & oppCausalPostHp = fwdScratch.oppCausalPostHp;
-        const ForwardCombatHelper::CoverBlockerOcc ourF1BlockerOcc{occOurF1Gen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
-        const ForwardCombatHelper::CoverBlockerOcc oppF1BlockerOcc{occOppF1Gen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
-        const MilliFunds dOurs2 = ForwardCombatHelper::buildSideFlow(
-            *this, m_fast ? &m_fast->openingFlow : nullptr, horizon, 2, oursPostF1, oppsPostF1,
-            occOppF1Gen, occOppGenGrid, occOppKiGrid, ourF1BlockerOcc,
-            ourRightProfit, ourRightUsed, ourLeftProfit, bestOurTurnOnOpp, ourPrimaryTurn, ourPrimaryTarget,
-            t1HitOnOpp, oppCausalTurn, oppCausalPostHp,
-            fwdScratch, &fwdScratch.ourF1Timings, ours, opps, oppsOccUnchanged);
-
-        auto & oppRightProfit = fwdScratch.oppRightProfit;
-        auto & oppRightUsed = fwdScratch.oppRightUsed;
-        auto & oppLeftProfit = fwdScratch.oppLeftProfit;
-        auto & bestOppTurnOnOur = fwdScratch.bestOppTurnOnOur;
-        auto & oppPrimaryTurn = fwdScratch.oppPrimaryTurn;
-        auto & oppPrimaryTarget = fwdScratch.oppPrimaryTarget;
-        auto & t1HitOnOur = fwdScratch.t1HitOnOur;
-        auto & ourCausalTurn = fwdScratch.ourCausalTurn;
-        auto & ourCausalPostHp = fwdScratch.ourCausalPostHp;
-        const MilliFunds dOpps2 = ForwardCombatHelper::buildSideFlow(
-            *this, m_fast ? &m_fast->replyFlow : nullptr, horizon, 2, oppsPostF1, oursPostF1,
-            occOurF1Gen, occOurGenGrid, occOurKiGrid, oppF1BlockerOcc,
-            oppRightProfit, oppRightUsed, oppLeftProfit, bestOppTurnOnOur, oppPrimaryTurn, oppPrimaryTarget,
-            t1HitOnOur, ourCausalTurn, ourCausalPostHp,
-            fwdScratch, &fwdScratch.oppF1Timings, *oppF1Shooters, *oppF1Defenders, oursOccUnchangedSinceOppF1);
-
         const std::vector<std::int32_t> & finalOppCausalTurn = oppCausalTurn;
         const std::vector<double> & finalOppCausalPostHp = oppCausalPostHp;
         const std::vector<std::int32_t> & finalOurCausalTurn = ourCausalTurn;
         const std::vector<double> & finalOurCausalPostHp = ourCausalPostHp;
-
-        const MilliFunds dOurs = ourF1.totalProfit + dOurs2;
-        const MilliFunds dOpps = oppF1.totalProfit + dOpps2;
 
         if (!forEnemy && m_fast)
         {
@@ -8476,7 +8863,6 @@ namespace Coordinator
                     ov.enemyConcededMask[u] = 1;
             }
         }
-        const MilliFunds netVal = dOurs - dOpps;
         if (sweepCapture != nullptr)
         {
             sweepCapture->ourF1 = ourF1.totalProfit;
