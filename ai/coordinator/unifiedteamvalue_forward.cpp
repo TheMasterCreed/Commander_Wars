@@ -1720,6 +1720,7 @@ namespace Coordinator
         static bool selectIndirectRingForTurns(
             std::span<const UnifiedTeamEvaluator::CoverEvalScratch::IndirectRingEntry> entries,
             int maxMoveTurns,
+            bool applyDefOcc,
             std::vector<TilePoint> & out,
             std::vector<TilePoint> & occFallback)
         {
@@ -1729,7 +1730,7 @@ namespace Coordinator
             {
                 if (e.moveTurns > maxMoveTurns)
                     continue;
-                if (e.isDefOcc)
+                if (applyDefOcc && e.isDefOcc)
                 {
                     if (out.empty())
                         occFallback.push_back(e.sq);
@@ -3650,6 +3651,8 @@ namespace Coordinator
             MilliFunds totalMaxGross = 0,
             bool allowSelfTileCover = false)
         {
+            // At strikeTurn >= 2, Turn-0 defOccGen is gated off so cover defenders are not frozen on c.pos and still cover it.
+            const bool effectiveAllowSelfTile = allowSelfTileCover || strikeTurn >= 2;
             const auto & att = shooters[si];
             const MilliFunds maxPen = std::min(arcNet, unitLiveTotalCap(att, attPostHp));
             if (maxPen <= 0)
@@ -3686,7 +3689,7 @@ namespace Coordinator
                         remMaxGross = remMaxGross >= ecBound ? (remMaxGross - ecBound) : 0;
                     }
                     const auto & c = defenders[ec.idx];
-                    if (c.pos != fireSq || allowSelfTileCover)
+                    if (c.pos != fireSq || effectiveAllowSelfTile)
                     {
                         double cPostHp = c.hp;
                         bool cStationary = false;
@@ -3774,7 +3777,7 @@ namespace Coordinator
             {
                 const auto & ec = eligibleCovers[ei];
                 const auto & c = defenders[ec.idx];
-                if (c.pos == fireSq && !allowSelfTileCover)
+                if (c.pos == fireSq && !effectiveAllowSelfTile)
                     continue;
                 double cPostHp = c.hp;
                 bool cStationary = false;
@@ -3837,7 +3840,9 @@ namespace Coordinator
             const double qBase = self.maxWeaponBaseDamage(att.ki, tgt.ki, att.minR);
             if (qBase <= 0.0)
                 return 0;
-            const auto & escTiles = escCache.getOrCompute(self, tgtIdx, tgt, defOccGen, defOccGrid);
+            // Turn-0 defender occupancy only blocks immediate F1 (ft == 1), never multi-turn pullback (ft >= 2).
+            const std::uint32_t effDefOccGen = effFtInOut == 1 ? defOccGen : 0;
+            const auto & escTiles = escCache.getOrCompute(self, tgtIdx, tgt, effDefOccGen, defOccGrid);
             if (escTiles.empty())
                 return 0;
             const int tgtSteps = ceilHpSteps(tgt.hp);
@@ -3912,8 +3917,22 @@ namespace Coordinator
                         ? (static_cast<std::size_t>(fireSq.y) * static_cast<std::size_t>(mapWidth) +
                            static_cast<std::size_t>(fireSq.x))
                         : 0;
-                    if (defOccGen != 0 && fireSq != tgt.pos && mapWidth > 0 &&
-                        sqCell < defOccGrid.size() && defOccGrid[sqCell] == defOccGen)
+                    bool fireSqBlocked = (effDefOccGen != 0 && fireSq != tgt.pos && mapWidth > 0 &&
+                        sqCell < defOccGrid.size() && defOccGrid[sqCell] == effDefOccGen);
+                    // Immobile (move <= 0) cover defenders cannot vacate their tile on any turn.
+                    if (!fireSqBlocked && fireSq != tgt.pos)
+                    {
+                        for (const auto & ec : eligibleCovers)
+                        {
+                            const auto & c = defenders[ec.idx];
+                            if (c.move <= 0 && c.pos == fireSq)
+                            {
+                                fireSqBlocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (fireSqBlocked)
                     {
                         continue;
                     }
@@ -3942,7 +3961,7 @@ namespace Coordinator
                             for (const auto & ec : eligibleCovers)
                             {
                                 const auto & c = defenders[ec.idx];
-                                if (c.pos == fireSq)
+                                if (c.pos == fireSq && effFtInOut == 1)
                                     continue;
                                 if (ec.maxReach >= 0 && manhattanDistance(c.pos, fireSq) > ec.maxReach)
                                     continue;
@@ -4159,6 +4178,8 @@ namespace Coordinator
             {
                 return false;
             }
+            // Turn-0 defender occupancy only applies to F1 (ft == 1), never multi-turn evasion (ft >= 2).
+            const std::uint32_t effDefOccGen = ft == 1 ? defOccGen : 0;
             const bool canMemoEvade = oppOccGen == 0 && coverScratch != nullptr && coverScratch->sideGen != 0 &&
                 coverScratch->allowEvadeMemo &&
                 si < coverScratch->sideShooterCount && di < coverScratch->sideDefCount;
@@ -4170,10 +4191,10 @@ namespace Coordinator
                 if (evadeSlot < coverScratch->evadeGen.size())
                 {
                     if (coverScratch->evadeGen[evadeSlot] != coverScratch->sideGen ||
-                        coverScratch->evadeDefOccGen[evadeSlot] != defOccGen)
+                        coverScratch->evadeDefOccGen[evadeSlot] != effDefOccGen)
                     {
                         coverScratch->evadeGen[evadeSlot] = coverScratch->sideGen;
-                        coverScratch->evadeDefOccGen[evadeSlot] = defOccGen;
+                        coverScratch->evadeDefOccGen[evadeSlot] = effDefOccGen;
                         coverScratch->evadeFalseMax[evadeSlot] = 0;
                         coverScratch->evadeTrueMin[evadeSlot] = std::numeric_limits<int>::max();
                     }
@@ -4234,7 +4255,7 @@ namespace Coordinator
             for (const TilePoint pr : probes)
             {
                 if (isEvadeEscapeTile(self, s, d, si, dGrid, *dField, sField, st0, pHint, minDStateExclusive, maxDState,
-                                      oppOccGen, oppOccGrid, defOccGen, defOccGrid, coverScratch, pr.x, pr.y))
+                                      oppOccGen, oppOccGrid, effDefOccGen, defOccGrid, coverScratch, pr.x, pr.y))
                 {
                     if (canMemoEvade && evadeSlot < coverScratch->evadeTrueMin.size())
                         coverScratch->evadeTrueMin[evadeSlot] = std::min(coverScratch->evadeTrueMin[evadeSlot], dEscapeMoves);
@@ -4253,7 +4274,7 @@ namespace Coordinator
                 for (int qx = lx0; qx <= lx1; ++qx)
                 {
                     if (isEvadeEscapeTile(self, s, d, si, dGrid, *dField, sField, st0, pHint, minDStateExclusive, maxDState,
-                                          oppOccGen, oppOccGrid, defOccGen, defOccGrid, coverScratch, qx, qy))
+                                          oppOccGen, oppOccGrid, effDefOccGen, defOccGrid, coverScratch, qx, qy))
                     {
                         if (canMemoEvade && evadeSlot < coverScratch->evadeTrueMin.size())
                             coverScratch->evadeTrueMin[evadeSlot] = std::min(coverScratch->evadeTrueMin[evadeSlot], dEscapeMoves);
@@ -4580,8 +4601,9 @@ namespace Coordinator
                     ? std::max<int>(initMoveTurns, (maxFireTurn - 1) - effReadyTurn + 1)
                     : initMoveTurns;
                 std::array<DirectAdjEntry, ENTRY_DIRECTIONS.size()> adjEntries{};
+                const std::uint32_t directDefOccGen = effFt == 1 ? defOccGen : 0;
                 const std::size_t adjEntryCount = prescanDirectAdjSquares(
-                    self, s, d, si, maxDirectMoveTurns, defOccGen, defOccGrid, coverScratch, adjEntries);
+                    self, s, d, si, maxDirectMoveTurns, directDefOccGen, defOccGrid, coverScratch, adjEntries);
                 IndirectRingEval initEval{};
                 if (stationary)
                 {
@@ -4620,7 +4642,7 @@ namespace Coordinator
                         const MilliFunds remT = static_cast<MilliFunds>(maxFireTurn - candT);
                         if ((arcNet * remT) / maxFireTurn <= bestDiscNet)
                             break;
-                        if (canTargetEvadeFasterAttacker(self, s, d, si, di, candT, 0, defOccGrid, defOccGen, defOccGrid, &coverScratch))
+                        if (canTargetEvadeFasterAttacker(self, s, d, si, di, candT, 0, defOccGrid, 0, defOccGrid, &coverScratch))
                             break;
                         std::array<TilePoint, ENTRY_DIRECTIONS.size()> candSquares{};
                         const int candMoveTurns = std::max<int>(1, candT - effReadyTurn + 1);
@@ -4702,6 +4724,7 @@ namespace Coordinator
             std::size_t prevRingCount = 0;
             bool prevUsedOcc = false;
             bool initUsedOcc = false;
+            bool prevApplyDefOcc = (effFt == 1);
             IndirectRingEval initEval{};
             if (stationary)
             {
@@ -4720,9 +4743,10 @@ namespace Coordinator
                 // Pre-scan full delay horizon in one pass when O(1) turn field is available.
                 prescanLimit = (canDelayIndirect && hasTurnField) ? std::max(maxMoveTurns, maxDelayMoveTurns) : maxMoveTurns;
                 maxRingTurnsSeen = prescanIndirectRingSquares(
-                    self, s, d, prescanLimit, defOccGen, defOccGrid, ringEntries);
+                    self, s, d, prescanLimit, prevApplyDefOcc ? defOccGen : 0, defOccGrid, ringEntries);
                 ringPrescanned = true;
-                initUsedOcc = selectIndirectRingForTurns(ringEntries, maxMoveTurns, ringSquares, coverScratch.ringOccFallback);
+                initUsedOcc = selectIndirectRingForTurns(
+                    ringEntries, maxMoveTurns, prevApplyDefOcc, ringSquares, coverScratch.ringOccFallback);
                 lastSelectedTurns = maxMoveTurns;
                 if (ringSquares.empty())
                 {
@@ -4755,23 +4779,24 @@ namespace Coordinator
                     const MilliFunds remT = static_cast<MilliFunds>(maxFireTurn - candT);
                     if ((arcNet * remT) / maxFireTurn <= bestDiscNet)
                         break;
-                    if (canTargetEvadeFasterAttacker(self, s, d, si, di, candT, 0, defOccGrid, defOccGen, defOccGrid, &coverScratch))
+                    if (canTargetEvadeFasterAttacker(self, s, d, si, di, candT, 0, defOccGrid, 0, defOccGrid, &coverScratch))
                         break;
                     const int candMoveTurns = std::max<int>(1, candT - effReadyTurn + (s.canMoveAndFire ? 1 : 0));
                     if (!ringPrescanned || candMoveTurns > prescanLimit)
                     {
                         prescanLimit = std::max(candMoveTurns, maxDelayMoveTurns);
                         maxRingTurnsSeen = prescanIndirectRingSquares(
-                            self, s, d, prescanLimit, defOccGen, defOccGrid, ringEntries);
+                            self, s, d, prescanLimit, 0, defOccGrid, ringEntries);
                         ringPrescanned = true;
                     }
-                    else if (lastSelectedTurns >= maxRingTurnsSeen && candMoveTurns >= lastSelectedTurns)
+                    else if (lastSelectedTurns >= maxRingTurnsSeen && candMoveTurns >= lastSelectedTurns && !prevApplyDefOcc)
                     {
                         break;
                     }
                     const bool candUsedOcc = selectIndirectRingForTurns(
-                        ringEntries, candMoveTurns, ringSquares, coverScratch.ringOccFallback);
+                        ringEntries, candMoveTurns, false, ringSquares, coverScratch.ringOccFallback);
                     lastSelectedTurns = candMoveTurns;
+                    prevApplyDefOcc = false;
                     if (ringSquares.empty() || (candUsedOcc && !prevUsedOcc) ||
                         (ringSquares.size() == prevRingCount && candUsedOcc == prevUsedOcc))
                     {
@@ -5585,7 +5610,7 @@ namespace Coordinator
             if (ft < minAllowedTurn)
                 ft = minAllowedTurn;
             if (ft >= horizon ||
-                canTargetEvadeFasterAttacker(self, s, d, si, di, ft, 0, defOccGrid, defOccGen, defOccGrid, coverScratch))
+                canTargetEvadeFasterAttacker(self, s, d, si, di, ft, 0, defOccGrid, ft == 1 ? defOccGen : 0, defOccGrid, coverScratch))
             {
                 if (d.fleeingE0 && indirectCoversFromTileT1(self, s, d) &&
                     std::max<std::int32_t>(2, effReadyTurn + 1) < horizon)
@@ -5674,7 +5699,7 @@ namespace Coordinator
                 (d.ki < 0 || static_cast<std::size_t>(d.ki) >= self.m_knowledge.units().size() ||
                  self.m_knowledge.units()[static_cast<std::size_t>(d.ki)].capturePoints <= 0));
             out.dDef = mobilePass2Def
-                ? defEscCache->getOrComputeBestDefense(self, di, d, defOccGen, defOccGrid)
+                ? defEscCache->getOrComputeBestDefense(self, di, d, 0, defOccGrid)
                 : fastDefenseAt(self, d.ki, dEffTile);
             const int dRep = timing.usedFromTileT1 ? 0 : repairStepsAt(self, d.ki, d.pos);
             out.dDefHp = (dRep > 0 && dBaseHp < UNIFIED_HP_STEPS_DOUBLE)
