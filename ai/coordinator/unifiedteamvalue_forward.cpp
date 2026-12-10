@@ -189,6 +189,8 @@ namespace Coordinator
         std::vector<std::uint8_t> seeUsedDef;
         std::vector<MilliFunds> seeImmGain;
         std::vector<SeePlyCandidate> seePly2Cands;
+        std::vector<SeePlyCandidate> seePly3Cands;
+        std::vector<std::size_t> seePly3Exposed;
         std::vector<PendingSeeCover> pendingSeeCovers;
 
         void resetForSide(std::size_t shooterCount, std::size_t defCount, std::size_t cellCount, int horizon)
@@ -2988,8 +2990,23 @@ namespace Coordinator
 
         static bool seeCandidateBetter(const SeePlyCandidate & a, const SeePlyCandidate & b) noexcept
         {
-            if (a.margin != b.margin)
-                return a.margin > b.margin;
+            // Law AR: positive guaranteed profit (safe indirect or immGain > discRisk) ranks by margin; exposed non-positive ranks by immGain so cheap chippers never block heavy responders.
+            const bool aPos = a.margin > 0;
+            const bool bPos = b.margin > 0;
+            if (aPos != bPos)
+                return aPos;
+            if (aPos)
+            {
+                if (a.margin != b.margin)
+                    return a.margin > b.margin;
+                if (a.safe != b.safe)
+                    return a.safe;
+                if (a.immGain != b.immGain)
+                    return a.immGain > b.immGain;
+                if (a.risk != b.risk)
+                    return a.risk < b.risk;
+                return a.ki < b.ki;
+            }
             if (a.immGain != b.immGain)
                 return a.immGain > b.immGain;
             if (a.risk != b.risk)
@@ -3102,11 +3119,13 @@ namespace Coordinator
                 return false;
             if (u.f1ShotsUsed > 0 && u.f1ShotsUsed >= u.maxAmmo)
                 return false;
-            // Exact direct margin ceiling: margin <= ((vLoss - uCap0) * remH) / baseH when nextTurn < horizon.
-            if (!deferSafetyCheck && hasMarginFloor && u.maxR <= 1 && nextTurn < horizon &&
-                ((maxVLoss - uCap0) * remH) / baseH < marginFloor)
+            const MilliFunds nextRemH = nextTurn < horizon ? static_cast<MilliFunds>(horizon - nextTurn) : 0;
+            // Exact direct margin ceiling when marginFloor > 0: immGain - discRisk <= (vLoss*remH - uCap0*nextRemH + baseH - 1)/baseH.
+            if (!deferSafetyCheck && hasMarginFloor && marginFloor > 0 && u.maxR <= 1 && nextTurn < horizon)
             {
-                return false;
+                const MilliFunds num = maxVLoss * remH - uCap0 * nextRemH;
+                if (num <= 0 || (num + baseH - 1) / baseH < marginFloor)
+                    return false;
             }
             const int md = manhattanDistance(u.pos, prevSq);
             const bool uStationary = (md >= u.minR && md <= u.maxR) && (u.canMoveAndFire || !u.mustVacateProp);
@@ -3157,12 +3176,16 @@ namespace Coordinator
             const double vAfter = engineHpAfterReply(prevPostHp, hit);
             const MilliFunds vLoss = combatCapitalLoss(prevVictim.cost, prevPostHp, vAfter) +
                 lethalCargoLoss(prevVictim, vAfter);
-            if (!deferSafetyCheck && hasMarginFloor)
+            if (!deferSafetyCheck && hasMarginFloor && marginFloor > 0)
             {
                 if ((vLoss * remH) / baseH < marginFloor)
                     return false;
-                if (u.maxR <= 1 && nextTurn < horizon && ((vLoss - uCap0) * remH) / baseH < marginFloor)
-                    return false;
+                if (u.maxR <= 1 && nextTurn < horizon)
+                {
+                    const MilliFunds num = vLoss * remH - uCap0 * nextRemH;
+                    if (num <= 0 || (num + baseH - 1) / baseH < marginFloor)
+                        return false;
+                }
             }
             double uAfter = u.hp;
             MilliFunds uCtrLoss = 0;
@@ -3196,8 +3219,8 @@ namespace Coordinator
             const MilliFunds immGain = (rawImmNet * remH) / baseH;
             if (immGain <= 0)
                 return false;
-            // Margin cannot exceed immGain (risk >= 0), so skip indirect ring scan when immGain is strictly below best.
-            if (!deferSafetyCheck && hasMarginFloor && immGain < marginFloor)
+            // Margin cannot exceed immGain (risk >= 0), so skip indirect ring scan when immGain is strictly below positive best margin.
+            if (!deferSafetyCheck && hasMarginFloor && marginFloor > 0 && immGain < marginFloor)
                 return false;
             TilePoint nextSq = u.pos;
             bool isSafe = (uAfter <= 0.0 || nextTurn >= horizon);
@@ -3216,12 +3239,128 @@ namespace Coordinator
                         self, u, ui, u.pos, oppSide, oppUsed, !isShooterTurn, nextTurn, horizon, coverScratch);
                 }
             }
-            // Safe indirects firing outside every remaining opponent's reach risk 0 rather than their full unit cost.
-            const MilliFunds uRisk = (deferSafetyCheck || isSafe) ? 0 : unitLiveTotalCap(u, uAfter);
+            // Law AR: scale exposed responder risk by (horizon - nextTurn)/baseH to match immGain horizon scaling.
+            const MilliFunds uRisk = (deferSafetyCheck || isSafe)
+                ? 0
+                : ((unitLiveTotalCap(u, uAfter) * nextRemH) / baseH);
             out = SeePlyCandidate{
                 ui, u.ki, immGain - uRisk, immGain, uRisk, uAfter, nextSq, meleeSq,
                 isSafe, u.maxR > 1, uStationary, uMove, uMaxMoves, uEffGrid, uTurnField};
             return true;
+        }
+
+        static MilliFunds evaluateSeeLinearChainFromPly4(
+            const UnifiedTeamEvaluator & self,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const FwdUnitEntry> defenders,
+            std::size_t si,
+            std::size_t tgtIdx,
+            std::size_t ecIdx,
+            std::size_t candUi,
+            const SeePlyCandidate & p3,
+            const FwdUnitEntry & u3,
+            TilePoint p3Sq,
+            int strikeTurn,
+            int horizon,
+            MilliFunds baseH,
+            MilliFunds remNeeded,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
+        {
+            auto & usedShoot = coverScratch.seeUsedShoot;
+            auto & usedDef = coverScratch.seeUsedDef;
+            auto & immGainBuf = coverScratch.seeImmGain;
+            usedShoot.assign(shooters.size(), 0);
+            usedShoot[si] = 1;
+            usedShoot[candUi] = 1;
+            usedDef.assign(defenders.size(), 0);
+            if (tgtIdx < defenders.size())
+                usedDef[tgtIdx] = 1;
+            usedDef[ecIdx] = 1;
+            usedDef[p3.ui] = 1;
+            immGainBuf.clear();
+            immGainBuf.push_back(p3.immGain);
+            const FwdUnitEntry * prevVictim = &u3;
+            double prevPostHp = p3.uAfter;
+            TilePoint prevSq = p3Sq;
+            constexpr std::size_t SEE_PLY4_START = 4;
+            for (std::size_t ply = SEE_PLY4_START; ; ++ply)
+            {
+                const int tK = strikeTurn + static_cast<int>(ply / 2);
+                if (tK >= horizon)
+                    break;
+                const int nextTurn = strikeTurn + static_cast<int>((ply + 1) / 2);
+                const bool isShooterTurn = (ply % 2) == 0;
+                const std::span<const FwdUnitEntry> activeSide = isShooterTurn ? shooters : defenders;
+                const auto & activeOrder = isShooterTurn ? coverScratch.shootSeeOrder : coverScratch.defSeeOrder;
+                const auto & activeCaps = isShooterTurn ? coverScratch.shootLiveCap : coverScratch.defLiveCap;
+                auto & usedMask = isShooterTurn ? usedShoot : usedDef;
+                const std::span<const FwdUnitEntry> oppSide = isShooterTurn ? defenders : shooters;
+                const auto & oppUsed = isShooterTurn ? usedDef : usedShoot;
+                const MilliFunds remH = static_cast<MilliFunds>(horizon - tK);
+                const TerrainDefenseRule vDef = fastDefenseAt(self, prevVictim->ki, prevSq);
+                const int vHpSteps = ceilHpSteps(prevPostHp);
+                const MilliFunds prevVictimCap = unitLiveTotalCap(*prevVictim, prevPostHp);
+                bool foundBest = false;
+                SeePlyCandidate best{};
+                for (const std::size_t ui : activeOrder)
+                {
+                    if (usedMask[ui] != 0)
+                        continue;
+                    SeePlyCandidate nextCand{};
+                    if (evaluateSeeResponderCandidate(
+                            self, activeSide[ui], ui, *prevVictim, prevPostHp, prevVictimCap, activeCaps[ui],
+                            prevSq, vDef, vHpSteps, isShooterTurn, tK, nextTurn, horizon, remH, baseH,
+                            oppSide, oppUsed, false, foundBest && best.margin > 0, best.margin, coverScratch, nextCand))
+                    {
+                        if (!foundBest || seeCandidateBetter(nextCand, best))
+                        {
+                            foundBest = true;
+                            best = nextCand;
+                        }
+                    }
+                }
+                if (!foundBest)
+                    break;
+                usedMask[best.ui] = 1;
+                immGainBuf.push_back(best.immGain);
+                if (best.safe)
+                    break;
+                const auto & bestU = activeSide[best.ui];
+                const MilliFunds nextMaxGain = (nextTurn < horizon && best.uAfter > 0.0)
+                    ? ((unitLiveTotalCap(bestU, best.uAfter) * static_cast<MilliFunds>(horizon - nextTurn)) / baseH)
+                    : 0;
+                const MilliFunds bound0 = foldSeeWithTail(immGainBuf, 0);
+                const MilliFunds boundMax = nextMaxGain > 0 ? foldSeeWithTail(immGainBuf, nextMaxGain) : bound0;
+                const MilliFunds lo = std::min(bound0, boundMax);
+                const MilliFunds hi = std::max(bound0, boundMax);
+                if (lo == hi)
+                    return lo;
+                if (hi <= 0)
+                    return 0;
+                if (lo >= remNeeded)
+                    return lo;
+                TilePoint nextSq = best.nextSq;
+                if (best.isIndirect && best.move > 0 && best.maxMoves >= 1)
+                {
+                    const auto [anySafe, indSq] = selectIndirectExposedSquare(
+                        self, bestU, best.ui, prevSq, best.move, best.maxMoves, best.effGrid, best.turnField,
+                        oppSide, oppUsed, !isShooterTurn, nextTurn, horizon, coverScratch);
+                    if (anySafe)
+                        break;
+                    nextSq = indSq;
+                }
+                else if (!best.isIndirect && !best.stationary && best.move > 0 && best.maxMoves >= 1)
+                {
+                    nextSq = (best.meleeSq != INVALID_TILE)
+                        ? best.meleeSq
+                        : bestMeleeFiringSquareWithField(
+                              self, bestU, prevSq, best.move, best.maxMoves, best.effGrid, best.turnField).first;
+                }
+                prevVictim = &bestU;
+                prevPostHp = best.uAfter;
+                prevSq = nextSq;
+            }
+            return foldSeeWithTail(immGainBuf, 0);
         }
 
         static MilliFunds computeAlternatingSeeRetaliation(
@@ -3382,6 +3521,7 @@ namespace Coordinator
                             : bestMeleeFiringSquareWithField(
                                   self, candU, startSq, cand.move, cand.maxMoves, cand.effGrid, cand.turnField).first;
                     }
+                    // Law AS: polynomial Ply-3 multi-defender focus-fire wave mirroring Ply 1 (capped at u2CapH, non-locking).
                     usedShoot.assign(shooters.size(), 0);
                     usedShoot[si] = 1;
                     usedShoot[cand.ui] = 1;
@@ -3389,106 +3529,130 @@ namespace Coordinator
                     if (tgtIdx < defenders.size())
                         usedDef[tgtIdx] = 1;
                     usedDef[ec.idx] = 1;
-                    immGainBuf.clear();
-                    immGainBuf.push_back(cand.immGain);
-                    const FwdUnitEntry * prevVictim = &candU;
-                    double prevPostHp = cand.uAfter;
-                    TilePoint prevSq = candNextSq;
-                    bool usedFoldBound = false;
-                    constexpr std::size_t SEE_FIRST_REPLY_PLY = 3;
-                    for (std::size_t ply = SEE_FIRST_REPLY_PLY; ; ++ply)
+                    const int t3Next = t2 + 1;
+                    const TerrainDefenseRule u2Def = fastDefenseAt(self, candU.ki, candNextSq);
+                    const int u2HpSteps = ceilHpSteps(cand.uAfter);
+                    const MilliFunds u2PostCap = unitLiveTotalCap(candU, cand.uAfter);
+                    const MilliFunds u2CapH = maxPly3;
+                    const MilliFunds waveStopAt = std::min(u2CapH, cand.immGain - bestPly2Loss);
+                    auto & ply3Cands = coverScratch->seePly3Cands;
+                    auto & ply3Exposed = coverScratch->seePly3Exposed;
+                    ply3Cands.clear();
+                    ply3Exposed.clear();
+                    MilliFunds sumMaxP3 = 0;
+                    for (std::size_t ui = 0; ui < defenders.size(); ++ui)
                     {
-                        const int tK = strikeTurn + static_cast<int>(ply / 2);
-                        if (tK >= horizon)
-                            break;
-                        const int nextTurn = strikeTurn + static_cast<int>((ply + 1) / 2);
-                        const bool isShooterTurn = (ply % 2) == 0;
-                        const std::span<const FwdUnitEntry> activeSide = isShooterTurn ? shooters : defenders;
-                        const auto & activeOrder = isShooterTurn ? coverScratch->shootSeeOrder : coverScratch->defSeeOrder;
-                        const auto & activeCaps = isShooterTurn ? coverScratch->shootLiveCap : coverScratch->defLiveCap;
-                        auto & usedMask = isShooterTurn ? usedShoot : usedDef;
-                        const std::span<const FwdUnitEntry> oppSide = isShooterTurn ? defenders : shooters;
-                        const auto & oppUsed = isShooterTurn ? usedDef : usedShoot;
-                        const MilliFunds remH = static_cast<MilliFunds>(horizon - tK);
-                        const TerrainDefenseRule vDef = fastDefenseAt(self, prevVictim->ki, prevSq);
-                        const int vHpSteps = ceilHpSteps(prevPostHp);
-                        const MilliFunds prevVictimCap = unitLiveTotalCap(*prevVictim, prevPostHp);
-                        bool foundBest = false;
-                        SeePlyCandidate best{};
-                        for (const std::size_t ui : activeOrder)
+                        if (usedDef[ui] != 0)
+                            continue;
+                        SeePlyCandidate p3Cand{};
+                        if (evaluateSeeResponderCandidate(
+                                self, defenders[ui], ui, candU, cand.uAfter, u2PostCap, coverScratch->defLiveCap[ui],
+                                candNextSq, u2Def, u2HpSteps, false, t2, t3Next, horizon, remH2, baseH,
+                                shooters, usedShoot, true, false, 0, *coverScratch, p3Cand))
                         {
-                            if (usedMask[ui] != 0)
-                                continue;
-                            SeePlyCandidate nextCand{};
-                            if (evaluateSeeResponderCandidate(
-                                    self, activeSide[ui], ui, *prevVictim, prevPostHp, prevVictimCap, activeCaps[ui],
-                                    prevSq, vDef, vHpSteps, isShooterTurn, tK, nextTurn, horizon, remH, baseH,
-                                    oppSide, oppUsed, false, foundBest, best.margin, *coverScratch, nextCand))
+                            checkedAdd(sumMaxP3, p3Cand.immGain);
+                            ply3Cands.push_back(p3Cand);
+                        }
+                    }
+                    if (!ply3Cands.empty())
+                    {
+                        const MilliFunds minWaveTrial = cand.immGain > std::min(u2CapH, sumMaxP3)
+                            ? (cand.immGain - std::min(u2CapH, sumMaxP3)) : 0;
+                        if (minWaveTrial >= stopTarget)
+                        {
+                            trialLoss = minWaveTrial;
+                            isExact = false;
+                        }
+                        else
+                        {
+                            std::stable_sort(ply3Cands.begin(), ply3Cands.end(), seePly2OrderBetter);
+                            MilliFunds waveGain = 0;
+                            MilliFunds remMaxP3 = 0;
+                            // Pass 3A: accumulate safe Ply-3 defenders first (zero Ply-4 calls).
+                            for (std::size_t p3i = 0; p3i < ply3Cands.size(); ++p3i)
                             {
-                                if (!foundBest || seeCandidateBetter(nextCand, best))
+                                const auto & p3 = ply3Cands[p3i];
+                                bool p3Safe = p3.safe;
+                                if (!p3Safe && p3.isIndirect)
                                 {
-                                    foundBest = true;
-                                    best = nextCand;
+                                    const auto & u3 = defenders[p3.ui];
+                                    if (p3.move > 0 && p3.maxMoves >= 1)
+                                    {
+                                        p3Safe = selectIndirectExposedSquare(
+                                            self, u3, p3.ui, candNextSq, p3.move, p3.maxMoves, p3.effGrid, p3.turnField,
+                                            shooters, usedShoot, true, t3Next, horizon, *coverScratch, true).first;
+                                    }
+                                    else
+                                    {
+                                        p3Safe = isTileSafeFromOppSide(
+                                            self, u3, p3.ui, u3.pos, shooters, usedShoot, true, t3Next, horizon, *coverScratch);
+                                    }
+                                }
+                                if (p3Safe)
+                                {
+                                    checkedAdd(waveGain, p3.immGain);
+                                    if (waveGain >= waveStopAt)
+                                        break;
+                                }
+                                else
+                                {
+                                    ply3Exposed.push_back(p3i);
+                                    checkedAdd(remMaxP3, p3.immGain);
                                 }
                             }
+                            bool usedWaveBound = false;
+                            // Pass 3B: evaluate exposed Ply-3 defenders via independent linear Ply 4..L chains.
+                            if (waveGain < waveStopAt)
+                            {
+                                for (const std::size_t p3i : ply3Exposed)
+                                {
+                                    const MilliFunds maxReachWave = std::min(u2CapH, waveGain + remMaxP3);
+                                    const MilliFunds minTrialNow = cand.immGain > maxReachWave
+                                        ? (cand.immGain - maxReachWave) : 0;
+                                    if (minTrialNow >= stopTarget)
+                                    {
+                                        trialLoss = minTrialNow;
+                                        isExact = false;
+                                        usedWaveBound = true;
+                                        break;
+                                    }
+                                    const auto & p3 = ply3Cands[p3i];
+                                    const auto & u3 = defenders[p3.ui];
+                                    TilePoint p3Sq = p3.nextSq;
+                                    if (p3.isIndirect && p3.move > 0 && p3.maxMoves >= 1)
+                                    {
+                                        usedShoot.assign(shooters.size(), 0);
+                                        usedShoot[si] = 1;
+                                        usedShoot[cand.ui] = 1;
+                                        p3Sq = selectIndirectExposedSquare(
+                                            self, u3, p3.ui, candNextSq, p3.move, p3.maxMoves, p3.effGrid, p3.turnField,
+                                            shooters, usedShoot, true, t3Next, horizon, *coverScratch).second;
+                                    }
+                                    else if (!p3.isIndirect && !p3.stationary && p3.move > 0 && p3.maxMoves >= 1)
+                                    {
+                                        p3Sq = (p3.meleeSq != INVALID_TILE)
+                                            ? p3.meleeSq
+                                            : bestMeleeFiringSquareWithField(
+                                                  self, u3, candNextSq, p3.move, p3.maxMoves, p3.effGrid, p3.turnField).first;
+                                    }
+                                    const MilliFunds remNeeded = waveStopAt - waveGain;
+                                    const MilliFunds p3Net = evaluateSeeLinearChainFromPly4(
+                                        self, shooters, defenders, si, tgtIdx, ec.idx, cand.ui, p3, u3, p3Sq,
+                                        strikeTurn, horizon, baseH, remNeeded, *coverScratch);
+                                    remMaxP3 = remMaxP3 >= p3.immGain ? (remMaxP3 - p3.immGain) : 0;
+                                    if (p3Net > 0)
+                                        checkedAdd(waveGain, p3Net);
+                                    if (waveGain >= waveStopAt)
+                                        break;
+                                }
+                            }
+                            if (!usedWaveBound)
+                            {
+                                const MilliFunds cappedWave = std::min(u2CapH, waveGain);
+                                trialLoss = cand.immGain > cappedWave ? (cand.immGain - cappedWave) : 0;
+                            }
                         }
-                        if (!foundBest)
-                            break;
-                        usedMask[best.ui] = 1;
-                        immGainBuf.push_back(best.immGain);
-                        if (best.safe)
-                            break;
-                        const auto & bestU = activeSide[best.ui];
-                        // Exact backward-fold [lo, hi] alpha-beta check before indirect ring scan or deeper plies.
-                        const MilliFunds nextMaxGain = (nextTurn < horizon && best.uAfter > 0.0)
-                            ? ((unitLiveTotalCap(bestU, best.uAfter) * static_cast<MilliFunds>(horizon - nextTurn)) / baseH)
-                            : 0;
-                        const MilliFunds bound0 = foldSeeWithTail(immGainBuf, 0);
-                        const MilliFunds boundMax = nextMaxGain > 0 ? foldSeeWithTail(immGainBuf, nextMaxGain) : bound0;
-                        const MilliFunds lo = std::min(bound0, boundMax);
-                        const MilliFunds hi = std::max(bound0, boundMax);
-                        if (lo == hi)
-                        {
-                            trialLoss = lo;
-                            usedFoldBound = true;
-                            break;
-                        }
-                        if (hi <= bestPly2Loss)
-                        {
-                            trialLoss = hi;
-                            usedFoldBound = true;
-                            break;
-                        }
-                        if (lo >= stopTarget)
-                        {
-                            trialLoss = lo;
-                            usedFoldBound = true;
-                            isExact = false;
-                            break;
-                        }
-                        TilePoint nextSq = best.nextSq;
-                        if (best.isIndirect && best.move > 0 && best.maxMoves >= 1)
-                        {
-                            const auto [anySafe, indSq] = selectIndirectExposedSquare(
-                                self, bestU, best.ui, prevSq, best.move, best.maxMoves, best.effGrid, best.turnField,
-                                oppSide, oppUsed, !isShooterTurn, nextTurn, horizon, *coverScratch);
-                            if (anySafe)
-                                break;
-                            nextSq = indSq;
-                        }
-                        else if (!best.isIndirect && !best.stationary && best.move > 0 && best.maxMoves >= 1)
-                        {
-                            nextSq = (best.meleeSq != INVALID_TILE)
-                                ? best.meleeSq
-                                : bestMeleeFiringSquareWithField(
-                                      self, bestU, prevSq, best.move, best.maxMoves, best.effGrid, best.turnField).first;
-                        }
-                        prevVictim = &bestU;
-                        prevPostHp = best.uAfter;
-                        prevSq = nextSq;
                     }
-                    if (!usedFoldBound)
-                        trialLoss = foldSeeWithTail(immGainBuf, 0);
                 }
                 if (trialLoss > bestPly2Loss)
                     bestPly2Loss = trialLoss;
