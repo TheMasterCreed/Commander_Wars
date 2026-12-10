@@ -3956,6 +3956,57 @@ namespace Coordinator
             return out;
         }
 
+        QByteArray formatSweepE0ShotsJson(const std::vector<TileSweepE0Shot> & shots)
+        {
+            QByteArray out = "[";
+            for (std::size_t i = 0; i < shots.size(); ++i)
+            {
+                if (i > 0)
+                    out += ",";
+                out += "{\"s\":" + QByteArray::number(shots[i].shooterKi) +
+                    ",\"t\":" + QByteArray::number(shots[i].targetKi) +
+                    ",\"xy\":[" + QByteArray::number(shots[i].firingTile.x) + "," +
+                    QByteArray::number(shots[i].firingTile.y) + "]" +
+                    ",\"hb\":" + QByteArray::number(shots[i].hpBefore) +
+                    ",\"ha\":" + QByteArray::number(shots[i].hpAfter) +
+                    ",\"tc\":" + QByteArray::number(static_cast<qint64>(shots[i].targetCapital)) +
+                    ",\"cc\":" + QByteArray::number(static_cast<qint64>(shots[i].counterCapital)) +
+                    ",\"d\":" + QByteArray(shots[i].deterred ? "1" : "0") + "}";
+            }
+            out += "]";
+            return out;
+        }
+
+        QByteArray formatSweepVacStrikesJson(const std::vector<TileSweepVacStrike> & strikes)
+        {
+            QByteArray out = "[";
+            for (std::size_t i = 0; i < strikes.size(); ++i)
+            {
+                if (i > 0)
+                    out += ",";
+                out += "{\"a\":" + QByteArray::number(strikes[i].attackerKi) +
+                    ",\"xy\":[" + QByteArray::number(strikes[i].firingTile.x) + "," +
+                    QByteArray::number(strikes[i].firingTile.y) + "]" +
+                    ",\"g\":" + QByteArray::number(static_cast<qint64>(strikes[i].netGain)) +
+                    ",\"d\":" + QByteArray(strikes[i].deterred ? "1" : "0") + "}";
+            }
+            out += "]";
+            return out;
+        }
+
+        QByteArray formatSweepIntListJson(const std::vector<int> & vals)
+        {
+            QByteArray out = "[";
+            for (std::size_t i = 0; i < vals.size(); ++i)
+            {
+                if (i > 0)
+                    out += ",";
+                out += QByteArray::number(vals[i]);
+            }
+            out += "]";
+            return out;
+        }
+
         // Single-threaded post-search diagnostic sweep gated on COW_TILE_SWEEP_DUMP.
         void runTileSweepDumpIfEnabled(
             const MasterAssignmentProblem & problem,
@@ -4026,6 +4077,9 @@ namespace Coordinator
                         ",\"to\":[" + QByteArray::number(cand.destination.x) + "," + QByteArray::number(cand.destination.y) + "]" +
                         ",\"kind\":" + QByteArray::number(static_cast<int>(cand.actionKind)) +
                         ",\"tgt\":[" + QByteArray::number(cand.target.x) + "," + QByteArray::number(cand.target.y) + "]" +
+                        ",\"tc\":" + QByteArray::number(static_cast<int>(std::get<0>(sc.worstHqRank))) +
+                        ",\"pace\":" + QByteArray::number(std::get<1>(sc.worstHqRank)) +
+                        ",\"abCap\":" + QByteArray::number(sc.abandonedCapturePoints) +
                         ",\"worst\":" + QByteArray::number(static_cast<qint64>(sc.worstEconomicValue)) +
                         ",\"mat\":" + QByteArray::number(static_cast<qint64>(sc.ledger.realizedMaterial)) +
                         ",\"ourF1\":" + QByteArray::number(static_cast<qint64>(capture.ourF1)) +
@@ -4042,7 +4096,11 @@ namespace Coordinator
                         ",\"pol\":" + QByteArray::number(static_cast<int>(sc.bindingPolicy)) +
                         ",\"bTgt\":" + QByteArray::number(sc.bindingTargetUnit) +
                         ",\"ourArcs\":" + formatSweepArcsJson(capture.ourArcs) +
-                        ",\"oppArcs\":" + formatSweepArcsJson(capture.oppArcs) + "}\n";
+                        ",\"oppArcs\":" + formatSweepArcsJson(capture.oppArcs) +
+                        ",\"e0Shots\":" + formatSweepE0ShotsJson(capture.e0Shots) +
+                        ",\"vacStrikes\":" + formatSweepVacStrikesJson(capture.vacStrikes) +
+                        ",\"f1Det\":" + formatSweepIntListJson(capture.f1DeterredShooters) +
+                        ",\"det\":" + formatSweepIntListJson(capture.deterredShooters) + "}\n";
                     sf.write(line);
                 }
                 trial[ai] = chosenCand;
@@ -4077,11 +4135,56 @@ namespace Coordinator
             return out;
         }
 
+        QJsonArray formatAuditE0ShotsArray(const std::vector<TileSweepE0Shot> & shots)
+        {
+            QJsonArray out;
+            for (const auto & s : shots)
+            {
+                out.append(QJsonObject{
+                    {"shooter", s.shooterKi},
+                    {"target", s.targetKi},
+                    {"tile", formatAuditTile(s.firingTile)},
+                    {"hpBefore", s.hpBefore},
+                    {"hpAfter", s.hpAfter},
+                    {"tCap", static_cast<qint64>(s.targetCapital)},
+                    {"cCap", static_cast<qint64>(s.counterCapital)},
+                    {"det", s.deterred},
+                });
+            }
+            return out;
+        }
+
+        QJsonArray formatAuditVacStrikesArray(const std::vector<TileSweepVacStrike> & strikes)
+        {
+            QJsonArray out;
+            for (const auto & v : strikes)
+            {
+                out.append(QJsonObject{
+                    {"attacker", v.attackerKi},
+                    {"tile", formatAuditTile(v.firingTile)},
+                    {"gain", static_cast<qint64>(v.netGain)},
+                    {"det", v.deterred},
+                });
+            }
+            return out;
+        }
+
+        QJsonArray formatAuditIntArray(const std::vector<int> & vals)
+        {
+            QJsonArray out;
+            for (const int v : vals)
+                out.append(v);
+            return out;
+        }
+
         QJsonObject formatAuditScoreJson(const UnifiedTeamScore & sc, const TileSweepForwardCapture & cap)
         {
             const MilliFunds stockOnly = sc.ledger.postReplyPropertyAndStrategicPhi + sc.ownCaptureRisk;
             return QJsonObject{
                 {"valid", sc.valid},
+                {"tc", static_cast<int>(std::get<0>(sc.worstHqRank))},
+                {"pace", std::get<1>(sc.worstHqRank)},
+                {"abCap", sc.abandonedCapturePoints},
                 {"w", static_cast<qint64>(sc.worstEconomicValue)},
                 {"mat", static_cast<qint64>(sc.ledger.realizedMaterial)},
                 {"f1Our", static_cast<qint64>(cap.ourF1)},
@@ -4101,6 +4204,10 @@ namespace Coordinator
                 {"bTgt", sc.bindingTargetUnit},
                 {"ourArcs", formatAuditArcsArray(cap.ourArcs)},
                 {"oppArcs", formatAuditArcsArray(cap.oppArcs)},
+                {"e0Shots", formatAuditE0ShotsArray(cap.e0Shots)},
+                {"vacStrikes", formatAuditVacStrikesArray(cap.vacStrikes)},
+                {"f1Det", formatAuditIntArray(cap.f1DeterredShooters)},
+                {"det", formatAuditIntArray(cap.deterredShooters)},
             };
         }
 

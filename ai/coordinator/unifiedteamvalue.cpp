@@ -1995,6 +1995,62 @@ namespace Coordinator
             return self.computeVacateRetaliationLoss(eval, deterredShooters, false);
         }
 
+        static void populateCaptureReplyDetails(
+            TileSweepForwardCapture & cap,
+            const ReplyPassEvaluation & eval,
+            const VacateRetaliationResult & vacRes,
+            const F1RetaliationResult & f1Res,
+            std::span<const int> detSet)
+        {
+            cap.e0Shots.clear();
+            cap.e0Shots.reserve(eval.shots.size());
+            for (const auto & sh : eval.shots)
+            {
+                const bool det = std::ranges::find(detSet, sh.shooterIndex) != detSet.end();
+                cap.e0Shots.push_back({
+                    sh.shooterIndex,
+                    sh.targetKnowledge,
+                    sh.firingTile,
+                    sh.hpStepsBefore,
+                    sh.hpStepsAfter,
+                    sh.targetCapital,
+                    sh.counterCapital,
+                    det,
+                });
+            }
+            cap.vacStrikes.clear();
+            cap.vacStrikes.reserve(vacRes.strikes.size());
+            for (const auto & vs : vacRes.strikes)
+            {
+                const bool det = std::ranges::find(detSet, vs.attackerKi) != detSet.end();
+                cap.vacStrikes.push_back({vs.attackerKi, vs.firingTile, vs.netGain, det});
+            }
+            cap.f1DeterredShooters.assign(f1Res.deterredShooters.begin(), f1Res.deterredShooters.end());
+            cap.deterredShooters.assign(detSet.begin(), detSet.end());
+        }
+
+        struct ScopedTileSweepCaptureRedirect
+        {
+            TileSweepForwardCapture * prev{nullptr};
+            bool active{false};
+
+            ScopedTileSweepCaptureRedirect(TileSweepForwardCapture * outer, TileSweepForwardCapture * inner) noexcept
+                : prev(outer), active(outer != nullptr)
+            {
+                if (active)
+                    setTileSweepForwardCapture(inner);
+            }
+
+            ~ScopedTileSweepCaptureRedirect()
+            {
+                if (active)
+                    setTileSweepForwardCapture(prev);
+            }
+
+            ScopedTileSweepCaptureRedirect(const ScopedTileSweepCaptureRedirect &) = delete;
+            ScopedTileSweepCaptureRedirect & operator=(const ScopedTileSweepCaptureRedirect &) = delete;
+        };
+
         static bool applyDeterredBranch(
             UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
@@ -2006,10 +2062,14 @@ namespace Coordinator
             UnifiedTeamScore & polScore,
             std::vector<std::uint8_t> & bestEconConcededMask,
             std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries,
-            bool * improvedOut = nullptr)
+            bool * improvedOut = nullptr,
+            TileSweepForwardCapture * branchCap = nullptr,
+            TileSweepForwardCapture * polBestCap = nullptr)
         {
             if (improvedOut != nullptr)
                 *improvedOut = false;
+            if (branchCap != nullptr)
+                *branchCap = TileSweepForwardCapture{};
             const VacateRetaliationResult detVac = evaluateVacate(self, eval, detSet);
             const F1RetaliationResult detF1 =
                 self.computeF1RetaliationValue(eval, detVac.kills, detVac.strikes, false, detSet);
@@ -2023,6 +2083,11 @@ namespace Coordinator
                 if (improvedOut != nullptr && detScore.valid)
                     *improvedOut = true;
                 polScore = detScore;
+                if (branchCap != nullptr && polBestCap != nullptr && detScore.valid)
+                {
+                    populateCaptureReplyDetails(*branchCap, eval, detVac, detF1, detSet);
+                    *polBestCap = *branchCap;
+                }
                 if (trackEconSnap)
                 {
                     if (self.m_fast && self.m_fast->overmatch.friendlyConcededMask.size() == self.m_unitCount)
@@ -2143,7 +2208,9 @@ namespace Coordinator
             std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries,
             std::vector<int> & bestDeter,
             std::vector<std::vector<int>> & seenSubsets,
-            bool & improvedFlag)
+            bool & improvedFlag,
+            TileSweepForwardCapture * branchCap = nullptr,
+            TileSweepForwardCapture * polBestCap = nullptr)
         {
             if (std::ranges::find(seenSubsets, candidate) != seenSubsets.end())
                 return true;
@@ -2152,7 +2219,8 @@ namespace Coordinator
             bool stepImproved = false;
             if (!applyDeterredBranch(
                     self, eval, candidate, abandonedCapPts, pruneFloor, workBefore,
-                    trackEconSnap, polScore, bestEconConcededMask, bestEconTrWinEntries, &stepImproved))
+                    trackEconSnap, polScore, bestEconConcededMask, bestEconTrWinEntries, &stepImproved,
+                    branchCap, polBestCap))
                 return false;
             if (stepImproved)
             {
@@ -4466,6 +4534,13 @@ namespace Coordinator
         bool hasEconomic = false;
         UnifiedTeamScore bestPolicyWorst;
         bestPolicyWorst.valid = false;
+        TileSweepForwardCapture * const outerSweepCap = activeTileSweepForwardCapture();
+        TileSweepForwardCapture branchSweepCap;
+        TileSweepForwardCapture polBestSweepCap;
+        TileSweepForwardCapture worstSweepCap;
+        EvalCoreHelper::ScopedTileSweepCaptureRedirect sweepCapGuard(outerSweepCap, &branchSweepCap);
+        TileSweepForwardCapture * const branchCapPtr = outerSweepCap != nullptr ? &branchSweepCap : nullptr;
+        TileSweepForwardCapture * const polBestCapPtr = outerSweepCap != nullptr ? &polBestSweepCap : nullptr;
 
         for (std::size_t pi = 0; pi < policies.size(); ++pi)
         {
@@ -4530,12 +4605,19 @@ namespace Coordinator
             profile.finish();
 
             // Evaluate Execute outcome under unified single-owner ledger.
+            if (branchCapPtr != nullptr)
+                branchSweepCap = TileSweepForwardCapture{};
             EvalCoreHelper::EconGateTrace gateTrace;
             UnifiedTeamScore polScore = EvalCoreHelper::evaluateOutcome(
                 *this, eval, vacRes.kills, vacRes, f1Res, {}, abandonedCapPts, 0, pruneFloor,
                 workBefore, policyTraceOut != nullptr ? &gateTrace : nullptr);
             if (!polScore.valid || m_workerNeedsMainThread)
                 return worstScore;
+            if (branchCapPtr != nullptr)
+            {
+                EvalCoreHelper::populateCaptureReplyDetails(branchSweepCap, eval, vacRes, f1Res, {});
+                polBestSweepCap = branchSweepCap;
+            }
             // Deterred counterfactuals only take min(polScore, detScore), so an Execute loss to pruneFloor is already proved.
             const auto losesToFloorBeforeDeter = [&](const UnifiedTeamScore & score) noexcept {
                 if (pruneFloor == nullptr || !pruneFloor->valid)
@@ -4625,7 +4707,7 @@ namespace Coordinator
                     if (!EvalCoreHelper::tryDeterrenceSubset(
                             *this, eval, execPunished, abandonedCapPts, pruneFloor, workBefore,
                             pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
-                            bestDeter, seenSubsets, seedImproved))
+                            bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
                 }
                 if (polScore.valid && !losesToFloorBeforeDeter(polScore) && !allE0Shooters.empty())
@@ -4633,7 +4715,7 @@ namespace Coordinator
                     if (!EvalCoreHelper::tryDeterrenceSubset(
                             *this, eval, allE0Shooters, abandonedCapPts, pruneFloor, workBefore,
                             pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
-                            bestDeter, seenSubsets, seedImproved))
+                            bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
                 }
                 if (polScore.valid && !losesToFloorBeforeDeter(polScore) && !f1Res.deterredCapShooters.empty())
@@ -4644,7 +4726,7 @@ namespace Coordinator
                     if (!EvalCoreHelper::tryDeterrenceSubset(
                             *this, eval, detCaps, abandonedCapPts, pruneFloor, workBefore,
                             pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
-                            bestDeter, seenSubsets, seedImproved))
+                            bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
                 }
                 // Two-level deterrence closure: toggle connected components and individual shooters so multi-theater attacks separate cleanly.
@@ -4665,7 +4747,7 @@ namespace Coordinator
                                 if (!EvalCoreHelper::tryDeterrenceSubset(
                                         *this, eval, trial, abandonedCapPts, pruneFloor, workBefore,
                                         pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
-                                        bestDeter, seenSubsets, improvedPass))
+                                        bestDeter, seenSubsets, improvedPass, branchCapPtr, polBestCapPtr))
                                     return worstScore;
                             }
                         }
@@ -4678,7 +4760,7 @@ namespace Coordinator
                             if (!EvalCoreHelper::tryDeterrenceSubset(
                                     *this, eval, trial, abandonedCapPts, pruneFloor, workBefore,
                                     pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
-                                    bestDeter, seenSubsets, improvedPass))
+                                    bestDeter, seenSubsets, improvedPass, branchCapPtr, polBestCapPtr))
                                 return worstScore;
                         }
                         if (!improvedPass || !polScore.valid || losesToFloorBeforeDeter(polScore))
@@ -4696,12 +4778,16 @@ namespace Coordinator
                 hasEconGeoSnapshot = true;
                 hasEconomic = true;
                 bestPolicyWorst = polScore;
+                if (outerSweepCap != nullptr)
+                    worstSweepCap = polBestSweepCap;
                 m_lastEconConcededMask = std::move(bestEconConcededMask);
                 m_lastEconTrWinEntries = std::move(bestEconTrWinEntries);
             }
             else if (!bestPolicyWorst.valid || bestPolicyWorst.strictlyBetterThan(polScore))
             {
                 bestPolicyWorst = polScore;
+                if (outerSweepCap != nullptr)
+                    worstSweepCap = polBestSweepCap;
             }
 
             if (policyTraceOut != nullptr)
@@ -4768,6 +4854,8 @@ namespace Coordinator
                 choices, &seenOutcomes.front(), hasComputedScreen, cachedScreen, tieBreakOut);
             bestPolicyWorst.indirectScreenProgress = scr.value_or(UnifiedTeamScore::UnknownIndirectScreen);
         }
+        if (outerSweepCap != nullptr)
+            *outerSweepCap = std::move(worstSweepCap);
         return bestPolicyWorst;
     }
 

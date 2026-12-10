@@ -61,6 +61,26 @@ namespace Coordinator
         MilliFunds value{0};
     };
 
+    struct TileSweepE0Shot
+    {
+        int shooterKi{NO_UNIT};
+        int targetKi{NO_UNIT};
+        TilePoint firingTile{INVALID_TILE};
+        int hpBefore{0};
+        int hpAfter{0};
+        MilliFunds targetCapital{0};
+        MilliFunds counterCapital{0};
+        bool deterred{false};
+    };
+
+    struct TileSweepVacStrike
+    {
+        int attackerKi{NO_UNIT};
+        TilePoint firingTile{INVALID_TILE};
+        MilliFunds netGain{0};
+        bool deterred{false};
+    };
+
     struct TileSweepForwardCapture
     {
         MilliFunds ourF1{0};
@@ -70,9 +90,14 @@ namespace Coordinator
         MilliFunds net{0};
         std::vector<TileSweepForwardArc> ourArcs;
         std::vector<TileSweepForwardArc> oppArcs;
+        std::vector<TileSweepE0Shot> e0Shots;
+        std::vector<TileSweepVacStrike> vacStrikes;
+        std::vector<int> f1DeterredShooters;
+        std::vector<int> deterredShooters;
     };
 
     void setTileSweepForwardCapture(TileSweepForwardCapture * capture) noexcept;
+    TileSweepForwardCapture * activeTileSweepForwardCapture() noexcept;
 
     struct UnifiedTeamScore
     {

@@ -26,6 +26,11 @@ namespace Coordinator
         s_tileSweepCapture.store(capture, std::memory_order_release);
     }
 
+    TileSweepForwardCapture * activeTileSweepForwardCapture() noexcept
+    {
+        return s_tileSweepCapture.load(std::memory_order_acquire);
+    }
+
     struct UnifiedTeamEvaluator::CoverEvalScratch
     {
         struct EligibleCoverDefender
