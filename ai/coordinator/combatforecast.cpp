@@ -149,6 +149,7 @@ namespace Coordinator
             std::vector<OpeningLaneAction> *servicedShots;
             std::vector<int> *counterWeapons;
             std::optional<std::span<const OpeningLaneShot>> fixedShots;
+            const ReplyWaveExclusions & exclusions;
 
             static constexpr double NATIVE_HIT_SANITY_LIMIT = 10000.0;
             static constexpr double HP_TEN_SCALE = 10.0;
@@ -403,6 +404,8 @@ namespace Coordinator
             bool edgeAllowed(std::size_t edge, std::size_t s, std::size_t t)
             {
                 auto & pair = activePairs[edge];
+                if (run.pool[s] == exclusions.reassignedShooter && targetUnits[t] == exclusions.reopenedTarget)
+                    return false;
                 if (fixedShots && (firedFrom.size() >= fixedShots->size() ||
                     (*fixedShots)[firedFrom.size()].shooter != run.pool[s] ||
                     (*fixedShots)[firedFrom.size()].target != targetUnits[t]))
@@ -1338,7 +1341,8 @@ namespace Coordinator
                                                        std::vector<OpeningRecruitWindow> *openingWindows,
                                                        std::vector<OpeningLaneAction> *servicedShots,
                                                        std::vector<int> *counterWeapons,
-                                                       std::optional<std::span<const OpeningLaneShot>> fixedShots)
+                                                       std::optional<std::span<const OpeningLaneShot>> fixedShots,
+                                                       const ReplyWaveExclusions & exclusions)
     {
         CombatMovementCache::ReplyScratch localScratch;
         CombatMovementCache::ReplyScratch &scratch =
@@ -1481,7 +1485,7 @@ namespace Coordinator
         for (std::size_t s = 0; s < shooterCount; ++s)
         {
             const int id = run.pool[s];
-            if (run.poolHp[s] <= 0 ||
+            if (run.poolHp[s] <= 0 || std::ranges::find(exclusions.withdrawn, id) != exclusions.withdrawn.end() ||
                 (terrain.policy == TacticalReply::InfantryCapture && terrain.units[id].capper) ||
                 (terrain.policy == TacticalReply::PreserveCapture && terrain.units[id].carrying) ||
                 (terrain.policy == TacticalReply::WaitOnProperty && terrain.units[id].engineUnitId == terrain.replyTarget) ||
@@ -1540,7 +1544,7 @@ namespace Coordinator
             activePairs, counterLoad, spent, reserved, realHp, firedFrom, enemyReplyHp,
             trap, contain, prefix, orderedState, prepared, incompleteOpening,
             realAfter, lethalThreats, captureChips, recruitFight,
-            alternativeFiringSquares, openingWindows, servicedShots, counterWeapons, fixedShots};
+            alternativeFiringSquares, openingWindows, servicedShots, counterWeapons, fixedShots, exclusions};
         planner.tryNewborn(false);
         run.reply = oneActionReplySparse(
             targets, run.pool, shooterOffsets, edgeTargets,

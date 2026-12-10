@@ -540,7 +540,8 @@ namespace Coordinator
                                             const MasterAssignmentProblem & problem,
                                             const ReplyBoard & board,
                                             bool includeReplay,
-                                            std::optional<std::span<const OpeningLaneShot>> fixedShots)
+                                            std::optional<std::span<const OpeningLaneShot>> fixedShots,
+                                            const ReplyWaveExclusions & exclusions)
     {
         using namespace ReplyPassEvaluationDetail;
         ReplyPassEvaluation result;
@@ -567,7 +568,7 @@ namespace Coordinator
         std::optional<PlanReplyRun> projected = board.combat
             ? combatPlanReply(resolved, actions, *board.combat, result.combatLocations, result.enemyReplyHp,
                               &result.encirclement, &result.realAfterReply, nullptr, nullptr,
-                              &result.openingRecruitFight, &result.openingRecruitFiringSquares, &result.openingRecruitWindows, &result.servicedStockShots, &counterWeapons, fixedShots)
+                              &result.openingRecruitFight, &result.openingRecruitFiringSquares, &result.openingRecruitWindows, &result.servicedStockShots, &counterWeapons, fixedShots, exclusions)
             : std::optional<PlanReplyRun>(runResolvedPlanReply(resolved));
         if (!projected) return refuse(result, ReplyPassNoValue::MovementLimit);
         const PlanReplyRun & run = *projected;

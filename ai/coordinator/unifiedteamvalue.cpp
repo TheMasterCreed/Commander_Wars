@@ -2051,6 +2051,45 @@ namespace Coordinator
             ScopedTileSweepCaptureRedirect & operator=(const ScopedTileSweepCaptureRedirect &) = delete;
         };
 
+        static bool scoreReplyBranch(
+            UnifiedTeamEvaluator & self, const ReplyPassEvaluation & branch, std::span<const int> detSet, bool replayed,
+            std::int32_t abandonedCapPts, const UnifiedTeamScore * pruneFloor, std::int64_t workBefore,
+            bool trackEconSnap, UnifiedTeamScore & polScore, std::vector<std::uint8_t> & bestEconConcededMask,
+            std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries,
+            bool * improvedOut, TileSweepForwardCapture * branchCap, TileSweepForwardCapture * polBestCap)
+        {
+            if (branchCap != nullptr)
+                *branchCap = TileSweepForwardCapture{};
+            const VacateRetaliationResult detVac = evaluateVacate(self, branch, detSet);
+            // A replayed board already includes the consequences of withdrawing its shots.
+            const std::span<const int> outcomeDet = replayed ? std::span<const int>{} : detSet;
+            const F1RetaliationResult detF1 =
+                self.computeF1RetaliationValue(branch, detVac.kills, detVac.strikes, false, outcomeDet);
+            const UnifiedTeamScore detScore = evaluateOutcome(
+                self, branch, detVac.kills, detVac, detF1, outcomeDet, abandonedCapPts, 0, pruneFloor,
+                workBefore, nullptr);
+            if (self.m_workerNeedsMainThread)
+                return false;
+            if (!detScore.valid || polScore.strictlyBetterThan(detScore))
+            {
+                if (improvedOut != nullptr && detScore.valid)
+                    *improvedOut = true;
+                polScore = detScore;
+                if (branchCap != nullptr && polBestCap != nullptr && detScore.valid)
+                {
+                    populateCaptureReplyDetails(*branchCap, branch, detVac, detF1, detSet);
+                    *polBestCap = *branchCap;
+                }
+                if (trackEconSnap)
+                {
+                    if (self.m_fast && self.m_fast->overmatch.friendlyConcededMask.size() == self.m_unitCount)
+                        bestEconConcededMask = self.m_fast->overmatch.friendlyConcededMask;
+                    bestEconTrWinEntries = self.m_lastEconTrWinEntries;
+                }
+            }
+            return true;
+        }
+
         static bool applyDeterredBranch(
             UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
@@ -2069,8 +2108,6 @@ namespace Coordinator
         {
             if (improvedOut != nullptr)
                 *improvedOut = false;
-            if (branchCap != nullptr)
-                *branchCap = TileSweepForwardCapture{};
             ReplyPassEvaluation replayed;
             const ReplyPassEvaluation * branch = &eval;
             if (self.m_actingBoard.combat && std::ranges::any_of(eval.shots, [&](const ReplyPassShot & shot) {
@@ -2094,34 +2131,42 @@ namespace Coordinator
                     return true;
                 branch = &replayed;
             }
-            const VacateRetaliationResult detVac = evaluateVacate(self, *branch, detSet);
-            // A replayed board already includes the consequences of withdrawing its shots.
-            const std::span<const int> outcomeDet = branch == &replayed ? std::span<const int>{} : detSet;
-            const F1RetaliationResult detF1 =
-                self.computeF1RetaliationValue(*branch, detVac.kills, detVac.strikes, false, outcomeDet);
-            const UnifiedTeamScore detScore = evaluateOutcome(
-                self, *branch, detVac.kills, detVac, detF1, outcomeDet, abandonedCapPts, 0, pruneFloor,
-                workBefore, nullptr);
-            if (self.m_workerNeedsMainThread)
-                return false;
-            if (!detScore.valid || polScore.strictlyBetterThan(detScore))
+            return scoreReplyBranch(self, *branch, detSet, branch == &replayed, abandonedCapPts, pruneFloor,
+                                    workBefore, trackEconSnap, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                                    improvedOut, branchCap, polBestCap);
+        }
+
+        static bool hasReplacementShooter(const ResolvedPlanReply & resolved, const ReplyPassEvaluation & original,
+                                          std::size_t target, const ReplyWaveExclusions & exclusions)
+        {
+            const auto & entry = resolved.entries[target];
+            return std::ranges::any_of(entry.shooterSlots, [&](const auto slot) {
+                const auto & shooter = entry.pFacts->tile->shooters[slot];
+                if (!shooter.live || shooter.shooterIndex == exclusions.reassignedShooter ||
+                    std::ranges::find(exclusions.withdrawn, shooter.shooterIndex) != exclusions.withdrawn.end())
+                    return false;
+                if (const auto state = resolved.own.chain.chain.find(shooter.shooterIndex);
+                    state != resolved.own.chain.chain.end() && state->second.after <= 0)
+                    return false;
+                return std::ranges::none_of(original.shots, [&](const ReplyPassShot & shot) {
+                    return shot.target == target && shot.shooterIndex == shooter.shooterIndex;
+                });
+            });
+        }
+
+        static bool hasOtherReplyTarget(const ResolvedPlanReply & resolved, const ReplyPassShot & shot)
+        {
+            for (std::size_t target = 0; target < resolved.entries.size(); ++target)
             {
-                if (improvedOut != nullptr && detScore.valid)
-                    *improvedOut = true;
-                polScore = detScore;
-                if (branchCap != nullptr && polBestCap != nullptr && detScore.valid)
-                {
-                    populateCaptureReplyDetails(*branchCap, *branch, detVac, detF1, detSet);
-                    *polBestCap = *branchCap;
-                }
-                if (trackEconSnap)
-                {
-                    if (self.m_fast && self.m_fast->overmatch.friendlyConcededMask.size() == self.m_unitCount)
-                        bestEconConcededMask = self.m_fast->overmatch.friendlyConcededMask;
-                    bestEconTrWinEntries = self.m_lastEconTrWinEntries;
-                }
+                if (target == shot.target || resolved.targets[target].target.hp <= 0.0)
+                    continue;
+                const auto & entry = resolved.entries[target];
+                if (std::ranges::any_of(entry.shooterSlots, [&](const auto slot) {
+                        return entry.pFacts->tile->shooters[slot].shooterIndex == shot.shooterIndex;
+                    }))
+                    return true;
             }
-            return true;
+            return false;
         }
 
         static std::size_t detDsuFind(std::vector<std::size_t> & parent, std::size_t x)
@@ -4792,6 +4837,65 @@ namespace Coordinator
                         }
                         if (!improvedPass || !polScore.valid || losesToFloorBeforeDeter(polScore))
                             break;
+                    }
+                }
+                if (m_actingBoard.combat && !eval.shots.empty() && !m_local.orderedOpening)
+                {
+                    const auto & resolved = sharedPrep.resolved;
+                    const auto replanWave = [&](const ReplyPassShot & shot, const ReplyWaveExclusions & exclusions) {
+                        if (!polScore.valid || losesToFloorBeforeDeter(polScore) ||
+                            !EvalCoreHelper::hasReplacementShooter(resolved, eval, shot.target, exclusions) ||
+                            (exclusions.reassignedShooter != NO_UNIT && !EvalCoreHelper::hasOtherReplyTarget(resolved, shot)))
+                            return true;
+                        if (m_work < m_replayTariff)
+                            return false;
+                        ReplyPassEvaluation alternative;
+                        {
+                            const int targetId = resolved.targets[shot.target].target.unitId;
+                            ScopedReplyModeGuard guard(m_local, TacticalReply::TargetUnit, targetId, &m_work);
+                            alternative = finishReplyPassPlan(sharedPrep, m_problem, m_actingBoard, false,
+                                                              std::nullopt, exclusions);
+                        }
+                        if (m_workerNeedsMainThread || m_work < m_replayTariff)
+                            return false;
+                        if (!alternative.valued() ||
+                            std::ranges::none_of(alternative.shots, [&](const ReplyPassShot & replacement) {
+                                return replacement.target == shot.target &&
+                                    std::ranges::none_of(eval.shots, [&](const ReplyPassShot & previous) {
+                                        return previous.target == shot.target &&
+                                            previous.shooterIndex == replacement.shooterIndex;
+                                    });
+                            }))
+                            return true;
+                        ranDeterredEval = true;
+                        return EvalCoreHelper::scoreReplyBranch(
+                            *this, alternative, exclusions.withdrawn, true, abandonedCapPts, pruneFloor, workBefore,
+                            pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries, nullptr, branchCapPtr,
+                            polBestCapPtr);
+                    };
+                    // A new target wave grows in the sparse reply planner without enumerating shooter subsets.
+                    const auto reopenWithdrawnTargets = [&](std::span<const int> withdrawn) {
+                        std::vector<std::uint8_t> reopened(resolved.entries.size(), 0);
+                        for (const auto & shot : eval.shots)
+                        {
+                            if (reopened[shot.target] || std::ranges::find(withdrawn, shot.shooterIndex) == withdrawn.end())
+                                continue;
+                            reopened[shot.target] = 1;
+                            if (!replanWave(shot, ReplyWaveExclusions{.withdrawn = withdrawn}))
+                                return false;
+                        }
+                        return true;
+                    };
+                    if ((!execPunished.empty() && !reopenWithdrawnTargets(execPunished)) ||
+                        (bestDeter != execPunished && !bestDeter.empty() && !reopenWithdrawnTargets(bestDeter)))
+                        return worstScore;
+                    for (const auto & shot : eval.shots)
+                    {
+                        if (!polScore.valid || losesToFloorBeforeDeter(polScore))
+                            break;
+                        if (!replanWave(shot, ReplyWaveExclusions{.withdrawn = {}, .reassignedShooter = shot.shooterIndex,
+                                                                 .reopenedTarget = shot.targetKnowledge}))
+                            return worstScore;
                     }
                 }
             }

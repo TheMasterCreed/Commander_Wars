@@ -35,6 +35,13 @@ namespace Coordinator
         WaitOnProperty
     };
 
+    struct ReplyWaveExclusions
+    {
+        std::span<const int> withdrawn;
+        int reassignedShooter{NO_UNIT};
+        int reopenedTarget{NO_UNIT};
+    };
+
     struct CombatPawn
     {
         TilePoint tile{INVALID_TILE};
@@ -430,7 +437,8 @@ namespace Coordinator
                                                 std::vector<OpeningRecruitWindow> *openingWindows = nullptr,
                                                 std::vector<OpeningLaneAction> *servicedShots = nullptr,
                                                 std::vector<int> *counterWeapons = nullptr,
-                                                std::optional<std::span<const OpeningLaneShot>> fixedShots = std::nullopt);
+                                                std::optional<std::span<const OpeningLaneShot>> fixedShots = std::nullopt,
+                                                const ReplyWaveExclusions & exclusions = {});
 
     std::optional<PlanReplyRun> combatPlanReply(const ResolvedPlanReply &resolved,
                                                 std::span<const PlanReplyAction> actions,
