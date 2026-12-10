@@ -503,39 +503,189 @@ namespace Coordinator
             int choice;
             std::size_t destinationId;
             int protectedOccSlot{NO_REPLY_PASS_ACTOR};
+            std::int32_t targetUnitId{NO_UNIT};
+            std::uint64_t e0Mask{0};
+            std::vector<std::int32_t> extraE0;
         };
 
         struct CoupledComponentLocks
         {
+            static constexpr std::size_t E0_MASK_BITS = 64;
+            static constexpr std::size_t INVALID_DEST_ID = std::numeric_limits<std::size_t>::max();
             std::vector<std::vector<CoupledLockOption>> optionsByIndex;
+            std::vector<std::size_t> curDestIds;
+            std::vector<std::int32_t> curTargetIds;
+            std::vector<std::uint64_t> curE0Masks;
+            std::vector<std::vector<std::int32_t>> curExtraE0;
+            std::vector<std::vector<std::vector<std::uint8_t>>> optCanCoupleIdx;
             std::vector<std::uint8_t> indexHasEnemyHqCap;
             std::vector<std::uint8_t> claimedDestinations;
             std::vector<std::uint8_t> inSubSlotMask;
             std::vector<std::pair<int, int>> lockedMoves;
+            std::vector<std::size_t> chosenOptIdx;
+            std::vector<std::uint8_t> connVisited;
+            std::vector<std::size_t> connQueue;
             std::vector<int> resolvedTeamBuf;
             bool subHasEnemyHqCap{false};
 
+            static void addE0ShooterBit(
+                std::int32_t shooterIdx,
+                std::vector<std::int32_t> & uniqueE0,
+                std::uint64_t & maskOut,
+                std::vector<std::int32_t> & extraOut)
+            {
+                const auto it = std::ranges::find(uniqueE0, shooterIdx);
+                std::size_t bitIdx = 0;
+                if (it == uniqueE0.end())
+                {
+                    bitIdx = uniqueE0.size();
+                    uniqueE0.push_back(shooterIdx);
+                }
+                else
+                {
+                    bitIdx = static_cast<std::size_t>(std::distance(uniqueE0.begin(), it));
+                }
+                if (bitIdx < E0_MASK_BITS)
+                    maskOut |= (std::uint64_t{1} << bitIdx);
+                else if (std::ranges::find(extraOut, shooterIdx) == extraOut.end())
+                    extraOut.push_back(shooterIdx);
+            }
+
+            static void collectCandidateE0Bits(
+                const CombatTerrain & local,
+                std::span<const std::pair<std::int32_t, TilePoint>> activeE0Shots,
+                const MasterCandidate & cand,
+                std::vector<std::int32_t> & uniqueE0,
+                std::uint64_t & maskOut,
+                std::vector<std::int32_t> & extraOut)
+            {
+                for (const auto & [eShooterIdx, eFiringTile] : activeE0Shots)
+                {
+                    const int eEngId = (eShooterIdx >= 0 && static_cast<std::size_t>(eShooterIdx) < local.units.size())
+                        ? local.units[static_cast<std::size_t>(eShooterIdx)].engineUnitId : NO_UNIT;
+                    if ((cand.targetUnitId != NO_UNIT && cand.targetUnitId == eEngId) || cand.destination == eFiringTile)
+                        addE0ShooterBit(eShooterIdx, uniqueE0, maskOut, extraOut);
+                }
+            }
+
+            bool areChosenMovesCoupled(
+                std::size_t idxA, std::size_t optIdxA, std::size_t idxB, std::size_t optIdxB) const
+            {
+                const auto & optA = optionsByIndex[idxA][optIdxA];
+                const auto & optB = optionsByIndex[idxB][optIdxB];
+                const std::size_t curDA = curDestIds[idxA];
+                const std::size_t curDB = curDestIds[idxB];
+                if ((curDB != INVALID_DEST_ID && optA.destinationId == curDB) ||
+                    (curDA != INVALID_DEST_ID && optB.destinationId == curDA) ||
+                    (curDA != INVALID_DEST_ID && curDA == curDB))
+                {
+                    return true;
+                }
+                const std::int32_t curTA = curTargetIds[idxA];
+                const std::int32_t curTB = curTargetIds[idxB];
+                if (optA.targetUnitId != NO_UNIT && (optA.targetUnitId == optB.targetUnitId || optA.targetUnitId == curTB))
+                    return true;
+                if (curTA != NO_UNIT && (curTA == optB.targetUnitId || curTA == curTB))
+                    return true;
+                if (((optA.e0Mask | curE0Masks[idxA]) & (optB.e0Mask | curE0Masks[idxB])) != 0)
+                    return true;
+                if ((!optA.extraE0.empty() || !curExtraE0[idxA].empty()) &&
+                    (!optB.extraE0.empty() || !curExtraE0[idxB].empty()))
+                {
+                    const auto matchesB = [&](std::int32_t s) {
+                        return std::ranges::find(optB.extraE0, s) != optB.extraE0.end() ||
+                            std::ranges::find(curExtraE0[idxB], s) != curExtraE0[idxB].end();
+                    };
+                    for (const std::int32_t s : optA.extraE0)
+                    {
+                        if (matchesB(s))
+                            return true;
+                    }
+                    for (const std::int32_t s : curExtraE0[idxA])
+                    {
+                        if (matchesB(s))
+                            return true;
+                    }
+                }
+                return false;
+            }
+
+            bool isChosenTupleConnected(std::span<const std::size_t> subIndices)
+            {
+                const std::size_t k = subIndices.size();
+                if (k <= 1)
+                    return true;
+                connVisited.assign(k, 0);
+                connQueue.clear();
+                connVisited[0] = 1;
+                connQueue.push_back(0);
+                std::size_t head = 0;
+                while (head < connQueue.size())
+                {
+                    const std::size_t cur = connQueue[head++];
+                    const std::size_t idxA = subIndices[cur];
+                    const std::size_t optA = chosenOptIdx[cur];
+                    for (std::size_t nxt = 0; nxt < k; ++nxt)
+                    {
+                        if (connVisited[nxt] != 0)
+                            continue;
+                        if (areChosenMovesCoupled(idxA, optA, subIndices[nxt], chosenOptIdx[nxt]))
+                        {
+                            connVisited[nxt] = 1;
+                            connQueue.push_back(nxt);
+                        }
+                    }
+                }
+                return connQueue.size() == k;
+            }
+
             CoupledComponentLocks(const UnifiedSearchContext & ctx,
                                   std::span<const int> component,
-                                  const std::vector<std::vector<int>> & regimeOpts)
+                                  const std::vector<std::vector<int>> & regimeOpts,
+                                  std::span<const std::pair<std::int32_t, TilePoint>> activeE0Shots)
                 : optionsByIndex(component.size()),
+                  curDestIds(component.size(), INVALID_DEST_ID),
+                  curTargetIds(component.size(), NO_UNIT),
+                  curE0Masks(component.size(), 0),
+                  curExtraE0(component.size()),
+                  optCanCoupleIdx(component.size()),
                   indexHasEnemyHqCap(component.size(), 0),
                   inSubSlotMask(ctx.problem.actors().size(), 0)
             {
                 // Intern complete tile coordinates so equality is identical even for off-grid tiles.
                 std::map<std::pair<std::int32_t, std::int32_t>, std::size_t> destinationIds;
+                const auto internTile = [&](TilePoint tile) {
+                    const auto [it, inserted] = destinationIds.try_emplace({tile.x, tile.y}, destinationIds.size());
+                    (void)inserted;
+                    return it->second;
+                };
+                std::vector<std::int32_t> uniqueE0;
                 for (std::size_t idx = 0; idx < component.size(); ++idx)
                 {
                     const auto slot = static_cast<std::size_t>(component[idx]);
                     const auto & actor = ctx.problem.actors()[slot];
+                    const int curCh = ctx.out.bestTeam[slot];
+                    if (curCh >= 0 && curCh < static_cast<int>(actor.candidates.size()))
+                    {
+                        const auto & curCand = actor.candidates[static_cast<std::size_t>(curCh)];
+                        curDestIds[idx] = internTile(curCand.destination);
+                        curTargetIds[idx] = curCand.targetUnitId;
+                        collectCandidateE0Bits(
+                            ctx.local, activeE0Shots, curCand, uniqueE0, curE0Masks[idx], curExtraE0[idx]);
+                    }
+                    const int ki = actor.knowledgeUnitIndex;
+                    for (const auto & s : ctx.bestEconEval.shots)
+                    {
+                        if (s.targetKnowledge == ki && s.shooterIndex >= 0)
+                            addE0ShooterBit(s.shooterIndex, uniqueE0, curE0Masks[idx], curExtraE0[idx]);
+                    }
                     auto & options = optionsByIndex[idx];
                     options.reserve(regimeOpts[slot].size());
                     for (const int choice : regimeOpts[slot])
                     {
                         const auto & cand = actor.candidates[static_cast<std::size_t>(choice)];
                         const TilePoint tile = cand.destination;
-                        const auto [it, inserted] = destinationIds.try_emplace({tile.x, tile.y}, destinationIds.size());
-                        (void)inserted;
+                        const std::size_t destId = internTile(tile);
                         const bool hqCap = cand.capture.has_value() && ctx.isEnemyHqTile(tile);
                         if (hqCap)
                             indexHasEnemyHqCap[idx] = 1;
@@ -552,11 +702,39 @@ namespace Coordinator
                                 protectedOcc = occ;
                             }
                         }
-                        options.push_back({choice, it->second, protectedOcc});
+                        std::uint64_t optE0Mask = 0;
+                        std::vector<std::int32_t> optExtraE0;
+                        collectCandidateE0Bits(ctx.local, activeE0Shots, cand, uniqueE0, optE0Mask, optExtraE0);
+                        options.push_back(
+                            {choice, destId, protectedOcc, cand.targetUnitId, optE0Mask, std::move(optExtraE0)});
+                    }
+                }
+                for (std::size_t idxA = 0; idxA < component.size(); ++idxA)
+                {
+                    const std::size_t nA = optionsByIndex[idxA].size();
+                    optCanCoupleIdx[idxA].assign(nA, std::vector<std::uint8_t>(component.size(), 0));
+                    for (std::size_t oiA = 0; oiA < nA; ++oiA)
+                    {
+                        for (std::size_t idxB = 0; idxB < component.size(); ++idxB)
+                        {
+                            if (idxA == idxB)
+                                continue;
+                            for (std::size_t oiB = 0; oiB < optionsByIndex[idxB].size(); ++oiB)
+                            {
+                                if (areChosenMovesCoupled(idxA, oiA, idxB, oiB))
+                                {
+                                    optCanCoupleIdx[idxA][oiA][idxB] = 1;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 claimedDestinations.resize(destinationIds.size());
                 lockedMoves.reserve(component.size());
+                chosenOptIdx.reserve(component.size());
+                connVisited.reserve(component.size());
+                connQueue.reserve(component.size());
                 resolvedTeamBuf.reserve(ctx.problem.actors().size());
             }
         };
@@ -575,6 +753,9 @@ namespace Coordinator
                 return;
             if (pos == subIndices.size())
             {
+                // Prune disconnected K >= 3 chosen-move tuples before displacement resolution or evaluation.
+                if (!locks.isChosenTupleConnected(subIndices))
+                    return;
                 if (ctx.resolveDisplacementsForLockedTeam(ctx.out.bestTeam, locks.lockedMoves, locks.resolvedTeamBuf) &&
                     !ctx.isKnownLosingTeam(locks.resolvedTeamBuf) &&
                     seenComp.insert(locks.resolvedTeamBuf).second)
@@ -590,8 +771,10 @@ namespace Coordinator
             }
             const std::size_t compIdx = subIndices[pos];
             const int slot = component[compIdx];
-            for (const auto & opt : locks.optionsByIndex[compIdx])
+            const auto & opts = locks.optionsByIndex[compIdx];
+            for (std::size_t oi = 0; oi < opts.size(); ++oi)
             {
+                const auto & opt = opts[oi];
                 if (locks.claimedDestinations[opt.destinationId])
                     continue;
                 if (!locks.subHasEnemyHqCap && opt.protectedOccSlot >= 0 &&
@@ -599,9 +782,34 @@ namespace Coordinator
                 {
                     continue;
                 }
+                // Incremental zero-degree prune: skip option if it cannot couple with any chosen or future vertex in subIndices.
+                bool canConnect = false;
+                for (std::size_t prev = 0; prev < pos; ++prev)
+                {
+                    if (locks.areChosenMovesCoupled(subIndices[prev], locks.chosenOptIdx[prev], compIdx, oi))
+                    {
+                        canConnect = true;
+                        break;
+                    }
+                }
+                if (!canConnect)
+                {
+                    for (std::size_t fut = pos + 1; fut < subIndices.size(); ++fut)
+                    {
+                        if (locks.optCanCoupleIdx[compIdx][oi][subIndices[fut]] != 0)
+                        {
+                            canConnect = true;
+                            break;
+                        }
+                    }
+                }
+                if (!canConnect)
+                    continue;
                 locks.claimedDestinations[opt.destinationId] = 1;
                 locks.lockedMoves.emplace_back(slot, opt.choice);
+                locks.chosenOptIdx.push_back(oi);
                 searchSubgraphAssignments(ctx, component, subIndices, pos + 1, locks, seenComp, batchTrials, compWon);
+                locks.chosenOptIdx.pop_back();
                 locks.lockedMoves.pop_back();
                 locks.claimedDestinations[opt.destinationId] = 0;
                 if (compWon || ctx.work < ctx.replayTariff)
@@ -2954,7 +3162,7 @@ namespace Coordinator
                 {
                     continue;
                 }
-                CoupledComponentLocks locks(*this, component, regimeOpts);
+                CoupledComponentLocks locks(*this, component, regimeOpts, activeE0Shots);
                 std::vector<int> localIndexBySlot(nActors, NO_CANDIDATE);
                 for (std::size_t li = 0; li < component.size(); ++li)
                     localIndexBySlot[static_cast<std::size_t>(component[li])] = static_cast<int>(li);
