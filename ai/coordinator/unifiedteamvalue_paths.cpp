@@ -2437,6 +2437,25 @@ namespace Coordinator
         st.preF1HpAfterReply = st.hpAfterReply;
     }
 
+    void UnifiedTeamEvaluator::applyVacateHandoffs(PostReplyBoardState &state,
+                                                 std::span<const VacateRetaliationStrike> strikes)
+    {
+        for (const auto &strike : strikes)
+        {
+            if (strike.vacates.empty())
+                continue;
+            for (const auto &order : strike.vacates)
+                state.posAfterReply[order.unitIndex] = order.destination;
+            state.posAfterReply[strike.attackerKi] = strike.firingTile;
+            state.hpAfterReply[strike.attackerKi] = strike.attackerHp;
+            state.aliveAfterReply[strike.attackerKi] = strike.attackerHp > 0.0;
+            state.firedInE0[strike.attackerKi] = 1;
+            state.e0FiringTile[strike.attackerKi] = strike.firingTile;
+            state.hpAfterReply[strike.targetKi] = strike.targetHp;
+            state.aliveAfterReply[strike.targetKi] = strike.targetHp > 0.0;
+        }
+    }
+
     UnifiedTeamEvaluator::PostReplyBoardState UnifiedTeamEvaluator::buildPostReplyBoardState(
         const ReplyPassEvaluation & eval,
         std::span<const int> vacateKills,

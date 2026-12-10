@@ -11,7 +11,7 @@ namespace Coordinator
             return a.first > b.first;
         }
 
-        template <typename PushFn>
+        template <typename PushFn, typename PayFn>
         bool relaxBlockedNeighborCells(const CombatTerrain & terrain,
                                        const CombatPosPawn & pawn,
                                        const MobilityCostGrid & grid,
@@ -23,13 +23,13 @@ namespace Coordinator
                                        std::int32_t cost,
                                        int curCell,
                                        bool & exhausted,
-                                       PushFn & pushFn)
+                                       PushFn & pushFn, PayFn & pay)
         {
             if (cost != costs[curCell])
             {
                 return true;
             }
-            if (!useCache && !terrain.pay(ENTRY_DIRECTION_COUNT))
+            if (!useCache && !pay(ENTRY_DIRECTION_COUNT))
             {
                 exhausted = true;
                 return false;
@@ -428,7 +428,7 @@ namespace Coordinator
                 {
                     return false;
                 }
-                if (!pair.facts || run.poolHp[s] <= 0 || position.exhausted())
+                if (!pair.facts || spent[run.pool[s]] || run.poolHp[s] <= 0 || position.exhausted())
                 {
                     return false;
                 }
@@ -449,6 +449,7 @@ namespace Coordinator
                 }
                 const auto & entry = resolved.entries[t];
                 pair.firingOptions.clear();
+                pair.vacates.clear();
                 TilePoint fixed = reserved[id];
                 if (forced)
                     fixed = forced->shot.from;
@@ -456,8 +457,9 @@ namespace Coordinator
                     fixed = (*fixedShots)[firedFrom.size()].from;
                 else if (focus && terrain.containFrom != INVALID_TILE)
                     fixed = terrain.containFrom;
+                const bool canHandoff = !terrain.orderedOpening && !contain && !terrain.openingRecruitTarget;
                 pair.firing = position.firingTile(*pair.facts, fixed,
-                                                  FiringTileScorer{*this, pair, entry, id, s, t, focus});
+                    FiringTileScorer{*this, pair, entry, id, s, t, focus}, canHandoff ? &spent : nullptr, &pair.vacates);
                 if (pair.firing == INVALID_TILE)
                 {
                     return false;
@@ -725,6 +727,9 @@ namespace Coordinator
                         lethalThreats->push_back(std::move(threat));
                     }
                 }
+                for (const auto &order : pair.vacates)
+                    spent[order.unitIndex] = true;
+                position.applyVacates(pair.vacates);
                 position.apply(run.pool[chosen.shooter], pair.firing, hp > counter,
                                targetUnits[chosen.target], chosen.hpStepsAfter > 0);
                 firedFrom.push_back(pair.firing);
@@ -962,6 +967,20 @@ namespace Coordinator
         }
     }
 
+    CombatReplyPosition::CombatReplyPosition(const CombatTerrain &terrain, std::span<const CombatPosPawn> position,
+                                                std::int64_t &work)
+        : m_terrain(terrain), m_ownedUnits(position.begin(), position.end()),
+          m_ownedCells(static_cast<std::size_t>(terrain.width) * terrain.height, NO_UNIT),
+          m_ownedReach(position.size()), m_units(m_ownedUnits), m_cells(m_ownedCells), m_reach(m_ownedReach),
+          m_reachDirty(m_ownedReachDirty), m_lookupKey(m_ownedLookupKey), m_vacateWork(&work)
+    {
+        for (std::size_t unit = 0; unit < m_units.size(); ++unit)
+        {
+            if (m_units[unit].present)
+                m_cells[cell(m_units[unit].tile)] = static_cast<int>(unit);
+        }
+    }
+
     CombatReplyPosition::~CombatReplyPosition()
     {
         clearReach();
@@ -984,9 +1003,26 @@ namespace Coordinator
             return UNREACHABLE;
         if (pawn.tile == tile)
             return 0;
-        if (pawn.grid < 0 || !m_terrain.grids[pawn.grid].onGrid(tile.x, tile.y) ||
-            m_cells[cell(tile)] != NO_UNIT ||
-            (!m_terrain.friendlyBirthSites.empty() && m_terrain.friendlyBirthSites.contains({tile.x, tile.y})))
+        if (tile.x < 0 || tile.x >= m_terrain.width || tile.y < 0 || tile.y >= m_terrain.height ||
+            m_cells[cell(tile)] != NO_UNIT || m_terrain.friendlyBirthSites.contains({tile.x, tile.y}))
+            return UNREACHABLE;
+        return travelCost(unit, tile);
+    }
+
+    bool CombatReplyPosition::pay(std::int64_t work)
+    {
+        if (!m_vacateWork)
+            return m_terrain.pay(work);
+        if (*m_vacateWork < work)
+            return false;
+        *m_vacateWork -= work;
+        return true;
+    }
+
+    int CombatReplyPosition::travelCost(int unit, TilePoint tile)
+    {
+        const auto &pawn = m_units[unit];
+        if (!pawn.present || pawn.grid < 0 || !m_terrain.grids[pawn.grid].onGrid(tile.x, tile.y))
             return UNREACHABLE;
         CombatMovementCache::Costs & slot = m_reach[static_cast<std::size_t>(unit)];
         if (!slot)
@@ -995,6 +1031,109 @@ namespace Coordinator
             m_reachDirty.push_back(unit);
         }
         return (*slot)[cell(tile)];
+    }
+
+    std::vector<CombatBlockOrder> CombatReplyPosition::buildVacateChain(
+        int blocker, int follower, const std::vector<bool> &unavailable)
+    {
+        const auto canVacate = [&](int unit) {
+            return unit != follower && !unavailable[unit] && m_units[unit].present &&
+                m_units[unit].enemy && m_units[unit].grid >= 0 && m_units[unit].movement > 0;
+        };
+        if (!canVacate(blocker))
+            return {};
+        std::vector<int> parent(m_units.size(), NO_UNIT);
+        std::vector<int> frontier{blocker};
+        parent[blocker] = blocker;
+        for (std::size_t next = 0; next < frontier.size(); ++next)
+        {
+            const int unit = frontier[next];
+            const auto &pawn = m_units[unit];
+            const bool hasFreeSteps = m_terrain.grids[pawn.grid].hasZeroCost();
+            const int left = hasFreeSteps ? 0 : std::max(0, pawn.tile.x - pawn.movement);
+            const int top = hasFreeSteps ? 0 : std::max(0, pawn.tile.y - pawn.movement);
+            const int lastX = m_terrain.width - 1;
+            const int lastY = m_terrain.height - 1;
+            const int right = hasFreeSteps ? lastX : pawn.tile.x + std::min(pawn.movement, lastX - pawn.tile.x);
+            const int bottom = hasFreeSteps ? lastY : pawn.tile.y + std::min(pawn.movement, lastY - pawn.tile.y);
+            if (!pay(static_cast<std::int64_t>(right - left + 1) * (bottom - top + 1)))
+            {
+                m_exhausted = true;
+                return {};
+            }
+            if (travelCost(unit, pawn.tile) < 0)
+                continue;
+            const auto &costs = *m_reach[unit];
+            auto destination = INVALID_TILE;
+            int bestCost = std::numeric_limits<int>::max();
+            for (int y = top; y <= bottom; ++y)
+            {
+                for (int x = left; x <= right; ++x)
+                {
+                    const TilePoint tile{x, y};
+                    const auto square = cell(tile);
+                    const int cost = costs[square];
+                    if (cost < 0 || m_terrain.friendlyBirthSites.contains({x, y}))
+                        continue;
+                    const int occupant = m_cells[square];
+                    if (occupant == NO_UNIT && cost < bestCost)
+                    {
+                        destination = tile;
+                        bestCost = cost;
+                    }
+                    else if (occupant != NO_UNIT && parent[occupant] == NO_UNIT && canVacate(occupant))
+                    {
+                        parent[occupant] = unit;
+                        frontier.push_back(occupant);
+                    }
+                }
+            }
+            if (destination == INVALID_TILE)
+                continue;
+            // The last vacater frees the first reachable endpoint for the rest of the chain.
+            std::vector<CombatBlockOrder> orders;
+            int mover = unit;
+            for (;;)
+            {
+                const auto &movingPawn = m_units[mover];
+                orders.push_back({mover, movingPawn.engineUnitId, movingPawn.tile, destination, false,
+                                  travelCost(mover, destination)});
+                if (mover == blocker)
+                    return orders;
+                destination = movingPawn.tile;
+                mover = parent[mover];
+            }
+        }
+        return {};
+    }
+
+    const std::vector<CombatBlockOrder> & CombatReplyPosition::vacateForShot(
+        int shooter, TilePoint tile, const std::vector<bool> &unavailable)
+    {
+        static const std::vector<CombatBlockOrder> noVacates;
+        if (tile.x < 0 || tile.x >= m_terrain.width || tile.y < 0 || tile.y >= m_terrain.height)
+            return noVacates;
+        const int blocker = m_cells[cell(tile)];
+        if (blocker == NO_UNIT || blocker == shooter || !m_units[blocker].enemy ||
+            m_terrain.friendlyBirthSites.contains({tile.x, tile.y}))
+            return noVacates;
+        const auto [it, inserted] = m_vacateChains.try_emplace({shooter, blocker});
+        if (inserted && travelCost(shooter, tile) >= 0)
+            it->second = buildVacateChain(blocker, shooter, unavailable);
+        return it->second;
+    }
+
+    void CombatReplyPosition::applyVacates(std::span<const CombatBlockOrder> orders)
+    {
+        for (const auto &order : orders)
+        {
+            auto &pawn = m_units[order.unitIndex];
+            m_cells[cell(pawn.tile)] = NO_UNIT;
+            pawn.tile = order.destination;
+            m_cells[cell(pawn.tile)] = order.unitIndex;
+        }
+        if (!orders.empty())
+            clearReach();
     }
 
     void CombatReplyPosition::reserveExits(int target, const std::vector<bool> &spent, std::vector<TilePoint> &reserved,
@@ -1137,6 +1276,7 @@ namespace Coordinator
 
     void CombatReplyPosition::clearReach()
     {
+        m_vacateChains.clear();
         for (const std::int32_t unit : m_reachDirty)
         {
             m_reach[static_cast<std::size_t>(unit)].reset();
@@ -1152,7 +1292,7 @@ namespace Coordinator
         const bool hasBirthSites = !m_terrain.friendlyBirthSites.empty();
         if (cache)
         {
-            if (!m_terrain.pay(1))
+            if (!pay(1))
             {
                 m_exhausted = true;
                 return std::make_shared<const std::vector<std::int32_t>>(m_cells.size(), UNREACHABLE);
@@ -1273,7 +1413,7 @@ namespace Coordinator
         auto computed = std::make_shared<std::vector<std::int32_t>>(m_cells.size(),UNREACHABLE);
         auto &costs = *computed;
         // Charge Dijkstra settlement work only on uncached boards so private worker caches never shift workUsed.
-        if (!cache && !m_terrain.pay(static_cast<std::int64_t>(costs.size())))
+        if (!cache && !pay(static_cast<std::int64_t>(costs.size())))
         {
             m_exhausted = true;
             return computed;
@@ -1282,6 +1422,7 @@ namespace Coordinator
         const int startCellIdx = static_cast<int>(cell(pawn.tile));
         costs[startCellIdx] = 0;
         const bool useCache = (cache != nullptr);
+        const auto settle = [this](std::int64_t work) { return pay(work); };
         if (pawn.movement >= 0 && pawn.movement <= DIAL_MAX_MOVEMENT)
         {
             std::vector<std::vector<int>> buckets(static_cast<std::size_t>(pawn.movement) + 1);
@@ -1295,7 +1436,7 @@ namespace Coordinator
                     const int curCell = b.back();
                     b.pop_back();
                     if (!relaxBlockedNeighborCells(m_terrain, pawn, grid, m_units, m_cells, hasBirthSites,
-                                                   useCache, costs, cost, curCell, m_exhausted, dialPush))
+                                                   useCache, costs, cost, curCell, m_exhausted, dialPush, settle))
                     {
                         break;
                     }
@@ -1313,7 +1454,7 @@ namespace Coordinator
                 const auto [cost, curCell] = heap.back();
                 heap.pop_back();
                 if (!relaxBlockedNeighborCells(m_terrain, pawn, grid, m_units, m_cells, hasBirthSites,
-                                               useCache, costs, cost, curCell, m_exhausted, heapPush))
+                                               useCache, costs, cost, curCell, m_exhausted, heapPush, settle))
                 {
                     break;
                 }

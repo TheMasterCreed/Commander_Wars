@@ -154,6 +154,10 @@ namespace Coordinator
         int attackerKi{NO_UNIT};
         TilePoint firingTile{INVALID_TILE};
         MilliFunds netGain{0};
+        std::vector<CombatBlockOrder> vacates{};
+        int targetKi{NO_UNIT};
+        double targetHp{0.0};
+        double attackerHp{0.0};
     };
 
     struct VacateRetaliationResult
@@ -1047,6 +1051,7 @@ namespace Coordinator
             std::span<const int> vacateKills,
             std::span<const int> deterredShooters,
             PostReplyBoardState & st) const;
+        static void applyVacateHandoffs(PostReplyBoardState &state, std::span<const VacateRetaliationStrike> strikes);
         PostReplyBoardState buildPostReplyBoardState(
             const ReplyPassEvaluation & eval,
             std::span<const int> vacateKills = {},

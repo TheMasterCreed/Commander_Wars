@@ -36,7 +36,6 @@ namespace Coordinator
             bool canMoveAndFire{true};
             bool firedInE0{false};
             bool deterred{false};
-            bool canVacate{false};
             MilliFunds e0ShotNet{0};
         };
 
@@ -63,6 +62,7 @@ namespace Coordinator
             MilliFunds netGain{0};
             MilliFunds killerCostOffset{0};
             double victimAfterHp{0.0};
+            std::vector<CombatBlockOrder> vacates{};
         };
 
         struct ReadyRetaliator
@@ -168,8 +168,10 @@ namespace Coordinator
 
         static std::pair<MilliFunds, double> directTradeFrom(
             const UnifiedTeamEvaluator & self, const VacateEnemyUnit & att, TilePoint fromTile,
-            const VacateFriendlyVictim & victim, double victimHp)
+            const VacateFriendlyVictim & victim, double victimHp, double *attackerAfter = nullptr)
         {
+            if (attackerAfter != nullptr)
+                *attackerAfter = att.hp;
             const double baseDmg = self.maxWeaponBaseDamage(att.ki, victim.ki, 1);
             if (baseDmg <= 0.0)
                 return {0, victimHp};
@@ -192,36 +194,23 @@ namespace Coordinator
                     const TerrainDefenseRule aDef = self.m_local.defense
                         ? self.m_local.defense(att.ki, fromTile) : TerrainDefenseRule{};
                     const double rawC = sameActionCounterDamage(aDef, cBase, victimHp, rawHit, ceilHpSteps(att.hp));
-                    eCounterLoss = combatCapitalLoss(att.cost, att.hp, engineHpAfterReply(att.hp, engineShotDamage(rawC)));
+                    const double hpAfterCounter = engineHpAfterReply(att.hp, engineShotDamage(rawC));
+                    eCounterLoss = combatCapitalLoss(att.cost, att.hp, hpAfterCounter);
+                    if (attackerAfter != nullptr)
+                        *attackerAfter = hpAfterCounter;
                 }
             }
             return {vLoss - eCounterLoss, afterV};
         }
 
         static void pushCase1For(
-            const UnifiedTeamEvaluator & self,
-            const ReplyPassEvaluation & eval, bool forEnemy,
-            std::span<const VacateEnemyUnit> attackers,
-            std::span<const VacateFriendlyVictim> victims,
-            std::size_t bi, std::size_t fi, std::uint32_t occVictimGen,
-            const std::vector<std::uint32_t> & occVGenGrid, const std::vector<int> & occVKiGrid,
+            const UnifiedTeamEvaluator & self, CombatReplyPosition &position,
+            const std::vector<bool> &unavailable, std::span<const VacateEnemyUnit> attackers,
+            std::span<const VacateFriendlyVictim> victims, std::size_t bi, std::size_t fi,
             std::vector<VacateStrikeCandidate> & strikes)
         {
             const auto & blocker = attackers[bi];
             const auto & victim = victims[fi];
-            // If blocker forgoes its E0 shot on victim to vacate, restore blocker's E0 damage on victim before att strikes.
-            double effVictimHp = victim.hp;
-            if (!forEnemy && blocker.firedInE0)
-            {
-                double blockerDmg = 0.0;
-                for (const ReplyPassShot & s : eval.shots)
-                {
-                    if (s.shooterIndex == blocker.ki && s.targetKnowledge == victim.ki)
-                        blockerDmg += std::max(0.0, s.realBefore - s.realAfter);
-                }
-                if (blockerDmg > 0.0)
-                    effVictimHp = std::min(UNIFIED_HP_STEPS_DOUBLE, effVictimHp + blockerDmg);
-            }
             for (std::size_t ei = 0; ei < attackers.size(); ++ei)
             {
                 if (ei == bi)
@@ -230,22 +219,29 @@ namespace Coordinator
                 if (att.firedInE0 || att.deterred || !att.canMoveAndFire || att.minRange > 1 ||
                     att.move <= 0 || att.pos == blocker.pos)
                     continue;
-                if (!attackerCanReachTile(self, att, blocker.pos, INVALID_TILE, occVictimGen, occVGenGrid, occVKiGrid))
+                const auto [net, afterV] = directTradeFrom(self, att, blocker.pos, victim, victim.hp);
+                if (net <= 0)
                     continue;
-                const auto [net, afterV] = directTradeFrom(self, att, blocker.pos, victim, effVictimHp);
-                const MilliFunds netGain = net - blocker.e0ShotNet;
-                if (netGain > 0)
+                const auto &vacates = position.vacateForShot(att.ki, blocker.pos, unavailable);
+                if (vacates.empty())
+                    continue;
+                VacateStrikeCandidate st;
+                st.attackerIdx = ei;
+                st.openedTile = blocker.pos;
+                st.victimIdx = fi;
+                st.killerCostOffset = att.e0ShotNet;
+                for (const auto &order : vacates)
                 {
-                    VacateStrikeCandidate st;
-                    st.attackerIdx = ei;
-                    st.killerEnemyIndices.push_back(bi);
-                    st.openedTile = blocker.pos;
-                    st.victimIdx = fi;
-                    st.netGain = netGain;
-                    st.killerCostOffset = blocker.e0ShotNet;
-                    st.victimAfterHp = afterV;
-                    strikes.push_back(std::move(st));
+                    const auto vacater = std::ranges::find(attackers, order.unitIndex, &VacateEnemyUnit::ki);
+                    if (vacater != attackers.end())
+                        checkedAdd(st.killerCostOffset, vacater->e0ShotNet);
                 }
+                st.netGain = net - st.killerCostOffset;
+                if (st.netGain <= 0)
+                    continue;
+                st.victimAfterHp = afterV;
+                st.vacates = vacates;
+                strikes.push_back(std::move(st));
             }
         }
 
@@ -2371,7 +2367,7 @@ namespace Coordinator
                     attackers.push_back({
                         static_cast<int>(ki), pos, hp, std::max(0, up.movement), UnifiedTeamEvaluator::pawnTravelGrid(up), minR,
                         up.replacementCost, self.unitCanMoveAndFire(static_cast<int>(ki)),
-                        !det && localState.firedInE0[ki] != 0, det, false,
+                        !det && localState.e0FiringTile[ki] != INVALID_TILE, det,
                         !det ? localState.e0ShotNet[ki] : 0});
                 }
             }
@@ -2445,11 +2441,14 @@ namespace Coordinator
             });
             std::vector<std::uint8_t> attUsed(attackers.size(), 0);
             std::vector<TilePoint> openedUsed;
+            FlatIntMap<std::size_t> attackerIndex;
+            for (std::size_t i = 0; i < attackers.size(); ++i)
+                attackerIndex[attackers[i].ki] = i;
             std::vector<double> victimRemHp(victims.size(), 0.0);
             for (std::size_t i = 0; i < victims.size(); ++i)
                 victimRemHp[i] = victims[i].hp;
 
-            for (const auto & st : strikes)
+            for (auto & st : strikes)
             {
                 if (attUsed[st.attackerIdx] != 0 || victimRemHp[st.victimIdx] <= 0.0)
                     continue;
@@ -2469,7 +2468,10 @@ namespace Coordinator
                     if (oIdx < attackers.size() && attUsed[oIdx] != 0)
                         killerBusy = true;
                 }
-                if (killerBusy)
+                if (killerBusy || std::ranges::any_of(st.vacates, [&](const auto &order) {
+                        return attUsed[attackerIndex.at(order.unitIndex)] != 0 ||
+                            std::ranges::find(openedUsed, order.destination) != openedUsed.end();
+                    }))
                     continue;
                 if (st.screenFriendlyIdx < victims.size() && victimRemHp[st.screenFriendlyIdx] <= 0.0)
                     continue;
@@ -2479,10 +2481,11 @@ namespace Coordinator
                 double nextHp = st.victimAfterHp;
                 const bool screenDamaged = st.screenFriendlyIdx < victims.size() &&
                     victimRemHp[st.screenFriendlyIdx] < victims[st.screenFriendlyIdx].hp;
-                if (victimRemHp[st.victimIdx] < victims[st.victimIdx].hp || screenDamaged)
+                double shooterAfter = attackers[st.attackerIdx].hp;
+                if (!st.vacates.empty() || victimRemHp[st.victimIdx] < victims[st.victimIdx].hp || screenDamaged)
                 {
-                    const auto [reNet, reAfter] = directTradeFrom(
-                        self, attackers[st.attackerIdx], st.openedTile, victims[st.victimIdx], victimRemHp[st.victimIdx]);
+                    const auto [reNet, reAfter] = directTradeFrom(self, attackers[st.attackerIdx], st.openedTile,
+                        victims[st.victimIdx], victimRemHp[st.victimIdx], &shooterAfter);
                     const MilliFunds sLoss = st.screenFriendlyIdx < victims.size()
                         ? (combatCapitalLoss(victims[st.screenFriendlyIdx].cost, victimRemHp[st.screenFriendlyIdx], 0.0) +
                            victims[st.screenFriendlyIdx].loadedCargoCost)
@@ -2508,11 +2511,23 @@ namespace Coordinator
                     victimRemHp[st.screenFriendlyIdx] = 0.0;
                     out.kills.push_back(victims[st.screenFriendlyIdx].ki);
                 }
+                for (const auto &order : st.vacates)
+                {
+                    attUsed[attackerIndex.at(order.unitIndex)] = 1;
+                    openedUsed.push_back(order.destination);
+                }
                 openedUsed.push_back(st.openedTile);
                 victimRemHp[st.victimIdx] = nextHp;
                 if (nextHp <= 0.0)
                     out.kills.push_back(victims[st.victimIdx].ki);
-                out.strikes.push_back({attackers[st.attackerIdx].ki, st.openedTile, gain});
+                auto &strike = out.strikes.emplace_back(attackers[st.attackerIdx].ki, st.openedTile, gain);
+                if (!st.vacates.empty())
+                {
+                    strike.vacates = std::move(st.vacates);
+                    strike.targetKi = victims[st.victimIdx].ki;
+                    strike.targetHp = nextHp;
+                    strike.attackerHp = shooterAfter;
+                }
                 checkedAdd(out.totalLoss, gain);
             }
         }
@@ -3606,6 +3621,29 @@ namespace Coordinator
                 static_cast<std::size_t>(t.x);
             return occVGenGrid[c] == occVictimGen || occAGenGrid[c] == occAttackerGen;
         };
+        std::optional<CombatReplyPosition> vacatePosition;
+        std::vector<bool> unavailable;
+        const auto setupVacatePosition = [&]() -> CombatReplyPosition & {
+            if (!vacatePosition)
+            {
+                std::vector<CombatPosPawn> units;
+                units.reserve(m_unitCount);
+                unavailable.assign(m_unitCount, false);
+                for (std::size_t ki = 0; ki < m_unitCount; ++ki)
+                {
+                    const auto &unit = m_local.units[ki];
+                    const bool present = localState.aliveAfterReply[ki] != 0 && localState.isLoadBundled[ki] == 0;
+                    units.push_back({localState.posAfterReply[ki], present, unit.enemy != forEnemy,
+                        unit.ignoresCollision, pawnTravelGrid(unit), unit.movement, unit.engineUnitId,
+                        unit.capper, unit.carrying});
+                    // A priced hypothetical shot reserves action value until it has a physical firing order.
+                    unavailable[ki] = !unit.present || localState.e0FiringTile[ki] != INVALID_TILE ||
+                        localState.isDeterredShooter[ki] != 0;
+                }
+                vacatePosition.emplace(m_local, units, m_work);
+            }
+            return *vacatePosition;
+        };
         const auto isOccupiedByVictim = [&](TilePoint t) -> bool {
             if (t.x < 0 || t.x >= m_local.width || t.y < 0 || t.y >= m_local.height)
                 return false;
@@ -3640,69 +3678,31 @@ namespace Coordinator
                 break;
             }
         }
-        for (std::size_t bi = 0; bi < attackers.size(); ++bi)
-        {
-            auto & blocker = attackers[bi];
-            if (blocker.move <= 0 || attStepAside[bi] == 0)
-                continue;
-            bool adjV = false;
-            if (fastVGrid)
-            {
-                for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                {
-                    const StepVector step = entryStep(dir);
-                    const int nx = blocker.pos.x + step.dx;
-                    const int ny = blocker.pos.y + step.dy;
-                    if (nx < 0 || nx >= m_local.width || ny < 0 || ny >= m_local.height)
-                        continue;
-                    const std::size_t nIdx = static_cast<std::size_t>(ny) * static_cast<std::size_t>(m_local.width) +
-                        static_cast<std::size_t>(nx);
-                    if (m_fast->vacFriendlyIdxGen[nIdx] == vacIdxGen)
-                    {
-                        adjV = true;
-                        break;
-                    }
-                }
-            }
-            else
-            {
-                adjV = std::ranges::any_of(victims, [&](const VacateFriendlyVictim & f) {
-                    return manhattanDistance(blocker.pos, f.pos) == 1;
-                });
-            }
-            if (adjV)
-                blocker.canVacate = true;
-        }
-
         std::vector<VacateStrikeCandidate> strikes;
         if (attackers.size() >= 2)
         {
             for (std::size_t bi = 0; bi < attackers.size(); ++bi)
             {
                 const auto & blocker = attackers[bi];
-                if (!blocker.canVacate)
+                if (blocker.move <= 0 || blocker.firedInE0 || blocker.deterred)
                     continue;
+                const auto offerHandoff = [&](std::size_t fi) {
+                    auto &position = setupVacatePosition();
+                    CombatHelper::pushCase1For(*this, position, unavailable, attackers, victims, bi, fi, strikes);
+                };
                 if (fastVGrid)
                 {
                     std::array<std::size_t, ENTRY_DIRECTIONS.size()> adjFis{};
                     const std::size_t cnt = CombatHelper::collectAdjVictims(*this, vacIdxGen, blocker.pos, adjFis);
                     for (std::size_t ai = 0; ai < cnt; ++ai)
-                    {
-                        CombatHelper::pushCase1For(
-                            *this, eval, forEnemy, attackers, victims, bi, adjFis[ai],
-                            occVictimGen, occVGenGrid, occVKiGrid, strikes);
-                    }
+                        offerHandoff(adjFis[ai]);
                 }
                 else
                 {
                     for (std::size_t fi = 0; fi < victims.size(); ++fi)
                     {
                         if (manhattanDistance(blocker.pos, victims[fi].pos) == 1)
-                        {
-                            CombatHelper::pushCase1For(
-                                *this, eval, forEnemy, attackers, victims, bi, fi,
-                                occVictimGen, occVGenGrid, occVKiGrid, strikes);
-                        }
+                            offerHandoff(fi);
                     }
                 }
             }
@@ -4049,10 +4049,11 @@ namespace Coordinator
             return res;
         if (!m_local.weapon && !m_local.weaponSlots)
             return res;
-        const PostReplyBoardState state =
+        PostReplyBoardState state =
             (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && skipShooters.empty())
             ? m_fast->postReplyState
             : buildPostReplyBoardState(eval, vacateKills, skipShooters);
+        applyVacateHandoffs(state, vacateStrikes);
 
         std::vector<ReadyRetaliator> readyUnits;
         readyUnits.reserve(m_unitCount);

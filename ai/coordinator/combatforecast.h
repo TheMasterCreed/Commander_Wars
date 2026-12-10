@@ -106,6 +106,7 @@ namespace Coordinator
         double rawPrimary{};
         std::optional<OpeningLaneExchange> native;
         std::vector<CombatFiringOption> firingOptions;
+        std::vector<CombatBlockOrder> vacates;
 
         void reset()
         {
@@ -117,6 +118,7 @@ namespace Coordinator
             rawPrimary = 0.0;
             native.reset();
             firingOptions.clear();
+            vacates.clear();
         }
     };
 
@@ -315,12 +317,17 @@ namespace Coordinator
                             const ResolvedPlanReply &resolved,
                             CombatMovementCache::ReplyScratch *scratch = nullptr);
 
+        CombatReplyPosition(const CombatTerrain &terrain, std::span<const CombatPosPawn> position,
+                            std::int64_t &work);
+
         ~CombatReplyPosition();
 
         bool sameLivingRoster(const OpeningLaneState &state) const;
 
         // Cost of one enemy order on the current board. A friend can be crossed, but cannot share an endpoint.
         int movementCost(int unit, TilePoint tile);
+        const std::vector<CombatBlockOrder> & vacateForShot(int shooter, TilePoint tile, const std::vector<bool> &unavailable);
+        void applyVacates(std::span<const CombatBlockOrder> orders);
 
         bool hasReachField(int id) const
         {
@@ -333,7 +340,9 @@ namespace Coordinator
         }
 
         template<class Rank>
-        TilePoint firingTile(const ReplyShooterFacts &shooter, TilePoint fixed, Rank &&rank)
+        TilePoint firingTile(const ReplyShooterFacts &shooter, TilePoint fixed, Rank &&rank,
+                            const std::vector<bool> *unavailable = nullptr,
+                            std::vector<CombatBlockOrder> *vacates = nullptr)
         {
             const auto &pawn = m_units.at(shooter.shooterIndex);
             if (!pawn.present)
@@ -346,7 +355,14 @@ namespace Coordinator
             {
                 if (fixed != INVALID_TILE && fixed != tile)
                     continue;
-                const int cost = movementCost(shooter.shooterIndex, tile);
+                int cost = movementCost(shooter.shooterIndex, tile);
+                const std::vector<CombatBlockOrder> *chain = nullptr;
+                if (cost < 0 && unavailable != nullptr && vacates != nullptr)
+                {
+                    chain = &vacateForShot(shooter.shooterIndex, tile, *unavailable);
+                    if (!chain->empty())
+                        cost = travelCost(shooter.shooterIndex, tile);
+                }
                 if (cost < 0)
                     continue;
                 const auto [counter, defense] = rank(tile);
@@ -355,6 +371,13 @@ namespace Coordinator
                 {
                     bestRank = key;
                     best = tile;
+                    if (vacates != nullptr)
+                    {
+                        if (chain != nullptr)
+                            *vacates = *chain;
+                        else
+                            vacates->clear();
+                    }
                 }
             }
             return best;
@@ -381,6 +404,10 @@ namespace Coordinator
 
       private:
         void clearReach();
+        bool pay(std::int64_t work);
+        int travelCost(int unit, TilePoint tile);
+        std::vector<CombatBlockOrder> buildVacateChain(int blocker, int follower,
+                                                      const std::vector<bool> &unavailable);
 
         std::size_t cell(TilePoint tile) const
         {
@@ -401,6 +428,8 @@ namespace Coordinator
         std::vector<CombatMovementCache::Costs> &m_reach;
         std::vector<std::int32_t> &m_reachDirty;
         CombatMovementCache::Key &m_lookupKey;
+        std::map<std::pair<int, int>, std::vector<CombatBlockOrder>> m_vacateChains;
+        std::int64_t *m_vacateWork{};
         std::int32_t m_settled{0};
         bool m_exhausted{false};
     };

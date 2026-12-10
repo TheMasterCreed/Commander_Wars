@@ -1570,7 +1570,10 @@ namespace Coordinator
             profile.next(Profile::Phase::Headquarters);
             UnifiedTeamEvaluator::PostReplyBoardState localState;
             const UnifiedTeamEvaluator::PostReplyBoardState * statePtr = nullptr;
-            if (self.m_fast != nullptr && vacateKills.empty() && deterredShooters.empty() &&
+            const bool hasHandoff = std::ranges::any_of(vacate.strikes, [](const auto &strike) {
+                return !strike.vacates.empty();
+            });
+            if (self.m_fast != nullptr && !hasHandoff && vacateKills.empty() && deterredShooters.empty() &&
                 self.m_fast->postReplyState.sourceEval == &eval)
             {
                 statePtr = &self.m_fast->postReplyState;
@@ -1578,11 +1581,13 @@ namespace Coordinator
             else if (self.m_fast != nullptr)
             {
                 self.buildPostReplyBoardStateInto(eval, vacateKills, deterredShooters, self.m_fast->evalStateScratch);
+                self.applyVacateHandoffs(self.m_fast->evalStateScratch, vacate.strikes);
                 statePtr = &self.m_fast->evalStateScratch;
             }
             else
             {
                 self.buildPostReplyBoardStateInto(eval, vacateKills, deterredShooters, localState);
+                self.applyVacateHandoffs(localState, vacate.strikes);
                 statePtr = &localState;
             }
             const auto & state = *statePtr;
