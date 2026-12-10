@@ -914,21 +914,9 @@ namespace Coordinator
             F1RetaliationResult & res;
         };
 
-        // Match ourF1 by allowing an uncommitted, non-capturing mobile friendly to vacate an F1 square.
-        static bool canFriendlyVacateF1Square(
-            const F1RetaliationCtx & ctx, TilePoint sq, int moverKi)
+        static bool isFriendlyVacatable(const F1RetaliationCtx & ctx, int occKi)
         {
             const auto & self = ctx.self;
-            if (sq.x < 0 || sq.x >= self.m_local.width || sq.y < 0 || sq.y >= self.m_local.height)
-                return false;
-            const std::size_t idx =
-                static_cast<std::size_t>(sq.y) * static_cast<std::size_t>(self.m_local.width) +
-                static_cast<std::size_t>(sq.x);
-            if (ctx.occRetGenGrid[idx] != ctx.occRetGen)
-                return true;
-            const int occKi = ctx.occRetKiGrid[idx];
-            if (occKi == moverKi)
-                return true;
             if (occKi < 0 || static_cast<std::size_t>(occKi) >= self.m_local.units.size())
                 return false;
             const auto & occPawn = self.m_local.units[static_cast<std::size_t>(occKi)];
@@ -956,18 +944,42 @@ namespace Coordinator
                         return false;
                 }
             }
+            return true;
+        }
+
+        // Match ourF1 by allowing uncommitted, non-capturing mobile friendlies to vacate via 1-turn reach or arbitrary-length displacement chains.
+        static bool canFriendlyVacateF1Square(
+            const F1RetaliationCtx & ctx, TilePoint sq, int moverKi)
+        {
+            const auto & self = ctx.self;
+            const int w = self.m_local.width;
+            const int h = self.m_local.height;
+            if (sq.x < 0 || sq.x >= w || sq.y < 0 || sq.y >= h)
+                return false;
+            const std::size_t idx =
+                static_cast<std::size_t>(sq.y) * static_cast<std::size_t>(w) +
+                static_cast<std::size_t>(sq.x);
+            if (ctx.occRetGenGrid[idx] != ctx.occRetGen)
+                return true;
+            const int occKi = ctx.occRetKiGrid[idx];
+            if (occKi == moverKi)
+                return true;
+            if (!isFriendlyVacatable(ctx, occKi))
+                return false;
+            const auto & occPawn = self.m_local.units[static_cast<std::size_t>(occKi)];
             const int occGrid = self.effectiveGridId(self.pawnTravelGrid(occPawn));
             if (occGrid < 0 || static_cast<std::size_t>(occGrid) >= self.m_local.grids.size())
                 return false;
-            const auto & grid = self.m_local.grids[static_cast<std::size_t>(occGrid)];
+            const auto & grid0 = self.m_local.grids[static_cast<std::size_t>(occGrid)];
+            // Fast O(4) open-neighbor check resolves the vast majority of calls without Dijkstra overhead.
             for (const EntryDirection dir : ENTRY_DIRECTIONS)
             {
                 const StepVector step = entryStep(dir);
                 const TilePoint nb{sq.x + step.dx, sq.y + step.dy};
-                if (!grid.onGrid(nb.x, nb.y))
+                if (!grid0.onGrid(nb.x, nb.y))
                     continue;
                 const std::size_t nbIdx =
-                    static_cast<std::size_t>(nb.y) * static_cast<std::size_t>(self.m_local.width) +
+                    static_cast<std::size_t>(nb.y) * static_cast<std::size_t>(w) +
                     static_cast<std::size_t>(nb.x);
                 if (ctx.occOppGenGrid[nbIdx] == ctx.occOppGen)
                     continue;
@@ -975,9 +987,94 @@ namespace Coordinator
                     continue;
                 if (std::ranges::find(ctx.claimedF1Squares, nb) != ctx.claimedF1Squares.end())
                     continue;
-                const std::int32_t stepCost = grid.uncheckedCost(nbIdx, dir);
+                const std::int32_t stepCost = grid0.uncheckedCost(nbIdx, dir);
                 if (stepCost >= 0 && stepCost <= occPawn.movement)
                     return true;
+            }
+            // Full 1-turn movement reachability + single BFS over vacatable friendlies (exact for arbitrary chain depth).
+            const std::size_t unitCount = self.m_local.units.size();
+            const std::size_t cellCount = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+            std::vector<std::uint8_t> visitedKi(unitCount, 0);
+            visitedKi[static_cast<std::size_t>(occKi)] = 1;
+            std::vector<std::pair<TilePoint, int>> vacateQueue;
+            vacateQueue.emplace_back(sq, occKi);
+            std::vector<std::int32_t> distGrid(cellCount, UNIFIED_UNREACHABLE_COST);
+            std::vector<std::uint32_t> distGen(cellCount, 0);
+            std::uint32_t curGen = 0;
+            using HeapEntry = std::pair<std::int32_t, TilePoint>;
+            std::vector<HeapEntry> heap;
+            for (std::size_t qHead = 0; qHead < vacateQueue.size(); ++qHead)
+            {
+                const auto [curSq, curKi] = vacateQueue[qHead];
+                const auto & curPawn = self.m_local.units[static_cast<std::size_t>(curKi)];
+                const int curGridId = self.effectiveGridId(self.pawnTravelGrid(curPawn));
+                if (curGridId < 0 || static_cast<std::size_t>(curGridId) >= self.m_local.grids.size())
+                    continue;
+                const auto & curGrid = self.m_local.grids[static_cast<std::size_t>(curGridId)];
+                ++curGen;
+                heap.clear();
+                const std::size_t startIdx =
+                    static_cast<std::size_t>(curSq.y) * static_cast<std::size_t>(w) +
+                    static_cast<std::size_t>(curSq.x);
+                distGen[startIdx] = curGen;
+                distGrid[startIdx] = 0;
+                heap.emplace_back(0, curSq);
+                while (!heap.empty())
+                {
+                    std::size_t bestPos = 0;
+                    for (std::size_t i = 1; i < heap.size(); ++i)
+                    {
+                        if (heap[i].first < heap[bestPos].first)
+                            bestPos = i;
+                    }
+                    const auto [curD, u] = heap[bestPos];
+                    heap[bestPos] = heap.back();
+                    heap.pop_back();
+                    const std::size_t uIdx =
+                        static_cast<std::size_t>(u.y) * static_cast<std::size_t>(w) +
+                        static_cast<std::size_t>(u.x);
+                    if (distGen[uIdx] == curGen && curD > distGrid[uIdx])
+                        continue;
+                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                    {
+                        const StepVector step = entryStep(dir);
+                        const TilePoint nb{u.x + step.dx, u.y + step.dy};
+                        if (!curGrid.onGrid(nb.x, nb.y))
+                            continue;
+                        const std::size_t nbIdx =
+                            static_cast<std::size_t>(nb.y) * static_cast<std::size_t>(w) +
+                            static_cast<std::size_t>(nb.x);
+                        const std::int32_t stepCost = curGrid.uncheckedCost(nbIdx, dir);
+                        if (stepCost < 0)
+                            continue;
+                        const std::int32_t nextD = curD + stepCost;
+                        if (nextD > curPawn.movement)
+                            continue;
+                        const bool isHostile = (ctx.occOppGenGrid[nbIdx] == ctx.occOppGen);
+                        if (isHostile && !curPawn.ignoresCollision)
+                            continue;
+                        if (distGen[nbIdx] == curGen && nextD >= distGrid[nbIdx])
+                            continue;
+                        distGen[nbIdx] = curGen;
+                        distGrid[nbIdx] = nextD;
+                        heap.emplace_back(nextD, nb);
+                        if (isHostile || nb == curSq || nb == sq)
+                            continue;
+                        if (std::ranges::find(ctx.claimedF1Squares, nb) != ctx.claimedF1Squares.end())
+                            continue;
+                        const bool isFriendlyOcc =
+                            (ctx.occRetGenGrid[nbIdx] == ctx.occRetGen && ctx.occRetKiGrid[nbIdx] != moverKi);
+                        if (!isFriendlyOcc)
+                            return true;
+                        const int nbKi = ctx.occRetKiGrid[nbIdx];
+                        if (nbKi >= 0 && static_cast<std::size_t>(nbKi) < unitCount &&
+                            visitedKi[static_cast<std::size_t>(nbKi)] == 0 && isFriendlyVacatable(ctx, nbKi))
+                        {
+                            visitedKi[static_cast<std::size_t>(nbKi)] = 1;
+                            vacateQueue.emplace_back(nb, nbKi);
+                        }
+                    }
+                }
             }
             return false;
         }
