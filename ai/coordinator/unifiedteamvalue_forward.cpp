@@ -8378,7 +8378,7 @@ namespace Coordinator
                 if (sideF1.shooterUsed[si] == 0)
                     continue;
                 const MilliFunds pass2Loss = si < oppPass2RightProfit.size() ? oppPass2RightProfit[si] : 0;
-                if (pass2Loss > sideF1.leftProfit[si] || sideF1.shooterDiedCounter[si] != 0)
+                if (pass2Loss > sideF1.leftProfit[si])
                     return true;
             }
             return false;
@@ -8397,7 +8397,7 @@ namespace Coordinator
                 if (sideF1.shooterUsed[si] == 0 || excludedMask[si] != 0)
                     continue;
                 const MilliFunds pass2Loss = si < oppPass2RightProfit.size() ? oppPass2RightProfit[si] : 0;
-                if (pass2Loss > sideF1.leftProfit[si] || sideF1.shooterDiedCounter[si] != 0)
+                if (pass2Loss > sideF1.leftProfit[si])
                 {
                     excludedMask[si] = 1;
                     added = true;
