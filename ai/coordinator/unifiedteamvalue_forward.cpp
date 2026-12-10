@@ -70,6 +70,7 @@ namespace Coordinator
         std::vector<CoverContributor> bestSqContributors;
         std::vector<CoverContributor> allContributors;
         std::vector<TilePoint> ringSquares;
+        std::vector<TilePoint> ringOccFallback;
         std::vector<std::vector<ShooterCoverBase>> coverBaseByShooter;
         std::vector<std::uint8_t> coverBaseReady;
         std::size_t sideCellCount{0};
@@ -483,6 +484,33 @@ namespace Coordinator
             std::vector<double> shooterShotHit;
             std::vector<MilliFunds> shooterPaidCoverUndisc;
             std::vector<std::vector<double>> hitsOnDefender;
+        };
+
+        struct F1Pass2Snapshot
+        {
+            F1SideSolveResult ourF1;
+            F1SideSolveResult oppF1;
+            MilliFunds dOurs2{0};
+            MilliFunds dOpps2{0};
+            MilliFunds netVal{0};
+            std::vector<FwdUnitEntry> oursPostF1;
+            std::vector<FwdUnitEntry> oppsPostF1;
+            std::vector<std::int32_t> bestOurF1TurnOnOpp;
+            std::vector<std::int32_t> bestOppF1TurnOnOur;
+            std::vector<MilliFunds> ourRightProfit;
+            std::vector<MilliFunds> ourLeftProfit;
+            std::vector<std::int32_t> bestOurTurnOnOpp;
+            std::vector<std::int32_t> ourPrimaryTurn;
+            std::vector<int> ourPrimaryTarget;
+            std::vector<std::int32_t> oppCausalTurn;
+            std::vector<double> oppCausalPostHp;
+            std::vector<MilliFunds> oppRightProfit;
+            std::vector<MilliFunds> oppLeftProfit;
+            std::vector<std::int32_t> bestOppTurnOnOur;
+            std::vector<std::int32_t> oppPrimaryTurn;
+            std::vector<int> oppPrimaryTarget;
+            std::vector<std::int32_t> ourCausalTurn;
+            std::vector<double> ourCausalPostHp;
         };
 
         class DisjointSet
@@ -1035,6 +1063,17 @@ namespace Coordinator
         std::vector<F1ArcCandidate> f1ArcsScratch;
         std::vector<F1ArcCandidate> f1UncovArcsScratch;
         std::vector<MilliFunds> f1LaterFloorScratch;
+        F1ReusableTimings baitTrialOppTimings;
+        F1Pass2Snapshot baitOppSnap;
+        F1Pass2Snapshot baitOurSnap;
+        F1Pass2Snapshot baitSimInitSnap;
+        F1Pass2Snapshot baitSimOppSnap;
+        std::vector<std::uint8_t> baitOppExcludedMask;
+        std::vector<std::uint8_t> baitOurExcludedMask;
+        std::vector<FwdUnitEntry> baitOursTrialBuf;
+        std::vector<FwdUnitEntry> baitOppsTrialBuf;
+        F1SideSolveResult baitOrigRawOppF1;
+        std::vector<std::int32_t> baitOrigRawBestOppF1Turn;
     };
 
     std::shared_ptr<UnifiedTeamEvaluator::ForwardCombatMemoState> UnifiedTeamEvaluator::createForwardMemoState()
@@ -1471,9 +1510,11 @@ namespace Coordinator
             int maxMoveTurns,
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
-            std::vector<TilePoint> & out)
+            std::vector<TilePoint> & out,
+            std::vector<TilePoint> & occFallback)
         {
             out.clear();
+            occFallback.clear();
             const int sEffGrid = self.effectiveGridId(s.grid);
             if (s.move <= 0 || sEffGrid < 0 || static_cast<std::size_t>(sEffGrid) >= self.m_local.grids.size())
                 return false;
@@ -1485,7 +1526,6 @@ namespace Coordinator
             const int x1 = std::min(self.m_local.width - 1, d.pos.x + s.maxR);
             const int y0 = std::max(0, d.pos.y - s.maxR);
             const int y1 = std::min(self.m_local.height - 1, d.pos.y + s.maxR);
-            std::vector<TilePoint> occFallback;
             for (int sy = y0; sy <= y1; ++sy)
             {
                 for (int sx = x0; sx <= x1; ++sx)
@@ -2875,7 +2915,7 @@ namespace Coordinator
             {
                 const int maxMoveTurns = std::max<int>(1, effFt - effReadyTurn + (s.canMoveAndFire ? 1 : 0));
                 initUsedOcc = collectReachableIndirectRingSquares(
-                    self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares);
+                    self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares, coverScratch.ringOccFallback);
                 if (ringSquares.empty())
                 {
                     ringSquares.push_back(d.pos);
@@ -2904,13 +2944,14 @@ namespace Coordinator
                 MilliFunds bestDiscNet = ((arcNet - bestPen) * static_cast<MilliFunds>(maxFireTurn - bestT)) / maxFireTurn;
                 for (std::int32_t candT = startT; candT < maxFireTurn; ++candT)
                 {
-                    if ((arcNet * static_cast<MilliFunds>(maxFireTurn - candT)) / maxFireTurn <= bestDiscNet)
+                    const MilliFunds remT = static_cast<MilliFunds>(maxFireTurn - candT);
+                    if ((arcNet * remT) / maxFireTurn <= bestDiscNet)
                         break;
                     if (canTargetEvadeFasterAttacker(self, s, d, candT, 0, defOccGrid, defOccGen, defOccGrid))
                         break;
                     const int candMoveTurns = std::max<int>(1, candT - effReadyTurn + (s.canMoveAndFire ? 1 : 0));
                     const bool candUsedOcc = collectReachableIndirectRingSquares(
-                        self, s, d, candMoveTurns, defOccGen, defOccGrid, ringSquares);
+                        self, s, d, candMoveTurns, defOccGen, defOccGrid, ringSquares, coverScratch.ringOccFallback);
                     if (ringSquares.empty() || (candUsedOcc && !prevUsedOcc) ||
                         (ringSquares.size() == prevRingCount && candUsedOcc == prevUsedOcc))
                     {
@@ -2925,14 +2966,19 @@ namespace Coordinator
                         hasMinDefBound, minDefRule, sumMaxGrossPost, sumMaxGrossFull, coverScratch);
                     coverBudgetT = candT;
                     coverBudgetMoved = true;
+                    // Exact B&B penalty ceiling: any square at or above candPenCap cannot strictly beat bestDiscNet.
+                    const MilliFunds minReqNet = static_cast<MilliFunds>(
+                        (static_cast<__int128>(bestDiscNet + 1) * static_cast<__int128>(maxFireTurn) +
+                         static_cast<__int128>(remT - 1)) /
+                        static_cast<__int128>(remT));
+                    const MilliFunds candPenCap = std::min(maxWingPen, arcNet - minReqNet + 1);
                     const IndirectRingEval candEval = evaluateIndirectRingMinPenalty(
-                        self, shooters, defenders, si, sAfterSame, maxWingPen, moveBlockerOcc,
+                        self, shooters, defenders, si, sAfterSame, candPenCap, moveBlockerOcc,
                         ringSquares, coverScratch.eligibleCovers, hasMinDefBound, sumMaxGrossPost,
                         wingmanThreats, coverScratch, candUsedOcc);
                     if (!candEval.anyValidSq)
                         continue;
-                    const MilliFunds candDiscNet =
-                        ((arcNet - candEval.pen) * static_cast<MilliFunds>(maxFireTurn - candT)) / maxFireTurn;
+                    const MilliFunds candDiscNet = ((arcNet - candEval.pen) * remT) / maxFireTurn;
                     if (candDiscNet > bestDiscNet)
                     {
                         bestDiscNet = candDiscNet;
@@ -8172,7 +8218,8 @@ namespace Coordinator
             std::vector<std::uint32_t> & occOppGenGrid,
             std::vector<int> & occOppKiGrid,
             UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
-            bool useMemoAndReuse,
+            const F1ReusableTimings * ourTimings,
+            const F1ReusableTimings * oppTimings,
             MilliFunds & dOurs2Out,
             MilliFunds & dOpps2Out)
         {
@@ -8210,7 +8257,7 @@ namespace Coordinator
             applyF1SideOutcomeToEntries(
                 self, oppF1, ourF1, oppsPostF1, occOppF1Gen, occOppGenGrid, occOppKiGrid, !causalF1);
 
-            bool oursOccUnchangedSinceOppF1 = useMemoAndReuse && oursPostF1.size() == oppF1Defenders.size();
+            bool oursOccUnchangedSinceOppF1 = oppTimings != nullptr && oursPostF1.size() == oppF1Defenders.size();
             for (std::size_t i = 0; oursOccUnchangedSinceOppF1 && i < oppF1Defenders.size(); ++i)
             {
                 if (oursPostF1[i].pos != oppF1Defenders[i].pos ||
@@ -8219,7 +8266,7 @@ namespace Coordinator
                     oursOccUnchangedSinceOppF1 = false;
                 }
             }
-            bool oppsOccUnchanged = useMemoAndReuse && oppsPostF1.size() == opps.size();
+            bool oppsOccUnchanged = ourTimings != nullptr && oppsPostF1.size() == opps.size();
             for (std::size_t i = 0; oppsOccUnchanged && i < opps.size(); ++i)
             {
                 if (oppsPostF1[i].pos != opps[i].pos || (oppsPostF1[i].hp > 0.0) != (opps[i].hp > 0.0))
@@ -8228,85 +8275,74 @@ namespace Coordinator
 
             const CoverBlockerOcc ourF1BlockerOcc{occOurF1Gen, &occOurGenGrid, &occOurKiGrid, INVALID_TILE};
             const CoverBlockerOcc oppF1BlockerOcc{occOppF1Gen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
+            // Always pass openingFlow/replyFlow so trials reuse BipartiteFlowScratch and exact memo->arcs hits.
             dOurs2Out = buildSideFlow(
-                self, (useMemoAndReuse && self.m_fast) ? &self.m_fast->openingFlow : nullptr,
+                self, self.m_fast ? &self.m_fast->openingFlow : nullptr,
                 horizon, 2, oursPostF1, oppsPostF1,
                 occOppF1Gen, occOppGenGrid, occOppKiGrid, ourF1BlockerOcc,
                 fwdScratch.ourRightProfit, fwdScratch.ourRightUsed, fwdScratch.ourLeftProfit,
                 fwdScratch.bestOurTurnOnOpp, fwdScratch.ourPrimaryTurn, fwdScratch.ourPrimaryTarget,
                 fwdScratch.t1HitOnOpp, fwdScratch.oppCausalTurn, fwdScratch.oppCausalPostHp,
-                fwdScratch, useMemoAndReuse ? &fwdScratch.ourF1Timings : nullptr, ours, opps, oppsOccUnchanged);
+                fwdScratch, ourTimings, ours, opps, oppsOccUnchanged);
 
             dOpps2Out = buildSideFlow(
-                self, (useMemoAndReuse && self.m_fast) ? &self.m_fast->replyFlow : nullptr,
+                self, self.m_fast ? &self.m_fast->replyFlow : nullptr,
                 horizon, 2, oppsPostF1, oursPostF1,
                 occOurF1Gen, occOurGenGrid, occOurKiGrid, oppF1BlockerOcc,
                 fwdScratch.oppRightProfit, fwdScratch.oppRightUsed, fwdScratch.oppLeftProfit,
                 fwdScratch.bestOppTurnOnOur, fwdScratch.oppPrimaryTurn, fwdScratch.oppPrimaryTarget,
                 fwdScratch.t1HitOnOur, fwdScratch.ourCausalTurn, fwdScratch.ourCausalPostHp,
-                fwdScratch, useMemoAndReuse ? &fwdScratch.oppF1Timings : nullptr,
-                oppF1Shooters, oppF1Defenders, oursOccUnchangedSinceOppF1);
+                fwdScratch, oppTimings, oppF1Shooters, oppF1Defenders, oursOccUnchangedSinceOppF1);
 
             return (ourF1.totalProfit + dOurs2Out) - (oppF1.totalProfit + dOpps2Out);
         }
 
-        struct F1Pass2Snapshot
-        {
-            F1SideSolveResult ourF1;
-            F1SideSolveResult oppF1;
-            MilliFunds dOurs2{0};
-            MilliFunds dOpps2{0};
-            MilliFunds netVal{0};
-            std::vector<FwdUnitEntry> oursPostF1;
-            std::vector<FwdUnitEntry> oppsPostF1;
-            std::vector<std::int32_t> bestOurF1TurnOnOpp;
-            std::vector<std::int32_t> bestOppF1TurnOnOur;
-            std::vector<MilliFunds> ourRightProfit;
-            std::vector<MilliFunds> ourLeftProfit;
-            std::vector<std::int32_t> bestOurTurnOnOpp;
-            std::vector<std::int32_t> ourPrimaryTurn;
-            std::vector<int> ourPrimaryTarget;
-            std::vector<std::int32_t> oppCausalTurn;
-            std::vector<double> oppCausalPostHp;
-            std::vector<MilliFunds> oppRightProfit;
-            std::vector<MilliFunds> oppLeftProfit;
-            std::vector<std::int32_t> bestOppTurnOnOur;
-            std::vector<std::int32_t> oppPrimaryTurn;
-            std::vector<int> oppPrimaryTarget;
-            std::vector<std::int32_t> ourCausalTurn;
-            std::vector<double> ourCausalPostHp;
-        };
-
-        static F1Pass2Snapshot captureF1Pass2Snapshot(
-            const F1SideSolveResult & ourF1,
+        static void captureF1Pass2Snapshot(
+            F1Pass2Snapshot & dst,
+            const F1SideSolveResult * ourF1,
             const F1SideSolveResult & oppF1,
             MilliFunds dOurs2,
             MilliFunds dOpps2,
             MilliFunds netVal,
             const UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
         {
-            return F1Pass2Snapshot{
-                ourF1, oppF1, dOurs2, dOpps2, netVal,
-                fwdScratch.oursPostF1, fwdScratch.oppsPostF1,
-                fwdScratch.bestOurF1TurnOnOpp, fwdScratch.bestOppF1TurnOnOur,
-                fwdScratch.ourRightProfit, fwdScratch.ourLeftProfit,
-                fwdScratch.bestOurTurnOnOpp, fwdScratch.ourPrimaryTurn, fwdScratch.ourPrimaryTarget,
-                fwdScratch.oppCausalTurn, fwdScratch.oppCausalPostHp,
-                fwdScratch.oppRightProfit, fwdScratch.oppLeftProfit,
-                fwdScratch.bestOppTurnOnOur, fwdScratch.oppPrimaryTurn, fwdScratch.oppPrimaryTarget,
-                fwdScratch.ourCausalTurn, fwdScratch.ourCausalPostHp};
+            if (ourF1 != nullptr)
+                dst.ourF1 = *ourF1;
+            dst.oppF1 = oppF1;
+            dst.dOurs2 = dOurs2;
+            dst.dOpps2 = dOpps2;
+            dst.netVal = netVal;
+            dst.oursPostF1 = fwdScratch.oursPostF1;
+            dst.oppsPostF1 = fwdScratch.oppsPostF1;
+            dst.bestOurF1TurnOnOpp = fwdScratch.bestOurF1TurnOnOpp;
+            dst.bestOppF1TurnOnOur = fwdScratch.bestOppF1TurnOnOur;
+            dst.ourRightProfit = fwdScratch.ourRightProfit;
+            dst.ourLeftProfit = fwdScratch.ourLeftProfit;
+            dst.bestOurTurnOnOpp = fwdScratch.bestOurTurnOnOpp;
+            dst.ourPrimaryTurn = fwdScratch.ourPrimaryTurn;
+            dst.ourPrimaryTarget = fwdScratch.ourPrimaryTarget;
+            dst.oppCausalTurn = fwdScratch.oppCausalTurn;
+            dst.oppCausalPostHp = fwdScratch.oppCausalPostHp;
+            dst.oppRightProfit = fwdScratch.oppRightProfit;
+            dst.oppLeftProfit = fwdScratch.oppLeftProfit;
+            dst.bestOppTurnOnOur = fwdScratch.bestOppTurnOnOur;
+            dst.oppPrimaryTurn = fwdScratch.oppPrimaryTurn;
+            dst.oppPrimaryTarget = fwdScratch.oppPrimaryTarget;
+            dst.ourCausalTurn = fwdScratch.ourCausalTurn;
+            dst.ourCausalPostHp = fwdScratch.ourCausalPostHp;
         }
 
         static void restoreF1Pass2Snapshot(
             const F1Pass2Snapshot & snap,
-            F1SideSolveResult & ourF1,
+            F1SideSolveResult * ourF1,
             F1SideSolveResult & oppF1,
             MilliFunds & dOurs2,
             MilliFunds & dOpps2,
             MilliFunds & netVal,
             UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
         {
-            ourF1 = snap.ourF1;
+            if (ourF1 != nullptr)
+                *ourF1 = snap.ourF1;
             oppF1 = snap.oppF1;
             dOurs2 = snap.dOurs2;
             dOpps2 = snap.dOpps2;
@@ -8389,14 +8425,18 @@ namespace Coordinator
             std::vector<int> & occOurKiGrid,
             std::vector<std::uint32_t> & occOppGenGrid,
             std::vector<int> & occOppKiGrid,
-            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch)
+            UnifiedTeamEvaluator::FastCache::ForwardCombatScratch & fwdScratch,
+            const F1ReusableTimings * ourTimings,
+            const F1ReusableTimings * oppTimings)
         {
             if (!hasPunishedF1Shooter(oppF1, fwdScratch.ourRightProfit))
                 return false;
-            std::vector<std::uint8_t> excludedMask(oppF1Shooters.size(), 0);
+            auto & excludedMask = fwdScratch.baitOppExcludedMask;
+            excludedMask.assign(oppF1Shooters.size(), 0);
             if (!collectPunishedF1Shooters(oppF1, fwdScratch.ourRightProfit, excludedMask))
                 return false;
-            F1Pass2Snapshot bestSnap = captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            auto & bestSnap = fwdScratch.baitOppSnap;
+            captureF1Pass2Snapshot(bestSnap, nullptr, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
             const MilliFunds initNet = netVal;
             for (;;)
             {
@@ -8413,14 +8453,13 @@ namespace Coordinator
                 const MilliFunds trialNet = evalPostF1Pass2(
                     self, forEnemy, causalF1, horizon, ours, opps, oppF1Shooters, oppF1Defenders, e0FledOrigPos,
                     ourF1, oppTrial, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
-                    fwdScratch, false, trialOurs2, trialOpps2);
+                    fwdScratch, ourTimings, oppTimings, trialOurs2, trialOpps2);
                 if (trialNet < bestSnap.netVal)
-                    bestSnap = captureF1Pass2Snapshot(ourF1, oppTrial, trialOurs2, trialOpps2, trialNet, fwdScratch);
+                    captureF1Pass2Snapshot(bestSnap, nullptr, oppTrial, trialOurs2, trialOpps2, trialNet, fwdScratch);
                 if (!collectPunishedF1Shooters(oppTrial, fwdScratch.ourRightProfit, excludedMask))
                     break;
             }
-            F1SideSolveResult dummyOurF1;
-            restoreF1Pass2Snapshot(bestSnap, dummyOurF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            restoreF1Pass2Snapshot(bestSnap, nullptr, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
             return netVal < initNet;
         }
 
@@ -8431,6 +8470,10 @@ namespace Coordinator
             int horizon,
             const std::vector<FwdUnitEntry> & ours,
             const std::vector<FwdUnitEntry> & opps,
+            const std::vector<FwdUnitEntry> & origOppF1Shooters,
+            const std::vector<FwdUnitEntry> & origOppF1Defenders,
+            const F1SideSolveResult & origRawOppF1,
+            std::span<const std::int32_t> origRawBestOppF1Turn,
             std::span<const TilePoint> e0FledOrigPos,
             F1SideSolveResult & ourF1,
             F1SideSolveResult & oppF1,
@@ -8445,14 +8488,16 @@ namespace Coordinator
         {
             if (!hasPunishedF1Shooter(ourF1, fwdScratch.oppRightProfit))
                 return false;
-            std::vector<std::uint8_t> excludedMask(ours.size(), 0);
+            auto & excludedMask = fwdScratch.baitOurExcludedMask;
+            excludedMask.assign(ours.size(), 0);
             if (!collectPunishedF1Shooters(ourF1, fwdScratch.oppRightProfit, excludedMask))
                 return false;
-            F1Pass2Snapshot bestSnap = captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            auto & bestSnap = fwdScratch.baitOurSnap;
+            captureF1Pass2Snapshot(bestSnap, &ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
             const F1SideSolveResult fixedOppF1 = oppF1;
             const MilliFunds initNet = netVal;
-            std::vector<FwdUnitEntry> oursTrialBuf;
-            std::vector<FwdUnitEntry> oppsTrialBuf;
+            auto & oursTrialBuf = fwdScratch.baitOursTrialBuf;
+            auto & oppsTrialBuf = fwdScratch.baitOppsTrialBuf;
             for (;;)
             {
                 const std::uint32_t occOurTrialGen = forEnemy ? self.nextOccEnemyGen() : self.nextOccFriendlyGen();
@@ -8466,6 +8511,7 @@ namespace Coordinator
                 F1SideSolveResult oppTrial = fixedOppF1;
                 const std::vector<FwdUnitEntry> * oppTrialShooters = &opps;
                 const std::vector<FwdUnitEntry> * oppTrialDefenders = &ours;
+                const F1ReusableTimings * oppTrialTimings = &fwdScratch.oppF1Timings;
                 if (causalF1)
                 {
                     std::uint32_t occOurForOppGen = occOurTrialGen;
@@ -8475,30 +8521,42 @@ namespace Coordinator
                         occOurForOppGen, occOppForOppGen, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, true);
                     oppTrialShooters = &oppsTrialBuf;
                     oppTrialDefenders = &oursTrialBuf;
-                    const CoverBlockerOcc oppTrialBlocker{occOppForOppGen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
-                    oppTrial = solveSideF1(
-                        self, horizon, *oppTrialShooters, *oppTrialDefenders, occOurForOppGen, occOurGenGrid, occOurKiGrid,
-                        oppTrialBlocker, fwdScratch.bestOppF1TurnOnOur, fwdScratch, nullptr);
+                    // Reuse raw initial oppF1 directly when post-ourF1 causal inputs match unchanged HP/positions.
+                    if (oursTrialBuf == origOppF1Defenders && oppsTrialBuf == origOppF1Shooters)
+                    {
+                        oppTrial = origRawOppF1;
+                        fwdScratch.bestOppF1TurnOnOur.assign(origRawBestOppF1Turn.begin(), origRawBestOppF1Turn.end());
+                        oppTrialTimings = &fwdScratch.oppF1Timings;
+                    }
+                    else
+                    {
+                        const CoverBlockerOcc oppTrialBlocker{occOppForOppGen, &occOppGenGrid, &occOppKiGrid, INVALID_TILE};
+                        oppTrial = solveSideF1(
+                            self, horizon, *oppTrialShooters, *oppTrialDefenders, occOurForOppGen, occOurGenGrid, occOurKiGrid,
+                            oppTrialBlocker, fwdScratch.bestOppF1TurnOnOur, fwdScratch, &fwdScratch.baitTrialOppTimings);
+                        oppTrialTimings = &fwdScratch.baitTrialOppTimings;
+                    }
                 }
                 MilliFunds trialOurs2 = 0;
                 MilliFunds trialOpps2 = 0;
                 MilliFunds trialNet = evalPostF1Pass2(
                     self, forEnemy, causalF1, horizon, ours, opps, *oppTrialShooters, *oppTrialDefenders, e0FledOrigPos,
                     ourTrial, oppTrial, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
-                    fwdScratch, false, trialOurs2, trialOpps2);
+                    fwdScratch, &fwdScratch.ourF1Timings, oppTrialTimings, trialOurs2, trialOpps2);
                 if (causalF1)
                 {
                     runOppF1BaitExclusion(
                         self, forEnemy, true, horizon, ours, opps, *oppTrialShooters, *oppTrialDefenders, e0FledOrigPos,
                         ourTrial, oppTrial, trialOurs2, trialOpps2, trialNet,
-                        occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+                        occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch,
+                        &fwdScratch.ourF1Timings, oppTrialTimings);
                 }
                 if (trialNet > bestSnap.netVal)
-                    bestSnap = captureF1Pass2Snapshot(ourTrial, oppTrial, trialOurs2, trialOpps2, trialNet, fwdScratch);
+                    captureF1Pass2Snapshot(bestSnap, &ourTrial, oppTrial, trialOurs2, trialOpps2, trialNet, fwdScratch);
                 if (!collectPunishedF1Shooters(ourTrial, fwdScratch.oppRightProfit, excludedMask))
                     break;
             }
-            restoreF1Pass2Snapshot(bestSnap, ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+            restoreF1Pass2Snapshot(bestSnap, &ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
             return netVal > initNet;
         }
     };
@@ -8681,19 +8739,36 @@ namespace Coordinator
         MilliFunds netVal = ForwardCombatHelper::evalPostF1Pass2(
             *this, forEnemy, causalF1, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
             ourF1, oppF1, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
-            fwdScratch, true, dOurs2, dOpps2);
+            fwdScratch, &fwdScratch.ourF1Timings, &fwdScratch.oppF1Timings, dOurs2, dOpps2);
 
         // Per-shooter F1 bait exclusion: reject Turn-1 F1 strikes that walk into a net-worse Pass-2 punishment.
         if (causalF1)
         {
-            ForwardCombatHelper::runOppF1BaitExclusion(
-                *this, forEnemy, true, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
-                ourF1, oppF1, dOurs2, dOpps2, netVal,
-                occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
-            ForwardCombatHelper::runOurF1BaitExclusion(
-                *this, forEnemy, true, horizon, ours, opps, e0FledOrigPos,
-                ourF1, oppF1, dOurs2, dOpps2, netVal,
-                occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+            const bool oppHasPun = ForwardCombatHelper::hasPunishedF1Shooter(oppF1, fwdScratch.ourRightProfit);
+            const bool ourHasPun = ForwardCombatHelper::hasPunishedF1Shooter(ourF1, fwdScratch.oppRightProfit);
+            if (oppHasPun || ourHasPun)
+            {
+                // Preserve pre-exclusion raw oppF1 so runOurF1BaitExclusion can skip unchanged causal oppF1 re-solves.
+                const bool needRawOpp = ourHasPun || oppHasPun;
+                if (needRawOpp)
+                {
+                    fwdScratch.baitOrigRawOppF1 = oppF1;
+                    fwdScratch.baitOrigRawBestOppF1Turn = bestOppF1TurnOnOur;
+                }
+                if (oppHasPun)
+                {
+                    ForwardCombatHelper::runOppF1BaitExclusion(
+                        *this, forEnemy, true, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
+                        ourF1, oppF1, dOurs2, dOpps2, netVal,
+                        occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch,
+                        &fwdScratch.ourF1Timings, &fwdScratch.oppF1Timings);
+                }
+                ForwardCombatHelper::runOurF1BaitExclusion(
+                    *this, forEnemy, true, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders,
+                    fwdScratch.baitOrigRawOppF1, fwdScratch.baitOrigRawBestOppF1Turn, e0FledOrigPos,
+                    ourF1, oppF1, dOurs2, dOpps2, netVal,
+                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+            }
         }
         else
         {
@@ -8704,29 +8779,38 @@ namespace Coordinator
                 ForwardCombatHelper::runOppF1BaitExclusion(
                     *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
                     ourF1, oppF1, dOurs2, dOpps2, netVal,
-                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
+                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch,
+                    &fwdScratch.ourF1Timings, &fwdScratch.oppF1Timings);
             }
             else if (ourHasPun && !oppHasPun)
             {
                 ForwardCombatHelper::runOurF1BaitExclusion(
-                    *this, forEnemy, false, horizon, ours, opps, e0FledOrigPos,
+                    *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders,
+                    oppF1, bestOppF1TurnOnOur, e0FledOrigPos,
                     ourF1, oppF1, dOurs2, dOpps2, netVal,
                     occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
             }
             else if (oppHasPun && ourHasPun)
             {
-                const ForwardCombatHelper::F1Pass2Snapshot initSnap =
-                    ForwardCombatHelper::captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+                auto & initSnap = fwdScratch.baitSimInitSnap;
+                ForwardCombatHelper::captureF1Pass2Snapshot(
+                    initSnap, &ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
                 const bool oppChanged = ForwardCombatHelper::runOppF1BaitExclusion(
                     *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
                     ourF1, oppF1, dOurs2, dOpps2, netVal,
-                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
-                ForwardCombatHelper::F1Pass2Snapshot oppSnap;
+                    occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch,
+                    &fwdScratch.ourF1Timings, &fwdScratch.oppF1Timings);
+                auto & oppSnap = fwdScratch.baitSimOppSnap;
                 if (oppChanged)
-                    oppSnap = ForwardCombatHelper::captureF1Pass2Snapshot(ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
-                ForwardCombatHelper::restoreF1Pass2Snapshot(initSnap, ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+                {
+                    ForwardCombatHelper::captureF1Pass2Snapshot(
+                        oppSnap, &ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+                }
+                ForwardCombatHelper::restoreF1Pass2Snapshot(
+                    initSnap, &ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
                 const bool ourChanged = ForwardCombatHelper::runOurF1BaitExclusion(
-                    *this, forEnemy, false, horizon, ours, opps, e0FledOrigPos,
+                    *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders,
+                    oppF1, bestOppF1TurnOnOur, e0FledOrigPos,
                     ourF1, oppF1, dOurs2, dOpps2, netVal,
                     occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid, fwdScratch);
                 if (oppChanged && ourChanged)
@@ -8736,11 +8820,12 @@ namespace Coordinator
                     netVal = ForwardCombatHelper::evalPostF1Pass2(
                         *this, forEnemy, false, horizon, ours, opps, *oppF1Shooters, *oppF1Defenders, e0FledOrigPos,
                         ourF1, oppF1, occOurGenGrid, occOurKiGrid, occOppGenGrid, occOppKiGrid,
-                        fwdScratch, false, dOurs2, dOpps2);
+                        fwdScratch, &fwdScratch.ourF1Timings, &fwdScratch.oppF1Timings, dOurs2, dOpps2);
                 }
                 else if (oppChanged && !ourChanged)
                 {
-                    ForwardCombatHelper::restoreF1Pass2Snapshot(oppSnap, ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
+                    ForwardCombatHelper::restoreF1Pass2Snapshot(
+                        oppSnap, &ourF1, oppF1, dOurs2, dOpps2, netVal, fwdScratch);
                 }
             }
         }
