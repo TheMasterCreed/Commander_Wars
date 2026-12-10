@@ -3833,6 +3833,173 @@ namespace Coordinator
             return res;
         }
 
+        struct DirectAdjEntry
+        {
+            TilePoint sq{INVALID_TILE};
+            int moveTurns{0};
+            bool isDefOcc{false};
+        };
+
+        static std::size_t prescanDirectAdjSquares(
+            const UnifiedTeamEvaluator & self,
+            const FwdUnitEntry & s,
+            const FwdUnitEntry & d,
+            std::size_t si,
+            int maxMoveTurnsLimit,
+            std::uint32_t defOccGen,
+            const std::vector<std::uint32_t> & defOccGrid,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
+            std::array<DirectAdjEntry, ENTRY_DIRECTIONS.size()> & outEntries)
+        {
+            const auto sGeo = getSideUnitGeo(self, s, si, true, &coverScratch);
+            const int sEffGrid = sGeo.effGrid;
+            if (sEffGrid < 0 || static_cast<std::size_t>(sEffGrid) >= self.m_local.grids.size())
+                return 0;
+            const auto & sGrid = self.m_local.grids[static_cast<std::size_t>(sEffGrid)];
+            const int sMinStep = sGeo.minStep;
+            const std::vector<std::int32_t> * sTurnField = s.move > 0 ? sGeo.turnField : nullptr;
+            const int mapWidth = self.m_local.width;
+            std::size_t count = 0;
+            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            {
+                const StepVector sv = entryStep(dir);
+                const TilePoint sq{d.pos.x + sv.dx, d.pos.y + sv.dy};
+                if (!sGrid.onGrid(sq.x, sq.y) || !UnifiedTeamEvaluator::tileEnterable(sGrid, sq))
+                    continue;
+                const std::size_t cell = mapWidth > 0
+                    ? (static_cast<std::size_t>(sq.y) * static_cast<std::size_t>(mapWidth) +
+                       static_cast<std::size_t>(sq.x))
+                    : 0;
+                int turns = 0;
+                if (s.move > 0 && sq != s.pos)
+                {
+                    turns = 1;
+                    if (sTurnField != nullptr)
+                    {
+                        if (cell >= sTurnField->size())
+                            continue;
+                        const std::int32_t st = (*sTurnField)[cell];
+                        if (st >= UNIFIED_UNREACHABLE_COST)
+                            continue;
+                        turns = TeamValueDetail::turnSteppedTurns(st, s.move);
+                        if (turns > maxMoveTurnsLimit)
+                            continue;
+                    }
+                    else
+                    {
+                        if (sMinStep >= 1 &&
+                            static_cast<std::int64_t>(manhattanDistance(s.pos, sq)) * static_cast<std::int64_t>(sMinStep) >
+                                static_cast<std::int64_t>(s.move) * static_cast<std::int64_t>(maxMoveTurnsLimit))
+                        {
+                            continue;
+                        }
+                        const int sDist = self.gridTileDistance(sEffGrid, s.pos, sq, false);
+                        if (sDist >= UNIFIED_UNREACHABLE_COST)
+                            continue;
+                        if (sDist > s.move)
+                        {
+                            const int stCost = self.unitTurnSteppedState(s.ki, s.pos, sq, s.move, false);
+                            if (stCost >= UNIFIED_UNREACHABLE_COST)
+                                continue;
+                            turns = TeamValueDetail::turnSteppedTurns(stCost, s.move);
+                            if (turns > maxMoveTurnsLimit)
+                                continue;
+                        }
+                    }
+                }
+                const bool occupied = defOccGen != 0 && mapWidth > 0 &&
+                    cell < defOccGrid.size() && defOccGrid[cell] == defOccGen;
+                outEntries[count++] = DirectAdjEntry{sq, turns, occupied};
+            }
+            return count;
+        }
+
+        static std::size_t selectDirectAdjForTurns(
+            const std::array<DirectAdjEntry, ENTRY_DIRECTIONS.size()> & entries,
+            std::size_t entryCount,
+            int maxMoveTurns,
+            std::array<TilePoint, ENTRY_DIRECTIONS.size()> & outSquares)
+        {
+            std::array<TilePoint, ENTRY_DIRECTIONS.size()> occSquares{};
+            std::size_t openCount = 0;
+            std::size_t occCount = 0;
+            for (std::size_t i = 0; i < entryCount; ++i)
+            {
+                if (entries[i].moveTurns > maxMoveTurns)
+                    continue;
+                if (entries[i].isDefOcc)
+                    occSquares[occCount++] = entries[i].sq;
+                else
+                    outSquares[openCount++] = entries[i].sq;
+            }
+            if (openCount > 0)
+                return openCount;
+            for (std::size_t i = 0; i < occCount; ++i)
+                outSquares[i] = occSquares[i];
+            return occCount;
+        }
+
+        static IndirectRingEval evaluateDirectAdjMinPenalty(
+            const UnifiedTeamEvaluator & self,
+            std::span<const FwdUnitEntry> shooters,
+            std::span<const FwdUnitEntry> defenders,
+            std::size_t si,
+            std::size_t di,
+            int strikeTurn,
+            double sAfterSame,
+            MilliFunds maxWingPen,
+            const CoverBlockerOcc & attBlockerOcc,
+            const TilePoint * sqList,
+            std::size_t sqCount,
+            TilePoint fallbackSq,
+            std::span<const EligibleCoverDefender> eligibleCovers,
+            bool hasMinDefBound,
+            MilliFunds sumMaxGrossPost,
+            std::vector<std::pair<MilliFunds, std::size_t>> & wingmanThreats,
+            UnifiedTeamEvaluator::CoverEvalScratch & coverScratch)
+        {
+            if (sqCount == 0)
+            {
+                const MilliFunds pen = evaluateCoverPenaltyAtSquare(
+                    self, shooters, si, defenders, di, strikeTurn, eligibleCovers,
+                    sAfterSame, maxWingPen, fallbackSq, 0, attBlockerOcc, wingmanThreats, nullptr,
+                    &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
+                return {pen, fallbackSq, true};
+            }
+            for (std::size_t k = 0; k < sqCount; ++k)
+            {
+                bool anyInReach = false;
+                for (const auto & ec : eligibleCovers)
+                {
+                    if (ec.maxReach < 0 || manhattanDistance(defenders[ec.idx].pos, sqList[k]) <= ec.maxReach)
+                    {
+                        anyInReach = true;
+                        break;
+                    }
+                }
+                if (!anyInReach)
+                    return {0, sqList[k], true};
+            }
+            IndirectRingEval res{maxWingPen, INVALID_TILE, false};
+            for (std::size_t k = 0; k < sqCount; ++k)
+            {
+                const MilliFunds cap = res.anyValidSq ? res.pen : maxWingPen;
+                const MilliFunds pen = evaluateCoverPenaltyAtSquare(
+                    self, shooters, si, defenders, di, strikeTurn, eligibleCovers,
+                    sAfterSame, cap, sqList[k], 0, attBlockerOcc, wingmanThreats, nullptr,
+                    &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
+                if (!res.anyValidSq || pen < res.pen)
+                {
+                    res.anyValidSq = true;
+                    res.pen = pen;
+                    res.bestSq = sqList[k];
+                }
+                if (res.pen == 0)
+                    return res;
+            }
+            return res;
+        }
+
         static MilliFunds computeUncoveredWingmanPenalty(
             const UnifiedTeamEvaluator & self,
             std::span<const FwdUnitEntry> shooters,
@@ -3881,7 +4048,8 @@ namespace Coordinator
             const int effReadyTurn = d.movedInF1 ? std::max(s.readyTurn, 2) : s.readyTurn;
             const std::int32_t startT = (stationary && effFt > effReadyTurn) ? effFt : (effFt + 1);
             const bool canDelayIndirect = (s.maxR > 1 && s.move > 0 && maxFireTurn > startT);
-            if (stationary && !canDelayIndirect)
+            const bool canDelayDirect = (s.minR == 1 && s.maxR == 1 && s.move > 0 && effFt >= 2 && maxFireTurn > effFt + 1);
+            if (stationary && !canDelayIndirect && !canDelayDirect)
             {
                 return evaluateCoverPenaltyAtSquare(
                     self, shooters, si, defenders, di, effFt, eligibleCovers,
@@ -3889,121 +4057,118 @@ namespace Coordinator
                     &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
             }
             const int sEffGrid = self.effectiveGridId(s.grid);
-            const int mapWidth = self.m_local.width;
             if (s.minR == 1 && s.maxR == 1)
             {
-                std::array<TilePoint, ENTRY_DIRECTIONS.size()> openSq{};
-                std::size_t openCount = 0;
-                std::array<TilePoint, ENTRY_DIRECTIONS.size()> occSq{};
-                std::size_t occCount = 0;
-                if (sEffGrid >= 0 && static_cast<std::size_t>(sEffGrid) < self.m_local.grids.size())
-                {
-                    const auto & sGrid = self.m_local.grids[static_cast<std::size_t>(sEffGrid)];
-                    const int sMinStep = self.gridMinStepCost(sEffGrid);
-                    const int maxMoveTurns = std::max<int>(1, effFt - effReadyTurn + 1);
-                    const std::vector<std::int32_t> * sTurnField =
-                        s.move > 0 ? self.forwardTurnSteppedField(sEffGrid, s.pos, s.move) : nullptr;
-                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
-                    {
-                        const StepVector sv = entryStep(dir);
-                        const TilePoint sq{d.pos.x + sv.dx, d.pos.y + sv.dy};
-                        if (!sGrid.onGrid(sq.x, sq.y) || !UnifiedTeamEvaluator::tileEnterable(sGrid, sq))
-                            continue;
-                        const std::size_t cell = mapWidth > 0
-                            ? (static_cast<std::size_t>(sq.y) * static_cast<std::size_t>(mapWidth) +
-                               static_cast<std::size_t>(sq.x))
-                            : 0;
-                        if (s.move > 0 && sq != s.pos)
-                        {
-                            if (sTurnField != nullptr)
-                            {
-                                if (cell >= sTurnField->size())
-                                    continue;
-                                const std::int32_t st = (*sTurnField)[cell];
-                                if (st >= UNIFIED_UNREACHABLE_COST ||
-                                    TeamValueDetail::turnSteppedTurns(st, s.move) > maxMoveTurns)
-                                {
-                                    continue;
-                                }
-                            }
-                            else
-                            {
-                                if (sMinStep >= 1 &&
-                                    static_cast<std::int64_t>(manhattanDistance(s.pos, sq)) * static_cast<std::int64_t>(sMinStep) >
-                                        static_cast<std::int64_t>(s.move) * static_cast<std::int64_t>(maxMoveTurns))
-                                {
-                                    continue;
-                                }
-                                const int sDist = self.gridTileDistance(sEffGrid, s.pos, sq, false);
-                                if (sDist >= UNIFIED_UNREACHABLE_COST)
-                                    continue;
-                                if (sDist > s.move)
-                                {
-                                    const int stCost = self.unitTurnSteppedState(s.ki, s.pos, sq, s.move, false);
-                                    if (stCost >= UNIFIED_UNREACHABLE_COST ||
-                                        TeamValueDetail::turnSteppedTurns(stCost, s.move) > maxMoveTurns)
-                                    {
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        const bool occupied = defOccGen != 0 && mapWidth > 0 &&
-                            cell < defOccGrid.size() && defOccGrid[cell] == defOccGen;
-                        if (occupied)
-                            occSq[occCount++] = sq;
-                        else
-                            openSq[openCount++] = sq;
-                    }
-                }
-                const TilePoint * sqList = openCount > 0 ? openSq.data() : occSq.data();
-                const std::size_t sqCount = openCount > 0 ? openCount : occCount;
-                if (sqCount == 0)
-                {
-                    return evaluateCoverPenaltyAtSquare(
-                        self, shooters, si, defenders, di, effFt, eligibleCovers,
-                        sAfterSame, arcNet, d.pos, 0, attBlockerOcc, wingmanThreats, contributorsOut,
-                        &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
-                }
-                for (std::size_t k = 0; k < sqCount; ++k)
-                {
-                    bool anyInReach = false;
-                    for (const auto & ec : eligibleCovers)
-                    {
-                        if (ec.maxReach < 0 || manhattanDistance(defenders[ec.idx].pos, sqList[k]) <= ec.maxReach)
-                        {
-                            anyInReach = true;
-                            break;
-                        }
-                    }
-                    if (!anyInReach)
-                        return 0;
-                }
                 const MilliFunds maxWingPen = std::min(arcNet, unitLiveTotalCap(s, sAfterSame));
-                MilliFunds bestPen = maxWingPen;
-                bool anySq = false;
-                TilePoint bestSq = INVALID_TILE;
-                for (std::size_t k = 0; k < sqCount; ++k)
+                const int initMoveTurns = std::max<int>(1, effFt - effReadyTurn + 1);
+                const int maxDirectMoveTurns = canDelayDirect
+                    ? std::max<int>(initMoveTurns, (maxFireTurn - 1) - effReadyTurn + 1)
+                    : initMoveTurns;
+                std::array<DirectAdjEntry, ENTRY_DIRECTIONS.size()> adjEntries{};
+                const std::size_t adjEntryCount = prescanDirectAdjSquares(
+                    self, s, d, si, maxDirectMoveTurns, defOccGen, defOccGrid, coverScratch, adjEntries);
+                IndirectRingEval initEval{};
+                if (stationary)
                 {
-                    const MilliFunds cap = anySq ? bestPen : maxWingPen;
-                    const MilliFunds pen = evaluateCoverPenaltyAtSquare(
+                    const MilliFunds statPen = evaluateCoverPenaltyAtSquare(
                         self, shooters, si, defenders, di, effFt, eligibleCovers,
-                        sAfterSame, cap, sqList[k], 0, attBlockerOcc, wingmanThreats, nullptr,
+                        sAfterSame, maxWingPen, s.pos, 0, attBlockerOcc, wingmanThreats, nullptr,
                         &coverScratch, hasMinDefBound, false, sumMaxGrossPost);
-                    if (!anySq || pen < bestPen)
-                    {
-                        anySq = true;
-                        bestPen = pen;
-                        bestSq = sqList[k];
-                    }
-                    if (bestPen == 0)
-                        return 0;
+                    initEval = {statPen, s.pos, true};
                 }
-                if (contributorsOut != nullptr && anySq && bestPen > 0)
+                else
                 {
+                    std::array<TilePoint, ENTRY_DIRECTIONS.size()> initSquares{};
+                    const std::size_t initSqCount = selectDirectAdjForTurns(
+                        adjEntries, adjEntryCount, initMoveTurns, initSquares);
+                    initEval = evaluateDirectAdjMinPenalty(
+                        self, shooters, defenders, si, di, effFt, sAfterSame, maxWingPen, attBlockerOcc,
+                        initSquares.data(), initSqCount, d.pos, eligibleCovers, hasMinDefBound,
+                        sumMaxGrossPost, wingmanThreats, coverScratch);
+                }
+                if (!initEval.anyValidSq || initEval.pen == 0)
+                    return 0;
+                std::int32_t bestT = effFt;
+                bool bestMoved = !stationary;
+                MilliFunds bestPen = initEval.pen;
+                TilePoint bestSq = initEval.bestSq;
+                std::int32_t coverBudgetT = effFt;
+                bool coverBudgetMoved = !stationary;
+                // Directs can synchronize their Pass-2 strike turn with slower counter-cover teammates instead of retreating.
+                if (canDelayDirect)
+                {
+                    CoverBlockerOcc moveBlockerOcc = shooterOcc;
+                    moveBlockerOcc.ignoredTile = s.pos;
+                    MilliFunds bestDiscNet = ((arcNet - bestPen) * static_cast<MilliFunds>(maxFireTurn - bestT)) / maxFireTurn;
+                    for (std::int32_t candT = effFt + 1; candT < maxFireTurn; ++candT)
+                    {
+                        const MilliFunds remT = static_cast<MilliFunds>(maxFireTurn - candT);
+                        if ((arcNet * remT) / maxFireTurn <= bestDiscNet)
+                            break;
+                        if (canTargetEvadeFasterAttacker(self, s, d, si, di, candT, 0, defOccGrid, defOccGen, defOccGrid, &coverScratch))
+                            break;
+                        std::array<TilePoint, ENTRY_DIRECTIONS.size()> candSquares{};
+                        const int candMoveTurns = std::max<int>(1, candT - effReadyTurn + 1);
+                        const std::size_t candSqCount = selectDirectAdjForTurns(
+                            adjEntries, adjEntryCount, candMoveTurns, candSquares);
+                        sumMaxGrossPost = 0;
+                        sumMaxGrossFull = 0;
+                        collectEligibleCoverDefenders(
+                            self, defenders, si, di, {}, s, sAfterSame, candT, d.pos, s.maxR,
+                            hasMinDefBound, minDefRule, sumMaxGrossPost, sumMaxGrossFull, coverScratch);
+                        coverBudgetT = candT;
+                        coverBudgetMoved = true;
+                        IndirectRingEval candEval{};
+                        if (coverScratch.eligibleCovers.empty() || (hasMinDefBound && sumMaxGrossPost <= 0))
+                        {
+                            candEval = {0, candSqCount > 0 ? candSquares[0] : d.pos, true};
+                        }
+                        else
+                        {
+                            const MilliFunds minReqNet = static_cast<MilliFunds>(
+                                (static_cast<__int128>(bestDiscNet + 1) * static_cast<__int128>(maxFireTurn) +
+                                 static_cast<__int128>(remT - 1)) /
+                                static_cast<__int128>(remT));
+                            const MilliFunds candPenCap = std::min(maxWingPen, arcNet - minReqNet + 1);
+                            candEval = evaluateDirectAdjMinPenalty(
+                                self, shooters, defenders, si, di, candT, sAfterSame, candPenCap, moveBlockerOcc,
+                                candSquares.data(), candSqCount, d.pos, coverScratch.eligibleCovers, hasMinDefBound,
+                                sumMaxGrossPost, wingmanThreats, coverScratch);
+                        }
+                        if (!candEval.anyValidSq)
+                            continue;
+                        const MilliFunds candDiscNet = ((arcNet - candEval.pen) * remT) / maxFireTurn;
+                        if (candDiscNet > bestDiscNet)
+                        {
+                            bestDiscNet = candDiscNet;
+                            bestT = candT;
+                            bestMoved = true;
+                            bestPen = candEval.pen;
+                            bestSq = candEval.bestSq;
+                        }
+                        if (candEval.pen == 0)
+                            break;
+                    }
+                }
+                effFt = bestT;
+                if (contributorsOut != nullptr && bestPen > 0)
+                {
+                    const bool bestIsStationary = !bestMoved;
+                    if (coverBudgetT != bestT || coverBudgetMoved != bestMoved)
+                    {
+                        const TilePoint bestAnchor = bestIsStationary ? s.pos : d.pos;
+                        const int bestRadius = bestIsStationary ? 0 : s.maxR;
+                        sumMaxGrossPost = 0;
+                        sumMaxGrossFull = 0;
+                        collectEligibleCoverDefenders(
+                            self, defenders, si, di, {}, s, sAfterSame, bestT, bestAnchor, bestRadius,
+                            hasMinDefBound, minDefRule, sumMaxGrossPost, sumMaxGrossFull, coverScratch);
+                    }
+                    CoverBlockerOcc bestBlockerOcc = shooterOcc;
+                    bestBlockerOcc.ignoredTile = bestIsStationary ? INVALID_TILE : s.pos;
                     evaluateCoverPenaltyAtSquare(
-                        self, shooters, si, defenders, di, effFt, eligibleCovers,
-                        sAfterSame, arcNet, bestSq, 0, attBlockerOcc, wingmanThreats, contributorsOut, &coverScratch);
+                        self, shooters, si, defenders, di, bestT, coverScratch.eligibleCovers,
+                        sAfterSame, arcNet, bestSq, 0, bestBlockerOcc, wingmanThreats, contributorsOut, &coverScratch);
                 }
                 return bestPen;
             }
