@@ -2054,6 +2054,7 @@ namespace Coordinator
         static bool applyDeterredBranch(
             UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
+            const PreparedReplyPassPlan & prepared,
             std::span<const int> detSet,
             std::int32_t abandonedCapPts,
             const UnifiedTeamScore * pruneFloor,
@@ -2070,11 +2071,36 @@ namespace Coordinator
                 *improvedOut = false;
             if (branchCap != nullptr)
                 *branchCap = TileSweepForwardCapture{};
-            const VacateRetaliationResult detVac = evaluateVacate(self, eval, detSet);
+            ReplyPassEvaluation replayed;
+            const ReplyPassEvaluation * branch = &eval;
+            if (self.m_actingBoard.combat && std::ranges::any_of(eval.shots, [&](const ReplyPassShot & shot) {
+                    return std::ranges::find(detSet, shot.shooterIndex) != detSet.end();
+                }))
+            {
+                // Surviving shots consume the HP, movement and ammo of this reply only.
+                std::vector<OpeningLaneShot> surviving;
+                surviving.reserve(eval.shots.size());
+                for (const auto & shot : eval.shots)
+                {
+                    if (std::ranges::find(detSet, shot.shooterIndex) == detSet.end())
+                        surviving.push_back({shot.shooterIndex, shot.targetKnowledge, shot.firingTile});
+                }
+                ScopedReplyModeGuard guard(self.m_local, TacticalReply::Economic, NO_UNIT, &self.m_work);
+                replayed = finishReplyPassPlan(prepared, self.m_problem, self.m_actingBoard, false,
+                                               std::span<const OpeningLaneShot>(surviving));
+                if (self.m_workerNeedsMainThread || self.m_work < self.m_replayTariff)
+                    return false;
+                if (!replayed.valued())
+                    return true;
+                branch = &replayed;
+            }
+            const VacateRetaliationResult detVac = evaluateVacate(self, *branch, detSet);
+            // A replayed board already includes the consequences of withdrawing its shots.
+            const std::span<const int> outcomeDet = branch == &replayed ? std::span<const int>{} : detSet;
             const F1RetaliationResult detF1 =
-                self.computeF1RetaliationValue(eval, detVac.kills, detVac.strikes, false, detSet);
+                self.computeF1RetaliationValue(*branch, detVac.kills, detVac.strikes, false, outcomeDet);
             const UnifiedTeamScore detScore = evaluateOutcome(
-                self, eval, detVac.kills, detVac, detF1, detSet, abandonedCapPts, 0, pruneFloor,
+                self, *branch, detVac.kills, detVac, detF1, outcomeDet, abandonedCapPts, 0, pruneFloor,
                 workBefore, nullptr);
             if (self.m_workerNeedsMainThread)
                 return false;
@@ -2085,7 +2111,7 @@ namespace Coordinator
                 polScore = detScore;
                 if (branchCap != nullptr && polBestCap != nullptr && detScore.valid)
                 {
-                    populateCaptureReplyDetails(*branchCap, eval, detVac, detF1, detSet);
+                    populateCaptureReplyDetails(*branchCap, *branch, detVac, detF1, detSet);
                     *polBestCap = *branchCap;
                 }
                 if (trackEconSnap)
@@ -2197,6 +2223,7 @@ namespace Coordinator
         static bool tryDeterrenceSubset(
             UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
+            const PreparedReplyPassPlan & prepared,
             const std::vector<int> & candidate,
             std::int32_t abandonedCapPts,
             const UnifiedTeamScore * pruneFloor,
@@ -2218,7 +2245,7 @@ namespace Coordinator
             ranDeterredEval = true;
             bool stepImproved = false;
             if (!applyDeterredBranch(
-                    self, eval, candidate, abandonedCapPts, pruneFloor, workBefore,
+                    self, eval, prepared, candidate, abandonedCapPts, pruneFloor, workBefore,
                     trackEconSnap, polScore, bestEconConcededMask, bestEconTrWinEntries, &stepImproved,
                     branchCap, polBestCap))
                 return false;
@@ -4705,7 +4732,7 @@ namespace Coordinator
                 if (!execPunished.empty())
                 {
                     if (!EvalCoreHelper::tryDeterrenceSubset(
-                            *this, eval, execPunished, abandonedCapPts, pruneFloor, workBefore,
+                            *this, eval, sharedPrep, execPunished, abandonedCapPts, pruneFloor, workBefore,
                             pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                             bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
@@ -4713,7 +4740,7 @@ namespace Coordinator
                 if (polScore.valid && !losesToFloorBeforeDeter(polScore) && !allE0Shooters.empty())
                 {
                     if (!EvalCoreHelper::tryDeterrenceSubset(
-                            *this, eval, allE0Shooters, abandonedCapPts, pruneFloor, workBefore,
+                            *this, eval, sharedPrep, allE0Shooters, abandonedCapPts, pruneFloor, workBefore,
                             pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                             bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
@@ -4724,7 +4751,7 @@ namespace Coordinator
                     std::ranges::sort(detCaps);
                     detCaps.erase(std::unique(detCaps.begin(), detCaps.end()), detCaps.end());
                     if (!EvalCoreHelper::tryDeterrenceSubset(
-                            *this, eval, detCaps, abandonedCapPts, pruneFloor, workBefore,
+                            *this, eval, sharedPrep, detCaps, abandonedCapPts, pruneFloor, workBefore,
                             pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                             bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
@@ -4745,7 +4772,7 @@ namespace Coordinator
                                     break;
                                 const std::vector<int> trial = EvalCoreHelper::toggleDeterGroup(bestDeter, comp);
                                 if (!EvalCoreHelper::tryDeterrenceSubset(
-                                        *this, eval, trial, abandonedCapPts, pruneFloor, workBefore,
+                                        *this, eval, sharedPrep, trial, abandonedCapPts, pruneFloor, workBefore,
                                         pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                                         bestDeter, seenSubsets, improvedPass, branchCapPtr, polBestCapPtr))
                                     return worstScore;
@@ -4758,7 +4785,7 @@ namespace Coordinator
                             const std::array<int, 1> single{e};
                             const std::vector<int> trial = EvalCoreHelper::toggleDeterGroup(bestDeter, single);
                             if (!EvalCoreHelper::tryDeterrenceSubset(
-                                    *this, eval, trial, abandonedCapPts, pruneFloor, workBefore,
+                                    *this, eval, sharedPrep, trial, abandonedCapPts, pruneFloor, workBefore,
                                     pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                                     bestDeter, seenSubsets, improvedPass, branchCapPtr, polBestCapPtr))
                                 return worstScore;

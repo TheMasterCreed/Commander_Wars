@@ -5042,7 +5042,7 @@ namespace Coordinator
                 ? (s.realBefore - s.realAfter)
                 : static_cast<double>(std::max(0, s.hpStepsBefore - s.hpStepsAfter));
             if (shotDmg > 0.0)
-                simHp = engineHpAfterReply(simHp, shotDmg);
+                simHp = std::max(0.0, simHp - shotDmg);
         }
         if (!anyDeterredHit || simHp <= 0.0)
             return std::nullopt;
@@ -5870,7 +5870,8 @@ namespace Coordinator
                 const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
                 if (isTransportLoadBundle(cand.source.bundle))
                     continue;
-                const int lostOwn = std::max(0, actor.dayStartSteps - actor.stepsAfterOwnActions);
+                const int remaining = ceilHpSteps(isOnlyHitByDeterred(eval, ki, deterredShooters).value());
+                const int lostOwn = std::max(0, actor.dayStartSteps - remaining);
                 const bool deadOwn = actor.stepsAfterOwnActions <= 0;
                 for (CanonicalPlanActionKey & act : key)
                 {

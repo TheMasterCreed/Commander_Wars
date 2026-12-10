@@ -429,7 +429,8 @@ namespace Coordinator
                                                 std::vector<TilePoint> *alternativeFiringSquares = nullptr,
                                                 std::vector<OpeningRecruitWindow> *openingWindows = nullptr,
                                                 std::vector<OpeningLaneAction> *servicedShots = nullptr,
-                                                std::vector<int> *counterWeapons = nullptr);
+                                                std::vector<int> *counterWeapons = nullptr,
+                                                std::optional<std::span<const OpeningLaneShot>> fixedShots = std::nullopt);
 
     std::optional<PlanReplyRun> combatPlanReply(const ResolvedPlanReply &resolved,
                                                 std::span<const PlanReplyAction> actions,

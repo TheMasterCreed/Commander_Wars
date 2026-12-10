@@ -238,7 +238,8 @@ namespace Coordinator
     ReplyPassEvaluation finishReplyPassPlan(const PreparedReplyPassPlan & prepared,
                                             const MasterAssignmentProblem & problem,
                                             const ReplyBoard & board,
-                                            bool includeReplay = true);
+                                            bool includeReplay = true,
+                                            std::optional<std::span<const OpeningLaneShot>> fixedShots = std::nullopt);
 
     // Pure: the replay runs without reply prediction, so the problem's shared tally is never touched.
     ReplyPassEvaluation evaluateReplyPassPlan(const MasterAssignmentProblem & problem,

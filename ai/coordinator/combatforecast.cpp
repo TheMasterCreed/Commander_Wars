@@ -148,6 +148,7 @@ namespace Coordinator
             std::vector<OpeningRecruitWindow> *openingWindows;
             std::vector<OpeningLaneAction> *servicedShots;
             std::vector<int> *counterWeapons;
+            std::optional<std::span<const OpeningLaneShot>> fixedShots;
 
             static constexpr double NATIVE_HIT_SANITY_LIMIT = 10000.0;
             static constexpr double HP_TEN_SCALE = 10.0;
@@ -402,6 +403,10 @@ namespace Coordinator
             bool edgeAllowed(std::size_t edge, std::size_t s, std::size_t t)
             {
                 auto & pair = activePairs[edge];
+                if (fixedShots && (firedFrom.size() >= fixedShots->size() ||
+                    (*fixedShots)[firedFrom.size()].shooter != run.pool[s] ||
+                    (*fixedShots)[firedFrom.size()].target != targetUnits[t]))
+                    return false;
                 const auto * forced = prefix.next();
                 if (forced && (run.pool[s] != forced->shot.shooter || targetUnits[t] != forced->shot.target))
                 {
@@ -441,9 +446,13 @@ namespace Coordinator
                 }
                 const auto & entry = resolved.entries[t];
                 pair.firingOptions.clear();
-                const TilePoint fixed = forced
-                    ? forced->shot.from
-                    : (focus && terrain.containFrom != INVALID_TILE ? terrain.containFrom : reserved[id]);
+                TilePoint fixed = reserved[id];
+                if (forced)
+                    fixed = forced->shot.from;
+                else if (fixedShots)
+                    fixed = (*fixedShots)[firedFrom.size()].from;
+                else if (focus && terrain.containFrom != INVALID_TILE)
+                    fixed = terrain.containFrom;
                 pair.firing = position.firingTile(*pair.facts, fixed,
                                                   FiringTileScorer{*this, pair, entry, id, s, t, focus});
                 if (pair.firing == INVALID_TILE)
@@ -741,7 +750,7 @@ namespace Coordinator
 
             int victimPriority(std::size_t shooter, std::size_t victim) const
             {
-                if (prefix.next())
+                if (prefix.next() || fixedShots)
                 {
                     return 1;
                 }
@@ -1328,7 +1337,8 @@ namespace Coordinator
                                                        std::vector<TilePoint> *alternativeFiringSquares,
                                                        std::vector<OpeningRecruitWindow> *openingWindows,
                                                        std::vector<OpeningLaneAction> *servicedShots,
-                                                       std::vector<int> *counterWeapons)
+                                                       std::vector<int> *counterWeapons,
+                                                       std::optional<std::span<const OpeningLaneShot>> fixedShots)
     {
         CombatMovementCache::ReplyScratch localScratch;
         CombatMovementCache::ReplyScratch &scratch =
@@ -1530,7 +1540,7 @@ namespace Coordinator
             activePairs, counterLoad, spent, reserved, realHp, firedFrom, enemyReplyHp,
             trap, contain, prefix, orderedState, prepared, incompleteOpening,
             realAfter, lethalThreats, captureChips, recruitFight,
-            alternativeFiringSquares, openingWindows, servicedShots, counterWeapons};
+            alternativeFiringSquares, openingWindows, servicedShots, counterWeapons, fixedShots};
         planner.tryNewborn(false);
         run.reply = oneActionReplySparse(
             targets, run.pool, shooterOffsets, edgeTargets,
@@ -1551,7 +1561,8 @@ namespace Coordinator
                 return std::nullopt;
         }
         planner.tryNewborn(true);
-        if(incompleteOpening || !prefix.complete()) return std::nullopt;
+        if (incompleteOpening || !prefix.complete() || (fixedShots && firedFrom.size() != fixedShots->size()))
+            return std::nullopt;
         if (contain && trap.targetKnowledge!=NO_UNIT)
         {
             position.refreshExits(trap);

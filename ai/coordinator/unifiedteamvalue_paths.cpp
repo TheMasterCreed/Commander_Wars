@@ -2329,7 +2329,7 @@ namespace Coordinator
             if (ki < 0 || static_cast<std::size_t>(ki) >= m_unitCount)
                 continue;
             const std::size_t u = static_cast<std::size_t>(ki);
-            if (st.actorSlotForKi[u] != NO_UNIT)
+            if (st.actorSlotForKi[u] != NO_UNIT || m_local.units[u].enemy)
                 continue;
             const std::optional<double> detHp = !deterredShooters.empty()
                 ? isOnlyHitByDeterred(eval, ki, deterredShooters)
@@ -2384,10 +2384,7 @@ namespace Coordinator
             {
                 const std::size_t u = static_cast<std::size_t>(ki);
                 st.hpAfterOwn[u] = std::min(st.hpAfterOwn[u], static_cast<double>(hp));
-                if (st.isDeterredShooter[u] != 0 || hp <= 0)
-                    st.hpAfterReply[u] = std::min(st.hpAfterReply[u], static_cast<double>(hp));
-                else
-                    st.hpAfterReply[u] = st.hpAfterOwn[u];
+                st.hpAfterReply[u] = st.hpAfterOwn[u];
             }
         }
         for (const auto & s : eval.shots)
@@ -2416,29 +2413,18 @@ namespace Coordinator
                 ++st.ownTargetShotCount[t];
             }
         }
-        for (std::size_t u = 0; u < m_local.units.size(); ++u)
-        {
-            if (m_local.units[u].enemy && st.isDeterredShooter[u] == 0 && st.e0CounterCap[u] > 0 &&
-                m_local.units[u].replacementCost > 0)
-            {
-                const double ctrHp = static_cast<double>(st.e0CounterCap[u]) * UNIFIED_HP_STEPS_DOUBLE /
-                    static_cast<double>(m_local.units[u].replacementCost);
-                st.hpAfterReply[u] = std::max(0.0, st.hpAfterReply[u] - ctrHp);
-            }
-        }
-        for (const auto & [ki, hp] : eval.enemyReplyHp)
-        {
-            if (ki >= 0 && static_cast<std::size_t>(ki) < m_unitCount &&
-                st.isDeterredShooter[static_cast<std::size_t>(ki)] == 0)
-            {
-                const std::size_t u = static_cast<std::size_t>(ki);
-                st.hpAfterReply[u] = hp <= 0 ? 0.0 : std::min(st.hpAfterReply[u], static_cast<double>(hp));
-            }
-        }
         for (const auto & [eKi, _tile] : m_static->enemyUnits)
         {
             (void)_tile;
             const std::size_t u = static_cast<std::size_t>(eKi);
+            if (st.isDeterredShooter[u] == 0)
+            {
+                // The reply already includes the counter paid by each participating shooter.
+                if (const auto exact = eval.realAfterReply.find(eKi); exact != eval.realAfterReply.end())
+                    st.hpAfterReply[u] = std::min(st.hpAfterOwn[u], exact->second);
+                else if (const auto rounded = eval.enemyReplyHp.find(eKi); rounded != eval.enemyReplyHp.end())
+                    st.hpAfterReply[u] = std::min(st.hpAfterOwn[u], static_cast<double>(rounded->second));
+            }
             if (st.isDeterredShooter[u] == 0 && u < eval.combatLocations.size() &&
                 eval.combatLocations[u] != INVALID_TILE)
             {
