@@ -3953,9 +3953,11 @@ namespace Coordinator
                     std::int64_t{1}, TeamValueDetail::BIPARTITE_FLOW_SCALE);
                 const bool coverAdjusted = netAfter < physShareNet;
                 bestTurnOut[pa.di] = std::min(bestTurnOut[pa.di], ftAfter);
+                // Enforce simultaneous melee-slot caps on Turn-1 only; Pass-2 (ft >= 2) spans distinct future turns.
+                const bool consumesMelee = (ftAfter == 1 && s.minR == 1 && pa.timing.mc > 0);
                 ForwardArcCandidate arc{
                     pa.si, pa.di, ftAfter, horizon, cap, dLiveCap, netAfter,
-                    s.minR == 1 && pa.timing.mc > 0, pa.timing.meleeSlots, pa.trade.hit, coverAdjusted};
+                    consumesMelee, pa.timing.meleeSlots, pa.trade.hit, coverAdjusted};
                 candidatesOut.push_back(arc);
                 if (s.minR > 1)
                     indirectArcsOut.push_back(arc);
@@ -5076,17 +5078,35 @@ namespace Coordinator
             }
             if (!anyContestedPen)
                 return false;
-            winnerMeleeOnTarget.assign(dCount, 0);
+            bool anyT1Melee = false;
             for (const auto & pa : pendingArcs)
             {
-                if (pa.di >= dCount || pa.si >= winner.primaryTarget.size())
-                    continue;
-                if (winner.primaryTarget[pa.si] == static_cast<int>(pa.di) &&
-                    pa.si < winner.leftProfit.size() && winner.leftProfit[pa.si] > 0 &&
-                    shooters[pa.si].minR == 1 && pa.timing.mc > 0)
+                const std::int32_t paFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                if (paFt == 1 && shooters[pa.si].minR == 1 && pa.timing.mc > 0)
                 {
-                    ++winnerMeleeOnTarget[pa.di];
+                    anyT1Melee = true;
+                    break;
                 }
+            }
+            if (anyT1Melee)
+            {
+                winnerMeleeOnTarget.assign(dCount, 0);
+                for (const auto & pa : pendingArcs)
+                {
+                    const std::int32_t paFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                    if (paFt != 1 || pa.di >= dCount || pa.si >= winner.primaryTarget.size())
+                        continue;
+                    if (winner.primaryTarget[pa.si] == static_cast<int>(pa.di) &&
+                        pa.si < winner.leftProfit.size() && winner.leftProfit[pa.si] > 0 &&
+                        shooters[pa.si].minR == 1 && pa.timing.mc > 0)
+                    {
+                        ++winnerMeleeOnTarget[pa.di];
+                    }
+                }
+            }
+            else
+            {
+                winnerMeleeOnTarget.clear();
             }
             for (std::size_t ai = 0; ai < pendingArcs.size(); ++ai)
             {
@@ -5101,7 +5121,8 @@ namespace Coordinator
                     continue;
                 const bool hpSat = pa.di < winner.rightUsed.size() &&
                     winner.rightUsed[pa.di] >= TeamValueDetail::BIPARTITE_FLOW_SCALE;
-                const bool meleeSat = shooters[pa.si].minR == 1 && pa.timing.mc > 0 &&
+                const std::int32_t paFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                const bool meleeSat = anyT1Melee && paFt == 1 && shooters[pa.si].minR == 1 && pa.timing.mc > 0 &&
                     winnerMeleeOnTarget[pa.di] >= pa.timing.meleeSlots;
                 if (hpSat || meleeSat)
                     return true;
@@ -5170,7 +5191,9 @@ namespace Coordinator
                         continue;
                     const bool hpSat = pa.di < winner->rightUsed.size() &&
                         winner->rightUsed[pa.di] >= TeamValueDetail::BIPARTITE_FLOW_SCALE;
-                    const bool meleeSat = shooters[pa.si].minR == 1 && pa.timing.mc > 0 &&
+                    const std::int32_t paFt = pa.pullbackEligible ? pa.pbFt : pa.trade.ft;
+                    const bool meleeSat = !winnerMeleeOnTarget.empty() && paFt == 1 &&
+                        shooters[pa.si].minR == 1 && pa.timing.mc > 0 &&
                         winnerMeleeOnTarget[pa.di] >= pa.timing.meleeSlots;
                     if (!hpSat && !meleeSat)
                         continue;
