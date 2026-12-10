@@ -1936,11 +1936,13 @@ namespace Coordinator
             int h,
             TilePoint checkSq,
             int minR,
-            int maxR)
+            int maxR,
+            TilePoint * bestTileOut = nullptr)
         {
             const int effMin = std::max(1, minR);
             const int effMax = std::max(effMin, maxR);
             std::int32_t best = UNIFIED_UNREACHABLE_COST;
+            TilePoint bestTile = INVALID_TILE;
             if (effMin == 1 && effMax == 1)
             {
                 for (const EntryDirection dir : ENTRY_DIRECTIONS)
@@ -1953,8 +1955,13 @@ namespace Coordinator
                     const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
                         static_cast<std::size_t>(ax);
                     if (aCell < field.size() && field[aCell] < best)
+                    {
                         best = field[aCell];
+                        bestTile = TilePoint{ax, ay};
+                    }
                 }
+                if (bestTileOut != nullptr)
+                    *bestTileOut = bestTile;
                 return best;
             }
             const int y0 = std::max(0, checkSq.y - effMax);
@@ -1973,7 +1980,10 @@ namespace Coordinator
                     {
                         const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
                         if (aCell < field.size() && field[aCell] < best)
+                        {
                             best = field[aCell];
+                            bestTile = TilePoint{ax, ay};
+                        }
                     }
                 }
                 else
@@ -1984,7 +1994,10 @@ namespace Coordinator
                     {
                         const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
                         if (aCell < field.size() && field[aCell] < best)
+                        {
                             best = field[aCell];
+                            bestTile = TilePoint{ax, ay};
+                        }
                     }
                     const int rx0 = std::max(0, checkSq.x + dxMin);
                     const int rx1 = std::min(w - 1, checkSq.x + dxMax);
@@ -1992,11 +2005,117 @@ namespace Coordinator
                     {
                         const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
                         if (aCell < field.size() && field[aCell] < best)
+                        {
                             best = field[aCell];
+                            bestTile = TilePoint{ax, ay};
+                        }
                     }
                 }
             }
+            if (bestTileOut != nullptr)
+                *bestTileOut = bestTile;
             return best;
+        }
+
+        static bool ringExceedsTurnState(
+            const std::vector<std::int32_t> & field,
+            int w,
+            int h,
+            TilePoint checkSq,
+            int minR,
+            int maxR,
+            TilePoint pHint,
+            TilePoint sPos,
+            std::int64_t thresh)
+        {
+            const std::int32_t maxAllowed = thresh >= static_cast<std::int64_t>(UNIFIED_UNREACHABLE_COST)
+                ? (UNIFIED_UNREACHABLE_COST - 1)
+                : static_cast<std::int32_t>(thresh);
+            const int effMin = std::max(1, minR);
+            const int effMax = std::max(effMin, maxR);
+            if (pHint != INVALID_TILE)
+            {
+                const int mdHint = manhattanDistance(pHint, checkSq);
+                if (mdHint >= effMin && mdHint <= effMax)
+                    return false;
+            }
+            if (effMin == 1 && effMax == 1)
+            {
+                for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                {
+                    const StepVector sv = entryStep(dir);
+                    const int ax = checkSq.x + sv.dx;
+                    const int ay = checkSq.y + sv.dy;
+                    if (ax < 0 || ax >= w || ay < 0 || ay >= h)
+                        continue;
+                    const std::size_t aCell = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w) +
+                        static_cast<std::size_t>(ax);
+                    if (aCell < field.size() && field[aCell] <= maxAllowed)
+                        return false;
+                }
+                return true;
+            }
+            // Fast O(1) probe along the ring tile stepped from checkSq toward sPos before full ring scan.
+            const int dx = sPos.x - checkSq.x;
+            const int dy = sPos.y - checkSq.y;
+            const int absDx = std::abs(dx);
+            const int absDy = std::abs(dy);
+            const int totalD = absDx + absDy;
+            if (totalD >= effMin)
+            {
+                const int stepTotal = std::min(totalD, effMax);
+                const int stepX = (absDx * stepTotal) / totalD;
+                const int stepY = stepTotal - stepX;
+                const int px = checkSq.x + (dx >= 0 ? stepX : -stepX);
+                const int py = checkSq.y + (dy >= 0 ? stepY : -stepY);
+                if (px >= 0 && px < w && py >= 0 && py < h)
+                {
+                    const std::size_t pCell = static_cast<std::size_t>(py) * static_cast<std::size_t>(w) +
+                        static_cast<std::size_t>(px);
+                    if (pCell < field.size() && field[pCell] <= maxAllowed)
+                        return false;
+                }
+            }
+            const int y0 = std::max(0, checkSq.y - effMax);
+            const int y1 = std::min(h - 1, checkSq.y + effMax);
+            for (int ay = y0; ay <= y1; ++ay)
+            {
+                const int ady = std::abs(ay - checkSq.y);
+                const int dxMax = effMax - ady;
+                const int dxMin = std::max(0, effMin - ady);
+                const std::size_t rowOff = static_cast<std::size_t>(ay) * static_cast<std::size_t>(w);
+                if (dxMin == 0)
+                {
+                    const int lx0 = std::max(0, checkSq.x - dxMax);
+                    const int lx1 = std::min(w - 1, checkSq.x + dxMax);
+                    for (int ax = lx0; ax <= lx1; ++ax)
+                    {
+                        const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
+                        if (aCell < field.size() && field[aCell] <= maxAllowed)
+                            return false;
+                    }
+                }
+                else
+                {
+                    const int lx0 = std::max(0, checkSq.x - dxMax);
+                    const int lx1 = std::min(w - 1, checkSq.x - dxMin);
+                    for (int ax = lx0; ax <= lx1; ++ax)
+                    {
+                        const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
+                        if (aCell < field.size() && field[aCell] <= maxAllowed)
+                            return false;
+                    }
+                    const int rx0 = std::max(0, checkSq.x + dxMin);
+                    const int rx1 = std::min(w - 1, checkSq.x + dxMax);
+                    for (int ax = rx0; ax <= rx1; ++ax)
+                    {
+                        const std::size_t aCell = rowOff + static_cast<std::size_t>(ax);
+                        if (aCell < field.size() && field[aCell] <= maxAllowed)
+                            return false;
+                    }
+                }
+            }
+            return true;
         }
 
         static bool ringReachableCached(
@@ -2638,6 +2757,49 @@ namespace Coordinator
             }
         }
 
+        static bool isEvadeEscapeTile(
+            const UnifiedTeamEvaluator & self,
+            const FwdUnitEntry & s,
+            const FwdUnitEntry & d,
+            const MobilityCostGrid & dGrid,
+            const std::vector<std::int32_t> & dField,
+            const std::vector<std::int32_t> * sField,
+            std::int32_t st0,
+            TilePoint pHint,
+            std::int32_t maxDState,
+            std::uint32_t oppOccGen,
+            const std::vector<std::uint32_t> & oppOccGrid,
+            std::uint32_t defOccGen,
+            const std::vector<std::uint32_t> & defOccGrid,
+            int qx,
+            int qy)
+        {
+            const int w = self.m_local.width;
+            const int h = self.m_local.height;
+            if (qx < 0 || qx >= w || qy < 0 || qy >= h)
+                return false;
+            const TilePoint q{qx, qy};
+            if (q == d.pos || !UnifiedTeamEvaluator::tileEnterable(dGrid, q))
+                return false;
+            const std::size_t idx = static_cast<std::size_t>(qy) * static_cast<std::size_t>(w) +
+                static_cast<std::size_t>(qx);
+            const std::int32_t dState = dField[idx];
+            if (dState <= 0 || dState > maxDState)
+                return false;
+            if (!d.ignoresCollision && ((oppOccGen != 0 && oppOccGrid[idx] == oppOccGen) ||
+                (defOccGen != 0 && defOccGrid[idx] == defOccGen)))
+                return false;
+            if (s.move <= 0)
+            {
+                const int md = manhattanDistance(s.pos, q);
+                return md < s.minR || md > s.maxR;
+            }
+            const int kTurns = (dState + d.move - 1) / d.move;
+            const std::int64_t thresh = static_cast<std::int64_t>(st0) +
+                static_cast<std::int64_t>(kTurns) * static_cast<std::int64_t>(s.move);
+            return ringExceedsTurnState(*sField, w, h, q, s.minR, s.maxR, pHint, s.pos, thresh);
+        }
+
         static bool canTargetEvadeFasterAttacker(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & s,
@@ -2648,25 +2810,76 @@ namespace Coordinator
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid)
         {
-            if (ft <= 1 || d.move <= 0 || d.readyTurn > ft || s.move >= d.move || d.grid < 0 ||
+            // When both s and d already spent Turn 1 (movedInF1 + s.readyTurn >= 2), d acts on turn ft before s.
+            const int dEscapeMoves = (d.movedInF1 && s.readyTurn >= 2) ? (ft - d.readyTurn + 1) : (ft - d.readyTurn);
+            if (ft <= 1 || d.move <= 0 || dEscapeMoves <= 0 || d.grid < 0 ||
                 static_cast<std::size_t>(d.grid) >= self.m_local.grids.size())
                 return false;
-            // Unarmed faster targets evade slower pursuers; immobile (move==0) shooters cannot pursue mobile units at ft >= 2.
-            if (s.move > 0 && d.hasWeapons)
+            const int dEffGrid = self.effectiveGridId(d.grid);
+            const int sEffGrid = self.effectiveGridId(s.grid);
+            if (dEffGrid < 0 || static_cast<std::size_t>(dEffGrid) >= self.m_local.grids.size())
                 return false;
-            const auto & dGrid = self.m_local.grids[static_cast<std::size_t>(d.grid)];
-            for (const EntryDirection dir : ENTRY_DIRECTIONS)
+            // Identical terrain grid with equal/faster pursuer: target can never widen the gap.
+            if (s.move > 0 && sEffGrid == dEffGrid && s.move >= d.move)
+                return false;
+            const int w = self.m_local.width;
+            const int h = self.m_local.height;
+            const auto & dGrid = self.m_local.grids[static_cast<std::size_t>(dEffGrid)];
+            const std::vector<std::int32_t> * dField = self.forwardTurnSteppedField(dEffGrid, d.pos, d.move);
+            if (dField == nullptr || dField->size() != self.m_cellCount)
+                return false;
+            const std::int64_t rawDLimit = static_cast<std::int64_t>(dEscapeMoves) * static_cast<std::int64_t>(d.move);
+            const std::int32_t maxDState = rawDLimit >= static_cast<std::int64_t>(UNIFIED_UNREACHABLE_COST)
+                ? (UNIFIED_UNREACHABLE_COST - 1)
+                : static_cast<std::int32_t>(rawDLimit);
+            const std::vector<std::int32_t> * sField = nullptr;
+            std::int32_t st0 = 0;
+            TilePoint pHint = INVALID_TILE;
+            if (s.move > 0)
             {
-                const StepVector sv = entryStep(dir);
-                const TilePoint n{d.pos.x + sv.dx, d.pos.y + sv.dy};
-                if (!dGrid.onGrid(n.x, n.y) || !UnifiedTeamEvaluator::tileEnterable(dGrid, n))
-                    continue;
-                const std::size_t idx = static_cast<std::size_t>(n.y) * static_cast<std::size_t>(self.m_local.width) +
-                    static_cast<std::size_t>(n.x);
-                if (!d.ignoresCollision && ((oppOccGen != 0 && oppOccGrid[idx] == oppOccGen) ||
-                    (defOccGen != 0 && defOccGrid[idx] == defOccGen)))
-                    continue;
-                return true;
+                if (sEffGrid < 0 || static_cast<std::size_t>(sEffGrid) >= self.m_local.grids.size())
+                    return false;
+                sField = self.forwardTurnSteppedField(sEffGrid, s.pos, s.move);
+                if (sField == nullptr || sField->size() != self.m_cellCount)
+                    return false;
+                st0 = ringMinTurnStateInField(*sField, w, h, d.pos, s.minR, s.maxR, &pHint);
+                if (st0 >= UNIFIED_UNREACHABLE_COST)
+                    return true;
+            }
+            const int dMinStep = std::max(1, self.gridMinStepCost(dEffGrid));
+            const int maxReachDist = (dEscapeMoves * d.move) / dMinStep;
+            const int awayDx = d.pos.x >= s.pos.x ? 1 : -1;
+            const int awayDy = d.pos.y >= s.pos.y ? 1 : -1;
+            const int raySteps = std::min(maxReachDist, std::max(w, h));
+            const int oneTurnSteps = std::min(d.move / dMinStep, std::max(w, h));
+            // Probe cardinal away-rays first so open-field escapes terminate in O(1).
+            static constexpr std::size_t AWAY_PROBE_COUNT = 4;
+            const std::array<TilePoint, AWAY_PROBE_COUNT> probes{
+                TilePoint{std::clamp(d.pos.x + awayDx * raySteps, 0, w - 1), d.pos.y},
+                TilePoint{d.pos.x, std::clamp(d.pos.y + awayDy * raySteps, 0, h - 1)},
+                TilePoint{std::clamp(d.pos.x + awayDx * oneTurnSteps, 0, w - 1), d.pos.y},
+                TilePoint{d.pos.x, std::clamp(d.pos.y + awayDy * oneTurnSteps, 0, h - 1)}};
+            for (const TilePoint pr : probes)
+            {
+                if (isEvadeEscapeTile(self, s, d, dGrid, *dField, sField, st0, pHint, maxDState,
+                                      oppOccGen, oppOccGrid, defOccGen, defOccGrid, pr.x, pr.y))
+                    return true;
+            }
+            const int x0 = std::max(0, d.pos.x - maxReachDist);
+            const int x1 = std::min(w - 1, d.pos.x + maxReachDist);
+            const int y0 = std::max(0, d.pos.y - maxReachDist);
+            const int y1 = std::min(h - 1, d.pos.y + maxReachDist);
+            for (int qy = y0; qy <= y1; ++qy)
+            {
+                const int remX = maxReachDist - std::abs(qy - d.pos.y);
+                const int lx0 = std::max(x0, d.pos.x - remX);
+                const int lx1 = std::min(x1, d.pos.x + remX);
+                for (int qx = lx0; qx <= lx1; ++qx)
+                {
+                    if (isEvadeEscapeTile(self, s, d, dGrid, *dField, sField, st0, pHint, maxDState,
+                                          oppOccGen, oppOccGrid, defOccGen, defOccGrid, qx, qy))
+                        return true;
+                }
             }
             return false;
         }
