@@ -3836,7 +3836,8 @@ namespace Coordinator
             std::uint8_t adjMask = 0;
             if (!usedFromTileT1 && s.minR == 1 && mc > 0)
             {
-                if (!s.ignoresCollision)
+                // Turn-0 blockers delay immediate F1 melee only, not eternal Pass-2 arrival.
+                if (ft == 1 && !s.ignoresCollision)
                 {
                     const int bt = minBreachTurnsFor(self, s, d, defOccGen, defOccGrid, defKiGrid, meleeSlots);
                     ft += bt;
