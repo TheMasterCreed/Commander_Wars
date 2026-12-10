@@ -2532,6 +2532,261 @@ namespace V511RegressionTests
             return mirrorEnemyCapper ? s.ownCaptureRisk : s.postReplyStock;
         }
 
+        bool checkLawATWithdrawalReplay(bool mirrored)
+        {
+            static constexpr int width = 3, height = 1, target = 0, opener = 1, finisher = 2;
+            static constexpr int moveCost = 1, meleeRange = 1;
+            static constexpr int firstId = 8312, secondId = 8313, thirdId = 8314;
+            static constexpr double openingDamage = 70.0, finishingDamage = 60.0, counterDamage = 50.0;
+            static constexpr double expectedTargetHp = 4.0;
+            const auto mirror = [mirrored](int x) { return TilePoint{mirrored ? width - 1 - x : x, 0}; };
+            const TilePoint targetTile = mirror(1), openingTile = mirror(0), finishingTile = mirror(2);
+            CombatTerrain terrain;
+            terrain.width = width;
+            terrain.height = height;
+            terrain.grids = {makeGrid(width, height, [](int, int) { return moveCost; })};
+            terrain.units = {
+                makePawn(mirrored ? thirdId : firstId, targetTile, moveCost, COST_TANK, false, false, 0, 0),
+                makePawn(secondId, openingTile, moveCost, COST_INF, true, false, 0, 0),
+                makePawn(mirrored ? firstId : thirdId, finishingTile, moveCost, COST_HELI, true, false, 0, 0),
+            };
+            terrain.ownFire = [](int, TilePoint, int, double, double, std::array<int, 2>) { return OwnFireReport{}; };
+            std::int64_t work = TEST_WORK;
+            terrain.workLeft = &work;
+            auto tile = std::make_shared<ReplyTileFacts>();
+            tile->target = targetTile;
+            tile->shooters = {
+                {.shooterIndex = opener, .tile = openingTile, .dayStartHpSteps = UNIT_HP_STEPS,
+                 .distance = meleeRange, .live = true, .direct = true, .firingTiles = {openingTile}, .cost = COST_INF},
+                {.shooterIndex = finisher, .tile = finishingTile, .dayStartHpSteps = UNIT_HP_STEPS,
+                 .distance = meleeRange, .live = true, .direct = true, .firingTiles = {finishingTile}, .cost = COST_HELI},
+            };
+            auto facts = std::make_shared<ReplyFacts>();
+            facts->tile = tile;
+            facts->actorRealHp = UNIT_HP_STEPS;
+            facts->shots = {{.rawBase = openingDamage, .withAmmo = openingDamage, .counterRawBase = counterDamage},
+                            {.rawBase = finishingDamage, .withAmmo = finishingDamage, .counterRawBase = counterDamage}};
+            auto defender = makePosCand(target, targetTile, targetTile, COST_TANK);
+            defender.replyFacts = facts;
+            const int targetId = terrain.units[target].engineUnitId;
+            const std::array<PlanReplyAction, 1> actions{{{&defender, targetId, 0}}};
+            ResolvedPlanReply setup;
+            setup.targets = {{.target = {targetId, UNIT_HP_STEPS, COST_TANK}}};
+            setup.entries = {{.pFacts = facts.get(), .destination = targetTile, .shooterSlots = {0, 1}}};
+            setup.startHp = {{opener, UNIT_HP_STEPS}, {finisher, UNIT_HP_STEPS}};
+            const std::array full{OpeningLaneShot{opener, target, openingTile}, OpeningLaneShot{finisher, target, finishingTile}};
+            const std::span<const OpeningLaneShot> surviving = std::span<const OpeningLaneShot>(full).last(1);
+            std::vector<TilePoint> locations;
+            FlatIntMap<int> rounded;
+            FlatIntMap<double> real;
+            const auto run = [&](std::span<const OpeningLaneShot> shots) {
+                rounded.clear();
+                real.clear();
+                return combatPlanReply(setup, actions, terrain, locations, rounded, nullptr, &real, nullptr, nullptr,
+                                       nullptr, nullptr, nullptr, nullptr, nullptr, shots);
+            };
+            const auto doubleTap = run(full);
+            if (!doubleTap || doubleTap->reply.shots.size() != full.size() || doubleTap->reply.outcomes.front().hp != 0.0)
+                return false;
+            const auto withdrawn = run(surviving);
+            if (!withdrawn || withdrawn->reply.shots.size() != surviving.size() ||
+                withdrawn->reply.outcomes.front().hp != expectedTargetHp ||
+                !real.contains(opener) || real.at(opener) != UNIT_HP_STEPS || !real.contains(finisher))
+                return false;
+            const auto hpAfterCounter = real.at(finisher);
+            const auto survivorShot = withdrawn->reply.shots.front();
+            setup.entries.front().shooterSlots.erase(setup.entries.front().shooterSlots.begin());
+            const auto standalone = run(surviving);
+            if (!standalone || standalone->reply.shots.size() != surviving.size() || !real.contains(finisher))
+                return false;
+            const auto standaloneShot = standalone->reply.shots.front();
+            return standalone->reply.outcomes.front().hp == expectedTargetHp &&
+                hpAfterCounter < UNIT_HP_STEPS && hpAfterCounter == real.at(finisher) &&
+                survivorShot.targetCapital == standaloneShot.targetCapital &&
+                survivorShot.counterCost == standaloneShot.counterCost && survivorShot.firingTile == finishingTile;
+        }
+
+        bool checkLawAUAlternativeWave(bool mirrored)
+        {
+            static constexpr int width = 5, height = 4, melee = 1;
+            static constexpr int victim = 0, otherVictim = 1, heavy = 2;
+            static constexpr int cheapCount = 3;
+            static constexpr int firstCheap = heavy + 1;
+            static constexpr int sessionId = 8315;
+            static constexpr double lethalDamage = 100.0, waveDamage = 34.0;
+            const auto mirror = [mirrored](TilePoint tile) {
+                if (mirrored)
+                    tile.x = width - 1 - tile.x;
+                return tile;
+            };
+            const TilePoint victimTile = mirror({2, 1}), otherTile = mirror({1, 0}), heavyTile = mirror({2, 0});
+            const std::array cheapTiles{mirror({1, 1}), mirror({3, 1}), mirror({2, 2})};
+            CombatTerrain terrain;
+            terrain.width = width;
+            terrain.height = height;
+            terrain.grids = {makeGrid(width, height, [](int, int) { return melee; })};
+            terrain.units = {
+                makePawn(sessionId + victim, victimTile, melee, COST_TANK, false, false, 0, 0),
+                makePawn(sessionId + otherVictim, otherTile, melee, COST_INF, false, false, 0, 0),
+                makePawn(sessionId + heavy, heavyTile, melee, COST_TANK, true, false, 0, 0),
+            };
+            auto victimTileFacts = std::make_shared<ReplyTileFacts>();
+            auto otherTileFacts = std::make_shared<ReplyTileFacts>();
+            victimTileFacts->target = victimTile;
+            otherTileFacts->target = otherTile;
+            const auto addShooter = [](ReplyTileFacts & tile, int index, TilePoint from, MilliFunds cost) {
+                tile.shooters.push_back({.slot = index, .shooterIndex = index, .tile = from, .dayStartHpSteps = UNIT_HP_STEPS,
+                    .distance = melee, .live = true, .direct = true, .firingTiles = {from}, .cost = cost});
+            };
+            addShooter(*victimTileFacts, heavy, heavyTile, COST_TANK);
+            addShooter(*otherTileFacts, heavy, heavyTile, COST_TANK);
+            auto facts = std::make_shared<ReplyFacts>();
+            auto otherFacts = std::make_shared<ReplyFacts>();
+            facts->tile = victimTileFacts;
+            facts->actorRealHp = UNIT_HP_STEPS;
+            otherFacts->tile = otherTileFacts;
+            otherFacts->actorRealHp = UNIT_HP_STEPS;
+            facts->shots = {{.rawBase = lethalDamage, .withAmmo = lethalDamage}};
+            otherFacts->shots = facts->shots;
+            ResolvedPlanReply setup;
+            setup.startHp[heavy] = UNIT_HP_STEPS;
+            for (int i = 0; i < cheapCount; ++i)
+            {
+                const int index = firstCheap + i;
+                terrain.units.push_back(makePawn(sessionId + index, cheapTiles[i], melee, COST_INF, true, false, 0, 0));
+                addShooter(*victimTileFacts, index, cheapTiles[i], COST_INF);
+                facts->shots.push_back({.rawBase = waveDamage, .withAmmo = waveDamage});
+                setup.startHp[index] = UNIT_HP_STEPS;
+            }
+            auto target = makePosCand(victim, victimTile, victimTile, COST_TANK);
+            auto otherTarget = makePosCand(otherVictim, otherTile, otherTile, COST_INF);
+            target.replyFacts = facts;
+            otherTarget.replyFacts = otherFacts;
+            const std::array<PlanReplyAction, 2> actions{{
+                {&target, sessionId + victim, victim}, {&otherTarget, sessionId + otherVictim, otherVictim}}};
+            setup.targets = {{.target = {sessionId + victim, UNIT_HP_STEPS, COST_TANK}},
+                             {.target = {sessionId + otherVictim, UNIT_HP_STEPS, COST_INF}}};
+            setup.entries = {{.pFacts = facts.get(), .destination = victimTile, .shooterSlots = {0, 1, 2, 3}},
+                             {.pFacts = otherFacts.get(), .destination = otherTile, .shooterSlots = {0}}};
+            terrain.policy = TacticalReply::TargetUnit;
+            terrain.replyTarget = sessionId + victim;
+            terrain.ownFire = [](int, TilePoint, int, double, double, std::array<int, 2>) { return OwnFireReport{}; };
+            std::int64_t work = TEST_WORK;
+            terrain.workLeft = &work;
+            std::vector<TilePoint> locations;
+            FlatIntMap<int> remaining;
+            const auto run = [&](const ReplyWaveExclusions & exclusions) {
+                return combatPlanReply(setup, actions, terrain, locations, remaining, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, std::nullopt, exclusions);
+            };
+            const auto execute = run({});
+            if (!execute || execute->reply.shots.size() != 1 || execute->reply.shots.front().target != victim ||
+                execute->pool[execute->reply.shots.front().shooter] != heavy)
+                return false;
+            const std::array withdrawn{heavy};
+            const auto wave = run({.withdrawn = withdrawn});
+            if (!wave || wave->reply.shots.size() != cheapCount || !wave->reply.outcomes[victim].destroyed ||
+                wave->reply.outcomes[otherVictim].destroyed || !std::ranges::all_of(wave->reply.shots, [&](const auto & shot) {
+                    return shot.target == victim && wave->pool[shot.shooter] != heavy;
+                }))
+                return false;
+            const auto redeployed = run({.withdrawn = {}, .reassignedShooter = heavy, .reopenedTarget = victim});
+            if (!redeployed || redeployed->reply.shots.size() != cheapCount + 1 ||
+                !redeployed->reply.outcomes[victim].destroyed || !redeployed->reply.outcomes[otherVictim].destroyed ||
+                redeployed->pool[redeployed->reply.shots.back().shooter] != heavy ||
+                redeployed->reply.shots.back().target != otherVictim)
+                return false;
+
+            std::vector<KnownUnit> known;
+            std::vector<KnownUnitLink> links;
+            for (const auto & pawn : terrain.units)
+            {
+                known.push_back(makeKnown(pawn.tile, pawn.enemy ? 1 : 0, melee, melee, melee,
+                                           pawn.enemy, pawn.enemy, false));
+                links.push_back({pawn.engineUnitId, pawn.tile});
+            }
+            terrain.weapon = [](int attacker, int defender, int distance) {
+                if (distance == melee && attacker == heavy && (defender == victim || defender == otherVictim))
+                    return lethalDamage;
+                if (distance == melee && attacker >= firstCheap && defender == victim)
+                    return waveDamage;
+                return 0.0;
+            };
+            const auto loc = std::make_shared<CombatTerrain>(std::move(terrain));
+            const auto knowledge = BattlefieldKnowledge::forTest(width, height, known);
+            const auto built = buildProb(sessionId, links,
+                {{victim, sessionId + victim, {target}}, {otherVictim, sessionId + otherVictim, {otherTarget}}},
+                {NO_STOCK_ROW, NO_STOCK_ROW});
+            const auto field = makeEmptyField(width);
+            const auto board = mkBoard(width, height, loc);
+            UnifiedTeamEvaluator evaluator(*built.problem, knowledge, field, {}, *loc, board, 1, work,
+                                           neutralHqFn(), zeroSlotsFn());
+            const std::array team{0, 0};
+            const auto score = evaluator.evaluate(team);
+            return score.valid && score.realizedMaterial == -(COST_TANK + COST_INF);
+        }
+
+        bool checkLawAVBridgeHandoff(bool mirrored, bool chain)
+        {
+            static constexpr int width = 7, height = 2, lane = 1, melee = 1, transitMove = 2;
+            static constexpr int targetIndex = 0, followerIndex = 1, blockerIndex = 2;
+            static constexpr int firstChainX = 2, endChainX = 5;
+            static constexpr int fixtureId = 8324;
+            static constexpr double lethalDamage = 105.0;
+            const auto mirror = [mirrored](int x, int y) { return TilePoint{mirrored ? width - 1 - x : x, y}; };
+            const TilePoint targetTile = mirror(0, lane), bridge = mirror(1, lane), followerTile = mirror(1, 0);
+            CombatTerrain terrain;
+            terrain.width = width;
+            terrain.height = height;
+            terrain.grids = {makeGrid(width, height, [followerTile](int x, int y) {
+                return y == lane || TilePoint{x, y} == followerTile ? melee : IMPASSABLE_COST;
+            })};
+            terrain.units = {
+                makePawn(fixtureId + targetIndex, targetTile, 0, COST_HELI, false, true, 0, 0),
+                makePawn(fixtureId + followerIndex, followerTile, melee, COST_TANK, true, false, 0, 0),
+                makePawn(fixtureId + blockerIndex, bridge, chain ? melee : transitMove, COST_HTANK, true, false, 0, 0),
+            };
+            const int lastOccupied = chain ? endChainX - 1 : firstChainX;
+            for (int x = firstChainX; x <= lastOccupied; ++x)
+            {
+                terrain.units.push_back(makePawn(fixtureId + x + blockerIndex, mirror(x, lane), chain ? melee : 0,
+                                                 COST_INF, true, false, 0, 0));
+            }
+            auto facts = std::make_shared<ReplyFacts>();
+            auto tile = std::make_shared<ReplyTileFacts>();
+            tile->target = targetTile;
+            tile->shooters = {{.slot = followerIndex, .shooterIndex = followerIndex, .tile = followerTile,
+                .dayStartHpSteps = UNIT_HP_STEPS, .distance = melee, .live = true, .direct = true,
+                .firingTiles = {bridge}, .cost = COST_TANK}};
+            facts->tile = tile;
+            facts->actorRealHp = UNIT_HP_STEPS;
+            facts->shots = {{.rawBase = lethalDamage, .withAmmo = lethalDamage}};
+            auto target = makePosCand(targetIndex, targetTile, targetTile, COST_HELI);
+            target.replyFacts = facts;
+            const std::array<PlanReplyAction, 1> actions{{{&target, fixtureId + targetIndex, targetIndex}}};
+            ResolvedPlanReply setup;
+            setup.targets = {{.target = {fixtureId + targetIndex, UNIT_HP_STEPS, COST_HELI}}};
+            setup.entries = {{.pFacts = facts.get(), .destination = targetTile, .shooterSlots = {0}}};
+            setup.startHp[followerIndex] = UNIT_HP_STEPS;
+            std::int64_t work = TEST_WORK;
+            terrain.workLeft = &work;
+            std::vector<TilePoint> locations;
+            FlatIntMap<int> remaining;
+            const auto reply = combatPlanReply(setup, actions, terrain, locations, remaining);
+            if (!reply || reply->reply.shots.size() != 1 || !reply->reply.outcomes.front().destroyed ||
+                reply->reply.shots.front().firingTile != bridge || locations[followerIndex] != bridge)
+                return false;
+            const TilePoint blockerEndpoint = mirror(chain ? firstChainX : firstChainX + 1, lane);
+            if (locations[blockerIndex] != blockerEndpoint)
+                return false;
+            for (int x = firstChainX; x <= lastOccupied; ++x)
+            {
+                if (locations[blockerIndex + 1 + x - firstChainX] != mirror(chain ? x + 1 : x, lane))
+                    return false;
+            }
+            return true;
+        }
+
         void testV514StructuralLawSuite(ExpectFn expect)
         {
             // 1A. Side-swap antisymmetry on capping + attacking + forward coverage (asymmetric board B vs swapSides(B)
@@ -6817,6 +7072,13 @@ namespace V511RegressionTests
                     expect(capGain > 0, l40eMsg.c_str());
                 }
             }
+            expect(checkLawATWithdrawalReplay(false) && checkLawATWithdrawalReplay(true),
+                   "v5.15(Law AT): withdrawing an opener replays the surviving shot and counter on both sides");
+            expect(checkLawAUAlternativeWave(false) && checkLawAUAlternativeWave(true),
+                   "v5.15(Law AU): withdrawing or redirecting a lethal opener admits a conserving replacement wave on both sides");
+            expect(checkLawAVBridgeHandoff(false, false) && checkLawAVBridgeHandoff(true, false) &&
+                   checkLawAVBridgeHandoff(false, true) && checkLawAVBridgeHandoff(true, true),
+                   "v5.15(Law AV): a legal pass-through or multi-vacater bridge handoff precedes the follower shot on both sides");
         }
 
         void testV515Cap1aTransportLaws(ExpectFn expect)
