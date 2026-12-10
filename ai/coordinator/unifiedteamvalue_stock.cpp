@@ -1537,11 +1537,14 @@ namespace Coordinator
                             hitRecord = matchSlot(masterRecs[uIdx]);
                     }
                     auto & records = self.m_fast->stockMemo->strategicTravel[ctxIdx];
-                    if (records.empty())
+                    if (records.size() < self.m_unitCount)
                         records.resize(self.m_unitCount);
-                    priorSlot = &records[uIdx];
-                    if (hitRecord == nullptr)
-                        hitRecord = matchSlot(*priorSlot);
+                    if (uIdx < records.size())
+                    {
+                        priorSlot = &records[uIdx];
+                        if (hitRecord == nullptr)
+                            hitRecord = matchSlot(*priorSlot);
+                    }
                 }
                 if (hitRecord != nullptr && self.m_work >= STRATEGIC_TRAVEL_HIT_WORK)
                 {
@@ -1692,8 +1695,11 @@ namespace Coordinator
                                     auto & rings = self.m_fast->stockMemo->overflowTravel[ctxIdx];
                                     if (rings.size() < self.m_unitCount)
                                         rings.resize(self.m_unitCount);
-                                    storeOverflowTravelRecord(
-                                        rings[uIdx], UnifiedTeamEvaluator::StockMemoState::OVERFLOW_TRAVEL_RING_CAP, rec);
+                                    if (uIdx < rings.size())
+                                    {
+                                        storeOverflowTravelRecord(
+                                            rings[uIdx], UnifiedTeamEvaluator::StockMemoState::OVERFLOW_TRAVEL_RING_CAP, rec);
+                                    }
                                 }
                                 else
                                 {
