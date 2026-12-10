@@ -1652,14 +1652,64 @@ namespace Coordinator
             list.insert(it, arcIdx);
         }
 
-        static void removeCoupledArc(std::vector<std::size_t> & list, std::size_t arcIdx)
+        struct CoupledResidualEdge
         {
-            const auto it = std::ranges::find(list, arcIdx);
-            if (it != list.end())
-                list.erase(it);
+            std::size_t u{0};
+            std::size_t v{0};
+            MilliFunds cost{0};
+            std::size_t arcIdx{0};
+            std::size_t subR{0};
+        };
+
+        static bool tryApplyCoupledTrial(
+            std::size_t rCount,
+            std::size_t aCount,
+            std::span<const CoupledRetArc> arcs,
+            std::span<const int> rightMaxMelee,
+            std::span<const std::size_t> trialAssigned,
+            MilliFunds curTotal,
+            std::vector<std::size_t> & assignedArc,
+            std::vector<std::vector<std::size_t>> & rightArcs,
+            std::vector<int> & rightMeleeUsed,
+            std::vector<MilliFunds> & rightVal,
+            MilliFunds & totalOut)
+        {
+            constexpr std::size_t NO_ARC = std::numeric_limits<std::size_t>::max();
+            std::vector<std::vector<std::size_t>> nextRightArcs(aCount);
+            std::vector<int> nextMelee(aCount, 0);
+            for (std::size_t ri = 0; ri < rCount; ++ri)
+            {
+                const std::size_t idx = trialAssigned[ri];
+                if (idx == NO_ARC)
+                    continue;
+                const auto & a = arcs[idx];
+                if (a.consumesMelee)
+                {
+                    ++nextMelee[a.ai];
+                    if (nextMelee[a.ai] > rightMaxMelee[a.ai])
+                        return false;
+                }
+                insertCoupledArcSorted(arcs, nextRightArcs[a.ai], idx);
+            }
+            std::vector<MilliFunds> nextRightVal(aCount, 0);
+            MilliFunds nextTotal = 0;
+            for (std::size_t ai = 0; ai < aCount; ++ai)
+            {
+                if (!nextRightArcs[ai].empty())
+                    nextRightVal[ai] = evalCoupledTargetProfit(arcs, nextRightArcs[ai], NO_ARC, NO_ARC);
+                nextTotal += nextRightVal[ai];
+            }
+            if (nextTotal <= curTotal)
+                return false;
+            assignedArc.assign(trialAssigned.begin(), trialAssigned.end());
+            rightArcs = std::move(nextRightArcs);
+            rightMeleeUsed = std::move(nextMelee);
+            rightVal = std::move(nextRightVal);
+            totalOut = nextTotal;
+            return true;
         }
 
-        // Exact 1-shot-per-retaliator submodular greedy + 1-move, 2-hop, and 2-cycle swap polish.
+        // Exact 1-shot-per-retaliator submodular greedy + zero-cap Bellman-Ford arbitrary K-hop path and K-cycle polish.
         static void assignCoupledRetaliators(
             std::size_t rCount,
             std::size_t aCount,
@@ -1668,6 +1718,8 @@ namespace Coordinator
             std::vector<int> & bestAiForR)
         {
             constexpr std::size_t NO_ARC = std::numeric_limits<std::size_t>::max();
+            constexpr MilliFunds INF_COST_DIV = 4;
+            constexpr MilliFunds INF_COST = std::numeric_limits<MilliFunds>::max() / INF_COST_DIV;
             bestAiForR.assign(rCount, -1);
             if (rCount == 0 || aCount == 0 || arcs.empty())
                 return;
@@ -1688,6 +1740,7 @@ namespace Coordinator
             std::vector<std::vector<std::size_t>> rightArcs(aCount);
             std::vector<int> rightMeleeUsed(aCount, 0);
             std::vector<MilliFunds> rightVal(aCount, 0);
+            MilliFunds curTotal = 0;
 
             for (;;)
             {
@@ -1722,150 +1775,266 @@ namespace Coordinator
                 insertCoupledArcSorted(arcs, rightArcs[chosen.ai], bestIdx);
                 if (chosen.consumesMelee)
                     ++rightMeleeUsed[chosen.ai];
+                curTotal += bestNewVal - rightVal[chosen.ai];
                 rightVal[chosen.ai] = bestNewVal;
             }
 
+            std::vector<std::size_t> assignedList;
+            std::vector<CoupledResidualEdge> edges;
+            std::vector<MilliFunds> dist;
+            std::vector<std::size_t> parentNode;
+            std::vector<std::size_t> parentEdge;
+            std::vector<MilliFunds> distPrev;
+            std::vector<std::size_t> parentNodePrev;
+            std::vector<std::size_t> parentEdgePrev;
+            std::vector<std::size_t> trialAssigned;
+            std::vector<std::uint8_t> seenNode;
+            std::vector<std::pair<MilliFunds, std::size_t>> improvingSinks;
+
             for (;;)
             {
-                bool improved = false;
+                assignedList.clear();
                 for (std::size_t ri = 0; ri < rCount; ++ri)
                 {
+                    if (assignedArc[ri] != NO_ARC)
+                        assignedList.push_back(ri);
+                }
+                const std::size_t mCount = assignedList.size();
+                const std::size_t vCount = 1 + mCount + aCount;
+                edges.clear();
+                // 1. SRC -> node(i): vacate r_i from a(r_i), optionally backfilling with best unassigned retaliator.
+                for (std::size_t i = 0; i < mCount; ++i)
+                {
+                    const std::size_t ri = assignedList[i];
                     const std::size_t oldIdx = assignedArc[ri];
-                    const std::size_t oldAi = oldIdx != NO_ARC ? arcs[oldIdx].ai : NO_ARC;
-                    const bool oldMelee = oldIdx != NO_ARC && arcs[oldIdx].consumesMelee;
-                    const MilliFunds oldWithout = oldIdx != NO_ARC
-                        ? evalCoupledTargetProfit(arcs, rightArcs[oldAi], oldIdx, NO_ARC) : 0;
-                    const MilliFunds lossOld = oldIdx != NO_ARC ? (rightVal[oldAi] - oldWithout) : 0;
-                    MilliFunds bestDelta = 0;
-                    std::size_t bestNewIdx = NO_ARC;
+                    const std::size_t oldAi = arcs[oldIdx].ai;
+                    const int oldMelee = static_cast<int>(arcs[oldIdx].consumesMelee);
+                    MilliFunds bestGain = evalCoupledTargetProfit(arcs, rightArcs[oldAi], oldIdx, NO_ARC) - rightVal[oldAi];
                     std::size_t bestSubR = NO_ARC;
                     std::size_t bestSubIdx = NO_ARC;
-                    for (const std::size_t idx : leftAdj[ri])
+                    for (const std::size_t subIdx : rightCandArcs[oldAi])
                     {
-                        if (idx == oldIdx)
+                        const std::size_t subR = arcs[subIdx].ri;
+                        if (subR == ri || assignedArc[subR] != NO_ARC)
                             continue;
-                        const auto & a = arcs[idx];
-                        if (a.ai == oldAi)
+                        const int meleeAfter = rightMeleeUsed[oldAi] - oldMelee + static_cast<int>(arcs[subIdx].consumesMelee);
+                        if (meleeAfter > rightMaxMelee[oldAi])
                             continue;
-                        if (a.consumesMelee && rightMeleeUsed[a.ai] >= rightMaxMelee[a.ai])
-                            continue;
-                        const MilliFunds nv = evalCoupledTargetProfit(arcs, rightArcs[a.ai], NO_ARC, idx);
-                        const MilliFunds gainNew = nv - rightVal[a.ai];
-                        const MilliFunds delta1 = gainNew - lossOld;
-                        if (delta1 > bestDelta)
+                        const MilliFunds gain = evalCoupledTargetProfit(arcs, rightArcs[oldAi], oldIdx, subIdx) - rightVal[oldAi];
+                        if (gain > bestGain)
                         {
-                            bestDelta = delta1;
-                            bestNewIdx = idx;
-                            bestSubR = NO_ARC;
-                            bestSubIdx = NO_ARC;
-                        }
-                        if (oldIdx == NO_ARC)
-                            continue;
-                        // 2-hop swap: move ri from oldAi to a.ai and backfill oldAi with an unassigned retaliator.
-                        for (const std::size_t subIdx : rightCandArcs[oldAi])
-                        {
-                            const std::size_t subR = arcs[subIdx].ri;
-                            if (subR == ri || assignedArc[subR] != NO_ARC)
-                                continue;
-                            const int meleeAfter = rightMeleeUsed[oldAi] - static_cast<int>(oldMelee) +
-                                static_cast<int>(arcs[subIdx].consumesMelee);
-                            if (meleeAfter > rightMaxMelee[oldAi])
-                                continue;
-                            const MilliFunds oldWithSub = evalCoupledTargetProfit(arcs, rightArcs[oldAi], oldIdx, subIdx);
-                            const MilliFunds delta2 = gainNew + (oldWithSub - rightVal[oldAi]);
-                            if (delta2 > bestDelta)
-                            {
-                                bestDelta = delta2;
-                                bestNewIdx = idx;
-                                bestSubR = subR;
-                                bestSubIdx = subIdx;
-                            }
+                            bestGain = gain;
+                            bestSubR = subR;
+                            bestSubIdx = subIdx;
                         }
                     }
-                    if (bestDelta > 0 && bestNewIdx != NO_ARC)
+                    edges.push_back({0, 1 + i, -bestGain, bestSubIdx, bestSubR});
+                }
+                // 2. SRC -> snk(t): direct fill by best unassigned retaliator onto a target with free capacity.
+                for (std::size_t t = 0; t < aCount; ++t)
+                {
+                    MilliFunds bestGain = 0;
+                    std::size_t bestSubR = NO_ARC;
+                    std::size_t bestSubIdx = NO_ARC;
+                    for (const std::size_t subIdx : rightCandArcs[t])
                     {
-                        if (oldIdx != NO_ARC)
+                        const std::size_t subR = arcs[subIdx].ri;
+                        if (assignedArc[subR] != NO_ARC)
+                            continue;
+                        if (arcs[subIdx].consumesMelee && rightMeleeUsed[t] >= rightMaxMelee[t])
+                            continue;
+                        const MilliFunds gain = evalCoupledTargetProfit(arcs, rightArcs[t], NO_ARC, subIdx) - rightVal[t];
+                        if (gain > bestGain)
                         {
-                            removeCoupledArc(rightArcs[oldAi], oldIdx);
-                            if (oldMelee)
-                                --rightMeleeUsed[oldAi];
-                            rightVal[oldAi] = oldWithout;
+                            bestGain = gain;
+                            bestSubR = subR;
+                            bestSubIdx = subIdx;
                         }
-                        const auto & chosen = arcs[bestNewIdx];
-                        assignedArc[ri] = bestNewIdx;
-                        insertCoupledArcSorted(arcs, rightArcs[chosen.ai], bestNewIdx);
-                        if (chosen.consumesMelee)
-                            ++rightMeleeUsed[chosen.ai];
-                        rightVal[chosen.ai] = evalCoupledTargetProfit(arcs, rightArcs[chosen.ai], NO_ARC, NO_ARC);
-                        if (bestSubR != NO_ARC && bestSubIdx != NO_ARC)
+                    }
+                    if (bestGain > 0 && bestSubR != NO_ARC)
+                        edges.push_back({0, 1 + mCount + t, -bestGain, bestSubIdx, bestSubR});
+                }
+                // 3. node(i) -> node(j) (a_i != a_j) and node(i) -> snk(t) (t != a_i).
+                for (std::size_t i = 0; i < mCount; ++i)
+                {
+                    const std::size_t ri = assignedList[i];
+                    const std::size_t ai = arcs[assignedArc[ri]].ai;
+                    for (std::size_t j = 0; j < mCount; ++j)
+                    {
+                        if (i == j)
+                            continue;
+                        const std::size_t rj = assignedList[j];
+                        const std::size_t oldJ = assignedArc[rj];
+                        const std::size_t aj = arcs[oldJ].ai;
+                        if (aj == ai)
+                            continue;
+                        const int oldJMelee = static_cast<int>(arcs[oldJ].consumesMelee);
+                        bool hasCand = false;
+                        MilliFunds bestGain = std::numeric_limits<MilliFunds>::min();
+                        std::size_t bestCand = NO_ARC;
+                        for (const std::size_t candIdx : leftAdj[ri])
                         {
-                            assignedArc[bestSubR] = bestSubIdx;
-                            insertCoupledArcSorted(arcs, rightArcs[oldAi], bestSubIdx);
-                            if (arcs[bestSubIdx].consumesMelee)
-                                ++rightMeleeUsed[oldAi];
-                            rightVal[oldAi] = evalCoupledTargetProfit(arcs, rightArcs[oldAi], NO_ARC, NO_ARC);
+                            if (arcs[candIdx].ai != aj)
+                                continue;
+                            const int meleeAfter = rightMeleeUsed[aj] - oldJMelee + static_cast<int>(arcs[candIdx].consumesMelee);
+                            if (meleeAfter > rightMaxMelee[aj])
+                                continue;
+                            const MilliFunds gain = evalCoupledTargetProfit(arcs, rightArcs[aj], oldJ, candIdx) - rightVal[aj];
+                            if (!hasCand || gain > bestGain)
+                            {
+                                hasCand = true;
+                                bestGain = gain;
+                                bestCand = candIdx;
+                            }
                         }
-                        improved = true;
+                        if (hasCand)
+                            edges.push_back({1 + i, 1 + j, -bestGain, bestCand, NO_ARC});
+                    }
+                    for (const std::size_t candIdx : leftAdj[ri])
+                    {
+                        const std::size_t t = arcs[candIdx].ai;
+                        if (t == ai)
+                            continue;
+                        if (arcs[candIdx].consumesMelee && rightMeleeUsed[t] >= rightMaxMelee[t])
+                            continue;
+                        const MilliFunds gain = evalCoupledTargetProfit(arcs, rightArcs[t], NO_ARC, candIdx) - rightVal[t];
+                        edges.push_back({1 + i, 1 + mCount + t, -gain, candIdx, NO_ARC});
+                    }
+                }
+
+                dist.assign(vCount, INF_COST);
+                parentNode.assign(vCount, NO_ARC);
+                parentEdge.assign(vCount, NO_ARC);
+                dist[0] = 0;
+                for (std::size_t pass = 0; pass + 1 < vCount; ++pass)
+                {
+                    bool anyRelax = false;
+                    for (std::size_t ei = 0; ei < edges.size(); ++ei)
+                    {
+                        const auto & e = edges[ei];
+                        if (dist[e.u] >= INF_COST)
+                            continue;
+                        const MilliFunds nd = dist[e.u] + e.cost;
+                        if (nd < dist[e.v])
+                        {
+                            dist[e.v] = nd;
+                            parentNode[e.v] = e.u;
+                            parentEdge[e.v] = ei;
+                            anyRelax = true;
+                        }
+                    }
+                    if (!anyRelax)
                         break;
+                }
+                distPrev = dist;
+                parentNodePrev = parentNode;
+                parentEdgePrev = parentEdge;
+
+                bool improved = false;
+                // Detect and apply any positive-gain K-cycle (negative-cost cycle on the V-th Bellman-Ford pass).
+                for (std::size_t ei = 0; ei < edges.size() && !improved; ++ei)
+                {
+                    const auto & e = edges[ei];
+                    if (dist[e.u] >= INF_COST || dist[e.u] + e.cost >= dist[e.v])
+                        continue;
+                    dist[e.v] = dist[e.u] + e.cost;
+                    parentNode[e.v] = e.u;
+                    parentEdge[e.v] = ei;
+                    std::size_t cur = e.v;
+                    for (std::size_t step = 0; step < vCount && cur != NO_ARC; ++step)
+                        cur = parentNode[cur];
+                    if (cur == NO_ARC || cur == 0 || cur > mCount)
+                        continue;
+                    trialAssigned = assignedArc;
+                    std::size_t walk = cur;
+                    bool validCyc = true;
+                    seenNode.assign(vCount, 0);
+                    do
+                    {
+                        if (walk == NO_ARC || walk == 0 || walk > mCount || seenNode[walk] != 0)
+                        {
+                            validCyc = false;
+                            break;
+                        }
+                        seenNode[walk] = 1;
+                        const std::size_t pe = parentEdge[walk];
+                        if (pe == NO_ARC)
+                        {
+                            validCyc = false;
+                            break;
+                        }
+                        const auto & ce = edges[pe];
+                        if (ce.u == 0 || ce.u > mCount || ce.arcIdx == NO_ARC)
+                        {
+                            validCyc = false;
+                            break;
+                        }
+                        trialAssigned[assignedList[ce.u - 1]] = ce.arcIdx;
+                        walk = ce.u;
+                    } while (walk != cur);
+                    if (validCyc &&
+                        tryApplyCoupledTrial(rCount, aCount, arcs, rightMaxMelee, trialAssigned, curTotal,
+                                             assignedArc, rightArcs, rightMeleeUsed, rightVal, curTotal))
+                    {
+                        improved = true;
                     }
                 }
                 if (improved)
                     continue;
-                // Direct 2-cycle swap between two assigned retaliators on distinct targets.
-                for (std::size_t r1 = 0; r1 < rCount && !improved; ++r1)
+
+                // Apply best positive-gain K-hop augmenting path SRC -> ... -> snk(t).
+                improvingSinks.clear();
+                for (std::size_t t = 0; t < aCount; ++t)
                 {
-                    const std::size_t idx1 = assignedArc[r1];
-                    if (idx1 == NO_ARC)
-                        continue;
-                    const std::size_t a1 = arcs[idx1].ai;
-                    for (std::size_t r2 = r1 + 1; r2 < rCount && !improved; ++r2)
+                    const std::size_t snk = 1 + mCount + t;
+                    if (distPrev[snk] < 0)
+                        improvingSinks.emplace_back(distPrev[snk], snk);
+                }
+                std::ranges::sort(improvingSinks);
+                for (const auto & [snkCost, snk] : improvingSinks)
+                {
+                    (void)snkCost;
+                    trialAssigned = assignedArc;
+                    seenNode.assign(vCount, 0);
+                    std::size_t walk = snk;
+                    bool validPath = true;
+                    while (walk != 0)
                     {
-                        const std::size_t idx2 = assignedArc[r2];
-                        if (idx2 == NO_ARC || arcs[idx2].ai == a1)
-                            continue;
-                        const std::size_t a2 = arcs[idx2].ai;
-                        std::size_t r1ToA2 = NO_ARC;
-                        for (const std::size_t cand : leftAdj[r1])
+                        if (walk == NO_ARC || seenNode[walk] != 0)
                         {
-                            if (arcs[cand].ai == a2)
-                            {
-                                r1ToA2 = cand;
-                                break;
-                            }
+                            validPath = false;
+                            break;
                         }
-                        std::size_t r2ToA1 = NO_ARC;
-                        for (const std::size_t cand : leftAdj[r2])
+                        seenNode[walk] = 1;
+                        const std::size_t pe = parentEdgePrev[walk];
+                        if (pe == NO_ARC)
                         {
-                            if (arcs[cand].ai == a1)
-                            {
-                                r2ToA1 = cand;
-                                break;
-                            }
+                            validPath = false;
+                            break;
                         }
-                        if (r1ToA2 == NO_ARC || r2ToA1 == NO_ARC)
-                            continue;
-                        const int m1 = rightMeleeUsed[a1] - static_cast<int>(arcs[idx1].consumesMelee) +
-                            static_cast<int>(arcs[r2ToA1].consumesMelee);
-                        const int m2 = rightMeleeUsed[a2] - static_cast<int>(arcs[idx2].consumesMelee) +
-                            static_cast<int>(arcs[r1ToA2].consumesMelee);
-                        if (m1 > rightMaxMelee[a1] || m2 > rightMaxMelee[a2])
-                            continue;
-                        const MilliFunds nv1 = evalCoupledTargetProfit(arcs, rightArcs[a1], idx1, r2ToA1);
-                        const MilliFunds nv2 = evalCoupledTargetProfit(arcs, rightArcs[a2], idx2, r1ToA2);
-                        if ((nv1 + nv2) > (rightVal[a1] + rightVal[a2]))
+                        const auto & peEdge = edges[pe];
+                        if (peEdge.u == 0)
                         {
-                            removeCoupledArc(rightArcs[a1], idx1);
-                            removeCoupledArc(rightArcs[a2], idx2);
-                            insertCoupledArcSorted(arcs, rightArcs[a1], r2ToA1);
-                            insertCoupledArcSorted(arcs, rightArcs[a2], r1ToA2);
-                            rightMeleeUsed[a1] = m1;
-                            rightMeleeUsed[a2] = m2;
-                            rightVal[a1] = nv1;
-                            rightVal[a2] = nv2;
-                            assignedArc[r1] = r1ToA2;
-                            assignedArc[r2] = r2ToA1;
-                            improved = true;
+                            if (peEdge.subR != NO_ARC && peEdge.arcIdx != NO_ARC)
+                                trialAssigned[peEdge.subR] = peEdge.arcIdx;
                         }
+                        else if (peEdge.u <= mCount && peEdge.arcIdx != NO_ARC)
+                        {
+                            trialAssigned[assignedList[peEdge.u - 1]] = peEdge.arcIdx;
+                        }
+                        else
+                        {
+                            validPath = false;
+                            break;
+                        }
+                        walk = peEdge.u;
+                    }
+                    if (validPath &&
+                        tryApplyCoupledTrial(rCount, aCount, arcs, rightMaxMelee, trialAssigned, curTotal,
+                                             assignedArc, rightArcs, rightMeleeUsed, rightVal, curTotal))
+                    {
+                        improved = true;
+                        break;
                     }
                 }
                 if (!improved)
