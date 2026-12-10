@@ -65,12 +65,20 @@ namespace Coordinator
             MilliFunds net{0};
         };
 
+        struct IndirectRingEntry
+        {
+            TilePoint sq{INVALID_TILE};
+            int moveTurns{0};
+            bool isDefOcc{false};
+        };
+
         std::vector<EligibleCoverDefender> eligibleCovers;
         std::vector<CoverContributor> sqContributors;
         std::vector<CoverContributor> bestSqContributors;
         std::vector<CoverContributor> allContributors;
         std::vector<TilePoint> ringSquares;
         std::vector<TilePoint> ringOccFallback;
+        std::vector<IndirectRingEntry> ringEntries;
         std::vector<std::vector<ShooterCoverBase>> coverBaseByShooter;
         std::vector<std::uint8_t> coverBaseReady;
         std::size_t sideCellCount{0};
@@ -1503,21 +1511,19 @@ namespace Coordinator
             return minTurns;
         }
 
-        static bool collectReachableIndirectRingSquares(
+        static int prescanIndirectRingSquares(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & s,
             const FwdUnitEntry & d,
-            int maxMoveTurns,
+            int maxMoveTurnsLimit,
             std::uint32_t defOccGen,
             const std::vector<std::uint32_t> & defOccGrid,
-            std::vector<TilePoint> & out,
-            std::vector<TilePoint> & occFallback)
+            std::vector<UnifiedTeamEvaluator::CoverEvalScratch::IndirectRingEntry> & outEntries)
         {
-            out.clear();
-            occFallback.clear();
+            outEntries.clear();
             const int sEffGrid = self.effectiveGridId(s.grid);
             if (s.move <= 0 || sEffGrid < 0 || static_cast<std::size_t>(sEffGrid) >= self.m_local.grids.size())
-                return false;
+                return 0;
             const auto & sGrid = self.m_local.grids[static_cast<std::size_t>(sEffGrid)];
             const int sMinStep = self.gridMinStepCost(sEffGrid);
             const int mapWidth = self.m_local.width;
@@ -1526,6 +1532,7 @@ namespace Coordinator
             const int x1 = std::min(self.m_local.width - 1, d.pos.x + s.maxR);
             const int y0 = std::max(0, d.pos.y - s.maxR);
             const int y1 = std::min(self.m_local.height - 1, d.pos.y + s.maxR);
+            int maxTurnsSeen = 0;
             for (int sy = y0; sy <= y1; ++sy)
             {
                 for (int sx = x0; sx <= x1; ++sx)
@@ -1541,25 +1548,23 @@ namespace Coordinator
                         : 0;
                     const bool isDefOcc = defOccGen != 0 && mapWidth > 0 &&
                         cell < defOccGrid.size() && defOccGrid[cell] == defOccGen;
-                    // Skip occupied fallback work once any open ring square has been found.
-                    if (isDefOcc && !out.empty())
-                        continue;
+                    int turns = 1;
                     if (sTurnField != nullptr)
                     {
                         if (cell >= sTurnField->size())
                             continue;
                         const std::int32_t st = (*sTurnField)[cell];
-                        if (st >= UNIFIED_UNREACHABLE_COST ||
-                            TeamValueDetail::turnSteppedTurns(st, s.move) > maxMoveTurns)
-                        {
+                        if (st >= UNIFIED_UNREACHABLE_COST)
                             continue;
-                        }
+                        turns = TeamValueDetail::turnSteppedTurns(st, s.move);
+                        if (turns > maxMoveTurnsLimit)
+                            continue;
                     }
                     else
                     {
                         if (sMinStep >= 1 &&
                             static_cast<std::int64_t>(manhattanDistance(s.pos, sq)) * static_cast<std::int64_t>(sMinStep) >
-                                static_cast<std::int64_t>(s.move) * static_cast<std::int64_t>(maxMoveTurns))
+                                static_cast<std::int64_t>(s.move) * static_cast<std::int64_t>(maxMoveTurnsLimit))
                         {
                             continue;
                         }
@@ -1569,17 +1574,41 @@ namespace Coordinator
                         if (sDist > s.move)
                         {
                             const int stCost = self.unitTurnSteppedState(s.ki, s.pos, sq, s.move, false);
-                            if (stCost >= UNIFIED_UNREACHABLE_COST ||
-                                TeamValueDetail::turnSteppedTurns(stCost, s.move) > maxMoveTurns)
-                            {
+                            if (stCost >= UNIFIED_UNREACHABLE_COST)
                                 continue;
-                            }
+                            turns = TeamValueDetail::turnSteppedTurns(stCost, s.move);
+                            if (turns > maxMoveTurnsLimit)
+                                continue;
                         }
                     }
-                    if (isDefOcc)
-                        occFallback.push_back(sq);
-                    else
-                        out.push_back(sq);
+                    outEntries.push_back({sq, turns, isDefOcc});
+                    if (turns > maxTurnsSeen)
+                        maxTurnsSeen = turns;
+                }
+            }
+            return maxTurnsSeen;
+        }
+
+        static bool selectIndirectRingForTurns(
+            std::span<const UnifiedTeamEvaluator::CoverEvalScratch::IndirectRingEntry> entries,
+            int maxMoveTurns,
+            std::vector<TilePoint> & out,
+            std::vector<TilePoint> & occFallback)
+        {
+            out.clear();
+            occFallback.clear();
+            for (const auto & e : entries)
+            {
+                if (e.moveTurns > maxMoveTurns)
+                    continue;
+                if (e.isDefOcc)
+                {
+                    if (out.empty())
+                        occFallback.push_back(e.sq);
+                }
+                else
+                {
+                    out.push_back(e.sq);
                 }
             }
             if (out.empty() && !occFallback.empty())
@@ -2899,6 +2928,15 @@ namespace Coordinator
             // Indirects evaluate earliest-turn firing cover, then later-turn safe ring tiles if covered.
             const MilliFunds maxWingPen = std::min(arcNet, unitLiveTotalCap(s, sAfterSame));
             auto & ringSquares = coverScratch.ringSquares;
+            auto & ringEntries = coverScratch.ringEntries;
+            const int moveAndFireBonus = s.canMoveAndFire ? 1 : 0;
+            const int maxDelayMoveTurns = canDelayIndirect
+                ? std::max<int>(1, (maxFireTurn - 1) - effReadyTurn + moveAndFireBonus)
+                : 1;
+            bool ringPrescanned = false;
+            int prescanLimit = 0;
+            int maxRingTurnsSeen = 0;
+            int lastSelectedTurns = 0;
             std::size_t prevRingCount = 0;
             bool prevUsedOcc = false;
             bool initUsedOcc = false;
@@ -2914,8 +2952,16 @@ namespace Coordinator
             else
             {
                 const int maxMoveTurns = std::max<int>(1, effFt - effReadyTurn + (s.canMoveAndFire ? 1 : 0));
-                initUsedOcc = collectReachableIndirectRingSquares(
-                    self, s, d, maxMoveTurns, defOccGen, defOccGrid, ringSquares, coverScratch.ringOccFallback);
+                const bool hasTurnField = s.move > 0 && sEffGrid >= 0 &&
+                    static_cast<std::size_t>(sEffGrid) < self.m_local.grids.size() &&
+                    self.forwardTurnSteppedField(sEffGrid, s.pos, s.move) != nullptr;
+                // Pre-scan full delay horizon in one pass when O(1) turn field is available.
+                prescanLimit = (canDelayIndirect && hasTurnField) ? std::max(maxMoveTurns, maxDelayMoveTurns) : maxMoveTurns;
+                maxRingTurnsSeen = prescanIndirectRingSquares(
+                    self, s, d, prescanLimit, defOccGen, defOccGrid, ringEntries);
+                ringPrescanned = true;
+                initUsedOcc = selectIndirectRingForTurns(ringEntries, maxMoveTurns, ringSquares, coverScratch.ringOccFallback);
+                lastSelectedTurns = maxMoveTurns;
                 if (ringSquares.empty())
                 {
                     ringSquares.push_back(d.pos);
@@ -2950,8 +2996,20 @@ namespace Coordinator
                     if (canTargetEvadeFasterAttacker(self, s, d, candT, 0, defOccGrid, defOccGen, defOccGrid))
                         break;
                     const int candMoveTurns = std::max<int>(1, candT - effReadyTurn + (s.canMoveAndFire ? 1 : 0));
-                    const bool candUsedOcc = collectReachableIndirectRingSquares(
-                        self, s, d, candMoveTurns, defOccGen, defOccGrid, ringSquares, coverScratch.ringOccFallback);
+                    if (!ringPrescanned || candMoveTurns > prescanLimit)
+                    {
+                        prescanLimit = std::max(candMoveTurns, maxDelayMoveTurns);
+                        maxRingTurnsSeen = prescanIndirectRingSquares(
+                            self, s, d, prescanLimit, defOccGen, defOccGrid, ringEntries);
+                        ringPrescanned = true;
+                    }
+                    else if (lastSelectedTurns >= maxRingTurnsSeen && candMoveTurns >= lastSelectedTurns)
+                    {
+                        break;
+                    }
+                    const bool candUsedOcc = selectIndirectRingForTurns(
+                        ringEntries, candMoveTurns, ringSquares, coverScratch.ringOccFallback);
+                    lastSelectedTurns = candMoveTurns;
                     if (ringSquares.empty() || (candUsedOcc && !prevUsedOcc) ||
                         (ringSquares.size() == prevRingCount && candUsedOcc == prevUsedOcc))
                     {
@@ -2966,16 +3024,24 @@ namespace Coordinator
                         hasMinDefBound, minDefRule, sumMaxGrossPost, sumMaxGrossFull, coverScratch);
                     coverBudgetT = candT;
                     coverBudgetMoved = true;
-                    // Exact B&B penalty ceiling: any square at or above candPenCap cannot strictly beat bestDiscNet.
-                    const MilliFunds minReqNet = static_cast<MilliFunds>(
-                        (static_cast<__int128>(bestDiscNet + 1) * static_cast<__int128>(maxFireTurn) +
-                         static_cast<__int128>(remT - 1)) /
-                        static_cast<__int128>(remT));
-                    const MilliFunds candPenCap = std::min(maxWingPen, arcNet - minReqNet + 1);
-                    const IndirectRingEval candEval = evaluateIndirectRingMinPenalty(
-                        self, shooters, defenders, si, sAfterSame, candPenCap, moveBlockerOcc,
-                        ringSquares, coverScratch.eligibleCovers, hasMinDefBound, sumMaxGrossPost,
-                        wingmanThreats, coverScratch, candUsedOcc);
+                    IndirectRingEval candEval{};
+                    if (coverScratch.eligibleCovers.empty() || (hasMinDefBound && sumMaxGrossPost <= 0))
+                    {
+                        candEval = {0, ringSquares[0], true};
+                    }
+                    else
+                    {
+                        // Exact B&B penalty ceiling: any square at or above candPenCap cannot strictly beat bestDiscNet.
+                        const MilliFunds minReqNet = static_cast<MilliFunds>(
+                            (static_cast<__int128>(bestDiscNet + 1) * static_cast<__int128>(maxFireTurn) +
+                             static_cast<__int128>(remT - 1)) /
+                            static_cast<__int128>(remT));
+                        const MilliFunds candPenCap = std::min(maxWingPen, arcNet - minReqNet + 1);
+                        candEval = evaluateIndirectRingMinPenalty(
+                            self, shooters, defenders, si, sAfterSame, candPenCap, moveBlockerOcc,
+                            ringSquares, coverScratch.eligibleCovers, hasMinDefBound, sumMaxGrossPost,
+                            wingmanThreats, coverScratch, candUsedOcc);
+                    }
                     if (!candEval.anyValidSq)
                         continue;
                     const MilliFunds candDiscNet = ((arcNet - candEval.pen) * remT) / maxFireTurn;
