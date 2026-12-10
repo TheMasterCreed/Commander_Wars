@@ -2,6 +2,7 @@
 #include "ai/coordinator/economicledger.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -78,8 +79,23 @@ namespace Coordinator
     // Unit::setHp floors to the precision grid, and getHpRounded rounds that stored value up.
     double engineHpAfterReply(double hpBefore, double damage)
     {
-        return std::max(PrecisionGrid::floor(hpBefore - damage / FastBattleEstimate::HP_SCALE, ENGINE_HP_PRECISION),
-                        0.0);
+        const double hp = hpBefore - damage / FastBattleEstimate::HP_SCALE;
+        if (hp > 0.0 && hp <= UNIT_HP_STEPS)
+        {
+            const double scaledHp = hp * ENGINE_HP_PRECISION;
+            const auto lower = static_cast<std::int32_t>(scaledHp);
+            const double upper = static_cast<double>(lower + 1);
+            const double previous = std::bit_cast<double>(std::bit_cast<std::uint64_t>(upper) - 1);
+            const double tolerance = (upper - previous) * PrecisionGrid::BOUNDARY_ULPS;
+            // A floor changes only when the input snaps up to the next integer.
+            const double snapped = upper - scaledHp <= tolerance ? upper : static_cast<double>(lower);
+            return snapped / ENGINE_HP_PRECISION;
+        }
+        if (hp <= -1.0 / ENGINE_HP_PRECISION)
+        {
+            return 0.0;
+        }
+        return std::max(PrecisionGrid::floor(hp, ENGINE_HP_PRECISION), 0.0);
     }
 
     // Keep continuous HP valuations aligned with ReplacementCostPolicy sub-fund MilliFunds rounding.
@@ -92,6 +108,16 @@ namespace Coordinator
         const auto hundredths = std::clamp<MilliFunds>(std::llround(hp * HP_HUNDREDTHS_SCALE),
                                                        0, UNIT_HP_STEPS * HP_HUNDREDTHS_SCALE);
         constexpr std::int64_t denominator = UNIT_HP_STEPS * HP_HUNDREDTHS_SCALE;
+        if (cost % denominator == 0)
+        {
+            return (cost / denominator) * hundredths;
+        }
+        constexpr MilliFunds roundingOffset = denominator / 2;
+        constexpr MilliFunds maxNarrowCost = (std::numeric_limits<MilliFunds>::max() - roundingOffset) / denominator;
+        if (cost <= maxNarrowCost)
+        {
+            return (cost * hundredths + roundingOffset) / denominator;
+        }
         return divideRoundHalfAwayFromZero128(
             static_cast<__int128>(cost) * static_cast<__int128>(hundredths), denominator);
     }

@@ -7,6 +7,7 @@
 #include <bit>
 #include <cmath>
 #include <condition_variable>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -194,7 +195,7 @@ namespace Coordinator
         };
 
         static constexpr std::size_t SEE_MEMO_SETS = 2048;
-        static constexpr std::size_t SEE_PLYK_SETS = 4096;
+        static constexpr std::size_t SEE_PLYK_SETS = 16384;
         static constexpr std::size_t SEE_MEMO_WAYS = 4;
         static constexpr std::size_t SEE_MEMO_TOTAL = SEE_MEMO_SETS * SEE_MEMO_WAYS;
         static constexpr std::size_t SEE_PLYK_TOTAL = SEE_PLYK_SETS * SEE_MEMO_WAYS;
@@ -235,8 +236,30 @@ namespace Coordinator
         std::vector<MilliFunds> seeImmGain;
         std::vector<SeePlyCandidate> seePly2Cands;
         std::vector<SeePlyCandidate> seePly3Cands;
-        std::vector<std::size_t> seePly3Exposed;
+        struct SeeExposedResponder
+        {
+            std::size_t candidateIndex{0};
+            MilliFunds minGain{0};
+        };
+        std::vector<SeeExposedResponder> seePly3Exposed;
         std::vector<PendingSeeCover> pendingSeeCovers;
+
+        struct PullbackFireSquare
+        {
+            TilePoint tile{INVALID_TILE};
+            std::size_t cell{0};
+            MilliFunds upper{0};
+        };
+        struct PullbackOption
+        {
+            std::array<PullbackFireSquare, ENTRY_DIRECTIONS.size()> squares{};
+            std::size_t count{0};
+            std::size_t ordinal{0};
+            MilliFunds cap{0};
+            MilliFunds upper{0};
+            bool survives{false};
+        };
+        std::vector<PullbackOption> pullbackOptions;
 
         void resetForSide(std::size_t shooterCount, std::size_t defCount, std::size_t cellCount, int horizon)
         {
@@ -2090,7 +2113,7 @@ namespace Coordinator
             if (fast.coverSqGenFull.size() != cellCount)
             {
                 fast.coverSqGenFull.assign(cellCount, 0);
-                fast.coverSqValFull.assign(cellCount, 0);
+                fast.coverSqBoundsFull.resize(cellCount);
                 fast.curCoverSqFullGen = 1;
                 return fast.curCoverSqFullGen;
             }
@@ -2729,6 +2752,56 @@ namespace Coordinator
             return val;
         }
 
+        struct SeeUsedUnits
+        {
+            explicit SeeUsedUnits(std::vector<std::uint8_t> & scratch, std::size_t count, bool useBits)
+            {
+                if (!useBits)
+                {
+                    scratch.resize(count);
+                    fallback = scratch;
+                }
+            }
+
+            void reset(std::initializer_list<std::size_t> used)
+            {
+                bits = 0;
+                std::fill(fallback.begin(), fallback.end(), 0);
+                for (const std::size_t i : used)
+                    set(i);
+            }
+
+            bool contains(std::size_t i) const noexcept
+            {
+                return fallback.empty() ? (bits & (std::uint64_t{1} << i)) != 0 : fallback[i] != 0;
+            }
+
+            void set(std::size_t i) noexcept
+            {
+                if (fallback.empty())
+                    bits |= std::uint64_t{1} << i;
+                else
+                    fallback[i] = 1;
+            }
+
+            void unset(std::size_t i) noexcept
+            {
+                if (fallback.empty())
+                    bits &= ~(std::uint64_t{1} << i);
+                else
+                    fallback[i] = 0;
+            }
+
+            std::uint64_t bits{0};
+            std::span<std::uint8_t> fallback;
+        };
+
+        struct IndirectSeeWitness
+        {
+            std::uint64_t available{0};
+            std::uint64_t used{0};
+        };
+
         static std::pair<bool, TilePoint> selectIndirectExposedSquare(
             const UnifiedTeamEvaluator & self,
             const FwdUnitEntry & u,
@@ -2739,12 +2812,13 @@ namespace Coordinator
             int uEffGrid,
             const std::vector<std::int32_t> * uTurnField,
             std::span<const FwdUnitEntry> oppSide,
-            std::span<const std::uint8_t> oppUsed,
+            const SeeUsedUnits & oppUsed,
             bool oppIsShooterSide,
             int nextTurn,
             int horizon,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
-            bool checkSafetyOnly = false)
+            bool checkSafetyOnly = false,
+            IndirectSeeWitness * witness = nullptr)
         {
             if (nextTurn >= horizon)
                 return {true, u.pos};
@@ -2755,33 +2829,66 @@ namespace Coordinator
             bool wholeRingCovered = false;
             const auto & oppStepReach = oppIsShooterSide ? coverScratch.shootStepReach : coverScratch.defStepReach;
             const bool useDmgMask = coverScratch.seeDmgMasksValid && coverScratch.seeMetaGen == coverScratch.sideGen;
+            const auto threatReach = [&](std::size_t oi) {
+                const auto & opp = oppSide[oi];
+                const int turns = std::max(1, nextTurn - opp.readyTurn + 1);
+                const int moves = opp.canMoveAndFire ? turns : turns - 1;
+                if (moves <= 0 || opp.move <= 0)
+                    return opp.maxR;
+                const int step = oi < oppStepReach.size() ? oppStepReach[oi] : -1;
+                return step >= 0 ? step * moves + opp.maxR : -1;
+            };
+            std::uint64_t readyUsed = 0;
+            const auto safeSquare = [&](TilePoint square) -> std::pair<bool, TilePoint> {
+                if (witness != nullptr)
+                {
+                    *witness = {};
+                    for (std::uint64_t scan = readyUsed; scan != 0; scan &= scan - 1)
+                    {
+                        const auto oi = static_cast<std::size_t>(std::countr_zero(scan));
+                        const int reach = threatReach(oi);
+                        if (reach < 0 || manhattanDistance(oppSide[oi].pos, square) <= reach)
+                            witness->used |= std::uint64_t{1} << oi;
+                    }
+                }
+                return {true, square};
+            };
             if (useDmgMask)
             {
                 const auto & dmgMasks = oppIsShooterSide ? coverScratch.defDmgByShootMask : coverScratch.shootDmgByDefMask;
-                std::uint64_t mask = uIdx < dmgMasks.size() ? dmgMasks[uIdx] : 0;
+                const std::uint64_t all = uIdx < dmgMasks.size() ? dmgMasks[uIdx] : 0;
+                if (witness != nullptr)
+                {
+                    for (std::uint64_t scan = all & oppUsed.bits; scan != 0; scan &= scan - 1)
+                    {
+                        const auto oi = static_cast<std::size_t>(std::countr_zero(scan));
+                        if (oppSide[oi].readyTurn <= nextTurn)
+                            readyUsed |= std::uint64_t{1} << oi;
+                    }
+                    witness->used = readyUsed;
+                }
+                std::uint64_t mask = all & ~oppUsed.bits;
                 while (mask != 0)
                 {
                     const std::size_t oi = static_cast<std::size_t>(std::countr_zero(mask));
                     mask &= (mask - 1);
-                    if (oi < oppUsed.size() && oppUsed[oi] != 0)
-                        continue;
                     const auto & opp = oppSide[oi];
                     if (opp.readyTurn > nextTurn)
                         continue;
-                    const int oAvail = std::max(1, nextTurn - opp.readyTurn + 1);
-                    const int oMaxMoves = opp.canMoveAndFire ? oAvail : (oAvail - 1);
-                    int oMaxReach = opp.maxR;
-                    if (oMaxMoves > 0 && opp.move > 0)
-                    {
-                        const int sr = oppStepReach[oi];
-                        oMaxReach = sr >= 0 ? (sr * oMaxMoves + opp.maxR) : -1;
-                    }
+                    const int oMaxReach = threatReach(oi);
+                    const auto bit = std::uint64_t{1} << oi;
+                    if (witness != nullptr)
+                        witness->available |= bit;
                     // Triangle inequality: if any single threat covers targetSq + effMax, no ring tile can be safe.
                     if (oMaxReach < 0 || manhattanDistance(opp.pos, targetSq) + effMax <= oMaxReach)
                     {
                         wholeRingCovered = true;
                         if (checkSafetyOnly)
+                        {
+                            if (witness != nullptr)
+                                *witness = {bit, 0};
                             return {false, u.pos};
+                        }
                     }
                     oppThreats.push_back({opp.pos, oMaxReach});
                 }
@@ -2790,7 +2897,7 @@ namespace Coordinator
             {
                 for (std::size_t oi = 0; oi < oppSide.size(); ++oi)
                 {
-                    if (oi < oppUsed.size() && oppUsed[oi] != 0)
+                    if (oppUsed.contains(oi))
                         continue;
                     const auto & opp = oppSide[oi];
                     if (!opp.hasWeapons || opp.hp <= 0.0 || opp.readyTurn > nextTurn)
@@ -2845,7 +2952,7 @@ namespace Coordinator
                         }
                     }
                     if (!anyInReach)
-                        return {true, u.pos};
+                        return safeSquare(u.pos);
                 }
                 // Probe the 4 outer cardinal ring tips before full 48-tile ring scan (exact when anySafe is true).
                 for (const EntryDirection dir : ENTRY_DIRECTIONS)
@@ -2870,7 +2977,7 @@ namespace Coordinator
                         }
                     }
                     if (!anyInReach)
-                        return {true, pr};
+                        return safeSquare(pr);
                 }
             }
             const int y0 = std::max(0, targetSq.y - effMax);
@@ -2911,7 +3018,7 @@ namespace Coordinator
                     }
                     // Any reachable ring tile outside every remaining opponent's maxReach terminates next ply at 0.
                     if (!anyInReach)
-                        return {true, sq};
+                        return safeSquare(sq);
                     if (checkSafetyOnly || (foundSq && minOppDist < bestMinOppDist))
                         continue;
                     const int stars = fastDefenseAt(self, u.ki, sq).stars;
@@ -3136,10 +3243,14 @@ namespace Coordinator
             return setIdx * UnifiedTeamEvaluator::CoverEvalScratch::SEE_MEMO_WAYS;
         }
 
-        static std::size_t seePlyKMemoSetBase(std::uint64_t key) noexcept
+        static std::size_t seePlyKMemoSetBase(std::uint64_t key, double hp) noexcept
         {
             constexpr std::size_t SET_MASK = UnifiedTeamEvaluator::CoverEvalScratch::SEE_PLYK_SETS - 1;
-            const std::size_t setIdx = static_cast<std::size_t>((key * SPLITMIX_MUL1) >> SPLITMIX_SHIFT_3) & SET_MASK;
+            const auto hpIndex = hp >= 0.0 && hp <= UNIT_HP_STEPS
+                ? static_cast<std::uint64_t>(hp * HP_HUNDREDTHS_SCALE + 0.5)
+                : UnifiedTeamEvaluator::ForwardCombatMemoState::doubleBits(hp);
+            const auto hash = (key ^ (hpIndex * SPLITMIX_MUL2)) * SPLITMIX_MUL1;
+            const std::size_t setIdx = static_cast<std::size_t>(hash >> SPLITMIX_SHIFT_3) & SET_MASK;
             return setIdx * UnifiedTeamEvaluator::CoverEvalScratch::SEE_MEMO_WAYS;
         }
 
@@ -3178,6 +3289,7 @@ namespace Coordinator
                     return;
                 }
                 const int depCost = std::popcount(slot.usedShoot) + std::popcount(slot.usedDef) +
+                    std::popcount(slot.availShoot) + std::popcount(slot.availDef) +
                     (slot.bound == SeeBoundKind::Exact ? 0 : static_cast<int>(UnifiedTeamEvaluator::CoverEvalScratch::SEE_DMG_MASK_MAX_UNITS));
                 if (depCost > worstScore)
                 {
@@ -3221,7 +3333,7 @@ namespace Coordinator
             std::size_t uIdx,
             TilePoint sq,
             std::span<const FwdUnitEntry> oppSide,
-            std::span<const std::uint8_t> oppUsed,
+            const SeeUsedUnits & oppUsed,
             bool oppIsShooterSide,
             int nextTurn,
             int horizon,
@@ -3306,7 +3418,7 @@ namespace Coordinator
                         for (std::uint8_t k = 0; k < cachedN; ++k)
                         {
                             const std::size_t oi = entry.idx[k];
-                            if (oi >= oppUsed.size() || oppUsed[oi] == 0)
+                            if (!oppUsed.contains(oi))
                             {
                                 if (witnessAvailOut != nullptr)
                                     *witnessAvailOut |= (std::uint64_t{1} << oi);
@@ -3342,7 +3454,7 @@ namespace Coordinator
                     }
                     if (oMaxReach < 0 || manhattanDistance(opp.pos, sq) <= oMaxReach)
                     {
-                        if (oi < oppUsed.size() && oppUsed[oi] != 0)
+                        if (oppUsed.contains(oi))
                         {
                             usedBits |= (std::uint64_t{1} << oi);
                             continue;
@@ -3358,7 +3470,7 @@ namespace Coordinator
             }
             for (std::size_t oi = 0; oi < oppSide.size(); ++oi)
             {
-                if (oi < oppUsed.size() && oppUsed[oi] != 0)
+                if (oppUsed.contains(oi))
                     continue;
                 const auto & opp = oppSide[oi];
                 if (!opp.hasWeapons || opp.hp <= 0.0 || opp.readyTurn > nextTurn)
@@ -3408,7 +3520,7 @@ namespace Coordinator
             MilliFunds remH,
             MilliFunds baseH,
             std::span<const FwdUnitEntry> oppSide,
-            std::span<const std::uint8_t> oppUsed,
+            const SeeUsedUnits & oppUsed,
             bool deferSafetyCheck,
             bool hasMarginFloor,
             MilliFunds marginFloor,
@@ -3418,7 +3530,7 @@ namespace Coordinator
             MilliFunds exposedImmFloor = 0,
             std::uint64_t * oppSafetyAvailOut = nullptr,
             std::uint64_t * oppSafetyUsedOut = nullptr,
-            std::uint64_t curOppUsedMask = 0)
+            MilliFunds minImmGainExclusive = -1)
         {
             if (!u.hasWeapons || u.hp <= 0.0 || u.readyTurn > tK)
                 return false;
@@ -3453,6 +3565,34 @@ namespace Coordinator
             const double uBase = fastWeaponBaseDamage(self, u.ki, prevVictim.ki, u.minR, u.maxR, uDist, &coverScratch);
             if (uBase <= 0.0)
                 return false;
+            const double rawHit = terrainReducedDamage(vDef, uBase, u.hp, vHpSteps);
+            const double hit = engineShotDamage(rawHit);
+            if (hit <= 0.0)
+                return false;
+            const double vAfter = engineHpAfterReply(prevPostHp, hit);
+            const MilliFunds vLoss = maxVLoss - unitLiveTotalCap(prevVictim, vAfter);
+            if (minImmGainExclusive >= 0 && (vLoss * remH) / baseH <= minImmGainExclusive)
+                return false;
+            if (!deferSafetyCheck)
+            {
+                if (hasMarginFloor && marginFloor > 0)
+                {
+                    if ((vLoss * remH) / baseH < marginFloor)
+                        return false;
+                    if (u.maxR <= 1 && nextTurn < horizon)
+                    {
+                        const MilliFunds num = vLoss * remH - uCap0 * nextRemH;
+                        if (num <= 0 || (num + baseH - 1) / baseH < marginFloor)
+                            return false;
+                    }
+                }
+                else if (hasExposedImmFloor && exposedImmFloor > 0 && u.maxR <= 1 && nextTurn < horizon &&
+                         vLoss * remH <= uCap0 * nextRemH)
+                {
+                    if ((vLoss * remH) / baseH < exposedImmFloor)
+                        return false;
+                }
+            }
             const int w = self.m_local.width;
             const int h = self.m_local.height;
             int uEffGrid = -1;
@@ -3483,35 +3623,8 @@ namespace Coordinator
                         return false;
                 }
             }
-            const double rawHit = terrainReducedDamage(vDef, uBase, u.hp, vHpSteps);
-            const double hit = engineShotDamage(rawHit);
-            if (hit <= 0.0)
-                return false;
-            const double vAfter = engineHpAfterReply(prevPostHp, hit);
-            const MilliFunds vLoss = combatCapitalLoss(prevVictim.cost, prevPostHp, vAfter) +
-                lethalCargoLoss(prevVictim, vAfter);
-            if (!deferSafetyCheck)
-            {
-                if (hasMarginFloor && marginFloor > 0)
-                {
-                    if ((vLoss * remH) / baseH < marginFloor)
-                        return false;
-                    if (u.maxR <= 1 && nextTurn < horizon)
-                    {
-                        const MilliFunds num = vLoss * remH - uCap0 * nextRemH;
-                        if (num <= 0 || (num + baseH - 1) / baseH < marginFloor)
-                            return false;
-                    }
-                }
-                else if (hasExposedImmFloor && exposedImmFloor > 0 && u.maxR <= 1 && nextTurn < horizon &&
-                         vLoss * remH <= uCap0 * nextRemH)
-                {
-                    if ((vLoss * remH) / baseH < exposedImmFloor)
-                        return false;
-                }
-            }
             double uAfter = u.hp;
-            MilliFunds uCtrLoss = 0;
+            MilliFunds uLiveAfter = uCap0;
             TilePoint meleeSq = INVALID_TILE;
             if (vAfter > 0.0 && self.unitCanCounterAtDistance(prevVictim.ki, uDist))
             {
@@ -3533,10 +3646,10 @@ namespace Coordinator
                     }
                     const double rawCtr = sameActionCounterDamage(uDef, vCtrBase, prevPostHp, rawHit, ceilHpSteps(u.hp));
                     uAfter = engineHpAfterReply(u.hp, engineShotDamage(rawCtr));
-                    uCtrLoss = combatCapitalLoss(u.cost, u.hp, uAfter) + lethalCargoLoss(u, uAfter);
+                    uLiveAfter = unitLiveTotalCap(u, uAfter);
                 }
             }
-            const MilliFunds rawImmNet = vLoss - uCtrLoss;
+            const MilliFunds rawImmNet = vLoss - (uCap0 - uLiveAfter);
             if (rawImmNet <= 0)
                 return false;
             const MilliFunds immGain = (rawImmNet * remH) / baseH;
@@ -3552,18 +3665,15 @@ namespace Coordinator
                 if (uMove > 0 && uMaxMoves >= 1)
                 {
                     // Defer full exposed-square selection until after the ply winner is chosen.
+                    IndirectSeeWitness witness;
+                    const bool needWitness = oppSafetyAvailOut != nullptr || oppSafetyUsedOut != nullptr;
                     isSafe = selectIndirectExposedSquare(
-                        self, u, ui, prevSq, uMove, uMaxMoves, uEffGrid, uTurnField,
-                        oppSide, oppUsed, !isShooterTurn, nextTurn, horizon, coverScratch, true).first;
-                    if (coverScratch.seeDmgMasksValid)
-                    {
-                        const auto & oppMasks = (!isShooterTurn) ? coverScratch.defDmgByShootMask : coverScratch.shootDmgByDefMask;
-                        const std::uint64_t oppDM = ui < oppMasks.size() ? oppMasks[ui] : 0;
-                        if (isSafe && oppSafetyUsedOut != nullptr)
-                            *oppSafetyUsedOut |= (oppDM & curOppUsedMask);
-                        else if (!isSafe && oppSafetyAvailOut != nullptr)
-                            *oppSafetyAvailOut |= (oppDM & ~curOppUsedMask);
-                    }
+                        self, u, ui, prevSq, uMove, uMaxMoves, uEffGrid, uTurnField, oppSide, oppUsed,
+                        !isShooterTurn, nextTurn, horizon, coverScratch, true, needWitness ? &witness : nullptr).first;
+                    if (isSafe && oppSafetyUsedOut != nullptr)
+                        *oppSafetyUsedOut |= witness.used;
+                    else if (!isSafe && oppSafetyAvailOut != nullptr)
+                        *oppSafetyAvailOut |= witness.available;
                 }
                 else
                 {
@@ -3575,7 +3685,7 @@ namespace Coordinator
             // Law AR: scale exposed responder risk by (horizon - nextTurn)/baseH to match immGain horizon scaling.
             const MilliFunds uRisk = (deferSafetyCheck || isSafe)
                 ? 0
-                : ((unitLiveTotalCap(u, uAfter) * nextRemH) / baseH);
+                : ((uLiveAfter * nextRemH) / baseH);
             out = SeePlyCandidate{
                 ui, u.ki, immGain - uRisk, immGain, uRisk, uAfter, nextSq, meleeSq,
                 isSafe, u.maxR > 1, uStationary, uMove, uMaxMoves, uEffGrid, uTurnField};
@@ -3594,10 +3704,8 @@ namespace Coordinator
             int strikeTurn,
             int horizon,
             MilliFunds baseH,
-            std::uint64_t curShootMask,
-            std::uint64_t curDefMask,
-            std::vector<std::uint8_t> & usedShoot,
-            std::vector<std::uint8_t> & usedDef,
+            SeeUsedUnits & usedShoot,
+            SeeUsedUnits & usedDef,
             MilliFunds stopGe,
             MilliFunds stopLe,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
@@ -3611,6 +3719,8 @@ namespace Coordinator
                 return {0, SeeBoundKind::Exact};
             }
             const bool canWitness = coverScratch.seeDmgMasksValid && coverScratch.seeMetaGen == coverScratch.sideGen;
+            const auto curShootMask = usedShoot.bits;
+            const auto curDefMask = usedDef.bits;
             const int w = self.m_local.width;
             const int h = self.m_local.height;
             constexpr std::size_t PK_KEY_MAX_U8 = 255;
@@ -3637,7 +3747,7 @@ namespace Coordinator
                         (static_cast<std::uint64_t>(ply) << PK_KEY_PLY_SHIFT) |
                         (static_cast<std::uint64_t>(prevVictimIdx) << PK_KEY_UI_SHIFT) |
                         static_cast<std::uint64_t>(sqCell);
-                    pkBase = seePlyKMemoSetBase(pkKey);
+                    pkBase = seePlyKMemoSetBase(pkKey, prevPostHp);
                     canMemo = true;
                     constexpr std::size_t WAYS = UnifiedTeamEvaluator::CoverEvalScratch::SEE_MEMO_WAYS;
                     for (std::size_t wi = 0; wi < WAYS; ++wi)
@@ -3674,14 +3784,28 @@ namespace Coordinator
             std::uint64_t & wAvailOpp = isShooterTurn ? localW.availDef : localW.availShoot;
             std::uint64_t & wUsedOpp = isShooterTurn ? localW.usedDef : localW.usedShoot;
             const MilliFunds remH = static_cast<MilliFunds>(horizon - tK);
+            const MilliFunds prevVictimCap = unitLiveTotalCap(prevVictim, prevPostHp);
+            if (stopLe >= 0)
+            {
+                const __int128 numerator = static_cast<__int128>(prevVictimCap) * remH;
+                const __int128 cutoff = (static_cast<__int128>(stopLe) + 1) * baseH;
+                if (numerator < cutoff)
+                {
+                    const MilliFunds maxGain = numerator <= std::numeric_limits<MilliFunds>::max()
+                        ? static_cast<MilliFunds>(numerator) / baseH
+                        : static_cast<MilliFunds>(numerator / baseH);
+                    if (witnessOut != nullptr)
+                        *witnessOut = {};
+                    return {maxGain, SeeBoundKind::UpperBound};
+                }
+            }
             const TerrainDefenseRule vDef = fastDefenseAt(self, prevVictim.ki, prevSq);
             const int vHpSteps = ceilHpSteps(prevPostHp);
-            const MilliFunds prevVictimCap = unitLiveTotalCap(prevVictim, prevPostHp);
             bool foundBest = false;
             SeePlyCandidate best{};
             for (const std::size_t ui : activeOrder)
             {
-                if (usedMask[ui] != 0)
+                if (usedMask.contains(ui))
                     continue;
                 SeePlyCandidate nextCand{};
                 std::uint64_t sAvail = 0;
@@ -3692,7 +3816,7 @@ namespace Coordinator
                         prevSq, vDef, vHpSteps, isShooterTurn, tK, nextTurn, horizon, remH, baseH,
                         oppSide, oppUsed, false, foundBest && best.margin > 0, best.margin, coverScratch, nextCand,
                         foundBest && best.margin <= 0, bestImmFloor,
-                        canWitness ? &sAvail : nullptr, canWitness ? &sUsed : nullptr, curOppMask))
+                        canWitness ? &sAvail : nullptr, canWitness ? &sUsed : nullptr))
                 {
                     if (canWitness && activeSide[ui].maxR > 1)
                     {
@@ -3727,7 +3851,7 @@ namespace Coordinator
                             prevSq, vDef, vHpSteps, isShooterTurn, tK, nextTurn, horizon, remH, baseH,
                             oppSide, oppUsed, false, foundBest && best.margin > 0, best.margin, coverScratch, suCand,
                             foundBest && best.margin <= 0, bestImmFloor,
-                            &suAvail, &suUsed, curOppMask) &&
+                            &suAvail, &suUsed) &&
                         (!foundBest || seeCandidateBetter(suCand, best)))
                     {
                         wUsedActive |= (std::uint64_t{1} << su);
@@ -3774,23 +3898,14 @@ namespace Coordinator
                     TilePoint nextSq = best.nextSq;
                     if (best.isIndirect && best.move > 0 && best.maxMoves >= 1)
                     {
+                        IndirectSeeWitness witness;
                         const auto [anySafe, indSq] = selectIndirectExposedSquare(
                             self, bestU, best.ui, prevSq, best.move, best.maxMoves, best.effGrid, best.turnField,
-                            oppSide, oppUsed, !isShooterTurn, nextTurn, horizon, coverScratch);
-                        if (canWitness)
-                        {
-                            const auto & oppMasks = (!isShooterTurn) ? coverScratch.defDmgByShootMask : coverScratch.shootDmgByDefMask;
-                            const std::uint64_t oppDM = best.ui < oppMasks.size() ? oppMasks[best.ui] : 0;
-                            if (anySafe)
-                            {
-                                wUsedOpp |= (oppDM & curOppMask);
-                            }
-                            else
-                            {
-                                wAvailOpp |= (oppDM & ~curOppMask);
-                                wUsedOpp |= (oppDM & curOppMask);
-                            }
-                        }
+                            oppSide, oppUsed, !isShooterTurn, nextTurn, horizon, coverScratch,
+                            false, canWitness ? &witness : nullptr);
+                        wUsedOpp |= witness.used;
+                        if (!anySafe)
+                            wAvailOpp |= witness.available;
                         safeIndirect = anySafe;
                         nextSq = indSq;
                     }
@@ -3814,10 +3929,7 @@ namespace Coordinator
                     }
                     else
                     {
-                        usedMask[best.ui] = 1;
-                        const std::uint64_t bestBit = canWitness ? (std::uint64_t{1} << best.ui) : 0;
-                        const std::uint64_t nextShootMask = isShooterTurn ? (curShootMask | bestBit) : curShootMask;
-                        const std::uint64_t nextDefMask = isShooterTurn ? curDefMask : (curDefMask | bestBit);
+                        usedMask.set(best.ui);
                         const MilliFunds childStopGe = (stopLe >= 0 && best.immGain > stopLe)
                             ? (best.immGain - stopLe) : best.immGain;
                         const MilliFunds childStopLe = (stopGe > 0 && best.immGain >= stopGe)
@@ -3825,9 +3937,9 @@ namespace Coordinator
                         SeeWitnessMasks childW{};
                         const auto [cVal, cBound] = evaluateSeeTailFromPly(
                             self, shooters, defenders, ply + 1, best.ui, bestU, best.uAfter, nextSq,
-                            strikeTurn, horizon, baseH, nextShootMask, nextDefMask, usedShoot, usedDef,
+                            strikeTurn, horizon, baseH, usedShoot, usedDef,
                             childStopGe, childStopLe, coverScratch, canWitness ? &childW : nullptr);
-                        usedMask[best.ui] = 0;
+                        usedMask.unset(best.ui);
                         if (canWitness)
                             localW.merge(childW);
                         if (cBound == SeeBoundKind::Exact)
@@ -3885,33 +3997,20 @@ namespace Coordinator
             int horizon,
             MilliFunds baseH,
             MilliFunds remNeeded,
+            SeeUsedUnits & usedShoot,
+            SeeUsedUnits & usedDef,
             UnifiedTeamEvaluator::CoverEvalScratch & coverScratch,
-            SeeWitnessMasks * witnessOut = nullptr)
+            SeeWitnessMasks * witnessOut)
         {
-            const bool canWitness = coverScratch.seeDmgMasksValid && coverScratch.seeMetaGen == coverScratch.sideGen;
-            const std::uint64_t entryShootMask = canWitness
-                ? ((std::uint64_t{1} << si) | (std::uint64_t{1} << candUi))
-                : 0;
-            const std::uint64_t tgtDefBit = (canWitness && tgtIdx < defenders.size())
-                ? (std::uint64_t{1} << tgtIdx) : 0;
-            const std::uint64_t entryDefMask = canWitness
-                ? (tgtDefBit | (std::uint64_t{1} << ecIdx) | (std::uint64_t{1} << p3.ui))
-                : 0;
-            auto & usedShoot = coverScratch.seeUsedShoot;
-            auto & usedDef = coverScratch.seeUsedDef;
-            usedShoot.assign(shooters.size(), 0);
-            usedShoot[si] = 1;
-            usedShoot[candUi] = 1;
-            usedDef.assign(defenders.size(), 0);
+            usedShoot.reset({si, candUi});
+            usedDef.reset({ecIdx, p3.ui});
             if (tgtIdx < defenders.size())
-                usedDef[tgtIdx] = 1;
-            usedDef[ecIdx] = 1;
-            usedDef[p3.ui] = 1;
+                usedDef.set(tgtIdx);
             constexpr std::size_t SEE_PLY4_START = 4;
             const MilliFunds stopLe = (p3.immGain >= remNeeded) ? (p3.immGain - remNeeded) : -1;
             const auto [ply4Loss, bound] = evaluateSeeTailFromPly(
                 self, shooters, defenders, SEE_PLY4_START, p3.ui, u3, p3.uAfter, p3Sq,
-                strikeTurn, horizon, baseH, entryShootMask, entryDefMask, usedShoot, usedDef,
+                strikeTurn, horizon, baseH, usedShoot, usedDef,
                 p3.immGain, stopLe, coverScratch, witnessOut);
             (void)bound;
             return std::max<MilliFunds>(0, p3.immGain - ply4Loss);
@@ -3930,7 +4029,8 @@ namespace Coordinator
             TilePoint fireSq,
             int strikeTurn,
             UnifiedTeamEvaluator::CoverEvalScratch * coverScratch,
-            MilliFunds seeStopAt = -1)
+            MilliFunds seeStopAt = -1,
+            MilliFunds seeStopLe = -1)
         {
             if (cNet <= 0 || cPostHp <= 0.0 || shooters.size() < 2 || coverScratch == nullptr)
                 return cNet;
@@ -3939,16 +4039,23 @@ namespace Coordinator
             if (horizon <= t2)
                 return cNet;
             const MilliFunds stopTarget = (seeStopAt > 0 && seeStopAt < cNet) ? seeStopAt : cNet;
-            ensureSeeMeta(self, shooters, defenders, *coverScratch);
             const auto & c = defenders[ec.idx];
-            auto & usedShoot = coverScratch->seeUsedShoot;
-            auto & usedDef = coverScratch->seeUsedDef;
-            usedShoot.assign(shooters.size(), 0);
-            usedShoot[si] = 1;
-            usedDef.assign(defenders.size(), 0);
+            const MilliFunds baseH = horizon - strikeTurn;
+            const MilliFunds remH2 = horizon - t2;
+            const MilliFunds cPostCap = unitLiveTotalCap(c, cPostHp);
+            if (seeStopLe >= 0 && static_cast<__int128>(cPostCap) * remH2 <
+                    (static_cast<__int128>(seeStopLe) + 1) * baseH)
+                return cNet - seeStopLe;
+            ensureSeeMeta(self, shooters, defenders, *coverScratch);
+            const bool canWitness = coverScratch->seeDmgMasksValid && coverScratch->seeMetaGen == coverScratch->sideGen;
+            SeeUsedUnits usedShoot(coverScratch->seeUsedShoot, shooters.size(), canWitness);
+            SeeUsedUnits usedDef(coverScratch->seeUsedDef, defenders.size(), canWitness);
+            usedShoot.reset({si});
+            usedDef.reset({ec.idx});
             if (tgtIdx < defenders.size())
-                usedDef[tgtIdx] = 1;
-            usedDef[ec.idx] = 1;
+                usedDef.set(tgtIdx);
+            const auto rootShootMask = usedShoot.bits;
+            const auto rootDefMask = usedDef.bits;
             TilePoint startSq = c.pos;
             if (c.maxR > 1 && ec.move > 0 && ec.maxMoves >= 1)
             {
@@ -3964,13 +4071,6 @@ namespace Coordinator
                 startSq = bestMeleeFiringSquareCached(
                     self, c, ec.idx, false, fireSq, ec.move, ec.maxMoves, ec.effGrid, ec.turnField, coverScratch).first;
             }
-            const bool canWitness = coverScratch->seeDmgMasksValid && coverScratch->seeMetaGen == coverScratch->sideGen;
-            const std::uint64_t rootShootMask = canWitness ? (std::uint64_t{1} << si) : 0;
-            const std::uint64_t rootTgtBit = (canWitness && tgtIdx < defenders.size())
-                ? (std::uint64_t{1} << tgtIdx) : 0;
-            const std::uint64_t rootDefMask = canWitness
-                ? (rootTgtBit | (std::uint64_t{1} << ec.idx))
-                : 0;
             const int w = self.m_local.width;
             const int h = self.m_local.height;
             constexpr std::size_t SEE_KEY_MAX_U8 = 255;
@@ -4005,29 +4105,28 @@ namespace Coordinator
                         if (!seeWitnessMatches(slot, rootShootMask, rootDefMask))
                             continue;
                         if (slot.bound == SeeBoundKind::Exact ||
-                            (slot.bound == SeeBoundKind::LowerBound && slot.value >= stopTarget))
+                            (slot.bound == SeeBoundKind::LowerBound && slot.value >= stopTarget) ||
+                            (slot.bound == SeeBoundKind::UpperBound && slot.value <= seeStopLe))
                         {
                             return std::max<MilliFunds>(0, cNet - slot.value);
                         }
                     }
                 }
             }
-            const MilliFunds baseH = static_cast<MilliFunds>(horizon - strikeTurn);
-            const MilliFunds remH2 = static_cast<MilliFunds>(horizon - t2);
             const TerrainDefenseRule cDef = fastDefenseAt(self, c.ki, startSq);
             const int cHpSteps = ceilHpSteps(cPostHp);
-            const MilliFunds cPostCap = unitLiveTotalCap(c, cPostHp);
             auto & ply2Cands = coverScratch->seePly2Cands;
             ply2Cands.clear();
             for (std::size_t ui = 0; ui < shooters.size(); ++ui)
             {
-                if (usedShoot[ui] != 0)
+                if (usedShoot.contains(ui))
                     continue;
                 SeePlyCandidate cand{};
                 if (evaluateSeeResponderCandidate(
                         self, shooters[ui], ui, c, cPostHp, cPostCap, coverScratch->shootLiveCap[ui],
                         startSq, cDef, cHpSteps, true, t2, t2, horizon, remH2, baseH,
-                        defenders, usedDef, true, false, 0, *coverScratch, cand))
+                        defenders, usedDef, true, false, 0, *coverScratch, cand,
+                        false, 0, nullptr, nullptr, seeStopLe))
                 {
                     ply2Cands.push_back(cand);
                 }
@@ -4041,7 +4140,7 @@ namespace Coordinator
             for (std::size_t ci = 0; ci < ply2Cands.size(); ++ci)
             {
                 const SeePlyCandidate & cand = ply2Cands[ci];
-                if (cand.immGain <= bestPly2Loss)
+                if (cand.immGain <= std::max(bestPly2Loss, seeStopLe))
                     break;
                 const auto & candU = shooters[cand.ui];
                 bool candSafe = cand.safe;
@@ -4064,31 +4163,21 @@ namespace Coordinator
                 }
                 if (!candSafe && cand.isIndirect)
                 {
-                    usedDef.assign(defenders.size(), 0);
+                    usedDef.reset({ec.idx});
                     if (tgtIdx < defenders.size())
-                        usedDef[tgtIdx] = 1;
-                    usedDef[ec.idx] = 1;
+                        usedDef.set(tgtIdx);
                     if (cand.move > 0 && cand.maxMoves >= 1)
                     {
+                        IndirectSeeWitness witness;
                         const auto [anySafe, indSq] = selectIndirectExposedSquare(
                             self, candU, cand.ui, startSq, cand.move, cand.maxMoves, cand.effGrid, cand.turnField,
-                            defenders, usedDef, false, t2, horizon, *coverScratch);
+                            defenders, usedDef, false, t2, horizon, *coverScratch,
+                            false, canWitness ? &witness : nullptr);
                         candSafe = anySafe;
                         candNextSq = indSq;
-                        if (canWitness)
-                        {
-                            const std::uint64_t oppDM = cand.ui < coverScratch->shootDmgByDefMask.size()
-                                ? coverScratch->shootDmgByDefMask[cand.ui] : 0;
-                            if (anySafe)
-                            {
-                                candW.usedDef |= (oppDM & rootDefMask);
-                            }
-                            else
-                            {
-                                candW.availDef |= (oppDM & ~rootDefMask);
-                                candW.usedDef |= (oppDM & rootDefMask);
-                            }
-                        }
+                        candW.usedDef |= witness.used;
+                        if (!anySafe)
+                            candW.availDef |= witness.available;
                     }
                     else
                     {
@@ -4116,7 +4205,7 @@ namespace Coordinator
                                   cand.move, cand.maxMoves, cand.effGrid, cand.turnField, coverScratch).first;
                     }
                     const MilliFunds u2CapH = maxPly3;
-                    const MilliFunds waveStopAt = std::min(u2CapH, cand.immGain - bestPly2Loss);
+                    const MilliFunds waveStopAt = std::min(u2CapH, cand.immGain - std::max(bestPly2Loss, seeStopLe));
                     const std::uint64_t waveEntryShoot = canWitness ? (rootShootMask | (std::uint64_t{1} << cand.ui)) : 0;
                     const std::uint64_t waveEntryDef = rootDefMask;
                     bool hitPly3Memo = false;
@@ -4176,13 +4265,10 @@ namespace Coordinator
                     if (!hitPly3Memo)
                     {
                         // Law AS: polynomial Ply-3 multi-defender focus-fire wave mirroring Ply 1 (capped at u2CapH, non-locking).
-                        usedShoot.assign(shooters.size(), 0);
-                        usedShoot[si] = 1;
-                        usedShoot[cand.ui] = 1;
-                        usedDef.assign(defenders.size(), 0);
+                        usedShoot.reset({si, cand.ui});
+                        usedDef.reset({ec.idx});
                         if (tgtIdx < defenders.size())
-                            usedDef[tgtIdx] = 1;
-                        usedDef[ec.idx] = 1;
+                            usedDef.set(tgtIdx);
                         const int t3Next = t2 + 1;
                         const TerrainDefenseRule u2Def = fastDefenseAt(self, candU.ki, candNextSq);
                         const int u2HpSteps = ceilHpSteps(cand.uAfter);
@@ -4194,7 +4280,7 @@ namespace Coordinator
                         MilliFunds sumMaxP3 = 0;
                         for (std::size_t ui = 0; ui < defenders.size(); ++ui)
                         {
-                            if (usedDef[ui] != 0)
+                            if (usedDef.contains(ui))
                                 continue;
                             SeePlyCandidate p3Cand{};
                             if (evaluateSeeResponderCandidate(
@@ -4245,18 +4331,15 @@ namespace Coordinator
                                         const auto & u3 = defenders[p3.ui];
                                         if (p3.move > 0 && p3.maxMoves >= 1)
                                         {
+                                            IndirectSeeWitness witness;
                                             p3Safe = selectIndirectExposedSquare(
                                                 self, u3, p3.ui, candNextSq, p3.move, p3.maxMoves, p3.effGrid, p3.turnField,
-                                                shooters, usedShoot, true, t3Next, horizon, *coverScratch, true).first;
-                                            if (canWitness)
-                                            {
-                                                const std::uint64_t oppDM = p3.ui < coverScratch->defDmgByShootMask.size()
-                                                    ? coverScratch->defDmgByShootMask[p3.ui] : 0;
-                                                if (p3Safe)
-                                                    waveW.usedShoot |= (oppDM & waveEntryShoot);
-                                                else
-                                                    waveW.availShoot |= (oppDM & ~waveEntryShoot);
-                                            }
+                                                shooters, usedShoot, true, t3Next, horizon, *coverScratch,
+                                                true, canWitness ? &witness : nullptr).first;
+                                            if (p3Safe)
+                                                waveW.usedShoot |= witness.used;
+                                            else
+                                                waveW.availShoot |= witness.available;
                                         }
                                         else
                                         {
@@ -4282,17 +4365,50 @@ namespace Coordinator
                                     }
                                     else
                                     {
-                                        ply3Exposed.push_back(p3i);
+                                        ply3Exposed.push_back({p3i});
                                         checkedAdd(remMaxP3, p3.immGain);
                                     }
+                                }
+                                MilliFunds remGuarP3 = 0;
+                                if (waveGain < waveStopAt && remMaxP3 >= waveStopAt - waveGain)
+                                {
+                                    const MilliFunds remH3Next = horizon - t3Next;
+                                    for (auto & exposed : ply3Exposed)
+                                    {
+                                        const auto & p3 = ply3Cands[exposed.candidateIndex];
+                                        const MilliFunds postCap = unitLiveTotalCap(defenders[p3.ui], p3.uAfter);
+                                        const __int128 numerator = static_cast<__int128>(postCap) * remH3Next;
+                                        const MilliFunds maxReply = numerator <= std::numeric_limits<MilliFunds>::max()
+                                            ? static_cast<MilliFunds>(numerator) / baseH
+                                            : static_cast<MilliFunds>(numerator / baseH);
+                                        exposed.minGain = std::max<MilliFunds>(0, p3.immGain - maxReply);
+                                        checkedAdd(remGuarP3, exposed.minGain);
+                                    }
+                                    std::sort(ply3Exposed.begin(), ply3Exposed.end(), [](const auto & a, const auto & b) {
+                                        if (a.minGain != b.minGain)
+                                            return a.minGain > b.minGain;
+                                        return a.candidateIndex < b.candidateIndex;
+                                    });
                                 }
                                 bool usedWaveBound = false;
                                 MilliFunds boundWaveMax = u2CapH;
                                 // Pass 3B: evaluate exposed Ply-3 defenders via independent linear Ply 4..L chains.
                                 if (waveGain < waveStopAt)
                                 {
-                                    for (const std::size_t p3i : ply3Exposed)
+                                    for (std::size_t ei = 0; ei < ply3Exposed.size(); ++ei)
                                     {
+                                        if (remGuarP3 >= waveStopAt - waveGain)
+                                        {
+                                            checkedAdd(waveGain, remGuarP3);
+                                            if (canWitness)
+                                            {
+                                                for (std::size_t i = ei; i < ply3Exposed.size() && ply3Exposed[i].minGain > 0; ++i)
+                                                    waveW.availDef |= std::uint64_t{1} << ply3Cands[ply3Exposed[i].candidateIndex].ui;
+                                            }
+                                            break;
+                                        }
+                                        const auto & exposed = ply3Exposed[ei];
+                                        remGuarP3 -= exposed.minGain;
                                         const MilliFunds maxReachWave = std::min(u2CapH, waveGain + remMaxP3);
                                         const MilliFunds minTrialNow = cand.immGain > maxReachWave
                                             ? (cand.immGain - maxReachWave) : 0;
@@ -4304,24 +4420,19 @@ namespace Coordinator
                                             boundWaveMax = maxReachWave;
                                             break;
                                         }
-                                        const auto & p3 = ply3Cands[p3i];
+                                        const auto & p3 = ply3Cands[exposed.candidateIndex];
                                         const auto & u3 = defenders[p3.ui];
                                         TilePoint p3Sq = p3.nextSq;
                                         if (p3.isIndirect && p3.move > 0 && p3.maxMoves >= 1)
                                         {
-                                            usedShoot.assign(shooters.size(), 0);
-                                            usedShoot[si] = 1;
-                                            usedShoot[cand.ui] = 1;
+                                            usedShoot.reset({si, cand.ui});
+                                            IndirectSeeWitness witness;
                                             p3Sq = selectIndirectExposedSquare(
                                                 self, u3, p3.ui, candNextSq, p3.move, p3.maxMoves, p3.effGrid, p3.turnField,
-                                                shooters, usedShoot, true, t3Next, horizon, *coverScratch).second;
-                                            if (canWitness)
-                                            {
-                                                const std::uint64_t oppDM = p3.ui < coverScratch->defDmgByShootMask.size()
-                                                    ? coverScratch->defDmgByShootMask[p3.ui] : 0;
-                                                waveW.availShoot |= (oppDM & ~waveEntryShoot);
-                                                waveW.usedShoot |= (oppDM & waveEntryShoot);
-                                            }
+                                                shooters, usedShoot, true, t3Next, horizon, *coverScratch,
+                                                false, canWitness ? &witness : nullptr).second;
+                                            waveW.availShoot |= witness.available;
+                                            waveW.usedShoot |= witness.used;
                                         }
                                         else if (!p3.isIndirect && !p3.stationary && p3.move > 0 && p3.maxMoves >= 1)
                                         {
@@ -4331,11 +4442,12 @@ namespace Coordinator
                                                       self, u3, p3.ui, false, candNextSq,
                                                       p3.move, p3.maxMoves, p3.effGrid, p3.turnField, coverScratch).first;
                                         }
-                                        const MilliFunds remNeeded = waveStopAt - waveGain;
+                                        const MilliFunds remNeeded = waveStopAt - waveGain - remGuarP3;
                                         SeeWitnessMasks p4W{};
                                         const MilliFunds p3Net = evaluateSeeLinearChainFromPly4(
                                             self, shooters, defenders, si, tgtIdx, ec.idx, cand.ui, p3, u3, p3Sq,
-                                            strikeTurn, horizon, baseH, remNeeded, *coverScratch, canWitness ? &p4W : nullptr);
+                                            strikeTurn, horizon, baseH, remNeeded, usedShoot, usedDef,
+                                            *coverScratch, canWitness ? &p4W : nullptr);
                                         if (canWitness)
                                         {
                                             waveW.availShoot |= p4W.availShoot;
@@ -4410,6 +4522,8 @@ namespace Coordinator
                     break;
                 }
             }
+            const bool stoppedBelowCeiling = isExact && bestPly2Loss <= seeStopLe;
+            const MilliFunds reportedLoss = stoppedBelowCeiling ? seeStopLe : bestPly2Loss;
             if (canMemoSee)
             {
                 SeeWitnessMasks storeW = isExact ? allEvalW : bestCandW;
@@ -4421,17 +4535,18 @@ namespace Coordinator
                             self, shooters[si], si, c, cPostHp, cPostCap, coverScratch->shootLiveCap[si],
                             startSq, cDef, cHpSteps, true, t2, t2, horizon, remH2, baseH,
                             defenders, usedDef, true, false, 0, *coverScratch, siCand) &&
-                        siCand.immGain > bestPly2Loss)
+                        siCand.immGain > reportedLoss)
                     {
                         storeW.usedShoot |= rootShootMask;
                     }
                 }
                 storeW.clampToEntry(rootShootMask, rootDefMask);
                 storeSeeWitnessSlot(
-                    coverScratch->seeTable, seeBase, curSideGen, seeKey, cPostHp, bestPly2Loss,
-                    isExact ? SeeBoundKind::Exact : SeeBoundKind::LowerBound, storeW);
+                    coverScratch->seeTable, seeBase, curSideGen, seeKey, cPostHp, reportedLoss,
+                    stoppedBelowCeiling ? SeeBoundKind::UpperBound :
+                        (isExact ? SeeBoundKind::Exact : SeeBoundKind::LowerBound), storeW);
             }
-            return std::max<MilliFunds>(0, cNet - bestPly2Loss);
+            return std::max<MilliFunds>(0, cNet - reportedLoss);
         }
 
         static void ensureShooterCoverBase(
@@ -4671,9 +4786,14 @@ namespace Coordinator
                         if (gap < p.cRawNet)
                             seeStopAt = p.cRawNet - gap;
                     }
+                    MilliFunds guaranteedOther = rawSum;
+                    checkedAdd(guaranteedOther, remGuar);
+                    const MilliFunds requiredPenalty = std::max(maxPen, skipIfRawLeq + 1) - guaranteedOther;
+                    const MilliFunds seeStopLe = requiredPenalty > 0 && requiredPenalty <= p.cRawNet
+                        ? p.cRawNet - requiredPenalty : -1;
                     const MilliFunds cNet = computeAlternatingSeeRetaliation(
                         self, shooters, defenders, si, tgtIdx, eligibleCovers[p.ei], p.cRawNet, p.cPostHp, p.cStationary,
-                        fireSq, strikeTurn, coverScratch, seeStopAt);
+                        fireSq, strikeTurn, coverScratch, seeStopAt, seeStopLe);
                     if (cNet > 0)
                         checkedAdd(rawSum, cNet);
                     MilliFunds minFinal = rawSum;
@@ -4797,180 +4917,185 @@ namespace Coordinator
             auto & threatsScratch = self.m_fast ? self.m_fast->wingmanThreatsScratch : localThreats;
             CoverBlockerOcc attBlockerOcc = shooterOcc;
             attBlockerOcc.ignoredTile = att.pos;
-            MilliFunds bestPenalty = 0;
-            std::int32_t bestEffFt = effFtInOut;
-            TilePoint bestQ = INVALID_TILE;
-            TilePoint bestFireSq = INVALID_TILE;
-            double bestQAttPostHp = attPostHp;
-            const MilliFunds maxFullPen = std::min(arcNetLoss, unitLiveTotalCap(att, att.hp));
-            for (const TilePoint q : escTiles)
+            const MilliFunds fullCap = std::min(arcNetLoss, unitLiveTotalCap(att, att.hp));
+            const MilliFunds postCap = std::min(arcNetLoss, unitLiveTotalCap(att, attPostHp));
+            const auto squareBounds = [&](bool survives, std::size_t cell)
+                -> UnifiedTeamEvaluator::FastCache::CoverSquareBounds * {
+                if (!canMemoSq)
+                    return nullptr;
+                auto & fast = *self.m_fast;
+                if (!survives && sqGenFull == 0)
+                    sqGenFull = nextCoverSqFullGen(fast, self.m_cellCount);
+                auto & generation = survives ? fast.coverSqGen[cell] : fast.coverSqGenFull[cell];
+                auto & bounds = survives ? fast.coverSqBounds[cell] : fast.coverSqBoundsFull[cell];
+                const auto expected = survives ? sqGen : sqGenFull;
+                if (generation != expected)
+                {
+                    generation = expected;
+                    bounds = {};
+                }
+                return &bounds;
+            };
+            const bool immobileCover = std::ranges::any_of(eligibleCovers, [&](const auto & cover) {
+                return defenders[cover.idx].move <= 0;
+            });
+            auto & options = coverScratch.pullbackOptions;
+            options.clear();
+            for (std::size_t ordinal = 0; ordinal < escTiles.size(); ++ordinal)
             {
+                const TilePoint q = escTiles[ordinal];
                 const TerrainDefenseRule qDef = fastDefenseAt(self, tgt.ki, q);
                 const double qHit = engineShotDamage(terrainReducedDamage(qDef, qBase, att.hp, tgtSteps));
-                const bool qSurvives = (qHit <= 0.0 || engineHpAfterReply(tgt.hp, qHit) > 0.0);
-                // If att 1-shots tgt on q, att suffers zero same-action counter before cover retaliates.
-                const double qAttPostHp = qSurvives ? attPostHp : att.hp;
-                const MilliFunds qMaxPen = std::min(arcNetLoss, unitLiveTotalCap(att, qAttPostHp));
-                if (qMaxPen <= bestPenalty)
+                const bool survives = qHit <= 0.0 || engineHpAfterReply(tgt.hp, qHit) > 0.0;
+                const MilliFunds cap = survives ? postCap : fullCap;
+                const MilliFunds gross = survives ? sumMaxGrossPost : sumMaxGrossFull;
+                if (cap <= 0 || (hasMinDefBound && gross <= 0))
                     continue;
-                if (hasMinDefBound)
-                {
-                    const MilliFunds qGrossCap = qSurvives ? sumMaxGrossPost : sumMaxGrossFull;
-                    if (qGrossCap <= bestPenalty)
-                        continue;
-                }
-                if (canMemoSq && !qSurvives && sqGenFull == 0)
-                    sqGenFull = nextCoverSqFullGen(*self.m_fast, self.m_cellCount);
-                bool anyOpenFireSq = false;
-                bool qHasBestSq = false;
-                MilliFunds qMinPenalty = qMaxPen;
-                std::int32_t qWorstEffFt = effFtInOut;
-                TilePoint qBestFireSq = INVALID_TILE;
+                UnifiedTeamEvaluator::CoverEvalScratch::PullbackOption option;
+                option.ordinal = ordinal;
+                option.cap = cap;
+                option.upper = hasMinDefBound ? std::min(cap, gross) : cap;
+                option.survives = survives;
                 for (const EntryDirection dir : ENTRY_DIRECTIONS)
                 {
-                    const StepVector sv = entryStep(dir);
-                    const TilePoint fireSq{q.x + sv.dx, q.y + sv.dy};
+                    const StepVector step = entryStep(dir);
+                    const TilePoint fireSq{q.x + step.dx, q.y + step.dy};
                     if (!attGrid->onGrid(fireSq.x, fireSq.y) || !UnifiedTeamEvaluator::tileEnterable(*attGrid, fireSq))
                         continue;
-                    const std::size_t sqCell = mapWidth > 0
-                        ? (static_cast<std::size_t>(fireSq.y) * static_cast<std::size_t>(mapWidth) +
-                           static_cast<std::size_t>(fireSq.x))
-                        : 0;
-                    bool fireSqBlocked = (effDefOccGen != 0 && fireSq != tgt.pos && mapWidth > 0 &&
-                        sqCell < defOccGrid.size() && defOccGrid[sqCell] == effDefOccGen);
-                    // Immobile (move <= 0) cover defenders cannot vacate their tile on any turn.
-                    if (!fireSqBlocked && fireSq != tgt.pos)
+                    const std::size_t cell = mapWidth > 0
+                        ? static_cast<std::size_t>(fireSq.y) * static_cast<std::size_t>(mapWidth) + fireSq.x : 0;
+                    if (fireSq != tgt.pos)
                     {
-                        for (const auto & ec : eligibleCovers)
-                        {
-                            const auto & c = defenders[ec.idx];
-                            if (c.move <= 0 && c.pos == fireSq)
-                            {
-                                fireSqBlocked = true;
-                                break;
-                            }
-                        }
+                        if (effDefOccGen != 0 && mapWidth > 0 && cell < defOccGrid.size() &&
+                            defOccGrid[cell] == effDefOccGen)
+                            continue;
+                        if (immobileCover && std::ranges::any_of(eligibleCovers, [&](const auto & cover) {
+                                const auto & c = defenders[cover.idx];
+                                return c.move <= 0 && c.pos == fireSq;
+                            }))
+                            continue;
                     }
-                    if (fireSqBlocked)
+                    auto * bounds = squareBounds(survives, cell);
+                    MilliFunds upper = bounds != nullptr ? bounds->upper : std::numeric_limits<MilliFunds>::max();
+                    if (upper == std::numeric_limits<MilliFunds>::max())
                     {
-                        continue;
-                    }
-                    anyOpenFireSq = true;
-                    std::int32_t sqEffFt = effFtInOut;
-                    MilliFunds pen = 0;
-                    bool cacheHit = false;
-                    if (canMemoSq)
-                    {
-                        if (qSurvives && self.m_fast->coverSqGen[sqCell] == sqGen)
-                        {
-                            pen = self.m_fast->coverSqVal[sqCell];
-                            cacheHit = true;
-                        }
-                        else if (!qSurvives && self.m_fast->coverSqGenFull[sqCell] == sqGenFull)
-                        {
-                            pen = self.m_fast->coverSqValFull[sqCell];
-                            cacheHit = true;
-                        }
-                    }
-                    if (!cacheHit)
-                    {
+                        upper = option.cap;
                         if (hasMinDefBound)
                         {
-                            MilliFunds sqGrossUb = 0;
-                            for (const auto & ec : eligibleCovers)
+                            MilliFunds sqGross = 0;
+                            for (const auto & cover : eligibleCovers)
                             {
-                                const auto & c = defenders[ec.idx];
-                                if (c.pos == fireSq && effFtInOut == 1)
+                                const auto & c = defenders[cover.idx];
+                                if ((c.pos == fireSq && effFtInOut == 1) ||
+                                    (cover.maxReach >= 0 && manhattanDistance(c.pos, fireSq) > cover.maxReach))
                                     continue;
-                                if (ec.maxReach >= 0 && manhattanDistance(c.pos, fireSq) > ec.maxReach)
-                                    continue;
-                                checkedAdd(sqGrossUb, qSurvives ? ec.maxGrossPost : ec.maxGrossFull);
-                                if (sqGrossUb > bestPenalty)
+                                checkedAdd(sqGross, survives ? cover.maxGrossPost : cover.maxGrossFull);
+                                if (sqGross >= option.cap)
                                     break;
                             }
-                            if (sqGrossUb <= bestPenalty)
-                            {
-                                // bestPenalty is monotonic across escTiles, so caching an upper bound <= bestPenalty is lossless.
-                                if (canMemoSq)
-                                {
-                                    if (qSurvives)
-                                    {
-                                        self.m_fast->coverSqGen[sqCell] = sqGen;
-                                        self.m_fast->coverSqVal[sqCell] = sqGrossUb;
-                                    }
-                                    else
-                                    {
-                                        self.m_fast->coverSqGenFull[sqCell] = sqGenFull;
-                                        self.m_fast->coverSqValFull[sqCell] = sqGrossUb;
-                                    }
-                                }
-                                qMinPenalty = sqGrossUb;
-                                break;
-                            }
+                            upper = std::min(upper, sqGross);
                         }
-                        pen = evaluateCoverPenaltyAtSquare(
-                            self, shooters, attIdx, defenders, tgtIdx, sqEffFt, eligibleCovers,
-                            qAttPostHp, qMinPenalty, fireSq, bestPenalty,
-                            attBlockerOcc, threatsScratch, nullptr, &coverScratch,
-                            hasMinDefBound, !qSurvives, qSurvives ? sumMaxGrossPost : sumMaxGrossFull);
-                        // Cache only exact or qMaxPen-capped values so early-aborted qMinPenalty caps never poison coverSqVal.
-                        if (canMemoSq && sqEffFt == effFtInOut && (pen < qMinPenalty || qMinPenalty == qMaxPen))
-                        {
-                            const MilliFunds cachedPen = pen > bestPenalty ? pen : bestPenalty;
-                            if (qSurvives)
-                            {
-                                self.m_fast->coverSqGen[sqCell] = sqGen;
-                                self.m_fast->coverSqVal[sqCell] = cachedPen;
-                            }
-                            else
-                            {
-                                self.m_fast->coverSqGenFull[sqCell] = sqGenFull;
-                                self.m_fast->coverSqValFull[sqCell] = cachedPen;
-                            }
-                        }
+                        if (bounds != nullptr)
+                            bounds->upper = upper;
                     }
-                    if (pen <= bestPenalty)
+                    option.upper = std::min(option.upper, upper);
+                    if (option.upper <= 0)
+                        break;
+                    option.squares[option.count++] = {fireSq, cell, upper};
+                }
+                if (option.upper > 0 && option.count > 0)
+                    options.push_back(option);
+            }
+            std::sort(options.begin(), options.end(), [](const auto & a, const auto & b) {
+                if (a.upper != b.upper)
+                    return a.upper > b.upper;
+                return a.ordinal < b.ordinal;
+            });
+            MilliFunds bestPenalty = 0;
+            std::size_t bestOrdinal = escTiles.size();
+            TilePoint bestFireSq = INVALID_TILE;
+            double bestPostHp = attPostHp;
+            for (auto & option : options)
+            {
+                if (option.upper < bestPenalty)
+                    break;
+                const bool earlier = claimedCoversOut != nullptr && bestPenalty > 0 && option.ordinal < bestOrdinal;
+                const MilliFunds cutoff = earlier ? bestPenalty - 1 : bestPenalty;
+                if (option.upper <= cutoff)
+                    continue;
+                if (claimedCoversOut == nullptr)
+                {
+                    std::sort(option.squares.begin(), option.squares.begin() + option.count, [](const auto & a, const auto & b) {
+                        if (a.upper != b.upper)
+                            return a.upper < b.upper;
+                        return a.cell < b.cell;
+                    });
+                }
+                const double qPostHp = option.survives ? attPostHp : att.hp;
+                MilliFunds minPenalty = option.cap;
+                TilePoint qBestFireSq = INVALID_TILE;
+                for (std::size_t i = 0; i < option.count; ++i)
+                {
+                    const auto & square = option.squares[i];
+                    auto * bounds = squareBounds(option.survives, square.cell);
+                    const MilliFunds upper = bounds != nullptr ? bounds->upper : square.upper;
+                    if (upper <= cutoff)
                     {
-                        qMinPenalty = pen;
+                        minPenalty = upper;
                         break;
                     }
-                    if (!qHasBestSq || pen < qMinPenalty)
+                    MilliFunds penalty = minPenalty;
+                    if (bounds == nullptr || bounds->lower < minPenalty)
                     {
-                        qHasBestSq = true;
-                        qMinPenalty = pen;
-                        qWorstEffFt = sqEffFt;
-                        qBestFireSq = fireSq;
+                        if (bounds != nullptr && bounds->lower == bounds->upper)
+                        {
+                            penalty = bounds->upper;
+                        }
+                        else
+                        {
+                            penalty = evaluateCoverPenaltyAtSquare(
+                                self, shooters, attIdx, defenders, tgtIdx, effFtInOut, eligibleCovers,
+                                qPostHp, minPenalty, square.tile, cutoff, attBlockerOcc, threatsScratch,
+                                nullptr, &coverScratch, hasMinDefBound, !option.survives,
+                                option.survives ? sumMaxGrossPost : sumMaxGrossFull);
+                            if (bounds != nullptr)
+                            {
+                                if (penalty <= cutoff)
+                                    bounds->upper = std::min(bounds->upper, cutoff);
+                                else if (penalty == minPenalty && minPenalty < option.cap)
+                                    bounds->lower = std::max(bounds->lower, penalty);
+                                else
+                                    *bounds = {penalty, penalty};
+                            }
+                        }
                     }
-                    else if (pen == qMinPenalty && sqEffFt > qWorstEffFt)
+                    if (penalty <= cutoff)
                     {
-                        qWorstEffFt = sqEffFt;
+                        minPenalty = penalty;
+                        break;
+                    }
+                    if (qBestFireSq == INVALID_TILE || penalty < minPenalty)
+                    {
+                        minPenalty = penalty;
+                        qBestFireSq = square.tile;
                     }
                 }
-                if (anyOpenFireSq && qMinPenalty > bestPenalty)
+                if (minPenalty > cutoff)
                 {
-                    bestPenalty = qMinPenalty;
-                    bestEffFt = qWorstEffFt;
-                    bestQ = q;
+                    bestPenalty = minPenalty;
+                    bestOrdinal = option.ordinal;
                     bestFireSq = qBestFireSq;
-                    bestQAttPostHp = qAttPostHp;
-                    if (bestPenalty >= maxFullPen)
-                        break;
+                    bestPostHp = qPostHp;
                 }
             }
-            if (bestPenalty > 0 && bestQ != INVALID_TILE)
+            if (bestPenalty > 0 && claimedCoversOut != nullptr && bestFireSq != INVALID_TILE)
             {
-                if (claimedCoversOut != nullptr && bestFireSq != INVALID_TILE)
-                {
-                    // Record cover contributors once from the already-identified winning minimum-penalty firing square.
-                    auto & sqContributors = coverScratch.sqContributors;
-                    evaluateCoverPenaltyAtSquare(
-                        self, shooters, attIdx, defenders, tgtIdx, bestEffFt, eligibleCovers,
-                        bestQAttPostHp, arcNetLoss, bestFireSq, 0,
-                        attBlockerOcc, threatsScratch, &sqContributors, &coverScratch);
-                    *claimedCoversOut = sqContributors;
-                }
-                if (bestPenalty < arcNetLoss)
-                    effFtInOut = std::max(effFtInOut, bestEffFt);
+                auto & sqContributors = coverScratch.sqContributors;
+                evaluateCoverPenaltyAtSquare(
+                    self, shooters, attIdx, defenders, tgtIdx, effFtInOut, eligibleCovers,
+                    bestPostHp, arcNetLoss, bestFireSq, 0,
+                    attBlockerOcc, threatsScratch, &sqContributors, &coverScratch);
+                *claimedCoversOut = sqContributors;
             }
             return std::min(arcNetLoss, bestPenalty);
         }
@@ -8079,6 +8204,28 @@ namespace Coordinator
                 preF1Shooters.size() == sCount && preF1Defenders.size() == dCount;
             PullbackEscCache pullbackEscCache;
             pullbackEscCache.init(self, dCount, &fwdScratch);
+            auto & coverTouchCount = fwdScratch.coverTouchCount;
+            coverTouchCount.assign(dCount, 0);
+            bool canShareCover = false;
+            for (std::size_t si = 0; si < sCount && !canShareCover; ++si)
+            {
+                const auto & s = shooters[si];
+                if (!s.hasWeapons || s.readyTurn >= horizon || s.hp <= 0.0 ||
+                    (s.f1ShotsUsed > 0 && s.f1ShotsUsed >= s.maxAmmo))
+                    continue;
+                ensureShooterCoverBase(self, defenders, si, s, coverScratch);
+                for (const auto & cover : coverScratch.coverBaseByShooter[si])
+                {
+                    if (defenders[cover.idx].readyTurn < horizon &&
+                        coverTouchCount[cover.idx]++ != 0)
+                    {
+                        canShareCover = true;
+                        break;
+                    }
+                }
+            }
+            auto * contributors = canShareCover ? &arcContribs : nullptr;
+            arcContribs.clear();
 
             for (std::size_t si = 0; si < sCount; ++si)
             {
@@ -8122,7 +8269,7 @@ namespace Coordinator
                         continue;
                     const ArcTradeOutcome trade = computeArcTrade(
                         self, horizon, shooters, defenders, si, di, s.hp, baseDmg, timing,
-                        defOccGen, defOccGrid, shooterOcc, coverScratch, &arcContribs, true, &pullbackEscCache);
+                        defOccGen, defOccGrid, shooterOcc, coverScratch, contributors, true, &pullbackEscCache);
                     if (!trade.valid)
                         continue;
                     const bool pbElig = (trade.ft >= 2 && d.move >= s.move && !timing.stationary && s.maxR <= 1);
@@ -8148,7 +8295,7 @@ namespace Coordinator
                 pa.pbPen = computePullbackCoverPenalty(
                     self, shooters, pa.si, defenders, pa.di, pullbackEscCache, defOccGen, defOccGrid,
                     shooterOcc, {}, pa.timing.stationary, pa.trade.sAfterSame, pa.pbFt, pa.trade.baseNet,
-                    coverScratch, &arcContribs);
+                    coverScratch, contributors);
                 if (!arcContribs.empty())
                 {
                     pa.contribStart = coverScratch.allContributors.size();
@@ -8159,7 +8306,6 @@ namespace Coordinator
             }
 
             // Detect shared cover defenders across distinct shooters to keep solo-cover fast path zero-overhead.
-            auto & coverTouchCount = fwdScratch.coverTouchCount;
             auto & coverLastShooter = fwdScratch.coverLastShooter;
             coverTouchCount.assign(dCount, 0);
             coverLastShooter.assign(dCount, sCount);

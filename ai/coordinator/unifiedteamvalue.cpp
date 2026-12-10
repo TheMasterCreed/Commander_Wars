@@ -2507,7 +2507,7 @@ namespace Coordinator
         fc->geoUnloadedCargoTile.assign(m_unitCount, INVALID_TILE);
         fc->repairTileBlockedGen.assign(m_cellCount, 0);
         fc->coverSqGen.assign(m_cellCount, 0);
-        fc->coverSqVal.assign(m_cellCount, 0);
+        fc->coverSqBounds.resize(m_cellCount);
         fc->friendlyReach = createOccReachState(m_unitCount);
         fc->enemyReach = createOccReachState(m_unitCount);
         fc->transportMemo = createTransportMemoState();

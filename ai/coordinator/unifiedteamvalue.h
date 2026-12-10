@@ -1512,12 +1512,17 @@ namespace Coordinator
             std::vector<TilePoint> pullbackSurvEscScratch;
             std::vector<std::vector<TilePoint>> pullbackDefEscCache;
             std::vector<std::uint8_t> pullbackDefEscReady;
+            struct CoverSquareBounds
+            {
+                MilliFunds lower{0};
+                MilliFunds upper{std::numeric_limits<MilliFunds>::max()};
+            };
             std::uint32_t curCoverSqGen{0};
             std::vector<std::uint32_t> coverSqGen;
-            std::vector<MilliFunds> coverSqVal;
+            std::vector<CoverSquareBounds> coverSqBounds;
             std::uint32_t curCoverSqFullGen{0};
             std::vector<std::uint32_t> coverSqGenFull;
-            std::vector<MilliFunds> coverSqValFull;
+            std::vector<CoverSquareBounds> coverSqBoundsFull;
             std::vector<std::pair<MilliFunds, std::size_t>> wingmanThreatsScratch;
             struct ForwardCombatScratch;
             std::shared_ptr<ForwardCombatScratch> fwdScratch;
