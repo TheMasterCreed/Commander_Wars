@@ -2053,7 +2053,7 @@ namespace Coordinator
                 {
                     batchResults[idx] = evaluator.evaluateTeamConst(
                         batchPrewarmTrialsBuf[idx], workerScratches[static_cast<std::size_t>(workerIdx)],
-                        false, batchFloor, true, {}, true, batchStartWork, true);
+                        false, batchFloor, false, {}, true, batchStartWork, true);
                 }
                 else
                 {
@@ -2061,7 +2061,7 @@ namespace Coordinator
                     buildTrialAt(wTrial, idx);
                     batchResults[idx] = evaluator.evaluateTeamConst(
                         wTrial, workerScratches[static_cast<std::size_t>(workerIdx)],
-                        false, batchFloor, true, {}, true, batchStartWork, true);
+                        false, batchFloor, false, {}, true, batchStartWork, true);
                 }
             });
         evaluator.setBatchFrozen(false);
@@ -2101,6 +2101,13 @@ namespace Coordinator
                 (!res.openSiteMemoDelta || exactEvals == res.evalsUsed) &&
                 (!hasCollision || exactWork >= collidingOpenSiteWork))
             {
+                if (exactScore.valid && (!currentFloor || exactScore.strictlyBetterThan(*currentFloor)) &&
+                    !res.economicEval.valued())
+                {
+                    if (usedWorkerOut != nullptr)
+                        *usedWorkerOut = false;
+                    return evaluator.evaluate(trial, currentFloor, &econOut);
+                }
                 const std::int64_t committedWork = hasCollision ? (exactWork - collidingOpenSiteWork) : exactWork;
                 evaluator.commitWorkerMetrics(committedWork, exactEvals, exactPruned);
                 evaluator.mergeWorkerOpenSiteMemoDelta(res);

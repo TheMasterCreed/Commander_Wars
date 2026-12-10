@@ -11519,7 +11519,8 @@ namespace Coordinator
         std::span<const int> vacateKills,
         bool applyStockCommitments,
         bool forEnemy,
-        F1ForwardOutcome * f1Out) const
+        F1ForwardOutcome * f1Out,
+        ForwardEconomyGate * gate) const
     {
         (void)vacateKills;
         if (f1Out != nullptr)
@@ -11683,6 +11684,45 @@ namespace Coordinator
         auto oppF1 = ForwardCombatHelper::solveSideF1(
             *this, horizon, *oppF1Shooters, *oppF1Defenders, occOurForOppF1Gen, occOurGenGrid, occOurKiGrid,
             oppBlockerOcc, bestOppF1TurnOnOur, fwdScratch, &fwdScratch.oppF1Timings);
+
+        if (gate != nullptr && ourF1.totalProfit == 0 && oppF1.totalProfit == 0 &&
+            std::ranges::none_of(ourF1.shooterUsed, [](auto used) { return used != 0; }) &&
+            std::ranges::none_of(oppF1.shooterUsed, [](auto used) { return used != 0; }))
+        {
+            // With no F1 shooters, bait exclusion cannot revive bodies or move either line.
+            constexpr int firstPass2Turn = 2;
+            MilliFunds targetUpper = 0;
+            if (horizon > firstPass2Turn)
+            {
+                for (const auto & target : *oppF1Shooters)
+                {
+                    if (target.hp <= 0.0 || target.cost <= 0)
+                        continue;
+                    const bool damageable = std::ranges::any_of(ours, [&](const auto & shooter) {
+                        return shooter.hasWeapons && shooter.hp > 0.0 && shooter.readyTurn < horizon &&
+                            !(shooter.f1ShotsUsed > 0 && shooter.f1ShotsUsed >= shooter.maxAmmo) &&
+                            maxWeaponBaseDamage(shooter.ki, target.ki, shooter.minR) > 0.0;
+                    });
+                    if (!damageable)
+                        continue;
+                    const MilliFunds cap = ForwardCombatHelper::unitLiveTotalCap(target, target.hp);
+                    const MilliFunds value = static_cast<MilliFunds>(
+                        (static_cast<__int128>(cap) * (horizon - firstPass2Turn)) / horizon);
+                    if (!checkedAdd(targetUpper, value))
+                    {
+                        targetUpper = std::numeric_limits<MilliFunds>::max();
+                        break;
+                    }
+                }
+            }
+            gate->upperBound = targetUpper;
+            gate->remainingWork = m_work;
+            if (gate->losingBelow && targetUpper < *gate->losingBelow)
+            {
+                gate->pruned = true;
+                return targetUpper;
+            }
+        }
 
         // Pass-2 (ft >= 2) stays simultaneous without speculative multi-turn preemption cliffs; Turn-1 F1 already updates PostF1 HP.
         MilliFunds dOurs2 = 0;

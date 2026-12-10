@@ -198,6 +198,14 @@ namespace Coordinator
         std::vector<std::uint8_t> unitDiedInF1Counter;
     };
 
+    struct ForwardEconomyGate
+    {
+        std::optional<MilliFunds> losingBelow;
+        std::optional<MilliFunds> upperBound;
+        std::int64_t remainingWork{0};
+        bool pruned{false};
+    };
+
     using UnifiedHqRankFn = std::function<std::optional<std::tuple<TerminalClass, int, int, MilliFunds>>(const ReplyPassEvaluation &)>;
     using UnifiedHqRankWorkerFactory = std::function<UnifiedHqRankFn(std::int64_t *)>;
     using UnifiedBuildSlotsFn = std::function<int(const ReplyPassEvaluation &)>;
@@ -443,6 +451,11 @@ namespace Coordinator
                 MilliFunds gate2bUpperBound{std::numeric_limits<MilliFunds>::max()};
                 MilliFunds gate3aUpperBound{std::numeric_limits<MilliFunds>::max()};
                 MilliFunds gate3bUpperBound{std::numeric_limits<MilliFunds>::max()};
+                std::tuple<TerminalClass, int, MilliFunds, std::int32_t> executePrefix;
+                bool testedEarlyTie{false};
+                bool ranDeterredEval{false};
+                MilliFunds gate1bUpperBound{std::numeric_limits<MilliFunds>::max()};
+                std::int64_t gate1bWorkDelta{0};
             };
 
             struct TransportWinEntry
@@ -1118,7 +1131,8 @@ namespace Coordinator
             std::span<const int> vacateKills,
             bool applyStockCommitments,
             bool forEnemy,
-            F1ForwardOutcome * f1Out = nullptr) const;
+            F1ForwardOutcome * f1Out = nullptr,
+            ForwardEconomyGate * gate = nullptr) const;
         MilliFunds computeForwardBoardCoverageValue(
             const ReplyPassEvaluation & eval,
             const F1RetaliationResult * f1Res = nullptr,

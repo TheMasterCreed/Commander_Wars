@@ -1074,6 +1074,8 @@ namespace Coordinator
         {
             bool hasBounds{false};
             bool prunedAtGate{false};
+            MilliFunds gate1bUpperBound{std::numeric_limits<MilliFunds>::max()};
+            std::int64_t gate1bWorkDelta{0};
             std::int64_t gate1WorkDelta{0};
             std::int64_t gate2WorkDelta{0};
             std::int64_t gate2bWorkDelta{0};
@@ -1676,17 +1678,17 @@ namespace Coordinator
             // Economic B&B Gate 1: skip Forward..Stealth when conservative exact upper bound already trails pruneFloor.
             MilliFunds gate1Ub = std::numeric_limits<MilliFunds>::max();
             bool hasGate1Ub = false;
+            MilliFunds restWithRealized = *realizedOpt;
             if (self.m_static && self.m_static->econBoundsExact &&
                 (terminalMatchesFloor || gateTraceOut != nullptr))
             {
                 MilliFunds fwdUb = 0;
                 MilliFunds restUb1 = 0;
-                MilliFunds sumUb = *realizedOpt;
                 if (computeLiveForwardUpperBound(self, state, *fwdF1, fwdUb) &&
                     computeLiveRestUpperBound(self, eval, state, true, restUb1) &&
-                    checkedAdd(sumUb, fwdUb) && checkedAdd(sumUb, restUb1))
+                    checkedAdd(restWithRealized, restUb1) && checkedAdd(fwdUb, restWithRealized))
                 {
-                    gate1Ub = sumUb;
+                    gate1Ub = fwdUb;
                     hasGate1Ub = true;
                 }
             }
@@ -1719,7 +1721,36 @@ namespace Coordinator
             profile.next(Profile::Phase::Forward);
             // Compute forward combat first so m_fast->overmatch and post-F1 state stay consistent downstream.
             F1ForwardOutcome f1FwdOut;
-            const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false, &f1FwdOut);
+            ForwardEconomyGate forwardGate;
+            if (hasGate1Ub && terminalMatchesFloor)
+            {
+                MilliFunds cutoff = pruneFloor->worstEconomicValue;
+                if (checkedSubtract(cutoff, restWithRealized))
+                    forwardGate.losingBelow = cutoff;
+            }
+            const MilliFunds fwdCov = self.computeSideForwardCombat(eval, state, fwdF1, vacateKills, false, false,
+                &f1FwdOut, hasGate1Ub ? &forwardGate : nullptr);
+            if (forwardGate.upperBound)
+            {
+                MilliFunds upper = *forwardGate.upperBound;
+                if (checkedAdd(upper, restWithRealized))
+                {
+                    if (gateTraceOut != nullptr)
+                    {
+                        gateTraceOut->gate1bUpperBound = upper;
+                        gateTraceOut->gate1bWorkDelta = std::max<std::int64_t>(0, policyWorkStart - forwardGate.remainingWork);
+                        gateTraceOut->prunedAtGate = forwardGate.pruned;
+                    }
+                    if (forwardGate.pruned)
+                    {
+                        score.worstEconomicValue = upper;
+                        score.abandonedCapturePoints = abandonedCapPts;
+                        score.realizedMaterial = *realizedOpt;
+                        profile.finish();
+                        return score;
+                    }
+                }
+            }
             UnifiedTeamEvaluator::PostReplyBoardState localPostF1;
             auto & postF1State = self.m_fast != nullptr ? self.m_fast->postF1StateScratch : localPostF1;
             self.reconcilePostF1BoardStateInto(state, fwdF1, f1FwdOut, postF1State);
@@ -2056,25 +2087,65 @@ namespace Coordinator
             ScopedTileSweepCaptureRedirect & operator=(const ScopedTileSweepCaptureRedirect &) = delete;
         };
 
+        struct ReplayedBranchScore
+        {
+            std::vector<int> vacateExclusions;
+            UnifiedTeamScore score;
+            std::int64_t workUsed{0};
+            std::vector<std::uint8_t> conceded;
+            std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> transport;
+        };
+
         static bool scoreReplyBranch(
             UnifiedTeamEvaluator & self, const ReplyPassEvaluation & branch, std::span<const int> detSet, bool replayed,
             std::int32_t abandonedCapPts, const UnifiedTeamScore * pruneFloor, std::int64_t workBefore,
             bool trackEconSnap, UnifiedTeamScore & polScore, std::vector<std::uint8_t> & bestEconConcededMask,
             std::vector<UnifiedTeamEvaluator::WorkerEvalResult::TransportWinEntry> & bestEconTrWinEntries,
-            bool * improvedOut, TileSweepForwardCapture * branchCap, TileSweepForwardCapture * polBestCap)
+            bool * improvedOut, TileSweepForwardCapture * branchCap, TileSweepForwardCapture * polBestCap,
+            std::vector<ReplayedBranchScore> * cachedScores = nullptr)
         {
-            if (branchCap != nullptr)
-                *branchCap = TileSweepForwardCapture{};
-            const VacateRetaliationResult detVac = evaluateVacate(self, branch, detSet);
-            // A replayed board already includes the consequences of withdrawing its shots.
-            const std::span<const int> outcomeDet = replayed ? std::span<const int>{} : detSet;
-            const F1RetaliationResult detF1 =
-                self.computeF1RetaliationValue(branch, detVac.kills, detVac.strikes, false, outcomeDet);
-            const UnifiedTeamScore detScore = evaluateOutcome(
-                self, branch, detVac.kills, detVac, detF1, outcomeDet, abandonedCapPts, 0, pruneFloor,
-                workBefore, nullptr);
-            if (self.m_workerNeedsMainThread)
-                return false;
+            UnifiedTeamScore detScore;
+            VacateRetaliationResult detVac;
+            F1RetaliationResult detF1;
+            const bool canReuse = cachedScores != nullptr && branchCap == nullptr && !self.m_productionModel;
+            const ReplayedBranchScore * reused = nullptr;
+            if (canReuse)
+            {
+                const auto entry = std::ranges::find_if(*cachedScores, [&](const auto & scored) {
+                    return self.m_work - self.m_replayTariff > scored.workUsed &&
+                        std::ranges::equal(scored.vacateExclusions, detSet);
+                });
+                if (entry != cachedScores->end())
+                {
+                    reused = &*entry;
+                    self.m_work -= reused->workUsed;
+                    detScore = reused->score;
+                }
+            }
+            if (reused == nullptr)
+            {
+                if (branchCap != nullptr)
+                    *branchCap = TileSweepForwardCapture{};
+                const std::int64_t branchWorkStart = self.m_work;
+                detVac = evaluateVacate(self, branch, detSet);
+                const std::span<const int> outcomeDet = replayed ? std::span<const int>{} : detSet;
+                detF1 = self.computeF1RetaliationValue(branch, detVac.kills, detVac.strikes, false, outcomeDet);
+                detScore = evaluateOutcome(self, branch, detVac.kills, detVac, detF1, outcomeDet,
+                                           abandonedCapPts, 0, pruneFloor, workBefore, nullptr);
+                if (self.m_workerNeedsMainThread)
+                    return false;
+                if (canReuse && detScore.valid && self.m_work >= self.m_replayTariff)
+                {
+                    ReplayedBranchScore scored;
+                    scored.vacateExclusions.assign(detSet.begin(), detSet.end());
+                    scored.score = detScore;
+                    scored.workUsed = branchWorkStart - self.m_work;
+                    if (self.m_fast)
+                        scored.conceded = self.m_fast->overmatch.friendlyConcededMask;
+                    scored.transport = self.m_lastEconTrWinEntries;
+                    cachedScores->push_back(std::move(scored));
+                }
+            }
             if (!detScore.valid || polScore.strictlyBetterThan(detScore))
             {
                 if (improvedOut != nullptr && detScore.valid)
@@ -2087,18 +2158,45 @@ namespace Coordinator
                 }
                 if (trackEconSnap)
                 {
-                    if (self.m_fast && self.m_fast->overmatch.friendlyConcededMask.size() == self.m_unitCount)
-                        bestEconConcededMask = self.m_fast->overmatch.friendlyConcededMask;
-                    bestEconTrWinEntries = self.m_lastEconTrWinEntries;
+                    if (reused != nullptr)
+                    {
+                        if (reused->conceded.size() == self.m_unitCount)
+                            bestEconConcededMask = reused->conceded;
+                        bestEconTrWinEntries = reused->transport;
+                    }
+                    else
+                    {
+                        if (self.m_fast && self.m_fast->overmatch.friendlyConcededMask.size() == self.m_unitCount)
+                            bestEconConcededMask = self.m_fast->overmatch.friendlyConcededMask;
+                        bestEconTrWinEntries = self.m_lastEconTrWinEntries;
+                    }
                 }
             }
             return true;
         }
 
+        struct ReplayedReply
+        {
+            std::vector<OpeningLaneShot> surviving;
+            ReplyPassEvaluation evaluation;
+            std::int64_t workUsed{0};
+            std::vector<ReplayedBranchScore> scored;
+        };
+
+        struct ScoredWaveExclusions
+        {
+            std::size_t target{0};
+            int reassignedShooter{NO_UNIT};
+            int reopenedTarget{NO_UNIT};
+            std::vector<int> withdrawn;
+            std::int64_t workUsed{0};
+        };
+
         static bool applyDeterredBranch(
             UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
             const PreparedReplyPassPlan & prepared,
+            std::vector<ReplayedReply> & cachedReplays,
             std::span<const int> detSet,
             std::int32_t abandonedCapPts,
             const UnifiedTeamScore * pruneFloor,
@@ -2113,8 +2211,8 @@ namespace Coordinator
         {
             if (improvedOut != nullptr)
                 *improvedOut = false;
-            ReplyPassEvaluation replayed;
             const ReplyPassEvaluation * branch = &eval;
+            std::vector<ReplayedBranchScore> * cachedScores = nullptr;
             if (self.m_actingBoard.combat && std::ranges::any_of(eval.shots, [&](const ReplyPassShot & shot) {
                     return std::ranges::find(detSet, shot.shooterIndex) != detSet.end();
                 }))
@@ -2127,18 +2225,33 @@ namespace Coordinator
                     if (std::ranges::find(detSet, shot.shooterIndex) == detSet.end())
                         surviving.push_back({shot.shooterIndex, shot.targetKnowledge, shot.firingTile});
                 }
-                ScopedReplyModeGuard guard(self.m_local, TacticalReply::Economic, NO_UNIT, &self.m_work);
-                replayed = finishReplyPassPlan(prepared, self.m_problem, self.m_actingBoard, false,
-                                               std::span<const OpeningLaneShot>(surviving));
-                if (self.m_workerNeedsMainThread || self.m_work < self.m_replayTariff)
-                    return false;
-                if (!replayed.valued())
-                    return true;
-                branch = &replayed;
+                const auto cached = std::ranges::find_if(cachedReplays, [&](const auto & reply) {
+                    return reply.surviving == surviving && self.m_work - self.m_replayTariff > reply.workUsed;
+                });
+                if (cached != cachedReplays.end())
+                {
+                    self.m_work -= cached->workUsed;
+                    branch = &cached->evaluation;
+                    cachedScores = &cached->scored;
+                }
+                else
+                {
+                    const std::int64_t replayStart = self.m_work;
+                    ScopedReplyModeGuard guard(self.m_local, TacticalReply::Economic, NO_UNIT, &self.m_work);
+                    auto replayed = finishReplyPassPlan(prepared, self.m_problem, self.m_actingBoard, false,
+                                                        std::span<const OpeningLaneShot>(surviving));
+                    if (self.m_workerNeedsMainThread || self.m_work < self.m_replayTariff)
+                        return false;
+                    if (!replayed.valued())
+                        return true;
+                    cachedReplays.push_back({std::move(surviving), std::move(replayed), replayStart - self.m_work, {}});
+                    branch = &cachedReplays.back().evaluation;
+                    cachedScores = &cachedReplays.back().scored;
+                }
             }
-            return scoreReplyBranch(self, *branch, detSet, branch == &replayed, abandonedCapPts, pruneFloor,
+            return scoreReplyBranch(self, *branch, detSet, branch != &eval, abandonedCapPts, pruneFloor,
                                     workBefore, trackEconSnap, polScore, bestEconConcededMask, bestEconTrWinEntries,
-                                    improvedOut, branchCap, polBestCap);
+                                    improvedOut, branchCap, polBestCap, cachedScores);
         }
 
         static bool hasReplacementShooter(const ResolvedPlanReply & resolved, const ReplyPassEvaluation & original,
@@ -2274,6 +2387,7 @@ namespace Coordinator
             UnifiedTeamEvaluator & self,
             const ReplyPassEvaluation & eval,
             const PreparedReplyPassPlan & prepared,
+            std::vector<ReplayedReply> & cachedReplays,
             const std::vector<int> & candidate,
             std::int32_t abandonedCapPts,
             const UnifiedTeamScore * pruneFloor,
@@ -2295,7 +2409,7 @@ namespace Coordinator
             ranDeterredEval = true;
             bool stepImproved = false;
             if (!applyDeterredBranch(
-                    self, eval, prepared, candidate, abandonedCapPts, pruneFloor, workBefore,
+                    self, eval, prepared, cachedReplays, candidate, abandonedCapPts, pruneFloor, workBefore,
                     trackEconSnap, polScore, bestEconConcededMask, bestEconTrWinEntries, &stepImproved,
                     branchCap, polBestCap))
                 return false;
@@ -4011,6 +4125,15 @@ namespace Coordinator
                         outPrunedUsed = 1;
                         return true;
                     }
+                    if (step.gate1bUpperBound < currentFloor->worstEconomicValue)
+                    {
+                        accWork += step.gate1bWorkDelta;
+                        ++accEvals;
+                        outPrunedUsed = 1;
+                        outWorkUsed = accWork;
+                        outEvalsUsed = accEvals;
+                        return true;
+                    }
                     if (step.gate2UpperBound < currentFloor->worstEconomicValue)
                     {
                         accWork += step.gate2WorkDelta;
@@ -4052,7 +4175,8 @@ namespace Coordinator
                     return false;
                 }
             }
-            if (step.prunedAtEconGate)
+            if (step.prunedAtEconGate || step.testedEarlyTie || step.executePrefix == floorPrefix ||
+                (step.ranDeterredEval && (econFloorTightened || terminalFloorChanged)))
             {
                 return false;
             }
@@ -4582,7 +4706,7 @@ namespace Coordinator
         policies.emplace_back(TacticalReply::Economic, NO_UNIT);
         for (const int uKi : exposed)
             policies.emplace_back(TacticalReply::TargetUnit, uKi);
-        // Killer-policy ordering: test the incumbent's binding TargetUnit refutation first after Economic.
+        // A known target refutation can rule out a team before building its economic reply.
         if (pruneFloor != nullptr && pruneFloor->valid &&
             pruneFloor->bindingPolicy == TacticalReply::TargetUnit &&
             pruneFloor->bindingTargetUnit != NO_UNIT)
@@ -4591,13 +4715,8 @@ namespace Coordinator
             {
                 if (policies[ki].second == pruneFloor->bindingTargetUnit)
                 {
-                    if (ki > 1)
-                    {
-                        std::rotate(
-                            policies.begin() + 1,
-                            policies.begin() + static_cast<std::ptrdiff_t>(ki),
-                            policies.begin() + static_cast<std::ptrdiff_t>(ki + 1));
-                    }
+                    std::rotate(policies.begin(), policies.begin() + static_cast<std::ptrdiff_t>(ki),
+                                policies.begin() + static_cast<std::ptrdiff_t>(ki + 1));
                     break;
                 }
             }
@@ -4608,6 +4727,7 @@ namespace Coordinator
         seenOutcomes.clear();
         PreparedReplyPassPlan sharedPrep;
         bool hasPrepared = false;
+        std::vector<EvalCoreHelper::ReplayedReply> cachedReplays;
         bool hasEconomic = false;
         UnifiedTeamScore bestPolicyWorst;
         bestPolicyWorst.valid = false;
@@ -4622,6 +4742,7 @@ namespace Coordinator
         for (std::size_t pi = 0; pi < policies.size(); ++pi)
         {
             const auto [pol, tgt] = policies[pi];
+            const bool economicPolicy = pol == TacticalReply::Economic;
             if (pi > 0 && hasPrepared && pol == TacticalReply::TargetUnit &&
                 EvalCoreHelper::targetUnitMatchesEconomicReply(
                     sharedPrep.resolved, tgt,
@@ -4647,20 +4768,20 @@ namespace Coordinator
                 }
                 if (!sharedPrep.ready())
                 {
-                    if (pi == 0)
+                    if (economicPolicy)
                         return worstScore;
                     continue;
                 }
-                eval = finishReplyPassPlan(sharedPrep, m_problem, m_actingBoard, pi == 0 && economicOut != nullptr);
+                eval = finishReplyPassPlan(sharedPrep, m_problem, m_actingBoard, economicPolicy && economicOut != nullptr);
             }
             if (!eval.valued())
                 return worstScore;
 
-            if (pi == 0 && economicOut != nullptr)
+            if (economicPolicy && economicOut != nullptr)
                 *economicOut = eval;
 
             bool dupOutcome = false;
-            if (pi > 0)
+            if (!economicPolicy)
             {
                 for (const auto & prev : seenOutcomes)
                 {
@@ -4673,7 +4794,10 @@ namespace Coordinator
             }
             if (dupOutcome)
                 continue;
-            seenOutcomes.push_back(eval);
+            if (economicPolicy)
+                seenOutcomes.insert(seenOutcomes.begin(), eval);
+            else
+                seenOutcomes.push_back(eval);
             populateEvalSnapshot(eval);
 
             const VacateRetaliationResult vacRes = EvalCoreHelper::evaluateVacate(*this, eval, {});
@@ -4695,28 +4819,62 @@ namespace Coordinator
                 EvalCoreHelper::populateCaptureReplyDetails(branchSweepCap, eval, vacRes, f1Res, {});
                 polBestSweepCap = branchSweepCap;
             }
-            // Deterred counterfactuals only take min(polScore, detScore), so an Execute loss to pruneFloor is already proved.
-            const auto losesToFloorBeforeDeter = [&](const UnifiedTeamScore & score) noexcept {
-                if (pruneFloor == nullptr || !pruneFloor->valid)
-                    return false;
-                const auto pointPrefix = score.primaryRankingKey();
-                const auto floorPrefix = pruneFloor->primaryRankingKey();
-                return pointPrefix < floorPrefix ||
-                    (pointPrefix == floorPrefix &&
-                     pruneFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress);
-            };
-            const bool prunedBeforeDeter = losesToFloorBeforeDeter(polScore);
-
-            // Minimax E0 deterrence closure: enemy may decline any net-punished or jointly unprofitable E0 attacks.
+            const auto executePrefix = polScore.primaryRankingKey();
             bool ranDeterredEval = false;
+            bool testedEarlyTie = false;
+            bool tieResolutionFailed = false;
             std::vector<std::uint8_t> bestEconConcededMask;
             std::vector<WorkerEvalResult::TransportWinEntry> bestEconTrWinEntries;
-            if (pi == 0)
+            if (economicPolicy)
             {
                 if (m_fast && m_fast->overmatch.friendlyConcededMask.size() == m_unitCount)
                     bestEconConcededMask = m_fast->overmatch.friendlyConcededMask;
                 bestEconTrWinEntries = m_lastEconTrWinEntries;
             }
+            // Withdrawals can only reduce the primary rank, so a losing tie cannot become a win.
+            const auto losesToFloorBeforeDeter = [&](const UnifiedTeamScore & score) {
+                if (pruneFloor == nullptr || !pruneFloor->valid)
+                    return false;
+                const auto pointPrefix = score.primaryRankingKey();
+                const auto floorPrefix = pruneFloor->primaryRankingKey();
+                if (pointPrefix != floorPrefix)
+                    return pointPrefix < floorPrefix;
+                if (pruneFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress)
+                    return true;
+                if (!economicPolicy && !hasEconGeoSnapshot)
+                    return false;
+                testedEarlyTie = true;
+                if (economicPolicy)
+                {
+                    m_lastEconConcededMask.swap(bestEconConcededMask);
+                    m_lastEconTrWinEntries.swap(bestEconTrWinEntries);
+                }
+                const auto geo = resolveGeoProgress(choices, &seenOutcomes.front(), true,
+                                                    hasComputedGeo, cachedGeo, tieBreakOut);
+                if (economicPolicy)
+                {
+                    m_lastEconConcededMask.swap(bestEconConcededMask);
+                    m_lastEconTrWinEntries.swap(bestEconTrWinEntries);
+                }
+                if (!geo)
+                {
+                    tieResolutionFailed = true;
+                    return true;
+                }
+                if (*geo != pruneFloor->geodesicProgress)
+                    return *geo < pruneFloor->geodesicProgress;
+                if (pruneFloor->indirectScreenProgress == UnifiedTeamScore::UnknownIndirectScreen)
+                    return true;
+                const auto screen = resolveIndirectScreenProgress(
+                    choices, &seenOutcomes.front(), hasComputedScreen, cachedScreen, tieBreakOut);
+                if (!screen)
+                {
+                    tieResolutionFailed = true;
+                    return true;
+                }
+                return *screen <= pruneFloor->indirectScreenProgress;
+            };
+            const bool prunedBeforeDeter = losesToFloorBeforeDeter(polScore);
             if (!prunedBeforeDeter && (!eval.shots.empty() || !vacRes.strikes.empty()))
             {
                 std::vector<int> allE0Shooters;
@@ -4782,16 +4940,16 @@ namespace Coordinator
                 if (!execPunished.empty())
                 {
                     if (!EvalCoreHelper::tryDeterrenceSubset(
-                            *this, eval, sharedPrep, execPunished, abandonedCapPts, pruneFloor, workBefore,
-                            pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                            *this, eval, sharedPrep, cachedReplays, execPunished, abandonedCapPts, pruneFloor, workBefore,
+                            economicPolicy, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                             bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
                 }
                 if (polScore.valid && !losesToFloorBeforeDeter(polScore) && !allE0Shooters.empty())
                 {
                     if (!EvalCoreHelper::tryDeterrenceSubset(
-                            *this, eval, sharedPrep, allE0Shooters, abandonedCapPts, pruneFloor, workBefore,
-                            pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                            *this, eval, sharedPrep, cachedReplays, allE0Shooters, abandonedCapPts, pruneFloor, workBefore,
+                            economicPolicy, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                             bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
                 }
@@ -4801,8 +4959,8 @@ namespace Coordinator
                     std::ranges::sort(detCaps);
                     detCaps.erase(std::unique(detCaps.begin(), detCaps.end()), detCaps.end());
                     if (!EvalCoreHelper::tryDeterrenceSubset(
-                            *this, eval, sharedPrep, detCaps, abandonedCapPts, pruneFloor, workBefore,
-                            pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                            *this, eval, sharedPrep, cachedReplays, detCaps, abandonedCapPts, pruneFloor, workBefore,
+                            economicPolicy, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                             bestDeter, seenSubsets, seedImproved, branchCapPtr, polBestCapPtr))
                         return worstScore;
                 }
@@ -4822,8 +4980,8 @@ namespace Coordinator
                                     break;
                                 const std::vector<int> trial = EvalCoreHelper::toggleDeterGroup(bestDeter, comp);
                                 if (!EvalCoreHelper::tryDeterrenceSubset(
-                                        *this, eval, sharedPrep, trial, abandonedCapPts, pruneFloor, workBefore,
-                                        pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                                        *this, eval, sharedPrep, cachedReplays, trial, abandonedCapPts, pruneFloor, workBefore,
+                                        economicPolicy, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                                         bestDeter, seenSubsets, improvedPass, branchCapPtr, polBestCapPtr))
                                     return worstScore;
                             }
@@ -4835,8 +4993,8 @@ namespace Coordinator
                             const std::array<int, 1> single{e};
                             const std::vector<int> trial = EvalCoreHelper::toggleDeterGroup(bestDeter, single);
                             if (!EvalCoreHelper::tryDeterrenceSubset(
-                                    *this, eval, sharedPrep, trial, abandonedCapPts, pruneFloor, workBefore,
-                                    pi == 0, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                                    *this, eval, sharedPrep, cachedReplays, trial, abandonedCapPts, pruneFloor, workBefore,
+                                    economicPolicy, ranDeterredEval, polScore, bestEconConcededMask, bestEconTrWinEntries,
                                     bestDeter, seenSubsets, improvedPass, branchCapPtr, polBestCapPtr))
                                 return worstScore;
                         }
@@ -4847,6 +5005,7 @@ namespace Coordinator
                 if (m_actingBoard.combat && !eval.shots.empty() && !m_local.orderedOpening)
                 {
                     const auto & resolved = sharedPrep.resolved;
+                    std::vector<EvalCoreHelper::ScoredWaveExclusions> scoredWaves;
                     const auto replanWave = [&](const ReplyPassShot & shot, const ReplyWaveExclusions & exclusions) {
                         if (!polScore.valid || losesToFloorBeforeDeter(polScore) ||
                             !EvalCoreHelper::hasReplacementShooter(resolved, eval, shot.target, exclusions) ||
@@ -4854,6 +5013,18 @@ namespace Coordinator
                             return true;
                         if (m_work < m_replayTariff)
                             return false;
+                        const auto scored = std::ranges::find_if(scoredWaves, [&](const auto & wave) {
+                            return wave.target == shot.target && wave.reassignedShooter == exclusions.reassignedShooter &&
+                                wave.reopenedTarget == exclusions.reopenedTarget &&
+                                std::ranges::equal(wave.withdrawn, exclusions.withdrawn) &&
+                                m_work - m_replayTariff > wave.workUsed;
+                        });
+                        if (scored != scoredWaves.end())
+                        {
+                            m_work -= scored->workUsed;
+                            return true;
+                        }
+                        const auto waveWorkStart = m_work;
                         ReplyPassEvaluation alternative;
                         {
                             const int targetId = resolved.targets[shot.target].target.unitId;
@@ -4873,10 +5044,15 @@ namespace Coordinator
                             }))
                             return true;
                         ranDeterredEval = true;
-                        return EvalCoreHelper::scoreReplyBranch(
-                            *this, alternative, exclusions.withdrawn, true, abandonedCapPts, pruneFloor, workBefore,
-                            pi == 0, polScore, bestEconConcededMask, bestEconTrWinEntries, nullptr, branchCapPtr,
-                            polBestCapPtr);
+                        if (!EvalCoreHelper::scoreReplyBranch(
+                                *this, alternative, exclusions.withdrawn, true, abandonedCapPts, pruneFloor, workBefore,
+                                economicPolicy, polScore, bestEconConcededMask, bestEconTrWinEntries, nullptr, branchCapPtr,
+                                polBestCapPtr))
+                            return false;
+                        if (polScore.valid)
+                            scoredWaves.push_back({shot.target, exclusions.reassignedShooter, exclusions.reopenedTarget,
+                                {exclusions.withdrawn.begin(), exclusions.withdrawn.end()}, waveWorkStart - m_work});
+                        return true;
                     };
                     // A new target wave grows in the sparse reply planner without enumerating shooter subsets.
                     const auto reopenWithdrawnTargets = [&](std::span<const int> withdrawn) {
@@ -4904,18 +5080,21 @@ namespace Coordinator
                     }
                 }
             }
-            if (!polScore.valid || m_workerNeedsMainThread)
+            if (!polScore.valid || m_workerNeedsMainThread || tieResolutionFailed)
                 return worstScore;
 
             polScore.bindingPolicy = pol;
             polScore.bindingTargetUnit = tgt;
-            if (pi == 0)
+            if (economicPolicy)
             {
                 hasEconGeoSnapshot = true;
                 hasEconomic = true;
-                bestPolicyWorst = polScore;
-                if (outerSweepCap != nullptr)
-                    worstSweepCap = polBestSweepCap;
+                if (!bestPolicyWorst.valid || !polScore.strictlyBetterThan(bestPolicyWorst))
+                {
+                    bestPolicyWorst = polScore;
+                    if (outerSweepCap != nullptr)
+                        worstSweepCap = polBestSweepCap;
+                }
                 m_lastEconConcededMask = std::move(bestEconConcededMask);
                 m_lastEconTrWinEntries = std::move(bestEconTrWinEntries);
             }
@@ -4928,7 +5107,9 @@ namespace Coordinator
 
             if (policyTraceOut != nullptr)
             {
-                const bool recordGate = gateTrace.hasBounds && !ranDeterredEval;
+                const bool recordGate = gateTrace.hasBounds &&
+                    std::get<0>(executePrefix) == std::get<0>(polScore.primaryRankingKey()) &&
+                    std::get<1>(executePrefix) == std::get<1>(polScore.primaryRankingKey());
                 policyTraceOut->push_back({
                     pol, tgt, std::max<std::int64_t>(0, workBefore - m_work), polScore,
                     recordGate, gateTrace.prunedAtGate,
@@ -4936,11 +5117,13 @@ namespace Coordinator
                     gateTrace.gate3aWorkDelta,
                     gateTrace.gate1UpperBound, gateTrace.gate2UpperBound, gateTrace.gate2bUpperBound,
                     gateTrace.gate3aUpperBound, gateTrace.gate3bUpperBound,
+                    executePrefix, testedEarlyTie, ranDeterredEval, gateTrace.gate1bUpperBound,
+                    gateTrace.gate1bWorkDelta,
                 });
             }
             if (pruneFloor != nullptr && pruneFloor->valid)
             {
-                const auto pointPrefix = polScore.primaryRankingKey();
+                const auto pointPrefix = bestPolicyWorst.primaryRankingKey();
                 const auto floorPrefix = pruneFloor->primaryRankingKey();
                 if (pointPrefix < floorPrefix || (pointPrefix == floorPrefix &&
                     pruneFloor->geodesicProgress == UnifiedTeamScore::UnknownGeodesicProgress))
@@ -4948,7 +5131,7 @@ namespace Coordinator
                     ++m_pruned;
                     return worstScore;
                 }
-                if (pointPrefix == floorPrefix)
+                if (pointPrefix == floorPrefix && hasEconGeoSnapshot)
                 {
                     const auto geo = resolveGeoProgress(choices, &seenOutcomes.front(), hasEconGeoSnapshot,
                                                         hasComputedGeo, cachedGeo, tieBreakOut);
