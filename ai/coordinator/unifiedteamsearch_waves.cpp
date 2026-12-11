@@ -755,6 +755,113 @@ namespace Coordinator
         }
     }
 
+    void UnifiedSearchContext::runResupplyRendezvousPass()
+    {
+        if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+            return;
+        struct SupplierOpt
+        {
+            int slot{NO_UNIT};
+            int opt{NO_CANDIDATE};
+            TilePoint dest{INVALID_TILE};
+            bool isSingle{false};
+            int partnerKi{NO_UNIT};
+            TilePoint targetTile{INVALID_TILE};
+        };
+        std::vector<SupplierOpt> supplierOpts;
+        for (const auto & actor : problem.actors())
+        {
+            const int slotS = actor.canonicalSlot;
+            if (!unifiedCanChangeSlot(problem, actor))
+                continue;
+            for (int optS = 0; optS < static_cast<int>(actor.candidates.size()); ++optS)
+            {
+                const auto & candS = actor.candidates[static_cast<std::size_t>(optS)];
+                if (!candS.plannable || isDisallowedPartialCapAbandonAt(actor, candS) ||
+                    !breakthroughDepsMetBest(slotS, candS))
+                    continue;
+                const auto * comp = singleComponentOf(candS.source.bundle);
+                if (comp == nullptr || comp->kind != ComponentKind::Service)
+                    continue;
+                const auto kind = comp->service.serviceKind;
+                if (kind == ServiceActionKind::SupportAll)
+                {
+                    supplierOpts.push_back({slotS, optS, candS.destination, false, NO_UNIT, INVALID_TILE});
+                }
+                else if (kind == ServiceActionKind::SupportSingle)
+                {
+                    supplierOpts.push_back({slotS, optS, candS.destination, true,
+                                            comp->service.partnerKnowledgeIndex, comp->service.supportTargetTile});
+                }
+            }
+        }
+        if (supplierOpts.empty())
+            return;
+        // Jointly pair mobile resupply actions with an unmoved ally settling on an adjacent rendezvous tile.
+        std::vector<int> trial;
+        for (const auto & sup : supplierOpts)
+        {
+            if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                break;
+            if (sup.dest == INVALID_TILE)
+                continue;
+            for (const auto & recipient : problem.actors())
+            {
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                    break;
+                const int slotR = recipient.canonicalSlot;
+                if (slotR == sup.slot || !unifiedCanChangeSlot(problem, recipient))
+                    continue;
+                const int rKi = recipient.knowledgeUnitIndex;
+                if (sup.isSingle && sup.partnerKi != NO_UNIT && sup.partnerKi != rKi)
+                    continue;
+                if (rKi < 0 || static_cast<std::size_t>(rKi) >= local.units.size())
+                    continue;
+                const auto & rp = local.units[static_cast<std::size_t>(rKi)];
+                const bool hasFiniteAmmo = rp.maxAmmoByWeapon[0] > 0 || rp.maxAmmoByWeapon[1] > 0;
+                const bool needsNow =
+                    (rp.maxFuel > 0 && (rp.fuel < rp.maxFuel || rp.dailyFuelCost.value_or(0) > 0)) ||
+                    (rp.maxAmmoByWeapon[0] > 0 && rp.ammoByWeapon[0] >= 0 && rp.ammoByWeapon[0] < rp.maxAmmoByWeapon[0]) ||
+                    (rp.maxAmmoByWeapon[1] > 0 && rp.ammoByWeapon[1] >= 0 && rp.ammoByWeapon[1] < rp.maxAmmoByWeapon[1]) ||
+                    (sup.isSingle && rp.realHp < UNIT_HP_STEPS);
+                if (!needsNow && !hasFiniteAmmo)
+                    continue;
+                for (int optR = 0; optR < static_cast<int>(recipient.candidates.size()); ++optR)
+                {
+                    if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                        break;
+                    const auto & candR = recipient.candidates[static_cast<std::size_t>(optR)];
+                    if (!candR.plannable || isTransportLoadBundle(candR.source.bundle) ||
+                        isDisallowedPartialCapAbandonAt(recipient, candR) ||
+                        !breakthroughDepsMetBest(slotR, candR))
+                        continue;
+                    if (!needsNow && candR.targetUnitId == NO_UNIT)
+                        continue;
+                    if (candR.destination == INVALID_TILE || manhattanDistance(candR.destination, sup.dest) != 1)
+                        continue;
+                    if (sup.isSingle && sup.targetTile != INVALID_TILE && candR.destination != sup.targetTile)
+                        continue;
+                    if (optR == out.bestTeam[static_cast<std::size_t>(slotR)] &&
+                        sup.opt == out.bestTeam[static_cast<std::size_t>(sup.slot)])
+                        continue;
+                    const std::array<std::pair<int, int>, 2> locked{{{sup.slot, sup.opt}, {slotR, optR}}};
+                    if (!resolveDisplacementsForLockedTeam(out.bestTeam, locked, trial))
+                        continue;
+                    ReplyPassEvaluation econEval;
+                    const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval, out.bestFireOrders);
+                    if (score.strictlyBetterThan(out.bestScore))
+                    {
+                        evaluator.commitLastEvalTransportTargets();
+                        setBestTeam(trial);
+                        out.bestScore = score;
+                        setBestEconEval(std::move(econEval));
+                        ++out.pairImprovements;
+                    }
+                }
+            }
+        }
+    }
+
     void UnifiedSearchContext::runEmbarkVacateDockPass()
     {
         if (!evaluator.hasFriendlyTransports() || evaluator.evalCount() >= maxEvals || work < replayTariff)

@@ -2626,7 +2626,8 @@ namespace Coordinator
         return unitCanCounterOnRangeAttacks(defenderKi) && fireDist >= dMinR && fireDist <= dMaxR;
     }
 
-    double UnifiedTeamEvaluator::maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const
+    double UnifiedTeamEvaluator::maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range,
+                                                             bool ignoreZeroAmmo) const
     {
         if (attackerKi < 0 || attackerKi >= static_cast<int>(m_local.units.size()) ||
             defenderKi < 0 || defenderKi >= static_cast<int>(m_local.units.size()))
@@ -2638,8 +2639,9 @@ namespace Coordinator
             double best = 0.0;
             for (int n = 0; n < WEAPON_SLOT_COUNT; ++n)
             {
-                if (pawn.ammoByWeapon[static_cast<std::size_t>(n)] != 0 &&
-                    weaponDamages[static_cast<std::size_t>(n)] > best)
+                const bool slotLoaded = pawn.ammoByWeapon[static_cast<std::size_t>(n)] != 0 ||
+                    (ignoreZeroAmmo && pawn.maxAmmoByWeapon[static_cast<std::size_t>(n)] > 0);
+                if (slotLoaded && weaponDamages[static_cast<std::size_t>(n)] > best)
                 {
                     best = weaponDamages[static_cast<std::size_t>(n)];
                 }
@@ -2651,6 +2653,12 @@ namespace Coordinator
 
     double UnifiedTeamEvaluator::maxWeaponBaseDamage(int attackerKi, int defenderKi, int range) const
     {
+        if (m_fast && m_fast->hasRefilledAmmo && attackerKi >= 0 &&
+            static_cast<std::size_t>(attackerKi) < m_fast->ammoRefilledMask.size() &&
+            m_fast->ammoRefilledMask[static_cast<std::size_t>(attackerKi)] != 0)
+        {
+            return maxWeaponBaseDamageUncached(attackerKi, defenderKi, range, true);
+        }
         if (m_static && attackerKi >= 0 && static_cast<std::size_t>(attackerKi) < m_unitCount &&
             defenderKi >= 0 && static_cast<std::size_t>(defenderKi) < m_unitCount)
         {

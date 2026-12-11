@@ -370,6 +370,9 @@ namespace
         void addMissileCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
                                   bool isFollow,
                                   std::vector<Coordinator::CandidateBundle> & result);
+        void addSupportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
+                                  bool isFollow,
+                                  std::vector<Coordinator::CandidateBundle> & result);
         void addTransportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
                                     const Coordinator::SingleTurnMoveMap & pfs,
                                     std::vector<Coordinator::CandidateBundle> & result);
@@ -2137,6 +2140,18 @@ namespace
         }
 
         addTransportUnloadCandidates(actor, options, false, result);
+        addSupportCandidates(actor, options, false, result);
+    }
+
+    void CandidateBuilder::addSupportCandidates(const ShotSource & actor, const std::vector<MoveOption> & options,
+                                                bool isFollow,
+                                                std::vector<Coordinator::CandidateBundle> & result)
+    {
+        if (actor.pUnit == nullptr || options.empty())
+        {
+            return;
+        }
+        const QStringList actionList = actor.pUnit->getActionList();
 
         // 3. Generic unit resupply / repair actions discovered strictly via actionList + canBePerformed.
         struct SupportAllSpec
@@ -2151,45 +2166,123 @@ namespace
         if (actionList.contains(QLatin1String(CoreAI::ACTION_SUPPORTALL_RATION)))
             supportAllSpecs.push_back({QLatin1String(CoreAI::ACTION_SUPPORTALL_RATION),
                                        Coordinator::SupportActionCode::Ration});
-        for (const auto & spec : supportAllSpecs)
+        if (!supportAllSpecs.empty())
         {
-            for (const MoveOption & option : options)
-            {
-                Coordinator::pumpUiEventsIfDue();
-                bool anyNeedyAdj = false;
+            const std::int32_t mapW = m_context.map.getMapWidth();
+            const std::int32_t mapH = m_context.map.getMapHeight();
+            const std::size_t cellCount =
+                (mapW > 0 && mapH > 0) ? static_cast<std::size_t>(mapW) * static_cast<std::size_t>(mapH) : 0U;
+            std::vector<std::uint8_t> adjReachable(cellCount, 0);
+            auto markNeighbors = [&](TilePoint center) {
                 for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
                 {
                     const Coordinator::StepVector step = Coordinator::entryStep(dir);
-                    const TilePoint adj{option.destination.x + step.dx, option.destination.y + step.dy};
-                    if (!m_context.map.onMap(adj.x, adj.y))
+                    const std::int32_t ax = center.x + step.dx;
+                    const std::int32_t ay = center.y + step.dy;
+                    if (!m_context.map.onMap(ax, ay))
                         continue;
-                    Terrain * pAdjTerrain = m_context.map.getTerrain(adj.x, adj.y);
-                    Unit * pAdj = pAdjTerrain != nullptr ? pAdjTerrain->getUnit() : nullptr;
-                    if (pAdj != nullptr && pAdj != actor.pUnit && pAdj->getOwner() == &m_context.player &&
-                        unitNeedsFuelOrAmmo(pAdj))
-                    {
-                        anyNeedyAdj = true;
-                        break;
-                    }
+                    adjReachable[static_cast<std::size_t>(ay) * static_cast<std::size_t>(mapW) +
+                                 static_cast<std::size_t>(ax)] = 1;
                 }
-                if (!anyNeedyAdj ||
-                    !checkUnitActionLegalAt(m_context.map, m_context.player, actor.tile, spec.actionId,
-                                            option.enginePath, option.costs))
+            };
+            // Mark every tile orthogonally adjacent to any friendly unit that needs or can consume fuel/ammo this turn.
+            for (const std::int32_t ownIdx : m_pCache->oursUnits)
+            {
+                if (ownIdx == actor.unitIndex)
                     continue;
-                const Coordinator::ServiceFacts facts{
-                    .serviceKind = Coordinator::ServiceActionKind::SupportAll,
-                    .supportAction = spec.code,
-                    .refillsFuel = true,
-                    .refillsAmmo = true,
-                };
-                Coordinator::CandidateBundle candidate =
-                    makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
-                candidate.bundle.components.push_back(Coordinator::serviceComponent(facts));
-                addCandidate(std::move(candidate), result);
+                Unit * pOther = liveUnit(ownIdx);
+                if (pOther == nullptr || pOther == actor.pUnit || pOther->getOwner() != &m_context.player)
+                    continue;
+                const TilePoint oOrig{pOther->Unit::getX(), pOther->Unit::getY()};
+                const bool needsNow = unitNeedsFuelOrAmmo(pOther);
+                if (pOther->getHasMoved())
+                {
+                    if (needsNow)
+                        markNeighbors(oOrig);
+                    continue;
+                }
+                const bool usesConsumables = needsNow || pOther->getMaxFuel() > 0 ||
+                    pOther->getMaxAmmo1() > 0 || pOther->getMaxAmmo2() > 0;
+                if (!usesConsumables)
+                    continue;
+                const qint32 oMove = pOther->getMovementpoints(QPoint(oOrig.x, oOrig.y));
+                if (oMove <= 0)
+                {
+                    if (needsNow || pOther->getMaxAmmo1() > 0 || pOther->getMaxAmmo2() > 0)
+                        markNeighbors(oOrig);
+                    continue;
+                }
+                Coordinator::SingleTurnMoveMap allyPfs(m_context.mobility, m_context.map, *pOther, m_context.player);
+                for (const QPoint & node : allyPfs.getAllNodePointsFast(oMove + NODE_COST_BOUND_MARGIN))
+                {
+                    const TilePoint nt{node.x(), node.y()};
+                    if (!m_context.map.onMap(nt.x, nt.y))
+                        continue;
+                    if (nt == oOrig && !needsNow && pOther->getMaxAmmo1() <= 0 && pOther->getMaxAmmo2() <= 0)
+                        continue;
+                    Terrain * pNTerr = m_context.map.getTerrain(nt.x, nt.y);
+                    Unit * pOcc = pNTerr != nullptr ? pNTerr->getUnit() : nullptr;
+                    if (pOcc != nullptr && pOcc != pOther &&
+                        (pOcc->getOwner() != &m_context.player || pOcc->getHasMoved()))
+                    {
+                        continue;
+                    }
+                    markNeighbors(nt);
+                }
+            }
+            for (const auto & spec : supportAllSpecs)
+            {
+                for (const MoveOption & option : options)
+                {
+                    Coordinator::pumpUiEventsIfDue();
+                    if (!m_context.map.onMap(option.destination.x, option.destination.y))
+                        continue;
+                    const std::size_t destIdx =
+                        static_cast<std::size_t>(option.destination.y) * static_cast<std::size_t>(mapW) +
+                        static_cast<std::size_t>(option.destination.x);
+                    if (destIdx >= adjReachable.size() || adjReachable[destIdx] == 0)
+                        continue;
+                    bool hasStartAdjFriendly = false;
+                    for (const Coordinator::EntryDirection dir : Coordinator::ENTRY_DIRECTIONS)
+                    {
+                        const Coordinator::StepVector step = Coordinator::entryStep(dir);
+                        const TilePoint adj{option.destination.x + step.dx, option.destination.y + step.dy};
+                        if (!m_context.map.onMap(adj.x, adj.y))
+                            continue;
+                        Terrain * pAdjTerrain = m_context.map.getTerrain(adj.x, adj.y);
+                        Unit * pAdj = pAdjTerrain != nullptr ? pAdjTerrain->getUnit() : nullptr;
+                        if (pAdj != nullptr && pAdj != actor.pUnit && pAdj->getOwner() == &m_context.player)
+                        {
+                            hasStartAdjFriendly = true;
+                            break;
+                        }
+                    }
+                    if (!isFollow)
+                    {
+                        const QString & checkId = hasStartAdjFriendly
+                            ? spec.actionId
+                            : QString::fromLatin1(CoreAI::ACTION_WAIT);
+                        if (!checkUnitActionLegalAt(m_context.map, m_context.player, actor.tile, checkId,
+                                                    option.enginePath, option.costs))
+                            continue;
+                    }
+                    const Coordinator::ServiceFacts facts{
+                        .serviceKind = Coordinator::ServiceActionKind::SupportAll,
+                        .supportAction = spec.code,
+                        .refillsFuel = true,
+                        .refillsAmmo = true,
+                    };
+                    Coordinator::CandidateBundle candidate =
+                        makeCandidate(actor, option, actor.hpSteps, VictimOverride{});
+                    candidate.bundle.components.push_back(Coordinator::serviceComponent(facts));
+                    addCandidate(std::move(candidate), result);
+                }
             }
         }
 
         // 3b. Single-target support / repair actions (FREEREPAIR / REPAIR / SUPPLY).
+        if (isFollow)
+            return;
         struct SupportSingleSpec
         {
             QString actionId;
@@ -2343,6 +2436,7 @@ namespace
                 addCaptureCandidates(actor, followOptions, candidates);
                 addMissileCandidates(actor, followOptions, true, candidates);
                 addTransportUnloadCandidates(actor, followOptions, true, candidates);
+                addSupportCandidates(actor, followOptions, true, candidates);
             });
         m_stats.oracleCalls += m_context.oracle.callCount() - oracleCallsBefore;
         m_stats.oracleHits += m_context.oracle.hitCount() - oracleHitsBefore;

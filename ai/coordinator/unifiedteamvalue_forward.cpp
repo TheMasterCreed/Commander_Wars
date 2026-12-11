@@ -707,6 +707,7 @@ namespace Coordinator
             bool fleeingE0{false};
             bool revealedAtF0End{false};
             bool movedInF1{false};
+            bool ammoRefilled{false};
             int f1ShotsUsed{0};
             int maxAmmo{std::numeric_limits<int>::max()};
 
@@ -948,8 +949,23 @@ namespace Coordinator
             std::vector<std::size_t> m_parent;
         };
 
-        int unitMaxAmmoSteps(const CombatPawn & p, int minRange)
+        int unitMaxAmmoSteps(const CombatPawn & p, int minRange, bool ammoRefilled = false)
         {
+            if (ammoRefilled)
+            {
+                int bestMax = -1;
+                bool hasInfinite = false;
+                for (std::size_t w = 0; w < p.maxAmmoByWeapon.size(); ++w)
+                {
+                    if (p.maxAmmoByWeapon[w] > 0)
+                        bestMax = std::max(bestMax, p.maxAmmoByWeapon[w]);
+                    else if (p.maxAmmoByWeapon[w] < 0 && w < p.ammoByWeapon.size() && p.ammoByWeapon[w] != 0)
+                        hasInfinite = true;
+                }
+                if (minRange <= 1 && (hasInfinite || bestMax < 0))
+                    return std::numeric_limits<int>::max();
+                return bestMax > 0 ? bestMax : std::numeric_limits<int>::max();
+            }
             // Direct units may pair a finite cannon with an infinite secondary MG (-1 means unused or infinite slot).
             if (minRange <= 1)
             {
@@ -1205,7 +1221,7 @@ namespace Coordinator
             std::uint32_t fl = 0;
             const std::array bits{
                 e.hasWeapons, e.canMoveAndFire, e.canRangeCounter, e.ignoresCollision, e.mustVacateProp,
-                e.capper, e.firedInE0, e.usedInF1Ret, e.fleeingE0, e.revealedAtF0End};
+                e.capper, e.firedInE0, e.usedInF1Ret, e.fleeingE0, e.revealedAtF0End, e.ammoRefilled};
             for (const bool b : bits)
                 fl = (fl << 1) | (b ? 1U : 0U);
             return UnitKey{
@@ -1771,6 +1787,7 @@ namespace Coordinator
             std::span<const std::uint8_t> f1UsedMask,
             std::span<const TilePoint> f1MovedPos,
             std::span<const std::uint8_t> enemyDetMask,
+            std::span<const std::uint8_t> ammoRefilledMask,
             bool applyStockCommitments,
             std::size_t ki,
             bool ownSide,
@@ -1860,7 +1877,9 @@ namespace Coordinator
                 e.readyTurn = std::max(e.readyTurn, 2);
                 e.f1ShotsUsed = 1;
             }
-            e.maxAmmo = unitMaxAmmoSteps(p, minR);
+            const bool ammoRefilled = ki < ammoRefilledMask.size() && ammoRefilledMask[ki] != 0;
+            e.ammoRefilled = ammoRefilled;
+            e.maxAmmo = unitMaxAmmoSteps(p, minR, ammoRefilled);
             if (ownSide)
                 ours.push_back(e);
             else
@@ -2807,6 +2826,12 @@ namespace Coordinator
         {
             if (range == 1 || range == attMinR || coverScratch == nullptr || attKi < 0 || defKi < 0)
                 return self.maxWeaponBaseDamage(attKi, defKi, range);
+            if (self.m_fast && self.m_fast->hasRefilledAmmo &&
+                static_cast<std::size_t>(attKi) < self.m_fast->ammoRefilledMask.size() &&
+                self.m_fast->ammoRefilledMask[static_cast<std::size_t>(attKi)] != 0)
+            {
+                return self.maxWeaponBaseDamage(attKi, defKi, range);
+            }
             const std::size_t uCount = self.m_local.units.size();
             if (static_cast<std::size_t>(attKi) >= uCount || static_cast<std::size_t>(defKi) >= uCount)
                 return self.maxWeaponBaseDamage(attKi, defKi, range);
@@ -11848,6 +11873,130 @@ namespace Coordinator
             }
         }
 
+        // Symmetrically credit ammo refills from SupportAll/SupportSingle and same-side autoRation units.
+        bool anyDepletedAmmo = false;
+        for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
+        {
+            if (state.aliveAfterReply[ki] == 0)
+                continue;
+            const auto & p = m_local.units[ki];
+            if ((p.maxAmmoByWeapon[0] > 0 && p.ammoByWeapon[0] >= 0 && p.ammoByWeapon[0] < p.maxAmmoByWeapon[0]) ||
+                (p.maxAmmoByWeapon[1] > 0 && p.ammoByWeapon[1] >= 0 && p.ammoByWeapon[1] < p.maxAmmoByWeapon[1]))
+            {
+                anyDepletedAmmo = true;
+                break;
+            }
+        }
+        std::vector<std::uint8_t> ammoRefilledMask;
+        bool anyAmmoRefilled = false;
+        if (anyDepletedAmmo)
+        {
+            ammoRefilledMask.assign(m_unitCount, 0);
+            auto refillAdjacent = [&](std::size_t supKi, TilePoint supPos, bool enemySide) {
+                if (supPos == INVALID_TILE)
+                    return;
+                for (std::size_t rKi = 0; rKi < m_local.units.size(); ++rKi)
+                {
+                    if (rKi == supKi || state.aliveAfterReply[rKi] == 0)
+                        continue;
+                    const auto & rp = m_local.units[rKi];
+                    if (rp.enemy != enemySide || (!rp.enemy && state.isLoadBundled[rKi] != 0))
+                        continue;
+                    const TilePoint rPos = state.posAfterReply[rKi];
+                    if (rPos != INVALID_TILE && manhattanDistance(supPos, rPos) == 1)
+                    {
+                        ammoRefilledMask[rKi] = 1;
+                        anyAmmoRefilled = true;
+                    }
+                }
+            };
+            for (std::size_t ki = 0; ki < m_local.units.size(); ++ki)
+            {
+                if (state.aliveAfterReply[ki] == 0)
+                    continue;
+                const auto & p = m_local.units[ki];
+                if (!p.enemy && state.isLoadBundled[ki] != 0)
+                    continue;
+                if (p.autoRation)
+                    refillAdjacent(ki, state.posAfterReply[ki], p.enemy);
+            }
+            for (const auto & actor : eval.actors)
+            {
+                const auto & member = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                const int ki = member.knowledgeUnitIndex;
+                if (ki < 0 || static_cast<std::size_t>(ki) >= m_unitCount ||
+                    state.aliveAfterReply[static_cast<std::size_t>(ki)] == 0 ||
+                    state.isLoadBundled[static_cast<std::size_t>(ki)] != 0)
+                    continue;
+                const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                for (const auto & comp : cand.source.bundle.components)
+                {
+                    if (comp.kind != ComponentKind::Service || !comp.service.refillsAmmo)
+                        continue;
+                    if (comp.service.serviceKind == ServiceActionKind::SupportAll)
+                    {
+                        refillAdjacent(static_cast<std::size_t>(ki), cand.destination, false);
+                    }
+                    else if (comp.service.serviceKind == ServiceActionKind::SupportSingle)
+                    {
+                        const int pKi = comp.service.partnerKnowledgeIndex;
+                        if (pKi >= 0 && static_cast<std::size_t>(pKi) < m_unitCount &&
+                            state.aliveAfterReply[static_cast<std::size_t>(pKi)] != 0 &&
+                            state.isLoadBundled[static_cast<std::size_t>(pKi)] == 0 &&
+                            !m_local.units[static_cast<std::size_t>(pKi)].enemy)
+                        {
+                            ammoRefilledMask[static_cast<std::size_t>(pKi)] = 1;
+                            anyAmmoRefilled = true;
+                        }
+                        else if (pKi == NO_UNIT && comp.service.supportTargetTile != INVALID_TILE)
+                        {
+                            for (std::size_t rKi = 0; rKi < m_local.units.size(); ++rKi)
+                            {
+                                if (rKi == static_cast<std::size_t>(ki) || state.aliveAfterReply[rKi] == 0 ||
+                                    state.isLoadBundled[rKi] != 0 || m_local.units[rKi].enemy)
+                                    continue;
+                                if (state.posAfterReply[rKi] == comp.service.supportTargetTile)
+                                {
+                                    ammoRefilledMask[rKi] = 1;
+                                    anyAmmoRefilled = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        struct ScopedAmmoRefillGuard
+        {
+            FastCache * fast{nullptr};
+            bool prevHas{false};
+            std::vector<std::uint8_t> prevMask;
+            ScopedAmmoRefillGuard(FastCache * fc, bool active, const std::vector<std::uint8_t> & mask)
+                : fast(fc)
+            {
+                if (fast != nullptr && active)
+                {
+                    prevHas = fast->hasRefilledAmmo;
+                    prevMask.swap(fast->ammoRefilledMask);
+                    fast->hasRefilledAmmo = true;
+                    fast->ammoRefilledMask = mask;
+                }
+                else
+                {
+                    fast = nullptr;
+                }
+            }
+            ~ScopedAmmoRefillGuard()
+            {
+                if (fast != nullptr)
+                {
+                    fast->hasRefilledAmmo = prevHas;
+                    fast->ammoRefilledMask.swap(prevMask);
+                }
+            }
+        };
+        const ScopedAmmoRefillGuard ammoRefillGuard(m_fast.get(), anyAmmoRefilled, ammoRefilledMask);
+
         std::vector<FwdUnitEntry> ours;
         std::vector<FwdUnitEntry> opps;
         ours.reserve(m_unitCount);
@@ -11858,6 +12007,7 @@ namespace Coordinator
             const auto & p = m_local.units[ki];
             ForwardCombatHelper::appendUnitEntry(
                 *this, eval, state, f1Res, f1UsedMask, f1MovedPos, enemyDetMask,
+                anyAmmoRefilled ? std::span<const std::uint8_t>(ammoRefilledMask) : std::span<const std::uint8_t>{},
                 applyStockCommitments, ki, p.enemy == forEnemy, ours, opps);
         }
 

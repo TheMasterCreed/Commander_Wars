@@ -1735,39 +1735,44 @@ namespace Coordinator
         }
         else if (comp->service.serviceKind == ServiceActionKind::SupportAll)
         {
-            bool anyAdjPartnerStays = false;
-            bool anyAdjActorChanged = false;
-            for (const auto & pAct : problem.actors())
+            bool anyAdjPartner = false;
+            for (std::size_t ki = 0; ki < local.units.size(); ++ki)
             {
-                if (pAct.canonicalSlot == svcSlot ||
-                    static_cast<std::size_t>(pAct.canonicalSlot) >= team.size())
-                {
+                if (static_cast<int>(ki) == svcAct.knowledgeUnitIndex)
                     continue;
-                }
-                const TilePoint pOrigin = actorOriginOf(pAct);
-                if (pOrigin == INVALID_TILE || manhattanDistance(pOrigin, svcCand.destination) != 1)
-                {
+                const auto & u = local.units[ki];
+                if (!u.present || u.enemy)
                     continue;
-                }
-                const int pCh = team[static_cast<std::size_t>(pAct.canonicalSlot)];
-                if (pCh < 0 || pCh >= static_cast<int>(pAct.candidates.size()))
+                TilePoint posAfter = u.tile;
+                bool loaded = false;
+                if (ki < slotByKi.size() && slotByKi[ki] >= 0)
                 {
-                    continue;
+                    const int pSlot = slotByKi[ki];
+                    if (pSlot == svcSlot)
+                        continue;
+                    if (static_cast<std::size_t>(pSlot) < team.size())
+                    {
+                        const auto & pAct = problem.actors()[static_cast<std::size_t>(pSlot)];
+                        const int pCh = team[static_cast<std::size_t>(pSlot)];
+                        if (pCh >= 0 && pCh < static_cast<int>(pAct.candidates.size()))
+                        {
+                            const auto & pCand = pAct.candidates[static_cast<std::size_t>(pCh)];
+                            if (isTransportLoadBundle(pCand.source.bundle))
+                                loaded = true;
+                            else
+                                posAfter = pCand.destination;
+                        }
+                    }
                 }
-                const auto & pCand = pAct.candidates[static_cast<std::size_t>(pCh)];
-                if (pCand.destination != pOrigin || isTransportLoadBundle(pCand.source.bundle))
+                if (!loaded && posAfter != INVALID_TILE &&
+                    manhattanDistance(posAfter, svcCand.destination) == 1)
                 {
-                    anyAdjActorChanged = true;
-                }
-                else
-                {
-                    anyAdjPartnerStays = true;
+                    anyAdjPartner = true;
+                    break;
                 }
             }
-            if (anyAdjActorChanged && !anyAdjPartnerStays)
-            {
+            if (!anyAdjPartner)
                 return false;
-            }
         }
         return true;
     }
@@ -3916,6 +3921,7 @@ namespace Coordinator
             });
             pass("enemy_factory_refill", [&] { ctx.runEnemyFactoryRefillPass(); });
             pass("transport_chain", [&] { ctx.runTransportChainPass(); });
+            pass("resupply_rendezvous", [&] { ctx.runResupplyRendezvousPass(); });
             pass("embark_vacate_dock", [&] { ctx.runEmbarkVacateDockPass(); });
             pass("capture_helper", [&] { ctx.runOpenCaptureHelperPass(); });
             pass("retreat_and_plug_swap", [&] { ctx.runE0RetreatAndPlugSwapPass(); });

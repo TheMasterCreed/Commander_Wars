@@ -686,6 +686,7 @@ namespace Coordinator
 
         // unifiedteamsearch_waves.cpp
         void runTransportChainPass();
+        void runResupplyRendezvousPass();
         void runEmbarkVacateDockPass();
         void runFocusFireWavePass();
         void runWallbreakReadyPass();

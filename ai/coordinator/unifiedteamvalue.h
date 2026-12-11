@@ -1408,7 +1408,8 @@ namespace Coordinator
                                                      MilliFunds * ownValOut = nullptr) const;
 
         // Shared weapon, path, occupancy, and escape primitives.
-        double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range) const;
+        double maxWeaponBaseDamageUncached(int attackerKi, int defenderKi, int range,
+                                           bool ignoreZeroAmmo = false) const;
         double maxWeaponBaseDamage(int attackerKi, int defenderKi, int range) const;
         double queryEnvWeaponDamage(int attackerKi, TilePoint tile) const;
         std::optional<double> queryEnvWeaponByTerrainIdx(int attackerKi, int terrainIdx) const;
@@ -1775,6 +1776,8 @@ namespace Coordinator
                 std::vector<std::uint8_t> enemyUncommittedMask;
             };
             OvermatchState overmatch;
+            bool hasRefilledAmmo{false};
+            std::vector<std::uint8_t> ammoRefilledMask;
         };
 
         std::shared_ptr<const StaticCache> m_static;
