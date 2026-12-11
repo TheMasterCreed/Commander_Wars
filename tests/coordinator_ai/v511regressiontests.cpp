@@ -2787,6 +2787,457 @@ namespace V511RegressionTests
             return true;
         }
 
+        bool checkLawAWSuperadditiveProductionBound(bool mirrored)
+        {
+            static constexpr int W = 7, H = 3, HORIZON = 10;
+            static constexpr int MP_HEAVY = 5, MP_CLEAR = 5, MP_EN_TGT = 4, MP_EN_CTR = 5;
+            static constexpr int SLOTS = 4;
+            static constexpr double DMG_KILL = 100.0, DMG_SCRATCH = 10.0, DMG_CTR_60 = 60.0, DMG_CTR_65 = 65.0;
+            static constexpr MilliFunds COST_CLEAR = 7'000'000, COST_HEAVY = 16'000'000, COST_TGT = 20'000'000;
+            static constexpr MilliFunds BUDGET = COST_CLEAR + COST_HEAVY;
+            const auto mirror = [mirrored](int x, int y) { return TilePoint{mirrored ? W - 1 - x : x, y}; };
+            ProductionModelInput inp;
+            inp.width = W;
+            inp.height = H;
+            inp.horizonTurns = HORIZON;
+            inp.currentFunds = BUDGET;
+            inp.nextTurnIncome = 0;
+            inp.computeOwnSiteSurpluses = false;
+            inp.computeEnemySiteSurpluses = false;
+            inp.planWorkBudget = TEST_WORK;
+            inp.grids = {makeGrid(W, H, [](int, int) { return 1; })};
+
+            ProductionUnitTemplate heavy = makeAvTmpl(QStringLiteral("MD_TANK"), COST_HEAVY, MP_HEAVY, 1, 1, -1, true, false, {0.0, 0.0});
+            heavy.gridId = 0;
+            heavy.baseDamageVsEnemy = {DMG_KILL, DMG_SCRATCH, DMG_SCRATCH};
+            heavy.returnDamageFromEnemy = {0.0, DMG_CTR_60, DMG_CTR_60};
+            heavy.enemyFirstStrikeVsMe = {0.0, DMG_CTR_65, DMG_CTR_65};
+            heavy.counterDamageWhenStruck = {0.0, DMG_SCRATCH, DMG_SCRATCH};
+
+            ProductionUnitTemplate clearer = makeAvTmpl(QStringLiteral("LIGHT_TANK"), COST_CLEAR, MP_CLEAR, 1, 1, -1, true, false, {0.0, 0.0});
+            clearer.gridId = 0;
+            clearer.baseDamageVsEnemy = {0.0, DMG_KILL, DMG_KILL};
+            clearer.returnDamageFromEnemy = {0.0, 0.0, 0.0};
+            clearer.enemyFirstStrikeVsMe = {0.0, 0.0, 0.0};
+            clearer.counterDamageWhenStruck = {0.0, 0.0, 0.0};
+
+            inp.templates = {heavy, clearer};
+            inp.sites = {
+                {.tile = mirror(0, 0), .owner = OwnerSign::Ours, .buildingId = QStringLiteral("FACTORY"), .buildableTemplateIndices = {1}},
+                {.tile = mirror(0, 1), .owner = OwnerSign::Ours, .buildingId = QStringLiteral("FACTORY"), .buildableTemplateIndices = {0}},
+            };
+            ProductionEnemyUnit tgt;
+            tgt.tile = mirror(3, 1);
+            tgt.gridId = 0;
+            tgt.hp = static_cast<double>(UNIT_HP_STEPS);
+            tgt.replacementCost = COST_TGT;
+            tgt.movementPoints = MP_EN_TGT;
+            tgt.canMoveAndFire = true;
+            tgt.directAttackSlots = SLOTS;
+            ProductionEnemyUnit ctr1;
+            ctr1.tile = mirror(2, 0);
+            ctr1.gridId = 0;
+            ctr1.hp = static_cast<double>(UNIT_HP_STEPS);
+            ctr1.replacementCost = COST_CLEAR;
+            ctr1.movementPoints = MP_EN_CTR;
+            ctr1.canMoveAndFire = true;
+            ctr1.directAttackSlots = SLOTS;
+            ProductionEnemyUnit ctr2 = ctr1;
+            ctr2.tile = mirror(2, 2);
+            inp.enemies = {tgt, ctr1, ctr2};
+
+            const UnifiedProductionModel mdl(inp);
+            const std::vector<double> covNone{0.0, 0.0, 0.0};
+            const std::vector<double> covBothCounters{0.0, 1.0, 1.0};
+            const std::vector<std::int32_t> noClaims{};
+
+            const auto baseOutcome = UnifiedProductionInternalAccess::initialProductionState(mdl, BUDGET, covNone, noClaims);
+            auto covBothOutcome = UnifiedProductionInternalAccess::initialProductionState(mdl, BUDGET, covBothCounters, noClaims);
+            auto optOutcome = baseOutcome;
+            optOutcome.optimisticNoOtherEnemyCounter = true;
+
+            const auto baseState = UnifiedProductionInternalAccess::searchStateFromOutcome(mdl, baseOutcome, 1);
+            const auto covBothState = UnifiedProductionInternalAccess::searchStateFromOutcome(mdl, covBothOutcome, 1);
+            const auto optState = UnifiedProductionInternalAccess::searchStateFromOutcome(mdl, optOutcome, 1);
+
+            const auto scBase = UnifiedProductionInternalAccess::scoreSiteTemplate(mdl, 1, 0, 0, baseState, nullptr);
+            const auto scCovBoth = UnifiedProductionInternalAccess::scoreSiteTemplate(mdl, 1, 0, 0, covBothState, nullptr);
+            const auto scOpt = UnifiedProductionInternalAccess::scoreSiteTemplate(mdl, 1, 0, 0, optState, nullptr);
+            if (scCovBoth.combatGain <= 0 || scOpt.combatGain < scCovBoth.combatGain || scOpt.utility < scCovBoth.utility)
+                return false;
+            if (scBase.combatGain >= scCovBoth.combatGain)
+                return false;
+
+            const std::array<TilePoint, 2> openSites{mirror(0, 0), mirror(0, 1)};
+            const auto plan = mdl.planBuilds(openSites, BUDGET);
+            const std::array<TilePoint, 1> onlySite0{mirror(0, 0)};
+            const std::array<TilePoint, 1> onlySite1{mirror(0, 1)};
+            const auto planOnly0 = mdl.planBuilds(onlySite0, BUDGET);
+            const auto planOnly1 = mdl.planBuilds(onlySite1, BUDGET);
+            return !plan.budgetExhausted && plan.totalValue >= planOnly0.totalValue &&
+                plan.totalValue >= planOnly1.totalValue && plan.totalValue > plan.saveOnlyValue;
+        }
+
+        bool checkLawAXSafeFiringSquareAndCancel(bool mirrored)
+        {
+            static constexpr int W = 5, H = 4, MELEE = 1, MOVE_FLAK = 6, MOVE_GUARD = 1;
+            static constexpr int TARGET_KI = 0, GUARD1_KI = 1, FLAK_KI = 2, GUARD2_KI = 3;
+            static constexpr int BASE_ID = 8340;
+            static constexpr int HIGH_STARS = 2, ZERO_STARS = 0;
+            static constexpr double LETHAL = 100.0;
+            const auto mirror = [mirrored](int x, int y) { return TilePoint{mirrored ? W - 1 - x : x, y}; };
+            const TilePoint heliTile = mirror(2, 1);
+            const TilePoint exposedSq = mirror(3, 1);
+            const TilePoint safeSq = mirror(1, 1);
+            const TilePoint guard1Tile = mirror(4, 1);
+            const TilePoint guard2Tile = mirror(0, 1);
+            const TilePoint flakTile = mirror(2, 3);
+
+            auto evalCase = [&](bool addSecondGuard, const std::vector<TilePoint> & flakFiringTiles, bool flakCanShoot) {
+                auto loc = std::make_shared<CombatTerrain>();
+                loc->width = W;
+                loc->height = H;
+                loc->grids = {makeGrid(W, H, [](int, int) { return MELEE; })};
+                loc->terrainAwareFiringTile = true;
+                loc->defense = [exposedSq](int, TilePoint at) {
+                    return TerrainDefenseRule{.stars = (at == exposedSq ? HIGH_STARS : ZERO_STARS)};
+                };
+                loc->units = {
+                    makePawn(BASE_ID + TARGET_KI, heliTile, 0, COST_HELI, false, false, 0, 0),
+                    makePawn(BASE_ID + GUARD1_KI, guard1Tile, MOVE_GUARD, COST_HTANK, false, false, 0, 0),
+                    makePawn(BASE_ID + FLAK_KI, flakTile, MOVE_FLAK, COST_TANK, true, false, 0, 0),
+                };
+                std::vector<KnownUnit> known{
+                    makeKnown(heliTile, 0, 0, MELEE, MELEE, false, true, false),
+                    makeKnown(guard1Tile, 0, MOVE_GUARD, MELEE, MELEE, true, true, false),
+                    makeKnown(flakTile, 1, MOVE_FLAK, MELEE, MELEE, true, true, false),
+                };
+                std::vector<KnownUnitLink> links{
+                    {BASE_ID + TARGET_KI, heliTile},
+                    {BASE_ID + GUARD1_KI, guard1Tile},
+                    {BASE_ID + FLAK_KI, flakTile},
+                };
+                if (addSecondGuard)
+                {
+                    loc->units.push_back(makePawn(BASE_ID + GUARD2_KI, guard2Tile, MOVE_GUARD, COST_HTANK, false, false, 0, 0));
+                    known.push_back(makeKnown(guard2Tile, 0, MOVE_GUARD, MELEE, MELEE, true, true, false));
+                    links.push_back({BASE_ID + GUARD2_KI, guard2Tile});
+                }
+                loc->weapon = [flakCanShoot, addSecondGuard](int att, int def, int dist) {
+                    if (dist != MELEE)
+                        return 0.0;
+                    if (flakCanShoot && att == FLAK_KI && def == TARGET_KI)
+                        return LETHAL;
+                    if (att == GUARD1_KI && def == FLAK_KI)
+                        return LETHAL;
+                    if (addSecondGuard && att == GUARD2_KI && def == FLAK_KI)
+                        return LETHAL;
+                    return 0.0;
+                };
+                loc->ownFire = [](int, TilePoint, int, double, double, std::array<int, 2>) { return OwnFireReport{}; };
+
+                auto tileFacts = std::make_shared<ReplyTileFacts>();
+                tileFacts->target = heliTile;
+                auto facts = std::make_shared<ReplyFacts>();
+                facts->tile = tileFacts;
+                facts->actorRealHp = UNIT_HP_STEPS;
+                if (flakCanShoot && !flakFiringTiles.empty())
+                {
+                    tileFacts->shooters.push_back({
+                        .slot = FLAK_KI, .shooterIndex = FLAK_KI, .tile = flakTile,
+                        .dayStartHpSteps = UNIT_HP_STEPS, .distance = MELEE, .live = true, .direct = true,
+                        .firingTiles = flakFiringTiles, .cost = COST_TANK});
+                    facts->shots.push_back({.rawBase = LETHAL, .withAmmo = LETHAL, .counterRawBase = 0.0});
+                }
+                CandidateBundle heliWait = makePosCand(TARGET_KI, heliTile, heliTile, COST_HELI);
+                heliWait.replyFacts = facts;
+                CandidateBundle guard1Wait = makePosCand(GUARD1_KI, guard1Tile, guard1Tile, COST_HTANK);
+                std::vector<AssignmentActor> actors{
+                    {TARGET_KI, BASE_ID + TARGET_KI, {heliWait}},
+                    {GUARD1_KI, BASE_ID + GUARD1_KI, {guard1Wait}},
+                };
+                std::vector<std::int32_t> stockRows{NO_STOCK_ROW, NO_STOCK_ROW};
+                if (addSecondGuard)
+                {
+                    actors.push_back({GUARD2_KI, BASE_ID + GUARD2_KI, {makePosCand(GUARD2_KI, guard2Tile, guard2Tile, COST_HTANK)}});
+                    stockRows.push_back(NO_STOCK_ROW);
+                }
+                const auto know = BattlefieldKnowledge::forTest(W, H, std::move(known));
+                const auto built = buildProb(static_cast<std::uint64_t>(BASE_ID + (addSecondGuard ? 2 : 0) + (mirrored ? 1 : 0)),
+                                             links, std::move(actors), stockRows);
+                const auto field = makeEmptyField(W);
+                std::int64_t work = TEST_WORK;
+                loc->workLeft = &work;
+                const ReplyBoard board = mkBoard(W, H, loc);
+                UnifiedTeamEvaluator ev(*built.problem, know, field, {}, *loc, board, 1, work, neutralHqFn(), zeroSlotsFn());
+                const std::vector<int> choices(built.problem->actors().size(), 0);
+                return ev.evaluate(choices);
+            };
+
+            // Part 1: safe alternative square kills K-Heli cleanly instead of withdrawing after exposed square fails.
+            const auto scoreSafeAlt = evalCase(false, {exposedSq, safeSq}, true);
+            const auto scoreExposedOnly = evalCase(false, {exposedSq}, true);
+            const auto scoreSafeDirect = evalCase(false, {safeSq}, true);
+            if (!scoreSafeAlt.valid || !scoreExposedOnly.valid || !scoreSafeDirect.valid)
+                return false;
+            if (scoreSafeAlt.worstEconomicValue >= scoreExposedOnly.worstEconomicValue ||
+                scoreSafeAlt.worstEconomicValue != scoreSafeDirect.worstEconomicValue)
+                return false;
+
+            // Part 2: when EVERY firing square loses value over time, canceling/withdrawing still wins.
+            const auto scoreBothPunished = evalCase(true, {exposedSq, safeSq}, true);
+            const auto scoreCancelRef = evalCase(true, {}, false);
+            return scoreBothPunished.valid && scoreCancelRef.valid &&
+                scoreBothPunished.worstEconomicValue == scoreCancelRef.worstEconomicValue &&
+                scoreSafeAlt.worstEconomicValue < scoreBothPunished.worstEconomicValue;
+        }
+
+        bool checkLawAYSameTurnRendezvousResupply(bool mirrored)
+        {
+            static constexpr int W = 7, H = 4, MELEE = 1;
+            static constexpr int ARTY_KI = 0, APC_KI = 1, EN_KI = 2;
+            static constexpr int BASE_ID = 8360;
+            static constexpr int MAX_FUEL = 50, LOW_FUEL = 1, MAX_AMMO = 6;
+            static constexpr double ARTY_DMG = 80.0;
+            const auto mirror = [mirrored](int x, int y) { return TilePoint{mirrored ? W - 1 - x : x, y}; };
+            const TilePoint artyStart = mirror(0, 0), artyMeet = mirror(2, 0);
+            const TilePoint apcStart = mirror(5, 0), apcMeet = mirror(3, 0);
+            const TilePoint enTile = mirror(2, 3);
+
+            // Part 1: joint same-turn rendezvous resupply + execution order + empty-ammo forward combat credit.
+            {
+                auto loc = std::make_shared<CombatTerrain>();
+                loc->width = W;
+                loc->height = H;
+                loc->grids = {makeGrid(W, H, [](int, int) { return MELEE; })};
+                auto pArty = makePawn(BASE_ID + ARTY_KI, artyStart, MP_ARTY, COST_ARTY, false, false, 0, 0);
+                pArty.ammoByWeapon = {0, -1};
+                pArty.maxAmmoByWeapon = {MAX_AMMO, -1};
+                pArty.fuel = LOW_FUEL;
+                pArty.maxFuel = MAX_FUEL;
+                auto pApc = makePawn(BASE_ID + APC_KI, apcStart, MP_TANK, COST_HELI, false, false, 0, 0);
+                pApc.hasNativeWeapon = false;
+                pApc.supportsUnits = true;
+                auto pEn = makePawn(BASE_ID + EN_KI, enTile, 0, COST_TANK, true, false, 0, 0);
+                loc->units = {pArty, pApc, pEn};
+                loc->weaponSlots = [](int att, int def, int dist) -> std::array<double, 2> {
+                    if (att == ARTY_KI && def == EN_KI && dist >= ARTY_MIN_R && dist <= ARTY_MAX_R)
+                        return {ARTY_DMG, 0.0};
+                    return {0.0, 0.0};
+                };
+                loc->ownFire = [](int, TilePoint, int, double, double, std::array<int, 2>) { return OwnFireReport{}; };
+                const auto know = BattlefieldKnowledge::forTest(W, H, {
+                    makeKnown(artyStart, 0, MP_ARTY, ARTY_MIN_R, ARTY_MAX_R, true, false, false),
+                    makeKnown(apcStart, 0, MP_TANK, MELEE, MELEE, false, true, false),
+                    makeKnown(enTile, 1, 0, MELEE, MELEE, true, true, false),
+                });
+                CandidateBundle artyWait = makePosCand(ARTY_KI, artyStart, artyStart, COST_ARTY);
+                CandidateBundle artyMove = makePosCand(ARTY_KI, artyStart, artyMeet, COST_ARTY);
+                artyMove.bundle.path = {artyStart, mirror(1, 0), artyMeet};
+                artyMove.movementCost = 2;
+                artyMove.movementFuelCost = 2;
+                CandidateBundle apcWait = makePosCand(APC_KI, apcStart, apcStart, COST_HELI);
+                CandidateBundle apcMove = makePosCand(APC_KI, apcStart, apcMeet, COST_HELI);
+                apcMove.bundle.path = {apcStart, mirror(4, 0), apcMeet};
+                CandidateBundle apcRation = makePosCand(APC_KI, apcStart, apcMeet, COST_HELI);
+                apcRation.bundle.path = {apcStart, mirror(4, 0), apcMeet};
+                apcRation.bundle.components.push_back(serviceComponent({
+                    .serviceKind = ServiceActionKind::SupportAll,
+                    .supportAction = SupportActionCode::Ration,
+                    .refillsFuel = true,
+                    .refillsAmmo = true,
+                }));
+                const auto built = buildProb(static_cast<std::uint64_t>(BASE_ID + (mirrored ? 1 : 0)),
+                    {{BASE_ID + ARTY_KI, artyStart}, {BASE_ID + APC_KI, apcStart}, {BASE_ID + EN_KI, enTile}},
+                    {{ARTY_KI, BASE_ID + ARTY_KI, {artyWait, artyMove}},
+                     {APC_KI, BASE_ID + APC_KI, {apcWait, apcMove, apcRation}}},
+                    {NO_STOCK_ROW, NO_STOCK_ROW});
+                const auto field = makeEmptyField(W);
+                std::int64_t work = TEST_WORK;
+                loc->workLeft = &work;
+                const ReplyBoard board = mkBoard(W, H, loc);
+                const std::vector<int> start{0, 0};
+                const auto res = optimizeUnifiedTeam(
+                    *built.problem, know, field, {}, *loc, board, start, start, 1, work, neutralHqFn(), zeroSlotsFn(), nullptr);
+                if (!res.bestScore.valid || res.bestTeam.size() != 2 || res.bestTeam[0] != 1 || res.bestTeam[1] != 2)
+                    return false;
+                UnifiedTeamEvaluator ev(*built.problem, know, field, {}, *loc, board, 1, work, neutralHqFn(), zeroSlotsFn());
+                const std::array<int, 2> noRation{1, 1};
+                const auto sNoRation = ev.evaluate(noRation);
+                if (!sNoRation.valid || res.bestScore.worstEconomicValue <= sNoRation.worstEconomicValue)
+                    return false;
+                const auto replay = replayMasterAssignment(*built.problem, res.bestTeam);
+                if (replay.error != MasterAssignmentReplayError::None)
+                    return false;
+                const auto ord = replay.plan.executionOrder();
+                const auto artyAct = replay.actionIndices[0];
+                const auto apcAct = replay.actionIndices[1];
+                if (!ord.cycleMembers.empty() ||
+                    std::ranges::find(ord.order, artyAct) >= std::ranges::find(ord.order, apcAct))
+                    return false;
+            }
+
+            // Part 2: symmetric enemy autoRation ammo-refill credit raises enemy forward threat.
+            {
+                auto evalEnemyRation = [&](TilePoint supTile) {
+                    auto loc = std::make_shared<CombatTerrain>();
+                    loc->width = W;
+                    loc->height = H;
+                    loc->grids = {makeGrid(W, H, [](int, int) { return MELEE; })};
+                    auto pOurs = makePawn(BASE_ID + 10, enTile, 0, COST_TANK, false, false, 0, 0);
+                    auto pEnArty = makePawn(BASE_ID + 11, artyMeet, MP_ARTY, COST_ARTY, true, false, 0, 0);
+                    pEnArty.ammoByWeapon = {0, -1};
+                    pEnArty.maxAmmoByWeapon = {MAX_AMMO, -1};
+                    auto pEnSup = makePawn(BASE_ID + 12, supTile, MP_TANK, COST_HELI, true, false, 0, 0);
+                    pEnSup.hasNativeWeapon = false;
+                    pEnSup.supportsUnits = true;
+                    pEnSup.autoRation = true;
+                    loc->units = {pOurs, pEnArty, pEnSup};
+                    loc->weaponSlots = [](int att, int def, int dist) -> std::array<double, 2> {
+                        if (att == 1 && def == 0 && dist >= ARTY_MIN_R && dist <= ARTY_MAX_R)
+                            return {ARTY_DMG, 0.0};
+                        return {0.0, 0.0};
+                    };
+                    loc->ownFire = [](int, TilePoint, int, double, double, std::array<int, 2>) { return OwnFireReport{}; };
+                    const auto know = BattlefieldKnowledge::forTest(W, H, {
+                        makeKnown(enTile, 0, 0, MELEE, MELEE, true, true, false),
+                        makeKnown(artyMeet, 1, MP_ARTY, ARTY_MIN_R, ARTY_MAX_R, true, false, false),
+                        makeKnown(supTile, 1, MP_TANK, MELEE, MELEE, false, true, false),
+                    });
+                    const auto built = buildProb(static_cast<std::uint64_t>(BASE_ID + 20 + (mirrored ? 1 : 0)),
+                        {{BASE_ID + 10, enTile}, {BASE_ID + 11, artyMeet}, {BASE_ID + 12, supTile}},
+                        {{0, BASE_ID + 10, {makePosCand(0, enTile, enTile, COST_TANK)}}},
+                        {NO_STOCK_ROW});
+                    const auto field = makeEmptyField(W);
+                    std::int64_t work = TEST_WORK;
+                    loc->workLeft = &work;
+                    const ReplyBoard board = mkBoard(W, H, loc);
+                    UnifiedTeamEvaluator ev(*built.problem, know, field, {}, *loc, board, 1, work, neutralHqFn(), zeroSlotsFn());
+                    const std::array<int, 1> ch{0};
+                    return ev.evaluate(ch);
+                };
+                const auto sAdj = evalEnemyRation(apcMeet);
+                const auto sFar = evalEnemyRation(mirror(W - 1, 0));
+                if (!sAdj.valid || !sFar.valid || sAdj.worstEconomicValue >= sFar.worstEconomicValue)
+                    return false;
+            }
+            return true;
+        }
+
+        bool checkLawAZPostShiftPolishAndHqCapture(bool mirrored)
+        {
+            static constexpr int W = 8, H = 4, MELEE = 1;
+            static constexpr int BASE_ID = 8380;
+            static constexpr double TANK_DMG = 60.0, ARTY_DMG = 75.0;
+            const auto mirror = [mirrored](int x, int y) { return TilePoint{mirrored ? W - 1 - x : x, y}; };
+
+            // Part 1: open enemy HQ capture is selected cleanly after a distant sector board shift (dirty-on == dirty-off).
+            {
+                const TilePoint mechOrig = mirror(1, 0), hqTile = mirror(2, 0);
+                const TilePoint tankOrig = mirror(5, 3), tankFireFrom = mirror(6, 3), enTile = mirror(7, 3);
+                auto loc = std::make_shared<CombatTerrain>();
+                loc->width = W;
+                loc->height = H;
+                loc->grids = {makeGrid(W, H, [](int, int) { return MELEE; })};
+                auto pMech = makePawn(BASE_ID + 0, mechOrig, MP_INF, COST_INF, false, false, 0, 0);
+                pMech.capper = true;
+                auto pTank = makePawn(BASE_ID + 1, tankOrig, MP_TANK, COST_TANK, false, false, 0, 0);
+                auto pEn = makePawn(BASE_ID + 2, enTile, 0, COST_TANK, true, false, 0, 0);
+                loc->units = {pMech, pTank, pEn};
+                loc->weapon = [](int att, int def, int dist) {
+                    return (att == 1 && def == 2 && dist == MELEE) ? TANK_DMG : 0.0;
+                };
+                loc->ownFire = [](int att, TilePoint, int def, double, double, std::array<int, 2>) -> OwnFireReport {
+                    if (att == 1 && def == 2)
+                        return {.damage = TANK_DMG, .counter = 0.0, .weapon = 0, .counterWeapon = -1};
+                    return {};
+                };
+                KnownUnit kMech = makeKnown(mechOrig, 0, MP_INF, MELEE, MELEE, true, true, false);
+                kMech.canCapture = true;
+                kMech.captureRate = CAP_FULL;
+                const auto know = BattlefieldKnowledge::forTest(W, H, {
+                    kMech,
+                    makeKnown(tankOrig, 0, MP_TANK, MELEE, MELEE, true, true, false),
+                    makeKnown(enTile, 1, 0, MELEE, MELEE, true, true, false),
+                });
+                const std::vector<PropertyFacts> props{makeProp(hqTile.x, hqTile.y, 1, false, ObjectiveKind::Headquarters)};
+                CandidateBundle mechWait = makePosCand(0, mechOrig, mechOrig, COST_INF);
+                CandidateBundle mechCap = makePosCand(0, mechOrig, hqTile, COST_INF);
+                mechCap.bundle.path = {mechOrig, hqTile};
+                mechCap.bundle.components.push_back(captureComponent({
+                    .income = {INC_CITY, INC_CITY}, .ownerBefore = OwnerSign::Enemy, .ownerAfter = OwnerSign::Ours,
+                    .turnsUntilOwned = 1}));
+                CandidateBundle tankWait = makePosCand(1, tankOrig, tankOrig, COST_TANK);
+                CandidateBundle tankFire = makePosCand(1, tankOrig, tankFireFrom, COST_TANK);
+                tankFire.bundle.path = {tankOrig, tankFireFrom};
+                tankFire.bundle.components.push_back(fireComponent({
+                    .targetUnitId = 2, .targetTile = enTile, .targetReplacementCost = COST_TANK,
+                    .targetHpSteps = UNIT_HP_STEPS, .damageSteps = 6, .counterSteps = 0,
+                    .targetRealHp = static_cast<double>(UNIT_HP_STEPS),
+                    .isolated = {.damage = TANK_DMG, .counter = 0.0, .weapon = 0, .counterWeapon = -1}}));
+                const auto built = buildProb(static_cast<std::uint64_t>(BASE_ID + (mirrored ? 1 : 0)),
+                    {{BASE_ID + 0, mechOrig}, {BASE_ID + 1, tankOrig}, {BASE_ID + 2, enTile}},
+                    {{0, BASE_ID + 0, {mechWait, mechCap}}, {1, BASE_ID + 1, {tankWait, tankFire}}},
+                    {NO_STOCK_ROW, NO_STOCK_ROW});
+                const auto field = makeEmptyField(W);
+                std::int64_t workOn = TEST_WORK, workOff = TEST_WORK;
+                loc->workLeft = &workOn;
+                const ReplyBoard board = mkBoard(W, H, loc);
+                const std::vector<int> start{0, 0};
+                const auto resOn = optimizeUnifiedTeam(
+                    *built.problem, know, field, props, *loc, board, start, start, 1, workOn, neutralHqFn(), zeroSlotsFn(),
+                    nullptr, nullptr, {}, false);
+                loc->workLeft = &workOff;
+                const auto resOff = optimizeUnifiedTeam(
+                    *built.problem, know, field, props, *loc, board, start, start, 1, workOff, neutralHqFn(), zeroSlotsFn(),
+                    nullptr, nullptr, {}, true);
+                if (!resOn.bestScore.valid || !resOff.bestScore.valid ||
+                    resOn.bestTeam.size() != 2 || resOn.bestTeam[0] != 1 || resOn.bestTeam != resOff.bestTeam)
+                    return false;
+            }
+
+            // Part 2: safe forward-coverage stay tile beats unnecessary corner retreat with identical E0 reply.
+            {
+                const TilePoint artyStay = mirror(3, 1), artyCorner = mirror(0, 3), enTile = mirror(6, 1);
+                auto loc = std::make_shared<CombatTerrain>();
+                loc->width = W;
+                loc->height = H;
+                loc->grids = {makeGrid(W, H, [](int, int) { return MELEE; })};
+                loc->units = {
+                    makePawn(BASE_ID + 10, artyStay, MP_ARTY, COST_ARTY, false, false, 0, 0),
+                    makePawn(BASE_ID + 11, enTile, 0, COST_TANK, true, false, 0, 0),
+                };
+                loc->weapon = [](int att, int def, int dist) {
+                    return (att == 0 && def == 1 && dist >= ARTY_MIN_R && dist <= ARTY_MAX_R) ? ARTY_DMG : 0.0;
+                };
+                loc->ownFire = [](int, TilePoint, int, double, double, std::array<int, 2>) { return OwnFireReport{}; };
+                const auto know = BattlefieldKnowledge::forTest(W, H, {
+                    makeKnown(artyStay, 0, MP_ARTY, ARTY_MIN_R, ARTY_MAX_R, true, false, false),
+                    makeKnown(enTile, 1, 0, MELEE, MELEE, true, true, false),
+                });
+                CandidateBundle cRetreat = makePosCand(0, artyStay, artyCorner, COST_ARTY);
+                CandidateBundle cStay = makePosCand(0, artyStay, artyStay, COST_ARTY);
+                const auto built = buildProb(static_cast<std::uint64_t>(BASE_ID + 10 + (mirrored ? 1 : 0)),
+                    {{BASE_ID + 10, artyStay}, {BASE_ID + 11, enTile}},
+                    {{0, BASE_ID + 10, {cRetreat, cStay}}},
+                    {NO_STOCK_ROW});
+                const auto field = makeEmptyField(W);
+                std::int64_t work = TEST_WORK;
+                loc->workLeft = &work;
+                const ReplyBoard board = mkBoard(W, H, loc);
+                const std::vector<int> start{0};
+                const auto res = optimizeUnifiedTeam(
+                    *built.problem, know, field, {}, *loc, board, start, start, 1, work, neutralHqFn(), zeroSlotsFn(), nullptr);
+                UnifiedTeamEvaluator ev(*built.problem, know, field, {}, *loc, board, 1, work, neutralHqFn(), zeroSlotsFn());
+                const std::array<int, 1> retreatCh{0};
+                const auto sRetreat = ev.evaluate(retreatCh);
+                if (!res.bestScore.valid || !sRetreat.valid || res.bestTeam.size() != 1 || res.bestTeam[0] != 1 ||
+                    res.bestScore.worstEconomicValue <= sRetreat.worstEconomicValue)
+                    return false;
+            }
+            return true;
+        }
+
         void testV514StructuralLawSuite(ExpectFn expect)
         {
             // 1A. Side-swap antisymmetry on capping + attacking + forward coverage (asymmetric board B vs swapSides(B)
@@ -7079,6 +7530,14 @@ namespace V511RegressionTests
             expect(checkLawAVBridgeHandoff(false, false) && checkLawAVBridgeHandoff(true, false) &&
                    checkLawAVBridgeHandoff(false, true) && checkLawAVBridgeHandoff(true, true),
                    "v5.15(Law AV): a legal pass-through or multi-vacater bridge handoff precedes the follower shot on both sides");
+            expect(checkLawAWSuperadditiveProductionBound(false) && checkLawAWSuperadditiveProductionBound(true),
+                   "v5.15(Law AW): production pruning upper bound preserves superadditive multi-enemy cover synergy on both sides");
+            expect(checkLawAXSafeFiringSquareAndCancel(false) && checkLawAXSafeFiringSquareAndCancel(true),
+                   "v5.15(Law AX): E0 direct replies use safer legal firing squares when profitable and still cancel when withdrawal beats every square");
+            expect(checkLawAYSameTurnRendezvousResupply(false) && checkLawAYSameTurnRendezvousResupply(true),
+                   "v5.15(Law AY): same-turn rendezvous resupply orders recipient before supplier and credits refilled fuel and ammo symmetrically");
+            expect(checkLawAZPostShiftPolishAndHqCapture(false) && checkLawAZPostShiftPolishAndHqCapture(true),
+                   "v5.15(Law AZ): open enemy HQ capture and higher-value single-unit stays survive board shifts on both sides");
         }
 
         void testV515Cap1aTransportLaws(ExpectFn expect)
