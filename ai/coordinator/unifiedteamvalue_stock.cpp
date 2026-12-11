@@ -4511,6 +4511,292 @@ namespace Coordinator
             return unitEnemy;
         }
 
+        static MilliFunds computeNoContextPlainPropertyValue(
+            const UnifiedTeamEvaluator & self,
+            const ReplyPassEvaluation & eval,
+            const UnifiedTeamEvaluator::PostReplyBoardState & state,
+            int baseHorizon,
+            std::span<const std::pair<int, std::pair<TilePoint, int>>> stratCapperEnds,
+            std::span<const TilePoint> finishedNowTiles,
+            std::vector<std::pair<TilePoint, std::int32_t>> & matchedTurnsOut)
+        {
+            if (!self.m_static || self.m_properties.empty() || baseHorizon <= 1 ||
+                self.m_local.width <= 0 || self.m_local.height <= 0)
+            {
+                return 0;
+            }
+            struct PlainProp
+            {
+                TilePoint tile{INVALID_TILE};
+                OwnerSign owner{OwnerSign::Neutral};
+                MilliFunds ourOneTurn{0};
+                MilliFunds enemyNeutralOneTurn{0};
+            };
+            std::vector<PlainProp> plainProps;
+            for (const auto & prop : self.m_properties)
+            {
+                if (!prop.capturable || !prop.visible)
+                    continue;
+                const TilePoint tile{prop.x, prop.y};
+                if (tile.x < 0 || tile.x >= self.m_local.width || tile.y < 0 || tile.y >= self.m_local.height)
+                    continue;
+                const OwnerSign owner = prop.ownerId < 0
+                    ? OwnerSign::Neutral
+                    : (prop.ownerId == self.m_knowledge.observerId() ? OwnerSign::Ours : OwnerSign::Enemy);
+                if (owner == OwnerSign::Ours)
+                    continue;
+                if (std::ranges::find(finishedNowTiles, tile) != finishedNowTiles.end())
+                    continue;
+                const bool inStrat = std::ranges::any_of(
+                    self.m_static->evalStrategicProps, [tile](const UnifiedTeamEvaluator::EvalStrategicProperty & ep) {
+                        return ep.tile == tile;
+                    });
+                if (inStrat)
+                    continue;
+                const MilliFunds ourSwing = self.propertyIncomeOneTurnSwingAt(tile);
+                const MilliFunds eNeutralSwing = owner == OwnerSign::Neutral
+                    ? std::max<MilliFunds>(0, -incomeSwing(captureIncome(prop), 1, OwnerSign::Neutral, OwnerSign::Enemy))
+                    : 0;
+                if (ourSwing <= 0 && eNeutralSwing <= 0)
+                    continue;
+                plainProps.push_back({tile, owner, ourSwing, eNeutralSwing});
+            }
+            if (plainProps.empty())
+                return 0;
+
+            const int capPts = self.m_stockField.capturePointsToCapture() > 0
+                ? self.m_stockField.capturePointsToCapture() : DEFAULT_CAP_PTS;
+            const auto enemyDefs = buildSideDefenders(self, state, true);
+            const auto friendlyDefs = buildSideDefenders(self, state, false);
+            const std::uint32_t occEnemyGen = storeStrategicOccupancy(self, enemyDefs, true);
+            const std::uint32_t occFriendlyGen = storeStrategicOccupancy(self, friendlyDefs, false);
+            const bool hasEnemyConcededMask = self.m_fast &&
+                self.m_fast->overmatch.enemyConcededMask.size() == self.m_unitCount;
+            const bool hasFriendlyConcededMask = self.m_fast &&
+                self.m_fast->overmatch.friendlyConcededMask.size() == self.m_unitCount;
+
+            struct ChainCapper
+            {
+                StratCapper sc;
+                TilePoint curTile{INVALID_TILE};
+                int readyTurn{0};
+                bool usedStrat{false};
+            };
+            std::vector<ChainCapper> ourCappers;
+            std::vector<ChainCapper> enemyCappers;
+            for (std::size_t ki = 0; ki < self.m_local.units.size(); ++ki)
+            {
+                const auto & up = self.m_local.units[ki];
+                if (!up.present || !up.capper || state.aliveAfterReply[ki] == 0 ||
+                    state.isLoadBundled[ki] != 0 || state.posAfterReply[ki] == INVALID_TILE || up.movement <= 0)
+                    continue;
+                const auto & known = self.m_knowledge.units()[ki];
+                const int steps = std::max(1, ceilHpSteps(state.hpAfterReply[ki]));
+                const int origHp = known.hpRounded > 0 ? known.hpRounded : UNIT_HP_STEPS;
+                const int origRate = known.captureRate > 0 ? known.captureRate : origHp;
+                const int effRate = std::max(1, replyCaptureRate(origRate, std::max(0, origHp - steps), false, origHp));
+                int baseDelay = 0;
+                TilePoint activeTile = INVALID_TILE;
+                int carried = known.capturePoints;
+                if (!up.enemy)
+                {
+                    const int slot = state.actorSlotForKi[ki];
+                    if (slot != NO_UNIT)
+                    {
+                        const auto & actor = eval.actors[static_cast<std::size_t>(slot)];
+                        const auto & member = self.m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
+                        const auto & cand = member.candidates[static_cast<std::size_t>(actor.candidateIndex)];
+                        if (cand.capture.has_value())
+                        {
+                            if (cand.capture->turnsUntilOwned <= 0)
+                            {
+                                carried = 0;
+                            }
+                            else
+                            {
+                                baseDelay = 1;
+                                activeTile = cand.destination;
+                                carried = (cand.origin == cand.destination ? known.capturePoints : 0) + known.captureRate;
+                            }
+                        }
+                    }
+                    else if (known.capturePoints > 0)
+                    {
+                        activeTile = state.posAfterReply[ki];
+                    }
+                    if (activeTile == INVALID_TILE && ki < state.usedInF1.size() && state.usedInF1[ki] != 0)
+                        baseDelay = std::max(baseDelay, 1);
+                    ChainCapper cc;
+                    cc.sc = {
+                        static_cast<int>(ki), NO_STOCK_ROW, state.posAfterReply[ki], activeTile, up.movement,
+                        UnifiedTeamEvaluator::pawnTravelGrid(up), state.hpAfterReply[ki], steps, origRate, origHp,
+                        carried, roundUpCapTurns(capPts, effRate), baseDelay, UNIFIED_UNREACHABLE_COST, false};
+                    cc.curTile = state.posAfterReply[ki];
+                    cc.readyTurn = baseDelay;
+                    for (const auto & [sKi, endPair] : stratCapperEnds)
+                    {
+                        if (sKi == static_cast<int>(ki))
+                        {
+                            cc.curTile = endPair.first;
+                            cc.readyTurn = endPair.second;
+                            cc.usedStrat = true;
+                            break;
+                        }
+                    }
+                    ourCappers.push_back(cc);
+                }
+                else
+                {
+                    const bool firedInE0 = state.firedInE0[ki] != 0 && state.isDeterredShooter[ki] == 0;
+                    if (known.capturePoints > 0)
+                        activeTile = state.posAfterReply[ki];
+                    if (firedInE0)
+                        baseDelay = 1;
+                    ChainCapper cc;
+                    cc.sc = {
+                        static_cast<int>(ki), NO_STOCK_ROW, state.posAfterReply[ki], activeTile, up.movement,
+                        UnifiedTeamEvaluator::pawnTravelGrid(up), state.hpAfterReply[ki], steps, origRate, origHp,
+                        carried, roundUpCapTurns(capPts, effRate), baseDelay, UNIFIED_UNREACHABLE_COST, false, firedInE0};
+                    cc.curTile = state.posAfterReply[ki];
+                    cc.readyTurn = baseDelay;
+                    enemyCappers.push_back(cc);
+                }
+            }
+            if (ourCappers.empty() && enemyCappers.empty())
+                return 0;
+
+            const auto quoteStep = [&](const ChainCapper & cc, const PlainProp & pp, bool forEnemy) -> int {
+                const bool isActive = !cc.usedStrat && cc.curTile == pp.tile && cc.sc.activeCapTile == pp.tile;
+                int arrT = 0;
+                int finT = UNIFIED_UNREACHABLE_COST;
+                if (isActive)
+                {
+                    const int remPts = std::max(0, capPts - cc.sc.carried);
+                    const int rate = std::max(
+                        1, replyCaptureRate(cc.sc.origRate, std::max(0, cc.sc.origHp - cc.sc.steps), false, cc.sc.origHp));
+                    finT = (forEnemy && cc.sc.firedInE0 ? 1 : 0) + roundUpCapTurns(remPts, rate);
+                }
+                else
+                {
+                    const int walk = self.gridTurnSteppedTurns(cc.sc.grid, cc.curTile, pp.tile, cc.sc.move, false);
+                    if (walk >= UNIFIED_UNREACHABLE_COST)
+                        return UNIFIED_UNREACHABLE_COST;
+                    arrT = cc.readyTurn + std::max(1, walk);
+                    finT = arrT + cc.sc.capTurns - 1;
+                }
+                if (finT >= baseHorizon)
+                    return UNIFIED_UNREACHABLE_COST;
+                const TerrainDefenseRule def = self.m_local.defense ? self.m_local.defense(cc.sc.ki, pp.tile) : TerrainDefenseRule{};
+                const int simFin = simulateCapperFinishTurn(
+                    self, forEnemy ? friendlyDefs : enemyDefs, !forEnemy,
+                    forEnemy ? hasFriendlyConcededMask : hasEnemyConcededMask,
+                    cc.sc, pp.tile, isActive, arrT, capPts, baseHorizon, def,
+                    forEnemy ? occEnemyGen : occFriendlyGen,
+                    forEnemy ? self.m_occEnemyGen : self.m_occFriendlyGen,
+                    forEnemy ? occFriendlyGen : occEnemyGen,
+                    forEnemy ? self.m_occFriendlyGen : self.m_occEnemyGen);
+                return simFin < baseHorizon ? simFin : UNIFIED_UNREACHABLE_COST;
+            };
+
+            std::vector<int> enemyNeutralFinish(plainProps.size(), baseHorizon);
+            if (!enemyCappers.empty())
+            {
+                std::vector<std::uint8_t> claimedE(plainProps.size(), 0);
+                while (true)
+                {
+                    std::size_t bestC = enemyCappers.size();
+                    std::size_t bestP = plainProps.size();
+                    int bestFin = baseHorizon;
+                    MilliFunds bestVal = 0;
+                    for (std::size_t pi = 0; pi < plainProps.size(); ++pi)
+                    {
+                        if (claimedE[pi] != 0 || plainProps[pi].owner != OwnerSign::Neutral ||
+                            plainProps[pi].enemyNeutralOneTurn <= 0)
+                            continue;
+                        for (std::size_t ci = 0; ci < enemyCappers.size(); ++ci)
+                        {
+                            const int fin = quoteStep(enemyCappers[ci], plainProps[pi], true);
+                            if (fin >= baseHorizon)
+                                continue;
+                            const MilliFunds val = scalePaybackToRelevanceHorizon(
+                                plainProps[pi].enemyNeutralOneTurn * static_cast<MilliFunds>(baseHorizon - fin), baseHorizon);
+                            if (val > bestVal || (val == bestVal && (fin < bestFin || (fin == bestFin && std::tuple{pi, ci} < std::tuple{bestP, bestC}))))
+                            {
+                                bestVal = val;
+                                bestFin = fin;
+                                bestP = pi;
+                                bestC = ci;
+                            }
+                        }
+                    }
+                    if (bestP >= plainProps.size())
+                        break;
+                    claimedE[bestP] = 1;
+                    enemyNeutralFinish[bestP] = bestFin;
+                    enemyCappers[bestC].curTile = plainProps[bestP].tile;
+                    enemyCappers[bestC].readyTurn = bestFin;
+                    enemyCappers[bestC].usedStrat = true;
+                }
+            }
+
+            MilliFunds totalNet = 0;
+            std::vector<int> ourFinish(plainProps.size(), baseHorizon);
+            if (!ourCappers.empty())
+            {
+                std::vector<std::uint8_t> claimedO(plainProps.size(), 0);
+                while (true)
+                {
+                    std::size_t bestC = ourCappers.size();
+                    std::size_t bestP = plainProps.size();
+                    int bestFin = baseHorizon;
+                    MilliFunds bestVal = 0;
+                    for (std::size_t pi = 0; pi < plainProps.size(); ++pi)
+                    {
+                        if (claimedO[pi] != 0 || plainProps[pi].ourOneTurn <= 0)
+                            continue;
+                        for (std::size_t ci = 0; ci < ourCappers.size(); ++ci)
+                        {
+                            const int fin = quoteStep(ourCappers[ci], plainProps[pi], false);
+                            if (fin >= baseHorizon)
+                                continue;
+                            if (plainProps[pi].owner == OwnerSign::Neutral && enemyNeutralFinish[pi] <= fin)
+                                continue;
+                            const MilliFunds val = scalePaybackToRelevanceHorizon(
+                                plainProps[pi].ourOneTurn * static_cast<MilliFunds>(baseHorizon - fin), baseHorizon);
+                            if (val > bestVal || (val == bestVal && (fin < bestFin || (fin == bestFin && std::tuple{pi, ci} < std::tuple{bestP, bestC}))))
+                            {
+                                bestVal = val;
+                                bestFin = fin;
+                                bestP = pi;
+                                bestC = ci;
+                            }
+                        }
+                    }
+                    if (bestP >= plainProps.size())
+                        break;
+                    claimedO[bestP] = 1;
+                    ourFinish[bestP] = bestFin;
+                    checkedAdd(totalNet, bestVal);
+                    matchedTurnsOut.emplace_back(plainProps[bestP].tile, static_cast<std::int32_t>(bestFin));
+                    ourCappers[bestC].curTile = plainProps[bestP].tile;
+                    ourCappers[bestC].readyTurn = bestFin;
+                    ourCappers[bestC].usedStrat = true;
+                }
+            }
+            for (std::size_t pi = 0; pi < plainProps.size(); ++pi)
+            {
+                if (plainProps[pi].owner == OwnerSign::Neutral &&
+                    enemyNeutralFinish[pi] < baseHorizon && enemyNeutralFinish[pi] < ourFinish[pi])
+                {
+                    const MilliFunds eVal = scalePaybackToRelevanceHorizon(
+                        plainProps[pi].enemyNeutralOneTurn * static_cast<MilliFunds>(baseHorizon - enemyNeutralFinish[pi]),
+                        baseHorizon);
+                    checkedAdd(totalNet, -eVal);
+                }
+            }
+            return totalNet;
+        }
+
         static void appendFriendlyLoadedTransportNeutralTurns(
             const UnifiedTeamEvaluator & self,
             const UnifiedTeamEvaluator::PostReplyBoardState & state,
@@ -5784,24 +6070,29 @@ namespace Coordinator
             m_lastEnemyNeutralCommitments.clear();
             m_lastStockWitnessTurnByNode.clear();
             std::vector<std::pair<TilePoint, std::int32_t>> matchedStratTurns;
+            std::vector<std::pair<int, std::pair<TilePoint, int>>> stratCapperEnds;
             const std::int32_t hDelay = m_stockField.horizonTurns() > 0
                 ? m_stockField.horizonTurns() : DEFAULT_ECONOMIC_RELEVANCE_HORIZON;
             MilliFunds noCtxVal = computeStrategicCaptureBonus(
-                eval, {}, nullptr, vacateKills, deterredShooters, {}, {}, &matchedStratTurns, {}, {}, &state);
+                eval, {}, nullptr, vacateKills, deterredShooters, {}, {}, &matchedStratTurns, {}, {}, &state, &stratCapperEnds);
             checkedAdd(noCtxVal, m_static->ownedStrategicBaseline);
-            StockHelper::appendFriendlyLoadedTransportNeutralTurns(*this, state, hDelay, matchedStratTurns);
-            m_lastStockStratTurnByTile = std::move(matchedStratTurns);
+            std::vector<TilePoint> finishedNowTiles;
             for (const auto & actor : eval.actors)
             {
                 const auto & mem = m_problem.actors()[static_cast<std::size_t>(actor.actorSlot)];
                 const auto & cand = mem.candidates[static_cast<std::size_t>(actor.candidateIndex)];
                 if (cand.capture.has_value() && cand.capture->turnsUntilOwned <= 0)
                 {
+                    finishedNowTiles.push_back(cand.destination);
                     const MilliFunds inc = propertyIncomeOneTurnSwingAt(cand.destination);
                     if (inc > 0)
                         checkedAdd(noCtxVal, scalePaybackToRelevanceHorizon(inc * hDelay, hDelay));
                 }
             }
+            checkedAdd(noCtxVal, StockHelper::computeNoContextPlainPropertyValue(
+                *this, eval, state, hDelay, stratCapperEnds, finishedNowTiles, matchedStratTurns));
+            StockHelper::appendFriendlyLoadedTransportNeutralTurns(*this, state, hDelay, matchedStratTurns);
+            m_lastStockStratTurnByTile = std::move(matchedStratTurns);
             return noCtxVal;
         }
         const std::int32_t hDelay = m_stockField.horizonTurns() > 0
@@ -6313,13 +6604,16 @@ namespace Coordinator
         std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut,
         std::span<const SequentialRowWitness> cachedWitnessRows,
         std::span<const std::uint8_t> unstartedPokedSteps,
-        const PostReplyBoardState * stateOverride) const
+        const PostReplyBoardState * stateOverride,
+        std::vector<std::pair<int, std::pair<TilePoint, int>>> * capperRouteEndsOut) const
     {
         (void)floor;
         (void)cachedWitnessRows;
         (void)unstartedPokedSteps;
         if (matchedOwnTurnOut != nullptr)
             matchedOwnTurnOut->clear();
+        if (capperRouteEndsOut != nullptr)
+            capperRouteEndsOut->clear();
         if (!m_static || m_static->evalStrategicProps.empty() || m_local.width <= 0 || m_local.height <= 0)
             return 0;
         const int capPts = m_stockField.capturePointsToCapture() > 0
@@ -6618,6 +6912,14 @@ namespace Coordinator
                 maxHqBonus = std::max(maxHqBonus, quote.value);
             else
                 checkedAdd(nonHqBonus, quote.value);
+        }
+        if (capperRouteEndsOut != nullptr)
+        {
+            for (std::size_t fi = 0; fi < friendlyCappers.size(); ++fi)
+            {
+                if (routeEnds[fi].tile != INVALID_TILE)
+                    capperRouteEndsOut->emplace_back(friendlyCappers[fi].ki, std::pair{routeEnds[fi].tile, routeEnds[fi].finishTurn});
+            }
         }
         return finishNowStratBonus + std::max(maxHqBonus, nonHqBonus);
     }

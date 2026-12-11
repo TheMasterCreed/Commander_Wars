@@ -1332,7 +1332,8 @@ namespace Coordinator
                                                 std::vector<std::pair<TilePoint, std::int32_t>> * matchedOwnTurnOut = nullptr,
                                                 std::span<const SequentialRowWitness> cachedWitnessRows = {},
                                                 std::span<const std::uint8_t> unstartedPokedSteps = {},
-                                                const PostReplyBoardState * stateOverride = nullptr) const;
+                                                const PostReplyBoardState * stateOverride = nullptr,
+                                                std::vector<std::pair<int, std::pair<TilePoint, int>>> * capperRouteEndsOut = nullptr) const;
         std::pair<bool, MilliFunds> computeEnemyStrategicPropertyRisk(
             const ReplyPassEvaluation & eval,
             const PostReplyBoardState & state,

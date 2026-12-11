@@ -180,6 +180,7 @@ namespace Coordinator
         {
             double remHp{0.0};
             MilliFunds oppCtr{0};
+            std::vector<std::pair<int, double>> attPostHp;
             std::int64_t chargedWork{0};
             std::uint64_t evalStamp{0};
         };
@@ -663,7 +664,8 @@ namespace Coordinator
             bool forEnemy,
             bool isNestedUnit,
             std::vector<MilliFunds> & remTargetCap,
-            std::vector<std::pair<int, MilliFunds>> * usedTargetsOut)
+            std::vector<std::pair<int, MilliFunds>> * usedTargetsOut,
+            std::span<const std::pair<int, double>> interceptedEnemyHp = {})
         {
             if (uKi < 0 || static_cast<std::size_t>(uKi) >= self.m_local.units.size() || baseActTurn >= horizon)
                 return 0;
@@ -696,7 +698,15 @@ namespace Coordinator
                 const auto & tp = self.m_local.units[static_cast<std::size_t>(targetKi)];
                 if (tp.enemy == forEnemy || state.aliveAfterReply[static_cast<std::size_t>(targetKi)] == 0 || tp.replacementCost <= 0)
                     continue;
-                const double tHp = state.hpAfterReply[static_cast<std::size_t>(targetKi)];
+                double tHp = state.hpAfterReply[static_cast<std::size_t>(targetKi)];
+                for (const auto & [iKi, postHp] : interceptedEnemyHp)
+                {
+                    if (iKi == targetKi)
+                    {
+                        tHp = std::min(tHp, postHp);
+                        break;
+                    }
+                }
                 const TilePoint tPos = state.posAfterReply[static_cast<std::size_t>(targetKi)];
                 if (tHp <= 0.0 || tPos == INVALID_TILE)
                     continue;
@@ -1449,7 +1459,8 @@ namespace Coordinator
             std::vector<std::pair<int, MilliFunds>> * usedTargetsOut,
             std::span<const int> convoyGuardAttackers = {},
             bool passengerRemovedFromStock = true,
-            InterceptionEvalCache * evalCache = nullptr)
+            InterceptionEvalCache * evalCache = nullptr,
+            std::span<const std::pair<int, double>> interceptedEnemyHp = {})
         {
             if (!self.m_static || pKi < 0 || static_cast<std::size_t>(pKi) >= self.m_local.units.size() ||
                 passHp <= 0.0 || actTurn >= horizon)
@@ -1483,7 +1494,7 @@ namespace Coordinator
                     {
                         gain = combatDropValueFor(
                             self, state, nKi, nHp, std::max(1, np.movement), actTurn + unloadDelay, horizon,
-                            drop, forEnemy, true, remTargetCap, usedTargetsOut);
+                            drop, forEnemy, true, remTargetCap, usedTargetsOut, interceptedEnemyHp);
                     }
                     if (!gain)
                         return std::nullopt;
@@ -1508,7 +1519,8 @@ namespace Coordinator
                     self, state, drop, spec, claimedProps, propertyReservations, convoyGuardAttackers, evalCache);
             }
             return combatDropValueFor(
-                self, state, pKi, passHp, pMove, actTurn, horizon, drop, forEnemy, false, remTargetCap, usedTargetsOut);
+                self, state, pKi, passHp, pMove, actTurn, horizon, drop, forEnemy, false, remTargetCap, usedTargetsOut,
+                interceptedEnemyHp);
         }
 
         static bool spentFerryAttack(
@@ -1729,10 +1741,13 @@ namespace Coordinator
             bool markSpent,
             std::vector<int> & spentOnTransport,
             double & remHpOut,
-            MilliFunds & oppCtrOut)
+            MilliFunds & oppCtrOut,
+            std::vector<std::pair<int, double>> * attPostHpOut = nullptr)
         {
             remHpOut = startHp;
             oppCtrOut = 0;
+            if (attPostHpOut != nullptr)
+                attPostHpOut->clear();
             const std::uint64_t hpBits = packHpBits(startHp);
             const bool emptySpent = !markSpent && spentOnTransport.empty();
             if (markSpent)
@@ -1757,6 +1772,8 @@ namespace Coordinator
                         return false;
                     remHpOut = hit->second.remHp;
                     oppCtrOut = hit->second.oppCtr;
+                    if (attPostHpOut != nullptr)
+                        *attPostHpOut = hit->second.attPostHp;
                     return true;
                 }
             }
@@ -1769,11 +1786,14 @@ namespace Coordinator
                         return false;
                     remHpOut = hit->second.remHp;
                     oppCtrOut = hit->second.oppCtr;
+                    if (attPostHpOut != nullptr)
+                        *attPostHpOut = hit->second.attPostHp;
                     return true;
                 }
             }
 
             const std::int64_t interceptStartWork = self.m_work;
+            std::vector<std::pair<int, double>> localAttPostHp;
 
             const TerrainDefenseRule tDefRule = self.m_local.defense ? self.m_local.defense(targetKi, targetTile) : TerrainDefenseRule{};
             const bool tCtrMelee = self.unitHasNativeWeapon(targetKi) && self.unitCanCounterAtDistance(targetKi, 1);
@@ -1884,14 +1904,18 @@ namespace Coordinator
                         if (cBase > 0.0)
                         {
                             const double rawC = sameActionCounterDamage(aDef, cBase, remHpOut, rawH, ceilHpSteps(attHp));
-                            checkedAdd(
-                                oppCtrOut, combatCapitalLoss(att.cost, attHp, engineHpAfterReply(attHp, engineShotDamage(rawC))));
+                            const double attAfter = engineHpAfterReply(attHp, engineShotDamage(rawC));
+                            checkedAdd(oppCtrOut, combatCapitalLoss(att.cost, attHp, attAfter));
+                            if (!markSpent && attAfter < attHp)
+                                localAttPostHp.emplace_back(att.ki, attAfter);
                         }
                     }
                 }
                 remHpOut = nextHp;
             }
             const std::int64_t interceptCharged = interceptStartWork - self.m_work;
+            if (attPostHpOut != nullptr)
+                *attPostHpOut = localAttPostHp;
             if (markSpent)
             {
                 interceptCache.hullCache.emplace(
@@ -1902,13 +1926,13 @@ namespace Coordinator
             {
                 interceptCache.cargoEmptyCache.emplace(
                     InterceptCargoEmptyKey{targetKi, hpBits, targetTile, blockedAdjTile, interceptionTurns, applyOvermatch},
-                    InterceptCargoVal{remHpOut, oppCtrOut, interceptCharged, interceptCache.curEvalStamp});
+                    InterceptCargoVal{remHpOut, oppCtrOut, std::move(localAttPostHp), interceptCharged, interceptCache.curEvalStamp});
             }
             else
             {
                 interceptCache.cargoCache.emplace(
                     InterceptCargoKey{targetKi, hpBits, targetTile, blockedAdjTile, interceptionTurns, applyOvermatch, spentOnTransport},
-                    InterceptCargoVal{remHpOut, oppCtrOut, interceptCharged, interceptCache.curEvalStamp});
+                    InterceptCargoVal{remHpOut, oppCtrOut, std::move(localAttPostHp), interceptCharged, interceptCache.curEvalStamp});
             }
             return true;
         }
@@ -1981,10 +2005,15 @@ namespace Coordinator
 
             double remHp = cargoHp;
             MilliFunds oppCtrLoss = 0;
-            if (!simulateInterceptionAt(self, interceptCache, interceptionTurns, !isImmediateUnload,
-                                        cargoKi, cargoHp, uTile, transportTile, false,
-                                        spentOnTransport, remHp, oppCtrLoss))
-                return std::nullopt;
+            std::vector<std::pair<int, double>> cargoAttPostHp;
+            // Price E0 interception on immediate unloads and whenever cargo sits immobile before acting (actTurn > unloadTurn).
+            if (isImmediateUnload || actTurn > unloadTurn)
+            {
+                if (!simulateInterceptionAt(self, interceptCache, interceptionTurns, !isImmediateUnload,
+                                            cargoKi, cargoHp, uTile, transportTile, false,
+                                            spentOnTransport, remHp, oppCtrLoss, &cargoAttPostHp))
+                    return std::nullopt;
+            }
             const MilliFunds cargoLoss = combatCapitalLoss(cp.replacementCost, cargoHp, remHp);
             const MilliFunds netIntercept = (oppTrCtrLoss + oppCtrLoss) - (trHullLoss + cargoLoss);
             if (zeroInterceptionOut != nullptr)
@@ -1993,7 +2022,7 @@ namespace Coordinator
                 return netIntercept;
             const auto contGain = dropValueFor(self, state, cargoKi, drop, actTurn, remHp, horizon,
                 claimedProps, propertyReservations, forEnemy, remTargetCap, usedTargetsOut,
-                convoyGuardAttackers, passengerRemovedFromStock, &interceptCache);
+                convoyGuardAttackers, passengerRemovedFromStock, &interceptCache, cargoAttPostHp);
             if (!contGain)
                 return std::nullopt;
             return netIntercept + *contGain;
