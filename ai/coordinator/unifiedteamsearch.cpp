@@ -2521,6 +2521,21 @@ namespace Coordinator
         ownFactoryServiceActorSlots.clear();
         enemyFactoryActorSlots.clear();
         ownCaptureRiskActorSlots.clear();
+        enemyHqCaptureActorSlots.clear();
+        for (const auto & actor : problem.actors())
+        {
+            const int slot = actor.canonicalSlot;
+            if (slot < 0 || static_cast<std::size_t>(slot) >= n)
+                continue;
+            for (const auto & cand : actor.candidates)
+            {
+                if (cand.plannable && cand.capture.has_value() && isEnemyHqTile(cand.destination))
+                {
+                    enemyHqCaptureActorSlots.push_back(slot);
+                    break;
+                }
+            }
+        }
         if (n <= 1)
             return;
         auto touchesTileOrAdj = [&](TilePoint t, const auto & pred) {
@@ -2773,6 +2788,7 @@ namespace Coordinator
         dedupSlots(ownFactoryServiceActorSlots);
         dedupSlots(enemyFactoryActorSlots);
         dedupSlots(ownCaptureRiskActorSlots);
+        dedupSlots(enemyHqCaptureActorSlots);
         for (auto & peers : directPeerSlots)
         {
             std::ranges::sort(peers);
@@ -2833,6 +2849,11 @@ namespace Coordinator
         {
             for (const int crSlot : ownCaptureRiskActorSlots)
                 dirty[static_cast<std::size_t>(crSlot)] = 1;
+        }
+        if (prevScore.primaryRankingKey() != nextScore.primaryRankingKey())
+        {
+            for (const int hqSlot : enemyHqCaptureActorSlots)
+                dirty[static_cast<std::size_t>(hqSlot)] = 1;
         }
     }
 

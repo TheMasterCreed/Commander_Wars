@@ -467,6 +467,7 @@ namespace Coordinator
         std::vector<int> ownFactoryServiceActorSlots;
         std::vector<int> enemyFactoryActorSlots;
         std::vector<int> ownCaptureRiskActorSlots;
+        std::vector<int> enemyHqCaptureActorSlots;
         std::vector<std::uint8_t> dirtyDescentSlots;
         std::vector<int> lastDescentTeam;
         std::vector<CombatFireOrder> lastDescentFireOrders;
@@ -699,6 +700,7 @@ namespace Coordinator
         void runRelayCapturePreservationPass();
         void runOpenTilePositiveFirePolishPass();
         void runFireOrderPolishPass();
+        void polishOpenHqCaptures();
         void runPostPairConvergenceAndPolish(const SearchPhaseProfile * profile);
     };
 }

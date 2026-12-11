@@ -3024,7 +3024,8 @@ namespace Coordinator
 
     void UnifiedSearchContext::runPostPairConvergenceLoop(const SearchPhaseProfile * profile)
     {
-        if (out.pairImprovements <= 0 || evaluator.evalCount() >= maxEvals || work < replayTariff)
+        if ((out.pairImprovements <= 0 && bestTeamVersion == lastDescentVersion) ||
+            evaluator.evalCount() >= maxEvals || work < replayTariff)
         {
             return;
         }
@@ -3483,6 +3484,48 @@ namespace Coordinator
         }
     }
 
+    void UnifiedSearchContext::polishOpenHqCaptures()
+    {
+        if (enemyHqCaptureActorSlots.empty() || evaluator.evalCount() >= maxEvals || work < replayTariff)
+            return;
+        std::vector<int> trial;
+        for (const int hqSlot : enemyHqCaptureActorSlots)
+        {
+            if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                break;
+            if (hqSlot < 0 || static_cast<std::size_t>(hqSlot) >= problem.actors().size())
+                continue;
+            const auto & member = problem.actors()[static_cast<std::size_t>(hqSlot)];
+            if (!unifiedCanChangeSlot(problem, member))
+                continue;
+            const int curOpt = out.bestTeam[static_cast<std::size_t>(hqSlot)];
+            for (int opt = 0; opt < static_cast<int>(member.candidates.size()); ++opt)
+            {
+                if (evaluator.evalCount() >= maxEvals || work < replayTariff)
+                    break;
+                if (opt == curOpt)
+                    continue;
+                const auto & cand = member.candidates[static_cast<std::size_t>(opt)];
+                if (!cand.plannable || !cand.capture.has_value() || !isEnemyHqTile(cand.destination) ||
+                    isDisallowedPartialCapAbandonAt(member, cand) || !breakthroughDepsMetBest(hqSlot, cand))
+                    continue;
+                const std::array<std::pair<int, int>, 1> locked{{{hqSlot, opt}}};
+                if (!resolveDisplacementsForLockedTeam(out.bestTeam, locked, trial))
+                    continue;
+                ReplyPassEvaluation econEval;
+                const auto score = evaluator.evaluate(trial, &out.bestScore, &econEval, out.bestFireOrders);
+                if (score.strictlyBetterThan(out.bestScore))
+                {
+                    evaluator.commitLastEvalTransportTargets();
+                    setBestTeam(trial);
+                    out.bestScore = score;
+                    setBestEconEval(std::move(econEval));
+                    ++out.pairImprovements;
+                }
+            }
+        }
+    }
+
     void UnifiedSearchContext::runPostPairConvergenceAndPolish(const SearchPhaseProfile * profile)
     {
         // Same-tile polish before firing-tile swaps & convergence loop.
@@ -3490,6 +3533,9 @@ namespace Coordinator
 
         // B15: Same-target firing-tile swap pass (persists winning trialOrders in out.bestFireOrders).
         runSameTargetFireTileSwapPass();
+
+        // Law AZ: test open enemy HQ captures before convergence so distant board shifts never strand a legal HQ capture.
+        polishOpenHqCaptures();
 
         // Post-pair convergence loop.
         runPostPairConvergenceLoop(profile);
@@ -3505,6 +3551,11 @@ namespace Coordinator
 
         // B19: Value-kept multi-attacker fire-order pass.
         runFireOrderPolishPass();
+
+        // Law AZ: finish single-unit and HQ-capture polish whenever late passes mutated the board.
+        polishOpenHqCaptures();
+        if (bestTeamVersion != lastDescentVersion && evaluator.evalCount() < maxEvals && work >= replayTariff)
+            runCoordinateDescent(false);
 
         // B20: Final same-tile upgrade preserving non-empty bestFireOrders.
         polishSameTileWaitCandidates(false, true);
