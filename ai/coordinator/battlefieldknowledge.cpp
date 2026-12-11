@@ -115,7 +115,7 @@ namespace
             .y = y,
             .unitId = unit.getUnitID(),
             .ownerId = ownerId(unit.getOwner()),
-            .hpRounded = hpHidden ? Unit::MAX_UNIT_HP : unit.getHpRounded(),
+            .hpRounded = hpHidden ? static_cast<qint32>(Unit::MAX_UNIT_HP) : unit.getHpRounded(),
             .ammo1 = unit.getAmmo1(),
             .ammo2 = unit.getAmmo2(),
             .fuel = unit.getFuel(),

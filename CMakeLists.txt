@@ -689,11 +689,11 @@ if (BUILD_TESTING)
     if (MINGW)
         set(ARENA_GGC_MIN_EXPAND 20)
         set(ARENA_GGC_MIN_HEAP_KB 32768)
-        set_source_files_properties(
+        set_property(SOURCE
             ai/coreai.cpp
             ai/productionSystem/simpleproductionsystem.cpp
-            PROPERTIES COMPILE_OPTIONS
-                "-g1;-fno-var-tracking;-fno-var-tracking-assignments;--param=ggc-min-expand=${ARENA_GGC_MIN_EXPAND};--param=ggc-min-heapsize=${ARENA_GGC_MIN_HEAP_KB}"
+            APPEND PROPERTY COMPILE_OPTIONS
+                -g1 "$<$<CXX_COMPILER_ID:GNU>:-fno-var-tracking;-fno-var-tracking-assignments;--param=ggc-min-expand=${ARENA_GGC_MIN_EXPAND};--param=ggc-min-heapsize=${ARENA_GGC_MIN_HEAP_KB}>"
         )
         target_link_options(${PROJECT_NAME} PRIVATE
             $<$<CONFIG:Debug>:-Wl,--no-keep-memory>
@@ -1138,12 +1138,12 @@ if (BUILD_TESTING)
     if (MINGW)
         set(COUNTERPOINT_GGC_MIN_EXPAND 20)
         set(COUNTERPOINT_GGC_MIN_HEAP_KB 32768)
-        set_source_files_properties(
+        set_property(SOURCE
             ai/coordinator/combatmilestone.cpp
             ai/coreai.cpp
             ai/productionSystem/simpleproductionsystem.cpp
-            PROPERTIES COMPILE_OPTIONS
-                "-g1;-fno-var-tracking;-fno-var-tracking-assignments;--param=ggc-min-expand=${COUNTERPOINT_GGC_MIN_EXPAND};--param=ggc-min-heapsize=${COUNTERPOINT_GGC_MIN_HEAP_KB}"
+            APPEND PROPERTY COMPILE_OPTIONS
+                -g1 "$<$<CXX_COMPILER_ID:GNU>:-fno-var-tracking;-fno-var-tracking-assignments;--param=ggc-min-expand=${COUNTERPOINT_GGC_MIN_EXPAND};--param=ggc-min-heapsize=${COUNTERPOINT_GGC_MIN_HEAP_KB}>"
         )
         target_link_options(${PROJECT_NAME} PRIVATE
             $<$<CONFIG:Debug>:-Wl,--no-keep-memory>

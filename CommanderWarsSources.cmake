@@ -1076,6 +1076,16 @@ endif()
 # Lib setup                                                                  #
 ##############################################################################
 
+# Keep coordinator calculations identical across CPUs with and without fused multiply-add.
+set(cow_coordinator_sources ${Commander_Wars_SRCS})
+list(FILTER cow_coordinator_sources INCLUDE REGEX "/ai/(coordinator/[^/]+|coordinatedai)\\.cpp$")
+if(MSVC)
+    set_property(SOURCE ${cow_coordinator_sources} APPEND PROPERTY COMPILE_OPTIONS /fp:strict)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    set_property(SOURCE ${cow_coordinator_sources} APPEND PROPERTY COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
+endif()
+unset(cow_coordinator_sources)
+
 # link libraries
 set(QT_LIBRARIES
     Qt6::Core
