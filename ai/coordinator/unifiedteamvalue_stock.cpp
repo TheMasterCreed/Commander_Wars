@@ -2953,7 +2953,7 @@ namespace Coordinator
             {
                 const std::size_t cell = static_cast<std::size_t>(at.y) * static_cast<std::size_t>(self.m_local.width) +
                     static_cast<std::size_t>(at.x);
-                return self.m_static->flatDefenseTable[static_cast<std::size_t>(ki) * self.m_static->cellCount + cell];
+                return self.m_static->flatDefenseTable.at(static_cast<std::size_t>(ki), cell);
             }
             return self.m_local.defense ? self.m_local.defense(ki, at) : TerrainDefenseRule{};
         }

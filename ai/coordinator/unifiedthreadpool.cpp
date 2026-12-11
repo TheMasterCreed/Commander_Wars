@@ -10,6 +10,12 @@
 #include <thread>
 #include <vector>
 
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
+#endif
+
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QThread>
@@ -97,7 +103,7 @@ namespace
         int activeHelpers{0};
         int doneHelpers{0};
         int sleepingHelpers{0};
-        std::uint64_t generation{0};
+        std::atomic<std::uint64_t> generation{0};
         bool stopping{false};
 
         ~PoolRuntime()
@@ -106,6 +112,7 @@ namespace
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 stopping = true;
+                generation.fetch_add(1, std::memory_order_release);
                 workerCv.notify_all();
                 toJoin.swap(workers);
             }
@@ -162,12 +169,34 @@ namespace
 
         void workerMain(int workerId, std::uint64_t seenGen)
         {
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+            using Clock = std::chrono::steady_clock;
+            static constexpr auto FAST_BATCH_INTERVAL = std::chrono::microseconds{64};
+            Clock::time_point lastBatchEnd{};
+            bool rapidBatch = false;
+#endif
             for (;;)
             {
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+                if (rapidBatch)
+                {
+                    const auto deadline = lastBatchEnd + FAST_BATCH_INTERVAL;
+                    while (generation.load(std::memory_order_acquire) == seenGen && Clock::now() < deadline)
+                    {
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+                        _mm_pause();
+#elif defined(_M_ARM64)
+                        __yield();
+#elif defined(__aarch64__)
+                        __asm__ __volatile__("yield");
+#endif
+                    }
+                }
+#endif
                 int batchHelpers = 0;
                 {
                     std::unique_lock<std::mutex> lock(mutex);
-                    while (!stopping && generation == seenGen)
+                    while (!stopping && generation.load(std::memory_order_relaxed) == seenGen)
                     {
                         ++sleepingHelpers;
                         workerCv.wait(lock);
@@ -177,7 +206,10 @@ namespace
                     {
                         return;
                     }
-                    seenGen = generation;
+                    seenGen = generation.load(std::memory_order_relaxed);
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+                    rapidBatch = lastBatchEnd != Clock::time_point{} && Clock::now() - lastBatchEnd < FAST_BATCH_INTERVAL;
+#endif
                     if (workerId > activeHelpers)
                     {
                         continue;
@@ -192,6 +224,9 @@ namespace
 
                 {
                     std::lock_guard<std::mutex> lock(mutex);
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+                    lastBatchEnd = Clock::now();
+#endif
                     ++doneHelpers;
                     if (doneHelpers == batchHelpers)
                     {
@@ -208,7 +243,7 @@ namespace
             {
                 return;
             }
-            const std::uint64_t startGen = generation;
+            const std::uint64_t startGen = generation.load(std::memory_order_relaxed);
             for (int i = current; i < targetHelpers; ++i)
             {
                 const int workerId = i + 1;
@@ -264,6 +299,8 @@ namespace
 
     UnifiedThreadPool & UnifiedThreadPool::instance()
     {
+        // Construct PoolRuntime first so ~UnifiedThreadPool always joins workers before ~PoolRuntime destroys mutexes.
+        (void)poolRuntime();
         static UnifiedThreadPool pool;
         return pool;
     }
@@ -275,10 +312,8 @@ namespace
         {
             std::lock_guard<std::mutex> lock(rt.mutex);
             rt.stopping = true;
-            if (rt.sleepingHelpers > 0)
-            {
-                rt.workerCv.notify_all();
-            }
+            rt.generation.fetch_add(1, std::memory_order_release);
+            rt.workerCv.notify_all();
             toJoin.swap(rt.workers);
         }
         for (std::thread & worker : toJoin)
@@ -334,7 +369,7 @@ namespace
             rt.doneHelpers = 0;
             rt.firstException = nullptr;
             rt.nextIdx.store(0, std::memory_order_relaxed);
-            ++rt.generation;
+            rt.generation.fetch_add(1, std::memory_order_release);
             if (rt.sleepingHelpers > 0)
             {
                 rt.workerCv.notify_all();

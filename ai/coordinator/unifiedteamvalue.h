@@ -250,6 +250,119 @@ namespace Coordinator
             std::span<const PropertyFacts> properties,
             const UnifiedProductionModel * prodModel);
 
+        class FastDivU64
+        {
+        public:
+            explicit FastDivU64(std::uint64_t d = 1) noexcept : divisor(d)
+            {
+                Q_ASSERT(d != 0);
+                if (std::has_single_bit(d))
+                    shift = static_cast<unsigned>(std::countr_zero(d));
+                else
+                    reciprocal = std::numeric_limits<std::uint64_t>::max() / d;
+            }
+            static FastDivU64 prepared(std::uint64_t d) noexcept
+            {
+                static constexpr auto common = [] {
+                    std::array<Magic, 65> table{};
+                    for (std::uint64_t i = 1; i < table.size(); ++i)
+                    {
+                        table[i].divisor = i;
+                        if (std::has_single_bit(i))
+                            table[i].shift = static_cast<unsigned>(std::countr_zero(i));
+                        else
+                            table[i].reciprocal = std::numeric_limits<std::uint64_t>::max() / i;
+                    }
+                    return table;
+                }();
+                Q_ASSERT(d != 0);
+                return d < common.size() ? FastDivU64(common[d]) : FastDivU64(d);
+            }
+            std::uint64_t quotient(std::uint64_t value) const noexcept
+            {
+                if (!reciprocal)
+                    return value >> shift;
+#if defined(__SIZEOF_INT128__)
+                const auto q = static_cast<std::uint64_t>((static_cast<unsigned __int128>(value) * reciprocal) >> 64);
+#else
+                const auto a0 = static_cast<std::uint32_t>(value), b0 = static_cast<std::uint32_t>(reciprocal);
+                const auto a1 = value >> 32, b1 = reciprocal >> 32;
+                const auto cross = a1 * b0 + ((static_cast<std::uint64_t>(a0) * b0) >> 32);
+                const auto carry = (static_cast<std::uint32_t>(cross) + a0 * b1) >> 32;
+                const auto q = a1 * b1 + (cross >> 32) + carry;
+#endif
+                return q + (value - q * divisor >= divisor);
+            }
+            std::int64_t signedQuotient(std::int64_t value) const noexcept
+            {
+                if (value >= 0)
+                    return static_cast<std::int64_t>(quotient(static_cast<std::uint64_t>(value)));
+                const auto magnitude = std::uint64_t{0} - static_cast<std::uint64_t>(value);
+                return std::bit_cast<std::int64_t>(std::uint64_t{0} - quotient(magnitude));
+            }
+        private:
+            struct Magic { std::uint64_t divisor, reciprocal; unsigned shift; };
+            constexpr explicit FastDivU64(Magic magic) noexcept
+                : divisor(magic.divisor), reciprocal(magic.reciprocal), shift(magic.shift) {}
+            std::uint64_t divisor;
+            std::uint64_t reciprocal{};
+            unsigned shift{};
+        };
+
+        struct BoardBitplane
+        {
+            std::size_t stride{};
+            std::vector<std::uint64_t> words;
+            void clear(int width, int height)
+            {
+                stride = (static_cast<std::size_t>(width) + 8) & ~std::size_t{7};
+                words.assign((stride * static_cast<std::size_t>(height) + 63) / 64, 0);
+            }
+            void set(int x, int y) noexcept
+            {
+                const auto i = static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x);
+                words[i >> TEAM_BIT_WORD_SHIFT] |= std::uint64_t{1} << (i & TEAM_BIT_WORD_MASK);
+            }
+            bool test(int x, int y) const noexcept
+            {
+                const auto i = static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x);
+                return ((words[i >> TEAM_BIT_WORD_SHIFT] >> (i & TEAM_BIT_WORD_MASK)) & 1ULL) != 0ULL;
+            }
+            std::uint64_t rowWord(int x, int y) const noexcept
+            {
+                const auto i = static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x);
+                const auto offset = i & TEAM_BIT_WORD_MASK;
+                const auto word = i >> TEAM_BIT_WORD_SHIFT;
+                auto result = words[word] >> offset;
+                if (offset && word + 1 < words.size())
+                    result |= words[word + 1] << (TEAM_BITS_PER_WORD - offset);
+                return result;
+            }
+        };
+
+        struct GridBitplanes
+        {
+            BoardBitplane enterable;
+            std::array<BoardBitplane, ENTRY_DIRECTION_COUNT> entries;
+            int stepCost{};
+        };
+
+        struct DefenseBoard
+        {
+            void build(const CombatTerrain & local, std::size_t units);
+            const TerrainDefenseRule & at(std::size_t unit, std::size_t cell) const noexcept
+            {
+                const auto i = rowOffsets[unit] + cell;
+                return rules[codes.empty() ? wideCodes[i] : codes[i]];
+            }
+            std::vector<std::size_t> rowOffsets;
+            std::vector<TerrainDefenseRule> rules;
+            std::vector<std::uint8_t> codes;
+            std::vector<std::size_t> wideCodes;
+            int minStars{};
+            bool minBoundValid{};
+        };
+
         struct BipartiteFlowArc
         {
             std::size_t left{0};
@@ -259,6 +372,44 @@ namespace Coordinator
             bool consumesMeleeSlot{false};
             int maxMeleeSlots{0};
             friend bool operator==(const BipartiteFlowArc &, const BipartiteFlowArc &) = default;
+        };
+
+        struct ArcRows
+        {
+            struct Row
+            {
+                std::span<std::size_t> storage;
+                std::size_t & used;
+                std::size_t * begin() const noexcept { return storage.data(); }
+                std::size_t * end() const noexcept { return used ? storage.data() + used : storage.data(); }
+                std::size_t size() const noexcept { return used; }
+                bool empty() const noexcept { return used == 0; }
+                std::size_t & operator[](std::size_t i) const noexcept { return storage[i]; }
+                void clear() noexcept { used = 0; }
+                void push_back(std::size_t value)
+                {
+                    Q_ASSERT(used < storage.size());
+                    storage[used++] = value;
+                }
+                void erase(std::size_t * pos)
+                {
+                    std::move(pos + 1, end(), pos);
+                    --used;
+                }
+                void insert(std::size_t * pos, std::size_t value)
+                {
+                    Q_ASSERT(used < storage.size());
+                    std::move_backward(pos, end(), end() + 1);
+                    *pos = value;
+                    ++used;
+                }
+            };
+            std::vector<std::size_t> offsets, used, storage;
+            void prepare(std::size_t rows, std::span<const BipartiteFlowArc> arcs, bool left);
+            Row operator[](std::size_t row) noexcept
+            {
+                return {std::span(storage).subspan(offsets[row], offsets[row + 1] - offsets[row]), used[row]};
+            }
         };
 
         struct BipartiteFlowScratch
@@ -295,11 +446,11 @@ namespace Coordinator
             std::vector<MilliFunds> rightProfit;
             std::vector<int> leftPrimaryRight;
             std::vector<std::int64_t> leftPrimaryFlow;
-            std::vector<std::vector<std::size_t>> ssaLeftAdj;
-            std::vector<std::vector<std::size_t>> ssaRightCandArcs;
+            ArcRows ssaLeftAdj;
+            ArcRows ssaRightCandArcs;
             std::vector<int> ssaRightMaxMelee;
             std::vector<std::size_t> ssaAssignedArc;
-            std::vector<std::vector<std::size_t>> ssaRightArcs;
+            ArcRows ssaRightArcs;
             std::vector<int> ssaRightMeleeUsed;
             std::vector<MilliFunds> ssaRightVal;
             std::vector<std::uint32_t> ssaRightVer;
@@ -892,6 +1043,10 @@ namespace Coordinator
         // Turn-invariant data built once on master and shared zero-copy with all worker clones.
         struct StaticCache
         {
+            std::vector<TeamValueDetail::GridBitplanes> gridPlanes;
+            TeamValueDetail::FastDivU64 widthDivider;
+            std::vector<std::uint32_t> haloCells;
+            std::array<std::ptrdiff_t, ENTRY_DIRECTION_COUNT> haloSteps{};
             std::size_t unitCount{0};
             std::size_t cellCount{0};
             int maxDist{1};
@@ -1001,7 +1156,7 @@ namespace Coordinator
             bool flatDefenseValid{false};
             bool flatDefenseMinBoundValid{false};
             int minDefenseStars{0};
-            std::vector<TerrainDefenseRule> flatDefenseTable;
+            TeamValueDetail::DefenseBoard flatDefenseTable;
             std::vector<int> unitProdTmplIdx;
             bool econBoundsExact{false};
             bool stockOnlyBoundExact{false};
@@ -1122,6 +1277,10 @@ namespace Coordinator
             std::span<const VacateRetaliationStrike> vacateStrikes = {},
             bool forEnemy = false,
             std::span<const int> skipShooters = {}) const;
+
+        void fillF1RetaliationValue(F1RetaliationResult & result, const ReplyPassEvaluation & eval,
+                                    std::span<const int> vacateKills, std::span<const VacateRetaliationStrike> vacateStrikes,
+                                    bool forEnemy, std::span<const int> skipShooters = {}) const;
 
         // Module 3: Forward combat continuation Phi = D_ours - D_enemy (symmetric by forEnemy).
         MilliFunds computeSideForwardCombat(
@@ -1436,7 +1595,7 @@ namespace Coordinator
             std::vector<int> terrainDefFlat;
             std::vector<std::uint8_t> enemyCoastTileMask;
             std::shared_ptr<const TownDefenseGrid> defenseGrid;
-            std::vector<TerrainDefenseRule> flatDefense;
+            TeamValueDetail::DefenseBoard flatDefense;
             bool hasFlatDefense{false};
             std::vector<std::int32_t> propIdxByCell;
             std::size_t propCount{0};
@@ -1483,6 +1642,8 @@ namespace Coordinator
 
         struct FastCache
         {
+            F1RetaliationResult primaryF1Scratch;
+            F1RetaliationResult branchF1Scratch;
             ActivationField strategicTravel;
             std::array<std::vector<std::uint32_t>, TeamValueDetail::DIAL_BUCKET_COUNT> revDialBuckets;
             std::array<std::vector<std::uint32_t>, TeamValueDetail::DIAL_BUCKET_COUNT> floodDialBuckets;

@@ -903,9 +903,9 @@ namespace Coordinator
             std::uint32_t occOppGen{0};
             const std::vector<std::uint32_t> & occOppGenGrid;
             const std::vector<int> & occOppKiGrid;
-            std::vector<ReadyRetaliator> & readyUnits;
-            std::vector<double> & shooterRemHpVal;
-            std::vector<std::uint8_t> & shooterRemHpSet;
+            std::span<ReadyRetaliator> readyUnits;
+            std::span<double> shooterRemHpVal;
+            std::span<std::uint8_t> shooterRemHpSet;
             std::vector<TilePoint> & claimedF1Squares;
             F1RetaliationResult & res;
         };
@@ -2076,7 +2076,7 @@ namespace Coordinator
         // Order-independent capacity-aware retaliation assignment for coupled target components.
         static void retaliateCoupledComponent(
             F1RetaliationCtx & ctx,
-            std::vector<RetaliationTargetSpec> & targets,
+            std::span<RetaliationTargetSpec> targets,
             const std::vector<std::size_t> & compIndices)
         {
             const auto & self = ctx.self;
@@ -2222,7 +2222,7 @@ namespace Coordinator
         }
 
         static void retaliateAgainstBatch(
-            F1RetaliationCtx & ctx, std::vector<RetaliationTargetSpec> & targets)
+            F1RetaliationCtx & ctx, std::span<RetaliationTargetSpec> targets)
         {
             if (targets.empty())
                 return;
@@ -4043,12 +4043,37 @@ namespace Coordinator
         std::span<const int> skipShooters) const
     {
         F1RetaliationResult res;
+        fillF1RetaliationValue(res, eval, vacateKills, vacateStrikes, forEnemy, skipShooters);
+        return res;
+    }
+
+    void UnifiedTeamEvaluator::fillF1RetaliationValue(F1RetaliationResult & res,
+        const ReplyPassEvaluation & eval, std::span<const int> vacateKills,
+        std::span<const VacateRetaliationStrike> vacateStrikes, bool forEnemy, std::span<const int> skipShooters) const
+    {
+        res.total = res.minimaxTotal = res.shotsMinimaxTotal = 0;
+        res.enemyAfterF1.clear();
+        res.usedFriendlies.clear();
+        res.friendlyNextPos.clear();
+        res.friendlyAfterF1.clear();
+        res.deterredShooters.clear();
+        res.deterredCapShooters.clear();
+        res.deterredF1NetByShooter.clear();
+        res.executedF1NetByShooter.clear();
+        res.deterredE0RealizedByShooter.clear();
+        res.deterredVacateRealizedByShooter.clear();
+        res.deterredRetaliatorsByShooter.clear();
+        res.deterredRetaliatorsDetailByShooter.clear();
+        res.deterredEnemyAfterF1ByShooter.clear();
+        res.executedEnemyAfterF1.clear();
+        res.executedUsedFriendlies.clear();
+        res.executedFriendlyNextPos.clear();
         if (m_stockField.horizonTurns() == 1)
-            return res;
+            return;
         if (!forEnemy && eval.shots.empty() && vacateStrikes.empty())
-            return res;
+            return;
         if (!m_local.weapon && !m_local.weaponSlots)
-            return res;
+            return;
         PostReplyBoardState state =
             (m_fast && m_fast->postReplyState.sourceEval == &eval && vacateKills.empty() && skipShooters.empty())
             ? m_fast->postReplyState
@@ -4097,7 +4122,7 @@ namespace Coordinator
                                   minR, maxR, up.replacementCost, unitCanMoveAndFire(static_cast<int>(ki)), false});
         }
         if (readyUnits.empty())
-            return res;
+            return;
 
         std::vector<LiveEnemyE1> liveOpponents;
         liveOpponents.reserve(m_unitCount);
@@ -4265,7 +4290,7 @@ namespace Coordinator
             }
             CombatHelper::retaliateAgainstBatch(retCtx, ownTargets);
         }
-        return res;
+        return;
     }
 
     // WAVE1-TEST-SHIM: test-only 1-turn trapped-victim check retained for legacy unit tests; never called in evaluateCore.

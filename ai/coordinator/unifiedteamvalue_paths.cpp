@@ -349,6 +349,9 @@ namespace Coordinator
         std::vector<std::uint64_t> bitPool;
         std::vector<DirectBaseSlot> baseByKi;
         std::uint32_t epoch{1};
+        bool occupiedReady{};
+        TeamValueDetail::BoardBitplane occupied;
+        std::vector<std::uint64_t> frontier, next, reached, touched;
 
         void init(std::size_t unitCount)
         {
@@ -359,6 +362,7 @@ namespace Coordinator
 
         void clear()
         {
+            occupiedReady = false;
             entries.clear();
             bitPool.clear();
             if (++epoch == 0)
@@ -1846,6 +1850,77 @@ namespace Coordinator
             reachOffOut = pool.size();
             pool.resize(reachOffOut + bitWords * (trackTouched ? 2 : 1), 0ULL);
             touchedOffOut = trackTouched ? (reachOffOut + bitWords) : 0;
+            const auto * planes = m_static && static_cast<std::size_t>(effGrid) < m_static->gridPlanes.size()
+                ? &m_static->gridPlanes[effGrid] : nullptr;
+            if (planes && planes->stepCost > 0 && reachState)
+            {
+                auto & state = *reachState;
+                const auto & board = planes->enterable;
+                const auto words = board.words.size();
+                if (!state.occupiedReady)
+                {
+                    state.occupied.clear(width, m_local.height);
+                    for (int y = 0; y < m_local.height; ++y)
+                        for (int x = 0; x < width; ++x)
+                            if (genGrid[static_cast<std::size_t>(y) * width + x] == occGen)
+                                state.occupied.set(x, y);
+                    state.occupiedReady = true;
+                }
+                state.frontier.assign(words, 0);
+                state.next.resize(words);
+                if (trackTouched) state.touched.assign(words, 0);
+                const auto startBit = static_cast<std::size_t>(start.y) * board.stride + start.x;
+                state.frontier[startBit / 64] |= std::uint64_t{1} << (startBit % 64);
+                state.reached = state.frontier;
+                const auto ignoreBit = grid.onGrid(ign.x, ign.y) ? static_cast<std::size_t>(ign.y) * board.stride + ign.x : std::numeric_limits<std::size_t>::max();
+                const auto read = [&](std::ptrdiff_t i) { return static_cast<std::size_t>(i) < words ? state.frontier[static_cast<std::size_t>(i)] : std::uint64_t{0}; };
+                const auto vertical = [&](std::ptrdiff_t i, bool down) {
+                    const auto whole = static_cast<std::ptrdiff_t>(board.stride / 64);
+                    const auto shift = board.stride % 64;
+                    const auto source = down ? i - whole : i + whole;
+                    const auto word = read(source);
+                    if (!shift) return word;
+                    return down ? (word << shift) | (read(source - 1) >> (64 - shift)) : (word >> shift) | (read(source + 1) << (64 - shift));
+                };
+                for (int moves = moveBudget / planes->stepCost; ; --moves)
+                {
+                    bool advanced = false;
+                    for (std::size_t j = 0; j < words; ++j)
+                    {
+                        const auto i = static_cast<std::ptrdiff_t>(j);
+                        const auto west = (read(i) >> 1) | (read(i + 1) << 63);
+                        const auto east = (read(i) << 1) | (read(i - 1) >> 63);
+                        const auto south = vertical(i, true);
+                        const auto north = vertical(i, false);
+                        auto blocked = ignoresCollision ? 0 : state.occupied.words[j];
+                        if (ignoreBit / 64 == j) blocked &= ~(std::uint64_t{1} << (ignoreBit % 64));
+                        if (trackTouched) state.touched[j] |= blocked & (east | west | north | south);
+                        const auto & e = planes->entries;
+                        const auto candidates = (west & e[static_cast<unsigned>(EntryDirection::West)].words[j]) |
+                            (east & e[static_cast<unsigned>(EntryDirection::East)].words[j]) |
+                            (south & e[static_cast<unsigned>(EntryDirection::South)].words[j]) |
+                            (north & e[static_cast<unsigned>(EntryDirection::North)].words[j]);
+                        state.next[j] = candidates & ~blocked & ~state.reached[j];
+                        advanced |= state.next[j] != 0;
+                    }
+                    if (!moves || !advanced) break;
+                    for (std::size_t j = 0; j < words; ++j) state.reached[j] |= state.next[j];
+                    state.frontier.swap(state.next);
+                }
+                const TeamValueDetail::FastDivU64 strideDiv(board.stride);
+                const auto publish = [&](const auto & bits, std::size_t off) {
+                    for (std::size_t word = 0; word < words; ++word)
+                        for (auto active = bits[word]; active; active &= active - 1)
+                        {
+                            const auto bit = word * 64 + static_cast<std::size_t>(std::countr_zero(active));
+                            const auto row = strideDiv.quotient(bit);
+                            setBitInPool(pool, off, row * static_cast<std::size_t>(width) + (bit - row * board.stride));
+                        }
+                };
+                publish(state.reached, reachOffOut);
+                if (trackTouched) publish(state.touched, touchedOffOut);
+                return;
+            }
             const std::uint32_t gen = nextBfsGen();
             std::vector<std::vector<std::uint32_t>> dynBuckets;
             if (!useFastBuckets)
@@ -1866,6 +1941,10 @@ namespace Coordinator
             pushBucket(0, static_cast<std::uint32_t>(startIdx));
             std::size_t remaining = 1;
             std::int32_t curD = 0;
+            const bool halo = planes && !planes->enterable.words.empty();
+            const std::size_t haloPitch = static_cast<std::size_t>(width) + 2;
+            const bool hasIgn = grid.onGrid(ign.x, ign.y);
+            const std::size_t ignIdx = hasIgn ? idxOf(ign) : std::numeric_limits<std::size_t>::max();
             while (remaining > 0)
             {
                 while (true)
@@ -1888,23 +1967,32 @@ namespace Coordinator
                     if (curD > m_bfsDist[curIdx])
                         continue;
                     setBitInPool(pool, reachOffOut, curIdx);
-                    const int cx = static_cast<int>(curIdx % static_cast<std::size_t>(width));
-                    const int cy = static_cast<int>(curIdx / static_cast<std::size_t>(width));
+                    const auto cy = halo ? m_static->widthDivider.quotient(curIdx) : curIdx / static_cast<std::size_t>(width);
+                    const auto cx = curIdx - cy * width;
+                    const auto haloIndex = (cy + 1) * haloPitch + cx + 1;
                     for (const EntryDirection dir : ENTRY_DIRECTIONS)
                     {
-                        const StepVector step = entryStep(dir);
-                        const TilePoint next{cx + step.dx, cy + step.dy};
-                        if (!grid.onGrid(next.x, next.y))
-                            continue;
-                        const std::size_t nextIdx = idxOf(next);
-                        // Live Commander Wars occupied-tile collision blocks all non-ignoresCollision movers.
-                        if (!ignoresCollision && genGrid[nextIdx] == occGen && next != ign)
+                        std::size_t nextIdx;
+                        if (halo)
                         {
-                            if (trackTouched)
-                                setBitInPool(pool, touchedOffOut, nextIdx);
+                            const auto dst = m_static->haloCells[haloIndex + m_static->haloSteps[static_cast<unsigned>(dir)]];
+                            if (dst == 0) continue;
+                            nextIdx = static_cast<std::size_t>(dst - 1);
+                        }
+                        else
+                        {
+                            const StepVector step = entryStep(dir);
+                            const TilePoint next{static_cast<int>(cx) + step.dx, static_cast<int>(cy) + step.dy};
+                            if (!grid.onGrid(next.x, next.y)) continue;
+                            nextIdx = idxOf(next);
+                        }
+                        if (!ignoresCollision && genGrid[nextIdx] == occGen && !(hasIgn && nextIdx == ignIdx))
+                        {
+                            if (trackTouched) setBitInPool(pool, touchedOffOut, nextIdx);
                             continue;
                         }
-                        const std::int32_t c = grid.cost(next.x, next.y, dir);
+                        const auto c = halo ? grid.uncheckedCost(nextIdx, dir) : grid.cost(
+                            static_cast<int>(nextIdx % width), static_cast<int>(nextIdx / width), dir);
                         if (c == IMPASSABLE_COST || c < 0)
                             continue;
                         const std::int32_t nd = curD + c;

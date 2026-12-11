@@ -6,6 +6,8 @@
 #include <QLoggingCategory>
 #include <QTextStream>
 #include <algorithm>
+#include <bit>
+#include <map>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -25,6 +27,22 @@ namespace Coordinator
         constexpr std::size_t DEFAULT_ARENA_WORK_DECREMENT = 1;
         constexpr std::size_t MIN_POLICIES_RESERVED = 12;
         constexpr std::int64_t OPEN_SITE_UB_PROBE_WORK = 10'000'000;
+
+        struct F1ScratchLease
+        {
+            explicit F1ScratchLease(F1RetaliationResult * slot) : reusable(slot)
+            {
+                if (reusable) result = std::move(*reusable);
+            }
+            ~F1ScratchLease()
+            {
+                if (reusable) *reusable = std::move(result);
+            }
+            F1ScratchLease(const F1ScratchLease &) = delete;
+            F1ScratchLease & operator=(const F1ScratchLease &) = delete;
+            F1RetaliationResult * reusable;
+            F1RetaliationResult result;
+        };
 
         struct ScopedReplyModeGuard
         {
@@ -299,6 +317,70 @@ namespace Coordinator
 
     namespace TeamValueDetail
     {
+        void ArcRows::prepare(std::size_t rows, std::span<const BipartiteFlowArc> arcs, bool left)
+        {
+            offsets.assign(rows + 1, 0);
+            for (const auto & arc : arcs)
+            {
+                const auto row = left ? arc.left : arc.right;
+                if (row < rows) ++offsets[row + 1];
+            }
+            std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+            storage.resize(offsets.back());
+            used.assign(rows, 0);
+        }
+
+        void DefenseBoard::build(const CombatTerrain & local, std::size_t units)
+        {
+            using RuleKey = std::tuple<std::int32_t, std::int32_t, bool, CaptureDamageFormula, std::uint64_t>;
+            std::map<RuleKey, std::size_t> ruleIds;
+            std::map<std::vector<std::size_t>, std::size_t> offsets;
+            const auto cells = static_cast<std::size_t>(local.width) * local.height;
+            std::vector<std::size_t> row(cells);
+            std::vector<std::size_t> packed;
+            rowOffsets.resize(units);
+            minStars = units == 0 ? 0 : std::numeric_limits<int>::max();
+            minBoundValid = units > 0;
+            rules.clear();
+            codes.clear();
+            wideCodes.clear();
+            for (std::size_t u = 0; u < units; ++u)
+            {
+                TerrainDefenseRule first{};
+                for (int y = 0; y < local.height; ++y)
+                {
+                    pumpUiEventsIfDue();
+                    for (int x = 0; x < local.width; ++x)
+                    {
+                        const auto rule = local.defense(static_cast<int>(u), {x, y});
+                        const RuleKey key{rule.stars, rule.defensePerStar, rule.hpScaled, rule.formula, std::bit_cast<std::uint64_t>(rule.luck)};
+                        const auto [it, inserted] = ruleIds.try_emplace(key, rules.size());
+                        if (inserted)
+                            rules.push_back(rule);
+                        const auto cell = static_cast<std::size_t>(y) * local.width + x;
+                        row[cell] = it->second;
+                        minStars = std::min(minStars, rule.stars);
+                        if (cell == 0)
+                        {
+                            first = rule;
+                            minBoundValid &= rule.defensePerStar >= 0;
+                        }
+                        else
+                            minBoundValid &= rule.defensePerStar == first.defensePerStar && rule.hpScaled == first.hpScaled &&
+                                rule.formula == first.formula && rule.luck == first.luck;
+                    }
+                }
+                const auto [it, inserted] = offsets.try_emplace(row, packed.size());
+                if (inserted)
+                    packed.insert(packed.end(), row.begin(), row.end());
+                rowOffsets[u] = it->second;
+            }
+            if (rules.size() <= 256)
+                codes.assign(packed.begin(), packed.end());
+            else
+                wideCodes = std::move(packed);
+        }
+
         int turnSteppedTurns(std::int32_t state, int movePoints)
         {
             if (state <= 0)
@@ -548,9 +630,9 @@ namespace Coordinator
                 return std::nullopt;
             using Wide = __int128;
             constexpr Wide infinity = std::numeric_limits<Wide>::max();
-            std::vector<Wide> rowPrice(rowCount + 1), columnPrice(columns + 1), distance(columns + 1);
-            std::vector<std::size_t> rowAtColumn(columns + 1), predecessor(columns + 1);
-            std::vector<std::uint8_t> settled(columns + 1);
+            std::vector<Wide> rowPrice(rowCount + 1, 0), columnPrice(columnSlots, 0), distance(columnSlots, infinity);
+            std::vector<std::size_t> rowAtColumn(columnSlots, 0), predecessor(columnSlots, 0);
+            std::vector<std::uint8_t> settled(columnSlots, 0);
             // Rectangular shortest augmenting paths, without a separate
             // initialization or an artificial bound on the number of actors.
             for (std::size_t row = 1; row <= rowCount; ++row)
@@ -1107,10 +1189,10 @@ namespace Coordinator
                 return 0;
             if (st.flatDefenseValid && st.flatDefenseMinBoundValid && cellCount > 0 && enemyKi >= 0)
             {
-                const std::size_t eBase = static_cast<std::size_t>(enemyKi) * cellCount;
-                if (eBase < st.flatDefenseTable.size())
+                const auto eBase = static_cast<std::size_t>(enemyKi);
+                if (eBase < st.flatDefenseTable.rowOffsets.size())
                 {
-                    TerrainDefenseRule minRule = st.flatDefenseTable[eBase];
+                    TerrainDefenseRule minRule = st.flatDefenseTable.at(eBase, 0);
                     minRule.stars = st.minDefenseStars;
                     const std::int32_t defSteps = minRule.stars < 0 ? UNIT_HP_STEPS : 1;
                     const double hit = engineShotDamage(terrainReducedDamage(minRule, maxBaseDmg, attMaxHp, defSteps));
@@ -2106,7 +2188,8 @@ namespace Coordinator
         {
             UnifiedTeamScore detScore;
             VacateRetaliationResult detVac;
-            F1RetaliationResult detF1;
+            F1ScratchLease detLease(self.m_fast ? &self.m_fast->branchF1Scratch : nullptr);
+            auto & detF1 = detLease.result;
             const bool canReuse = cachedScores != nullptr && branchCap == nullptr && !self.m_productionModel;
             const ReplayedBranchScore * reused = nullptr;
             if (canReuse)
@@ -2129,7 +2212,7 @@ namespace Coordinator
                 const std::int64_t branchWorkStart = self.m_work;
                 detVac = evaluateVacate(self, branch, detSet);
                 const std::span<const int> outcomeDet = replayed ? std::span<const int>{} : detSet;
-                detF1 = self.computeF1RetaliationValue(branch, detVac.kills, detVac.strikes, false, outcomeDet);
+                self.fillF1RetaliationValue(detF1, branch, detVac.kills, detVac.strikes, false, outcomeDet);
                 detScore = evaluateOutcome(self, branch, detVac.kills, detVac, detF1, outcomeDet,
                                            abandonedCapPts, 0, pruneFloor, workBefore, nullptr);
                 if (self.m_workerNeedsMainThread)
@@ -2660,6 +2743,45 @@ namespace Coordinator
         cache.unitCount = m_unitCount;
         cache.cellCount = m_cellCount;
         cache.maxDist = std::max(1, m_local.width + m_local.height);
+        if (m_local.width > 0 && m_local.height > 0)
+        {
+            cache.widthDivider = TeamValueDetail::FastDivU64(m_local.width);
+            const auto pitch = static_cast<std::size_t>(m_local.width) + 2;
+            cache.haloCells.resize(pitch * (static_cast<std::size_t>(m_local.height) + 2));
+            for (auto dir : ENTRY_DIRECTIONS)
+            {
+                const auto step = entryStep(dir);
+                cache.haloSteps[static_cast<std::size_t>(dir)] = step.dx + step.dy * static_cast<std::ptrdiff_t>(pitch);
+            }
+            for (int y = 0; y < m_local.height; ++y)
+                for (int x = 0; x < m_local.width; ++x)
+                    cache.haloCells[(static_cast<std::size_t>(y) + 1) * pitch + x + 1] =
+                        static_cast<std::uint32_t>(static_cast<std::size_t>(y) * m_local.width + x + 1);
+            cache.gridPlanes.resize(m_local.grids.size());
+            for (std::size_t g = 0; g < m_local.grids.size(); ++g)
+            {
+                const auto & grid = m_local.grids[g];
+                auto & planes = cache.gridPlanes[g];
+                if (grid.width() != m_local.width || grid.height() != m_local.height)
+                    continue;
+                planes.enterable.clear(grid.width(), grid.height());
+                const int step = grid.maxEdgeCost();
+                planes.stepCost = step == 1 && !grid.hasZeroCost() ? step : 0;
+                if (planes.stepCost)
+                    for (auto & entry : planes.entries)
+                        entry.clear(grid.width(), grid.height());
+                for (int y = 0; y < grid.height(); ++y)
+                    for (int x = 0; x < grid.width(); ++x)
+                    {
+                        if (grid.tileEnterable(x, y))
+                            planes.enterable.set(x, y);
+                        if (planes.stepCost)
+                            for (auto dir : ENTRY_DIRECTIONS)
+                                if (grid.cost(x, y, dir) == step)
+                                    planes.entries[static_cast<std::size_t>(dir)].set(x, y);
+                    }
+            }
+        }
         cache.isOwnActorKi.assign(m_unitCount, 0);
         cache.actorSlotByKi.assign(m_unitCount, NO_UNIT);
         cache.actorHasSafeCandidate.assign(m_problem.actors().size(), 0);
@@ -2757,46 +2879,10 @@ namespace Coordinator
         if (m_local.defense && m_unitCount > 0 && m_cellCount > 0 &&
             m_unitCount <= MAX_FLAT_DEFENSE_ENTRIES / m_cellCount)
         {
-            cache.flatDefenseTable.resize(m_unitCount * m_cellCount);
-            const int w = m_local.width;
-            const int h = m_local.height;
-            int minStars = std::numeric_limits<int>::max();
-            bool uniformRule = true;
-            for (std::size_t u = 0; u < m_unitCount; ++u)
-            {
-                const int ki = static_cast<int>(u);
-                const std::size_t base = u * m_cellCount;
-                for (int y = 0; y < h; ++y)
-                {
-                    pumpUiEventsIfDue();
-                    const std::size_t rowBase = base + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
-                    for (int x = 0; x < w; ++x)
-                    {
-                        const TerrainDefenseRule r = m_local.defense(ki, {x, y});
-                        cache.flatDefenseTable[rowBase + static_cast<std::size_t>(x)] = r;
-                        minStars = std::min(minStars, r.stars);
-                    }
-                }
-                const TerrainDefenseRule & first = cache.flatDefenseTable[base];
-                if (first.defensePerStar < 0)
-                    uniformRule = false;
-                if (uniformRule)
-                {
-                    for (std::size_t c = 1; c < m_cellCount; ++c)
-                    {
-                        const TerrainDefenseRule & r = cache.flatDefenseTable[base + c];
-                        if (r.defensePerStar != first.defensePerStar || r.hpScaled != first.hpScaled ||
-                            r.formula != first.formula || r.luck != first.luck)
-                        {
-                            uniformRule = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            cache.minDefenseStars = minStars < std::numeric_limits<int>::max() ? minStars : 0;
+            cache.flatDefenseTable.build(m_local, m_unitCount);
+            cache.minDefenseStars = cache.flatDefenseTable.minStars;
             cache.flatDefenseValid = true;
-            cache.flatDefenseMinBoundValid = uniformRule;
+            cache.flatDefenseMinBoundValid = cache.flatDefenseTable.minBoundValid;
         }
         std::vector<std::pair<qint32, int>> enemyIdPairs;
         for (int ki = 0; ki < static_cast<int>(m_local.units.size()); ++ki)
@@ -3286,7 +3372,7 @@ namespace Coordinator
         }
         const std::size_t cell = static_cast<std::size_t>(at.y) * static_cast<std::size_t>(width) +
             static_cast<std::size_t>(at.x);
-        out = flatDefense[static_cast<std::size_t>(ki) * cellCount + cell];
+        out = flatDefense.at(static_cast<std::size_t>(ki), cell);
         return true;
     }
 
@@ -3539,22 +3625,7 @@ namespace Coordinator
             else if (m_unitCount > 0 && m_cellCount > 0 &&
                      m_unitCount * m_cellCount <= PREWARM_MAX_FLAT_DEFENSE_CELLS)
             {
-                tables->flatDefense.resize(m_unitCount * m_cellCount);
-                for (std::size_t u = 0; u < m_unitCount; ++u)
-                {
-                    pumpUiEventsIfDue();
-                    for (int y = 0; y < m_local.height; ++y)
-                    {
-                        for (int x = 0; x < m_local.width; ++x)
-                        {
-                            const std::size_t cell =
-                                static_cast<std::size_t>(y) * static_cast<std::size_t>(m_local.width) +
-                                static_cast<std::size_t>(x);
-                            tables->flatDefense[u * m_cellCount + cell] =
-                                m_local.defense(static_cast<int>(u), TilePoint{x, y});
-                        }
-                    }
-                }
+                tables->flatDefense.build(m_local, m_unitCount);
                 tables->hasFlatDefense = true;
             }
         }
@@ -4072,7 +4143,7 @@ namespace Coordinator
             return false;
         if (res.policyTrace.empty())
             return false;
-        const bool bindingChanged = res.policyTrace.size() > 1 &&
+        const bool bindingChanged = !res.policyTrace.empty() &&
             (currentFloor->bindingPolicy != batchFloor->bindingPolicy ||
              currentFloor->bindingTargetUnit != batchFloor->bindingTargetUnit);
         if (bindingChanged)
@@ -4802,7 +4873,9 @@ namespace Coordinator
 
             const VacateRetaliationResult vacRes = EvalCoreHelper::evaluateVacate(*this, eval, {});
             EvaluationProfile::Timer profile(m_evaluationProfile.get(), EvaluationProfile::Phase::F1);
-            const F1RetaliationResult f1Res = computeF1RetaliationValue(eval, vacRes.kills, vacRes.strikes, false);
+            F1ScratchLease lease(m_fast ? &m_fast->primaryF1Scratch : nullptr);
+            auto & f1Res = lease.result;
+            fillF1RetaliationValue(f1Res, eval, vacRes.kills, vacRes.strikes, false);
             profile.finish();
 
             // Evaluate Execute outcome under unified single-owner ledger.
@@ -5013,16 +5086,19 @@ namespace Coordinator
                             return true;
                         if (m_work < m_replayTariff)
                             return false;
-                        const auto scored = std::ranges::find_if(scoredWaves, [&](const auto & wave) {
-                            return wave.target == shot.target && wave.reassignedShooter == exclusions.reassignedShooter &&
-                                wave.reopenedTarget == exclusions.reopenedTarget &&
-                                std::ranges::equal(wave.withdrawn, exclusions.withdrawn) &&
-                                m_work - m_replayTariff > wave.workUsed;
-                        });
-                        if (scored != scoredWaves.end())
+                        if (!m_productionModel)
                         {
-                            m_work -= scored->workUsed;
-                            return true;
+                            const auto scored = std::ranges::find_if(scoredWaves, [&](const auto & wave) {
+                                return wave.target == shot.target && wave.reassignedShooter == exclusions.reassignedShooter &&
+                                    wave.reopenedTarget == exclusions.reopenedTarget &&
+                                    std::ranges::equal(wave.withdrawn, exclusions.withdrawn) &&
+                                    m_work - m_replayTariff > wave.workUsed;
+                            });
+                            if (scored != scoredWaves.end())
+                            {
+                                m_work -= scored->workUsed;
+                                return true;
+                            }
                         }
                         const auto waveWorkStart = m_work;
                         ReplyPassEvaluation alternative;
@@ -5049,7 +5125,7 @@ namespace Coordinator
                                 economicPolicy, polScore, bestEconConcededMask, bestEconTrWinEntries, nullptr, branchCapPtr,
                                 polBestCapPtr))
                             return false;
-                        if (polScore.valid)
+                        if (polScore.valid && !m_productionModel)
                             scoredWaves.push_back({shot.target, exclusions.reassignedShooter, exclusions.reopenedTarget,
                                 {exclusions.withdrawn.begin(), exclusions.withdrawn.end()}, waveWorkStart - m_work});
                         return true;
@@ -5262,10 +5338,10 @@ namespace Coordinator
         MilliFunds attUb = combatCapitalLoss(attCost, attHp, 0.0);
         if (st.flatDefenseValid && st.flatDefenseMinBoundValid && m_cellCount > 0 && attKi >= 0)
         {
-            const std::size_t attBase = static_cast<std::size_t>(attKi) * m_cellCount;
-            if (attBase < st.flatDefenseTable.size())
+            const auto attBase = static_cast<std::size_t>(attKi);
+            if (attBase < st.flatDefenseTable.rowOffsets.size())
             {
-                TerrainDefenseRule minRule = st.flatDefenseTable[attBase];
+                TerrainDefenseRule minRule = st.flatDefenseTable.at(attBase, 0);
                 minRule.stars = st.minDefenseStars;
                 const std::int32_t defSteps = minRule.stars < 0 ? ceilHpSteps(attHp) : 1;
                 const double hit = engineShotDamage(terrainReducedDamage(minRule, maxCBase, pHp, defSteps));
