@@ -1759,6 +1759,12 @@ namespace Coordinator
             return t.isTransporter && t.loadingPlace > 0 && t.movementPoints > 0 && t.gridId >= 0;
         });
         fast->tmplCarriesCombat.assign(tmplCount, 0);
+        fast->tmplCanDeterEnemySite.assign(tmplCount, 0);
+        for (std::size_t ti = 0; ti < tmplCount; ++ti)
+        {
+            if (templateCanDeterAnyEnemySite(m_input, static_cast<int>(ti)))
+                fast->tmplCanDeterEnemySite[ti] = 1;
+        }
         fast->anyCombatTransportTemplate = false;
         if (fast->anyTransportTemplate)
         {
@@ -2783,7 +2789,7 @@ namespace Coordinator
                     extraCovMark[ei] = 1;
                 for (std::size_t si = 0; si < siteCount; ++si)
                 {
-                    if (m_input.sites[si].owner != OwnerSign::Ours)
+                    if (m_input.sites[si].owner == OwnerSign::Enemy)
                         continue;
                     for (const int tiInt : m_input.sites[si].buildableTemplateIndices)
                     {
@@ -6982,6 +6988,7 @@ namespace Coordinator
                     anyRestored = true;
                 }
             }
+            const auto & snap = UnifiedProductionInternalAccess::fast(m).snap();
             const std::int32_t capPtsProbe = std::max<std::int32_t>(1, input.capturePointsToCapture);
             for (std::size_t pi = 0; pi < propCount; ++pi)
             {
@@ -6996,29 +7003,66 @@ namespace Coordinator
                     if (ti < 0 || static_cast<std::size_t>(ti) >= tmplCount)
                         continue;
                     const auto & t = input.templates[static_cast<std::size_t>(ti)];
-                    if (!t.canCapture || t.captureRate <= 0 || t.movementPoints <= 0)
-                        continue;
-                    const std::int32_t candWalkT =
-                        UnifiedProductionInternalAccess::travelTurnsSiteToProp(m, si, static_cast<int>(pi), t);
-                    if (candWalkT >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                        continue;
-                    std::int32_t bestOwnWalkT = UNIFIED_PROD_UNREACHABLE_TURNS;
-                    for (const int osi : ctx.ownSites)
+                    if (t.canCapture && t.captureRate > 0 && t.movementPoints > 0)
                     {
-                        bestOwnWalkT = std::min(
-                            bestOwnWalkT,
-                            UnifiedProductionInternalAccess::travelTurnsSiteToProp(m, osi, static_cast<int>(pi), t));
-                    }
-                    if (candWalkT < bestOwnWalkT)
-                    {
-                        const std::int32_t capT = (capPtsProbe + t.captureRate - 1) / t.captureRate;
-                        const std::int32_t homeClaimT = bestOwnWalkT >= UNIFIED_PROD_UNREACHABLE_TURNS
-                            ? H
-                            : std::min<std::int32_t>(H, 1 + std::max<std::int32_t>(1, bestOwnWalkT) + capT - 1);
-                        if (homeClaimT > candProbeClaims[pi])
+                        const std::int32_t candWalkT =
+                            UnifiedProductionInternalAccess::travelTurnsSiteToProp(m, si, static_cast<int>(pi), t);
+                        if (candWalkT < UNIFIED_PROD_UNREACHABLE_TURNS)
                         {
-                            candProbeClaims[pi] = homeClaimT;
-                            anyRestored = true;
+                            std::int32_t bestOwnWalkT = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            for (const int osi : ctx.ownSites)
+                            {
+                                bestOwnWalkT = std::min(
+                                    bestOwnWalkT,
+                                    UnifiedProductionInternalAccess::travelTurnsSiteToProp(m, osi, static_cast<int>(pi), t));
+                            }
+                            if (candWalkT < bestOwnWalkT)
+                            {
+                                const std::int32_t capT = (capPtsProbe + t.captureRate - 1) / t.captureRate;
+                                const std::int32_t homeClaimT = bestOwnWalkT >= UNIFIED_PROD_UNREACHABLE_TURNS
+                                    ? H
+                                    : std::min<std::int32_t>(H, 1 + std::max<std::int32_t>(1, bestOwnWalkT) + capT - 1);
+                                if (homeClaimT > candProbeClaims[pi])
+                                {
+                                    candProbeClaims[pi] = homeClaimT;
+                                    anyRestored = true;
+                                }
+                            }
+                        }
+                    }
+                    else if (t.isTransporter && t.loadingPlace > 0 && t.movementPoints > 0 && snap.transportTablesReady)
+                    {
+                        const auto minFerryArriveFor = [&](int sIdx) -> std::int32_t {
+                            const std::size_t stKey = static_cast<std::size_t>(sIdx) * tmplCount + static_cast<std::size_t>(ti);
+                            if (stKey >= snap.transportBySiteTmpl.size())
+                                return UNIFIED_PROD_UNREACHABLE_TURNS;
+                            std::int32_t bestArr = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            for (const auto & leg : snap.transportBySiteTmpl[stKey].capperLegs)
+                            {
+                                if (leg.propIdx == pi)
+                                    bestArr = std::min(bestArr, leg.arriveTurns);
+                            }
+                            return bestArr;
+                        };
+                        const std::int32_t candArr = minFerryArriveFor(si);
+                        if (candArr < UNIFIED_PROD_UNREACHABLE_TURNS)
+                        {
+                            std::int32_t bestOwnArr = UNIFIED_PROD_UNREACHABLE_TURNS;
+                            for (const int osi : ctx.ownSites)
+                                bestOwnArr = std::min(bestOwnArr, minFerryArriveFor(osi));
+                            if (candArr < bestOwnArr)
+                            {
+                                const std::int32_t capT = std::max<std::int32_t>(
+                                    1, (capPtsProbe + UNIT_HP_STEPS - 1) / UNIT_HP_STEPS);
+                                const std::int32_t homeClaimT = bestOwnArr >= UNIFIED_PROD_UNREACHABLE_TURNS
+                                    ? H
+                                    : std::min<std::int32_t>(H, 1 + bestOwnArr + capT - 1);
+                                if (homeClaimT > candProbeClaims[pi])
+                                {
+                                    candProbeClaims[pi] = homeClaimT;
+                                    anyRestored = true;
+                                }
+                            }
                         }
                     }
                 }

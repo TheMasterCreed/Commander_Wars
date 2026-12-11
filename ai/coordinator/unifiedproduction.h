@@ -553,6 +553,15 @@ namespace Coordinator
     struct ProductionFerryEnumeration;
     struct ProductionFerryWork;
 
+    struct BoughtDeterrentUnit
+    {
+        int siteIdx{-1};
+        int tmplIdx{-1};
+        std::int32_t spawnTurn{0};
+        MilliFunds survivingCapital{0};
+        friend bool operator==(const BoughtDeterrentUnit &, const BoughtDeterrentUnit &) = default;
+    };
+
     class UnifiedProductionModel
     {
     public:
@@ -976,6 +985,7 @@ namespace Coordinator
             const DynamicBitMask * capperFerrySeatState{nullptr};
             std::span<const CoveredReliefBand> coveredRelief;
             std::span<const ProductionFerryBoarding> ferryBoardings;
+            std::span<const BoughtDeterrentUnit> boughtDeterrents;
             const ProductionFerryWork * ferryWork{nullptr};
             bool allowPaidFerry{true};
             bool optimisticNoOtherEnemyCounter{false};
@@ -1036,6 +1046,7 @@ namespace Coordinator
             DynamicBitMask capperFerrySeatState;
             std::vector<CoveredReliefBand> coveredRelief;
             std::vector<ProductionFerryBoarding> ferryBoardings;
+            std::vector<BoughtDeterrentUnit> boughtDeterrents;
             bool optimisticNoOtherEnemyCounter{false};
             friend bool operator==(const GreedyTurnOutcome &, const GreedyTurnOutcome &) = default;
         };
@@ -1059,6 +1070,7 @@ namespace Coordinator
             DynamicBitMask boughtCombatTrSiteMask;
             DynamicBitMask capperFerrySeatState;
             std::vector<ProductionFerryBoarding> ferryBoardings;
+            std::vector<BoughtDeterrentUnit> boughtDeterrents;
         };
 
         static GreedyScalarSnapshot snapshotScalars(const GreedyTurnOutcome & s);
@@ -1099,6 +1111,7 @@ namespace Coordinator
             bool capperTransportSlotsChanged{false};
             bool capperFerrySeatsChanged{false};
             bool absorbedE0Changed{false};
+            bool boughtDeterrentsChanged{false};
         };
 
         struct CachedE0Outcome

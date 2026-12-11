@@ -34,7 +34,10 @@ namespace Coordinator
     // Scoring and replay retain the typed, enemy-indexed bands.
     void appendCoveredReliefKey(std::vector<std::int32_t> & words, std::span<const CoveredReliefBand> bands,
                                 const DynamicBitMask * observed = nullptr, std::int32_t earliestFire = 0);
+    void appendBoughtDeterrentsKey(std::vector<std::int32_t> & words,
+                                   std::span<const BoughtDeterrentUnit> units);
     void canonicalizeCoveredReliefDates(std::vector<CoveredReliefBand> & bands, double covered);
+    bool templateCanDeterAnyEnemySite(const ProductionModelInput & input, int tmplIdx) noexcept;
 
     namespace ProdInternal
     {
@@ -1948,6 +1951,7 @@ namespace Coordinator
         bool anyOwnCapperFactory{false};
         std::int32_t bestOwnCapperRate{static_cast<std::int32_t>(UNIFIED_PROD_FULL_HP)};
         std::vector<std::uint8_t> tmplCarriesCombat;
+        std::vector<std::uint8_t> tmplCanDeterEnemySite;
         MilliFunds maxOwnBuildableCost{0};
         MilliFunds liveDirectEnemyCap{0};
         MilliFunds minGroundScreenCost{0};
@@ -2141,12 +2145,18 @@ namespace Coordinator
             int enemySiteIdx{-1};
             double hitHp{0.0};
             bool isDirect{true};
+            MilliFunds unitCost{0};
+            MilliFunds ownerBudget{0};
+            std::int32_t ownerId{0};
         };
         struct CombatFactorySiteRiskCand
         {
             int enemySiteIdx{-1};
             double excess{0.0};
             bool isDirect{true};
+            MilliFunds unitCost{0};
+            MilliFunds ownerBudget{0};
+            std::int32_t ownerId{0};
         };
         struct CombatFocusStriker
         {

@@ -181,6 +181,12 @@ namespace Coordinator
             const bool bBlockingBody = !tB.ignoresCollision && tB.canMoveAndFire && tB.movementPoints > 0;
             if (bBlockingBody && !aBlockingBody)
                 return false;
+            if (a.templateIndex != b.templateIndex && tB.hasWeapons && b.survivingCapital > 0 &&
+                static_cast<std::size_t>(b.templateIndex) < fast.tmplCanDeterEnemySite.size() &&
+                fast.tmplCanDeterEnemySite[static_cast<std::size_t>(b.templateIndex)] != 0)
+            {
+                return false;
+            }
             const bool survMatters = tB.hasWeapons || aDirectVeh || snap.frontHasOvermatchMask.any() ||
                 (static_cast<std::size_t>(siteIdx) < snap.siteHasOvermatchFront.size() &&
                  snap.siteHasOvermatchFront[static_cast<std::size_t>(siteIdx)] != 0) ||
@@ -658,6 +664,7 @@ namespace Coordinator
                     ? st.threatStopTurns[ei] : horizon;
             }
             appendCoveredReliefKey(stopBuf, st.coveredRelief);
+            appendBoughtDeterrentsKey(stopBuf, st.boughtDeterrents);
             NavalState effNaval = fast.hasOwnNavalSite ? st.naval : NavalState{};
             effNaval.stealthCapital = fast.hasAnyStealthTemplate ? st.naval.stealthCapital : 0;
             const std::span<const MilliFunds> frontCapSpan =
@@ -3048,6 +3055,8 @@ namespace Coordinator
                 auto & stopKey = fast->scratchStopTurns;
                 stopKey.assign(datedStops.begin(), datedStops.end());
                 appendCoveredReliefKey(stopKey, postWave.coveredRelief, observed);
+                if (wave == 0)
+                    appendBoughtDeterrentsKey(stopKey, postWave.boughtDeterrents);
                 const std::int32_t normCombatCnt =
                     (postWave.directCapital > 0 || postWave.combatCount > 0 || input.totalFriendlyCombatCapital > 0) ? 1 : 0;
                 const std::int32_t normCapperCnt =
@@ -5509,6 +5518,7 @@ namespace Coordinator
                 for (std::size_t i = 0; i < state.threatStopTurns.size(); ++i)
                     stopKeyOut[i] = obsMask.test(i) ? state.threatStopTurns[i] : input.horizonTurns;
                 appendCoveredReliefKey(stopKeyOut, state.coveredRelief, &obsMask);
+                appendBoughtDeterrentsKey(stopKeyOut, state.boughtDeterrents);
             }
             else
             {
@@ -5517,6 +5527,7 @@ namespace Coordinator
                 });
                 stopKeyOut.assign(state.threatStopTurns.begin(), state.threatStopTurns.end());
                 appendCoveredReliefKey(stopKeyOut, state.coveredRelief);
+                appendBoughtDeterrentsKey(stopKeyOut, state.boughtDeterrents);
             }
             if (projectActiveClaims)
             {
@@ -5632,6 +5643,8 @@ namespace Coordinator
                 entry.allFutureBaseU = evalLpSlopeCeiling(entry.allFutureHull, fixedFutureBudget);
                 entry.tailAllFutureHull = trimHullPrefix(entry.allFutureHull, fixedFutureBudget);
             }
+            if (fast.stateBoundCache.size() >= PROD_EXACT_CACHE_MAX_ENTRIES)
+                fast.clearSubtreeCaches();
             const auto [insIt, _] = fast.stateBoundCache.emplace(makeTomorrowArenaKey(fast, view, true), std::move(entry));
             return &insIt->second;
         }
@@ -8087,6 +8100,18 @@ namespace Coordinator
             ++state.capperCount;
         if (tmpl.hasWeapons)
         {
+            if (siteIdx >= 0 && m_fast &&
+                static_cast<std::size_t>(sc.templateIndex) < m_fast->tmplCanDeterEnemySite.size() &&
+                m_fast->tmplCanDeterEnemySite[static_cast<std::size_t>(sc.templateIndex)] != 0)
+            {
+                const BoughtDeterrentUnit entry{siteIdx, sc.templateIndex, spawnTurn, sc.survivingCapital};
+                const auto pos = std::ranges::lower_bound(
+                    state.boughtDeterrents, entry, [](const BoughtDeterrentUnit & a, const BoughtDeterrentUnit & b) {
+                        return std::tie(a.siteIdx, a.tmplIdx, a.spawnTurn, a.survivingCapital) <
+                            std::tie(b.siteIdx, b.tmplIdx, b.spawnTurn, b.survivingCapital);
+                    });
+                state.boughtDeterrents.insert(pos, entry);
+            }
             ++state.combatCount;
             if (tmpl.isStealthCapable)
                 state.naval.stealthCapital += sc.survivingCapital;
@@ -8167,7 +8192,9 @@ namespace Coordinator
             initSeatsWave,
             {initState.coveredRelief.begin(), initState.coveredRelief.end()},
             spawnTurn > 0 ? std::vector<ProductionFerryBoarding>{}
-                          : std::vector<ProductionFerryBoarding>{initState.ferryBoardings.begin(), initState.ferryBoardings.end()}};
+                          : std::vector<ProductionFerryBoarding>{initState.ferryBoardings.begin(), initState.ferryBoardings.end()},
+            spawnTurn > 0 ? std::vector<BoughtDeterrentUnit>{}
+                          : std::vector<BoughtDeterrentUnit>{initState.boughtDeterrents.begin(), initState.boughtDeterrents.end()}};
         if (siteIndices.empty() || budget <= 0)
             return emptyOut;
 

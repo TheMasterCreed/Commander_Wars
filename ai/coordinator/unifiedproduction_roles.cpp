@@ -5418,6 +5418,7 @@ namespace Coordinator
             d.capperFerrySeatsChanged = after.capperFerrySeatState != before.capperFerrySeatState ||
                 after.ferryBoardings != before.ferryBoardings;
             d.absorbedE0Changed = (after.absorbedE0StrikerMask != before.absorbedE0StrikerMask);
+            d.boughtDeterrentsChanged = (after.boughtDeterrents != before.boughtDeterrents);
             const std::size_t nComps = std::max(before.frontBoughtCap.size(), after.frontBoughtCap.size());
             for (std::size_t c = 0; c < nComps; ++c)
             {
@@ -5638,9 +5639,11 @@ namespace Coordinator
                          (dirty.claimsChanged && !snap.guardedFerryEnemyList.empty() &&
                           snap.boardCombatCovMask[stKey].intersects(snap.guardedFerryEnemyMask)))
                       : (dirty.claimsChanged || dirty.covOrStopChangedMask.any()))));
+            const bool factoryCounterDeterDirty = dirty.boughtDeterrentsChanged &&
+                ((stKey < sc.factoryCounters.size() && !sc.factoryCounters[stKey].empty()) || hasBoardLegs);
             if (stKey >= sc.siteTmplCombatMeta.size() || sc.siteTmplPrecomputed[stKey] == 0 ||
                 stKey >= snap.dynSiteTmplCombat.size() || !snap.dynSiteTmplCombat[stKey].ready ||
-                boardSpecificDirty)
+                boardSpecificDirty || factoryCounterDeterDirty)
             {
                 dirtyMask |= CachedTemplateScore::VALID_CBT;
             }

@@ -55,6 +55,115 @@ namespace Coordinator
             words.pop_back();
     }
 
+    void appendBoughtDeterrentsKey(std::vector<std::int32_t> & words,
+                                   std::span<const BoughtDeterrentUnit> units)
+    {
+        if (units.empty())
+            return;
+        constexpr std::int32_t BOUGHT_DETER_SENTINEL = std::numeric_limits<std::int32_t>::min() + 1;
+        words.push_back(BOUGHT_DETER_SENTINEL);
+        for (const auto & u : units)
+        {
+            const auto cap = std::bit_cast<std::array<std::int32_t, 2>>(static_cast<std::int64_t>(u.survivingCapital));
+            words.insert(words.end(), {u.siteIdx, u.tmplIdx, u.spawnTurn, cap[0], cap[1]});
+        }
+    }
+
+    bool templateCanDeterAnyEnemySite(const ProductionModelInput & input, int tmplIdx) noexcept
+    {
+        if (tmplIdx < 0 || static_cast<std::size_t>(tmplIdx) >= input.templates.size())
+            return false;
+        const auto & ft = input.templates[static_cast<std::size_t>(tmplIdx)];
+        if (!ft.hasWeapons || ft.cost <= 0 || ft.baseDamageVsTemplate.empty())
+            return false;
+        const auto templateCanHit = [&](const ProductionUnitTemplate & atk, int defIdx,
+                                        const ProductionUnitTemplate & def) noexcept -> bool {
+            if (!atk.hasWeapons || defIdx < 0 || static_cast<std::size_t>(defIdx) >= atk.baseDamageVsTemplate.size())
+                return false;
+            if (atk.baseDamageVsTemplate[static_cast<std::size_t>(defIdx)] <= 0.0)
+                return false;
+            if (def.isStealthCapable)
+            {
+                return static_cast<std::size_t>(defIdx) < atk.canAttackStealthedTemplate.size()
+                    ? (atk.canAttackStealthedTemplate[static_cast<std::size_t>(defIdx)] != 0)
+                    : atk.canMoveAndFire;
+            }
+            return true;
+        };
+        const auto enemyCounterHasHelplessOwnTarget = [&](int cti, const ProductionUnitTemplate & ct) noexcept -> bool {
+            for (const auto & oSite : input.sites)
+            {
+                if (oSite.owner != OwnerSign::Ours)
+                    continue;
+                for (const int oti : oSite.buildableTemplateIndices)
+                {
+                    if (oti < 0 || static_cast<std::size_t>(oti) >= input.templates.size())
+                        continue;
+                    const auto & ot = input.templates[static_cast<std::size_t>(oti)];
+                    if (!ot.hasWeapons || ot.cost <= 0)
+                        continue;
+                    if (templateCanHit(ct, oti, ot) && !templateCanHit(ot, cti, ct))
+                        return true;
+                }
+            }
+            return false;
+        };
+        for (const auto & eSite : input.sites)
+        {
+            if (eSite.owner != OwnerSign::Enemy)
+                continue;
+            for (const int cti : eSite.buildableTemplateIndices)
+            {
+                if (cti < 0 || static_cast<std::size_t>(cti) >= input.templates.size())
+                    continue;
+                const auto & ct = input.templates[static_cast<std::size_t>(cti)];
+                if (!ct.hasWeapons || ct.cost <= 0 || !templateCanHit(ft, cti, ct))
+                    continue;
+                if (!enemyCounterHasHelplessOwnTarget(cti, ct))
+                    continue;
+                const double fDmg = ft.baseDamageVsTemplate[static_cast<std::size_t>(cti)];
+                const double dealtHp = std::min(UNIFIED_PROD_FULL_HP, fDmg / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                const double ctAfterHp = std::max(0.0, UNIFIED_PROD_FULL_HP - dealtHp);
+                const double ctLoss = (static_cast<double>(ct.cost) * dealtHp) / UNIFIED_PROD_FULL_HP;
+                double fLoss = 0.0;
+                if (ctAfterHp > 0.0 && templateCanHit(ct, tmplIdx, ft) &&
+                    ProdInternal::canDefenderCounter(
+                        std::max<std::int32_t>(1, ft.minRange), ct.minRange, ct.maxRange, ct.canCounterOnRangeAttacks))
+                {
+                    const double ctRet = std::max(0.0, ct.baseDamageVsTemplate[static_cast<std::size_t>(tmplIdx)]);
+                    const double retHp = std::min(
+                        UNIFIED_PROD_FULL_HP,
+                        (ctRet * (ctAfterHp / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                    fLoss = (static_cast<double>(ft.cost) * retHp) / UNIFIED_PROD_FULL_HP;
+                }
+                if (ctLoss <= fLoss)
+                    continue;
+                double ctFirstNet = 0.0;
+                if (templateCanHit(ct, tmplIdx, ft))
+                {
+                    const double ctStrike = std::max(0.0, ct.baseDamageVsTemplate[static_cast<std::size_t>(tmplIdx)]);
+                    const double fHit = std::min(UNIFIED_PROD_FULL_HP, ctStrike / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                    const double fAfter = std::max(0.0, UNIFIED_PROD_FULL_HP - fHit);
+                    const double fLossFirst = (static_cast<double>(ft.cost) * fHit) / UNIFIED_PROD_FULL_HP;
+                    double ctCtrLoss = 0.0;
+                    if (fAfter > 0.0 && ProdInternal::canDefenderCounter(
+                            std::max<std::int32_t>(1, ct.minRange), ft.minRange, ft.maxRange,
+                            ft.canCounterOnRangeAttacks))
+                    {
+                        const double ctCtrHit = std::min(
+                            UNIFIED_PROD_FULL_HP,
+                            (fDmg * (fAfter / UNIFIED_PROD_FULL_HP)) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                        ctCtrLoss = (static_cast<double>(ct.cost) * ctCtrHit) / UNIFIED_PROD_FULL_HP;
+                    }
+                    ctFirstNet = fLossFirst - ctCtrLoss;
+                }
+                if ((ctLoss - fLoss) > ctFirstNet)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     namespace
     {
         std::size_t combatSlotMask(const std::vector<std::uint32_t> & hashes) noexcept
@@ -364,6 +473,7 @@ namespace Coordinator
         out.boughtCombatTrSiteMask = s.boughtCombatTrSiteMask;
         out.capperFerrySeatState = s.capperFerrySeatState;
         out.ferryBoardings = s.ferryBoardings;
+        out.boughtDeterrents = s.boughtDeterrents;
         return out;
     }
 
@@ -728,6 +838,7 @@ namespace Coordinator
         fast->anyOwnCapperFactory = src.m_fast->anyOwnCapperFactory;
         fast->bestOwnCapperRate = src.m_fast->bestOwnCapperRate;
         fast->tmplCarriesCombat = src.m_fast->tmplCarriesCombat;
+        fast->tmplCanDeterEnemySite = src.m_fast->tmplCanDeterEnemySite;
         fast->maxOwnBuildableCost = src.m_fast->maxOwnBuildableCost;
         fast->liveDirectEnemyCap = src.m_fast->liveDirectEnemyCap;
         fast->minGroundScreenCost = src.m_fast->minGroundScreenCost;
@@ -824,6 +935,7 @@ namespace Coordinator
         fast->anyOwnCapperFactory = m_fast->anyOwnCapperFactory;
         fast->bestOwnCapperRate = m_fast->bestOwnCapperRate;
         fast->tmplCarriesCombat = m_fast->tmplCarriesCombat;
+        fast->tmplCanDeterEnemySite = m_fast->tmplCanDeterEnemySite;
         fast->maxOwnBuildableCost = m_fast->maxOwnBuildableCost;
         fast->liveDirectEnemyCap = m_fast->liveDirectEnemyCap;
         fast->minGroundScreenCost = m_fast->minGroundScreenCost;
@@ -1236,6 +1348,7 @@ namespace Coordinator
             if (mirror.enemies.empty() && (allowFallbackProjected || src.totalFriendlyCombatCapital > 0))
             {
                 const bool hasExplicitDirectRoster = src.friendlyDirectVehicleCount > 0 && src.friendlyDirectCapital > 0;
+                const bool hasExplicitTotalCapital = !hasExplicitDirectRoster && src.totalFriendlyCombatCapital > 0;
                 MilliFunds remDirectCap = std::max<MilliFunds>(0, src.friendlyDirectCapital);
                 std::int32_t remDirectVeh = std::max<std::int32_t>(0, src.friendlyDirectVehicleCount);
                 MilliFunds remCapperCap = std::max<MilliFunds>(0, src.totalFriendlyCombatCapital);
@@ -1248,7 +1361,9 @@ namespace Coordinator
                     MilliFunds slotCap = oppBudget;
                     if (hasExplicitDirectRoster)
                         slotCap = placeDirect ? remDirectCap : remCapperCap;
-                    if (hasExplicitDirectRoster && slotCap <= 0)
+                    else if (hasExplicitTotalCapital)
+                        slotCap = remCapperCap;
+                    if ((hasExplicitDirectRoster || hasExplicitTotalCapital) && slotCap <= 0)
                         continue;
                     int bestTi = -1;
                     MilliFunds bestCost = 0;
@@ -1299,7 +1414,7 @@ namespace Coordinator
                             remDirectCap = std::max<MilliFunds>(0, remDirectCap - t.cost);
                             --remDirectVeh;
                         }
-                        else if (hasExplicitDirectRoster)
+                        else if (hasExplicitDirectRoster || hasExplicitTotalCapital)
                         {
                             remCapperCap = std::max<MilliFunds>(0, remCapperCap - t.cost);
                         }
@@ -2445,6 +2560,7 @@ namespace Coordinator
         out.boughtCombatTrSiteMask = &s.boughtCombatTrSiteMask;
         out.capperFerrySeatState = &s.capperFerrySeatState;
         out.ferryBoardings = s.ferryBoardings;
+        out.boughtDeterrents = s.boughtDeterrents;
         out.optimisticNoOtherEnemyCounter = s.optimisticNoOtherEnemyCounter;
         return out;
     }

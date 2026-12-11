@@ -854,6 +854,7 @@ namespace Coordinator
             std::span<const double> coverage;
             std::span<const std::int32_t> threatStopTurns;
             std::span<const CoveredReliefBand> coveredRelief;
+            std::span<const BoughtDeterrentUnit> boughtDeterrents;
             TilePoint siteTile{INVALID_TILE};
             bool isNavalTmpl{false};
             bool isGroundDirect{false};
@@ -2229,11 +2230,74 @@ namespace Coordinator
                 targetsEngaged == 1 && tCounter < ctx.horizon});
         }
 
+        double singleUnitFactoryDeterNet(const CombatSimContext & ctx, const ProductionUnitTemplate & ct,
+                                         double ctDefF, int counterTmplIdx, int friendlyTmplIdx,
+                                         MilliFunds liveCapital, MilliFunds replacementCost,
+                                         std::int32_t minRange)
+        {
+            if (liveCapital <= 0 || friendlyTmplIdx < 0 ||
+                static_cast<std::size_t>(friendlyTmplIdx) >= ctx.input.templates.size())
+            {
+                return 0.0;
+            }
+            const auto & ft = ctx.input.templates[static_cast<std::size_t>(friendlyTmplIdx)];
+            if (!ft.hasWeapons || static_cast<std::size_t>(counterTmplIdx) >= ft.baseDamageVsTemplate.size())
+                return 0.0;
+            if (ct.isStealthCapable)
+            {
+                const bool canHitSt = static_cast<std::size_t>(counterTmplIdx) < ft.canAttackStealthedTemplate.size()
+                    ? (ft.canAttackStealthedTemplate[static_cast<std::size_t>(counterTmplIdx)] != 0)
+                    : ft.canMoveAndFire;
+                if (!canHitSt)
+                    return 0.0;
+            }
+            const double fDmg = ft.baseDamageVsTemplate[static_cast<std::size_t>(counterTmplIdx)];
+            if (fDmg <= 0.0)
+                return 0.0;
+            const MilliFunds fFullCost = replacementCost > 0 ? replacementCost : ft.cost;
+            if (fFullCost <= 0)
+                return 0.0;
+            const double fHp = std::clamp(
+                (UNIFIED_PROD_FULL_HP * static_cast<double>(liveCapital)) / static_cast<double>(fFullCost),
+                0.0, UNIFIED_PROD_FULL_HP);
+            if (fHp <= 0.0)
+                return 0.0;
+            const double fDealtHp = std::min(
+                UNIFIED_PROD_FULL_HP,
+                (fDmg * (fHp / UNIFIED_PROD_FULL_HP) * ctDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+            const double ctAfterHp = std::max(0.0, UNIFIED_PROD_FULL_HP - fDealtHp);
+            const double ctLoss = (static_cast<double>(ct.cost) * fDealtHp) / UNIFIED_PROD_FULL_HP;
+            const std::int32_t fMinR = std::max<std::int32_t>(1, minRange);
+            double fLoss = 0.0;
+            if (ctAfterHp > 0.0 && ct.hasWeapons &&
+                static_cast<std::size_t>(friendlyTmplIdx) < ct.baseDamageVsTemplate.size() &&
+                ProdInternal::canDefenderCounter(fMinR, ct.minRange, ct.maxRange, ct.canCounterOnRangeAttacks))
+            {
+                const bool ctCanHitF = !ft.isStealthCapable ||
+                    (static_cast<std::size_t>(friendlyTmplIdx) < ct.canAttackStealthedTemplate.size()
+                         ? (ct.canAttackStealthedTemplate[static_cast<std::size_t>(friendlyTmplIdx)] != 0)
+                         : ct.canMoveAndFire);
+                if (ctCanHitF)
+                {
+                    const double ctRet = std::max(0.0, ct.baseDamageVsTemplate[static_cast<std::size_t>(friendlyTmplIdx)]);
+                    if (ctRet > 0.0)
+                    {
+                        const double fDefF = Access::modelUnitDefenseFactor(ctx.model, ft, 0, fHp);
+                        const double retHp = std::min(
+                            fHp, (ctRet * (ctAfterHp / UNIFIED_PROD_FULL_HP) * fDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
+                        fLoss = (static_cast<double>(fFullCost) * retHp) / UNIFIED_PROD_FULL_HP;
+                    }
+                }
+            }
+            return std::max(0.0, ctLoss - fLoss);
+        }
+
         double spatialFactoryCounterDeterrence(const CombatSimContext & ctx,
                                                const FastCache::FactoryCounterEntry & fc,
                                                TilePoint engageSq, std::int32_t arriveAtSq)
         {
-            if (ctx.input.friendlyCombatUnits.empty() || fc.counterTmplIdx < 0 ||
+            if ((ctx.input.friendlyCombatUnits.empty() && ctx.boughtDeterrents.empty()) ||
+                fc.counterTmplIdx < 0 ||
                 static_cast<std::size_t>(fc.counterTmplIdx) >= ctx.input.templates.size() ||
                 fc.rawExcess <= 0.0)
             {
@@ -2252,100 +2316,160 @@ namespace Coordinator
             }
             if (refSq == INVALID_TILE)
                 return 0.0;
-            const SpatialDeterKey sKey{fc.counterTmplIdx, refSq.x, refSq.y, arriveAtSq};
-            bool foundCached = false;
+            const double ctDefF = Access::modelUnitDefenseFactor(ctx.model, ct, 0, UNIFIED_PROD_FULL_HP);
             double rawTotalDeter = 0.0;
-            if (const auto it = ctx.fast.spatialDeterCache.find(sKey); it != ctx.fast.spatialDeterCache.end())
+            if (!ctx.input.friendlyCombatUnits.empty())
             {
-                rawTotalDeter = it->second;
-                foundCached = true;
-            }
-            else if (ctx.fast.masterTomorrowReadCache != nullptr)
-            {
-                if (const auto mIt = ctx.fast.masterTomorrowReadCache->spatialDeterCache.find(sKey);
-                    mIt != ctx.fast.masterTomorrowReadCache->spatialDeterCache.end())
+                const SpatialDeterKey sKey{fc.counterTmplIdx, refSq.x, refSq.y, arriveAtSq};
+                bool foundCached = false;
+                if (const auto it = ctx.fast.spatialDeterCache.find(sKey); it != ctx.fast.spatialDeterCache.end())
                 {
-                    rawTotalDeter = mIt->second;
+                    rawTotalDeter = it->second;
                     foundCached = true;
                 }
-            }
-            if (!foundCached)
-            {
-                const double ctDefF = Access::modelUnitDefenseFactor(ctx.model, ct, 0, UNIFIED_PROD_FULL_HP);
-                for (const auto & fu : ctx.input.friendlyCombatUnits)
+                else if (ctx.fast.masterTomorrowReadCache != nullptr)
                 {
-                    if (fu.liveCapital <= 0 || fu.tile == INVALID_TILE || fu.templateIndex < 0 ||
-                        static_cast<std::size_t>(fu.templateIndex) >= ctx.input.templates.size())
+                    if (const auto mIt = ctx.fast.masterTomorrowReadCache->spatialDeterCache.find(sKey);
+                        mIt != ctx.fast.masterTomorrowReadCache->spatialDeterCache.end())
                     {
-                        continue;
+                        rawTotalDeter = mIt->second;
+                        foundCached = true;
                     }
-                    const auto & ft = ctx.input.templates[static_cast<std::size_t>(fu.templateIndex)];
-                    if (!ft.hasWeapons || static_cast<std::size_t>(fc.counterTmplIdx) >= ft.baseDamageVsTemplate.size())
-                        continue;
-                    if (ct.isStealthCapable)
-                    {
-                        const bool canHitSt = static_cast<std::size_t>(fc.counterTmplIdx) < ft.canAttackStealthedTemplate.size()
-                            ? (ft.canAttackStealthedTemplate[static_cast<std::size_t>(fc.counterTmplIdx)] != 0)
-                            : ft.canMoveAndFire;
-                        if (!canHitSt)
-                            continue;
-                    }
-                    const double fDmg = ft.baseDamageVsTemplate[static_cast<std::size_t>(fc.counterTmplIdx)];
-                    if (fDmg <= 0.0)
-                        continue;
-                    const MilliFunds fFullCost = fu.replacementCost > 0 ? fu.replacementCost : ft.cost;
-                    if (fFullCost <= 0)
-                        continue;
-                    const double fHp = std::clamp(
-                        (UNIFIED_PROD_FULL_HP * static_cast<double>(fu.liveCapital)) / static_cast<double>(fFullCost),
-                        0.0, UNIFIED_PROD_FULL_HP);
-                    if (fHp <= 0.0)
-                        continue;
-                    const double fDealtHp = std::min(
-                        UNIFIED_PROD_FULL_HP,
-                        (fDmg * (fHp / UNIFIED_PROD_FULL_HP) * ctDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                    const double ctAfterHp = std::max(0.0, UNIFIED_PROD_FULL_HP - fDealtHp);
-                    const double ctLoss = (static_cast<double>(ct.cost) * fDealtHp) / UNIFIED_PROD_FULL_HP;
-                    const std::int32_t fMinR = std::max<std::int32_t>(1, fu.minRange);
-                    const std::int32_t fMaxR = std::max(fMinR, fu.maxRange);
-                    double fLoss = 0.0;
-                    if (ctAfterHp > 0.0 && ct.hasWeapons &&
-                        static_cast<std::size_t>(fu.templateIndex) < ct.baseDamageVsTemplate.size() &&
-                        ProdInternal::canDefenderCounter(fMinR, ct.minRange, ct.maxRange, ct.canCounterOnRangeAttacks))
-                    {
-                        const bool ctCanHitF = !ft.isStealthCapable ||
-                            (static_cast<std::size_t>(fu.templateIndex) < ct.canAttackStealthedTemplate.size()
-                                 ? (ct.canAttackStealthedTemplate[static_cast<std::size_t>(fu.templateIndex)] != 0)
-                                 : ct.canMoveAndFire);
-                        if (ctCanHitF)
-                        {
-                            const double ctRet = std::max(0.0, ct.baseDamageVsTemplate[static_cast<std::size_t>(fu.templateIndex)]);
-                            if (ctRet > 0.0)
-                            {
-                                const double fDefF = Access::modelUnitDefenseFactor(ctx.model, ft, 0, fHp);
-                                const double retHp = std::min(
-                                    fHp, (ctRet * (ctAfterHp / UNIFIED_PROD_FULL_HP) * fDefF) / UNIFIED_PROD_HP_PERCENT_PER_STEP);
-                                fLoss = (static_cast<double>(fFullCost) * retHp) / UNIFIED_PROD_FULL_HP;
-                            }
-                        }
-                    }
-                    const double deterNet = ctLoss - fLoss;
-                    if (deterNet <= 0.0)
-                        continue;
-                    const std::int32_t moveT = Access::exactMoveTurnsToRing(
-                        ctx.model, fu.gridId, fu.tile, refSq, fMinR, fMaxR, fu.movementPoints);
-                    if (moveT >= UNIFIED_PROD_UNREACHABLE_TURNS)
-                        continue;
-                    const std::int32_t setupT = (!fu.canMoveAndFire && moveT > 0) ? 1 : 0;
-                    if (moveT + setupT > arriveAtSq)
-                        continue;
-                    rawTotalDeter += deterNet;
                 }
-                ctx.fast.spatialDeterCache.emplace(sKey, rawTotalDeter);
+                if (!foundCached)
+                {
+                    for (const auto & fu : ctx.input.friendlyCombatUnits)
+                    {
+                        if (fu.tile == INVALID_TILE)
+                            continue;
+                        const double deterNet = singleUnitFactoryDeterNet(
+                            ctx, ct, ctDefF, fc.counterTmplIdx, fu.templateIndex,
+                            fu.liveCapital, fu.replacementCost, fu.minRange);
+                        if (deterNet <= 0.0)
+                            continue;
+                        const std::int32_t fMinR = std::max<std::int32_t>(1, fu.minRange);
+                        const std::int32_t fMaxR = std::max(fMinR, fu.maxRange);
+                        const std::int32_t moveT = Access::exactMoveTurnsToRing(
+                            ctx.model, fu.gridId, fu.tile, refSq, fMinR, fMaxR, fu.movementPoints);
+                        if (moveT >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                            continue;
+                        const std::int32_t setupT = (!fu.canMoveAndFire && moveT > 0) ? 1 : 0;
+                        if (moveT + setupT > arriveAtSq)
+                            continue;
+                        rawTotalDeter += deterNet;
+                    }
+                    ctx.fast.spatialDeterCache.emplace(sKey, rawTotalDeter);
+                }
+            }
+            for (const auto & bd : ctx.boughtDeterrents)
+            {
+                if (bd.spawnTurn != ctx.spawnTurn ||
+                    bd.siteIdx < 0 || static_cast<std::size_t>(bd.siteIdx) >= ctx.input.sites.size() ||
+                    bd.tmplIdx < 0 || static_cast<std::size_t>(bd.tmplIdx) >= ctx.input.templates.size())
+                {
+                    continue;
+                }
+                const auto & ft = ctx.input.templates[static_cast<std::size_t>(bd.tmplIdx)];
+                const double deterNet = singleUnitFactoryDeterNet(
+                    ctx, ct, ctDefF, fc.counterTmplIdx, bd.tmplIdx,
+                    bd.survivingCapital, ft.cost, ft.minRange);
+                if (deterNet <= 0.0)
+                    continue;
+                const TilePoint bdOrigin = ctx.input.sites[static_cast<std::size_t>(bd.siteIdx)].tile;
+                if (bdOrigin == INVALID_TILE)
+                    continue;
+                const std::int32_t fMinR = std::max<std::int32_t>(1, ft.minRange);
+                const std::int32_t fMaxR = std::max(fMinR, ft.maxRange);
+                const std::vector<std::int32_t> * bdFwd = Access::getSiteForward(ctx.model, ft.gridId, bd.siteIdx);
+                const std::int32_t moveT = Access::exactMoveTurnsToRing(
+                    ctx.model, ft.gridId, bdOrigin, refSq, fMinR, fMaxR, ft.movementPoints, nullptr, bdFwd);
+                if (moveT >= UNIFIED_PROD_UNREACHABLE_TURNS)
+                    continue;
+                const std::int32_t setupT = (!ft.canMoveAndFire && moveT > 0) ? 1 : 0;
+                const std::int32_t bdArrive = bd.spawnTurn + std::max<std::int32_t>(1, moveT) + setupT;
+                if (bdArrive > arriveAtSq)
+                    continue;
+                rawTotalDeter += deterNet;
             }
             if (rawTotalDeter >= fc.rawExcess)
                 return fc.rawExcess;
             return std::min(rawTotalDeter, static_cast<double>(ct.cost));
+        }
+
+        MilliFunds enemySiteCounterOwnerBudget(const ProductionModelInput & input,
+                                               const UnifiedProductionSite & eSite,
+                                               std::int32_t sReachTurns) noexcept
+        {
+            const MilliFunds baseSiteBudget =
+                eSite.ownerAvailableFunds > 0 ? eSite.ownerAvailableFunds : input.nextTurnIncome;
+            const MilliFunds counterOwnerIncome =
+                eSite.ownerIncome > 0 ? eSite.ownerIncome : input.nextTurnIncome;
+            const MilliFunds singleTurnBudget = eSite.ownerLiquidFunds > 0
+                ? std::max({eSite.ownerLiquidFunds, baseSiteBudget, counterOwnerIncome})
+                : std::max(baseSiteBudget, counterOwnerIncome);
+            const MilliFunds netPerTurn = eSite.ownerNetPerTurnIncome > 0 ? eSite.ownerNetPerTurnIncome : 0;
+            return std::max(
+                singleTurnBudget,
+                baseSiteBudget + static_cast<MilliFunds>(std::max<std::int32_t>(0, sReachTurns - 1)) * netPerTurn);
+        }
+
+        bool enemySiteAlreadyProjectedCounter(const ProductionModelInput & input, int eSiteIdx, int counterTmplIdx) noexcept
+        {
+            if (!input.enemyRolloutPreprojected || eSiteIdx < 0 ||
+                static_cast<std::size_t>(eSiteIdx) >= input.sites.size())
+            {
+                return false;
+            }
+            const TilePoint siteTile = input.sites[static_cast<std::size_t>(eSiteIdx)].tile;
+            for (const auto & e : input.enemies)
+            {
+                if (e.isProjected && e.spawnDelayTurns == 0 && e.tile == siteTile && e.templateIndex == counterTmplIdx)
+                    return true;
+            }
+            return false;
+        }
+
+        bool consumeEnemyOwnerFactoryBudget(std::vector<std::pair<std::int32_t, MilliFunds>> & ownerRemFunds,
+                                            std::int32_t ownerId, MilliFunds unitCost) noexcept
+        {
+            if (unitCost <= 0)
+                return true;
+            for (auto & [oid, rem] : ownerRemFunds)
+            {
+                if (oid == ownerId)
+                {
+                    if (rem < unitCost)
+                        return false;
+                    rem -= unitCost;
+                    return true;
+                }
+            }
+            return true;
+        }
+
+        template <typename CandT>
+        std::vector<std::pair<std::int32_t, MilliFunds>> buildEnemyOwnerBudgetPool(
+            const std::vector<CandT> & cands)
+        {
+            std::vector<std::pair<std::int32_t, MilliFunds>> pool;
+            for (const auto & c : cands)
+            {
+                if (c.ownerBudget <= 0)
+                    continue;
+                bool found = false;
+                for (auto & [oid, bud] : pool)
+                {
+                    if (oid == c.ownerId)
+                    {
+                        bud = std::max(bud, c.ownerBudget);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    pool.emplace_back(c.ownerId, c.ownerBudget);
+            }
+            return pool;
         }
 
         using FactorySiteHitCand = FastCache::CombatFactorySiteHitCand;
@@ -2361,23 +2485,41 @@ namespace Coordinator
                     continue;
                 if (effScreenedChain && fc.skippedWhenScreened)
                     continue;
+                if (enemySiteAlreadyProjectedCounter(ctx.input, fc.enemySiteIdx, fc.counterTmplIdx))
+                    continue;
                 const std::int32_t arriveAtSq = factoryCounterArriveAtTile(ctx, fc, curTile);
                 if (arriveAtSq >= ctx.horizon || curTurn < arriveAtSq)
                     continue;
                 if (spatialFactoryCounterDeterrence(ctx, fc, curTile, arriveAtSq) >= fc.rawExcess)
                     continue;
                 bool isDirect = true;
+                MilliFunds unitCost = 0;
                 if (fc.counterTmplIdx >= 0 && static_cast<std::size_t>(fc.counterTmplIdx) < ctx.input.templates.size())
-                    isDirect = ctx.input.templates[static_cast<std::size_t>(fc.counterTmplIdx)].minRange <= 1;
+                {
+                    const auto & ct = ctx.input.templates[static_cast<std::size_t>(fc.counterTmplIdx)];
+                    isDirect = ct.minRange <= 1;
+                    unitCost = ct.cost;
+                }
+                std::int32_t ownerId = -1;
+                MilliFunds ownerBudget = 0;
+                if (fc.enemySiteIdx >= 0 && static_cast<std::size_t>(fc.enemySiteIdx) < ctx.input.sites.size())
+                {
+                    const auto & eSite = ctx.input.sites[static_cast<std::size_t>(fc.enemySiteIdx)];
+                    ownerId = eSite.ownerDawnFinance ? eSite.ownerDawnFinance->ownerId : -1;
+                    ownerBudget = enemySiteCounterOwnerBudget(ctx.input, eSite, fc.sReachTurns);
+                }
                 auto it = std::ranges::find_if(siteBest, [&](const FactorySiteHitCand & c) {
                     return c.enemySiteIdx == fc.enemySiteIdx;
                 });
                 if (it == siteBest.end())
-                    siteBest.push_back({fc.enemySiteIdx, fc.strikeHitHp, isDirect});
+                    siteBest.push_back({fc.enemySiteIdx, fc.strikeHitHp, isDirect, unitCost, ownerBudget, ownerId});
                 else if (fc.strikeHitHp > it->hitHp)
                 {
                     it->hitHp = fc.strikeHitHp;
                     it->isDirect = isDirect;
+                    it->unitCost = unitCost;
+                    it->ownerBudget = ownerBudget;
+                    it->ownerId = ownerId;
                 }
             }
         }
@@ -2468,7 +2610,8 @@ namespace Coordinator
                         ctx.replyUsedMask.set(rc.ei);
                 }
             }
-            if (curHp > 0.0 && (ctx.stKey < ctx.sc.factoryCounters.size() || !boardFactoryCounters.empty()))
+            if (!ctx.optimisticNoOtherEnemyCounter && curHp > 0.0 &&
+                (ctx.stKey < ctx.sc.factoryCounters.size() || !boardFactoryCounters.empty()))
             {
                 auto & siteBest = ctx.fast.scratchFactorySiteHits;
                 siteBest.clear();
@@ -2488,11 +2631,14 @@ namespace Coordinator
                         return a.hitHp > b.hitHp;
                     });
                 }
+                auto ownerRemFunds = buildEnemyOwnerBudgetPool(siteBest);
                 std::int32_t directUsed = 0;
                 for (const auto & fcHit : siteBest)
                 {
                     if (curHp <= 0.0)
                         break;
+                    if (!consumeEnemyOwnerFactoryBudget(ownerRemFunds, fcHit.ownerId, fcHit.unitCost))
+                        continue;
                     if (fcHit.isDirect)
                     {
                         if (directUsed >= UNIFIED_PROD_OPEN_ADJACENT_SLOTS)
@@ -2518,6 +2664,8 @@ namespace Coordinator
                     continue;
                 if (effIndirectScreened && fc.skippedWhenScreened)
                     continue;
+                if (enemySiteAlreadyProjectedCounter(ctx.input, fc.enemySiteIdx, fc.counterTmplIdx))
+                    continue;
                 const std::int32_t arriveAtSq = firstEngageSq != INVALID_TILE
                     ? factoryCounterArriveAtTile(ctx, fc, firstEngageSq)
                     : (1 + fc.sReachTurns);
@@ -2534,17 +2682,33 @@ namespace Coordinator
                     effExcess *= remFrac;
                 }
                 bool isDirect = true;
+                MilliFunds unitCost = 0;
                 if (fc.counterTmplIdx >= 0 && static_cast<std::size_t>(fc.counterTmplIdx) < ctx.input.templates.size())
-                    isDirect = ctx.input.templates[static_cast<std::size_t>(fc.counterTmplIdx)].minRange <= 1;
+                {
+                    const auto & ct = ctx.input.templates[static_cast<std::size_t>(fc.counterTmplIdx)];
+                    isDirect = ct.minRange <= 1;
+                    unitCost = ct.cost;
+                }
+                std::int32_t ownerId = -1;
+                MilliFunds ownerBudget = 0;
+                if (fc.enemySiteIdx >= 0 && static_cast<std::size_t>(fc.enemySiteIdx) < ctx.input.sites.size())
+                {
+                    const auto & eSite = ctx.input.sites[static_cast<std::size_t>(fc.enemySiteIdx)];
+                    ownerId = eSite.ownerDawnFinance ? eSite.ownerDawnFinance->ownerId : -1;
+                    ownerBudget = enemySiteCounterOwnerBudget(ctx.input, eSite, fc.sReachTurns);
+                }
                 auto it = std::ranges::find_if(siteBest, [&](const FactorySiteRiskCand & c) {
                     return c.enemySiteIdx == fc.enemySiteIdx;
                 });
                 if (it == siteBest.end())
-                    siteBest.push_back({fc.enemySiteIdx, effExcess, isDirect});
+                    siteBest.push_back({fc.enemySiteIdx, effExcess, isDirect, unitCost, ownerBudget, ownerId});
                 else if (effExcess > it->excess)
                 {
                     it->excess = effExcess;
                     it->isDirect = isDirect;
+                    it->unitCost = unitCost;
+                    it->ownerBudget = ownerBudget;
+                    it->ownerId = ownerId;
                 }
             }
         }
@@ -2793,20 +2957,34 @@ namespace Coordinator
                         positiveCounterRisks.emplace_back(threat, enemy.minRange <= 1);
                 }
             }
-            auto & factoryRisks = ctx.fast.scratchFactorySiteRisks;
-            factoryRisks.clear();
-            if (ctx.stKey < ctx.sc.factoryCounters.size())
+            if (!ctx.optimisticNoOtherEnemyCounter)
             {
-                collectFactoryCounterRisks(ctx, ctx.sc.factoryCounters[ctx.stKey],
-                                           effIndirectScreened, firstEngageSq, firstFireTurn, factoryRisks);
+                auto & factoryRisks = ctx.fast.scratchFactorySiteRisks;
+                factoryRisks.clear();
+                if (ctx.stKey < ctx.sc.factoryCounters.size())
+                {
+                    collectFactoryCounterRisks(ctx, ctx.sc.factoryCounters[ctx.stKey],
+                                               effIndirectScreened, firstEngageSq, firstFireTurn, factoryRisks);
+                }
+                if (!boardFactoryCounters.empty())
+                {
+                    collectFactoryCounterRisks(ctx, boardFactoryCounters,
+                                               effIndirectScreened, firstEngageSq, firstFireTurn, factoryRisks);
+                }
+                if (factoryRisks.size() > 1)
+                {
+                    std::ranges::sort(factoryRisks, [](const FactorySiteRiskCand & a, const FactorySiteRiskCand & b) {
+                        return a.excess > b.excess;
+                    });
+                }
+                auto ownerRemFunds = buildEnemyOwnerBudgetPool(factoryRisks);
+                for (const auto & fr : factoryRisks)
+                {
+                    if (!consumeEnemyOwnerFactoryBudget(ownerRemFunds, fr.ownerId, fr.unitCost))
+                        continue;
+                    positiveCounterRisks.emplace_back(fr.excess, fr.isDirect);
+                }
             }
-            if (!boardFactoryCounters.empty())
-            {
-                collectFactoryCounterRisks(ctx, boardFactoryCounters,
-                                           effIndirectScreened, firstEngageSq, firstFireTurn, factoryRisks);
-            }
-            for (const auto & fr : factoryRisks)
-                positiveCounterRisks.emplace_back(fr.excess, fr.isDirect);
             double maxCounterRisk = sumConservedCounterRisks(ctx, positiveCounterRisks);
             // Conserved multi-unit focus-fire on locally overrun fronts (zero overhead on balanced/winning fronts).
             if (!ctx.optimisticNoOtherEnemyCounter && siteHasOvermatch && firstTargetEi >= 0 &&
@@ -3381,6 +3559,11 @@ namespace Coordinator
         const std::int32_t effStartTurn = isResidualOrigin ? startActiveTurn : (spawnTurn + 1);
         // Bands already stopped before effStartTurn cannot pay or emit an edit.
         appendCoveredReliefKey(stopBuf, state.coveredRelief, &dyn.activeCovMaskUnion[turnBucket], effStartTurn);
+        if (!state.boughtDeterrents.empty() &&
+            ((stKey < sc.factoryCounters.size() && !sc.factoryCounters[stKey].empty()) || canUseCombatBoard))
+        {
+            appendBoughtDeterrentsKey(stopBuf, state.boughtDeterrents);
+        }
         combatView.coverageBits = covBits;
         combatView.threatStopTurns = stopBuf;
         const bool needClaimedForUnlock = !snap.guardedFerryEnemyList.empty() &&
@@ -3447,7 +3630,8 @@ namespace Coordinator
 
         CombatSimContext simCtx{
             *this, m_input, *m_fast, snap, sc, siteIdx, tmplIdx, stKey, spawnTurn, horizon,
-            unitCost, tmpl, meta, dyn, coverage, threatStopTurns, state.coveredRelief, siteTile, isNavalTmpl,
+            unitCost, tmpl, meta, dyn, coverage, threatStopTurns, state.coveredRelief, state.boughtDeterrents,
+            siteTile, isNavalTmpl,
             isGroundDirect, isIndirect, indirectProtectedByScreen, hasDirectParity, congestedIndirect,
             canUseCombatBoard, domainFrontSlots, totalScreenBodies, simulAttackers, reqScreenBodies,
             minScreenUnitCost, domainIndirectCount, indirectTargetCap, combatView.effDirectVehicles,
