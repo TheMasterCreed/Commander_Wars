@@ -1309,6 +1309,7 @@ namespace Coordinator
             UnitKey enemy;
             std::uint8_t enemyExtraFlags{0};
             std::vector<UnitKey> damagingOurs;
+            std::vector<UnitKey> offensiveOurs;
             std::vector<UnitKey> coverOpps;
             std::vector<std::uint64_t> occBox;
             std::size_t hash{0};
@@ -1316,7 +1317,7 @@ namespace Coordinator
             bool operator==(const E0FleeKey & o) const noexcept
             {
                 return hash == o.hash && horizon == o.horizon && enemyExtraFlags == o.enemyExtraFlags &&
-                    enemy == o.enemy && damagingOurs == o.damagingOurs &&
+                    enemy == o.enemy && damagingOurs == o.damagingOurs && offensiveOurs == o.offensiveOurs &&
                     coverOpps == o.coverOpps && occBox == o.occBox;
             }
         };
@@ -8978,6 +8979,191 @@ namespace Coordinator
             return std::max<MilliFunds>(0, baseNet - coverPen);
         }
 
+        static MilliFunds e0FleeOffensiveF1GainAt(
+            const UnifiedTeamEvaluator & self,
+            int horizon,
+            const FwdUnitEntry & le,
+            const std::vector<const FwdUnitEntry *> & damagingOurs,
+            const std::vector<const FwdUnitEntry *> & offensiveOurs,
+            TilePoint q,
+            std::uint32_t occOurGen,
+            const std::vector<std::uint32_t> & occOurGenGrid,
+            std::uint32_t occOppGen,
+            const std::vector<std::uint32_t> & occOppGenGrid)
+        {
+            if (horizon <= 1 || !le.hasWeapons || le.readyTurn > 1 || le.hp <= 0.0 || offensiveOurs.empty())
+                return 0;
+            const int leEffGrid = self.effectiveGridId(le.grid);
+            const int leMinStep = leEffGrid >= 0 ? self.gridMinStepCost(leEffGrid) : 0;
+            const bool isMelee = le.canMoveAndFire && le.minR == 1 && le.maxR == 1;
+            const int w = self.m_local.width;
+            const int h = self.m_local.height;
+            const MilliFunds leLiveCap = unitLiveTotalCap(le, le.hp);
+
+            const auto coverPenaltyAtSquare = [&](TilePoint sq, int targetKi, double targetAfterHp, double leAfterHp,
+                                                  MilliFunds capPen) -> MilliFunds {
+                if (leAfterHp <= 0.0 || capPen <= 0)
+                    return 0;
+                const TerrainDefenseRule sqDef = fastDefenseAt(self, le.ki, sq);
+                const MilliFunds leRemCap = unitLiveTotalCap(le, leAfterHp);
+                MilliFunds bestSingle = 0;
+                MilliFunds sumPen = 0;
+                for (const FwdUnitEntry * cp : damagingOurs)
+                {
+                    const auto & c = *cp;
+                    if (c.readyTurn > 1 || c.hp <= 0.0)
+                        continue;
+                    const double cHp = (c.ki == targetKi) ? targetAfterHp : c.hp;
+                    if (cHp <= 0.0)
+                        continue;
+                    const int md = manhattanDistance(c.pos, sq);
+                    int fireDist = 1;
+                    if (!c.canMoveAndFire)
+                    {
+                        if (c.mustVacateProp || md < c.minR || md > c.maxR)
+                            continue;
+                        fireDist = md;
+                    }
+                    else
+                    {
+                        const int cEffGrid = self.effectiveGridId(c.grid);
+                        const int cMinStep = cEffGrid >= 0 ? self.gridMinStepCost(cEffGrid) : 0;
+                        if (cMinStep >= 1 && md > c.move / cMinStep + c.maxR)
+                            continue;
+                        const int cmc = self.attackRingPathCost(c.ki, c.pos, sq, c.minR, c.maxR);
+                        if (cmc > c.move)
+                            continue;
+                        fireDist = c.minR == 1 ? 1 : std::clamp(md, c.minR, c.maxR);
+                    }
+                    const double cBase = self.maxWeaponBaseDamage(c.ki, le.ki, fireDist);
+                    if (cBase <= 0.0)
+                        continue;
+                    const double rawC = terrainReducedDamage(sqDef, cBase, cHp, ceilHpSteps(leAfterHp));
+                    const double hitC = engineShotDamage(rawC);
+                    if (hitC <= 0.0)
+                        continue;
+                    const double lePost = engineHpAfterReply(leAfterHp, hitC);
+                    const MilliFunds leLoss = combatCapitalLoss(le.cost, leAfterHp, lePost) +
+                        (lePost <= 0.0 ? le.loadedCargoCost : 0);
+                    MilliFunds cLoss = 0;
+                    if (lePost > 0.0 && fireDist == 1 && le.minR <= 1 && self.unitCanCounterAtDistance(le.ki, 1))
+                    {
+                        const double retBase = self.maxWeaponBaseDamage(le.ki, c.ki, 1);
+                        if (retBase > 0.0)
+                        {
+                            const TerrainDefenseRule cDef = fastDefenseAt(self, c.ki, c.pos);
+                            const double rawRet = sameActionCounterDamage(cDef, retBase, leAfterHp, rawC, ceilHpSteps(cHp));
+                            const double cPost = engineHpAfterReply(cHp, engineShotDamage(rawRet));
+                            cLoss = combatCapitalLoss(c.cost, cHp, cPost) + (cPost <= 0.0 ? c.loadedCargoCost : 0);
+                        }
+                    }
+                    const MilliFunds netRet = std::max<MilliFunds>(0, leLoss - cLoss);
+                    if (netRet <= 0)
+                        continue;
+                    bestSingle = std::max(bestSingle, netRet);
+                    checkedAdd(sumPen, netRet);
+                    if (sumPen >= capPen || sumPen >= leRemCap)
+                        return std::min(leRemCap, sumPen);
+                }
+                return std::min(leRemCap, std::max(bestSingle, sumPen));
+            };
+
+            MilliFunds bestGain = 0;
+            for (const FwdUnitEntry * up : offensiveOurs)
+            {
+                const auto & u = *up;
+                if (u.hp <= 0.0 || u.cost <= 0)
+                    continue;
+                const int md = manhattanDistance(q, u.pos);
+                int fireDist = 1;
+                if (!le.canMoveAndFire)
+                {
+                    if (le.mustVacateProp || md < le.minR || md > le.maxR)
+                        continue;
+                    fireDist = md;
+                }
+                else
+                {
+                    if (leMinStep >= 1 && md > le.move / leMinStep + le.maxR)
+                        continue;
+                    const int mc = self.attackRingPathCost(le.ki, q, u.pos, le.minR, le.maxR);
+                    if (mc > le.move)
+                        continue;
+                    fireDist = le.minR == 1 ? 1 : std::clamp(md, le.minR, le.maxR);
+                }
+                const double baseDmg = self.maxWeaponBaseDamage(le.ki, u.ki, fireDist);
+                if (baseDmg <= 0.0)
+                    continue;
+                const TerrainDefenseRule uDef = fastDefenseAt(self, u.ki, u.pos);
+                const double rawDmg = terrainReducedDamage(uDef, baseDmg, le.hp, ceilHpSteps(u.hp));
+                const double hit = engineShotDamage(rawDmg);
+                if (hit <= 0.0)
+                    continue;
+                const double uAfter = engineHpAfterReply(u.hp, hit);
+                const MilliFunds uLoss = combatCapitalLoss(u.cost, u.hp, uAfter) + (uAfter <= 0.0 ? u.loadedCargoCost : 0);
+                const bool uCtrs = uAfter > 0.0 && u.hasWeapons &&
+                    (fireDist == 1
+                        ? (u.minR <= 1 && self.unitCanCounterAtDistance(u.ki, 1))
+                        : (self.unitCanCounterOnRangeAttacks(u.ki) && self.unitCanCounterAtDistance(u.ki, fireDist)));
+                const double ctrBase = uCtrs ? self.maxWeaponBaseDamage(u.ki, le.ki, fireDist) : 0.0;
+                const auto evalAtSquare = [&](TilePoint sq, bool knownSafeAtQ) -> MilliFunds {
+                    double leAfter = le.hp;
+                    MilliFunds leLoss = 0;
+                    if (ctrBase > 0.0)
+                    {
+                        const TerrainDefenseRule sqDef = fastDefenseAt(self, le.ki, sq);
+                        const double rawCtr = sameActionCounterDamage(sqDef, ctrBase, u.hp, rawDmg, ceilHpSteps(le.hp));
+                        leAfter = engineHpAfterReply(le.hp, engineShotDamage(rawCtr));
+                        leLoss = combatCapitalLoss(le.cost, le.hp, leAfter) + (leAfter <= 0.0 ? le.loadedCargoCost : 0);
+                    }
+                    const MilliFunds baseNet = uLoss - leLoss;
+                    if (baseNet <= 0)
+                        return 0;
+                    const MilliFunds pen = knownSafeAtQ ? 0
+                        : coverPenaltyAtSquare(sq, u.ki, uAfter, leAfter, baseNet);
+                    return std::max<MilliFunds>(0, baseNet - pen);
+                };
+
+                MilliFunds bestNet = 0;
+                if (isMelee)
+                {
+                    for (const EntryDirection dir : ENTRY_DIRECTIONS)
+                    {
+                        const StepVector sv = entryStep(dir);
+                        const TilePoint sq{u.pos.x + sv.dx, u.pos.y + sv.dy};
+                        if (sq.x < 0 || sq.x >= w || sq.y < 0 || sq.y >= h)
+                            continue;
+                        if (sq != q)
+                        {
+                            const std::size_t cell = static_cast<std::size_t>(sq.y) * static_cast<std::size_t>(w) +
+                                static_cast<std::size_t>(sq.x);
+                            if ((occOurGen != 0 && cell < occOurGenGrid.size() && occOurGenGrid[cell] == occOurGen) ||
+                                (occOppGen != 0 && cell < occOppGenGrid.size() && occOppGenGrid[cell] == occOppGen))
+                            {
+                                continue;
+                            }
+                            if (self.gridTileDistance(le.grid, q, sq, false) > le.move)
+                                continue;
+                        }
+                        bestNet = std::max(bestNet, evalAtSquare(sq, sq == q));
+                        if (bestNet >= uLoss)
+                            break;
+                    }
+                }
+                else
+                {
+                    const bool inRangeAtQ = md >= le.minR && md <= le.maxR;
+                    bestNet = evalAtSquare(q, inRangeAtQ);
+                }
+                if (bestNet > 0)
+                {
+                    const MilliFunds discounted = (bestNet * static_cast<MilliFunds>(horizon - 1)) / horizon;
+                    bestGain = std::max(bestGain, std::min(leLiveCap > 0 ? discounted : bestNet, discounted));
+                }
+            }
+            return bestGain;
+        }
+
         static E0EscapeKey e0FleeScoreTile(
             const UnifiedTeamEvaluator & self,
             int horizon,
@@ -8985,7 +9171,10 @@ namespace Coordinator
             std::vector<FwdUnitEntry> & opps,
             std::size_t di,
             const std::vector<const FwdUnitEntry *> & damagingOurs,
+            const std::vector<const FwdUnitEntry *> & offensiveOurs,
             TilePoint q,
+            std::uint32_t occOurGen,
+            const std::vector<std::uint32_t> & occOurGenGrid,
             std::uint32_t occOppGen,
             std::vector<std::uint32_t> & occOppGenGrid,
             const CoverBlockerOcc & shooterOcc,
@@ -9122,16 +9311,32 @@ namespace Coordinator
                 minTurn = std::min(minTurn, ft);
                 const int safeFlag = sumF1Net == 0 ? 1 : 0;
                 const int effTurn = safeFlag != 0 ? minTurn : 1;
-                if (std::tuple{safeFlag, effTurn, -sumF1Net} <
-                    std::tuple{std::get<0>(floorKey), std::get<1>(floorKey), std::get<2>(floorKey)})
+                if (safeFlag == 0)
+                {
+                    if (std::tuple{safeFlag, effTurn, -sumF1Net} <
+                        std::tuple{std::get<0>(floorKey), std::get<1>(floorKey), std::get<2>(floorKey)})
+                    {
+                        pruned = true;
+                        return {safeFlag, effTurn, -sumF1Net, minCost, 0};
+                    }
+                }
+                else if (std::tuple{safeFlag, effTurn} < std::tuple{std::get<0>(floorKey), std::get<1>(floorKey)})
                 {
                     pruned = true;
-                    return {safeFlag, effTurn, -sumF1Net, minCost, 0};
+                    return {safeFlag, effTurn, 0, minCost, 0};
                 }
             }
             const int safeFlag = sumF1Net == 0 ? 1 : 0;
             const int effTurn = safeFlag != 0 ? minTurn : 1;
-            return {safeFlag, effTurn, -sumF1Net, minCost, qDef.stars};
+            MilliFunds oppF1Gain = 0;
+            if (safeFlag != 0 && !offensiveOurs.empty() &&
+                std::tuple{safeFlag, effTurn} >= std::tuple{std::get<0>(floorKey), std::get<1>(floorKey)})
+            {
+                oppF1Gain = e0FleeOffensiveF1GainAt(
+                    self, horizon, le, damagingOurs, offensiveOurs, q,
+                    occOurGen, occOurGenGrid, occOppGen, occOppGenGrid);
+            }
+            return {safeFlag, effTurn, oppF1Gain - sumF1Net, minCost, qDef.stars};
         }
 
         static bool tryAssignMeleeTrapSlot(
@@ -9345,12 +9550,18 @@ namespace Coordinator
                     fh = FwdMemo::hashUnitKey(fh, fleeKey.enemy);
                     int maxDamagingOurMove = 0;
                     int maxDamagingOurRange = 1;
+                    const int leOffReach = (le.hasWeapons && le.readyTurn <= 1)
+                        ? ((le.canMoveAndFire ? (2 * le.move) : le.move) + le.maxR)
+                        : -1;
                     for (const auto & u : ours)
                     {
-                        if (!u.hasWeapons)
-                            continue;
-                        if (self.maxWeaponBaseDamage(u.ki, le.ki, u.minR) > 0.0 ||
-                            manhattanDistance(u.pos, le.pos) <= u.move + u.maxR)
+                        const bool damagesLe = u.hasWeapons &&
+                            (self.maxWeaponBaseDamage(u.ki, le.ki, u.minR) > 0.0 ||
+                             manhattanDistance(u.pos, le.pos) <= u.move + u.maxR);
+                        const bool targetOfLe = leOffReach >= 0 && u.hp > 0.0 && u.cost > 0 &&
+                            manhattanDistance(u.pos, le.pos) <= leOffReach &&
+                            self.maxWeaponBaseDamage(le.ki, u.ki, le.minR) > 0.0;
+                        if (damagesLe)
                         {
                             if (u.grid >= 0 && static_cast<std::size_t>(u.grid) < self.m_local.grids.size() &&
                                 self.m_local.grids[static_cast<std::size_t>(u.grid)].hasZeroCost())
@@ -9362,6 +9573,11 @@ namespace Coordinator
                             maxDamagingOurRange = std::max(maxDamagingOurRange, u.maxR);
                             fleeKey.damagingOurs.push_back(FwdMemo::makeUnitKey(u));
                             fh = FwdMemo::hashUnitKey(fh, fleeKey.damagingOurs.back());
+                        }
+                        if (targetOfLe)
+                        {
+                            fleeKey.offensiveOurs.push_back(FwdMemo::makeUnitKey(u));
+                            fh = FwdMemo::hashUnitKey(fh, fleeKey.offensiveOurs.back());
                         }
                     }
                     // Hash cover-capable teammates in canonical ki order so cold==warm holds with cover-gated flee.
@@ -9385,8 +9601,12 @@ namespace Coordinator
                     }
                     if (canMemoFlee)
                     {
-                        const int ourBoxR = le.move + maxDamagingOurRange + maxCoverOppReach + 1;
-                        const int oppBoxR = std::max(le.move, maxDamagingOurMove) + maxDamagingOurRange + 1;
+                        const int ourBoxR = std::max(
+                            le.move + maxDamagingOurRange + maxCoverOppReach + 1,
+                            leOffReach >= 0 ? (leOffReach + 1) : 0);
+                        const int oppBoxR = std::max(
+                            std::max(le.move, maxDamagingOurMove) + maxDamagingOurRange + 1,
+                            leOffReach >= 0 ? (leOffReach + 1) : 0);
                         const auto packOcc = [](TilePoint p, std::uint64_t sideBit) noexcept {
                             constexpr unsigned COORD_SHIFT = 16U;
                             constexpr std::uint64_t COORD_MASK = 0xFFFFULL;
@@ -9491,15 +9711,31 @@ namespace Coordinator
                             if (&u != threateningU && u.hasWeapons && self.maxWeaponBaseDamage(u.ki, le.ki, u.minR) > 0.0)
                                 damagingOurs.push_back(&u);
                         }
+                        std::vector<const FwdUnitEntry *> offensiveOurs;
+                        if (horizon > 1 && le.hasWeapons && le.readyTurn <= 1 && le.hp > 0.0)
+                        {
+                            const int offReach = (le.canMoveAndFire ? (2 * le.move) : le.move) + le.maxR;
+                            for (const auto & u : ours)
+                            {
+                                if (u.hp > 0.0 && u.cost > 0 &&
+                                    manhattanDistance(u.pos, le.pos) <= offReach &&
+                                    self.maxWeaponBaseDamage(le.ki, u.ki, le.minR) > 0.0)
+                                {
+                                    offensiveOurs.push_back(&u);
+                                }
+                            }
+                        }
                         bool dummyPruned = false;
                         const E0EscapeKey minKey{0, 0, std::numeric_limits<MilliFunds>::min(), std::numeric_limits<int>::min(), 0};
                         E0EscapeKey bestSc = e0FleeScoreTile(
-                            self, horizon, ours, opps, di, damagingOurs, le.pos, occOppGen, occOppGenGrid, shooterOcc, coverScratch, minKey, dummyPruned);
+                            self, horizon, ours, opps, di, damagingOurs, offensiveOurs, le.pos,
+                            occOurGen, occOurGenGrid, occOppGen, occOppGenGrid, shooterOcc, coverScratch, minKey, dummyPruned);
                         for (const TilePoint q : escapeTiles)
                         {
                             bool pruned = false;
                             const E0EscapeKey sc = e0FleeScoreTile(
-                                self, horizon, ours, opps, di, damagingOurs, q, occOppGen, occOppGenGrid, shooterOcc, coverScratch, bestSc, pruned);
+                                self, horizon, ours, opps, di, damagingOurs, offensiveOurs, q,
+                                occOurGen, occOurGenGrid, occOppGen, occOppGenGrid, shooterOcc, coverScratch, bestSc, pruned);
                             if (!pruned && sc > bestSc)
                             {
                                 bestSc = sc;
