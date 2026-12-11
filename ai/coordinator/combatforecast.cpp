@@ -459,7 +459,8 @@ namespace Coordinator
                     fixed = terrain.containFrom;
                 const bool canHandoff = !terrain.orderedOpening && !contain && !terrain.openingRecruitTarget;
                 pair.firing = position.firingTile(*pair.facts, fixed,
-                    FiringTileScorer{*this, pair, entry, id, s, t, focus}, canHandoff ? &spent : nullptr, &pair.vacates);
+                    FiringTileScorer{*this, pair, entry, id, s, t, focus}, canHandoff ? &spent : nullptr, &pair.vacates,
+                    exclusions.forbiddenFiringTiles);
                 if (pair.firing == INVALID_TILE)
                 {
                     return false;

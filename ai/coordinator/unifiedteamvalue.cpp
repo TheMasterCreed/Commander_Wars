@@ -4988,6 +4988,9 @@ namespace Coordinator
                 allE0Shooters.erase(std::unique(allE0Shooters.begin(), allE0Shooters.end()), allE0Shooters.end());
 
                 std::vector<int> execPunished(f1Res.deterredShooters.begin(), f1Res.deterredShooters.end());
+                std::vector<int> punishedE0Shooters(f1Res.deterredShooters.begin(), f1Res.deterredShooters.end());
+                punishedE0Shooters.insert(punishedE0Shooters.end(), f1Res.deterredCapShooters.begin(),
+                                          f1Res.deterredCapShooters.end());
                 for (const int e : allE0Shooters)
                 {
                     MilliFunds punish = 0;
@@ -4997,6 +5000,8 @@ namespace Coordinator
                         checkedAdd(punish, it->second);
                     if (m_fast && static_cast<std::size_t>(e) < m_fast->overmatch.enemyOvermatchLoss.size())
                         checkedAdd(punish, m_fast->overmatch.enemyOvermatchLoss[static_cast<std::size_t>(e)]);
+                    if (punish > 0)
+                        punishedE0Shooters.push_back(e);
                     const auto gIt = e0GainByShooter.find(e);
                     const MilliFunds eGain = (gIt != e0GainByShooter.end()) ? gIt->second : 0;
                     if (punish > eGain)
@@ -5153,6 +5158,93 @@ namespace Coordinator
                         if (!replanWave(shot, ReplyWaveExclusions{.withdrawn = {}, .reassignedShooter = shot.shooterIndex,
                                                                  .reopenedTarget = shot.targetKnowledge}))
                             return worstScore;
+                    }
+                    // Law AX: let punished or deterred direct E0 attackers try every other legal firing square; withdrawal still wins if better.
+                    punishedE0Shooters.insert(punishedE0Shooters.end(), bestDeter.begin(), bestDeter.end());
+                    std::ranges::sort(punishedE0Shooters);
+                    punishedE0Shooters.erase(std::unique(punishedE0Shooters.begin(), punishedE0Shooters.end()),
+                                             punishedE0Shooters.end());
+                    if (!punishedE0Shooters.empty())
+                    {
+                        std::vector<ForbiddenFiringTile> acceptedForbidden;
+                        std::vector<int> acceptedWithdrawn = bestDeter;
+                        std::vector<int> checkedShooters;
+                        for (const auto & shot : eval.shots)
+                        {
+                            if (!polScore.valid || losesToFloorBeforeDeter(polScore))
+                                break;
+                            if (shot.shooterIndex < 0 || shot.firingTile == INVALID_TILE ||
+                                shot.target >= resolved.entries.size())
+                                continue;
+                            if (!std::ranges::binary_search(punishedE0Shooters, shot.shooterIndex) ||
+                                std::ranges::find(checkedShooters, shot.shooterIndex) != checkedShooters.end())
+                                continue;
+                            const auto & entry = resolved.entries[shot.target];
+                            const bool hasAltDirectTile = std::ranges::any_of(entry.shooterSlots, [&](const auto slot) {
+                                const auto & facts = entry.pFacts->tile->shooters[slot];
+                                return facts.shooterIndex == shot.shooterIndex && facts.direct &&
+                                    facts.firingTiles.size() > 1;
+                            });
+                            if (!hasAltDirectTile)
+                                continue;
+                            checkedShooters.push_back(shot.shooterIndex);
+                            std::vector<int> trialWithdrawn;
+                            trialWithdrawn.reserve(acceptedWithdrawn.size());
+                            for (const int w : acceptedWithdrawn)
+                            {
+                                if (w != shot.shooterIndex)
+                                    trialWithdrawn.push_back(w);
+                            }
+                            std::vector<ForbiddenFiringTile> trialForbidden = acceptedForbidden;
+                            trialForbidden.push_back(ForbiddenFiringTile{shot.shooterIndex, shot.firingTile});
+                            bool shotImproved = false;
+                            std::vector<ForbiddenFiringTile> bestShotForbidden;
+                            for (;;)
+                            {
+                                if (!polScore.valid || losesToFloorBeforeDeter(polScore))
+                                    break;
+                                if (m_work < m_replayTariff)
+                                    return worstScore;
+                                ReplyPassEvaluation alternative;
+                                {
+                                    ScopedReplyModeGuard guard(m_local, pol, tgt, &m_work);
+                                    alternative = finishReplyPassPlan(
+                                        sharedPrep, m_problem, m_actingBoard, false, std::nullopt,
+                                        ReplyWaveExclusions{.withdrawn = trialWithdrawn,
+                                                            .forbiddenFiringTiles = trialForbidden});
+                                }
+                                if (m_workerNeedsMainThread || m_work < m_replayTariff)
+                                    return worstScore;
+                                if (!alternative.valued())
+                                    break;
+                                const auto altIt = std::ranges::find_if(alternative.shots, [&](const ReplyPassShot & s) {
+                                    return s.shooterIndex == shot.shooterIndex;
+                                });
+                                if (altIt == alternative.shots.end() || altIt->firingTile == INVALID_TILE)
+                                    break;
+                                const ForbiddenFiringTile nextForbid{shot.shooterIndex, altIt->firingTile};
+                                if (std::ranges::find(trialForbidden, nextForbid) != trialForbidden.end())
+                                    break;
+                                ranDeterredEval = true;
+                                bool branchImproved = false;
+                                if (!EvalCoreHelper::scoreReplyBranch(
+                                        *this, alternative, trialWithdrawn, true, abandonedCapPts, pruneFloor, workBefore,
+                                        economicPolicy, polScore, bestEconConcededMask, bestEconTrWinEntries,
+                                        &branchImproved, branchCapPtr, polBestCapPtr))
+                                    return worstScore;
+                                if (branchImproved)
+                                {
+                                    shotImproved = true;
+                                    bestShotForbidden = trialForbidden;
+                                }
+                                trialForbidden.push_back(nextForbid);
+                            }
+                            if (shotImproved)
+                            {
+                                acceptedForbidden = std::move(bestShotForbidden);
+                                acceptedWithdrawn = std::move(trialWithdrawn);
+                            }
+                        }
                     }
                 }
             }

@@ -35,11 +35,19 @@ namespace Coordinator
         WaitOnProperty
     };
 
+    struct ForbiddenFiringTile
+    {
+        int shooter{NO_UNIT};
+        TilePoint tile{INVALID_TILE};
+        bool operator==(const ForbiddenFiringTile &) const = default;
+    };
+
     struct ReplyWaveExclusions
     {
         std::span<const int> withdrawn;
         int reassignedShooter{NO_UNIT};
         int reopenedTarget{NO_UNIT};
+        std::span<const ForbiddenFiringTile> forbiddenFiringTiles;
     };
 
     struct CombatPawn
@@ -342,7 +350,8 @@ namespace Coordinator
         template<class Rank>
         TilePoint firingTile(const ReplyShooterFacts &shooter, TilePoint fixed, Rank &&rank,
                             const std::vector<bool> *unavailable = nullptr,
-                            std::vector<CombatBlockOrder> *vacates = nullptr)
+                            std::vector<CombatBlockOrder> *vacates = nullptr,
+                            std::span<const ForbiddenFiringTile> forbidden = {})
         {
             const auto &pawn = m_units.at(shooter.shooterIndex);
             if (!pawn.present)
@@ -354,6 +363,11 @@ namespace Coordinator
             for (auto tile : shooter.firingTiles)
             {
                 if (fixed != INVALID_TILE && fixed != tile)
+                    continue;
+                if (!forbidden.empty() &&
+                    std::ranges::any_of(forbidden, [&](const ForbiddenFiringTile & f) {
+                        return f.shooter == shooter.shooterIndex && f.tile == tile;
+                    }))
                     continue;
                 int cost = movementCost(shooter.shooterIndex, tile);
                 const std::vector<CombatBlockOrder> *chain = nullptr;
