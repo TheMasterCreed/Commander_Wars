@@ -1876,6 +1876,9 @@ namespace Coordinator
             out.screenAndTr.boughtCapperTransportSlots = 0;
             // Do not inflate boughtTotalCapperTransportSlots: evaluateTransportGain subtracts it from compatible cappers.
             out.screenAndTr.absorbedE0StrikerMask = allAbsorbedE0;
+            out.directCombat.optimisticNoOtherEnemyCounter = true;
+            out.indirectCombat.optimisticNoOtherEnemyCounter = true;
+            out.screenAndTr.optimisticNoOtherEnemyCounter = true;
             out.capperUnlocked = out.screenAndTr;
             out.capperUnlocked.coverage.assign(input.enemies.size(), 1.0);
             if ((maxSlots > 0 || base.boughtCapperTransportSlots > 0) && fast != nullptr && fast->snap().transportTablesReady &&

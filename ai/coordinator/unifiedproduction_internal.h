@@ -422,6 +422,7 @@ namespace Coordinator
             std::int32_t startActiveTurn{-1};
             bool indirectScreened{false};
             bool hasDirectParity{false};
+            bool optimisticNoOtherEnemyCounter{false};
             DynamicBitMask combatBoardMask;
             std::int32_t effSacrificialBodies{0};
             std::int32_t effScreenWallBodies{0};
@@ -443,6 +444,7 @@ namespace Coordinator
             std::int32_t startActiveTurn{-1};
             bool indirectScreened{false};
             bool hasDirectParity{false};
+            bool optimisticNoOtherEnemyCounter{false};
             DynamicBitMaskView combatBoardMask;
             std::int32_t effSacrificialBodies{0};
             std::int32_t effScreenWallBodies{0};
@@ -488,6 +490,7 @@ namespace Coordinator
                 prodHashCombine(h, static_cast<std::size_t>(k.startActiveTurn));
                 prodHashCombine(h, static_cast<std::size_t>(k.indirectScreened));
                 prodHashCombine(h, static_cast<std::size_t>(k.hasDirectParity));
+                prodHashCombine(h, static_cast<std::size_t>(k.optimisticNoOtherEnemyCounter));
                 prodHashCombine(h, bitMaskHash(k.combatBoardMask));
                 prodHashCombine(h, static_cast<std::size_t>(k.effSacrificialBodies));
                 prodHashCombine(h, static_cast<std::size_t>(k.effScreenWallBodies));
@@ -536,6 +539,7 @@ namespace Coordinator
                     a.originTile == b.originTile && a.startActiveTurn == b.startActiveTurn &&
                     a.indirectScreened == b.indirectScreened &&
                     a.hasDirectParity == b.hasDirectParity &&
+                    a.optimisticNoOtherEnemyCounter == b.optimisticNoOtherEnemyCounter &&
                     bitMaskEqual(a.combatBoardMask, b.combatBoardMask) &&
                     a.effSacrificialBodies == b.effSacrificialBodies &&
                     a.effScreenWallBodies == b.effScreenWallBodies &&
@@ -2727,9 +2731,10 @@ namespace Coordinator
             return m.siteMinCaptureArrival(siteIdx);
         }
         static bool isSiteOverrunAt(const UnifiedProductionModel & m, int siteIdx, std::int32_t turn,
-                                    std::span<const double> coverage, MilliFunds frontBoughtCap)
+                                    std::span<const double> coverage, MilliFunds frontBoughtCap,
+                                    bool optimisticCover = false)
         {
-            return m.isSiteOverrunAt(siteIdx, turn, coverage, frontBoughtCap);
+            return m.isSiteOverrunAt(siteIdx, turn, coverage, frontBoughtCap, optimisticCover);
         }
         struct SiteCaptureSurplusContext
         {

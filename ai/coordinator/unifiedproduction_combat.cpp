@@ -873,6 +873,7 @@ namespace Coordinator
             MilliFunds friendlyDirectCapital{0};
             NavalState effNaval{};
             bool hasSplitAmmo{false};
+            bool optimisticNoOtherEnemyCounter{false};
             std::int32_t & remAmmo;
             std::int32_t & remAmmo1;
             std::int32_t & remAmmo2;
@@ -1098,7 +1099,7 @@ namespace Coordinator
         void applyCoveringHardCounterAt(CombatSimContext & ctx, double & hp, TilePoint sq, int skipEi,
                                         bool screened, bool useBaseCov, std::int32_t atTurn)
         {
-            if (hp <= 0.0 || sq == INVALID_TILE)
+            if (hp <= 0.0 || sq == INVALID_TILE || ctx.optimisticNoOtherEnemyCounter)
                 return;
             const HardCounterSqKey hcKey{ctx.tmplIdx, sq.x, sq.y, screened};
             const std::vector<FastCache::HardCounterAtSqEntry> * hcListPtr = nullptr;
@@ -1771,12 +1772,15 @@ namespace Coordinator
                                     const std::vector<FastCache::AmbushEnemyEntry> & list,
                                     bool checkScreenWall, bool setupScreened, std::int32_t simScreenBodies,
                                     TilePoint bestSq, std::int32_t ambushWindow, std::int32_t fireTurn,
+                                    int targetEi,
                                     std::vector<AmbushStrikerCand> & outCands)
         {
             for (const auto & entry : list)
             {
                 const std::size_t ej = static_cast<std::size_t>(entry.ej);
                 if (ej >= ctx.input.enemies.size())
+                    continue;
+                if (ctx.optimisticNoOtherEnemyCounter && static_cast<int>(ej) != targetEi)
                     continue;
                 const auto & enemy = ctx.input.enemies[ej];
                 if (enemy.isProjected && enemy.spawnDelayTurns >= fireTurn)
@@ -1802,7 +1806,7 @@ namespace Coordinator
 
         void applySetupAmbushDamage(const CombatSimContext & ctx, bool screenedWall, bool firstTarget,
                                     const FastCache::TargetableEnemyEntry * tePtr, TilePoint bestSq,
-                                    std::int32_t fireTurn, std::int32_t simTurn,
+                                    std::int32_t fireTurn, std::int32_t simTurn, int targetEi,
                                     double & simHp, std::int32_t & simScreenBodies, double & targetGain)
         {
             bool setupScreened = screenedWall;
@@ -1834,6 +1838,8 @@ namespace Coordinator
                     const std::size_t ej = static_cast<std::size_t>(entry.ej);
                     if (ej >= ctx.input.enemies.size())
                         continue;
+                    if (ctx.optimisticNoOtherEnemyCounter && static_cast<int>(ej) != targetEi)
+                        continue;
                     const auto & enemy = ctx.input.enemies[ej];
                     if (enemy.isProjected && enemy.spawnDelayTurns >= fireTurn)
                         continue;
@@ -1860,12 +1866,12 @@ namespace Coordinator
                 if (tmplU < ctx.sc.tmplAmbushAlways.size())
                 {
                     collectAmbushListCands(ctx, ctx.sc.tmplAmbushAlways[tmplU], false, setupScreened,
-                                           simScreenBodies, bestSq, ambushWindow, fireTurn, cands);
+                                           simScreenBodies, bestSq, ambushWindow, fireTurn, targetEi, cands);
                 }
                 if (tmplU < ctx.sc.tmplAmbushUnscreened.size())
                 {
                     collectAmbushListCands(ctx, ctx.sc.tmplAmbushUnscreened[tmplU], true, setupScreened,
-                                           simScreenBodies, bestSq, ambushWindow, fireTurn, cands);
+                                           simScreenBodies, bestSq, ambushWindow, fireTurn, targetEi, cands);
                 }
             }
             if (cands.size() > 1)
@@ -1958,7 +1964,7 @@ namespace Coordinator
             const double arrivalBookFrac = shotTimeFracAt(ctx.horizon, fireTurn);
             if ((setupTurn > 0 || (firstTarget && !ctx.tmpl.canMoveAndFire)) && bestSq != INVALID_TILE)
             {
-                applySetupAmbushDamage(ctx, boardScreened, false, nullptr, bestSq, fireTurn, simTurn,
+                applySetupAmbushDamage(ctx, boardScreened, false, nullptr, bestSq, fireTurn, simTurn, ei,
                                        simHp, simScreenBodies, targetGain);
             }
             else if (ctx.tmpl.canMoveAndFire && approachFrom != INVALID_TILE &&
@@ -2178,6 +2184,8 @@ namespace Coordinator
             std::int32_t remScreenBodies, TilePoint curTile, std::int32_t curTurn, double curHp,
             std::vector<ReplyStrikeCand> & cands)
         {
+            if (ctx.optimisticNoOtherEnemyCounter)
+                return;
             const std::size_t enemyCount = ctx.input.enemies.size();
             if (rei >= enemyCount || ctx.engaged[rei] != 0)
                 return;
@@ -2576,7 +2584,7 @@ namespace Coordinator
                                       std::int32_t precomputedTEng,
                                       std::vector<std::pair<double, bool>> & counterRisks)
         {
-            if (static_cast<int>(ce.ei) == targetEi || ctx.engaged[ce.ei] != 0)
+            if (ctx.optimisticNoOtherEnemyCounter || static_cast<int>(ce.ei) == targetEi || ctx.engaged[ce.ei] != 0)
                 return;
             if (screened && ce.skippedWhenScreened &&
                 Access::enemyBlockedByScreenWall(
@@ -2689,54 +2697,57 @@ namespace Coordinator
             const bool effIndirectScreened = usedBoarding ? usedBoardScreened : ctx.indirectProtectedByScreen;
             auto & positiveCounterRisks = ctx.fast.scratchCounterRisks;
             positiveCounterRisks.clear();
-            for (std::size_t idx = 0; idx < ctx.dyn.inHorizonCounterIndices.size(); ++idx)
+            if (!ctx.optimisticNoOtherEnemyCounter)
             {
-                const auto & ce = ctx.meta.counterEnemies[ctx.dyn.inHorizonCounterIndices[idx]];
-                // Skip Target 1 here because evalTarget already simulated its counter and own-turn reply.
-                if (static_cast<int>(ce.ei) == firstTargetEi)
-                    continue;
-                if (effIndirectScreened && ce.skippedWhenScreened &&
-                    Access::enemyBlockedByScreenWall(
-                        ctx.model, ce.ei, ctx.totalScreenBodies, ctx.hasDirectParity, ctx.domainFrontSlots))
+                for (std::size_t idx = 0; idx < ctx.dyn.inHorizonCounterIndices.size(); ++idx)
                 {
-                    continue;
-                }
-                const auto & enemy = ctx.input.enemies[ce.ei];
-                double arrivalScale = 1.0;
-                if (ce.needsEngageCheck)
-                {
-                    const std::int32_t enemyTurnsToEngage = firstEngageSq != INVALID_TILE
-                        ? Access::enemyAttackTurnsToTile(ctx.model, ce.ei, firstEngageSq)
-                        : ce.enemyTurnsToUs;
-                    if (enemyTurnsToEngage >= ctx.horizon)
+                    const auto & ce = ctx.meta.counterEnemies[ctx.dyn.inHorizonCounterIndices[idx]];
+                    // Skip Target 1 here because evalTarget already simulated its counter and own-turn reply.
+                    if (static_cast<int>(ce.ei) == firstTargetEi)
                         continue;
-                    if (firstFireTurn < ctx.horizon && enemyTurnsToEngage > firstFireTurn)
+                    if (effIndirectScreened && ce.skippedWhenScreened &&
+                        Access::enemyBlockedByScreenWall(
+                            ctx.model, ce.ei, ctx.totalScreenBodies, ctx.hasDirectParity, ctx.domainFrontSlots))
                     {
-                        arrivalScale = static_cast<double>(ctx.horizon - enemyTurnsToEngage) /
-                            static_cast<double>(std::max<std::int32_t>(1, ctx.horizon - firstFireTurn));
+                        continue;
                     }
-                }
-                const double cov = (ce.ei < ctx.coverage.size() && ctx.coverage[ce.ei] > 0.0) ? ctx.coverage[ce.ei] : 0.0;
-                double counterThreat = 0.0;
-                if (std::bit_cast<std::uint64_t>(cov) == ctx.snap.baseEnemyCoverageBits[ce.ei])
-                {
-                    counterThreat = ctx.dyn.baseCounterThreat[idx] * arrivalScale;
-                }
-                else
-                {
-                    const double remaining = Access::enemyRemainingShare(ctx.model, enemy, cov);
-                    if (remaining > 0.0)
+                    const auto & enemy = ctx.input.enemies[ce.ei];
+                    double arrivalScale = 1.0;
+                    if (ce.needsEngageCheck)
                     {
-                        counterThreat = ProdInternal::inlineEnemyFirstStrikeNetThreat(
-                            ctx.tmpl, enemy, enemy.hp * remaining, ce.enemyStrike, ce.ourCounter, enemy.minRange,
-                            ctx.input.useAdvanceWars4DamageFormula, ctx.input.terrainDefensePerStarPct,
-                            ctx.input.hpDefenseReduction) * arrivalScale;
+                        const std::int32_t enemyTurnsToEngage = firstEngageSq != INVALID_TILE
+                            ? Access::enemyAttackTurnsToTile(ctx.model, ce.ei, firstEngageSq)
+                            : ce.enemyTurnsToUs;
+                        if (enemyTurnsToEngage >= ctx.horizon)
+                            continue;
+                        if (firstFireTurn < ctx.horizon && enemyTurnsToEngage > firstFireTurn)
+                        {
+                            arrivalScale = static_cast<double>(ctx.horizon - enemyTurnsToEngage) /
+                                static_cast<double>(std::max<std::int32_t>(1, ctx.horizon - firstFireTurn));
+                        }
                     }
+                    const double cov = (ce.ei < ctx.coverage.size() && ctx.coverage[ce.ei] > 0.0) ? ctx.coverage[ce.ei] : 0.0;
+                    double counterThreat = 0.0;
+                    if (std::bit_cast<std::uint64_t>(cov) == ctx.snap.baseEnemyCoverageBits[ce.ei])
+                    {
+                        counterThreat = ctx.dyn.baseCounterThreat[idx] * arrivalScale;
+                    }
+                    else
+                    {
+                        const double remaining = Access::enemyRemainingShare(ctx.model, enemy, cov);
+                        if (remaining > 0.0)
+                        {
+                            counterThreat = ProdInternal::inlineEnemyFirstStrikeNetThreat(
+                                ctx.tmpl, enemy, enemy.hp * remaining, ce.enemyStrike, ce.ourCounter, enemy.minRange,
+                                ctx.input.useAdvanceWars4DamageFormula, ctx.input.terrainDefensePerStarPct,
+                                ctx.input.hpDefenseReduction) * arrivalScale;
+                        }
+                    }
+                    if (counterThreat > 0.0)
+                        positiveCounterRisks.emplace_back(counterThreat, enemy.minRange <= 1);
                 }
-                if (counterThreat > 0.0)
-                    positiveCounterRisks.emplace_back(counterThreat, enemy.minRange <= 1);
             }
-            if (usedBoarding && firstEngageSq != INVALID_TILE)
+            if (!ctx.optimisticNoOtherEnemyCounter && usedBoarding && firstEngageSq != INVALID_TILE)
             {
                 for (std::size_t ei = 0; ei < ctx.input.enemies.size(); ++ei)
                 {
@@ -2798,7 +2809,7 @@ namespace Coordinator
                 positiveCounterRisks.emplace_back(fr.excess, fr.isDirect);
             double maxCounterRisk = sumConservedCounterRisks(ctx, positiveCounterRisks);
             // Conserved multi-unit focus-fire on locally overrun fronts (zero overhead on balanced/winning fronts).
-            if (siteHasOvermatch && firstTargetEi >= 0 &&
+            if (!ctx.optimisticNoOtherEnemyCounter && siteHasOvermatch && firstTargetEi >= 0 &&
                 static_cast<std::size_t>(firstTargetEi) < ctx.snap.enemyLocalFriendlyCap.size())
             {
                 const MilliFunds waveBudget = (ctx.spawnTurn == 0)
@@ -3186,6 +3197,7 @@ namespace Coordinator
         combatView.startActiveTurn = isResidualOrigin ? startActiveTurn : -1;
         combatView.indirectScreened = indirectProtectedByScreen;
         combatView.hasDirectParity = hasDirectParity;
+        combatView.optimisticNoOtherEnemyCounter = state.optimisticNoOtherEnemyCounter;
         combatView.combatBoardMask = effCombatBoardMask.view();
         combatView.effSacrificialBodies = (indirectProtectedByScreen && !hasDirectParity)
             ? std::max<std::int32_t>(0, totalScreenBodies - simulAttackers * domainIndirectCount)
@@ -3439,7 +3451,7 @@ namespace Coordinator
             isGroundDirect, isIndirect, indirectProtectedByScreen, hasDirectParity, congestedIndirect,
             canUseCombatBoard, domainFrontSlots, totalScreenBodies, simulAttackers, reqScreenBodies,
             minScreenUnitCost, domainIndirectCount, indirectTargetCap, combatView.effDirectVehicles,
-            friendlyDirectCapital, effNaval, hasSplitAmmo, remAmmo, remAmmo1,
+            friendlyDirectCapital, effNaval, hasSplitAmmo, state.optimisticNoOtherEnemyCounter, remAmmo, remAmmo1,
             remAmmo2, engaged, replyUsedMask};
 
         while (curTurn < horizon && curHp > 0.0 && hasAnyAmmoLeft(simCtx))
@@ -3451,7 +3463,7 @@ namespace Coordinator
 
             const bool useSitePrecomp = firstTarget && !isResidualOrigin;
             const std::vector<std::pair<std::int32_t, TilePoint>> * curTarget2Moves = nullptr;
-            if (useSitePrecomp && tmpl.canMoveAndFire)
+            if (useSitePrecomp && tmpl.canMoveAndFire && !simCtx.optimisticNoOtherEnemyCounter)
             {
                 DynamicBitMask dirtyCounterMask;
                 for (const auto & hc : hardCounters)
@@ -3678,7 +3690,7 @@ namespace Coordinator
                     {
                         applySetupAmbushDamage(simCtx, indirectProtectedByScreen, useSitePrecomp,
                                                useSitePrecomp ? &te : nullptr, bestSq,
-                                               fireTurn, simTurn, simHp, simScreenBodies, targetGain);
+                                               fireTurn, simTurn, ei, simHp, simScreenBodies, targetGain);
                     }
                     else if (remaining > 0.0 && tmpl.canMoveAndFire && moveTurns > 1 && !enemy.canMoveAndFire && enemy.maxRange >= 2)
                     {

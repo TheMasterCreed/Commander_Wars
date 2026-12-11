@@ -882,7 +882,7 @@ namespace Coordinator
         bool isPropHqBlocked(std::size_t pi, std::span<const double> coverage) const;
 
         bool isSiteOverrunAt(int siteIdx, std::int32_t turn, std::span<const double> coverage,
-                             MilliFunds frontBoughtCap = 0) const;
+                             MilliFunds frontBoughtCap = 0, bool optimisticCover = false) const;
 
         MilliFunds evaluateGuardedIslandUnlockGain(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
                                                    std::int32_t firstFireTurn,
@@ -978,6 +978,7 @@ namespace Coordinator
             std::span<const ProductionFerryBoarding> ferryBoardings;
             const ProductionFerryWork * ferryWork{nullptr};
             bool allowPaidFerry{true};
+            bool optimisticNoOtherEnemyCounter{false};
         };
 
         bool evaluateCombatGainFromCached(int siteIdx, int tmplIdx, std::int32_t spawnTurn,
@@ -1035,6 +1036,7 @@ namespace Coordinator
             DynamicBitMask capperFerrySeatState;
             std::vector<CoveredReliefBand> coveredRelief;
             std::vector<ProductionFerryBoarding> ferryBoardings;
+            bool optimisticNoOtherEnemyCounter{false};
             friend bool operator==(const GreedyTurnOutcome &, const GreedyTurnOutcome &) = default;
         };
 

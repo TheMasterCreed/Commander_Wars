@@ -590,6 +590,7 @@ namespace Coordinator
         ent.key.startActiveTurn = view.startActiveTurn;
         ent.key.indirectScreened = view.indirectScreened;
         ent.key.hasDirectParity = view.hasDirectParity;
+        ent.key.optimisticNoOtherEnemyCounter = view.optimisticNoOtherEnemyCounter;
         ent.key.combatBoardMask = DynamicBitMask::fromView(view.combatBoardMask);
         ent.key.effSacrificialBodies = view.effSacrificialBodies;
         ent.key.effScreenWallBodies = view.effScreenWallBodies;
@@ -2444,6 +2445,7 @@ namespace Coordinator
         out.boughtCombatTrSiteMask = &s.boughtCombatTrSiteMask;
         out.capperFerrySeatState = &s.capperFerrySeatState;
         out.ferryBoardings = s.ferryBoardings;
+        out.optimisticNoOtherEnemyCounter = s.optimisticNoOtherEnemyCounter;
         return out;
     }
 

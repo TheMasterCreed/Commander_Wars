@@ -3874,7 +3874,7 @@ namespace Coordinator
     }
 
     bool UnifiedProductionModel::isSiteOverrunAt(int siteIdx, std::int32_t turn, std::span<const double> coverage,
-                                                 MilliFunds frontBoughtCap) const
+                                                 MilliFunds frontBoughtCap, bool optimisticCover) const
     {
         if (!m_fast || siteIdx < 0)
             return false;
@@ -3886,6 +3886,8 @@ namespace Coordinator
             return false;
         if (si >= snap.siteOverrunEnemies.size() || snap.siteOverrunEnemies[si].empty())
             return true;
+        if (optimisticCover)
+            return false;
         MilliFunds uncovEnemyCap = 0;
         for (const std::size_t ei : snap.siteOverrunEnemies[si])
         {
@@ -5082,7 +5084,8 @@ namespace Coordinator
         out.cost = unitCost;
         if (unitCost <= 0)
             return out;
-        if (spawnTurn > 0 && isSiteOverrunAt(siteIdx, spawnTurn, state.coverage, state.frontBoughtCap))
+        if (spawnTurn > 0 &&
+            isSiteOverrunAt(siteIdx, spawnTurn, state.coverage, state.frontBoughtCap, state.optimisticNoOtherEnemyCounter))
             return out;
         out.survivingCapital = unitCost;
         CapperComponentOut capComp = computeCapperScoreComponent(
@@ -5982,7 +5985,8 @@ namespace Coordinator
         }
         const auto & snap = m_fast->snap();
         const MilliFunds fbCap = frontBoughtCapAt(snap.siteFrontComp, siteIdx, state.frontBoughtCap);
-        if (spawnTurn > 0 && isSiteOverrunAt(siteIdx, spawnTurn, state.coverage, fbCap))
+        if (spawnTurn > 0 &&
+            isSiteOverrunAt(siteIdx, spawnTurn, state.coverage, fbCap, state.optimisticNoOtherEnemyCounter))
         {
             slot.finalized = CandidateScore{};
             slot.finalized.templateIndex = tmplIdx;
