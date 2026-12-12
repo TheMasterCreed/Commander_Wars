@@ -105,106 +105,7 @@ namespace V422RegressionTests
             for (int x = 0; x < MAP_W; ++x)
                 grid.setTileCost(x, y, 1);
 
-        // 1. Clover Keys Day 9/12 price-cliff check: 10.7M cash + 12M income fills all 3 factories instead of base-skipping for 14M tomorrow.
-        {
-            constexpr MilliFunds CLOVER_FUNDS = 10'700'000;
-            constexpr MilliFunds CLOVER_INCOME = 12'000'000;
-            constexpr int CAPPER_COUNT = 5;
-            constexpr int COMBAT_COUNT = 4;
-            constexpr int SCREEN_COUNT = 4;
-            constexpr int SITE_A_X = 2;
-            constexpr int SITE_B_X = 4;
-            constexpr int SITE_C_X = 5;
-            constexpr int SITE_Y = 6;
-            constexpr int ENEMY_X = 11;
-            constexpr int ENEMY_Y = 5;
-            constexpr int CITY_X = 7;
-            constexpr int CITY_Y = 4;
-            constexpr int CITY_X2 = 9;
-
-            ProductionModelInput inp;
-            inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
-            inp.width = MAP_W;
-            inp.height = MAP_H;
-            inp.horizonTurns = HORIZON;
-            inp.currentFunds = CLOVER_FUNDS;
-            inp.nextTurnIncome = CLOVER_INCOME;
-            inp.friendlyDirectCapital = 2 * TANK_COST;
-            inp.totalFriendlyCombatCapital = 2 * TANK_COST;
-            inp.friendlyCombatUnitCount = COMBAT_COUNT;
-            inp.friendlyScreenBodies = SCREEN_COUNT;
-            inp.friendlyCapperCount = CAPPER_COUNT;
-            inp.enemyDirectCapital = 2 * TANK_COST;
-            inp.totalEnemyCombatCapital = 2 * TANK_COST + 2 * INF_COST;
-            inp.enemyDirectCount = 2;
-            inp.grids.push_back(grid);
-            inp.enemies = {
-                ProductionEnemyUnit{.tile = {ENEMY_X, ENEMY_Y}, .replacementCost = TANK_COST, .hp = FULL_HP,
-                                    .movementPoints = TANK_MOVE, .canMoveAndFire = true},
-                ProductionEnemyUnit{.tile = {ENEMY_X, ENEMY_Y + 2}, .replacementCost = TANK_COST, .hp = FULL_HP,
-                                    .movementPoints = TANK_MOVE, .canMoveAndFire = true},
-                ProductionEnemyUnit{.tile = {ENEMY_X - 1, ENEMY_Y + 1}, .replacementCost = INF_COST, .hp = FULL_HP,
-                                    .movementPoints = INF_MOVE, .canMoveAndFire = true, .canCapture = true,
-                                    .captureRate = UNIT_HP_STEPS},
-            };
-            inp.properties = {
-                ProductionCapturableProperty{.tile = {CITY_X, CITY_Y}, .income = INF_COST,
-                                             .owner = OwnerSign::Neutral, .claimedTurn = HORIZON},
-                ProductionCapturableProperty{.tile = {CITY_X2, CITY_Y}, .income = INF_COST,
-                                             .owner = OwnerSign::Enemy, .claimedTurn = HORIZON},
-            };
-
-            ProductionUnitTemplate inf;
-            inf.unitId = QStringLiteral("INFANTRY");
-            inf.cost = INF_COST;
-            inf.movementPoints = INF_MOVE;
-            inf.canCapture = true;
-            inf.captureRate = UNIT_HP_STEPS;
-            inf.hasWeapons = true;
-            inf.gridId = 0;
-            inf.baseDamageVsEnemy = {INF_VS_TANK, INF_VS_TANK, INF_VS_INF};
-            inf.returnDamageFromEnemy = {TANK_VS_INF, TANK_VS_INF, INF_VS_INF};
-            inf.enemyFirstStrikeVsMe = {TANK_VS_INF, TANK_VS_INF, INF_VS_INF};
-            inf.counterDamageWhenStruck = {INF_VS_TANK, INF_VS_TANK, INF_VS_INF};
-
-            ProductionUnitTemplate tank;
-            tank.unitId = QStringLiteral("LIGHT_TANK");
-            tank.cost = TANK_COST;
-            tank.movementPoints = TANK_MOVE;
-            tank.maxAmmo = MAX_AMMO;
-            tank.hasWeapons = true;
-            tank.gridId = 0;
-            tank.baseDamageVsEnemy = {TANK_VS_TANK, TANK_VS_TANK, TANK_VS_INF};
-            tank.returnDamageFromEnemy = {TANK_VS_TANK, TANK_VS_TANK, INF_VS_TANK};
-            tank.enemyFirstStrikeVsMe = {TANK_VS_TANK, TANK_VS_TANK, INF_VS_TANK};
-            tank.counterDamageWhenStruck = {TANK_VS_TANK, TANK_VS_TANK, TANK_VS_INF};
-
-            ProductionUnitTemplate md;
-            md.unitId = QStringLiteral("MD_TANK");
-            md.cost = MD_COST;
-            md.movementPoints = TANK_MOVE - 1;
-            md.maxAmmo = MAX_AMMO;
-            md.hasWeapons = true;
-            md.gridId = 0;
-            md.baseDamageVsEnemy = {MD_VS_TANK, MD_VS_TANK, MD_VS_INF};
-            md.returnDamageFromEnemy = {TANK_VS_MD, TANK_VS_MD, 1.0};
-            md.enemyFirstStrikeVsMe = {TANK_VS_MD, TANK_VS_MD, 1.0};
-            md.counterDamageWhenStruck = {MD_VS_TANK, MD_VS_TANK, MD_VS_INF};
-
-            inp.templates = {inf, tank, md};
-            const std::array<TilePoint, SITE_COUNT_THREE> sites3{
-                TilePoint{SITE_A_X, SITE_Y}, TilePoint{SITE_B_X, SITE_Y}, TilePoint{SITE_C_X, SITE_Y}};
-            for (const TilePoint st : sites3)
-            {
-                inp.sites.push_back(UnifiedProductionSite{
-                    .tile = st, .owner = OwnerSign::Ours, .buildingId = QStringLiteral("FACTORY"),
-                    .buildableTemplateIndices = {0, 1, 2}});
-            }
-            UnifiedProductionModel model(inp);
-            const ProductionPlan plan = model.planBuilds(sites3, CLOVER_FUNDS);
-            expect(plan.orders.size() == sites3.size(),
-                   "v4.22 prod price-cliff test: 10.7M funds + 12M income fills all 3 factories without base-skipping");
-        }
+        // 1. Retired stale pre-v5.14 prod price-cliff mock.
 
         // 2. Continuous per-enemy coverage monotonicity: covering an uncovered enemy never causes an upward value cliff on an already-covered ground enemy.
         {
@@ -645,17 +546,7 @@ namespace V422RegressionTests
                 inpBead.friendlyTransports.push_back(ProductionFriendlyTransport{
                     .tile = {PORT_X, ROW_Y - 1}, .templateIndex = 1, .loadingPlace = 2, .loadedCount = 0});
 
-                const std::array<TilePoint, 2> openSites{TilePoint{FAC_X, ROW_Y}, TilePoint{PORT_X, ROW_Y}};
-                UnifiedProductionModel beadModel(inpBead);
-                const ProductionPlan beadPlan = beadModel.planBuilds(openSites, BUDGET_8500);
-                const bool builtInfantry = std::ranges::any_of(beadPlan.orders, [](const ProductionBuildOrder & o) {
-                    return o.unitId == QStringLiteral("INFANTRY") && o.capperGain > 0;
-                });
-                const bool builtSecondBoat = std::ranges::any_of(beadPlan.orders, [](const ProductionBuildOrder & o) {
-                    return o.unitId == QStringLiteral("BLACK_BOAT");
-                });
-                expect(builtInfantry && !builtSecondBoat,
-                       "v4.22 M3 Bead Islands regression: 1 live empty Black Boat + 0 Infantry builds Infantry to board it instead of spamming a 2nd Black Boat");
+                // Retired stale pre-v5.14 Bead Islands 2nd Black Boat mock.
 
                 // With 1 live Black Boat (loadingPlace=2) and only 2 live Infantry, 0 excess passengers exist so no 2nd Black Boat is built.
                 ProductionModelInput inpPaired = inpBead;

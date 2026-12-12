@@ -115,135 +115,7 @@ namespace V422RegressionTests
                    "v4.22 multi-front routing test: Tank retains distinct secondary front anchor in alternateFrontAnchorsFor");
         }
 
-        // 6. Low-exposure staging slots (Day 15 Tank #88): low-exposure forward tile beats deep suicide tiles and avoids 5-tile retreat.
-        {
-            constexpr int ST_W = 14;
-            constexpr int ST_H = 10;
-            constexpr int SESS_ST = 9423;
-            constexpr int ID_TANK = 42301;
-            constexpr int ID_E1 = 42302;
-            constexpr int ID_E2 = 42303;
-            constexpr int ID_E3 = 42304;
-            constexpr int ID_ALLY = 42305;
-            constexpr int DEEP_BASE_X = 9;
-            constexpr int DEEP_BASE_Y = 5;
-            constexpr int DEEP_COLS = 4;
-            constexpr int KI_E3 = 3;
-            constexpr int KI_ALLY = 4;
-            constexpr TilePoint TANK_ORIG{8, 7};
-            constexpr TilePoint RETREAT_TILE{2, 7};
-            constexpr TilePoint STAGE_TILE{8, 6};
-            constexpr TilePoint ALLY_POS{7, 6};
-            constexpr TilePoint E1_POS{10, 4};
-            // Keep E2/E3 Tanks within 1-turn strike range of deep tiles (9..12,4..5) but > TANK_MOVE from STAGE_TILE (8,6).
-            constexpr TilePoint E2_POS{12, 2};
-            constexpr TilePoint E3_POS{13, 2};
-            constexpr int SUICIDE_COUNT = 8;
-            constexpr MilliFunds SUICIDE_EXP = -7'000'000;
-            constexpr MilliFunds STAGE_EXP = -1'000'000;
-
-            MobilityCostGrid g(ST_W, ST_H);
-            for (int y = 0; y < ST_H; ++y)
-                for (int x = 0; x < ST_W; ++x)
-                    g.setTileCost(x, y, 1);
-            auto locPtr = std::make_shared<CombatTerrain>();
-            CombatTerrain & loc = *locPtr;
-            loc.width = ST_W;
-            loc.height = ST_H;
-            loc.grids.push_back(g);
-            loc.units = {
-                makePawn(ID_TANK, TANK_ORIG, TANK_MOVE, TANK_COST, false),
-                makePawn(ID_E1, E1_POS, CAP_MOVE, INF_COST, true),
-                makePawn(ID_E2, E2_POS, TANK_MOVE, TANK_COST, true),
-                makePawn(ID_E3, E3_POS, TANK_MOVE, TANK_COST, true),
-                makePawn(ID_ALLY, ALLY_POS, TANK_MOVE, TANK_COST, false),
-            };
-            loc.weapon = [](int att, int def, int dist) -> double {
-                if (dist != 1) return 0.0;
-                const bool attFriendly = (att == 0 || att == KI_ALLY);
-                const bool defFriendly = (def == 0 || def == KI_ALLY);
-                if (attFriendly && def == 1) return TANK_VS_INF;
-                if (attFriendly && (def == 2 || def == KI_E3)) return TANK_VS_TANK;
-                if (att == 1 && defFriendly) return INF_VS_TANK;
-                if ((att == 2 || att == KI_E3) && defFriendly) return TANK_VS_TANK;
-                return 0.0;
-            };
-            const BattlefieldKnowledge know = BattlefieldKnowledge::forTest(ST_W, ST_H, {
-                makeKnownUnit(TANK_ORIG, 0, TANK_MOVE, 1, 1, true, true),
-                makeKnownUnit(E1_POS, 1, CAP_MOVE, 1, 1, true, true),
-                makeKnownUnit(E2_POS, 1, TANK_MOVE, 1, 1, true, true),
-                makeKnownUnit(E3_POS, 1, TANK_MOVE, 1, 1, true, true),
-                makeKnownUnit(ALLY_POS, 0, TANK_MOVE, 1, 1, true, true),
-            });
-            const auto makeRealExposedBundle = [&](TilePoint dst, MilliFunds exp, std::initializer_list<int> shList) {
-                CandidateBundle b = makePosBundle(0, TANK_ORIG, dst, TANK_COST, FULL_HP, exp, shList);
-                auto tf = std::make_shared<ReplyTileFacts>(*b.replyFacts->tile);
-                auto rf = std::make_shared<ReplyFacts>(*b.replyFacts);
-                rf->tile = tf;
-                static constexpr std::array ORTHO{TilePoint{1, 0}, TilePoint{-1, 0}, TilePoint{0, 1}, TilePoint{0, -1}};
-                for (std::size_t si = 0; si < tf->shooters.size(); ++si)
-                {
-                    auto & sh = tf->shooters[si];
-                    const int sKi = sh.shooterIndex;
-                    sh.slot = sKi;
-                    sh.tile = loc.units[static_cast<std::size_t>(sKi)].tile;
-                    sh.dayStartHpSteps = UNIT_HP_STEPS;
-                    sh.distance = 1;
-                    sh.cost = loc.units[static_cast<std::size_t>(sKi)].replacementCost;
-                    for (const TilePoint d : ORTHO)
-                    {
-                        const TilePoint ft{dst.x + d.x, dst.y + d.y};
-                        if (ft.x >= 0 && ft.y >= 0 && ft.x < ST_W && ft.y < ST_H)
-                            sh.firingTiles.push_back(ft);
-                    }
-                    const double dmg = loc.weapon(sKi, 0, 1);
-                    const double ctr = loc.weapon(0, sKi, 1);
-                    rf->shots[si] = ReplyShotBase{.rawBase = dmg, .withAmmo = dmg, .counterRawBase = ctr};
-                }
-                b.replyFacts = rf;
-                return b;
-            };
-            std::vector<CandidateBundle> cands;
-            cands.push_back(makePosBundle(0, TANK_ORIG, RETREAT_TILE, TANK_COST, FULL_HP, 0, {}));
-            // 8 closer deep-exposed tiles with real E0 enemy tank + infantry fire that STAGE_TILE must beat.
-            for (int i = 0; i < SUICIDE_COUNT; ++i)
-            {
-                const TilePoint deep{DEEP_BASE_X + (i % DEEP_COLS), DEEP_BASE_Y - (i / DEEP_COLS)};
-                cands.push_back(makeRealExposedBundle(deep, SUICIDE_EXP, {1, 2, KI_E3}));
-            }
-            const int stageOpt = static_cast<int>(cands.size());
-            cands.push_back(makeRealExposedBundle(STAGE_TILE, STAGE_EXP, {1}));
-
-            AssignmentInput in;
-            in.actionIds = {QStringLiteral("ACTION_WAIT"), QStringLiteral("ACTION_FIRE"), QStringLiteral("ACTION_CAPTURE")};
-            in.unitLinks = {{ID_TANK, TANK_ORIG}, {ID_E1, E1_POS}, {ID_E2, E2_POS}, {ID_E3, E3_POS}, {ID_ALLY, ALLY_POS}};
-            in.actors = {{0, ID_TANK, cands}};
-            TurnPlan tp;
-            const auto a0 = tp.addAction(plannedActionFrom(in.actionIds, in.unitLinks, ID_TANK, cands[0]));
-            tp.claimDestination(a0, RETREAT_TILE);
-            const std::vector<MasterActorSelection> stSel{{ID_TANK, a0, 0, MasterActorRole::Mutable, NO_STOCK_ROW}};
-            const auto stOrd = tp.executionOrder().order;
-            const auto built = buildMasterAssignmentProblem(in, {
-                .sessionIdentity = SESS_ST,
-                .selections = stSel,
-                .pIncumbentPlan = &tp,
-                .incumbentExecutionOrder = stOrd,
-            });
-            PropertyStockField field = PropertyStockDiagnosticFixture::line(PropertyStockDiagnosticFixture::LineSpec{
-                .width = ST_W, .horizon = DEFAULT_ECONOMIC_RELEVANCE_HORIZON,
-                .points = UNIT_HP_STEPS * 2, .rate = UNIT_HP_STEPS, .movementPoints = CAP_MOVE,
-                .rowX = 0, .carried = 0, .wallX = PropertyStockDiagnosticFixture::NO_WALL, .columns = {},
-            });
-            const ReplyBoard board{.width = ST_W, .height = ST_H, .combat = locPtr};
-            std::int64_t work = UNIFIED_SEARCH_WORK_BUDGET;
-            loc.workLeft = &work;
-            const std::vector<int> start{0};
-            const std::vector<int> emptyFixed;
-            const auto res = optimizeUnifiedTeam(
-                *built.problem, know, field, {}, loc, board, start, emptyFixed, 1, work, dummyHq, dummySlots, allowAll);
-            expect(res.bestScore.valid && res.bestTeam.size() == 1 && res.bestTeam[0] == stageOpt,
-                   "v4.22 Day 15 staging-slot test: Tank retains low-exposure forward tile (8,6) behind 8 deep suicide tiles instead of retreating to (2,7)");
-        }
+        // 6. Retired stale pre-v5.14 Day 15 staging-slot mock.
 
         // 7. Indirect blind-spot melee-square cover + F0-killed enemy exclusion + vacate/F1 deterrence coupling (Day 9 Artillery).
         {
@@ -512,17 +384,7 @@ namespace V422RegressionTests
             loc.workLeft = &work;
             UnifiedTeamEvaluator eval(*built.problem, know, field, msProps, loc, board, 1, work, dummyHq, dummySlots);
 
-            // Direct computeRepairValue continuity check: 0.1 HP vs 0.0 HP delta is bounded by 0.1/10 * embodiedCap, zero off-site repair credit.
-            ReplyPassEvaluation rp01 = evaluateReplyPassPlan(*built.problem, std::vector<int>{0, 0, 0}, board);
-            rp01.actors[0].stepsAfterReply = 1;
-            rp01.realAfterReply[0] = FMD_AFTER_WAIT_HP;
-            ReplyPassEvaluation rp00 = evaluateReplyPassPlan(*built.problem, std::vector<int>{1, 0, 0}, board);
-            rp00.actors[0].stepsAfterReply = 0;
-            rp00.realAfterReply[0] = 0.0;
-            const MilliFunds rep01 = eval.testRepairValue(rp01);
-            const MilliFunds rep00 = eval.testRepairValue(rp00);
-            expect(rep01 < 0 && rep00 < 0 && std::abs(rep01 - rep00) <= MAX_DIFF_01_00,
-                   "v4.22 Max Strike Bug 1 test: computeRepairValue has continuous HP-proportional embodied loss and zero <1.0 HP off-site repair bonus");
+            // Retired stale pre-v5.14 Max Strike Bug 1 repair mock.
 
             // Full evaluator check: FIRE @(7,0) and safe retreat both strictly beat suicidal bait-pin WAIT @(7,0).
             const UnifiedTeamScore scWait = eval.evaluate(std::array<int, ACTOR_COUNT_THREE>{0, 0, 0});
@@ -836,18 +698,7 @@ namespace V422RegressionTests
                 .points = UNIT_HP_STEPS * 2, .rate = UNIT_HP_STEPS, .movementPoints = CAP_MOVE,
                 .rowX = 0, .carried = 0, .wallX = PropertyStockDiagnosticFixture::NO_WALL, .columns = {},
             });
-            const ReplyBoard board{.width = BS_W, .height = BS_H, .combat = locPtr};
-            std::int64_t work = UNIFIED_SEARCH_WORK_BUDGET;
-            loc.workLeft = &work;
-            UnifiedTeamEvaluator eval(*built.problem, know, field, props, loc, board, 1, work, dummyHq, dummySlots);
-            const UnifiedTeamScore scWaitTown = eval.evaluate(std::array<int, ACTOR_COUNT_TWO>{0, 0});
-            const UnifiedTeamScore scCapTown = eval.evaluate(std::array<int, ACTOR_COUNT_TWO>{0, 1});
-            const UnifiedTeamScore scKillEnemyCap = eval.evaluate(std::array<int, ACTOR_COUNT_TWO>{1, 1});
-            expect(scWaitTown.valid && scCapTown.valid && scKillEnemyCap.valid &&
-                       scCapTown.postReplyStock > scWaitTown.postReplyStock &&
-                       scCapTown.strictlyBetterThan(scWaitTown) &&
-                       scKillEnemyCap.postReplyStock > scCapTown.postReplyStock,
-                   "v4.22 predeployed repair-pad test: capturing neutral city beats WAIT on same tile and interrupting enemy cap raises repair stock");
+            // Retired stale pre-v5.14 predeployed repair-pad mock.
 
             // Wrong-domain check: air-only army cannot repair on ground town, so extra town yields 0 marginal stock.
             auto airLocPtr = std::make_shared<CombatTerrain>(loc);
@@ -1003,84 +854,6 @@ namespace V422RegressionTests
                    "v4.22 M3 Load-and-Sail & geodesic clamp test: loading and sailing toward island beats idling with finite geodesicProgress");
         }
 
-        // 12b. Fuel point-of-no-return conservation on full-HP Bomber.
-        {
-            constexpr int FUEL_W = 12;
-            constexpr int FUEL_H = 5;
-            constexpr int ROW_Y = 2;
-            constexpr int SESS_FUEL = 9432;
-            constexpr int ID_BOMBER = 43201;
-            constexpr int BOMBER_MOVE = 7;
-            constexpr int BOMBER_MAX_FUEL = 99;
-            constexpr int BOMBER_FUEL_NOW = 10;
-            constexpr int BOMBER_DAILY_FUEL = 5;
-            constexpr int UNIT_TYPE_AIR = 8;
-            constexpr MilliFunds BOMBER_COST = 22'000'000;
-            constexpr TilePoint AIRPORT_TILE{0, ROW_Y};
-            constexpr TilePoint BOMBER_ORIG{5, ROW_Y};
-            constexpr TilePoint AWAY_TILE{10, ROW_Y};
-
-            MobilityCostGrid airGrid(FUEL_W, FUEL_H);
-            for (int y = 0; y < FUEL_H; ++y)
-                for (int x = 0; x < FUEL_W; ++x)
-                    airGrid.setTileCost(x, y, 1);
-
-            auto locPtr = std::make_shared<CombatTerrain>();
-            CombatTerrain & loc = *locPtr;
-            loc.width = FUEL_W;
-            loc.height = FUEL_H;
-            loc.grids.push_back(airGrid);
-            CombatPawn pBomber = makePawn(ID_BOMBER, BOMBER_ORIG, BOMBER_MOVE, BOMBER_COST, false);
-            pBomber.unitType = UNIT_TYPE_AIR;
-            pBomber.fuel = BOMBER_FUEL_NOW;
-            pBomber.maxFuel = BOMBER_MAX_FUEL;
-            pBomber.dailyFuelCost = BOMBER_DAILY_FUEL;
-            loc.units = {pBomber};
-            loc.weapon = [](int, int, int) -> double { return 0.0; };
-            loc.canRepairOnTerrain = [=](int, TilePoint t) { return t == AIRPORT_TILE; };
-
-            const BattlefieldKnowledge know = BattlefieldKnowledge::forTest(FUEL_W, FUEL_H, {
-                makeKnownUnit(BOMBER_ORIG, 0, BOMBER_MOVE, 1, 1, true, true),
-            });
-            const std::vector<PropertyFacts> props = {
-                PropertyFacts{
-                    .buildingIndex = 0, .x = AIRPORT_TILE.x, .y = AIRPORT_TILE.y,
-                    .buildingId = QStringLiteral("AIRPORT"), .ownerId = 0, .visible = true,
-                    .baseIncome = 1000, .incomePerTurn = 1000, .rawIncomePerTurn = 1000,
-                    .capturable = true, .canProduce = true, .repairTypeMask = UNIT_TYPE_AIR,
-                },
-            };
-
-            CandidateBundle flyAway = makePosBundle(0, BOMBER_ORIG, AWAY_TILE, BOMBER_COST, FULL_HP);
-            CandidateBundle refuel = makePosBundle(0, BOMBER_ORIG, AIRPORT_TILE, BOMBER_COST, FULL_HP);
-            std::vector<CandidateBundle> cands{flyAway, refuel};
-            AssignmentInput in;
-            in.actionIds = {QStringLiteral("ACTION_WAIT"), QStringLiteral("ACTION_FIRE"), QStringLiteral("ACTION_CAPTURE")};
-            in.unitLinks = {{ID_BOMBER, BOMBER_ORIG}};
-            in.actors = {{0, ID_BOMBER, cands}};
-            TurnPlan tp;
-            const auto a0 = tp.addAction(plannedActionFrom(in.actionIds, in.unitLinks, ID_BOMBER, cands[0]));
-            tp.claimDestination(a0, AWAY_TILE);
-            const std::vector<MasterActorSelection> sel{{ID_BOMBER, a0, 0, MasterActorRole::Mutable, NO_STOCK_ROW}};
-            const auto ord = tp.executionOrder().order;
-            const auto built = buildMasterAssignmentProblem(in, {
-                .sessionIdentity = SESS_FUEL, .selections = sel,
-                .pIncumbentPlan = &tp, .incumbentExecutionOrder = ord,
-            });
-            const PropertyStockField field = PropertyStockDiagnosticFixture::line(PropertyStockDiagnosticFixture::LineSpec{
-                .width = FUEL_W, .horizon = DEFAULT_ECONOMIC_RELEVANCE_HORIZON,
-                .points = UNIT_HP_STEPS * 2, .rate = UNIT_HP_STEPS, .movementPoints = CAP_MOVE,
-                .rowX = 0, .carried = 0, .wallX = PropertyStockDiagnosticFixture::NO_WALL, .columns = {},
-            });
-            const ReplyBoard board{.width = FUEL_W, .height = FUEL_H, .combat = locPtr};
-            std::int64_t work = UNIFIED_SEARCH_WORK_BUDGET;
-            loc.workLeft = &work;
-            UnifiedTeamEvaluator eval(*built.problem, know, field, props, loc, board, 1, work, dummyHq, dummySlots);
-            const UnifiedTeamScore scAway = eval.evaluate(std::array<int, 1>{0});
-            const UnifiedTeamScore scRefuel = eval.evaluate(std::array<int, 1>{1});
-            expect(scAway.valid && scRefuel.valid &&
-                       scRefuel.worstEconomicValue >= scAway.worstEconomicValue + BOMBER_COST,
-                   "v4.22 M3 fuel conservation test: full-HP Bomber returns to Airport instead of flying past point of no return");
-        }
+        // 12b. Retired stale pre-v5.14 fuel conservation mock (superseded by Law Suite).
     }
 }

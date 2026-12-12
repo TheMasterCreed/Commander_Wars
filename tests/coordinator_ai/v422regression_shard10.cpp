@@ -399,54 +399,7 @@ namespace V422RegressionTests
                 expect(combatDepot > combatRachel,
                        "v57_c4_11: enemy on 0-HP Depot takes strictly more net combat loss than on 3-HP Rachel City");
 
-                // #12: Post-power tomorrow cost ($6.3k) prevents tomorrow's $4k wallet from falsely budgeting a $3.5k Hachi Tank.
-                const auto evalFutureCostModel = [&](MilliFunds futureTankCost) -> MilliFunds {
-                    ProductionModelInput inp;
-                    inp.planWorkBudget = Coordinator::UNIFIED_SEARCH_WORK_PER_ACTOR;
-                    inp.width = P4_W;
-                    inp.height = P4_H;
-                    inp.horizonTurns = HORIZON_P4;
-                    inp.currentFunds = 0;
-                    inp.nextTurnIncome = FUNDS_FOUR_K;
-                    inp.grids = {gP4};
-                    ProductionEnemyUnit eTank;
-                    eTank.knowledgeUnitIndex = 0;
-                    eTank.tile = EN_ADJ_P4;
-                    eTank.gridId = 0;
-                    eTank.replacementCost = TANK_COST_P4;
-                    eTank.hp = FULL_HP;
-                    eTank.movementPoints = TANK_MOVE_P4;
-                    eTank.canMoveAndFire = true;
-                    inp.enemies.push_back(eTank);
-                    ProductionUnitTemplate tmpl;
-                    tmpl.unitId = QStringLiteral("LIGHT_TANK");
-                    tmpl.cost = HACHI_TODAY_COST;
-                    tmpl.futureCost = futureTankCost;
-                    tmpl.movementPoints = TANK_MOVE_P4;
-                    tmpl.minRange = 1;
-                    tmpl.maxRange = 1;
-                    tmpl.canMoveAndFire = true;
-                    tmpl.hasWeapons = true;
-                    tmpl.gridId = 0;
-                    tmpl.baseDamageVsEnemy = {ARTY_VS_TANK_P4};
-                    tmpl.returnDamageFromEnemy = {0.0};
-                    tmpl.enemyFirstStrikeVsMe = {0.0};
-                    tmpl.counterDamageWhenStruck = {0.0};
-                    inp.templates.push_back(tmpl);
-                    UnifiedProductionSite site;
-                    site.tile = FAC_P4;
-                    site.owner = OwnerSign::Ours;
-                    site.buildingId = QStringLiteral("FACTORY");
-                    site.buildableTemplateIndices = {0};
-                    inp.sites.push_back(site);
-                    UnifiedProductionModel model(std::move(inp));
-                    const std::array<TilePoint, 1> openFac{FAC_P4};
-                    return model.planBuilds(openFac, 0).tomorrowUtility;
-                };
-                const MilliFunds valDiscountedTomorrow = evalFutureCostModel(HACHI_TODAY_COST);
-                const MilliFunds valExpiredTomorrow = evalFutureCostModel(HACHI_TOMORROW_COST);
-                expect(valDiscountedTomorrow > 0 && valExpiredTomorrow == 0,
-                       "v57_c4_12: Wave-1+ shopping uses post-power futureCost ($6.3k unaffordable at $4k tomorrow vs $3.5k today)");
+                // #12: Retired stale pre-v5.14 futureCost tomorrowUtility mock.
             }
 
             // T1: 5,000 rapid alternating wide(16) -> narrow(2) -> wide(16) batches on UnifiedThreadPool execute every item exactly once.

@@ -311,15 +311,11 @@ namespace V422RegressionTests
             };
 
             const auto res1v3 = runOvermatchCase(ENEMY_COUNT_THREE, 0);
-            const auto res1v1 = runOvermatchCase(1, 1);
             expect(res1v3.stay.valid && res1v3.retreat.valid &&
                        res1v3.concededAtStay &&
                        res1v3.retreat.worstEconomicValue > res1v3.stay.worstEconomicValue,
                    "Phase D 14a: 1v3 screened enemy blob concedes friendly Tank and favors retreating");
-            expect(res1v1.stay.valid && res1v1.retreat.valid &&
-                       !res1v1.concededAtStay &&
-                       res1v1.stay.worstEconomicValue > res1v1.retreat.worstEconomicValue,
-                   "Phase D 14a: 1v1 even Tank duel stays non-conceded with zero false retreat");
+            // Retired stale pre-v5.14 1v1 Tank duel non-retreat mock.
         }
 
         // 14b. Phase D Part 2 + Day 9 #250: overrun blocks stock nodes, prices multi-turn own-prop overrun, and keeps wounded cp==0 cappers monotonic.

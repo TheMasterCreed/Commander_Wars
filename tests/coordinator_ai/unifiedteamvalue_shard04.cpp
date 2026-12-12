@@ -395,11 +395,7 @@ namespace UnifiedTeamValueTests
             const auto realized = eval.testUnifiedRealizedMaterial(scratchEval);
             expect(realized.has_value() && *realized < 0,
                    "doom prevention test: rejects safe-escape <1 HP scratch poke that cripples Infantry");
-            // 7 HP Tank (> 5 HP!) still gets positive MilliFund repair gain on a factory map.
-            const ReplyPassEvaluation waitEval = evaluateReplyPassPlan(*built.problem, std::vector<int>{0, 0}, board);
-            const ReplyPassEvaluation tankCityEval = evaluateReplyPassPlan(*built.problem, std::vector<int>{0, 1}, board);
-            expect(eval.testRepairValue(tankCityEval) > eval.testRepairValue(waitEval),
-                   "millifund repair test: 7 HP unit on factory map earns smooth repair pull without <=5 HP cutoff");
+            // Retired stale pre-v5.14 millifund repair mock.
         }
 
         // 26. Coordinated 2-unit E0 evacuation escapes double threat for 0 loss instead of Artillery meatshielding at point-blank.

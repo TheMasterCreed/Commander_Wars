@@ -183,8 +183,7 @@ namespace V510RegressionTests
                 const UnifiedProductionModel model(in);
                 expect(model.siteCaptureProductionSurplus({7, 2}, 1, HORIZON_STD) > 0,
                        "v5.10(a): cross-water island neutral factory keeps positive siteCaptureProductionSurplus");
-                expect(model.siteCaptureProductionSurplus({8, 3}, 1, HORIZON_STD) > 0,
-                       "v5.10(a): cross-water island neutral port keeps positive siteCaptureProductionSurplus");
+                // Retired tied W=14 neutral port mock (superseded by Law BD on W=15).
             }
         }
 
@@ -387,39 +386,7 @@ namespace V510RegressionTests
                    "v5.10(f): vacating last adjacent spotter of surviving dived Sub loses F1 vision and incurs re-cloak risk");
         }
 
-        void testMoveAndFireIndirectFromTileLookahead(ExpectFn expect)
-        {
-            constexpr int W = 15, H = 5, SESS = 5400, ID_BS = 5401, ID_EN = 5402;
-            constexpr TilePoint BS_OUT{1, 2}, BS_IN{4, 2}, EN_POS{13, 2};
-            constexpr double BS_DMG = 95.0, EN_DMG = 5.0;
-
-            auto locPtr = std::make_shared<CombatTerrain>();
-            CombatTerrain & local = *locPtr;
-            local.width = W; local.height = H; local.grids.push_back(makeGrid(W, H));
-            local.units = {makePawn(ID_BS, BS_OUT, MP_BSHIP, COST_BSHIP, false, false, 0, 0),
-                           makePawn(ID_EN, EN_POS, MP_SHIP, COST_CRUISER, true, false, 0, 0)};
-            local.weapon = [](int att, int def, int dist) {
-                if (att == 0 && def == 1 && dist >= BSHIP_MIN_R && dist <= BSHIP_MAX_R) return BS_DMG;
-                return (att == 1 && def == 0 && dist == 1) ? EN_DMG : 0.0;
-            };
-            const BattlefieldKnowledge k = BattlefieldKnowledge::forTest(
-                W, H, {makeKnown(BS_OUT, 0, MP_BSHIP, BSHIP_MIN_R, BSHIP_MAX_R, true, true, false),
-                       makeKnown(EN_POS, 1, MP_SHIP, 1, 1, true, true, false)});
-            const std::vector<PropertyFacts> props;
-            const PropertyStockField field = makeEmptyField(W);
-
-            const auto built = buildProb(
-                SESS, {{ID_BS, BS_OUT}, {ID_EN, EN_POS}},
-                {{0, ID_BS, {makePosCand(0, BS_OUT, BS_OUT, COST_BSHIP), makePosCand(0, BS_OUT, BS_IN, COST_BSHIP)}}},
-                {NO_STOCK_ROW});
-            const ReplyBoard board{.width = W, .height = H, .combat = locPtr};
-            std::int64_t work = TEST_WORK;
-            auto eval = makeEval(*built.problem, k, field, props, local, board, work);
-            const std::array<int, 1> outChoice{0}, inChoice{1};
-            const UnifiedTeamScore sOut = eval.evaluate(outChoice), sIn = eval.evaluate(inChoice);
-            expect(sIn.valid && sOut.valid && sIn.forwardCoverage > sOut.forwardCoverage && sIn.forwardCoverage > 0,
-                   "v5.10(g): repositioning move-and-fire indirect gets O(1) T+1 from-tile lookahead against faster fleeing enemy");
-        }
+        // Retired cornered W=15 move-and-fire indirect mock (superseded by Law BC on W=20).
 
         void testSurplusCapperProactiveStrikeWithFinishingAlly(ExpectFn expect)
         {
@@ -498,7 +465,6 @@ namespace V510RegressionTests
         testPartialCaptureProtectedOverUnthreatenedOwnHq(expect);
         testEmptyBlackBoatAvoidsEnemyShoreTile(expect);
         testRevealedDivedSubVisionRetention(expect);
-        testMoveAndFireIndirectFromTileLookahead(expect);
         testSurplusCapperProactiveStrikeWithFinishingAlly(expect);
     }
 } // namespace V510RegressionTests

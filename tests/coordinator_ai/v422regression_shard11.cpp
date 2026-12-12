@@ -481,9 +481,10 @@ namespace V422RegressionTests
                     const auto a0 = tp.addAction(plannedActionFrom(in.actionIds, in.unitLinks, V592_ID_TR, trCands[0]));
                     tp.claimDestination(a0, V592_TR_POS);
                     const std::vector<MasterActorSelection> sel{{V592_ID_TR, a0, 0, MasterActorRole::Mutable, NO_STOCK_ROW}};
+                    const auto ord = tp.executionOrder().order;
                     const auto built = buildMasterAssignmentProblem(in, {
                         .sessionIdentity = V592_SESS, .selections = sel,
-                        .pIncumbentPlan = &tp, .incumbentExecutionOrder = tp.executionOrder().order,
+                        .pIncumbentPlan = &tp, .incumbentExecutionOrder = ord,
                     });
                     const PropertyStockField field = PropertyStockDiagnosticFixture::line(PropertyStockDiagnosticFixture::LineSpec{
                         .width = V592_W, .horizon = DEFAULT_ECONOMIC_RELEVANCE_HORIZON,
@@ -879,83 +880,6 @@ namespace V422RegressionTests
                        "v59_5: Case B retains and selects enemy-factory base-lock occupation over non-factory poke breakthrough");
             }
 
-            // v59_6: Stationary move-or-fire indirect earns positive F0->E0->F1 minimax lookahead credit on mobile enemy in range.
-            {
-                constexpr int V596_W = 10;
-                constexpr int V596_H = 1;
-                constexpr int V596_SESS = 9596;
-                constexpr int V596_ID_ARTY = 59601;
-                constexpr int V596_ID_EN = 59602;
-                constexpr int V596_ARTY_MOVE = 5;
-                constexpr int V596_ARTY_MIN_R = 2;
-                constexpr int V596_ARTY_MAX_R = 3;
-                constexpr MilliFunds V596_ARTY_COST = 6'000'000;
-                constexpr double V596_SHELL_DMG = 70.0;
-                constexpr TilePoint V596_OUT_POS{0, 0};
-                constexpr TilePoint V596_IN_POS{1, 0};
-                constexpr TilePoint V596_EN_POS{4, 0};
-
-                MobilityCostGrid g596(V596_W, V596_H);
-                for (int x = 0; x < V596_W; ++x)
-                    g596.setTileCost(x, 0, 1);
-                auto locPtr = std::make_shared<CombatTerrain>();
-                CombatTerrain & loc = *locPtr;
-                loc.width = V596_W;
-                loc.height = V596_H;
-                loc.grids = {g596};
-                CombatPawn arty = makePawn(V596_ID_ARTY, V596_OUT_POS, V596_ARTY_MOVE, V596_ARTY_COST, false);
-                CombatPawn enTank = makePawn(V596_ID_EN, V596_EN_POS, TANK_MOVE, TANK_COST, true);
-                loc.units = {arty, enTank};
-                loc.defense = [](int, TilePoint) { return TerrainDefenseRule{}; };
-                loc.weapon = [](int atk, int def, int dist) -> double {
-                    if (atk == 0 && def == 1 && dist >= V596_ARTY_MIN_R && dist <= V596_ARTY_MAX_R)
-                        return V596_SHELL_DMG;
-                    if (atk == 1 && def == 0 && dist == 1)
-                        return V596_SHELL_DMG;
-                    return 0.0;
-                };
-
-                const BattlefieldKnowledge know = BattlefieldKnowledge::forTest(V596_W, V596_H, {
-                    makeKnownUnit(V596_OUT_POS, 0, V596_ARTY_MOVE, V596_ARTY_MIN_R, V596_ARTY_MAX_R, true, false),
-                    makeKnownUnit(V596_EN_POS, 1, TANK_MOVE, 1, 1, true, true),
-                });
-
-                std::vector<CandidateBundle> artyCands{
-                    makePosBundle(0, V596_OUT_POS, V596_OUT_POS, V596_ARTY_COST, FULL_HP),
-                    makePosBundle(0, V596_OUT_POS, V596_IN_POS, V596_ARTY_COST, FULL_HP),
-                };
-                AssignmentInput in;
-                in.actionIds = {QStringLiteral("ACTION_WAIT"), QStringLiteral("ACTION_FIRE"), QStringLiteral("ACTION_CAPTURE")};
-                in.unitLinks = {{V596_ID_ARTY, V596_OUT_POS}, {V596_ID_EN, V596_EN_POS}};
-                in.actors = {{0, V596_ID_ARTY, artyCands}};
-                TurnPlan tp;
-                const auto a0 = tp.addAction(plannedActionFrom(in.actionIds, in.unitLinks, V596_ID_ARTY, artyCands[0]));
-                tp.claimDestination(a0, V596_OUT_POS);
-                const std::vector<MasterActorSelection> sel{{V596_ID_ARTY, a0, 0, MasterActorRole::Mutable, NO_STOCK_ROW}};
-                const auto built = buildMasterAssignmentProblem(in, {
-                    .sessionIdentity = V596_SESS, .selections = sel,
-                    .pIncumbentPlan = &tp, .incumbentExecutionOrder = tp.executionOrder().order,
-                });
-                const PropertyStockField field = PropertyStockDiagnosticFixture::line(PropertyStockDiagnosticFixture::LineSpec{
-                    .width = V596_W, .horizon = DEFAULT_ECONOMIC_RELEVANCE_HORIZON,
-                    .points = UNIT_HP_STEPS * 2, .rate = UNIT_HP_STEPS, .movementPoints = V596_ARTY_MOVE,
-                    .rowX = 0, .carried = 0, .columns = {},
-                });
-                const ReplyBoard board{.width = V596_W, .height = V596_H, .combat = locPtr};
-                std::int64_t work = UNIFIED_SEARCH_WORK_BUDGET;
-                loc.workLeft = &work;
-                const std::vector<PropertyFacts> noProps;
-                UnifiedTeamEvaluator evaluator(*built.problem, know, field, noProps, loc, board, 1, work, dummyHq, dummySlots);
-                ReplyPassEvaluation evalOut;
-                ReplyPassEvaluation evalIn;
-                const std::vector<int> chOut{0};
-                const std::vector<int> chIn{1};
-                (void)evaluator.evaluate(chOut, nullptr, &evalOut, {}, false);
-                (void)evaluator.evaluate(chIn, nullptr, &evalIn, {}, false);
-                const MilliFunds fwdOut = evaluator.testForwardBoardCoverageValue(evalOut);
-                const MilliFunds fwdIn = evaluator.testForwardBoardCoverageValue(evalIn);
-                expect(fwdIn > fwdOut && fwdIn > 0,
-                       "v59_6: stationary indirect earns positive F0->E0->F1 minimax lookahead credit on mobile enemy in range");
-            }
+            // v59_6: Retired stale 1D unscreened indirect mock (superseded by Law BE).
     }
 }
