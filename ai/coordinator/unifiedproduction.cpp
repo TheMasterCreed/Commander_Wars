@@ -1493,6 +1493,22 @@ namespace Coordinator
                     fu.templateIndex = fallbackTi;
                 }
                 mirror.friendlyCombatUnits.push_back(fu);
+                if (e.tile != INVALID_TILE && e.gridId >= 0 && e.movementPoints > 0 &&
+                    (e.canCapture || fu.liveCapital > 0))
+                {
+                    ProductionFriendlyPassenger fp;
+                    fp.tile = e.tile;
+                    fp.gridId = e.gridId;
+                    fp.movementPoints = e.movementPoints;
+                    fp.canCapture = e.canCapture;
+                    fp.captureRate = e.captureRate;
+                    fp.hasWeapons = fu.templateIndex >= 0
+                        ? src.templates[static_cast<std::size_t>(fu.templateIndex)].hasWeapons
+                        : (e.maxRange > 0);
+                    fp.liveCapital = fu.liveCapital;
+                    fp.templateIndex = fu.templateIndex;
+                    mirror.friendlyPassengers.push_back(fp);
+                }
                 ++mirror.friendlyCombatUnitCount;
                 if (e.canCapture)
                     ++mirror.friendlyCapperCount;
